@@ -5,6 +5,7 @@ import TerminalDeckNativeCore
 public enum BackendDefaultClaudeLogin {
     public typealias IdentityCheck = @Sendable (BackendAccountProfile) async -> String?
     public static let chooseMarker = "Choose a saved Claude login in Switch before starting."
+    @TaskLocal static var asksForChoice = false
     @TaskLocal public static var environmentOverrides: [String: String] = [:]
 
     public static func email(_ profile: BackendAccountProfile, home: URL) -> String? {
@@ -33,6 +34,27 @@ public enum BackendDefaultClaudeLogin {
         return nil
     }
 
+    static func unattendedChoice(_ candidates: [BackendAccountProfile], preferred: [String]) -> BackendAccountProfile? {
+        for id in preferred {
+            if let match = candidates.first(where: { $0.id == id }) { return match }
+        }
+        return candidates.min { $0.id < $1.id }
+    }
+
+    static func recentIDs(_ remembered: NativeRPCValue, profiles: [BackendAccountProfile]) -> [String] {
+        // The project map stores IDs only. markUsed stamps lastUsedAt in the same write.
+        let ids = Set((remembered.fields ?? []).compactMap { $0.value.string })
+        return profiles.filter { ids.contains($0.id) && $0.lastUsedAt != nil }.sorted {
+            let left = $0.lastUsedAt ?? 0, right = $1.lastUsedAt ?? 0
+            return left == right ? $0.id < $1.id : left > right
+        }.map(\.id)
+    }
+
+    // Swift initializes the static once even when several startup owners resolve in parallel.
+    static let fallbackNotice: Void = {
+        NSLog("%@", "This Mac’s Claude login is signed out. Using a signed-in saved copy of the same account.")
+    }()
+
     public static func resolve(_ login: BackendAccountProfile, saved: [BackendAccountProfile], preferred: [String],
                                configuration: BackendAccountConfiguration, check: BackendAccountLaunchAdapter.SignInCheck, identity: IdentityCheck? = nil) async throws -> BackendAccountProfile {
         guard login.system, login.provider == "claude" else { return login }
@@ -54,6 +76,9 @@ public enum BackendDefaultClaudeLogin {
             }
         }
         let matches = candidates(remembered: email(login, home: configuration.homeDirectory), signedIn: ready, emails: emails)
-        return try choose(matches, preferred: preferred) ?? login
+        if asksForChoice || matches.count < 2 { return try choose(matches, preferred: preferred) ?? login }
+        guard let picked = unattendedChoice(matches, preferred: preferred) else { return login }
+        _ = fallbackNotice
+        return picked
     }
 }

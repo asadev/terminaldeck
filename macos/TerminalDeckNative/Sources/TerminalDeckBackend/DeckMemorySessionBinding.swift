@@ -50,11 +50,7 @@ public enum DeckMemorySessionBinding {
         head += owner.handLine
         head += " Trust this over your own recollection. Exact facts (which build is installed, did it ship) are checked at the source, never from memory."
         var tail: [String] = []
-        if reason == "compact", !lastMessages.isEmpty {
-            var block = "## The last messages, word for word"
-            for message in lastMessages.suffix(6) { block += "\n**" + (message.role == "user" ? "User" : "You") + ":** " + (message.text.count > 500 ? String(message.text.prefix(500)) + " …" : message.text) }
-            tail.append(block)
-        }
+        if reason == "compact", let block = lastMessagesBlock(lastMessages) { tail.append(block) }
         let folder = root.appendingPathComponent(memoryOwner.folder).path
         tail.append("## Keeping it current\nWhen a topic moves, update its \"where we are\" note with the memory_topic_update tool (or edit the file under `\(folder)/topics/`). A decision, a correction or a lesson worth keeping: memory_note_add. Looking something up: memory_search. This memory belongs to the role you fill, so whoever fills it next starts from it.")
         tail.append(DeckMemorySessionFiles.reportForm)
@@ -73,6 +69,20 @@ public enum DeckMemorySessionBinding {
             return DeckMemoryBrief.wrap(([head, card] + tail).joined(separator: "\n\n"))
         }
         return DeckMemoryBrief.wrap(([head, opening.text] + tail).joined(separator: "\n\n"))
+    }
+
+    /// The last messages after a compaction share the hook's 10,000 characters with the card and the person's own
+    /// corrections (13 Dec, G1/G2): newest first, whole up to 500 characters each, within this many in all (always the newest one).
+    static let compactMessagesBudget = 1_800
+    static func lastMessagesBlock(_ messages: [(role: String, text: String)]) -> String? {
+        var lines: [String] = [], used = 0
+        for message in messages.suffix(6).reversed() {
+            let text = message.text.count > 500 ? String(message.text.prefix(500)) + " …" : message.text
+            let line = "**" + (message.role == "user" ? "User" : "You") + ":** " + text
+            if !lines.isEmpty, used + line.count > compactMessagesBudget { break }
+            lines.insert(line, at: 0); used += line.count
+        }
+        return lines.isEmpty ? nil : "## The last messages, word for word\n" + lines.joined(separator: "\n")
     }
 
     /// PreCompact, no AI involved: the last exchanges go into ONE app-kept topic of the
@@ -94,12 +104,19 @@ public enum DeckMemorySessionBinding {
     /// Who a session is, for a memory tool call made from inside it (M1's session resolver).
     public static func stamp(sessionID: String, manager: BackendPTYManager) -> DeckMemoryStamp? {
         guard let center = DeckMemorySessionCenter.shared, let session = manager.list().first(where: { $0.id == sessionID }) else { return nil }
-        let owner = center.owner(sessionID: sessionID)
+        return stamp(session, owner: center.owner(sessionID: sessionID))
+    }
+
+    static func stamp(_ session: BackendSessionMeta, owner: DeckMemorySessionOwner) -> DeckMemoryStamp {
         if let memoryOwner = BackendAGTMemoryOwners.memoryOwner(owner) {
-            return DeckMemoryStamp(owner: memoryOwner, project: owner.project ?? session.projectId, session: sessionID, agent: owner.name.isEmpty ? session.provider : owner.name,
+            return DeckMemoryStamp(owner: memoryOwner, project: owner.project, session: session.id, agent: owner.name.isEmpty ? session.provider : owner.name,
                                    hand: owner.hand, job: owner.job)
         }
         // A plain session writes to its project's memory, never to another owner's.
-        return DeckMemoryStamp(owner: .project(owner.project ?? session.resolvedProjectID), project: owner.project ?? session.resolvedProjectID, session: sessionID, agent: session.provider)
+        return plainStamp(sessionID: session.id, folder: session.cwd, provider: session.provider)
+    }
+    static func plainStamp(sessionID: String, folder: String?, provider: String?) -> DeckMemoryStamp {
+        let project = BackendAGTMemoryOwners.projectForSessionFolder(folder) ?? PROJProjects.independentID
+        return DeckMemoryStamp(owner: .project(project), session: sessionID, agent: provider)
     }
 }

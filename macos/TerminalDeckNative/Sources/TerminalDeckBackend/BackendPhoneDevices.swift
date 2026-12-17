@@ -217,9 +217,6 @@ public actor BackendPhoneDevices {
     /// `devicePace` and at most `mostPace`, the same as this Mac's screen.
     public static let devicePace = 30
     public static let mostPace = 60
-    /// 9 Nov: a watch opens on the device row the phone's last list read (if it is this fresh, ms) instead of reading
-    /// the whole list again (16 s to open on 9 Nov, while the list took 7-13 s; this Mac's own rows are instant).
-    static let freshRow = 20_000.0
     /// At most this many devices one connection watches at once.
     public static let maxWatches = 2
     public static let maxRows = 120
@@ -391,8 +388,6 @@ public actor BackendPhoneDevices {
     private var lanes: [WatchKey: BackendMacInputLane] = [:]
     /// Elements read ahead for a simulator a phone opened (round 3, #26): Pick is ready when Annotate opens.
     private var warmed: Set<String> = []
-    /// The device rows the last list read, and when (`freshRow`).
-    private var listed: (at: Double, rows: [NativeRPCValue])?
 
     public init(source: Source) { self.source = source }
 
@@ -554,7 +549,6 @@ public actor BackendPhoneDevices {
     /// too, so the list matches the Mac's), running ones first.
     func rows(rid: String?, context: BackendRemoteHostContext) async throws -> BackendRemoteServerMessage {
         let value = await source.list()
-        listed = (source.clock(), value["devices"].elements ?? [])
         let watched = Set(watches.keys.filter { $0.connection == context.connectionID }.map(\.device))
         // This Mac first, as the Mac sends them (each display), then the devices.
         var mac: [NativeRPCValue] = []
@@ -582,7 +576,10 @@ public actor BackendPhoneDevices {
         }
         rows = mac + Self.ordered(rows)
         if rows.count > Self.maxRows { rows = Array(rows.prefix(Self.maxRows)) }
-        var fields: [NativeRPCValue.Field] = [.init("devices", .array(rows))]
+        let displayIDs = mac.compactMap { $0["id"].string }
+        var fields: [NativeRPCValue.Field] = [.init("devices", .array(rows)),
+            .init("chooseDisplay", .bool(MacDisplaySelection.needsChooser(displayCount: displayIDs.count)))]
+        if let only = displayIDs.first, displayIDs.count == 1 { fields.append(.init("defaultDisplay", .string(only))) }
         if let rid { fields.insert(.init("rid", .string(rid)), at: 0) }
         if value["available"].bool == false, let reason = value["reason"].string, !reason.isEmpty {
             fields.append(.init("note", .string(String(reason.prefix(400)))))
@@ -611,24 +608,26 @@ public actor BackendPhoneDevices {
         let asked = message["fps"].number ?? Double(Self.devicePace)
         let fps = Int(min(Double(Self.mostPace), max(Self.isMac(id) ? 1 : Double(Self.devicePace), asked)))
         let key = WatchKey(connection: context.connectionID, device: id)
+        let candidates = Self.isMac(id) ? await source.macRows() : await source.list()["devices"].elements ?? []
+        guard let row = candidates.first(where: { $0["id"].string == id })
+                ?? (MacDisplaySelection.isValidID(id) ? candidates.first(where: { $0["main"].bool == true }) ?? candidates.first : nil) else {
+            throw NativeRPCError(code: "unavailable", message: "That device is no longer on this Mac. Pull to refresh the list.")
+        }
+        guard row["state"].string == "ready" else {
+            await stopWatch(key)
+            // Replace the phone's old Running row before answering an open of a stopped device.
+            return [try await rows(rid: nil, context: context), try state(id, "ended", note: row["state"].string == "shutdown" ? "The device is off." : "The device is not running.")]
+        }
         if var current = watches[key] {
             // Again from the same phone: nothing restarted. Item 61: a phone asking again lost its decoder's state: a
             // keyframe, even on a still screen.
             current.fps = fps
             current.videoEncoder?.requestKey(); current.videoResend = current.videoEncoder != nil
             watches[key] = current
-            return [try state(id, "live", note: "")]
+            return [try state(id, current.stream == nil ? "opening" : "live", note: current.stream == nil && Self.isMac(id) ? "Waiting for permission on the Mac." : "")]
         }
         guard watches.keys.filter({ $0.connection == context.connectionID }).count < Self.maxWatches else {
             throw NativeRPCError(code: "unavailable", message: "This phone already watches two devices. Close one first.")
-        }
-        let candidates = Self.isMac(id) ? await source.macRows() : await deviceRows(for: id)
-        guard let row = candidates.first(where: { $0["id"].string == id })
-                ?? (MacDisplaySelection.isValidID(id) ? candidates.first(where: { $0["main"].bool == true }) ?? candidates.first : nil) else {
-            throw NativeRPCError(code: "unavailable", message: "That device is no longer on this Mac. Pull to refresh the list.")
-        }
-        guard row["state"].string == "ready" else {
-            throw NativeRPCError(code: "unavailable", message: "Start the device first; it is not running.")
         }
         let name = row["name"].string ?? id
         let phone = await source.phoneName(context)
@@ -657,22 +656,12 @@ public actor BackendPhoneDevices {
             } catch is CancellationError {
             } catch {
                 guard let self else { return }
-                let words = (error as? NativeRPCError)?.message ?? error.localizedDescription
+                let words = (error as? NativeRPCError)?.message ?? (error as? MacScreenAvailability.Failure)?.message ?? error.localizedDescription
                 await self.ended(key, why: words)
             }
         }
         watches[key]?.pump = pump
         return [try state(id, "opening", note: "")]
-    }
-
-    /// The rows a device watch looks in: the last list's, when it is fresh and shows the device running (the phone
-    /// opens a device from the list it just read), else the list read now.
-    private func deviceRows(for id: String) async -> [NativeRPCValue] {
-        if let listed, source.clock() - listed.at < Self.freshRow,
-           listed.rows.contains(where: { $0["id"].string == id && $0["state"].string == "ready" }) { return listed.rows }
-        let rows = await source.list()["devices"].elements ?? []
-        listed = (source.clock(), rows)
-        return rows
     }
 
     nonisolated func state(_ id: String, _ state: String, note: String) throws -> BackendRemoteServerMessage {

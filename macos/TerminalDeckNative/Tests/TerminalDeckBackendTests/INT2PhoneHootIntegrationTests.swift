@@ -449,3 +449,49 @@ struct INT2PhoneHootIntegrationTests {
         await state.stop(); try await root.shutdown(); await fixture.finish()
     }
 }
+
+/// The other devices' Hoot conversations as the Mac hands them over, for the account signed in now.
+private actor INT2ElsewhereAccount {
+    private(set) var events: [HootChatEvent] = []
+    func set(_ events: [HootChatEvent]) { self.events = events }
+}
+
+extension INT2PhoneHootIntegrationTests {
+    private static func texts(_ frame: NativeRPCValue?) -> [String] {
+        (frame?["events"].elements ?? []).compactMap { $0["value"]["text"].string }
+    }
+
+    /// 14 Dec (review H1): after an account change a phone is never shown the previous account's other-device Hoot
+    /// conversations: not while it watches, and not when it opens Hoot again, even if the change was never told.
+    @Test func aPhoneNeverGetsThePreviousAccountsHootFromElsewhere() async throws {
+        let fixture = try await INT2PhoneHootFixture()
+        do {
+            let account = INT2ElsewhereAccount(), words = "Account A on the Mac mini"
+            let mini = HootChatEvent(conversationID: "mini-hoot", turnID: "m1", sequence: 1, provider: .claude,
+                                     record: .text(.user, id: "m1", words), at: 50)
+            await account.set([mini])
+            await fixture.phone.setElsewhere { _ in await account.events }
+            let first = try await fixture.connect()
+            try await fixture.send(first, "hoot.attach")
+            try await INT2PhoneHootFixture.wait { Self.texts(await first.wire.rows("hoot.events").last).contains(words) }
+            // Another account while the phone watches: its page loses them.
+            await account.set([])
+            #expect(await fixture.phone.elsewhereChanged())
+            try await INT2PhoneHootFixture.wait { !Self.texts(await first.wire.rows("hoot.events").last).contains(words) }
+            // Account A again; the phone leaves; another account comes and the Mac never says so.
+            await account.set([mini])
+            #expect(await fixture.phone.elsewhereChanged())
+            try await INT2PhoneHootFixture.wait { Self.texts(await first.wire.rows("hoot.events").last).contains(words) }
+            try await fixture.send(first, "hoot.detach")
+            await account.set([])
+            let second = try await fixture.connect()
+            try await fixture.send(second, "hoot.attach")
+            try await second.wire.waitForFrame("hoot.events")
+            try await Task.sleep(for: .milliseconds(200))
+            let frames = await second.wire.rows("hoot.events")
+            #expect(!frames.isEmpty && frames.allSatisfy { !Self.texts($0).contains(words) })
+            #expect(Self.texts(frames.last) == ["Saved question", "Saved answer"])
+        } catch { await fixture.finish(); throw error }
+        await fixture.finish()
+    }
+}

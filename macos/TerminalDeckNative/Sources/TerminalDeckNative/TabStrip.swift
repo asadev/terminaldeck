@@ -250,11 +250,11 @@ struct TabStrip: View {
                 }
             }
 
-            // The "+" keeps the header's right corner, however few tabs there are.
-            Spacer(minLength: 0)
+            // Reserve the button outside the scroll view, directly after its last visible pill.
             if state.canNewBrowser {
                 StripNewTabButton(newBrowser: newBrowser, newTerminal: state.canNewTerminal ? newTerminal : nil)
             }
+            Spacer(minLength: 0)
         }
         // No tabs: just the "+", so the window title (shown then) keeps its room: a full-width empty strip pushed
         // it into the toolbar's overflow menu.

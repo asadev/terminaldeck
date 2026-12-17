@@ -66,16 +66,16 @@ public enum BackendHootChatMCP {
                 switch id {
                 case "hoot.chat.read": value = try await runtime.invoke("hoot:chat:read", arguments: [args["cursor"], args["limit"], args["seenSequence"], args["conversationId"]])
                 case "hoot.chat.ask", "hoot.send":
-                    let message = try args[id == "hoot.send" ? "text" : "message"].requireString("message")
+                    let message = BackendConnectedAgentDelivery.message(try args[id == "hoot.send" ? "text" : "message"].requireString("message"), caller: caller)
                     let attachments = args["attachments"].isNullish ? [] : try args["attachments"].requireArray("attachments")
                     try await visible(context)
                     guard !context.cancellation.isCancelled else { throw CancellationError() }
                     value = try await runtime.sayValidated(message, attachments: attachments,
-                        context: args["context"].isNullish ? .object([]) : args["context"], clientMessageID: BackendChatRetryIdentity.messageID(args["clientMessageId"].string, caller: BackendChatRetryIdentity.caller(caller), conversation: runtime.structuredChat?.conversationID ?? "hoot", text: message, frame: args))
+                        context: BackendConnectedAgentDelivery.context(args["context"].isNullish ? .object([]) : args["context"], caller: caller), clientMessageID: BackendChatRetryIdentity.messageID(args["clientMessageId"].string, caller: BackendChatRetryIdentity.caller(caller), conversation: runtime.structuredChat?.conversationID ?? "hoot", text: message, frame: args))
                 case "hoot.new_chat": value = try await runtime.invoke("hoot:chat:new", arguments: [])
                 case "hoot.set_permission_mode":
-                    // Bypass is the owner's choice in Hoot's window only, never a tool's.
-                    guard args["mode"].string != "bypass" else {
+                    // Hoot cannot widen itself; the person's Full-control connected agent may configure it.
+                    guard caller.standsInForHoot || args["mode"].string != "bypass" else {
                         throw NativeRPCError(code: "access-denied", message: "Only you can choose Bypass, in Hoot's window.")
                     }
                     value = try await runtime.invoke("hoot:chat:options", arguments: [.object([.init("permissionMode", args["mode"])])])

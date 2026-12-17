@@ -17,10 +17,22 @@ public struct BackendROUTINESRunner: BackendRoutinesRunner {
     }
     public func run(_ request: BackendRoutinesRunRequest) async -> BackendRoutinesRunOutcome {
         let id = request.routine.routinesAgentID
-        if id == "@hoot" { return await hoot.run(request) }
+        if id == "@hoot" {
+            if let execution = BackendRoutinesArrivalMutation.execution {
+                guard let runner = hoot as? any BackendRoutinesArrivalRunner else {
+                    return .init(ok: false, error: "Hoot's custom routine runner has no final launch-permit capability.")
+                }
+                return await runner.run(request, lease: execution.lease, permit: execution.permit)
+            }
+            return await hoot.run(request)
+        }
         do {
             guard let agent = try await profile(id), agent["id"].string == id else { return .init(ok: false, error: "The agent assigned to this routine no longer exists.") }
             guard agent["status"].string != "paused", agent["status"].string != "archived" else { return .init(ok: false, error: "\(agent["name"].string ?? "This agent") is paused or archived.") }
+            if let managed = BackendRoutinesArrivalMutation.execution {
+                return await managed.run(request, agent: agent)
+            }
+            guard BackendRoutinesArrivalMutation.permit == nil else { throw BackendArrivalB8Failure.ownerUnavailable }
             guard let profileRun else { return .init(ok: false, error: "The assigned agent’s scoped routine runner is unavailable. Nothing was started.") }
             return try await profileRun(request, agent)
         } catch { return .init(ok: false, error: "The assigned agent could not start: \(error.localizedDescription)") }
@@ -72,4 +84,14 @@ public actor BackendROUTINESTaskEvents {
             if old[row.id] != true && now[row.id] == true { await fire("task-finished", row) }
         }
     }
+}
+
+extension BackendROUTINESRunner: BackendRoutinesArrivalRunner {
+  public func run(_ request: BackendRoutinesRunRequest, lease: BackendArrivalBackgroundLeaseV2,
+    permit: any BackendArrivalBackgroundLaunchPermit) async -> BackendRoutinesRunOutcome {
+    guard BackendRoutinesArrivalMutation.execution?.lease == lease else {
+      return .init(ok: false, error: "The routine has no current managed execution.")
+    }
+    return await run(request)
+  }
 }

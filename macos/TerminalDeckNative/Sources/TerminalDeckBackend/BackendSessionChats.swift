@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import TerminalDeckNativeCore
 
 /// Chat sessions. Asad, 13 Oct: "give a switch on each new session if they want to use chat vs terminal; whatever
@@ -346,6 +347,41 @@ public actor BackendSessionChats {
         self.hostProcessEvents = hostProcessEvents
     }
 
+    /// All durable job rows, including failed/finished/agent-started work, without opening a chat
+    /// or registering it with the live manager. A damaged record blocks completeness instead of
+    /// being silently skipped by the startup/UI compatibility path.
+    public func arrivalArchivedSessions() throws -> [BackendSessionMeta] {
+        var rows: [String: BackendSessionMeta] = [:]
+        // A never-created folder is this Mac's true zero (the owner creates it lazily on the first
+        // chat, so a freshly signed-in Mac has none). Any other root state is failed coverage:
+        // a link, a non-directory or an unreadable entry never becomes a complete empty list.
+        if try BackendArrivalJobMetadata.present(directory, directory: true) {
+            let cursor = try FileManager.default.contentsOfDirectory(at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            for folder in cursor.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let values = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isSymbolicLink != true else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+                guard values.isDirectory == true else { continue }
+                for relative in ["job.json", "new-engine/job.json"] {
+                    let file = folder.appendingPathComponent(relative)
+                    if relative.hasPrefix("new-engine/") {
+                        guard try BackendArrivalJobMetadata.present(folder.appendingPathComponent("new-engine"), directory: true) else { continue }
+                    }
+                    guard try BackendArrivalJobMetadata.present(file, directory: false) else { continue }
+                    let raw = try BackendArrivalAppChats.openRaw(root: folder, relative: relative)
+                    let job = try BackendArrivalJobMetadata.read(length: raw.length, read: raw.read)
+                    guard try raw.unchanged(), job.key == folder.lastPathComponent,
+                        rows[job.session.id] == nil || rows[job.session.id] == job.session else {
+                        throw BackendArrivalAppChats.Failure.incompleteInventory
+                    }
+                    rows[job.session.id] = job.session
+                }
+            }
+        }
+        for job in conversations() { rows[job.session.id] = job.session }
+        return rows.values.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+    }
+
     // MARK: Starting
 
     /// The launcher's chat dispatch: the session's own resolved launch, started in its chat mode.
@@ -382,6 +418,7 @@ public actor BackendSessionChats {
                             environment: prepared.environment, cwd: cwd, conversation: spawn.agentSessionId, sessionTools: input.teamJob != nil)
         recipe.preparedChat = hostLaunch?.preparedChat == true; recipe.setup = hostLaunch?.chatSetup; recipe.wrapper = cli.wrapper
         let item = Live(store: store, recipe: recipe, mirror: Mirror(), key: key, id: id)
+        try restoreComposerDraft(item)
         item.resumeWaiting = resumeSource != nil
         // An explicit New chat mode must override inherited launch flags in both
         // the actual CLI arguments and the composer's reported choice.
@@ -939,6 +976,7 @@ public actor BackendSessionChats {
         if let runtime = item.externalRuntime { result = try await runtime.sayValidated(text, attachments: attachments, context: context, clientMessageID: clientMessageID) }
         else { result = try await item.store.say(text, attachments: attachments, messageContext: context, clientMessageID: clientMessageID) }
         if item.draft == draft, !draft.isEmpty {
+            try saveComposerDraft(item, text: "")
             item.draft = ""; item.draftRevision += 1
             await publish(id, draftSnapshot(await item.store.snapshot(), item))
         }
@@ -1053,7 +1091,20 @@ public actor BackendSessionChats {
         if hosted?.owns(id) == true { _ = try await hosted!.call("draft", id: id, fields: [.init("text", .string(text))]); return }
         try requireOpenJob(id)
         guard let item = live[id] else { throw BackendSessionFailure.missingSession }
-        if item.draft != text { item.draft = text; item.draftRevision += 1 }
+        if item.draft != text {
+            try saveComposerDraft(item, text: text)
+            item.draft = text; item.draftRevision += 1
+        }
+    }
+    private func restoreComposerDraft(_ item: Live) throws {
+        let file = Self.tabFolder(directory, key: item.key).appendingPathComponent("composer-draft.json")
+        guard let bytes = try BackendTaskPersistence(directory: file.deletingLastPathComponent()).readOwnedBytes(file.lastPathComponent, maximumBytes: 16 * 1024 * 1024) else { return }
+        item.draft = try NativeRPCValue.parseJSON(bytes, maximumBytes: 16 * 1024 * 1024)["text"].requireString("text")
+    }
+    private func saveComposerDraft(_ item: Live, text: String) throws {
+        let folder = Self.tabFolder(directory, key: item.key)
+        let store = try BackendTaskPersistence(directory: folder, ownership: .exclusive)
+        try store.writeBytes("composer-draft.json", data: NativeRPCValue.object([.init("text", .string(text))]).encodedJSON())
     }
     /// Tool typing edits the composer. Only Return submits it.
     /// The keys type() refuses, split the way type() splits them; checked before a typed send is accepted.
@@ -1104,6 +1155,7 @@ public actor BackendSessionChats {
             if let refused = Self.keyRefusal(data) { throw refused }
             item.draft += data
         }
+        try saveComposerDraft(item, text: item.draft)
         item.draftRevision += 1
         await publish(id, draftSnapshot(await item.store.snapshot(), item))
     }
@@ -2153,4 +2205,242 @@ public actor BackendSessionChats {
         let joined = lines.joined(separator: "\n\n")
         return joined.count > 12_000 ? String(joined.suffix(12_000)) : joined
     }
+}
+
+/// Incrementally reads the identity and session projection, validating required job metadata. Results, instructions and future fields can
+/// be arbitrarily large; validating/skipping them never builds a second copy of the job history.
+/// Memory is one input block, nesting state, and the selected owner metadata (never the result/history string).
+enum BackendArrivalJobMetadata {
+  static func present(_ file: URL, directory: Bool) throws -> Bool {
+    var info = stat()
+    guard lstat(file.path, &info) == 0 else {
+      if errno == ENOENT { return false }
+      throw BackendArrivalAppChats.Failure.incompleteInventory
+    }
+    guard info.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG) else {
+      throw BackendArrivalAppChats.Failure.incompleteInventory
+    }
+    return true
+  }
+
+  struct Row: Equatable, Sendable {
+    let key: String
+    let session: BackendSessionMeta
+  }
+
+  static func read(length: Int64, read: @escaping @Sendable (Int64, Int) throws -> Data) throws -> Row {
+    var decoder = Decoder(length: length, read: read)
+    return try decoder.row()
+  }
+
+  private struct Decoder {
+    let length: Int64
+    let read: @Sendable (Int64, Int) throws -> Data
+    var offset: Int64 = 0
+    var block = Data()
+    var position = 0
+    var captured: Data?
+    // Each container owns its grammar state; depth consumes heap state rather than the call stack.
+    enum State { case arrayFirst, arrayValue, arrayEnd, objectFirst, objectKey, colon, objectValue, objectEnd }
+
+    mutating func peek() throws -> UInt8? {
+      if position == block.count {
+        guard offset < length else { return nil }
+        try Task.checkCancellation()
+        let count = Int(min(Int64(BackendArrivalChatPaths.bufferBytes), length - offset))
+        block = try read(offset, count)
+        guard !block.isEmpty, block.count <= count else { throw BackendArrivalAppChats.Failure.changedSource }
+        offset += Int64(block.count)
+        position = 0
+      }
+      return block[block.startIndex + position]
+    }
+    @discardableResult
+    mutating func take() throws -> UInt8 {
+      guard let byte = try peek() else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+      position += 1
+      captured?.append(byte)
+      return byte
+    }
+    mutating func require(_ wanted: UInt8) throws {
+      guard try take() == wanted else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+    }
+    mutating func space() throws {
+      while let byte = try peek(), [9, 10, 13, 32].contains(byte) { _ = try take() }
+    }
+    mutating func row() throws -> Row {
+      guard length > 0 else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+      try space(); try require(123); try space()
+      var key: String?, session: BackendSessionMeta?
+      var jobRead = false, failedRead = false
+      if try peek() != 125 {
+        while true {
+          // Root property names are compared with a bounded prefix. The full string is still
+          // validated; an unknown long property name is not a reason to trim any session value.
+          let name = try string(key: true)
+          try space(); try require(58); try space()
+          let wanted = name == "key" || name == "session" || name == "job" || name == "failed"
+          if wanted { captured = Data() }
+          if name == "result", let byte = try peek(), byte != 34, byte != 110 {
+            throw BackendArrivalAppChats.Failure.incompleteInventory
+          }
+          try value()
+          if let bytes = captured {
+            captured = nil
+            if name == "key" {
+              guard key == nil else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+              key = try JSONDecoder().decode(String.self, from: bytes)
+            } else if name == "session" {
+              guard session == nil else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+              session = try JSONDecoder().decode(BackendSessionMeta.self, from: bytes)
+            } else if name == "job" {
+              guard !jobRead else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+              _ = try JSONDecoder().decode(BackendTeamChatJob.self, from: bytes)
+              jobRead = true
+            } else {
+              guard !failedRead else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+              _ = try JSONDecoder().decode(Bool.self, from: bytes)
+              failedRead = true
+            }
+          }
+          try space()
+          if try peek() == 125 { break }
+          try require(44); try space()
+        }
+      }
+      try require(125); try space()
+      guard try peek() == nil, jobRead, failedRead, let key, !key.isEmpty, let session, !session.id.isEmpty else {
+        throw BackendArrivalAppChats.Failure.incompleteInventory
+      }
+      return Row(key: key, session: session)
+    }
+    mutating func value() throws {
+      var stack: [State] = []
+      try atom(stack: &stack)
+      while let state = stack.last {
+        try space()
+        switch state {
+        case .arrayFirst:
+          if try peek() == 93 { _ = try take(); stack.removeLast() }
+          else { stack[stack.count - 1] = .arrayEnd; try atom(stack: &stack) }
+        case .arrayValue:
+          stack[stack.count - 1] = .arrayEnd; try atom(stack: &stack)
+        case .arrayEnd:
+          if try peek() == 93 { _ = try take(); stack.removeLast() }
+          else { try require(44); stack[stack.count - 1] = .arrayValue }
+        case .objectFirst:
+          if try peek() == 125 { _ = try take(); stack.removeLast() }
+          else { _ = try string(); stack[stack.count - 1] = .colon }
+        case .objectKey:
+          _ = try string(); stack[stack.count - 1] = .colon
+        case .colon:
+          try require(58); stack[stack.count - 1] = .objectValue
+        case .objectValue:
+          stack[stack.count - 1] = .objectEnd; try atom(stack: &stack)
+        case .objectEnd:
+          if try peek() == 125 { _ = try take(); stack.removeLast() }
+          else { try require(44); stack[stack.count - 1] = .objectKey }
+        }
+      }
+    }
+    mutating func atom(stack: inout [State]) throws {
+      guard let byte = try peek() else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+      switch byte {
+      case 123: _ = try take(); stack.append(.objectFirst)
+      case 91: _ = try take(); stack.append(.arrayFirst)
+      case 34: _ = try string()
+      case 116: for byte in [UInt8(116), 114, 117, 101] { try require(byte) }
+      case 102: for byte in [UInt8(102), 97, 108, 115, 101] { try require(byte) }
+      case 110: for byte in [UInt8(110), 117, 108, 108] { try require(byte) }
+      case 45, 48...57: try number()
+      default: throw BackendArrivalAppChats.Failure.incompleteInventory
+      }
+    }
+    mutating func digits() throws {
+      guard let byte = try peek(), (48...57).contains(byte) else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+      repeat { _ = try take() } while try peek().map({ (48...57).contains($0) }) == true
+    }
+    mutating func number() throws {
+      if try peek() == 45 { _ = try take() }
+      if try peek() == 48 { _ = try take() } else { try digits() }
+      if try peek() == 46 { _ = try take(); try digits() }
+      if let byte = try peek(), byte == 101 || byte == 69 {
+        _ = try take()
+        if let sign = try peek(), sign == 43 || sign == 45 { _ = try take() }
+        try digits()
+      }
+    }
+    mutating func hex() throws -> UInt16 {
+      var value: UInt16 = 0
+      for _ in 0..<4 {
+        let byte = try take(), digit: UInt16
+        switch byte {
+        case 48...57: digit = UInt16(byte - 48)
+        case 65...70: digit = UInt16(byte - 55)
+        case 97...102: digit = UInt16(byte - 87)
+        default: throw BackendArrivalAppChats.Failure.incompleteInventory
+        }
+        value = value * 16 + digit
+      }
+      return value
+    }
+    mutating func string(key: Bool = false) throws -> String? {
+      try require(34)
+      var prefix = Data(), tooLong = false
+      func append(_ byte: UInt8) {
+        guard key else { return }
+        if prefix.count < 64 { prefix.append(byte) } else { tooLong = true }
+      }
+      while true {
+        let byte = try take()
+        if byte == 34 { break }
+        guard byte >= 32 else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+        if byte == 92 {
+          let escaped = try take()
+          switch escaped {
+          case 34, 92, 47: append(escaped)
+          case 98: append(8)
+          case 102: append(12)
+          case 110: append(10)
+          case 114: append(13)
+          case 116: append(9)
+          case 117:
+            let high = try hex()
+            var scalar = UInt32(high)
+            if (0xD800...0xDBFF).contains(high) {
+              try require(92); try require(117)
+              let low = try hex()
+              guard (0xDC00...0xDFFF).contains(low) else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+              scalar = 0x10000 + (UInt32(high) - 0xD800) * 1024 + UInt32(low) - 0xDC00
+            }
+            guard !(0xDC00...0xDFFF).contains(high), let decoded = UnicodeScalar(scalar) else {
+              throw BackendArrivalAppChats.Failure.incompleteInventory
+            }
+            for byte in String(decoded).utf8 { append(byte) }
+          default: throw BackendArrivalAppChats.Failure.incompleteInventory
+          }
+        } else if byte < 128 { append(byte) }
+        else {
+          let count: Int, second: ClosedRange<UInt8>
+          switch byte {
+          case 0xC2...0xDF: count = 1; second = 0x80...0xBF
+          case 0xE0: count = 2; second = 0xA0...0xBF
+          case 0xE1...0xEC, 0xEE...0xEF: count = 2; second = 0x80...0xBF
+          case 0xED: count = 2; second = 0x80...0x9F
+          case 0xF0: count = 3; second = 0x90...0xBF
+          case 0xF1...0xF3: count = 3; second = 0x80...0xBF
+          case 0xF4: count = 3; second = 0x80...0x8F
+          default: throw BackendArrivalAppChats.Failure.incompleteInventory
+          }
+          append(byte)
+          for index in 0..<count {
+            let next = try take()
+            guard (index == 0 ? second : 0x80...0xBF).contains(next) else { throw BackendArrivalAppChats.Failure.incompleteInventory }
+            append(next)
+          }
+        }
+      }
+      return key && !tooLong ? String(data: prefix, encoding: .utf8) : nil
+    }
+  }
 }

@@ -195,10 +195,73 @@ public enum CloudBackupGit {
       return entry
     }
   }
-  private static func sanitizedRemote(_ raw: String) -> String? {
-    guard var url = URLComponents(string: raw), ["https", "http", "ssh"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
-    url.user = nil; url.password = nil; url.query = nil; url.fragment = nil; url.path = ""
-    return url.string
+  static func sanitizedRemote(_ raw: String) -> String? {
+    try? CloudArrivalRepository.sanitizeRemote(raw).url
+  }
+
+  /// V2 writes subprocess output directly to a checked scratch file. Legacy callers keep their bounds.
+  static func stream(_ root: URL, _ arguments: [String], input: Data = Data(), inputFile: URL? = nil, output: URL, control: URL) async throws {
+    let running = StreamingProcess()
+    let task = Task.detached(priority: .utility) {
+      try Task.checkCancellation()
+      let source = try CloudBackupDirectory(path: root.path)
+      let folder = try CloudBackupDirectory(path: output.deletingLastPathComponent().path)
+      let controlFolder = try CloudBackupDirectory(path: control.path)
+      guard try !folder.isWithin(source), try !controlFolder.isWithin(source) else { throw CloudBackupError.unsafePath }
+      let name = output.lastPathComponent
+      _ = try CloudBackupPaths.components(name)
+      let fd = openat(folder.fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+      guard fd >= 0 else { throw CloudBackupError.alreadyExists }
+      defer { close(fd) }
+      let inputName = UUID().uuidString + ".in"
+      let inputFD: Int32
+      if let inputFile {
+        let inputParent = try CloudBackupDirectory(path: inputFile.deletingLastPathComponent().path)
+        inputFD = try inputParent.file(inputFile.lastPathComponent)
+      } else {
+        try controlFolder.writeNew(inputName, bytes: input)
+        inputFD = try controlFolder.file(inputName)
+      }
+      defer { close(inputFD); if inputFile == nil { unlinkat(controlFolder.fd, inputName, 0) } }
+      let process = running.process
+      process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+      process.currentDirectoryURL = root
+      process.arguments = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false", "-c", "pack.threads=1", "-c", "pack.window=0", "-c", "protocol.allow=never"] + arguments
+      process.environment = ["HOME": control.path, "PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0",
+        "GIT_GRAFT_FILE": "/dev/null", "GIT_SHALLOW_FILE": "/dev/null"]
+      process.standardInput = FileHandle(fileDescriptor: inputFD, closeOnDealloc: false)
+      process.standardOutput = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+      process.standardError = FileHandle.nullDevice
+      try running.start()
+      process.waitUntilExit()
+      try running.checkCancellation()
+      guard process.terminationStatus == 0, fsync(fd) == 0 else { throw CloudBackupError.incomplete }
+    }
+    try await withTaskCancellationHandler { try await task.value } onCancel: { running.cancel(); task.cancel() }
+  }
+
+  // This lock covers only start/cancel; only this job's child process can be terminated.
+  private final class StreamingProcess: @unchecked Sendable {
+    let process = Process()
+    private let lock = NSLock()
+    private var cancelled = false
+    func start() throws {
+      lock.lock(); defer { lock.unlock() }
+      guard !cancelled else { throw CancellationError() }
+      try process.run()
+    }
+    func cancel() {
+      lock.lock(); defer { lock.unlock() }
+      cancelled = true
+      if process.isRunning { process.terminate() }
+    }
+    func checkCancellation() throws {
+      lock.lock(); defer { lock.unlock() }
+      if cancelled { throw CancellationError() }
+    }
   }
   private static func read(_ directory: CloudBackupDirectory, _ name: String, maximum: Int) throws -> Data {
     let fd = try directory.file(name); defer { close(fd) }

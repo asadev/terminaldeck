@@ -17,13 +17,43 @@ public struct DeckMemoryFlowState: Sendable, Equatable, Codable {
         public var family: String?
         /// Gemini rewrites its record in place: the last message id already in the diary.
         public var lastMessageID: String?
-        public init(path: String, offset: Int64 = 0, inode: UInt64 = 0, family: String? = nil, lastMessageID: String? = nil) {
+        /// 15 Dec: the file's size and last change (nanoseconds since 1970) when it was last read. The same file with
+        /// the same size and change time has nothing new: it is not read again.
+        public var size: Int64?
+        public var modified: Int64?
+        public init(path: String, offset: Int64 = 0, inode: UInt64 = 0, family: String? = nil, lastMessageID: String? = nil,
+                    size: Int64? = nil, modified: Int64? = nil) {
             self.path = path; self.offset = offset; self.inode = inode; self.family = family; self.lastMessageID = lastMessageID
+            self.size = size; self.modified = modified
         }
     }
     public var version = 1
     /// By the app's session id.
     public var records: [String: Record] = [:]
+    /// 15 Dec: how far a record FILE was read by sessions that are gone, by its path. Every session the app opens again
+    /// (after a restart, a cold boot, a swap) has a new id on the same conversation file; it continues from here.
+    public var files: [String: Record]?
+    public static let maximumFiles = 200
+
+    /// Where a session that has no position of its own in this file starts: the furthest any session got in it.
+    /// The diary already holds every line before that point (one row per source line), and lines older than the
+    /// new session are dropped anyway, so starting there captures exactly what reading it all again would.
+    public func shared(_ path: String) -> Record? {
+        var best = files?[path]
+        for record in records.values where record.path == path && record.offset >= (best?.offset ?? -1) { best = record }
+        return best
+    }
+    /// A session is gone: its position stays known for the file.
+    public mutating func forget(session: String) -> Bool {
+        guard let gone = records.removeValue(forKey: session) else { return false }
+        var map = files ?? [:]
+        if gone.offset >= (map[gone.path]?.offset ?? -1) { map[gone.path] = gone }
+        if map.count > Self.maximumFiles {
+            for entry in map.sorted(by: { ($0.value.modified ?? 0) < ($1.value.modified ?? 0) }).prefix(map.count - Self.maximumFiles) { map[entry.key] = nil }
+        }
+        files = map
+        return true
+    }
     /// Hoot: conversation id → the last event already in the diary.
     public var hoot: [String: Int] = [:]
     public var jobs: [DeckMemoryFlowJob] = []

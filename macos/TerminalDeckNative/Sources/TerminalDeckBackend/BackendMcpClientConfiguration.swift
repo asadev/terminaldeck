@@ -191,7 +191,10 @@ public struct BackendMcpClientConfiguration: Sendable {
             }
             let replacement = try root.setting("mcpServers", definitions.setting(name, definition.raw)).encodedJSON(pretty: true)
             guard replacement.count <= Self.maximumConfigBytes else { throw CloudFailure.invalidRequest }
-            guard try BackendCloudSecretsProjectFile.replace(path, expected: before, with: replacement, beforeReplace: beforeReplace) else { continue }
+            guard try BackendCloudSecretsProjectFile.replace(path, expected: before, with: replacement, beforeReplace: {
+                try requireWriter()
+                try beforeReplace()
+            }) else { continue }
             guard try CloudSecretsCanonical.encode(CloudValue(cloudDefinitions(scope: "project", project: project)[name])) == CloudSecretsCanonical.encode(definition) else { continue }
             return .applied
         }

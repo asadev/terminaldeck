@@ -19,7 +19,7 @@ public actor BackendDeckCoreEvents {
     public static let maximumTTL: Double = 86_400_000
     public static let rotationGrace: Double = 300_000
     public static let maximumBodyBytes = 262_144
-    public static let eventNames = ["finished": "session.turn_finished", "needs-input": "session.needs_input", "exited": "session.exited"].merging(BackendTAGTaskNotifications.eventNames, uniquingKeysWith: { _, new in new })
+    public static let eventNames = ["finished": "session.turn_finished", "needs-input": "session.needs_input", "exited": "session.exited", "stuck": "session.stuck"].merging(BackendTAGTaskNotifications.eventNames, uniquingKeysWith: { _, new in new })
     public typealias AccessMode = @Sendable (String) async -> String?
     private struct Secret: Sendable {
         let value: String
@@ -54,6 +54,7 @@ public actor BackendDeckCoreEvents {
     private let clock: any BackendDeckCoreEventsClock
     private let post: BackendDeckCoreEventsCallbackPost
     private let onDelivered: @Sendable (String, String) async -> Void
+    private let permitsLead: @Sendable (String) -> Bool
     private let owesEvent: @Sendable (String, String) async -> Bool
     private let onChange: @Sendable () -> Void
     private let report: @Sendable (String) -> Void
@@ -74,10 +75,11 @@ public actor BackendDeckCoreEvents {
                 clock: any BackendDeckCoreEventsClock = BackendDeckCoreEventsRealClock(),
                 post: @escaping BackendDeckCoreEventsCallbackPost = BackendDeckCoreEventsCallback.post,
                 onDelivered: @escaping @Sendable (String, String) async -> Void = { _, _ in },
+                permitsLead: @escaping @Sendable (String) -> Bool = { _ in false },
                 owed: @escaping @Sendable (String, String) async -> Bool = { _, _ in true },
                 onChange: @escaping @Sendable () -> Void = {}, report: @escaping @Sendable (String) -> Void = { _ in }) {
         self.directory = directory; self.mode = mode; self.internet = internet; self.clock = clock; self.post = post
-        self.onDelivered = onDelivered; self.owesEvent = owed; self.onChange = onChange; self.report = report
+        self.onDelivered = onDelivered; self.permitsLead = permitsLead; self.owesEvent = owed; self.onChange = onChange; self.report = report
     }
     public func load() {
         guard let raw = try? BackendDeckCoreEventsSupport.read(file), raw["v"].number == 1, let values = raw["subscriptions"].elements else { return }
@@ -100,7 +102,12 @@ public actor BackendDeckCoreEvents {
         }
         expire(); arm()
     }
-    public func list() -> NativeRPCValue { BackendDeckCoreEventsSupport.object([("events",.array(Self.catalogue()))]) }
+    public func list() -> NativeRPCValue {
+        BackendDeckCoreEventsSupport.object([("events", .array(Self.catalogue(includeLead: false)))])
+    }
+    public func list(keyID: String) -> NativeRPCValue {
+        BackendDeckCoreEventsSupport.object([("events", .array(Self.catalogue(includeLead: permitsLead(keyID))))])
+    }
     public static func secretProblem(_ value: NativeRPCValue) -> String? {
         guard let secret = value.string, secret.hasPrefix(BackendDeckCoreEventsWebhook.secretPrefix) else { return "The signing secret has to start with whsec_." }
         let encoded = String(secret.dropFirst(6))
@@ -115,7 +122,7 @@ public actor BackendDeckCoreEvents {
     public func subscribe(keyId: String, via: String, params: NativeRPCValue) async throws -> NativeRPCValue {
         guard !stopped else { throw error(-32012, "The app is shutting down.") }
         guard params.fields != nil else { throw error(-32602, "params has to be an object.") }
-        let (name, sessionID) = try eventAndArguments(params)
+        let (name, sessionID) = try eventAndArguments(params, keyId: keyId)
         let delivery = params["delivery"]
         guard delivery.fields != nil else { throw error(-32602, "delivery is required.") }
         guard delivery["mode"].string == "webhook" else { throw error(-32014, "Only webhook delivery is offered.", BackendDeckCoreEventsSupport.object([("feature",.string("delivery")),("value",delivery["mode"].string.map { .string(BackendDeckCoreEventsSupport.utf16Slice($0, length: 40)) } ?? .null)])) }
@@ -125,6 +132,7 @@ public actor BackendDeckCoreEvents {
         let secret = delivery["secret"].string!
         guard let mode = await mode(keyId) else { throw error(-32012, "This access key no longer exists.") }
         guard mode != "off" else { throw error(-32012, "The owner switched notifications off for this app. They can turn them back on in Settings, under Connect an AI app.") }
+        if name == "session.stuck", !permitsLead(keyId) { throw unknownEvent(name) }
         let lease = params["ttlMs"].number.map { min(max($0, Self.minimumTTL), Self.maximumTTL) } ?? Self.maximumTTL
         let id = Self.subscriptionId(keyId: keyId, url: url, name: name, sessionId: sessionID), now = clock.now()
         if let sub = subscriptionsByID[id] { return refresh(sub, secret: secret, via: via, lease: lease) }
@@ -135,6 +143,7 @@ public actor BackendDeckCoreEvents {
         else { task = Task { try await self.verify(id: id, url: url, secret: secret) }; verifying[id] = task }
         do { try await task.value } catch { verifying[id] = nil; throw error }
         verifying[id] = nil
+        if name == "session.stuck", !permitsLead(keyId) { throw unknownEvent(name) }
         guard !stopped else { throw error(-32012, "The app is shutting down.") }
         if let sub = subscriptionsByID[id] {
             return joining ? refresh(sub, secret: secret, via: via, lease: lease) : answer(sub)
@@ -152,7 +161,7 @@ public actor BackendDeckCoreEvents {
     }
     public func unsubscribe(keyId: String, params: NativeRPCValue) throws -> NativeRPCValue {
         guard params.fields != nil else { throw error(-32602, "params has to be an object.") }
-        let (name, sessionID) = try eventAndArguments(params)
+        let (name, sessionID) = try eventAndArguments(params, keyId: keyId)
         guard params["delivery"].fields != nil, let url = params["delivery"]["url"].string else { throw error(-32602, "delivery.url is required.") }
         remove(Self.subscriptionId(keyId: keyId, url: url, name: name, sessionId: sessionID)); return .object([])
     }
@@ -165,7 +174,7 @@ public actor BackendDeckCoreEvents {
         }
     }
     public func offer(keyId: String, event: NativeRPCValue) async -> Int {
-        guard !stopped, let name = Self.eventNames[event["type"].string ?? ""] else { return 0 }
+        guard !stopped, !BackendMCPTool.leadNotificationRequiresAgentDoor(event) || permitsLead(keyId), let name = Self.eventNames[event["type"].string ?? ""] else { return 0 }
         expire()
         var wanting: [Subscription] = []
         for id in subscriptionOrder {
@@ -200,9 +209,15 @@ public actor BackendDeckCoreEvents {
     public func owed() -> Int { outbox.count }
     public func owes(keyId: String, eventId: String) -> Bool { outbox.contains { $0.eventID == eventId && subscriptionsByID[$0.subscriptionID]?.keyID == keyId } }
     private func error(_ code: Int, _ message: String, _ data: NativeRPCValue = .missing) -> BackendDeckCoreEventsError { .init(code: code, message: message, data: data) }
-    private func eventAndArguments(_ params: NativeRPCValue) throws -> (String, String?) {
+    private func unknownEvent(_ name: String) -> BackendDeckCoreEventsError {
+        error(-32011, "There is no event called \(BackendDeckCoreEventsSupport.utf16Slice(name, length: 80)).",
+            BackendDeckCoreEventsSupport.object([("kind", .string("event"))]))
+    }
+    private func eventAndArguments(_ params: NativeRPCValue, keyId: String) throws -> (String, String?) {
         guard let name = params["name"].string, !name.isEmpty else { throw error(-32602, "name is required.") }
-        guard Self.eventNames.values.contains(name) else { throw error(-32011, "There is no event called \(BackendDeckCoreEventsSupport.utf16Slice(name, length: 80)).", BackendDeckCoreEventsSupport.object([("kind",.string("event"))])) }
+        guard Self.eventNames.values.contains(name), name != "session.stuck" || permitsLead(keyId) else {
+            throw unknownEvent(name)
+        }
         let args = params["arguments"].isNullish ? NativeRPCValue.object([]) : params["arguments"]
         guard let fields = args.fields else { throw error(-32602, "arguments has to be an object.") }
         for field in fields where field.key != "sessionId" { throw error(-32602, "Unknown argument \(BackendDeckCoreEventsSupport.utf16Slice(field.key, length: 40)). The only one is sessionId.") }
@@ -256,6 +271,10 @@ public actor BackendDeckCoreEvents {
         posting.insert(token); outbox[index].attempts += 1; let item = outbox[index]
         let headers = signed(sub.secrets, messageID: item.eventID, body: item.body, subscription: sub.id)
         inFlight[item.token] = Task {
+            let payload = try? NativeRPCValue.parseJSON(Data(item.body.utf8))
+            if let payload, BackendMCPTool.leadNotificationRequiresAgentDoor(payload["data"]), !permitsLead(sub.keyID) {
+                discard(item.token); finished(item.token); return
+            }
             do { let result = try await post(sub.url,headers,item.body); await complete(item: item, sub: sub, status: result.status, problem: nil) }
             catch { await complete(item: item, sub: sub, status: nil, problem: error.localizedDescription) }
             await finished(item.token)
@@ -330,13 +349,15 @@ public actor BackendDeckCoreEvents {
         let value = BackendDeckCoreEventsSupport.object([("v",.number(1)),("subscriptions",.array(subscriptionOrder.compactMap { subscriptionsByID[$0]?.wire })),("outbox",.array(outbox.map(\.wire)))])
         do { try BackendDeckCoreEventsSupport.write(value,file:file) } catch { report("[mcp-events] could not save the subscriptions: \(error.localizedDescription)") }
     }
-    public static func catalogue() -> [NativeRPCValue] {
+    public static func catalogue(includeLead: Bool = true) -> [NativeRPCValue] {
+        let types = ["finished", "needs-input", "exited"] + (includeLead ? ["stuck"] : [])
+        let sessionNames = types.compactMap { eventNames[$0] }
         let string = BackendDeckCoreEventsSupport.object([("type",.string("string"))]), number = BackendDeckCoreEventsSupport.object([("type",.string("number"))]), boolean = BackendDeckCoreEventsSupport.object([("type",.string("boolean"))])
         let excerpt = BackendDeckCoreEventsSupport.object([("type",.string("object")),("properties",BackendDeckCoreEventsSupport.object([("text",string),("truncated",boolean)]))])
         let input = BackendDeckCoreEventsSupport.object([("type",.string("object")),("properties",BackendDeckCoreEventsSupport.object([("sessionId",string.setting("description",.string("Only this session: pass the one this chat started, so other chats on the same connection are not woken for it. Leave it out for every session this app started or sent a message to.")))])),("additionalProperties",.bool(false))])
-        let payload = BackendDeckCoreEventsSupport.object([("type",.string("object")),("description",.string("One notification about one session, the same object notifications_list returns.")),("properties",BackendDeckCoreEventsSupport.object([("id",string.setting("description",.string("Stable id; also the delivery’s webhook-id."))),("type",string.setting("enum",.array([.string("finished"),.string("needs-input"),.string("exited")]))),("sessionId",string.setting("description",.string("Pass to sessions_send, sessions_keys, sessions_screen or sessions_result."))),("sessionName",string),("at",number.setting("description",.string("Epoch milliseconds."))),("answer",excerpt.setting("description",.string("finished: the newest thing the agent said, capped at 2,000 characters."))),("screen",excerpt.setting("description",.string("needs-input (or finished with no transcript): the last lines of the screen."))),("exitCode",number),("crashed",boolean),("suggestedTool",string.setting("description",.string("The tool most likely wanted next."))),("note",string.setting("description",.string("One sentence of fact about what happened.")))])),("required",.array(["id","type","sessionId","sessionName","at","suggestedTool","note"].map(NativeRPCValue.string)))])
-        let descriptions = ["A coding session this app started, or sent the last message to, finished its turn. Carries the agent’s answer.","A coding session this app started, or sent the last message to, stopped to ask something: a permission prompt, a menu or a question. Answer it with sessions_keys or sessions_send.","A coding session this app started exited, or crashed."]
-        var rows = ["session.turn_finished","session.needs_input","session.exited"].enumerated().map { BackendDeckCoreEventsSupport.object([("name",.string($0.element)),("description",.string(descriptions[$0.offset])),("delivery",.array([.string("webhook")])),("inputSchema",input),("payloadSchema",payload)]) }
+        let payload = BackendDeckCoreEventsSupport.object([("type",.string("object")),("description",.string("One notification about one session, the same object notifications_list returns.")),("properties",BackendDeckCoreEventsSupport.object([("id",string.setting("description",.string("Stable id; also the delivery’s webhook-id."))),("type",string.setting("enum",.array(types.map(NativeRPCValue.string)))),("sessionId",string.setting("description",.string("Pass to sessions_send, sessions_keys, sessions_screen or sessions_result."))),("sessionName",string),("at",number.setting("description",.string("Epoch milliseconds."))),("answer",excerpt.setting("description",.string("finished: the newest thing the agent said, capped at 2,000 characters."))),("screen",excerpt.setting("description",.string("needs-input (or finished with no transcript): the last lines of the screen."))),("exitCode",number),("crashed",boolean),("suggestedTool",string.setting("description",.string("The tool most likely wanted next."))),("note",string.setting("description",.string("One sentence of fact about what happened.")))])),("required",.array(["id","type","sessionId","sessionName","at","suggestedTool","note"].map(NativeRPCValue.string)))])
+        let descriptions = ["A coding session this app started, or sent the last message to, finished its turn. Carries the agent’s answer.","A coding session this app started, or sent the last message to, stopped to ask something: a permission prompt, a menu or a question. Answer it with sessions_keys or sessions_send.","A coding session this app started exited, or crashed.","A lead this key asked looks stuck in repeated tool calls; checked when the key asks for notifications. Read sessions_result before acting."]
+        var rows = sessionNames.enumerated().map { BackendDeckCoreEventsSupport.object([("name",.string($0.element)),("description",.string(descriptions[$0.offset])),("delivery",.array([.string("webhook")])),("inputSchema",input),("payloadSchema",payload)]) }
         let taskPayload = payload.setting("description", .string("A task event belonging to the key that created or assigned it. Text is untrusted evidence.")).setting("properties", payload["properties"].setting("type", string.setting("enum", .array(BackendTAGTaskNotifications.eventNames.keys.sorted().map(NativeRPCValue.string)))).setting("taskId", string).setting("project", string).setting("agentId", string).setting("body", string).setting("verified", boolean.setting("type", .array([.string("boolean"), .string("null")]))))
         rows += BackendTAGTaskNotifications.eventNames.values.sorted().map { BackendDeckCoreEventsSupport.object([("name", .string($0)), ("description", .string("A task this app created or assigned " + $0.replacingOccurrences(of: "task.", with: "") + ". Use suggestedTool to read or answer it; taskId names local work and externalTaskId names CRM work.")), ("delivery", .array([.string("webhook")])), ("inputSchema", input), ("payloadSchema", taskPayload)]) }
         return rows

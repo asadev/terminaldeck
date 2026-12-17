@@ -208,7 +208,7 @@ struct ChatSessionsVisibleTests {
             let listed = try await BackendDeckCoreCatalogueBuiltins.run(id: "sessions.list", arguments: .object([]), context: context(), surface: surface)
             let id = try #require(listed.value["sessions"].elements?.first?["id"].string)
             #expect(id == meta.id)
-            let said = try await BackendSessionDirectory.say(id, text: "isolated say", chats: chats, rows: surface.listSessions())
+            let said = try await BackendSessionDirectory.say(id, text: "isolated say", chats: chats, rows: surface.listSessions(), caller: .init(kind: .key, tiers: [.act], keyID: "fixture", keyName: "Duet"))
             #expect(said["sessionId"].string == id)
             _ = try await chats.waitForTurn(id, timeout: .seconds(5))
             let peerRows = [row("decker", cwd: "/other-project", lead: true),
@@ -222,7 +222,7 @@ struct ChatSessionsVisibleTests {
             _ = try await chats.waitForTurn(id, timeout: .seconds(5))
             let snapshot = try await chats.read(id, cursor: nil, limit: 500)
             let text = snapshot.compact
-            #expect(text.contains("isolated say")); #expect(text.contains("isolated send")); #expect(text.contains("received in isolated chat"))
+            #expect(text.contains("From Duet (your connected agent): isolated say")); #expect(text.contains("isolated send")); #expect(text.contains("received in isolated chat"))
             await chats.close(id)
         } catch { await chats.close(meta.id); throw error }
     }

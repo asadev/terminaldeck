@@ -138,6 +138,45 @@ enum NativeCloudApplication {
             // the memory feed, and memory starts from its old position once a row is switched on.
             let domains = NativeCloudBrainRegistration.brainDomains
             let running = NativeCloudBrainRegistration.Running()
+            let arrivalOwners = secrets.map { secrets in
+                NativeArrivalLive(directory: dataRoot.appendingPathComponent("cloud/" + subjectHash + "/arrival", isDirectory: true),
+                    brain: { try await keys.key(epoch: $0) },
+                    secrets: { secrets.keyStore(subject, registration.deviceId) },
+                    approved: {
+                        let list = try await transport.devices()
+                        guard let own = list.devices.first(where: { $0.deviceId == registration.deviceId }),
+                              own.status == .active, own.signPublicJwk == registration.signPublicJwk,
+                              own.wrapPublicJwk == registration.wrapPublicJwk else { throw ArrivalFailure.identityMismatch }
+                        return own.secretsApproved
+                    },
+                    records: { [weak running] kind, epoch in
+                        guard let running else { throw CancellationError() }
+                        return try await running.arrivalRecordSources(kind: kind, keyEpoch: epoch)
+                    },
+                    disposition: { [weak running] entry in
+                        guard let running else { throw CancellationError() }
+                        return try await running.arrivalDisposition(entry)
+                    }, attachments: { shared in
+                        let owners = await MainActor.run { NativeArrivalWave.liveOwners?() }
+                        let wave = NativeArrivalWaveContext(shared: shared, identity: identity, configuration: configuration,
+                            dataRoot: dataRoot, recordOwners: records, secretOwners: secrets, owners: owners)
+                        if let production = owners?.production {
+                            try await running.arrivalWaitForSetup()
+                            try await production.arrivalActivateSources(wave, running: running)
+                        }
+                        try await NativeArrivalWave.attach(wave)
+                    })
+            }
+            let arrival = try NativeCloudApplication.arrival(configuration: configuration, identity: identity,
+                session: session, registration: registration, live: arrivalOwners)
+            let arrivalTransport = await arrival.composition.transport
+            await transport.arrivalBindCapabilityAnswer { [weak arrivalTransport] answer in
+                guard let arrivalTransport else { return }
+                _ = try? await arrivalTransport.arrivalUseCapabilityAnswer(answer)
+            }
+            if let launch = await MainActor.run(body: { NativeArrivalWave.liveLaunch?() }) {
+                try await arrival.bindLaunch(launch)
+            }
             // 13 Nov blocker: every sync failure writes one plain line to engine.log (never a token, key or content).
             CloudSyncDiagnostics.shared.setSink { line in Task { @MainActor in NativeCloudAccount.log(line) } }
             // Saved passwords (lean scope item 3). Both stay empty unless `secrets` was handed in and its graph was built
@@ -150,6 +189,7 @@ enum NativeCloudApplication {
             secretsEvents.listenReach { event in
                 NativeReachAccount.event(event)
                 if event.type == "devices" { NativeCloudAccount.devicesEvent() }
+                Task { await arrival.event(event) }
             }
             let outbox = BackendCloudAccountOutboxFactory {
                 let current = try await identity.credentials()
@@ -170,10 +210,13 @@ enum NativeCloudApplication {
                 await engine.startEvents()
                 // Only integrator-proven rows register (none yet). Enabling runs in the one serialised place (M11), off the
                 // engine's construction; it asks the §10 memory question there, never at sign-in (N6).
+                try await MainActor.run {
+                    try running.accountBinding.withMutation { NativeCloudBrainRegistration.current = running }
+                }
                 await running.attach(.init(engine: engine, deviceId: registration.deviceId, subjectHash: subjectHash,
                                            dataRoot: dataRoot, displayName: session.user.displayName, records: records,
-                                           firstArrivalConfirmed: { await trust.hasDeviceTrustedByPress() }))
-                await MainActor.run { NativeCloudBrainRegistration.current = running }
+                                           firstArrivalConfirmed: { await trust.hasDeviceTrustedByPress() }, arrival: arrival,
+                                           content: content, code: .init(secrets: secretsParts, fetch: { ref, source in try await engine.sealedFile(ref, sourceId: source) })))
                 // Mac shelf (15 Nov): what is in his Cloud now, for his phones and the web when every Mac is off. Its own
                 // door on the transport (never sync's back-off); its small state beside this identity's sync store.
                 let shelfFile = dataRoot.appendingPathComponent("cloud/" + subjectHash + "/shelf.json")
@@ -225,20 +268,39 @@ enum NativeCloudApplication {
                     automatic: automatic)
                 // At start: finish a waiting acknowledgement, or join the sync core and send what changed. Off this path.
                 if let savedPasswords {
+                    let recovery = BackendCloudReleasedRecovery(identity: identity, subject: subject,
+                        device: registration, session: session, transport: arrivalTransport,
+                        local: try await savedPasswords.accountRecoveryKeyStore(), refresh: {
+                            _ = try await transport.capabilities()
+                            return try await arrivalTransport.capabilities()
+                        }, approved: {
+                            let list = try await transport.devices()
+                            let own = list.devices.filter { $0.deviceId == registration.deviceId }
+                            guard own.count == 1, let own = own.first, own.status == .active,
+                                own.signPublicJwk == registration.signPublicJwk,
+                                own.wrapPublicJwk == registration.wrapPublicJwk else { throw ArrivalFailure.identityMismatch }
+                            return own.secretsApproved
+                        })
+                    await savedPasswords.bindArrivalPolicy { strict, legacy in try await recovery.setStrictPolicy(strict, legacy: legacy) }
+                    await savedPasswords.bindAccountRecovery(prepare: { try await recovery.prepare() }, stop: { await recovery.stop() })
                     Task { await savedPasswords.catchUp() }
                     // The switch turned off later in this run seals them at once (nothing deleted anywhere).
                     await MainActor.run { NativeCloudSyncChoices.shared.sealSecrets = { await NativeCloudSecretsAssembly.seal(savedPasswords, sink: secretsEvents) } }
                 }
             } else { savedPasswords = nil }
             return .init(transport: transport, outbox: outbox, trust: trust, seal: {
-                if let savedPasswords { await NativeCloudSecretsAssembly.seal(savedPasswords, sink: secretsEvents) }
+                if let savedPasswords {
+                    await savedPasswords.bindArrivalPolicy(nil)
+                    await NativeCloudSecretsAssembly.seal(savedPasswords, sink: secretsEvents)
+                }
                 await running.stop()
                 await MainActor.run {
-                    if NativeCloudBrainRegistration.current === running { NativeCloudBrainRegistration.current = nil }
+                    guard NativeCloudBrainRegistration.current === running else { return }
+                    NativeCloudBrainRegistration.current = nil
                     NativeCloudShelf.shared.detach()
                     NativeCloudChats.shared.detach()
+                    BackendCloudChatsMachine.shared.set(nil)
                 }
-                BackendCloudChatsMachine.shared.set(nil)
                 await keys.discard()
             })
         }
@@ -264,6 +326,82 @@ enum NativeCloudApplication {
 }
 
 extension NativeCloudApplication {
+    /// Shared by production and isolated tests. Only HTTP leaves the app; existing identity supplies
+    /// the registered device proof. No app/build preference can enable a service that answered off.
+    nonisolated static func arrival(configuration: CloudAccountConfiguration, identity: BackendCloudAccountIdentity,
+        session: CloudAuthSession, registration: CloudDeviceRegistration,
+        http: (any ArrivalHTTPPort)? = nil, live: NativeArrivalLive? = nil) throws -> NativeArrivalCoordinator {
+        if isTestProcess, case .production = configuration.environment { throw CloudFailure.unsafeConfiguration }
+        let environment: CloudSyncEndpoint.Environment
+        switch configuration.environment { case .production: environment = .production; case .fixture: environment = .test }
+        guard let host = configuration.baseURL.host else { throw CloudFailure.unsafeConfiguration }
+        let endpoint = try CloudSyncEndpoint(base: configuration.baseURL, environment: environment, objectHosts: [host])
+        let subject = CloudSubject(issuer: configuration.issuer, sub: session.user.id)
+        let sessionId = try BackendArrivalComposition.sessionId(session)
+        let current: @Sendable () async throws -> Bool = {
+            let current = try await identity.credentials(), device = try await identity.deviceRegistration()
+            let currentSessionId = try BackendArrivalComposition.sessionId(current)
+            return current.user.id == session.user.id && device.deviceId == registration.deviceId
+                && currentSessionId == sessionId
+        }
+        let discoveryHTTP: NativeArrivalAccountDiscoveryHTTP?
+        let arrivalHTTP: any ArrivalHTTPPort
+        if let http {
+            discoveryHTTP = nil
+            arrivalHTTP = http
+        } else {
+            let discovery = try NativeArrivalAccountDiscoveryHTTP(base: configuration.baseURL,
+                subject: subject.sub, deviceId: registration.deviceId, auth: identity,
+                upstream: CloudArrivalURLSession(), current: current)
+            discoveryHTTP = discovery
+            arrivalHTTP = discovery
+        }
+        let transport = try CloudArrivalTransport(endpoint: endpoint, subject: subject, auth: identity,
+            transferProof: BackendArrivalComposition.TransferProof(identity: identity, subject: subject.sub, deviceId: registration.deviceId),
+            http: arrivalHTTP, discoverFromService: true, expectedDeviceId: registration.deviceId)
+        try discoveryHTTP?.bind { [weak transport] answer in
+            guard let transport else { throw CancellationError() }
+            return try await transport.arrivalUseCapabilityAnswer(answer)
+        }
+        let factory: BackendArrivalComposition.MakeEngine?
+        if let live {
+            factory = { capabilities, transport in
+                let unlock = BackendArrivalComposition.AccountUnlock(identity: identity, subject: subject,
+                    device: registration, sessionId: sessionId, capabilities: capabilities, transport: transport,
+                    brain: live.brain, local: live.secrets(), approved: live.approved)
+                let lifetime = try await identity.arrivalWriteLifetime(subject: subject.sub, sessionId: sessionId)
+                let records = BackendArrivalComposition.Records(resolve: live.records, current: current,
+                    keyEpoch: { try await unlock.brainEpoch() }, disposition: live.disposition,
+                    apply: { source, entry, origin in try await source.apply(entry, origin: origin, lifetime: lifetime) },
+                    writeLifetime: lifetime)
+                let engine = try BackendArrivalComposition.Engine(subject: subject.sub, directory: live.directory,
+                    transport: transport, unlock: unlock, records: records)
+                do {
+                    let attachmentContext = BackendArrivalComposition.AttachmentContext(subject: subject.sub, device: registration,
+                        directory: live.directory, capabilities: capabilities, transport: transport, engine: engine, lifetime: lifetime, current: current)
+                    try await engine.prepareArrivalContent(attachmentContext)
+                    try await live.attachments(attachmentContext)
+                    let catalog = BackendArrivalCatalogRunner(ports: .init(
+                        read: { try await transport.readIndex(scope: "account") },
+                        consume: { [weak engine] answer in
+                            guard let engine else { throw CancellationError() }
+                            return try await engine.receiveAccountCatalog(answer)
+                        }, current: current))
+                    try await engine.bindCatalogRunner(catalog)
+                    let publication = try await BackendArrivalCatalogRuntime.attach(attachmentContext, identity: identity)
+                    try await engine.bindPublicationRuntime(publication)
+                    let sourceBatch = try await BackendArrivalSourceRuntime.attach(attachmentContext, identity: identity)
+                    try await engine.bindSourceBatch(sourceBatch)
+                    try await NativeArrivalSourceEvents.attach(attachmentContext, batch: sourceBatch)
+                    try await engine.startAttachments()
+                    return engine
+                } catch { await engine.stop(); throw error }
+            }
+        } else { factory = nil }
+        let composition = BackendArrivalComposition(transport: transport, current: current, makeEngine: factory)
+        return NativeArrivalCoordinator(composition: composition)
+    }
+
     /// The per-identity folder name under `D/cloud`; the same value the account assembly uses.
     nonisolated static func subjectHash(issuer: String, userId: String) -> String { NativeCloudAccountHash.hash(issuer + "\n" + userId) }
 }
@@ -273,4 +411,83 @@ enum NativeCloudAccountHash {
         // Public composition values only; CryptoKit stays behind the existing core hashing helper.
         SHA256.hash(data: Data(string.utf8)).map { String(format: "%02x", $0) }.joined()
     }
+}
+
+
+/// Native discovery uses the common authenticated capability answer while preserving the old transport API.
+/// Only its discovery request is adapted; content/claim requests keep their exact wire and proof.
+final class NativeArrivalAccountDiscoveryHTTP: ArrivalHTTPPort, @unchecked Sendable {
+  typealias Consume = @Sendable (CloudValue) async throws -> ArrivalCapabilityState
+  private let lock = NSLock()
+  private var consume: Consume?
+  private let legacyDiscovery: URL
+  private let capabilityURL: URL
+  private let subject: String
+  private let deviceId: String
+  private let auth: any CloudAuthenticationPort
+  private let upstream: any ArrivalHTTPPort
+  private let current: @Sendable () async throws -> Bool
+
+  init(base: URL, subject: String, deviceId: String, auth: any CloudAuthenticationPort,
+    upstream: any ArrivalHTTPPort, current: @escaping @Sendable () async throws -> Bool) throws {
+    guard let old = URL(string: base.absoluteString + "/arrival/capabilities"),
+      let common = URL(string: base.absoluteString + "/capabilities"), base.query == nil, base.fragment == nil else {
+      throw CloudFailure.unsafeConfiguration
+    }
+    legacyDiscovery = old
+    capabilityURL = common
+    self.subject = subject
+    self.deviceId = deviceId
+    self.auth = auth
+    self.upstream = upstream
+    self.current = current
+  }
+  func bind(_ consumer: @escaping Consume) throws {
+    try lock.withLock {
+      guard consume == nil else { throw ArrivalFailure.unavailable }
+      consume = consumer
+    }
+  }
+  func send(_ request: URLRequest, maximumResponseBytes: Int) async throws -> ArrivalHTTPResponse {
+    guard request.url == legacyDiscovery else {
+      return try await upstream.send(request, maximumResponseBytes: maximumResponseBytes)
+    }
+    guard request.httpMethod == "GET", request.httpBody?.isEmpty != false,
+      let id = request.value(forHTTPHeaderField: "X-TD-Request"),
+      let time = request.value(forHTTPHeaderField: "X-TD-Time").flatMap(Int64.init),
+      let consume = lock.withLock({ self.consume }) else { throw ArrivalFailure.invalidWire }
+    try CloudArrivalWire.uuid(id)
+    guard try await current() else { throw CancellationError() }
+    let session = try await auth.credentials(), device = try await auth.deviceRegistration()
+    guard session.user.id == subject, session.expiresAt > time, device.deviceId == deviceId else {
+      throw ArrivalFailure.identityMismatch
+    }
+    // The path changed, so the old signature is never forwarded to the common route.
+    let proof = try await auth.signRequest(method: "GET", pathAndQuery: capabilityURL.path,
+      body: Data(), timestamp: time, requestId: id)
+    guard proof.deviceId == deviceId, proof.requestId == id, proof.time == time else { throw ArrivalFailure.identityMismatch }
+    var common = URLRequest(url: capabilityURL)
+    common.httpMethod = "GET"
+    common.setValue("Bearer " + session.accessToken, forHTTPHeaderField: "Authorization")
+    common.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+    for (name, value) in proof.headers { common.setValue(value, forHTTPHeaderField: name) }
+    try Task.checkCancellation()
+    guard try await current() else { throw CancellationError() }
+    let response = try await upstream.send(common, maximumResponseBytes: maximumResponseBytes)
+    try Task.checkCancellation()
+    guard try await current() else { throw CancellationError() }
+    guard response.status == 200 else { return response }
+    guard response.body.count <= maximumResponseBytes else { throw ArrivalFailure.invalidWire }
+    let answer = try CloudArrivalWire.decode(CloudValue.self, from: response.body)
+    let state = try await consume(answer)
+    guard try await current() else { throw CancellationError() }
+    switch state {
+    case .disabled, .legacy:
+      // This is local legacy API compatibility, not a second HTTP discovery or a fabricated inventory.
+      return .init(status: 404, body: Data())
+    case .available(let capabilities):
+      guard capabilities.requestId == id else { throw ArrivalFailure.invalidWire }
+      return .init(status: 200, body: try CloudArrivalWire.encode(capabilities))
+    }
+  }
 }

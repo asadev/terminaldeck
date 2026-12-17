@@ -539,7 +539,8 @@ struct NativeDeviceRow: View {
     /// The second line: the sign-out that is waiting or did not happen, a rename that did not happen, else the state.
     @ViewBuilder private func second(waiting: Bool, pending: Bool) -> some View {
         let problem = signOut.notes[row.id] ?? edits.problems[row.id]
-        Text(pending ? NativeDeviceSignOut.pendingWord(row) : problem ?? NativeDevicesSettings.secondLine(row, waiting: waiting))
+        let progress = waiting ? nil : NativeDevicePage.renameTarget(row).flatMap { NativeArrivalWavePresentation.shared.profileProgress($0) }
+        Text(pending ? NativeDeviceSignOut.pendingWord(row) : problem ?? progress ?? NativeDevicesSettings.secondLine(row, waiting: waiting))
             .font(DeckSettingsLook.rowSecond)
             .foregroundStyle(!pending && (problem != nil || waiting) ? DeckTokens.warn : Color.secondary)
             .lineLimit(problem != nil && !pending ? 2 : 1).truncationMode(.tail)
@@ -770,6 +771,9 @@ struct NativeDevicePage: View {
                         if let renameProblem { DeckSettingsProblem(text: renameProblem) }
                     }
                     DeckSettingsRow("Kind", state: NativeDevicesSettings.kindWord(row))
+                    if let device = Self.renameTarget(row), let progress = NativeArrivalWavePresentation.shared.profileProgress(device) {
+                        DeckSettingsRow("Cloud", state: progress)
+                    }
                     if !row.isThisMac {
                         DeckSettingsRow("Seen", state: NativeDevicesSettings.state(row, waiting: false),
                                         stateColor: .secondary)

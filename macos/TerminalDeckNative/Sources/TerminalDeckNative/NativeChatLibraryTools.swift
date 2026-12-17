@@ -19,7 +19,7 @@ extension NativeCompositionProduction {
                 guard try await runtime.knownFolders(caller).contains(cwd) else { throw NativeRPCError(code: "access-denied", message: "Choose an open project folder.") }
                 let action = try args["do"].requireString("action")
                 guard ["list", "preview", "resume"].contains(action) else { throw NativeRPCError.invalidArguments("Choose list, preview or resume.") }
-                if action == "resume", resolved.caller.kind != .local { throw NativeRPCError(code: "not-granted", message: "Ask Hoot to resume this conversation, or use sessions_start with your existing launch limits.") }
+                if action == "resume", !resolved.caller.reachesLikeHoot { throw NativeRPCError(code: "not-granted", message: "Ask Hoot to resume this conversation, or use sessions_start with your existing launch limits.") }
                 try await gate.authorize(caller, action == "resume" ? .act : .read, "Browse or resume a past conversation", action == "resume")
                 let context = try await gate.authority.rpc(caller)
                 let rows = try await registry.invoke("insights:list", context: context, arguments: [.string(cwd)]).elements ?? []

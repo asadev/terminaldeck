@@ -11,6 +11,7 @@ struct TerminalDeckScenes: Scene {
         // Window menu can bring it back if it is closed while others stay open).
         Window("Terminal Deck", id: "main") {
             ContentView(model: model).devReloadable().background(NativeMainWindowLauncher())
+                .nativeWindowPresentation()
         }
         .defaultLaunchBehavior(.presented)
         .defaultSize(width: 1280, height: 820)
@@ -58,6 +59,7 @@ struct TerminalDeckScenes: Scene {
         // remembers them itself, so the system's restoration is off here.
         WindowGroup(for: ScreenRef.self) { $ref in
             ScreenWindow(ref: ref, model: model).devReloadable().background(NativeMainWindowLauncher())
+                .nativeWindowPresentation()
         }
         .defaultSize(width: 960, height: 680)
         .windowToolbarStyle(.unifiedCompact)

@@ -160,7 +160,8 @@ public enum BackendServersFilesTools {
             case "rename": return .object([.init("path", .string(try await files.rename(server, path: path, to: try a["name"].requireString("name", nonempty: true), caller: caller)))])
             case "delete": try await files.delete(server, path: path, caller: caller); return .object([.init("deleted", .string(path))])
             case "upload":
-                let local = try BackendDeckCoreArguments.sendableFile(try a["localPath"].requireString("localPath", nonempty: true))
+                let local = try a["localPath"].requireString("localPath", nonempty: true)
+                guard local.hasPrefix("/") else { throw NativeRPCError.invalidArguments("localPath must be absolute") }
                 return .object([.init("path", .string(try await files.upload(server, local: URL(fileURLWithPath: local), folder: path, caller: caller)))])
             default: throw NativeRPCError.invalidArguments("do must be rename, delete or upload")
             }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import TerminalDeckNativeCore
 
 /// "Switch to this Mac", step 2 of sessions in the Cloud, the Mac part (owner, 15 Nov 2026: "Every session with the
@@ -157,9 +158,59 @@ public enum BackendCloudSessionMoveWire {
         let failure = try? JSONDecoder().decode(Failure.self, from: answered.data)
         return .refused(code: failure?.code ?? failure?.error?.code)
     }
+    /// An offset past the end returns stream metadata without fetching the conversation.
+    private static func streamHead(_ send: BackendCloudChatsUploader.Send, ref: String, stream: String) async -> (length: Int64, gen: Int?)? {
+        let maxCloudOffset: Int64 = 9_007_199_254_740_991
+        guard let encoded = query(ref),
+              let answer = try? await send("GET", "/chats/raw?session=\(encoded)&stream=\(stream)&from=\(maxCloudOffset)", Data()) else { return nil }
+        if answer.status == 404 { return (0, nil) }
+        guard answer.status == 200, let raw = try? JSONDecoder().decode(Raw.self, from: answer.data) else { return nil }
+        return (raw.length ?? 0, raw.gen)
+    }
+
+    static func hasRawHistory(_ send: BackendCloudChatsUploader.Send, ref: String) async -> Bool? {
+        await streamHead(send, ref: ref, stream: "raw").map { $0.length > 0 }
+    }
+
+    /// Offline Gemini rewrites one JSON file, while the readable stream can already contain a newer turn.
+    static func geminiHistoryIsCurrent(_ send: BackendCloudChatsUploader.Send, ref: String, conversation: String) async -> Bool {
+        guard let readable = await streamHead(send, ref: ref, stream: "read"), readable.length > 0,
+              let readGen = readable.gen, let raw = await streamHead(send, ref: ref, stream: "raw"),
+              let rawGen = raw.gen, raw.length > 0, raw.length <= 512 * 1_048_576, let session = query(ref),
+              let answer = try? await send("GET", "/chats/raw?session=\(session)&stream=read&from=\(readable.length - 1)&gen=\(readGen)", Data()),
+              answer.status == 200, let tail = try? JSONDecoder().decode(Raw.self, from: answer.data),
+              tail.gen == readGen, tail.length == readable.length, let from = tail.from, from >= 0,
+              let bytes = unitBytes(tail), Int64(bytes.count) == readable.length - from,
+              bytes.last == 0x0a, let last = bytes.split(separator: 0x0a).last,
+              let wire = try? NativeRPCValue.parseJSON(Data(last)), let event = try? HootChatEvent(wire: wire),
+              event.conversationID == conversation, event.provider == .gemini else { return false }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("deck-history-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("raw")
+        guard let saved = await download(send, ref: ref, stream: "raw", gen: rawGen, into: file, maximum: raw.length),
+              saved.length == raw.length, let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              let parsed = BackendCloudChatsReadable.gemini(data), parsed.conversation.isEmpty || parsed.conversation == conversation else { return false }
+        let matches = parsed.messages.contains { message in
+            guard message.id == event.record.messageID,
+                  let line = BackendCloudChatsReadable.line(message, conversation: conversation, sequence: event.sequence, provider: .gemini),
+                  let candidate = try? NativeRPCValue.parseJSON(line) else { return false }
+            return candidate["kind"] == wire["kind"] && candidate["value"] == wire["value"]
+        }
+        guard matches, let latest = await streamHead(send, ref: ref, stream: "read") else { return false }
+        return latest.gen == readGen && latest.length == readable.length
+    }
+
+    private static func unitBytes(_ raw: Raw) -> Data? {
+        guard let count = raw.rawLen, count > 0, count <= BackendCloudChats.maximumRawBytes,
+              let gz = raw.gz.flatMap({ Data(base64Encoded: $0) }),
+              let bytes = BackendCloudChats.gunzip(gz, limit: count), bytes.count == count,
+              BackendCloudChats.hex(bytes) == raw.sha256 else { return nil }
+        return bytes
+    }
+
     /// Copies one stream from the Cloud into `file`, appending from what the file already holds (a cut-off download
     /// continues), every unit's bytes checked against its sha. Answers the length held here, or nil when it stopped.
-    public static func download(_ send: BackendCloudChatsUploader.Send, ref: String, stream: String, gen: Int?, into file: URL)
+    public static func download(_ send: BackendCloudChatsUploader.Send, ref: String, stream: String, gen: Int?, into file: URL, maximum: Int64 = .max)
         async -> (length: Int64, gen: Int?)? {
         guard let session = query(ref), let name = query(stream) else { return nil }
         let manager = FileManager.default
@@ -168,18 +219,20 @@ public enum BackendCloudSessionMoveWire {
         guard let handle = try? FileHandle(forWritingTo: file) else { return nil }
         defer { try? handle.close() }
         var offset = Int64((try? handle.seekToEnd()) ?? 0)
+        guard offset <= maximum else { return nil }
         var generation = gen
         for _ in 0..<200_000 {
+            guard !Task.isCancelled else { return nil }
             var path = "/chats/raw?session=\(session)&stream=\(name)&from=\(offset)"
             if let generation { path += "&gen=\(generation)" }
             guard let answered = try? await send("GET", path, Data()), answered.status == 200,
                   let raw = try? JSONDecoder().decode(Raw.self, from: answered.data) else { return nil }
+            if let generation, raw.gen != generation { return nil }
             if generation == nil { generation = raw.gen }
             if raw.done == true { return (offset, generation) }
-            guard let gz = raw.gz.flatMap({ Data(base64Encoded: $0) }), let from = raw.from, let count = raw.rawLen,
-                  let bytes = BackendCloudChats.gunzip(gz, limit: max(count, 1)), bytes.count == count,
-                  BackendCloudChats.hex(bytes) == raw.sha256, from <= offset, offset - from <= Int64(count) else { return nil }
+            guard let from = raw.from, from >= 0, let bytes = unitBytes(raw), from <= offset, offset - from <= Int64(bytes.count) else { return nil }
             let fresh = bytes.dropFirst(Int(offset - from))
+            guard Int64(fresh.count) <= maximum - offset else { return nil }
             do { try handle.write(contentsOf: fresh) } catch { return nil }
             offset += Int64(fresh.count)
             if fresh.isEmpty { return (offset, generation) }
@@ -215,12 +268,20 @@ public struct BackendCloudSessionMoveEntry: Codable, Sendable, Equatable {
     /// A failed attempt may be retried explicitly from this stage; failure is no longer displayed as moving.
     public var resumeStep: Step?
     public var rawGen: Int?
+    /// An explicit request to continue a saved conversation must not fall back to a fresh session.
+    var requiresConversation: Bool?
+    /// History staging can be repaired independently after the checkout was applied.
+    var repairHistory: Bool?
     /// Set BEFORE the AI starts; the started session's id after. Never two launches for one move.
     public var launchId: String?
     public var launchedID: String?
     public var line: String?
     public var lineAt: Int64?
     public var cancelAsked = false
+    /// Exact transaction originals stay in the existing move journal across a crash/retry.
+    /// Completed handoffs are retained with their source metadata, never changed into chat revisions.
+    public var arrivalHandoffs: [BackendCloudSessionMove.ArrivalHandoff]?
+
     /// The code step's stash name and his commit while it runs (cleared at its end): a crash in it is undone next start.
     public var codePending: BackendCodeBackupTakeCode.Pending?
     public init(ref: String, sessionId: String, role: Role, step: Step, moveId: String, other: String, startedAt: Int64) {
@@ -347,6 +408,235 @@ public actor BackendCloudSessionMove {
         }
     }
 
+    public struct ArrivalHandoff: Codable, Sendable, Equatable {
+        public let versionID: String
+        public let localID: String
+        public let moveID: String
+        public let subject: String
+        public let deviceID: String
+        public var originals: [BackendWhatsAppSettingsStore.Original]
+        public var verified: Bool
+    }
+    private final class ArrivalTransaction: Sendable {
+        let ref: String
+        let sessionID: String
+        let versionID: String
+        let localID: String
+        let moveID: String
+        let authority: BackendArrivalW4AI.Authority
+        let readerLifetime: CloudArrivalWriteLifetime
+        let scope: BackendArrivalB10Scope?
+        let active = CloudArrivalWriteLifetime()
+        init(ref: String, sessionID: String, versionID: String, localID: String, moveID: String,
+            authority: BackendArrivalW4AI.Authority, readerLifetime: CloudArrivalWriteLifetime,
+            scope: BackendArrivalB10Scope?) {
+            self.ref = ref; self.sessionID = sessionID; self.versionID = versionID
+            self.localID = localID; self.moveID = moveID; self.authority = authority; self.readerLifetime = readerLifetime; self.scope = scope
+        }
+        func withMutation<T>(_ operation: () throws -> T) throws -> T {
+            try authority.withMutation {
+                try active.withMutation {
+                    try readerLifetime.withMutation {
+                        if let scope {
+                            guard scope.subject == authority.subject else { throw BackendArrivalAppChats.Failure.ownerConflict }
+                            return try scope.withCurrentGrant(operation)
+                        }
+                        return try operation()
+                    }
+                }
+            }
+        }
+    }
+    @TaskLocal private static var arrivalTransaction: ArrivalTransaction?
+    private var arrivalSubject: String?
+    private var arrivalAccount: CloudArrivalWriteLifetime?
+    private var arrivalAuthority: BackendArrivalW4AI.Authority?
+    private var arrivalReservations: [String: ArrivalTransaction] = [:]
+    private struct DeferredArrivalLoss { let machine: String? }
+    private var deferredArrivalLoss: [String: DeferredArrivalLoss] = [:]
+    private var deferredArrivalHints: Set<String> = []
+
+    /// Binds this retained mover to the admitted account. No row, key, provider or service IO.
+    public func arrivalBind(authority: BackendArrivalW4AI.Authority) throws {
+        try authority.checkSynchronous()
+        let retired: Bool
+        if let old = arrivalAuthority {
+            do { try old.checkSynchronous(); retired = false }
+            catch { if Task.isCancelled { throw CancellationError() }; retired = true }
+        } else { retired = false }
+        guard arrivalReservations.isEmpty,
+            retired || arrivalSubject == nil || (arrivalSubject == authority.subject && arrivalAccount === authority.lifetime) else {
+            throw BackendArrivalB6Unavailable.sessionMoveOwnership
+        }
+        arrivalSubject = authority.subject
+        arrivalAccount = authority.lifetime
+        arrivalAuthority = authority
+    }
+
+    /// Called by the real alias/settings writers INSIDE their synchronous commit, never around an await.
+    /// Merely inheriting a TaskLocal does not acquire the account, attachment or current caller grant.
+    public static func withCurrentArrivalMutation<T>(_ operation: () throws -> T) throws -> T {
+        guard let transaction = arrivalTransaction else { throw BackendArrivalB6Unavailable.sessionMoveOwnership }
+        return try transaction.withMutation(operation)
+    }
+
+    func arrivalIsBound() -> Bool { arrivalAccount != nil }
+
+    /// G15 is an inert durable offer on the same retained sessions/folder ledger; no launch or AI turn.
+    public func arrivalOffer(_ result: ArrivalGitRestoreResult, sessions: BackendCompositionSessions,
+        lifetime: CloudArrivalWriteLifetime) async throws {
+        guard lifetime === arrivalAccount else { throw BackendArrivalB6Unavailable.siblingOfferOwner }
+        try lifetime.check()
+        try await BackendArrivalSiblingOffers.offer(result, sessions: sessions, lifetime: lifetime)
+        try lifetime.check()
+    }
+
+    /// Local exclusion belongs to the actual move actor. The service receipt is independently
+    /// re-read on both sides; an unconfirmed/changed service owner is never a successful handoff.
+    func arrivalWithWhatsAppMove(_ record: BackendArrivalAppChats.Record,
+        authority: BackendArrivalW4AI.Authority, readerLifetime: CloudArrivalWriteLifetime,
+        operation: @escaping @Sendable (String) async throws -> Void) async throws {
+        try record.validate()
+        try await authority.check()
+        guard arrivalSubject == authority.subject, arrivalAccount === authority.lifetime,
+            let row = record.identity.row, arrivalReservations[row.id] == nil,
+            let entry = entry(sessionId: row.id), entry.role == .taker, entry.step == .done,
+            !entry.cancelAsked, running[entry.ref] == nil, !preparing.contains(entry.ref),
+            let localID = entry.launchedID, !localID.isEmpty,
+            entry.last?.id == entry.moveId, entry.last?.to?.mine == true else {
+            throw BackendArrivalB6Unavailable.sessionMoveOwnership
+        }
+        let transaction = ArrivalTransaction(ref: entry.ref, sessionID: row.id, versionID: record.versionId,
+            localID: localID, moveID: entry.moveId, authority: authority, readerLifetime: readerLifetime,
+            scope: BackendWhatsAppAgents.arrivalCallerScope)
+        arrivalReservations[row.id] = transaction
+        do {
+        try await Self.$arrivalTransaction.withValue(transaction) {
+            try await self.arrivalValidate(transaction)
+            try transaction.withMutation {
+                guard var current = self.entries[entry.ref], current.moveId == entry.moveId else {
+                    throw BackendArrivalAppChats.Failure.ownerConflict
+                }
+                var handoffs = current.arrivalHandoffs ?? []
+                if let existing = handoffs.first(where: { $0.versionID == record.versionId && $0.moveID == entry.moveId }) {
+                    guard existing.localID == localID, existing.subject == authority.subject,
+                        existing.deviceID == authority.deviceId else {
+                        throw BackendArrivalAppChats.Failure.ownerConflict
+                    }
+                } else {
+                    handoffs.append(.init(versionID: record.versionId, localID: localID,
+                        moveID: entry.moveId, subject: authority.subject, deviceID: authority.deviceId,
+                        originals: [], verified: false))
+                }
+                current.arrivalHandoffs = handoffs
+                try self.arrivalPersist(current)
+            }
+            try await operation(localID)
+            try await self.arrivalValidate(transaction)
+            try transaction.withMutation {
+                guard var current = self.entries[entry.ref], current.moveId == entry.moveId,
+                    var handoffs = current.arrivalHandoffs,
+                    let index = handoffs.firstIndex(where: { $0.versionID == record.versionId && $0.moveID == entry.moveId }),
+                    Set(handoffs[index].originals.map(\.record.id)) == Set(record.identity.whatsapp.map(\.record.id)) else {
+                    throw BackendArrivalAppChats.Failure.ownerVerification
+                }
+                handoffs[index].verified = true
+                current.arrivalHandoffs = handoffs
+                try self.arrivalPersist(current)
+            }
+        }
+        } catch {
+            await arrivalRelease(transaction)
+            throw error
+        }
+        await arrivalRelease(transaction)
+    }
+
+    private func arrivalRelease(_ transaction: ArrivalTransaction) async {
+        transaction.active.invalidate()
+        guard arrivalReservations[transaction.sessionID] === transaction else { return }
+        arrivalReservations[transaction.sessionID] = nil
+        if let loss = deferredArrivalLoss.removeValue(forKey: transaction.sessionID) {
+            await movedAway(sessionId: transaction.sessionID, to: loss.machine)
+        }
+        if deferredArrivalHints.remove(transaction.ref) != nil { await hint(ref: transaction.ref) }
+    }
+
+    func arrivalRetainedOriginals(for sessionID: String) throws -> [BackendWhatsAppSettingsStore.Original]? {
+        guard let transaction = Self.arrivalTransaction, transaction.sessionID == sessionID,
+            arrivalReservations[sessionID] === transaction else { throw BackendArrivalB6Unavailable.sessionMoveOwnership }
+        return try transaction.withMutation {
+            entries[transaction.ref]?.arrivalHandoffs?.first {
+                $0.versionID == transaction.versionID && $0.moveID == transaction.moveID &&
+                    $0.subject == transaction.authority.subject && $0.deviceID == transaction.authority.deviceId
+            }?.originals
+        }
+    }
+
+    func arrivalRetain(_ originals: [BackendWhatsAppSettingsStore.Original], for sessionID: String,
+        authority: BackendArrivalW4AI.Authority) throws {
+        guard let transaction = Self.arrivalTransaction, transaction.sessionID == sessionID,
+            transaction.authority.subject == authority.subject,
+            transaction.authority.lifetime === authority.lifetime,
+            arrivalReservations[sessionID] === transaction else { throw BackendArrivalAppChats.Failure.ownerConflict }
+        try transaction.withMutation {
+            guard var entry = entries[transaction.ref], entry.moveId == transaction.moveID,
+                var handoffs = entry.arrivalHandoffs,
+                let index = handoffs.firstIndex(where: { $0.versionID == transaction.versionID && $0.moveID == transaction.moveID &&
+                    $0.subject == authority.subject && $0.deviceID == authority.deviceId }) else {
+                throw BackendArrivalAppChats.Failure.ownerConflict
+            }
+            if !handoffs[index].originals.isEmpty {
+                // Retry uses the previously fsynced original, even if settings reached the local alias before a crash.
+                guard handoffs[index].originals == originals else { throw BackendArrivalAppChats.Failure.ownerConflict }
+            } else { handoffs[index].originals = originals }
+            entry.arrivalHandoffs = handoffs
+            try arrivalPersist(entry)
+        }
+    }
+
+    private func arrivalValidate(_ transaction: ArrivalTransaction) async throws {
+        try await transaction.authority.check()
+        guard arrivalReservations[transaction.sessionID] === transaction,
+            let entry = entries[transaction.ref], entry.moveId == transaction.moveID, entry.step == .done,
+            entry.role == .taker, !entry.cancelAsked, entry.launchedID == transaction.localID else {
+            throw BackendArrivalB6Unavailable.sessionMoveOwnership
+        }
+        guard case .answer(let receipt) = await BackendCloudSessionMoveWire.call(ports.send,
+            ref: transaction.ref, action: "look"), receipt.ok == true, receipt.code == nil,
+            receipt.ref == transaction.ref, receipt.sessionId == transaction.sessionID,
+            receipt.ownedHere, receipt.move == nil, receipt.last?.id == transaction.moveID,
+            receipt.last?.to?.mine == true else { throw BackendArrivalB6Unavailable.sessionMoveOwnership }
+        guard let local = await ports.local(transaction.sessionID), local.id == transaction.localID,
+            local.sessionId == transaction.sessionID else { throw BackendArrivalAppChats.Failure.ownerVerification }
+        try await transaction.authority.check()
+        try transaction.withMutation {}
+    }
+
+    /// Same journal, strict write/fsync/reopen. The legacy best-effort save is not an Arrival receipt.
+    private func arrivalPersist(_ entry: BackendCloudSessionMoveEntry) throws {
+        guard let file else { throw BackendArrivalB6Unavailable.sessionMoveOwnership }
+        var next = entries
+        next[entry.ref] = entry
+        let bytes = try JSONEncoder().encode(next)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try bytes.write(to: file, options: .atomic)
+        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw BackendArrivalAppChats.Failure.ownerVerification }
+        defer { Darwin.close(fd) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard Darwin.fsync(fd) == 0, let read = try handle.readToEnd(),
+            try JSONDecoder().decode([String: BackendCloudSessionMoveEntry].self, from: read) == next else {
+            throw BackendArrivalAppChats.Failure.ownerVerification
+        }
+        let directoryFD = Darwin.open(file.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directoryFD >= 0 else { throw BackendArrivalAppChats.Failure.ownerVerification }
+        defer { Darwin.close(directoryFD) }
+        guard Darwin.fsync(directoryFD) == 0 else { throw BackendArrivalAppChats.Failure.ownerVerification }
+        entries = next
+    }
+
     /// Decided (lead, 15 Nov): a reply still being written on the old Mac is waited for up to 10 minutes.
     public static let replyWaitMs: Int64 = 600_000
     /// The old Mac says `wait` at least this often while busy (the contract: at least every 60 s).
@@ -364,7 +654,7 @@ public actor BackendCloudSessionMove {
     let file: URL?
     let directory: URL?
     public private(set) var entries: [String: BackendCloudSessionMoveEntry] = [:]
-    private var running: Set<String> = []
+    private var running: [String: Task<Void, Never>] = [:]
     /// Tests drive each step themselves (`driveForTesting`); the app runs them in the background.
     let autoStart: Bool
     let attemptSeconds: Double
@@ -395,13 +685,18 @@ public actor BackendCloudSessionMove {
         if let data = try? JSONEncoder().encode(entries) { try? data.write(to: file, options: .atomic) }
     }
     func set(_ value: BackendCloudSessionMoveEntry) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, arrivalReservations[value.sessionId] == nil else { return }
         var entry = value
         if entry.role == .taker, !entry.finished, entry.step != .asked {
             entry.line = BackendCloudSessionMoveWords.progress(entry.step, other: entry.other)
             entry.lineAt = ports.now()
         }
         let previous = entries[entry.ref]
+        // Later ordinary moves retain the originals saved by an earlier handoff of this same session.
+        if let kept = previous?.arrivalHandoffs {
+            let existing = entry.arrivalHandoffs ?? []
+            entry.arrivalHandoffs = kept + existing.filter { item in !kept.contains(where: { $0.versionID == item.versionID && $0.moveID == item.moveID }) }
+        }
         if previous?.cancelAsked == true, entry.step == .asked { entry.cancelAsked = true }
         if previous?.step != entry.step || previous?.line != entry.line {
             // No payloads, account details or credentials: the next real report can identify the failed stage.
@@ -422,60 +717,139 @@ public actor BackendCloudSessionMove {
 
     // MARK: This Mac takes it
 
+    private enum SwitchResult {
+        case started(moveID: String, line: String)
+        case refused(String)
+
+        var line: String {
+            switch self {
+            case .started(_, let line), .refused(let line): return line
+            }
+        }
+    }
+
+    /// A phone waits for the same move to finish and opens only its confirmed launch.
+    public func continueSaved(ref: String) async throws -> String {
+        if entries[ref]?.finished == true { await running[ref]?.value }
+        if let entry = entries[ref], let id = continuedID(entry), await ports.local(entry.sessionId)?.id == id {
+            return id
+        }
+        switch await beginSwitch(ref: ref, savedOnly: true) {
+        case .refused(let line):
+            throw NativeRPCError(code: "unavailable", message: line)
+        case .started(let moveID, _):
+            await running[ref]?.value
+            guard let entry = entries[ref], entry.moveId == moveID, entry.role == .taker else {
+                throw NativeRPCError(code: "unavailable", message: BackendCloudSessionMoveWords.unconfirmed)
+            }
+            if let id = continuedID(entry) { return id }
+            let reason = entry.step == .failed || entry.step == .cancelled ? entry.line : nil
+            throw NativeRPCError(code: "unavailable", message: reason ?? BackendCloudSessionMoveWords.unconfirmed)
+        }
+    }
+
+    private func continuedID(_ entry: BackendCloudSessionMoveEntry) -> String? {
+        guard entry.role == .taker, entry.step == .done, let row = entry.source,
+              row.conversationId?.isEmpty == false, (entry.last?.held?.streams?["raw"]?.length ?? 0) > 0,
+              entry.requiresConversation == true || !BackendCloudSessionMoveWords.isTerminal(row) else { return nil }
+        return entry.launchedID
+    }
+
     /// The button (and the tool): starts the move and returns at once with the first line; the rest runs on.
     @discardableResult
     public func switchHere(ref: String) async -> String {
-        if let current = entries[ref], !current.finished, current.role == .taker { return current.line ?? BackendCloudSessionMoveWords.moving(current.other) }
+        await beginSwitch(ref: ref, savedOnly: false).line
+    }
+
+    private func beginSwitch(ref: String, savedOnly: Bool) async -> SwitchResult {
+        guard !arrivalReservations.values.contains(where: { $0.ref == ref }), !preparing.contains(ref) else {
+            return .refused(BackendCloudSessionMoveWords.preparing)
+        }
+        if let current = entries[ref], !current.finished, current.role == .taker {
+            return .started(moveID: current.moveId, line: current.line ?? BackendCloudSessionMoveWords.moving(current.other))
+        }
+        preparing.insert(ref)
+        defer { preparing.remove(ref) }
         if var current = entries[ref], current.role == .taker, let resume = current.resumeStep {
+            if savedOnly && current.requiresConversation != true {
+                guard let source = current.source, source.conversationId?.isEmpty == false,
+                      !BackendCloudSessionMoveWords.isTerminal(source),
+                      await BackendCloudSessionMoveWire.hasRawHistory(ports.send, ref: ref) == true else {
+                    return .refused(BackendCloudSessionMoveWords.chatNotHeld)
+                }
+                current.requiresConversation = true
+            }
             current.step = resume; current.resumeStep = nil; current.cancelAsked = false; current.startedAt = ports.now()
             await say(&current, BackendCloudSessionMoveWords.moving(current.other))
             start(ref)
-            return current.line ?? ""
+            return .started(moveID: current.moveId, line: current.line ?? "")
         }
-        guard preparing.insert(ref).inserted else { return BackendCloudSessionMoveWords.preparing }
-        defer { preparing.remove(ref) }
         let row: BackendCloudSessionsRead.Row
         do {
             guard let found = try await BackendAppDeviceDeadline.run(within: 20, "Reading this session", { await self.ports.row(ref) }) else {
-                return BackendCloudSessionMoveWords.notFound
+                return .refused(BackendCloudSessionMoveWords.notFound)
             }
             row = found
-        } catch { return BackendCloudSessionMoveWords.noAnswer }
-        if row.mine == true { return BackendCloudSessionMoveWords.alreadyHere }
-        if row.closedAt != nil { return BackendCloudSessionMoveWords.earlier }
+        } catch { return .refused(BackendCloudSessionMoveWords.noAnswer) }
+        if row.mine == true { return .refused(BackendCloudSessionMoveWords.alreadyHere) }
+        if row.closedAt != nil { return .refused(BackendCloudSessionMoveWords.earlier) }
         let other = BackendCloudSessionMoveWords.machine(row.machineName)
-        let terminal = BackendCloudSessionMoveWords.isTerminal(row)
+        let terminal = !savedOnly && BackendCloudSessionMoveWords.isTerminal(row)
+        if savedOnly {
+            guard row.machineOn == false else { return .refused("Open the conversation on its original computer.") }
+            guard row.readable == true, let ai = row.ai, ["claude", "codex", "gemini"].contains(ai), let conversation = row.conversationId, !conversation.isEmpty else {
+                return .refused("This saved conversation can’t be continued on another Mac.")
+            }
+            // The readable transcript and the provider's resumable history are separate Cloud streams.
+            // Check before asking for ownership so a transcript-only copy stays on its original Mac.
+            guard let hasHistory = await BackendCloudSessionMoveWire.hasRawHistory(ports.send, ref: ref) else {
+                return .refused(BackendCloudSessionMoveWords.noAnswer)
+            }
+            guard hasHistory else {
+                return .refused("The Cloud doesn’t have the history needed to continue this conversation.")
+            }
+            if ai == "gemini", row.machineOn == false {
+                let current = try? await BackendAppDeviceDeadline.run(within: 20, "Checking the saved Gemini history") {
+                    await BackendCloudSessionMoveWire.geminiHistoryIsCurrent(self.ports.send, ref: ref, conversation: conversation)
+                }
+                guard current == true else {
+                    return .refused("The Cloud couldn’t verify that the saved Gemini history includes the latest visible turn. Open it on the original Mac to sync the history.")
+                }
+            }
+        }
         // 1. The AI account first: with none for that AI here, nothing is asked and nothing stops anywhere.
         if !terminal {
             do {
                 let account = try await BackendAppDeviceDeadline.run(within: 20, "Checking this Mac’s AI account") { await self.ports.account(row.ai ?? "claude", row.login) }
-                if case .none = account { return BackendCloudSessionMoveWords.signIn(row.ai) }
-            } catch { return "This Mac’s AI account check did not finish. Try again." }
+                if case .none = account { return .refused(BackendCloudSessionMoveWords.signIn(row.ai)) }
+            } catch { return .refused("This Mac’s AI account check did not finish. Try again.") }
         }
         let answer: BackendCloudSessionMoveWire.Answer
         switch await BackendCloudSessionMoveWire.call(ports.send, ref: ref, action: "ask") {
-        case .lost: return BackendCloudSessionMoveWords.noAnswer
-        case .refused(let code): return BackendCloudSessionMoveWords.refused(code, other: other)
+        case .lost: return .refused(BackendCloudSessionMoveWords.noAnswer)
+        case .refused(let code): return .refused(BackendCloudSessionMoveWords.refused(code, other: other))
         case .answer(let got): answer = got
         }
-        if answer.code == "move_busy" { return BackendCloudSessionMoveWords.refused("move_busy", other: answer.move?.to?.name ?? "another Mac") }
-        if answer.ownedHere, answer.move == nil { return BackendCloudSessionMoveWords.alreadyHere }
-        guard let move = answer.move, move.to?.mine == true else { return BackendCloudSessionMoveWords.refused(answer.code, other: other) }
+        if answer.code == "move_busy" { return .refused(BackendCloudSessionMoveWords.refused("move_busy", other: answer.move?.to?.name ?? "another Mac")) }
+        if answer.ownedHere, answer.move == nil { return .refused(BackendCloudSessionMoveWords.alreadyHere) }
+        guard let move = answer.move, move.to?.mine == true else { return .refused(BackendCloudSessionMoveWords.refused(answer.code, other: other)) }
         var entry = BackendCloudSessionMoveEntry(ref: ref, sessionId: answer.sessionId ?? row.sessionId ?? ref, role: .taker, step: .asked,
                                                  moveId: move.id, other: BackendCloudSessionMoveWords.machine(move.from?.name ?? row.machineName),
                                                  startedAt: move.at ?? ports.now())
         entry.source = row
+        if savedOnly { entry.requiresConversation = true }
         await say(&entry, BackendCloudSessionMoveWords.moving(entry.other))
         start(ref)
-        return entry.line ?? ""
+        return .started(moveID: entry.moveId, line: entry.line ?? "")
     }
     /// Cancel: before the service names this Mac the owner, the move is called off and nothing changed anywhere (the
     /// old Mac keeps running it). After that the old Mac has already stopped: the move finishes here.
     @discardableResult
     public func cancel(ref: String) async -> String {
+        if arrivalReservations.values.contains(where: { $0.ref == ref }) { return BackendCloudSessionMoveWords.tooLateToCancel }
         guard var entry = entries[ref], !entry.finished, entry.role == .taker else { return BackendCloudSessionMoveWords.nothingToCancel }
         guard entry.step == .asked else { return BackendCloudSessionMoveWords.tooLateToCancel }
-        if running.contains(ref) {
+        if running[ref] != nil {
             entry.cancelAsked = true
             await say(&entry, BackendCloudSessionMoveWords.cancelling)
             return BackendCloudSessionMoveWords.cancelling
@@ -504,11 +878,16 @@ public actor BackendCloudSessionMove {
 
     /// Runs (or resumes) one move's remaining steps, one run at a time per session.
     func start(_ ref: String) {
-        guard autoStart, !running.contains(ref) else { return }
-        running.insert(ref)
-        Task { await self.drive(ref); self.finish(ref) }
+        if autoStart { runMove(ref) }
     }
-    func finish(_ ref: String) { running.remove(ref) }
+
+    private func runMove(_ ref: String) {
+        guard running[ref] == nil, !arrivalReservations.values.contains(where: { $0.ref == ref }) else { return }
+        running[ref] = Task {
+            await drive(ref)
+            running[ref] = nil
+        }
+    }
 
     /// After a launch or a crash: every unfinished move goes on from the step it was on.
     public func resume() {
@@ -517,9 +896,8 @@ public actor BackendCloudSessionMove {
 
     /// For tests: runs the remaining steps here and returns when they are over.
     public func driveForTesting(_ ref: String) async {
-        running.insert(ref)
-        await drive(ref)
-        running.remove(ref)
+        runMove(ref)
+        await running[ref]?.value
     }
 
     func drive(_ ref: String) async {
@@ -600,7 +978,8 @@ public actor BackendCloudSessionMove {
         guard !Task.isCancelled else { return }
         guard let row = await ports.row(ref) ?? entry.source else { await fail(&entry, BackendCloudSessionMoveWords.unconfirmed, keep: true); return }
         guard !Task.isCancelled else { return }
-        let terminal = BackendCloudSessionMoveWords.isTerminal(row)
+        if entry.source == nil { entry.source = row }
+        let terminal = entry.requiresConversation != true && BackendCloudSessionMoveWords.isTerminal(row)
         var account = BackendCloudSessionMove.Account.none
         if !terminal {
             account = await ports.account(row.ai ?? "claude", row.login)
@@ -610,11 +989,20 @@ public actor BackendCloudSessionMove {
         var raw: URL?, tools: [String: URL] = [:]
         let held = entry.last?.held?.streams ?? [:]
         guard !Task.isCancelled else { return }
-        if !terminal, entry.step == .owner || entry.step == .chat {
-            entry.step = .chat; await set(entry)
-            guard let folder = moveFolder(ref) else { await fail(&entry, BackendCloudSessionMoveWords.noAnswer, keep: true); return }
+        if entry.requiresConversation == true, (held["raw"]?.length ?? 0) == 0 {
+            await fail(&entry, BackendCloudSessionMoveWords.chatNotHeld, keep: true); return
+        }
+        let staging = moveFolder(ref)
+        let rawFile = staging?.appendingPathComponent("raw")
+        let repair = entry.step == .launching && entry.requiresConversation == true && entry.launchedID == nil
+            && (entry.repairHistory == true || (rawFile.flatMap(BackendCloudChats.look)?.size ?? 0) < (held["raw"]?.length ?? 0))
+        if !terminal, entry.step == .owner || entry.step == .chat || repair {
+            let afterCheckout = entry.step == .launching
+            if afterCheckout { entry.repairHistory = true }
+            else { entry.step = .chat }
+            await set(entry)
+            guard let folder = staging, let file = rawFile else { await fail(&entry, BackendCloudSessionMoveWords.noAnswer, keep: true); return }
             if let wanted = held["raw"], (wanted.length ?? 0) > 0 {
-                let file = folder.appendingPathComponent("raw")
                 guard let got = await BackendCloudSessionMoveWire.download(ports.send, ref: ref, stream: "raw", gen: wanted.gen ?? entry.rawGen, into: file),
                       got.length >= (wanted.length ?? 0) else {
                     await fail(&entry, BackendCloudSessionMoveWords.chatNotHeld, keep: true); return
@@ -631,10 +1019,15 @@ public actor BackendCloudSessionMove {
                 if let got = await BackendCloudSessionMoveWire.download(ports.send, ref: ref, stream: stream, gen: wanted.gen, into: tool),
                    got.length >= (wanted.length ?? 0) { tools[name] = tool }
             }
-            entry.step = .code; await set(entry)
+            entry.repairHistory = nil
+            if !afterCheckout { entry.step = .code }
+            await set(entry)
         } else if entry.step == .owner { entry.step = .code; await set(entry) }
-        if raw == nil, !terminal, let folder = moveFolder(ref), FileManager.default.fileExists(atPath: folder.appendingPathComponent("raw").path) {
-            raw = folder.appendingPathComponent("raw")
+        if raw == nil, !terminal, let rawFile, FileManager.default.fileExists(atPath: rawFile.path) { raw = rawFile }
+        if entry.requiresConversation == true, raw == nil, entry.launchedID == nil {
+            // Resume the same move's download on retry if its staging file was lost.
+            entry.repairHistory = true
+            await fail(&entry, BackendCloudSessionMoveWords.chatNotHeld, keep: true); return
         }
         // 4. The code: this Mac's own folder backed up, its own changes put aside in Git, the old Mac's code laid in.
         var code: BackendCodeBackupTakeCode.Result?
@@ -728,6 +1121,10 @@ public actor BackendCloudSessionMove {
 
     /// The socket's `sessions` hint or the minute's read: the session may have an open ask. `look` says.
     public func hint(ref: String) async {
+        guard !arrivalReservations.values.contains(where: { $0.ref == ref }) else {
+            deferredArrivalHints.insert(ref)
+            return
+        }
         if let current = entries[ref], !current.finished { start(ref); return }
         guard case .answer(let look) = await BackendCloudSessionMoveWire.call(ports.send, ref: ref, action: "look") else { return }
         guard look.ownedHere, let move = look.move, move.to?.mine != true else { return }
@@ -832,6 +1229,10 @@ public actor BackendCloudSessionMove {
     /// R1: an upload for a session another Mac now owns was answered `not_yours`: the copy here stops by itself
     /// (after a reply in progress) and what it did goes up as its own session (`~left`) plus its own code backup.
     public func movedAway(sessionId: String, to machine: String?) async {
+        guard arrivalReservations[sessionId] == nil else {
+            deferredArrivalLoss[sessionId] = .init(machine: machine)
+            return
+        }
         if let current = entry(sessionId: sessionId) {
             // A move of this session under way here (either side) handles it; a session this Mac has just taken is never
             // stopped by an answer that was on its way before the hand-over.
@@ -1006,21 +1407,41 @@ public enum BackendCloudSessionMoveTools {
     }
     /// `find`: a session of another machine by name or ref (nil: none, or more than one with that name).
     public static func registrations(find: @escaping @Sendable (String) async -> String?,
-                                     move: @escaping @Sendable () async -> BackendCloudSessionMove?) throws -> [(BackendMCPTool, BackendNativeMCPServer.Handler)] {
+                                     move: @escaping @Sendable () async -> BackendCloudSessionMove?,
+                                     callerScope: (@Sendable (BackendMCPCallContext, NativeRPCValue) async throws -> BackendArrivalB10Scope)? = nil,
+                                     findScoped: (@Sendable (String, BackendArrivalB10Scope) async throws -> String?)? = nil) throws -> [(BackendMCPTool, BackendNativeMCPServer.Handler)] {
         try definitions().map { spec in
-            (spec, { _, arguments in
+            (spec, { call, arguments in
+                let action = arguments["action"].string ?? "switch"
+                guard ["switch", "cancel", "status"].contains(action) else {
+                    throw NativeRPCError(code: "invalid-action", message: "Choose switch, cancel or status.")
+                }
                 guard let mover = await move() else {
                     return .value(.object([.init("available", .bool(false)), .init("line", .string("Sessions in the Cloud are not on for this Mac."))]))
                 }
-                let action = arguments["action"].string ?? "switch"
+                let scope = try await callerScope?(call, arguments)
+                if await mover.arrivalIsBound() {
+                    guard let scope else { throw BackendArrivalB6Unavailable.sessionMoveOwnership }
+                    try scope.withCurrentGrant {}
+                    if action == "status" { try scope.requireUnrestricted() }
+                    if scope.projects != nil || scope.folders != nil || scope.providers != nil {
+                        guard findScoped != nil else { throw BackendArrivalB6Unavailable.sessionMoveOwnership }
+                    }
+                }
                 if action == "status" { return .value(.object([.init("moves", await mover.wire())])) }
                 guard let wanted = arguments["session"].string?.trimmingCharacters(in: .whitespacesAndNewlines), !wanted.isEmpty else {
                     return .value(.object([.init("ok", .bool(false)), .init("line", .string("Name the session to move."))]))
                 }
-                guard let ref = await find(wanted) else {
+                let selected: String?
+                if let scope, let findScoped { selected = try await findScoped(wanted, scope) }
+                else { selected = await find(wanted) }
+                guard let ref = selected else {
                     return .value(.object([.init("ok", .bool(false)), .init("line", .string("No session of another Mac is called \"\(wanted)\" (or several are)."))]))
                 }
-                let line = action == "cancel" ? await mover.cancel(ref: ref) : await mover.switchHere(ref: ref)
+                let line = try await BackendWhatsAppAgents.$arrivalCallerScope.withValue(scope) {
+                    if let scope { try scope.withCurrentGrant {} }
+                    return action == "cancel" ? await mover.cancel(ref: ref) : await mover.switchHere(ref: ref)
+                }
                 return .value(.object([.init("ok", .bool(true)), .init("line", .string(line))]))
             })
         }

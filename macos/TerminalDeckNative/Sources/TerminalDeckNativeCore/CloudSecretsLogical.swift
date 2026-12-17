@@ -5,11 +5,48 @@ public protocol CloudSecretsLogicalStore: Sendable {
     var inventoryRow: String { get }
     var domain: CloudSecretsDomain { get }
     func capture() async throws -> [CloudSecretRecord]
+    func itemCount(_ records: [CloudSecretRecord]) async -> Int
     func validate(_ record: CloudSecretRecord) async throws
     /// Must atomically keep an existing different local value. Conflict bytes
     /// remain in the encrypted incoming operation; they are never discarded.
     func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus
     func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool
+}
+
+/// A source whose owner waits for something outside this app (an older session host still running): its capture
+/// throws this and it is tried again at the next sync. Not a failure, and nothing else waits for it.
+public protocol CloudSecretsSourceWaiting: Error {
+    /// Plain words for an arriving record of this source that is kept back until then.
+    var waitingWords: String { get }
+}
+
+/// Review P2-M3: a store whose records can be far too many to hold at once (browser downloads cut into 16 KB parts).
+/// One look is `beginPages`, then `nextPage` until nil, then `endPages` (always, also after a failure). Each page is
+/// at most about `maximumBytes` of record data, read when that page is made. `capture()` keeps its one-list contract.
+public protocol CloudSecretsPagedStore: CloudSecretsLogicalStore {
+    func beginPages(maximumBytes: Int) async throws -> UUID
+    func nextPage(_ look: UUID) async throws -> [CloudSecretRecord]?
+    func endPages(_ look: UUID) async
+}
+
+/// Reports native storage gaps without turning unavailable values into a complete zero.
+public protocol CloudSecretsCaptureReporting: Sendable {
+    func captureProblems() async -> [String]
+    func captureItemCount() async -> Int?
+}
+extension CloudSecretsCaptureReporting {
+    public func captureItemCount() async -> Int? { nil }
+}
+
+public extension CloudSecretsLogicalStore {
+    func itemCount(_ records: [CloudSecretRecord]) async -> Int { records.count }
+}
+
+/// Optional original-revision handover at the actual secret writer. The encrypted operation and
+/// authenticated import receipt remain intact; legacy callers keep their existing signatures.
+public protocol CloudSecretsOriginalStore: CloudSecretsLogicalStore {
+    func mergeOriginal(_ record: CloudSecretRecord, operation: CloudOperation, origin: CloudImportOrigin,
+        version: String?, removalGroup: String?, epoch: Int) async throws -> CloudApplyStatus
 }
 
 /// A store that lists removals made on another device instead of applying them.
@@ -82,6 +119,7 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
     private var importingEpoch: Int?
     private var outgoing: [String: (record: String, key: String, digest: String, epoch: Int, queue: String?)] = [:]
     private let knownStore: (any CloudSecretsKnownStore)?
+    private let admissionLifetime: CloudArrivalWriteLifetime?
     private var knownSlot: String?
     private var knownDirty = false
     private var knownQueue: String?
@@ -105,9 +143,10 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
     public init(store: any CloudSecretsLogicalStore, content: any CloudContentPort, policy: CloudSecretsPolicy, deviceId: String,
                 keepConflicts: @escaping @Sendable ([CloudOperation]) async throws -> CloudLocalReceipt,
                 retainIncomingConflict: @escaping @Sendable (CloudOperation) async throws -> Void,
-                known knownStore: (any CloudSecretsKnownStore)? = nil) {
+                known knownStore: (any CloudSecretsKnownStore)? = nil,
+                admissionLifetime: CloudArrivalWriteLifetime? = nil) {
         self.store = store; self.content = content; self.policy = policy; self.deviceId = deviceId; self.keepConflicts = keepConflicts; self.retainIncomingConflict = retainIncomingConflict
-        self.knownStore = knownStore
+        self.knownStore = knownStore; self.admissionLifetime = admissionLifetime
         inventoryRows = [store.inventoryRow]; sourceId = store.sourceId; domain = store.domain
     }
     private struct Digest {
@@ -123,7 +162,8 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
         queueId = queue.flatMap { $0.isEmpty ? nil : $0 }
     }
     /// Plain words for records left on this Mac.
-    public func gaps() -> [String] { Array(Set(tooLarge.values)).sorted() }
+    private var ownerProblems: [String] = []
+    public func gaps() -> [String] { Array(Set(Array(tooLarge.values) + ownerProblems)).sorted() }
     /// The sync core's own record limits (CloudWire, set by the sync owner), for
     /// every caller of this adapter: capture, bootstrap pages, "keep both".
     static func fits(_ operation: CloudOperation) throws -> Bool {
@@ -194,17 +234,31 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
         if (try? await knownStore.save(slot: knownSlot, epoch: knownEpoch, entries: known, pending: pending)) != nil { knownDirty = false }
     }
     public func check(_ record: CloudSecretRecord, stage: CloudSecretsStage) async throws {
+        try admissionLifetime?.check()
         try await policy.require(domain.purpose, stage: stage)
         guard record.sourceId == sourceId, record.domain == domain.rawValue, !record.recordId.isEmpty else { throw CloudFailure.invalidRequest }
         try await store.validate(record)
     }
     /// A keyed store (project secret files) gets this generation's keys before it captures or judges a record; nil
     /// while the key is not here, so it can neither name nor accept anything.
-    private func provideKeys() async {
+    private func provideKeys() async throws {
+        try admissionLifetime?.check()
         guard let keyed = store as? any CloudSecretsKeyedStore else { return }
         let state = await content.state(storageClass: .secrets)
         guard state.available, let secrets = content as? CloudSecretsContent else { await keyed.use(keys: nil); return }
-        await keyed.use(keys: try? await secrets.storeKeys(label: sourceId, epoch: state.epoch))
+        // A failed epoch lookup must not ask a keyed owner to capture an empty replacement
+        // ledger. The owner retains its old encrypted originals until activation can succeed.
+        let keys = try await secrets.storeKeys(label: sourceId, epoch: state.epoch)
+        try admissionLifetime?.check()
+        try Task.checkCancellation()
+        await keyed.use(keys: keys)
+        do {
+            try admissionLifetime?.check()
+            try Task.checkCancellation()
+        } catch {
+            await keyed.use(keys: nil)
+            throw error
+        }
     }
     private func encodedRecord(_ record: CloudSecretRecord) async throws -> Data {
         if let owner = store as? any CloudSecretsDeletingStore, let version = try await owner.versionForUpload(record) {
@@ -213,16 +267,111 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
         }
         return try CloudSecretsCanonical.encode(record)
     }
-    public func exportRecords() async throws -> [CloudSecretRecord] {
-        await provideKeys()
+    private func beforeCapture() async throws {
+        try admissionLifetime?.check()
+        try await provideKeys()
+        try admissionLifetime?.check()
         try await policy.require(domain.purpose, stage: .capture)
         guard await content.state(storageClass: .secrets).available else { throw CloudFailure.secretsLocked }
+    }
+    public func exportRecords() async throws -> [CloudSecretRecord] {
+        try await beforeCapture()
         let records = try await store.capture()
+        ownerProblems = await (store as? any CloudSecretsCaptureReporting)?.captureProblems() ?? []
         guard Set(records.map(\.recordId)).count == records.count else { throw CloudFailure.idReused }
         for record in records { try await check(record, stage: .export) }
         return records
     }
+    /// The size of one page a paged store hands over (review P2-M3). Internal so a test can read it.
+    static let pageBytes = 2 * 1024 * 1024
+    /// Only a paged store without a sealed Bin reads page by page; every other store keeps its one list.
+    private var pagedStore: (any CloudSecretsPagedStore)? {
+        store is any CloudSecretsDeletingStore ? nil : store as? any CloudSecretsPagedStore
+    }
+    /// One look of a paged store: the same checks as `exportRecords`, applied to each page before `body` sees it.
+    /// Returns every record id of the look (ids only, never the records).
+    private func eachPage(_ paged: any CloudSecretsPagedStore, _ body: ([CloudSecretRecord]) async throws -> Void) async throws -> Set<String> {
+        try await beforeCapture()
+        let look = try await paged.beginPages(maximumBytes: Self.pageBytes)
+        var ids: Set<String> = []
+        do {
+            ownerProblems = await (store as? any CloudSecretsCaptureReporting)?.captureProblems() ?? []
+            while let page = try await paged.nextPage(look) {
+                for record in page {
+                    guard ids.insert(record.recordId).inserted else { throw CloudFailure.idReused }
+                    try await check(record, stage: .export)
+                }
+                try await body(page)
+            }
+        } catch {
+            await paged.endPages(look)
+            throw error
+        }
+        await paged.endPages(look)
+        return ids
+    }
+    /// Review P2-M3: a paged store's changed records are sealed and handed to `send` one page at a time (the caller
+    /// queues each page before the next is read), so a look never holds more than one page of a large download.
+    /// Nil for a store that hands one list: the caller uses `changedSnapshot`.
+    public func sendChangedPages(cut: CloudSnapshotCut,
+                                 send: @Sendable (CloudDomainSnapshot) async throws -> CloudLocalReceipt) async throws -> [CloudLocalReceipt]? {
+        guard let paged = pagedStore else { return nil }
+        let state = await content.state(storageClass: .secrets)
+        guard state.available else { throw CloudFailure.secretsLocked }
+        let marks = try await self.digest(epoch: state.epoch)
+        if knownEpoch != state.epoch || knownQueue != queueId { outgoing.removeAll(); await useKnown(epoch: state.epoch, marks: marks) }
+        var receipts: [CloudLocalReceipt] = []
+        let ids = try await eachPage(paged) { page in
+            let waiting = Set(inFlight.values.filter { $0.epoch == state.epoch && $0.queue == queueId }.map { $0.key + "\n" + $0.digest })
+            var changed: [CloudSecretRecord] = []
+            for record in page {
+                let key = marks.id(record.recordId), value = marks.record(try await encodedRecord(record))
+                if known[key] != value, !waiting.contains(key + "\n" + value),
+                   !(importingEpoch == state.epoch && importing[key] == value) { changed.append(record) }
+            }
+            guard !changed.isEmpty else { return }
+            let snapshot = try await snapshot(records: changed, cut: cut)
+            guard !snapshot.operations.isEmpty else { return }
+            receipts.append(try await send(snapshot))
+        }
+        tooLarge = tooLarge.filter { id, _ in ids.contains(id) }
+        return receipts
+    }
+    /// Review P2-M3: the first saved copy of a paged store, one bounded page at a time. Each page's coverage holds the
+    /// totals so far, so the last page states the whole source (the sync core keeps the last coverage of a source).
+    public func snapshotPages(cut: CloudSnapshotCut) async -> AsyncThrowingStream<CloudDomainSnapshot, Error> {
+        let reader = CloudSecretsPageReader(adapter: self, cut: cut, paged: pagedStore)
+        return AsyncThrowingStream(unfolding: { try await reader.next() })
+    }
+    fileprivate func beginSnapshotPages(_ paged: any CloudSecretsPagedStore) async throws -> UUID {
+        try await beforeCapture()
+        let look = try await paged.beginPages(maximumBytes: Self.pageBytes)
+        ownerProblems = await (store as? any CloudSecretsCaptureReporting)?.captureProblems() ?? []
+        return look
+    }
+    /// One page of the first saved copy; nil once the look has no more records. `pass` carries the look's totals.
+    fileprivate func nextSnapshotPage(_ paged: any CloudSecretsPagedStore, look: UUID, cut: CloudSnapshotCut,
+                                      pass before: CloudSecretsPagePass) async throws -> (CloudDomainSnapshot?, CloudSecretsPagePass) {
+        var pass = before
+        guard let page = try await paged.nextPage(look) else {
+            tooLarge = tooLarge.filter { id, _ in pass.ids.contains(id) }
+            guard !pass.emitted else { return (nil, pass) }
+            // A source with nothing to save still states its (empty) coverage once.
+            pass.emitted = true
+            return (try await snapshot(records: [], cut: cut), pass)
+        }
+        for record in page {
+            guard pass.ids.insert(record.recordId).inserted else { throw CloudFailure.idReused }
+            try await check(record, stage: .export)
+        }
+        let made = try await snapshot(records: page, cut: cut)
+        pass.emitted = true
+        for item in made.coverage { pass.items += item.items; pass.bytes += item.bytes }
+        return (.init(cut: cut, operations: made.operations, files: [], coverage: [.init(sourceId: sourceId,
+            inventoryRow: store.inventoryRow, complete: gaps().isEmpty, items: pass.items, bytes: pass.bytes, blockedReasons: gaps())]), pass)
+    }
     public func sourceInventory() async throws -> [CloudSourceInventory] {
+        if let paged = pagedStore { return try await pagedInventory(paged) }
         let all = try await exportRecords()
         tooLarge = tooLarge.filter { id, _ in all.contains { $0.recordId == id } }
         // Right after a start nothing has been measured yet: judge each record
@@ -245,8 +394,32 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
         // not complete while any is left.
         let records = all.filter { tooLarge[$0.recordId] == nil }
         let bytes = try records.reduce(Int64(0)) { try $0 + Int64(CloudSecretsCanonical.encode($1).count) }
+        var items = await store.itemCount(records)
+        if let reported = await (store as? any CloudSecretsCaptureReporting)?.captureItemCount() { items = reported }
         return [.init(sourceId: sourceId, inventoryRow: store.inventoryRow, domain: domain.rawValue,
-                      items: records.count, bytes: bytes, complete: tooLarge.isEmpty, blockedReasons: gaps())]
+                      items: items, bytes: bytes, complete: gaps().isEmpty, blockedReasons: gaps())]
+    }
+    /// `sourceInventory` for a paged store: the same estimate and sums, one page at a time.
+    private func pagedInventory(_ paged: any CloudSecretsPagedStore) async throws -> [CloudSourceInventory] {
+        let state = await content.state(storageClass: .secrets)
+        var marks: Digest?
+        if state.available { marks = try? await self.digest(epoch: state.epoch) }
+        if let marks, knownEpoch != state.epoch || knownQueue != queueId { await useKnown(epoch: state.epoch, marks: marks) }
+        var bytes: Int64 = 0, items = 0
+        let ids = try await eachPage(paged) { page in
+            for record in page where !measured.contains(record.recordId) && tooLarge[record.recordId] == nil {
+                let plain = try await encodedRecord(record)
+                if let marks, knownEpoch == state.epoch, let mark = known[marks.id(record.recordId)], mark == marks.record(plain) { continue }
+                if (plain.count + 2) / 3 * 4 + 1024 > CloudWire.maximumRecordPayloadBytes { tooLarge[record.recordId] = Self.tooLargeWords(domain) }
+            }
+            let kept = page.filter { tooLarge[$0.recordId] == nil }
+            bytes = try kept.reduce(bytes) { try $0 + Int64(CloudSecretsCanonical.encode($1).count) }
+            items += await store.itemCount(kept)
+        }
+        tooLarge = tooLarge.filter { id, _ in ids.contains(id) }
+        if let reported = await (store as? any CloudSecretsCaptureReporting)?.captureItemCount() { items = reported }
+        return [.init(sourceId: sourceId, inventoryRow: store.inventoryRow, domain: domain.rawValue,
+                      items: items, bytes: bytes, complete: gaps().isEmpty, blockedReasons: gaps())]
     }
     public func snapshot(cut: CloudSnapshotCut) async throws -> CloudDomainSnapshot {
         let records = try await exportRecords()
@@ -320,7 +493,7 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
         var operations: [CloudOperation] = []
         var bytes: Int64 = 0
         let marks = try await self.digest(epoch: state.epoch)
-        var kept = 0
+        var kept: [CloudSecretRecord] = []
         for record in records {
             try await check(record, stage: .upload)
             let plain = try await encodedRecord(record)
@@ -341,10 +514,11 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
             tooLarge[record.recordId] = nil
             outgoing[operationId] = (record.recordId, marks.id(record.recordId), marks.record(plain), state.epoch, queueId)
             operations.append(operation)
-            kept += 1
+            kept.append(record)
         }
+        let itemCount = await store.itemCount(kept)
         return .init(cut: cut, operations: operations, files: [], coverage: [.init(sourceId: sourceId,
-            inventoryRow: store.inventoryRow, complete: tooLarge.isEmpty, items: kept, bytes: bytes, blockedReasons: gaps())])
+            inventoryRow: store.inventoryRow, complete: gaps().isEmpty, items: itemCount, bytes: bytes, blockedReasons: gaps())])
     }
     public func changes(after: String?) async -> AsyncThrowingStream<CloudOperation, Error> {
         // Durable replay belongs to the shared outbox. An old observer cursor
@@ -386,7 +560,7 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
     /// Older epochs receive a final skipped result. A removal instead needs its own valid saved-passwords
     /// envelope and an opted-in owner with a sealed Bin; a put relabelled as an archive is never authority.
     private func decodeIncoming(_ operations: [CloudOperation], files: [CloudLocalBlob]) async throws -> (pairs: [(CloudSecretRecord, CloudOperation)], removals: [(CloudSecretRemoval, CloudOperation)], versioned: [String: CloudSecretVersionedPut], refused: [CloudItemResult]) {
-        await provideKeys()
+        try await provideKeys()
         try await policy.require(domain.purpose, stage: .download)
         guard files.isEmpty else { throw CloudFailure.invalidRequest }
         let current = await content.state(storageClass: .secrets)
@@ -453,6 +627,7 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
         return preparation
     }
     public func applyPrepared(_ preparation: CloudPreparedImport, origin: CloudImportOrigin) async throws -> CloudImportReceipt {
+        try admissionLifetime?.check()
         guard !busy, UUID(uuidString: preparation.preparationId) != nil else { throw CloudFailure.invalidRequest }
         busy = true; defer { busy = false; importing.removeAll(); importingEpoch = nil }
         let digest = try CloudSecretsCrypto.hash(CloudSecretsCanonical.encode(preparation))
@@ -487,9 +662,23 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
         for (record, operation) in pairs {
             try await check(record, stage: .importRecords)
             let outcome: CloudApplyStatus
-            if let put = decoded.versioned[operation.opId], let owner = store as? any CloudSecretsDeletingStore {
-                outcome = try await owner.mergeVersioned(record, version: put.version, removalGroup: put.removalGroup)
-            } else { outcome = try await store.merge(record) }
+            // Released adapters have no Arrival admission. Their feed must not depend on
+            // retained originals, whose keys and availability belong to the new path.
+            if admissionLifetime != nil, let owner = store as? any CloudSecretsOriginalStore {
+                let put = decoded.versioned[operation.opId]
+                outcome = try await CloudArrivalWriteLifetime.$current.withValue(admissionLifetime ?? CloudArrivalWriteLifetime.current) {
+                    try await owner.mergeOriginal(record, operation: operation, origin: origin,
+                        version: put?.version, removalGroup: put?.removalGroup, epoch: importState.epoch)
+                }
+            } else if let put = decoded.versioned[operation.opId], let owner = store as? any CloudSecretsDeletingStore {
+                outcome = try await CloudArrivalWriteLifetime.$current.withValue(admissionLifetime ?? CloudArrivalWriteLifetime.current) {
+                    try await owner.mergeVersioned(record, version: put.version, removalGroup: put.removalGroup)
+                }
+            } else {
+                outcome = try await CloudArrivalWriteLifetime.$current.withValue(admissionLifetime ?? CloudArrivalWriteLifetime.current) {
+                    try await store.merge(record)
+                }
+            }
             guard outcome != .blocked, try await store.verify(record, outcome: outcome) else { throw CloudFailure.checksumMismatch }
             if outcome == .keptBoth {
                 // Retain the incoming encrypted value independently of SYNC's
@@ -566,14 +755,60 @@ public actor CloudSecretsLogicalAdapter: CloudDomainAdapter {
     }
 }
 
+/// The running totals of one paged first copy (review P2-M3): record ids only, never the records.
+struct CloudSecretsPagePass: Sendable {
+    var ids: Set<String> = []
+    var items = 0
+    var bytes: Int64 = 0
+    var emitted = false
+}
+/// Pulls a paged store's first copy one page per request of the sync core. A store that hands one list gives its
+/// single snapshot, as before. When the sync core stops early, the look is ended when this reader goes away.
+private actor CloudSecretsPageReader {
+    let adapter: CloudSecretsLogicalAdapter
+    let cut: CloudSnapshotCut
+    let paged: (any CloudSecretsPagedStore)?
+    private var look: UUID?
+    private var pass = CloudSecretsPagePass()
+    private var done = false
+    init(adapter: CloudSecretsLogicalAdapter, cut: CloudSnapshotCut, paged: (any CloudSecretsPagedStore)?) {
+        self.adapter = adapter; self.cut = cut; self.paged = paged
+    }
+    func next() async throws -> CloudDomainSnapshot? {
+        guard !done else { return nil }
+        guard let paged else { done = true; return try await adapter.snapshot(cut: cut) }
+        do {
+            let current: UUID
+            if let look { current = look } else { current = try await adapter.beginSnapshotPages(paged); look = current }
+            let (page, running) = try await adapter.nextSnapshotPage(paged, look: current, cut: cut, pass: pass)
+            pass = running
+            if page == nil { done = true; look = nil; await paged.endPages(current) }
+            return page
+        } catch {
+            done = true
+            if let look { self.look = nil; await paged.endPages(look) }
+            throw error
+        }
+    }
+    deinit {
+        guard let look, let paged else { return }
+        Task { await paged.endPages(look) }
+    }
+}
+
 public actor CloudSecretsService: CloudSecretsPort {
     private let recovery: CloudRecoveryCoordinator
     private let policy: CloudSecretsPolicy
     private let content: any CloudContentPort
     private let outbox: any CloudOutboxPort
-    private let adapters: [String: CloudSecretsLogicalAdapter]
+    private var adapters: [String: CloudSecretsLogicalAdapter]
     private let prepareSynchronization: @Sendable () async throws -> Void
     private let restoreLocalStores: @Sendable () async throws -> Void
+    private var accountRootReady: (@Sendable () async throws -> Void)?
+    public func onAccountRootReady(_ prepare: @escaping @Sendable () async throws -> Void) {
+        guard !admissionClosed else { return }
+        accountRootReady = prepare
+    }
     public init(recovery: CloudRecoveryCoordinator, policy: CloudSecretsPolicy, content: any CloudContentPort,
                 outbox: any CloudOutboxPort, adapters: [CloudSecretsLogicalAdapter],
                 prepareSynchronization: @escaping @Sendable () async throws -> Void,
@@ -583,6 +818,17 @@ public actor CloudSecretsService: CloudSecretsPort {
         self.adapters = Dictionary(uniqueKeysWithValues: adapters.map { ($0.sourceId, $0) })
         self.prepareSynchronization = prepareSynchronization; self.restoreLocalStores = restoreLocalStores
     }
+    private var admissionClosed = false
+    public func admit(_ adapter: CloudSecretsLogicalAdapter) throws {
+        guard !admissionClosed else { throw CloudFailure.unavailable }
+        if let existing = adapters[adapter.sourceId] {
+            guard existing === adapter else { throw CloudFailure.idReused }
+            return
+        }
+        guard !adapters.values.contains(where: { $0.domain == adapter.domain }) else { throw CloudFailure.idReused }
+        adapters[adapter.sourceId] = adapter
+    }
+    public func closeAdmission() { admissionClosed = true; accountRootReady = nil }
     public func seal() async {
         await recovery.dismissPresentation()
         for adapter in adapters.values { await adapter.seal() }
@@ -658,6 +904,7 @@ public actor CloudSecretsService: CloudSecretsPort {
     /// The requests the page lists for his click (computers only, never a wrongly signed one).
     public func approvalsForPerson() async -> [CloudApproval] { await recovery.approvalsForPerson() }
     @discardableResult
+    public func bindArrivalPolicy(_ action: CloudRecoveryArrivalPolicy?) async { await recovery.bindArrivalPolicy(action) }
     public func setAskOnNewDevice(_ value: Bool) async throws -> Bool { try await recovery.setAskOnNewDevice(value) }
     /// 15 Nov: "Keep saved passwords and secret files off my phones" (see the coordinator). Only the Cloud page's switch changes it.
     public func phonesOff() async -> Bool { await recovery.phonesOff() }
@@ -682,7 +929,16 @@ public actor CloudSecretsService: CloudSecretsPort {
         return true
     }
     public func protection() async -> CloudSecretsProtection { await recovery.protection() }
+    /// Account escrow has already acknowledged and saved the existing root. Resume the
+    /// same local-store recovery, registration, catch-up and flush used by device handover.
+    public func resumeAfterAccountUnlock() async throws {
+        guard await recovery.protection() == .protected else { throw CloudFailure.secretsLocked }
+        try await synchronizeUnlocked()
+    }
     private func synchronizeUnlocked() async throws {
+        // Escrow an acknowledged first root before any protected content is uploaded.
+        // The unavailable-service path retains the existing handover behavior.
+        try? await accountRootReady?()
         try await restoreLocalStores()
         // A registers/routes the secret domains after root readiness, not before.
         try await prepareSynchronization()
@@ -693,7 +949,10 @@ public actor CloudSecretsService: CloudSecretsPort {
                 do { try await policy.require(.aiSubscription, stage: .capture) }
                 catch CloudFailure.gateClosed { continue }
             }
-            _ = try await captureChanged(sourceId: adapter.sourceId)
+            // A source that waits for something outside it is skipped, not a failure: its arriving records are
+            // refused and kept (CloudRecordRefusal), so no remote value replaces what it has not preserved.
+            do { _ = try await captureChanged(sourceId: adapter.sourceId) }
+            catch let waiting where waiting is any CloudSecretsSourceWaiting { continue }
         }
         _ = try await outbox.pull()
         _ = try await outbox.flush()
@@ -775,12 +1034,32 @@ public actor CloudSecretsService: CloudSecretsPort {
         let queue = try? await outbox.outboxIdentity()
         await adapter.useOutbox(queue: queue)
         await settle(adapter)
-        let snapshot = try await adapter.changedSnapshot(cut: .init(snapshotId: UUID().uuidString.lowercased(), at: policy.now(), watermarks: [:]))
+        let cut = CloudSnapshotCut(snapshotId: UUID().uuidString.lowercased(), at: policy.now(), watermarks: [:])
+        let sink = outbox
+        if let receipt = try await Self.queueChangedPages(adapter, cut: cut, policy: policy, enqueue: { try await sink.enqueue($0, files: []) }) {
+            return receipt
+        }
+        let snapshot = try await adapter.changedSnapshot(cut: cut)
         try await policy.require(adapter.domain.purpose, stage: .upload)
         guard !snapshot.operations.isEmpty else { return .init(operationIds: [], queued: 0, bytes: 0, savedAt: policy.now()) }
         let receipt = try await outbox.enqueue(snapshot.operations, files: [])
         try await adapter.markPublished(snapshot, receipt: receipt)
         await adapter.publishChanged(snapshot)
         return receipt
+    }
+    /// Review P2-M3: a paged store's look is queued page by page (each page queued and marked before the next is
+    /// read), so nothing larger than one page is held. Nil for a store that hands one list.
+    static func queueChangedPages(_ adapter: CloudSecretsLogicalAdapter, cut: CloudSnapshotCut, policy: CloudSecretsPolicy,
+                                  enqueue: @escaping @Sendable ([CloudOperation]) async throws -> CloudLocalReceipt) async throws -> CloudLocalReceipt? {
+        guard let receipts = try await adapter.sendChangedPages(cut: cut, send: { snapshot in
+            try await policy.require(adapter.domain.purpose, stage: .upload)
+            let receipt = try await enqueue(snapshot.operations)
+            try await adapter.markPublished(snapshot, receipt: receipt)
+            await adapter.publishChanged(snapshot)
+            return receipt
+        }) else { return nil }
+        try await policy.require(adapter.domain.purpose, stage: .upload)
+        return .init(operationIds: receipts.flatMap(\.operationIds), queued: receipts.reduce(0) { $0 + $1.queued },
+                     bytes: receipts.reduce(Int64(0)) { $0 + $1.bytes }, savedAt: receipts.last?.savedAt ?? policy.now())
     }
 }

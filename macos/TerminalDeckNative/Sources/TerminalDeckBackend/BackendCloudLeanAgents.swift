@@ -55,6 +55,7 @@ public actor BackendCloudLeanAgents: CloudBrainRecordOwner, CloudDeleteOwning {
     static let projectNotHere = "This agent waits for its project, which is not on this Mac yet. It is added with its project and seat when that project is here."
 
     private nonisolated let deletes: RecordsDeleteLedger
+    private nonisolated let arrivalRestoration = BackendArrivalSeatRestoration.Binding()
     private var gone: [String: Date] = [:]
     private var removalWaits: [String: String] = [:]
     /// Tests only: runs once the roster has been read in a capture pass, to make a delete land during that pass.
@@ -209,10 +210,10 @@ public actor BackendCloudLeanAgents: CloudBrainRecordOwner, CloudDeleteOwning {
             return false
         }
     }
-    private static func instruction(_ id: String, _ text: String) -> NativeRPCValue {
+    static func instruction(_ id: String, _ text: String) -> NativeRPCValue {
         .object([.init("id", .string(id)), .init("text", .string(text))])
     }
-    private static func travelling(_ row: NativeRPCValue) -> NativeRPCValue {
+    static func travelling(_ row: NativeRPCValue) -> NativeRPCValue {
         CloudBrainRecordAdapter.travelling(row, table: agentKind.table)
     }
     private func remember(_ id: String, _ name: String) {
@@ -481,9 +482,11 @@ public actor BackendCloudLeanAgents: CloudBrainRecordOwner, CloudDeleteOwning {
     /// The adapter for this owner and one signed-in account. Lane A's wiring registers it through
     /// `CloudBrainRecordActivation`; nothing here registers itself.
     public nonisolated func adapter(store: CloudBrainAgentsStore, account: CloudBrainAgentsAccount, origins: CloudBrainRecordOrigins) throws -> CloudBrainRecordAdapter {
-        try deletes.bind(store: store, account: account)
-        return try CloudBrainRecordAdapter(domain: Self.domain, inventoryRow: Self.inventoryRow, sourceId: Self.sourceID, kinds: Self.kinds, store: store,
-            account: account, owner: self, origins: origins, exclusions: Self.exclusions)
+        try arrivalRestoration.bind(store: store, account: account, origins: origins) {
+            try deletes.bind(store: store, account: account)
+            return try CloudBrainRecordAdapter(domain: Self.domain, inventoryRow: Self.inventoryRow, sourceId: Self.sourceID, kinds: Self.kinds, store: store,
+                account: account, owner: self, origins: origins, exclusions: Self.exclusions)
+        }
     }
     /// `serviceTime`: the sync engine's service clock (`engine.serviceTime()`); the keeper Bin ages by it only.
     public nonisolated func configureDeleteRule(gate: @escaping @Sendable () async -> Bool, macNames: @escaping @Sendable (String) async -> String,
@@ -645,4 +648,147 @@ public actor BackendCloudLeanAgents: CloudBrainRecordOwner, CloudDeleteOwning {
         }
     }
 
+}
+
+
+extension BackendCloudLeanAgents: BackendArrivalW8DeleteWriter, BackendArrivalW8DeleteRouting {
+  public func arrivalW8Item(_ entry: ArrivalEntry) throws -> CloudDeleteItem? {
+    guard ["seats", "agents"].contains(entry.kind) else { return nil }
+    return try BackendArrivalW8Delete.recordTarget(entry)?.item
+  }
+  public func arrivalW8Mark(_ entry: ArrivalEntry, lease: BackendArrivalW8Delete.Lease) throws -> CloudDeleteMark? {
+    try deletes.arrivalWithState(lease: lease) { state, _ in try state.mark(at: entry.recordId) }
+  }
+  public func arrivalW8Perform(_ action: BackendArrivalW8Delete.OwnerAction,
+    lease: BackendArrivalW8Delete.Lease) async throws -> BackendArrivalW8Delete.OwnerAnswer {
+    try lease.check()
+    switch action {
+    case .catalog(let entries): try deletes.arrivalRemember(entries, lease: lease); return .done
+    case .delete(let items, let expected, let scope, let actor):
+      guard scope == .everywhere, !expected.isEmpty else { throw BackendArrivalW8Delete.Failure.invalidAuthority }
+      let ids = try items.map { item -> String in
+        guard let id = Self.agentKind.id(of: item.id) else { throw CloudFailure.invalidRequest }
+        return id
+      }
+      // waitForAGS is inside the actual configuration owner; no acquired lifetime spans it.
+      try await config.arrivalPrepareAgents()
+      try await config.arrivalDeleteAgents(ids, actor: actor, expected: expected, lease: lease, notify: true)
+      return .group(.init(id: actor.group, by: actor.by, macName: actor.macName,
+        session: actor.session, agent: actor.agent, at: actor.at, items: items))
+    case .pending:
+      for action in try deletes.arrivalPending(lease: lease) where !action.applied && action.expected.allSatisfy({ ["seats", "agents"].contains($0.kind) }) {
+        let i = action.pending.intent
+        let macName = await deletes.macName(i.mac)
+        let actor = action.actor ?? CloudDeleteActor(by: i.by == "ai" ? .ai : .person, mac: i.mac,
+          macName: macName, session: i.session, agent: i.agent, at: i.at, group: i.group)
+        try await config.arrivalReplayAgents(action.pending, expected: action.expected, actor: actor, lease: lease)
+      }
+      return .pending(try deletes.arrivalPending(lease: lease).filter { $0.applied && $0.receipt == nil && $0.expected.allSatisfy { ["seats", "agents"].contains($0.kind) } }.map(\.pending))
+    case .recordPublication(let pending, let receipt): try deletes.arrivalRecordPublication(pending, receipt: receipt, lease: lease); return .done
+    case .published(let pending, let receipt): try deletes.arrivalPublished(pending, receipt: receipt, lease: lease); return .done
+    case .remove: throw BackendArrivalW8Delete.Failure.unavailable
+    case .removeVerified(let entry, let intent, let generation, let committedAt):
+      guard intent.scope == .everywhere, try BackendArrivalW8Delete.intent(entry) == intent else { throw CloudFailure.invalidRequest }
+      // The configuration reserves its canonical agent barrier before running the retained effects.
+      try await config.arrivalReceiveAgent(entry, intent: intent, generation: generation,
+        committedAt: committedAt, lease: lease)
+      return .receipt(BackendArrivalB9KeeperTransactions.receipt(entry))
+    case .bringBack(let items, let destination):
+      let captured = Dictionary(uniqueKeysWithValues: try deletes.marks().filter { mark in items.contains { $0.id == mark.place } }.map { ($0.place, $0) })
+      return try await BackendArrivalB9KeeperTransactions.$lease.withValue(lease) {
+        try await BackendArrivalB9KeeperTransactions.$marks.withValue(captured) { .items(try await self.bringBack(items, to: destination)) }
+      }
+    case .notHere:
+      return try await BackendArrivalB9KeeperTransactions.$lease.withValue(lease) { .marks(try await self.notHere()) }
+    case .binGroups:
+      return try await BackendArrivalB9KeeperTransactions.$lease.withValue(lease) { .groups(try await self.binGroups()) }
+    case .putBack(let group):
+      return try await BackendArrivalB9KeeperTransactions.$lease.withValue(lease) {
+        try await BackendArrivalB9KeeperTransactions.$restoringGroup.withValue(group) { .items(try await self.putBackGroup(group)) }
+      }
+    case .purge(let items):
+      try deletes.arrivalWithState(lease: lease) { _, keeper in
+        for item in items { try keeper.arrivalPurge(itemKey: item.id) }
+      }
+      return .done
+    case .useVersion(let item, let version):
+      try await config.arrivalUseAgentVersion(item, sha256: version, lease: lease); return .done
+    case .restore(let entries, let latest, let group):
+      let context = try BackendArrivalSeatRestoration.Context(entries: entries, latest: latest, group: group)
+      return try await BackendArrivalSeatRestoration.$context.withValue(context) {
+        try await BackendArrivalSeatRestoration.$scope.withValue(.init(owner: self, lease: lease)) {
+          var authored: [ArrivalEntry] = []
+          for entry in entries {
+            authored.append(try await BackendArrivalSeatRestoration.restore(entry, owner: self, lease: lease))
+          }
+          return .entries(authored)
+        }
+      }
+    }
+  }
+}
+
+
+extension BackendCloudLeanAgents {
+  func arrivalRestoreSeat(_ entry: ArrivalEntry, context: BackendArrivalSeatRestoration.Context,
+    lease: BackendArrivalW8Delete.Lease) throws -> ArrivalEntry {
+    try Task.checkCancellation()
+    return try arrivalRestoration.withSource(entry: entry) { source, account, store in
+      try deletes.arrivalWithState(lease: lease) { state, keeper in
+        try lease.require(context.entries + context.latest)
+        try Task.checkCancellation()
+        guard context.entries.contains(entry), try state.mark(at: entry.recordId) == nil else {
+          throw BackendArrivalW8Delete.Failure.changed
+        }
+        if let intent = try state.intent(at: entry.recordId), intent.group != context.group {
+          throw BackendArrivalW8Delete.Failure.changed
+        }
+        let table = Self.instructionKind.id(of: entry.recordId) == nil ? Self.agentKind.table : Self.instructionTable
+        let key = try CloudBrainRecordKey(domain: Self.domain, entity: entry.recordId)
+        if let view = try store.view(key, table: table), view.exists,
+          !Set(view.heads).isSubset(of: Set([entry.versionId] + entry.parents)) {
+          // A local edit not in the catalog must travel in its own right, never become a restored old row.
+          throw BackendArrivalW8Delete.Failure.changed
+        }
+        let recovered = try BackendArrivalSeatRestoration.recover(entry, source: source, keeper: keeper)
+        let authored = try BackendArrivalSeatRestoration.author(recovered, source: source,
+          latest: context.latest, group: context.group, deviceId: account.deviceID, at: store.clock.read())
+        // The original body and its provenance live in the existing keeper, including on a never-local Mac.
+        _ = try BackendArrivalSeatRestoration.recover(authored, source: source, keeper: keeper)
+        try state.arrivalRemember(recovered)
+        try state.arrivalRemember(authored)
+        return authored
+      }
+    }
+  }
+  public func arrivalManualContents() async throws -> [BackendCloudContents.Item] {
+    let roster = try await config.cloudLeanRoster()
+    var rows = try deletes.arrivalWithState(lease: nil) { _, keeper in
+      try roster.map { entry in
+        guard let id = entry.row["id"].string else { throw CloudFailure.unavailable }
+        let item = CloudDeleteItem(id: Self.agentKind.entity(id), kind: "agent", name: entry.row["name"].string ?? "Agent")
+        return BackendArrivalB9KeeperTransactions.manualItem(item, kind: .agents,
+          bytes: Int64(try entry.row.encodedJSON().count + entry.instructions.utf8.count), at: 0,
+          versions: try keeper.versions(itemKey: item.id))
+      }
+    }
+    for held in try deletes.binRows(kind: "agent") {
+      let row = BackendArrivalB9KeeperTransactions.manualItem(held.item, kind: .agents,
+        bytes: Int64(try held.value.encodedJSON().count), at: held.actor.at, binned: true)
+      if !rows.contains(where: { $0.id == row.id }) { rows.append(row) }
+    }
+    return rows
+  }
+  public func arrivalManualOpen(_ id: String, version: String?) async throws -> Data? {
+    if let version {
+      return try deletes.arrivalWithState(lease: nil) { _, keeper in
+        guard try keeper.version(itemKey: id, sha256: version) != nil else { throw CloudFailure.versionChanged }
+        guard let bytes = keeper.content(kind: "agent", sha256: version) else { throw CloudFailure.checksumMismatch }
+        return bytes
+      }
+    }
+    if let agent = Self.agentKind.id(of: id), let row = try await config.agent(agent) { return try row.encodedJSON(pretty: true) }
+    if let agent = Self.instructionKind.id(of: id), let row = try await config.agent(agent) { return Data((row["instructions"].string ?? "").utf8) }
+    return try deletes.binnedValue(id)?.encodedJSON(pretty: true)
+  }
 }

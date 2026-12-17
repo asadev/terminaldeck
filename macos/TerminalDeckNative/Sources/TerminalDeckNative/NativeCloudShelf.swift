@@ -35,6 +35,10 @@ final class NativeCloudShelf {
     @ObservationIgnored private var lastBuild: Int64 = 0
     @ObservationIgnored private var launchPending = true
     @ObservationIgnored private var unsettled = false
+    /// Kinds whose changed long list waits for its hour (`BackendCloudShelf.longListWaits`).
+    @ObservationIgnored private var hourly: Set<String> = []
+    /// One log line until a read works again.
+    @ObservationIgnored private var unreadSaid = false
     /// 15 Nov (MacBook short shelf): when the running round started, and its token (was a plain flag: one round that
     /// never returned kept every later round out for the rest of the launch).
     @ObservationIgnored private var busy: (token: UUID, since: Int64)?
@@ -84,7 +88,7 @@ final class NativeCloudShelf {
         loop?.cancel(); loop = nil
         putter = nil; probe = nil; attached = false
         sealedPutter = nil; sealedRounds = nil; sealedFrom = nil
-        seen = [:]; lastSignal = []; lastBuild = 0; textSources = [:]; unsettled = false
+        seen = [:]; lastSignal = []; lastBuild = 0; textSources = [:]; unsettled = false; hourly = []
         fileSources = [:]; dayBudget = nil; filesLookTried = 0; filesProgress = nil
     }
 
@@ -104,12 +108,16 @@ final class NativeCloudShelf {
     /// `cloud.status`'s one line: when the shelf was last put and from which Mac. Read only.
     func wire() async -> NativeRPCValue? { await putter?.wire() }
 
-    /// Ready to read and put: signed in, Cloud on here, not paused, the first full pull done, the setting on.
+    /// Ready to read and put: allowed, and this Mac has read the Cloud to its end (the first full pull done).
     var ready: Bool {
+        let snapshot = NativeCloudAccount.shared.snapshot
+        return allowed && snapshot.catchingUp != true && !BackendCloudOverviewWords.preparingNow(snapshot.baseline) && snapshot.fetched != nil
+    }
+    /// Signed in, Cloud on here, not paused, the setting on. Asked again during a round, which began with `ready`: a pack
+    /// that lands meanwhile does not undo the view already read (15 Dec: while sending, one lands every few seconds).
+    private var allowed: Bool {
         let account = NativeCloudAccount.shared
-        let snapshot = account.snapshot
-        return on && snapshot.visible(at: Self.now()) && account.memoryIncluded != false && snapshot.phase != .paused
-            && snapshot.catchingUp != true && !BackendCloudOverviewWords.preparingNow(snapshot.baseline) && snapshot.fetched != nil
+        return on && account.snapshot.visible(at: Self.now()) && account.memoryIncluded != false && account.snapshot.phase != .paused
     }
 
     func round(_ putter: BackendCloudShelfPutter) async {
@@ -131,10 +139,17 @@ final class NativeCloudShelf {
         // (a local "Only on this Mac" mark moves nothing in the feed).
         let signal = [snapshot.fetched?.rawValue ?? "", snapshot.cloudHead?.rawValue ?? "", String(snapshot.waitingRecords), String(snapshot.blockedRecords)]
         let state = await putter.state
-        let dailyDue = BackendCloudShelf.servedKinds.contains { now - (state.kinds[$0.rawValue]?.putAt ?? 0) >= BackendCloudShelf.dayMs }
-        let owed = state.kinds.values.contains { $0.textsOwed }
+        let dailyDue = BackendCloudShelf.servedKinds.contains { kind in
+            BackendCloudShelf.dailyPut(kind, rows: state.kinds[kind.rawValue]?.count ?? 0, lastPut: state.kinds[kind.rawValue]?.putAt, now: now)
+        }
+        // A long list that waits for its hour takes its texts along then; it never asks for a build by itself meanwhile.
+        let owed = state.kinds.contains { $0.value.textsOwed && !hourly.contains($0.key) }
         let sealedSettling = await sealedRounds?.settling ?? false
-        guard launchPending || unsettled || owed || dailyDue || sealedSettling || signal != lastSignal || now - lastBuild >= Self.rebuildMs else {
+        // 15 Dec (SYNC-DRAIN.md, Part 3): while records go up the view moves at every look; it is built at most every ten
+        // minutes then, and put as it is (`BackendCloudShelf.buildDue`, `putDue`).
+        let sending = snapshot.waitingRecords > 0
+        guard BackendCloudShelf.buildDue(sending: sending, launch: launchPending, wanted: unsettled || owed || dailyDue || sealedSettling || signal != lastSignal,
+                                         lastBuild: lastBuild, now: now) else {
             // 15 Nov fix: a sealed retry (a source that could not be read, a refused put, an owner that became ready)
             // runs without rebuilding the plain view.
             if let sealedRounds, await sealedRounds.retryDue() {
@@ -147,7 +162,14 @@ final class NativeCloudShelf {
         let probe = self.probe ?? NativeCloudContentsModel()
         self.probe = probe
         await probe.refresh(includeBin: false)
-        guard self.putter === putter, ready, let model = probe.model else { return }
+        guard self.putter === putter, allowed, let model = probe.model else { return }
+        // A read that failed looks like an empty Cloud: nothing is put from it, and the next look tries again.
+        guard probe.contentsRead else {
+            lastBuild = 0
+            if !unreadSaid { unreadSaid = true; NativeCompositionRoot.note("cloud shelf: what is in the Cloud could not be read on this Mac; the phones keep the last copy") }
+            return
+        }
+        unreadSaid = false
         let entries = BackendCloudShelf.entries(model: model, status: statuses(model, handles: probe.handles))
 
         // Open files (15 Nov): the Cloud folder's and artifacts' FILES, hashed at low priority off the main thread, each
@@ -195,7 +217,7 @@ final class NativeCloudShelf {
             }
             rows[kind] = made
         }
-        guard self.putter === putter, ready else { return }
+        guard self.putter === putter, allowed else { return }
         await putter.remember(facts)
         textSources = sources
         await putter.rememberFiles(found.keep)
@@ -207,18 +229,22 @@ final class NativeCloudShelf {
         let atLaunch = launchPending
         unsettled = false
         for kind in BackendCloudShelf.servedKinds {
-            let list = rows[kind] ?? []
+            let whole = rows[kind] ?? [], list = BackendCloudShelf.fitting(whole)
             let fingerprint = BackendCloudShelf.fingerprint(list)
             let known = await putter.state.kinds[kind.rawValue]
             let changed = known?.fingerprint != fingerprint
-            let daily = Self.now() - (known?.putAt ?? 0) >= BackendCloudShelf.dayMs
+            let daily = BackendCloudShelf.dailyPut(kind, rows: list.count, lastPut: known?.putAt, now: Self.now())
             guard changed || daily || known?.textsOwed == true else { seen[kind] = nil; continue }
             // 30 s after the kind's view settles, at launch too (15 Nov: the MacBook's launch view was taken while the
             // other Mac's changes were still arriving and put 12 of 21 tasks).
+            let waits = changed && BackendCloudShelf.longListWaits(rows: list.count, lastPut: known?.putAt, now: Self.now())
+            if waits { hourly.insert(kind.rawValue) } else { hourly.remove(kind.rawValue) }
             if changed {
-                guard BackendCloudShelf.settled(held: seen[kind], fingerprint: fingerprint, now: Self.now()) else {
+                guard BackendCloudShelf.putDue(sending: sending, rows: list.count, lastPut: known?.putAt, held: seen[kind], fingerprint: fingerprint, now: Self.now()) else {
                     if seen[kind]?.fingerprint != fingerprint { seen[kind] = (fingerprint, Self.now()) }
-                    unsettled = true; continue
+                    // Only a view that must hold still is looked at again in 30 s.
+                    if !waits { unsettled = true }
+                    continue
                 }
             }
             let outcome = await putter.put(kind, rows: list, throughSeq: throughSeq, from: from, force: daily && !changed) { [weak self] hash in
@@ -230,13 +256,14 @@ final class NativeCloudShelf {
             case .later: unsettled = true
             case .put(let count, _):
                 seen[kind] = nil
-                if changed || daily { NativeCompositionRoot.note("cloud shelf: \(kind.rawValue) put, \(count) items, through position \(throughSeq)") }
+                if changed || daily { NativeCompositionRoot.note("cloud shelf: \(kind.rawValue) put, \(count) items, through position \(throughSeq)"
+                    + (whole.count > list.count ? "; \(whole.count - list.count) older ones do not fit the phones' list" : "")) }
             case .behind:
                 seen[kind] = nil
                 NativeCompositionRoot.note("cloud shelf: \(kind.rawValue) not put: another Mac put a newer view")
             case .unchanged: seen[kind] = nil
             }
-            guard self.putter === putter, ready else { return }
+            guard self.putter === putter, allowed else { return }
         }
         await sealedRound(throughSeq: throughSeq, from: from, atLaunch: atLaunch, signal: signal)
         launchPending = false

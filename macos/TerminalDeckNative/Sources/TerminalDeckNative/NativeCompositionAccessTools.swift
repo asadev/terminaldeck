@@ -12,7 +12,7 @@ import TerminalDeckNativeCore
 extension NativeCompositionProduction {
     func installAccessToolsThrowing() async throws {
         let owner = "native-composition:access-tools", mcp = root.mcp
-        guard let authority else { return }
+        guard let authority, let core else { return }
         let joins = self.joins
         let text = NativeRPCValue.object([.init("type", .string("string"))])
         let flag = NativeRPCValue.object([.init("type", .string("boolean"))])
@@ -24,12 +24,12 @@ extension NativeCompositionProduction {
                      .init("required", .array(required.map(NativeRPCValue.string))), .init("additionalProperties", .bool(false))])
         }
         let definitions: [(String, BackendMCPTier, String, NativeRPCValue)] = [
-            ("ai_apps.list", .read, "Outside AI app keys and the app's AI-app address: each key's id, name, access level, ask-first, tasks and folders, and whether the internet address is on. Secrets are never shown.",
+            ("ai_apps.list", .read, "Outside AI app keys and the app's AI-app address: each key's id, name, access level, tasks and folders, and whether the internet address is on. Secrets are never shown.",
              schema([], required: [])),
-            ("ai_apps.create", .alter, "Make a key for an outside AI app (name, level, askFirst, folders). The secret is shown to the person on screen only, never returned here.",
+            ("ai_apps.create", .alter, "Make a key for an outside AI app (name, level, folders). The secret is shown to the person on screen only, never returned here.",
              schema([("name", text), ("level", text), ("askFirst", flag), ("folders", nullableTexts)], required: ["name", "level"])),
-            ("ai_apps.change", .alter, "Change one outside AI app key: name, level, askFirst, tasks, or folders (null = everywhere).",
-             schema([("id", text), ("name", text), ("level", text), ("askFirst", flag), ("tasks", flag), ("folders", nullableTexts)], required: ["id"])),
+            ("ai_apps.change", .alter, "Change one outside AI app key. The on-Mac assistant can confirm one existing unrestricted connection with only id and agentDoor: true.",
+             schema([("id", text), ("name", text), ("level", text), ("askFirst", flag), ("compact", flag), ("tasks", flag), ("folders", nullableTexts), ("agentDoor", flag)], required: ["id"])),
             ("ai_apps.revoke", .alter, "Revoke an outside AI app key: it stops working at once.",
              schema([("id", text)], required: ["id"])),
             ("ai_apps.internet", .alter, "Turn the AI-app address on the internet on or off (Settings › AI apps › Let AI apps use this Mac).",
@@ -56,8 +56,14 @@ extension NativeCompositionProduction {
             try await mcp.registerTool(spec, ownerID: owner) { caller, args in
                 guard caller.allowedTiers.contains(tier) else { throw NativeRPCError(code: "not-granted", message: "This caller cannot change access settings.") }
                 // Hoot only (Asad: "everything other than its own"): AI apps, sessions and phones are refused.
-                guard BackendDeckCoreCatalogueRules.isHoot(try await authority.resolve(caller).caller) else {
-                    throw NativeRPCError(code: "not-permitted", message: "Only Hoot may change access and security settings; the person changes them in Settings.")
+                // 16 Dec 2026 (Duet): a Full-control key that stands in for Hoot may read the keys and use plugins and debug
+                // mode; making, changing or revoking keys, the internet switch and server access lists stay closed to every
+                // key, so a lost key can never widen itself or lock the person out.
+                let who = try await authority.resolve(caller).caller
+                guard BackendConnectedAgentKeyPolicy.allowsAccessTool(id, caller: who) else {
+                    throw NativeRPCError(code: "not-permitted", message: who.kind == .key
+                        ? "An AI app's key cannot make, change or revoke keys, turn the AI-app address on or off, or change who may reach a server; the person does that in Settings."
+                        : "Only Hoot may change access and security settings; the person changes them in Settings.")
                 }
                 func ask(_ sentence: String) async throws { try await joins.prepareNative(caller, tier: tier, sentence: sentence, ownerMustAnswer: false) }
                 switch id {
@@ -83,16 +89,37 @@ extension NativeCompositionProduction {
                     return .value(.object([.init("id", made.map(NativeRPCValue.string) ?? .null), .init("name", .string(name)),
                                            .init("secret", .string("Waiting for the person in Settings › AI apps (a key mark on the Settings line); never returned to an AI. Tell the person to open it there."))]))
                 case "ai_apps.change":
+                    if args.has("agentDoor") {
+                        let value = try await BackendConnectedAgentKeyPolicy.confirmAgentDoor(caller: who, request: args,
+                                                                                               cancellation: caller.cancellation) {
+                            try await EngineBridge.shared.invokeNativeValue("ai-apps:confirm-agent-door", [args])
+                        }
+                        guard value["ok"].bool == true else {
+                            throw NativeRPCError(code: "refused", message: value["message"].string ?? "The connection was not confirmed.")
+                        }
+                        return .value(value)
+                    }
                     let key = try args["id"].requireString("id", nonempty: true)
-                    var did: [String] = []
+                    let updates: [(field: String, channel: String, argument: Any?)] = [
+                        ("name", "rename", args["name"].string), ("level", "level", args["level"].string),
+                        ("askFirst", "ask-first", args["askFirst"].bool), ("compact", "compact", args["compact"].bool),
+                        ("tasks", "tasks", args["tasks"].bool),
+                        ("folders", "folders", args.has("folders") ? args["folders"].elements.map { $0.compactMap(\.string) as Any } ?? NSNull() : nil)
+                    ]
+                    guard updates.contains(where: { $0.argument != nil }) else {
+                        throw NativeRPCError.invalidArguments("pass name, level, askFirst, compact, tasks or folders")
+                    }
                     try await ask("Change the outside AI app key \(key)")
-                    if let name = args["name"].string { _ = try await engine("ai-apps:rename", [key, name]); did.append("name") }
-                    if let level = args["level"].string { _ = try await engine("ai-apps:level", [key, level]); did.append("level") }
-                    if let on = args["askFirst"].bool { _ = try await engine("ai-apps:ask-first", [key, on]); did.append("askFirst") }
-                    if let on = args["tasks"].bool { _ = try await engine("ai-apps:tasks", [key, on]); did.append("tasks") }
-                    if args.has("folders") { _ = try await engine("ai-apps:folders", [key, args["folders"].elements.map { $0.compactMap(\.string) as Any } ?? NSNull()]); did.append("folders") }
-                    guard !did.isEmpty else { throw NativeRPCError.invalidArguments("pass name, level, askFirst, tasks or folders") }
-                    return .value(.object([.init("id", .string(key)), .init("changed", .array(did.map(NativeRPCValue.string)))]))
+                    var state = try await engine("ai-apps:state", [])
+                    var changed: [NativeRPCValue] = []
+                    for update in updates {
+                        guard let argument = update.argument else { continue }
+                        let before = state["keys"].elements?.first { $0["id"].string == key }?[update.field]
+                        state = try await engine("ai-apps:" + update.channel, [key, argument])["state"]
+                        let after = state["keys"].elements?.first { $0["id"].string == key }?[update.field]
+                        if before != after { changed.append(.string(update.field)) }
+                    }
+                    return .value(.object([.init("id", .string(key)), .init("changed", .array(changed))]))
                 case "ai_apps.revoke":
                     let key = try args["id"].requireString("id", nonempty: true)
                     try await ask("Revoke the outside AI app key \(key)")
@@ -127,8 +154,25 @@ extension NativeCompositionProduction {
                     try await ask(verb + " the plugin \(plugin)")
                     switch action {
                     case "enable", "disable": return .value(try await engine("plugins:enable", [plugin, action == "enable"]))
-                    case "allow": return .value(try await engine("plugins:allow", [plugin, ["capabilities": (args["capabilities"].elements ?? []).compactMap(\.string),
-                                                                                          "projects": (args["projects"].elements ?? []).compactMap(\.string)]]))
+                    case "allow":
+                        let input = NativeRPCValue.object([
+                            .init("capabilities", .array((args["capabilities"].elements ?? []).compactMap(\.string).map(NativeRPCValue.string))),
+                            .init("projects", .array((args["projects"].elements ?? []).compactMap(\.string).map(NativeRPCValue.string)))
+                        ])
+                        if BackendMCPTool.permitsAgentDoorBranch(who), let key = who.keyID {
+                            let allowance = BackendConnectedAgentKeyPolicy.PluginAllowance(id: plugin, input: input) {
+                                let live = await core.keys.caller(id: key, nameAtArrival: "")
+                                return !caller.cancellation.isCancelled && BackendMCPTool.permitsAgentDoorBranch(live)
+                            }
+                            return try await BackendConnectedAgentKeyPolicy.$pluginAllowance.withValue(allowance) {
+                                let value = try await EngineBridge.shared.invokeNativeValue("plugins:allow", [.string(plugin), input])
+                                guard value["ok"].bool != false else {
+                                    throw NativeRPCError(code: "refused", message: value["message"].string ?? "The plugin grant did not go through.")
+                                }
+                                return .value(NativeAccessToolsRedaction.clean(value))
+                            }
+                        }
+                        return .value(try await engine("plugins:allow", [plugin, input.foundation ?? [:]]))
                     default: return .value(try await engine("plugins:remove", [plugin]))
                     }
                 default:

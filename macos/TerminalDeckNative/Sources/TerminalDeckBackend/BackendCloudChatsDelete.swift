@@ -19,18 +19,53 @@ public actor BackendCloudChatsDeleteOwner: CloudDeleteOwning {
     let file: URL?
     let clock: @Sendable () -> Int64
     public private(set) var groups: [CloudBinGroup]
+    // The raw adapter shares this actor and this journal with readable-chat deletion.
+    var rawState = BackendArrivalRawChatState()
+    var rawJournalInvalid = false
+    var rawCustody: BackendArrivalRawChatCustody?
+    var rawPublications: BackendArrivalRawChatPublications?
+    var rawBinding: BackendArrivalRawChatBinding?
+    var rawObservation: BackendArrivalW4AI.Observation?
+    var rawObservationTask: Task<Void, Never>?
+    var rawObservers: [UUID: (UUID, AsyncStream<BackendArrivalW4AI.Event>.Continuation)] = [:]
+    var rawOperations: [UUID: (UUID, @Sendable () -> Void, Task<Void, Never>)] = [:]
 
     public init(bin: @escaping Bin, file: URL?, clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
         self.bin = bin
         self.file = file
         self.clock = clock
-        if let file, let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([CloudBinGroup].self, from: data) { groups = saved }
-        else { groups = [] }
+        groups = []
+        guard let file else { return }
+        do {
+            let persistence = try BackendTaskPersistence(directory: file.deletingLastPathComponent())
+            guard let data = try persistence.readOwnedBytes(file.lastPathComponent, maximumBytes: Int.max) else { return }
+            if let legacy = try? JSONDecoder().decode([CloudBinGroup].self, from: data) {
+                groups = legacy
+            } else if let saved = try? JSONDecoder().decode(BackendArrivalRawChatSaved.self, from: data), saved.format == 1 {
+                groups = saved.groups
+                rawState = saved.raw
+            } else if (try? JSONSerialization.jsonObject(with: data)) is [String: Any] {
+                // An unreadable raw journal is never overwritten by the legacy list. Raw activation refuses.
+                rawJournalInvalid = true
+            }
+            // Anything else keeps the legacy owner's old empty-list fallback.
+        } catch {
+            // The file exists but cannot be read safely: it may hold raw custody metadata.
+            rawJournalInvalid = true
+        }
     }
     func save() {
-        guard let file else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(groups) { try? data.write(to: file, options: .atomic) }
+        guard let file, !rawJournalInvalid else { return }
+        do {
+            if rawState.subject != nil { try rawSaveState(rawState) }
+            else {
+                let persistence = try BackendTaskPersistence(directory: file.deletingLastPathComponent(), ownership: .exclusive)
+                try persistence.writeBytes(file.lastPathComponent, data: JSONEncoder().encode(groups))
+            }
+        } catch {
+            // A legacy write failure must not quarantine readable input: the next save retries it.
+            if rawState.subject != nil { rawJournalInvalid = true }
+        }
     }
     /// The service sweeps a binned chat after 30 days; its Bin row goes with it.
     func sweep() {

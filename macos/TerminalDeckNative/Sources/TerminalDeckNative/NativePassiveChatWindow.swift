@@ -63,7 +63,7 @@ extension NativeCompositionProduction {
         return BackendDeckToolsDefinition(spec: spec, title: "Passive Chat check window") { caller, args in
             await BackendDeckToolsSupport.reply {
                 let resolved = try await gate.authority.resolve(caller)
-                guard resolved.caller.kind == .local, resolved.caller.actsAsOwner else { throw BackendHOSTFailure.authentication }
+                guard resolved.caller.reachesLikeHoot else { throw BackendHOSTFailure.authentication }
                 let action = args["action"].string ?? "read"
                 try await gate.authorize(caller, action == "read" ? .read : .act, "Use an owned passive Chat check window", action != "read")
                 if action == "read" { return .value(await MainActor.run { PassiveChatWindows.states }) }

@@ -42,6 +42,38 @@ public actor BackendCoordinatedSessionLaunch {
     private var chatSurvival = false
     public func setChatSurvival(_ enabled: Bool) { chatSurvival = enabled }
     private let gate = BackendSessionAsyncGate()
+    private var arrivalReadiness: (id: UUID, lifetime: CloudArrivalWriteLifetime, admitted: (@Sendable () async throws -> Bool)?, action: @Sendable () async throws -> Void)?
+    public func bindArrivalReadiness(id: UUID, admitted: (@Sendable () async throws -> Bool)? = nil,
+        action: @escaping @Sendable () async throws -> Void) {
+        arrivalReadiness?.lifetime.invalidate()
+        arrivalReadiness = (id, CloudArrivalWriteLifetime(), admitted, action)
+    }
+    public func clearArrivalReadiness(id: UUID) {
+        if arrivalReadiness?.id == id {
+            arrivalReadiness?.lifetime.invalidate()
+            arrivalReadiness = nil
+        }
+    }
+    public typealias ArrivalLaunchValidator = @Sendable (BackendArrivalResolvedLaunch, BackendLaunchContext) async throws -> BackendArrivalLaunchRevalidation
+    private var arrivalLaunchValidator: ArrivalLaunchValidator?
+    public func setArrivalLaunchValidator(_ validator: @escaping ArrivalLaunchValidator) throws {
+        guard arrivalLaunchValidator == nil, launches == 0, !stopped else { throw BackendArrivalW4AI.Failure.busy }
+        arrivalLaunchValidator = validator
+    }
+    public typealias ArrivalProfileResolver = @Sendable (BackendCreateSessionInput, BackendProviderSpec, BackendLaunchContext) async throws -> BackendCreateSessionInput
+    public typealias ArrivalProjectRequirements = @Sendable (BackendCreateSessionInput, BackendLaunchContext) async throws -> Set<String>
+    private var arrivalProfileResolver: ArrivalProfileResolver?
+    private var arrivalProjectRequirements: (id: UUID, resolve: ArrivalProjectRequirements)?
+    public func setArrivalProfileResolver(_ resolver: @escaping ArrivalProfileResolver) throws {
+        guard arrivalProfileResolver == nil, launches == 0, !stopped else { throw BackendArrivalW4AI.Failure.busy }
+        arrivalProfileResolver = resolver
+    }
+    public func bindArrivalProjectRequirements(id: UUID, resolve: @escaping ArrivalProjectRequirements) {
+        arrivalProjectRequirements = (id, resolve)
+    }
+    public func clearArrivalProjectRequirements(id: UUID) {
+        if arrivalProjectRequirements?.id == id { arrivalProjectRequirements = nil }
+    }
     private var launches = 0
     private var stopped = false
     private var agsBinding: BackendAGSLaunchBinding?
@@ -106,17 +138,15 @@ public actor BackendCoordinatedSessionLaunch {
         #endif
     }
     private func createRouted(_ input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> Result {
+        try Task.checkCancellation()
         // 18 Oct (#413): preparing a launch's tools (which can wait on MCP or project endpoints) runs outside the gate, so
         // several starts (a tab restore) prepare side by side and an ended session is cleaned up meanwhile. Only
         // spawn-to-bind stays one transaction with process events, so a fast exit still cannot race the binding.
         launches += 1; defer { launches -= 1 }
-        var gated = false
-        defer { if gated { gate.leave() } }
         guard !stopped else { throw BackendSessionFailure.closed }
         try Task.checkCancellation()
         // One setup for every AI (19 Nov): the project's skills, rule files, agents and guards are made the same for
         // Claude, Codex and Gemini when a session opens in it (background, at most once per project every 5 s).
-        BackendAISetupKeeper.alignSoon(cwd: input.cwd)
         var requested = input
         // This key comes from the existing authorized saved ledger restore path.
         var ownSavedChoice = false
@@ -125,11 +155,140 @@ public actor BackendCoordinatedSessionLaunch {
             ownSavedChoice = requested.agentSettings != nil
         }
         let resolving = requested
-        var input = try await BackendAGSLaunchScope.$ownSavedChoice.withValue(ownSavedChoice) {
+        let input = try await BackendAGSLaunchScope.$ownSavedChoice.withValue(ownSavedChoice) {
             try await agentSettingsResolver?(resolving, context)
         } ?? requested
-        let path = try await providers.loginPath()
-        let provider = try await providers.resolve(input, loginPath: path)
+        guard let readiness = arrivalReadiness else {
+            return try await createPrepared(input, context: context, ownSavedChoice: ownSavedChoice)
+        }
+        let admitted = try await readiness.admitted?()
+        try Task.checkCancellation()
+        guard arrivalReadiness?.id == readiness.id, !stopped else { throw CancellationError() }
+        try readiness.lifetime.check()
+        if admitted == false {
+            return try await createPrepared(input, context: context, ownSavedChoice: ownSavedChoice, resolveArrivalProfile: false)
+        }
+        let pending: BackendArrivalPendingLaunch?
+        do {
+            // G52 is metadata-only: no PATH/binary probe, tools or account-seat
+            // allocation is permitted until this exact requirement set is ready.
+            let resolved = try await providers.arrivalResolve(input, context: context)
+            try Self.requireResolved(resolved, requested: input, context: context)
+            guard let validator = arrivalLaunchValidator else { throw BackendArrivalW4AI.Failure.ownerBindingUnavailable }
+            let validation = try await validator(resolved, context)
+            let project = arrivalProjectRequirements
+            let verifyProject: @Sendable () async throws -> Void = {
+                if let project {
+                    let helpers = try await project.resolve(resolved.input, context)
+                    var expected = helpers
+                    if let provider = resolved.input.provider, provider != "shell" { expected.insert(provider) }
+                    guard expected == resolved.requirements.programs else { throw BackendArrivalW4AI.Failure.staleCatalog }
+                    try await self.requireProjectBinding(project.id)
+                }
+            }
+            try await verifyProject()
+            let checked = BackendArrivalLaunchRevalidation(check: {
+                try await validation.check()
+                try await verifyProject()
+            }, finalCheck: validation.finalCheck, rpc: validation.rpc)
+            pending = .init(resolved: resolved, validation: checked, attachment: readiness.lifetime)
+        } catch BackendArrivalW4AI.Failure.ownerBindingUnavailable {
+            if admitted == true { throw BackendArrivalW4AI.Failure.ownerBindingUnavailable }
+            // Older injected barriers perform their own off/free/legacy admission.
+            // The native account supplies explicit admission before metadata resolution.
+            pending = nil
+        }
+        let selected = pending?.resolved.input ?? input
+        return try await BackendArrivalLaunchScope.$pending.withValue(pending) {
+            try await BackendArrivalB5LaunchScope.$requirements.withValue(pending?.resolved.requirements) {
+                try await readiness.action()
+                try Task.checkCancellation()
+                guard self.arrivalReadiness?.id == readiness.id, !self.stopped else { throw CancellationError() }
+                try readiness.lifetime.check()
+                if let pending { try await pending.recheck(selected) }
+                return try await self.createPrepared(selected, context: context, ownSavedChoice: ownSavedChoice)
+            }
+        }
+    }
+
+    private func requireProjectBinding(_ id: UUID) throws {
+        guard !stopped, arrivalProjectRequirements?.id == id else { throw CancellationError() }
+    }
+
+    /// G52 must report the actual selected login/project and all project helpers.
+    /// A missing inventory is an error, never a successful empty requirement set.
+    static func requireResolved(_ resolved: BackendArrivalResolvedLaunch, requested: BackendCreateSessionInput? = nil,
+        context: BackendLaunchContext = BackendLaunchContext()) throws {
+        if let requested {
+            guard requested.provider == nil || requested.provider == resolved.input.provider else {
+                throw BackendSessionFailure.providerMismatch
+            }
+            var unchanged = resolved.input
+            unchanged.provider = requested.provider
+            unchanged.profileId = requested.profileId
+            unchanged.homeProfileId = requested.homeProfileId
+            unchanged.projectId = requested.projectId
+            guard unchanged == requested else { throw BackendArrivalW4AI.Failure.incompleteSource }
+        }
+        let input = resolved.input, requirements = resolved.requirements
+        guard let provider = input.provider, Self.validRequirementID(provider),
+            input.agentSettings == nil || input.agentSettings?.provider == provider,
+            input.shellAgent == nil, input.cwd.hasPrefix("/"), !input.cwd.contains("\0"),
+            let project = input.projectId, PROJProjects.isValidID(project), project == requirements.projectId,
+            !requirements.programs.contains(where: { $0.isEmpty || $0.contains(where: { $0.isNewline || $0 == "\0" }) }) else {
+            throw BackendArrivalW4AI.Failure.incompleteSource
+        }
+        guard provider == "shell" || requirements.programs.contains(provider) else { throw BackendArrivalW4AI.Failure.incompleteSource }
+        if BackendCreateSessionInput.chatProviders.contains(provider) {
+            guard let profile = input.profileId, Self.validRequirementID(profile) else { throw BackendArrivalW4AI.Failure.incompleteSource }
+            let login = BackendArrivalProgramSignIns.Requirement(provider: provider, profileId: profile)
+            var settings = Set([login])
+            if let home = input.homeProfileId, home != profile {
+                guard Self.validRequirementID(home), provider == "claude", context.deviceBoundary == nil,
+                    context.appFenceID == nil, !context.isAppComposed else { throw BackendArrivalW4AI.Failure.incompleteSource }
+                settings.insert(.init(provider: provider, profileId: home))
+            }
+            guard requirements.providers == [login], requirements.settingsProviders.count == settings.count,
+                Set(requirements.settingsProviders) == settings else {
+                throw BackendArrivalW4AI.Failure.incompleteSource
+            }
+        } else {
+            guard requirements.providers.isEmpty, requirements.settingsProviders.isEmpty else { throw BackendArrivalW4AI.Failure.incompleteSource }
+        }
+    }
+
+    private static func validRequirementID(_ value: String) -> Bool {
+        !value.isEmpty && !value.contains(where: { $0.isNewline || $0 == "\0" })
+    }
+
+    private func createPrepared(_ selected: BackendCreateSessionInput, context: BackendLaunchContext,
+        ownSavedChoice: Bool, resolveArrivalProfile: Bool = true) async throws -> Result {
+        var input = selected
+        let (path, provider) = try await BackendArrivalLaunchScope.selection(input, providers: providers)
+        input.provider = provider.id
+        if resolveArrivalProfile, BackendArrivalLaunchScope.pending == nil, arrivalReadiness != nil, let resolver = arrivalProfileResolver {
+            input = try await resolver(input, provider, context)
+            guard input.provider == provider.id else { throw BackendSessionFailure.providerMismatch }
+        }
+        if BackendArrivalLaunchScope.pending != nil {
+            let executable = try BackendArrivalLaunchScope.Executable(input: input, path: path, provider: provider)
+            let pinned = input
+            return try await BackendArrivalLaunchScope.$executable.withValue(executable) {
+                try await self.createWithExecutable(pinned, provider: provider, path: path, context: context, ownSavedChoice: ownSavedChoice)
+            }
+        }
+        return try await createWithExecutable(input, provider: provider, path: path, context: context, ownSavedChoice: ownSavedChoice)
+    }
+
+    private func createWithExecutable(_ selected: BackendCreateSessionInput, provider: BackendProviderSpec, path: String,
+        context: BackendLaunchContext, ownSavedChoice: Bool) async throws -> Result {
+        var input = selected
+        var gated = false
+        defer { if gated { gate.leave() } }
+        guard !stopped else { throw BackendSessionFailure.closed }
+        // Alignment can write guards/skills. It starts only after readiness,
+        // before the same existing tool/session allocation path.
+        BackendAISetupKeeper.alignSoon(cwd: input.cwd)
         // New starts ignore profile, seat and project permission defaults. Restores and live switches keep theirs.
         // R73 (Asad, reaffirmed 2 Nov): every new session from any surface starts in bypass; no start-mode choice.
         // LANDING-LIKE-CHAT fix: the one exception is the person's own explicit pick on this Mac's New session page
@@ -295,6 +454,8 @@ public actor BackendCoordinatedSessionLaunch {
         }
     }
 
+    public func arrivalResourcesReleased(_ id: String) async { await launcher.arrivalResourcesReleased(id) }
+
     public func processExited(_ id: String) async {
         await gate.enter(); defer { gate.leave() }
         await sessionTools.release(sessionID: id); await projectTools.release(sessionID: id)
@@ -313,6 +474,7 @@ public actor BackendCoordinatedSessionLaunch {
     public func stop() async -> Bool {
         await gate.enter(); defer { gate.leave() }
         stopped = true
+        arrivalReadiness?.lifetime.invalidate()
         let ids = launcher.manager.list().map(\.id)
         launcher.manager.beginShutdown()
         await sessionTools.stop(); await projectTools.stop()

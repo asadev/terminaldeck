@@ -22,9 +22,7 @@ struct NativeCloudBootChoice: Sendable, Equatable {
 /// - Once stored, adding folders never moves it (the registry sorts folders, so "the first" is never used). If the
 ///   stored folder is no longer one of the project's folders, the choice is dropped and the rules above apply again.
 /// - A project that arrived through Cloud and has no folder here yet gets no place: its boot files wait.
-/// NOT given in this version: the AI account homes (`~/.claude`, `~/.codex`, `~/.gemini`, the app's own account
-/// folders). Proof P3 runs scratch copies on the person's own Mac, and a boot file must never be written into a
-/// real provider home from a scratch copy; they are added once a proof can run them against homes of its own.
+/// Provider homes come from the retained profile owner, including inactive accounts and conventional defaults.
 enum NativeCloudBootPlaces {
     struct Found: Sendable, Equatable {
         var places: [BackendCloudBootFilesPlace]
@@ -54,11 +52,71 @@ enum NativeCloudBootPlaces {
         return true
     }
     static func current(file: URL) async -> Found {
-        guard let registry = BackendPROJRegistry.installed, let projects = try? await registry.projects() else { return Found(places: [], choices: [], stored: [:]) }
+        // Homes need no registry. An unreadable registry is not "no projects": the stored choices are kept, never rewritten.
+        let listed = try? await BackendPROJRegistry.installed?.projects()
+        let projects = listed ?? []
         let stored = read(file)
-        let found = decide(projects, stored: stored)
-        if found.stored != stored { write(found.stored, to: file) }
+        var found = decide(projects, stored: stored)
+        if let rootOwner = await NativeCloudProjectFolderRoots.owner(file: file.deletingLastPathComponent().appendingPathComponent("project-folder-roots.json")),
+            let roots = try? await rootOwner.roots() {
+            for place in BackendCloudProjectFolderRoots.bootPlaces(projects: projects, roots: roots) {
+                if found.places.contains(where: { $0.sourceId == place.sourceId && $0.chosen }) { continue }
+                found.places.removeAll { $0.sourceId == place.sourceId }
+                found.places.append(place)
+                if place.projectID == nil {
+                    found.stored[place.identity] = place.root.path
+                    found.choices.removeAll { $0.projectId == place.identity }
+                }
+            }
+        }
+        found.places += await providerPlaces(file: file)
+        if listed != nil, found.stored != stored { write(found.stored, to: file) }
         return found
+    }
+    @MainActor
+    static func providerPlaces(file: URL) async -> [BackendCloudBootFilesPlace] {
+        guard let sessions = NativeCompositionRoot.shared.sessionsArea else { return [] }
+        let configuration = await sessions.agentSettingsAccountConfiguration()
+        let profiles = await profileList()
+        let rememberedFile = file.deletingLastPathComponent().appendingPathComponent("boot-provider-homes.json")
+        let remembered = (try? Data(contentsOf: rememberedFile)).flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) } ?? [:]
+        return BackendCloudBootHomes.places(configuration: configuration, profiles: profiles, remembered: remembered)
+    }
+    @MainActor
+    static func profileList() async -> [BackendAccountProfile] {
+        (try? await checkedProfileList()) ?? []
+    }
+    @MainActor
+    static func checkedProfileList() async throws -> [BackendAccountProfile] {
+        let raw = try await EngineBridge.shared.invokeNativeValue("profiles:list", [])
+        guard let profiles = raw["profiles"].elements else { throw CloudFailure.unavailable }
+        return try profiles.map { try JSONDecoder().decode(BackendAccountProfile.self, from: $0.encodedJSON()) }
+    }
+    @MainActor
+    static func resolveProject(_ project: String, root: String, file: URL) async throws -> BackendCloudBootFilesPlace? {
+        guard UUID(uuidString: root) != nil,
+            let owner = NativeCloudProjectFolderRoots.owner(file: file.deletingLastPathComponent().appendingPathComponent("project-folder-roots.json")) else { return nil }
+        let key = BackendCloudProjectFolderRoots.key(project: project, root: root)
+        let roots = try await owner.resolve([key])
+        guard let destination = roots[key] else { return nil }
+        return .init(kind: .project, identity: root, root: destination, chosen: true, projectID: project, rootID: root)
+    }
+    @MainActor
+    static func resolveHome(_ kind: CloudBootFilesPlaceKind, identity: String, file: URL) async throws -> BackendCloudBootFilesPlace? {
+        guard let sessions = NativeCompositionRoot.shared.sessionsArea else { throw CloudFailure.unavailable }
+        let configuration = await sessions.agentSettingsAccountConfiguration()
+        let profiles = await profileList()
+        guard let root = BackendCloudBootHomes.destination(kind: kind.rawValue, identity: identity, configuration: configuration, profiles: profiles) else { return nil }
+        let stateFile = file.deletingLastPathComponent().appendingPathComponent("boot-provider-homes.json")
+        var remembered = (try? Data(contentsOf: stateFile)).flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) } ?? [:]
+        // Make a new account home once. A home subsequently removed by hand stays missing.
+        if remembered[kind.rawValue]?.contains(identity) != true {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            remembered[kind.rawValue, default: []].append(identity)
+            try JSONEncoder().encode(remembered).write(to: stateFile, options: .atomic)
+            NativeCloudBrainRegistration.pageOpened()
+        }
+        return .init(kind: kind, identity: identity, root: root)
     }
     nonisolated static func decide(_ projects: [PROJProject], stored: [String: String]) -> Found {
         var found = Found(places: [], choices: [], stored: [:])

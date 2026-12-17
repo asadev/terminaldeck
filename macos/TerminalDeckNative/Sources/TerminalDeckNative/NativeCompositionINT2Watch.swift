@@ -42,7 +42,7 @@ extension NativeCompositionProduction {
             switch caller {
             case .app(let rpc): try authority.requireLocalUI(rpc)
             case .mcp(let native):
-                guard try await authority.resolve(native).caller.kind == .local else {
+                guard try await authority.resolve(native).caller.reachesLikeHoot else {
                     throw NativeRPCError(code: "not-granted", message: "Hoot's conversation belongs to the app owner.")
                 }
             }

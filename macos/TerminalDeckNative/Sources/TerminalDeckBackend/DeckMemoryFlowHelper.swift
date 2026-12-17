@@ -41,6 +41,9 @@ public struct DeckMemoryFlowHelperAnswer: Sendable, Equatable {
         public var replaces: Int?
         /// 3 to 6 words naming it, for lists (nil = the app uses the first words).
         public var short: String? = nil
+        /// 13 Dec (G3): for a correction or a preference, the person's own words as the helper copied them. The app keeps
+        /// them only when they really are in what the person wrote (`DeckMemoryFlowRules.hisWords`).
+        public var said: String? = nil
     }
     public struct Topic: Sendable, Equatable { public var title: String; public var text: String }
     public var result = ""
@@ -170,8 +173,9 @@ public enum DeckMemoryFlowHelperPrompt {
             var title = clean(item["title"].string, limit: 120)
             if title.isEmpty { title = String(text.prefix(60)) }
             let replaces = item["replaces"].number.flatMap { $0 == $0.rounded() && $0 >= 1 && $0 < 10_000 ? Int($0) : nil }
+            let said = clean(item["said"].string, limit: 1_200)
             answer.notes.append(.init(type: noteType(item["type"].string), title: title, text: text, replaces: replaces,
-                                      short: DeckMemoryShortTitle.cleaned(item["short"].string)))
+                                      short: DeckMemoryShortTitle.cleaned(item["short"].string), said: said.isEmpty ? nil : said))
         }
         for item in (value["topics"].elements ?? []).prefix(maximumTopics) {
             let title = clean(item["title"].string, limit: 120), text = clean(item["text"].string, limit: 4_000)

@@ -8,6 +8,7 @@ import TerminalDeckNativeCore
 /// Absent = saved passwords are not part of this run: no graph, no tool, no section on the Cloud page and no
 /// saved-password domain in the sync core. Fixtures pass none, or their own in-memory one.
 struct NativeCloudSecretsLive: Sendable {
+    typealias ArrivalSources = @Sendable (CloudArrivalWriteLifetime) async throws -> [any CloudSecretsLogicalStore]
     /// This Mac's saved-password key for one account and one device id. In the app: `keychain(appName:)`.
     let keyStore: @Sendable (_ subject: CloudSubject, _ deviceId: String) -> any CloudSecretsLocalKeyPort
     /// The window lane V's sheets attach to.
@@ -24,6 +25,10 @@ struct NativeCloudSecretsLive: Sendable {
     let known: BackendCloudSecretsKnown
     /// Starts routing the owners' own change events (by source id); the result removes the observers again.
     let changes: @Sendable (_ changed: @escaping @Sendable (_ sourceId: String) -> Void) -> @Sendable () -> Void
+    /// Invoked only by the enabled Arrival attachment, never by legacy account assembly.
+    /// The returned keeper must join that account's existing graph before W3 takes its owner cut.
+    var arrivalSources: ArrivalSources? = nil
+    var releasedAISettings: (@Sendable (_ subjectHash: String, _ deviceId: String) -> any CloudSecretsLogicalStore)? = nil
 
     /// The app's key place: the login Keychain, service "<appName> Cloud Secrets", one item per account AND device id,
     /// never a file. Refused in a test process, so no fixture can reach the real Keychain.
@@ -36,6 +41,37 @@ struct NativeCloudSecretsLive: Sendable {
 /// Builds one identity's saved passwords inside the account assembly. Returns nothing (and leaves the sync core
 /// without any saved-password domain) when a part is missing: absent, never half-built.
 enum NativeCloudSecretsAssembly {
+    static func arrivalSources(_ sources: NativeCloudSecretsLive.ArrivalSources?, lifetime: CloudArrivalWriteLifetime,
+        enabled: Bool, storageEntitled: Bool) async throws -> [any CloudSecretsLogicalStore] {
+        guard enabled, storageEntitled else { return [] }
+        try lifetime.check()
+        guard let sources else { throw CloudFailure.unavailable }
+        let offered = try await sources(lifetime)
+        try lifetime.check()
+        guard !offered.isEmpty else { throw CloudFailure.unavailable }
+        return offered
+    }
+    static func arrivalSources(_ context: NativeArrivalWaveContext) async throws -> [any CloudSecretsLogicalStore] {
+        try await context.shared.check()
+        guard context.shared.capabilities.enabled, context.shared.capabilities.storageEntitled else { return [] }
+        guard let live = context.secretOwners, let sources = live.arrivalSources,
+            let graph = await MainActor.run(body: { NativeCloudSecrets.shared.graph }),
+            !(await graph.isSealed()) else { throw CloudFailure.unavailable }
+        let offered = try await arrivalSources(sources, lifetime: context.shared.lifetime,
+            enabled: context.shared.capabilities.enabled, storageEntitled: context.shared.capabilities.storageEntitled)
+        try await context.shared.check()
+        guard await MainActor.run(body: { NativeCloudSecrets.shared.graph === graph }) else { throw CloudFailure.versionChanged }
+        let expected = Set(offered.map(\.sourceId))
+        await graph.tools.arrivalCoverage { [weak graph] in
+            guard let graph, !(await graph.isSealed()) else { throw CloudFailure.unavailable }
+            let missing = expected.subtracting(graph.sourceIds)
+            return graph.notSaved + missing.sorted().map { source in
+                source == "github" ? "The GitHub sign-in is not being saved in Cloud from this Mac."
+                    : "A saved-item source has not joined Cloud on this Mac."
+            }
+        }
+        return offered
+    }
     static func attach(_ live: NativeCloudSecretsLive, subject: CloudSubject, registration: CloudDeviceRegistration,
                        identity: BackendCloudAccountIdentity, control: BackendCloudSecretsControl, gate: BackendCloudSecretsGate,
                        now: @escaping @Sendable () -> Int64, outbox: any CloudOutboxPort, dataRoot: URL,
@@ -69,7 +105,10 @@ enum NativeCloudSecretsAssembly {
         // This Mac's own stores, before any secret is read: an earlier build's route is taken up (nothing otherwise).
         let migration = live.localStores(policy)
         try? await migration.resume()
-        guard let offered = try? await live.stores({ item in await interaction.confirmMCPAdd(item) }) else { return nil }
+        guard var offered = try? await live.stores({ item in await interaction.confirmMCPAdd(item) }) else { return nil }
+        if let settings = live.releasedAISettings { offered.append(settings(NativeCloudApplication.subjectHash(issuer: subject.issuer, userId: subject.sub), registration.deviceId)) }
+        // The browser owner contributes one account-bound profile router. Admission folds raw
+        // per-profile stores too, before the sync core's one-adapter-per-domain rule.
         let kept = BackendCloudSecretsLean.admitted(offered)
         guard !kept.isEmpty else { return nil }
         let conflicts = live.conflicts
@@ -84,8 +123,13 @@ enum NativeCloudSecretsAssembly {
             changed: { Task { @MainActor in NativeCloudSecrets.shared.reload() } }, turnsOnBySelf: true,
             startAgainAvailable: automatic != nil, automatic: automatic, passkey: passkey,
             spareOfferWait: BackendCloudSecretsGraph.randomSpareOfferWait, log: log) else { return nil }
+        await graph.tools.arrivalCoverage { [weak graph] in
+            guard let graph, !(await graph.isSealed()) else { throw CloudFailure.unavailable }
+            return graph.notSaved
+        }
         // Before the sync core is first needed: its saved-password domains and the content port that seals them.
-        engine.set(domains: BackendCloudSecretsLean.domains(kept), content: made.content)
+        // Reserve routing only; an absent browser contributes no adapter or inventory.
+        engine.set(domains: BackendCloudSecretsLean.domains(kept).union([CloudSecretsDomain.browserPassword.rawValue]), content: made.content)
         sink.listen { event in Task { await graph.event(event) } }
         let stop = live.changes { sourceId in Task { await graph.sourceChanged(sourceId) } }
         await graph.observing(stop)
@@ -438,21 +482,43 @@ enum NativeCloudKeysOwners {
     static func ownerReady() {
         let graph = NativeCloudSecrets.shared.graph
         Task {
-            await graph?.syncNow()
+            await graph?.refreshSavedItems()
             await MainActor.run { NativeCloudShelf.shared.sealedSoon() }
         }
     }
 }
 
-/// The app's live owners handed to saved passwords (lane V's wiring, "Lean first version"). Keys travel (15 Nov 2026):
-/// `api`, `tasks`, `receiver` and `mcp-user` are bound too, each under the delete rule. Bound before that:
-/// `servers` (server passwords and saved SSH keys, each with its server) and `voice`. NOT bound: `mcp-user` (its
-/// source reads the person's real Claude Code settings, so proof P3 cannot run it; it needs the clients
-/// composition's own writer), `api`, `ssh`, `tasks`, `receiver` (lane V: no owner that can be bound). Each of
-/// those is named as not saved on the page and in the tool.
+/// L2g supplies this only after composing the real browser lifecycle and account-bound keeper.
+/// No fallback reads another lane's private state or installs a second browser/password owner.
+struct NativeCloudBrowserPasswordsOwners: Sendable {
+    let store: BackendProjectSecretFilesSavedDeleteOwner
+    let changes: @Sendable (@escaping @Sendable () -> Void) -> @Sendable () -> Void
+
+    static func live(profiles: BackendBrowserProfiles, passwords: BackendBrowserPasswords,
+        stateRoot: URL, gate: @escaping @Sendable () async -> Bool,
+        removeCompared: @escaping @Sendable (BackendCloudBrowserPassword) async throws -> Bool,
+        changes: @escaping @Sendable (@escaping @Sendable () -> Void) -> @Sendable () -> Void,
+        macName: @escaping @Sendable (String) async -> String?,
+        serviceClock: @escaping @Sendable () async -> Int64?,
+        now: @escaping @Sendable () -> Int64) -> Self {
+        let router = BackendCloudBrowserPasswordsDomain(profiles: profiles, passwords: passwords)
+        let keeper = router.deleteRuleStore(stateRoot: stateRoot, gate: gate,
+            removeCompared: removeCompared, macName: macName, serviceClock: serviceClock, now: now)
+        return Self(store: keeper, changes: { changed in
+            // B7 installs the single raw observation. This fanout reuses that signal for the
+            // already-created legacy graph through the same keeper, with no second watcher.
+            changes {
+                changed()
+                keeper.arrivalSourceChanged()
+            }
+        })
+    }
+}
+
 @MainActor
 enum NativeCloudSecretsOwners {
-    static func live(appName: String, production: NativeCompositionProduction) throws -> NativeCloudSecretsLive? {
+    static func live(appName: String, production: NativeCompositionProduction,
+        browserPasswords: NativeCloudBrowserPasswordsOwners? = nil) throws -> NativeCloudSecretsLive? {
         // Without the Servers owner there is no source this version can save: saved passwords stay absent.
         guard let servers = production.serversOwner else { return nil }
         let root = production.root, configuration = production.configuration
@@ -462,14 +528,18 @@ enum NativeCloudSecretsOwners {
                 throw NativeRPCError(code: "read-only", message: "This copy of the app cannot change saved passwords.")
             }
         }
+        let browserPasswords = try browserPasswords ?? NativeCloudReleasedCredentials.browserPasswords(dataRoot: root.dataRoot)
+        let signing = NativeCloudReleasedCredentials.signing(production: production, requireWriter: requireWriter)
         // Lane V's logical store over the Servers owner's ONE live credentials object and server list.
         let port = servers.cloudSecrets(sourceId: "servers")
         let keys = BackendAccountVaultRecovery(configuration: configuration).cloudLocalKeyOwner()
         let dataRoot = root.dataRoot
+        let browserData = NativeCloudBrowserData.live(dataRoot: dataRoot, requireWriter: requireWriter)
         // Project secret files (14 Nov): one more store inside saved passwords (its own domain `project`).
         let secretFiles = NativeProjectSecretFiles.store(production: production, dataRoot: dataRoot, requireWriter: requireWriter)
         // Tasks everywhere (15 Nov): connected task systems' tokens, in the existing task-connection store, sealed like
         // every saved password. Only into a connection this Mac has (the connection itself travels with the tasks).
+        let released = NativeCloudReleasedSecrets(production: production, dataRoot: dataRoot, retained: secretFiles, requireWriter: requireWriter)
         let connected = NativeCloudRecordsOwners.connectedTasks
         // Keys travel: API accounts (read when asked), the Receiver's store, and his user-scope MCP servers.
         let apiOwner = BackendCloudKeysLateAPIOwner { await MainActor.run { NativeCloudKeysOwners.apiAccounts } }
@@ -486,7 +556,7 @@ enum NativeCloudSecretsOwners {
             return true
         }
         let thisMac: @Sendable () async -> String? = { NativeProjectSecretFiles.deviceName() }
-        return NativeCloudSecretsLive(
+        var live = NativeCloudSecretsLive(
             keyStore: try NativeCloudSecretsLive.keychain(appName: appName),
             window: { NSApp?.keyWindow ?? NSApp?.mainWindow },
             stores: { _ in
@@ -500,6 +570,10 @@ enum NativeCloudSecretsOwners {
                 var stores: [any CloudSecretsLogicalStore] = [port.deleteRuleStore(stateRoot: deleteRoot, gate: deleteGate, macName: macName, serviceClock: serviceClock, now: clock)]
                 if let voice { stores.append(BackendCloudSecretsSavedDeleteOwners.voice(voice, stateRoot: deleteRoot, gate: deleteGate, macName: macName, serviceClock: serviceClock, now: clock)) }
                 stores.append(secretFiles)
+                stores.append(contentsOf: try await released.stores(gate: deleteGate, serviceClock: serviceClock))
+                stores.append(browserPasswords.store)
+                stores.append(signing)
+                stores.append(browserData.store)
                 if let connected {
                     let tokens = BackendCloudSecretsTaskStore(sourceId: "tasks", tokens: connected.cloudTokens,
                         connectionIds: { try await connected.cloudConnectionIDs() },
@@ -547,9 +621,14 @@ enum NativeCloudSecretsOwners {
             conflicts: BackendCloudSecretsConflicts(dataRoot: dataRoot, requireWriter: requireWriter),
             known: BackendCloudSecretsKnown(dataRoot: dataRoot, requireWriter: requireWriter),
             changes: { changed in
+                let stopReleased = released.observe(changed)
                 // The Servers owner tells after each saved or forgotten sign-in. The voice key has no signal of its
                 // own: it is captured at start, on "Sync now" and whenever the sync core reconnects.
                 port.observe { changed("servers") }
+                let stopBrowserPasswords = browserPasswords.changes {
+                    changed(BackendCloudBrowserPasswordsDomain.source)
+                }
+                let stopBrowserData = browserData.changes { changed(BackendCloudBrowserData.source) }
                 // A connected task system's token saved here is taken at once.
                 if let connected { Task { await connected.setTokenSaved { changed("tasks") } } }
                 // A WhatsApp key added or replaced here is taken at once.
@@ -562,14 +641,20 @@ enum NativeCloudSecretsOwners {
                     while !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 600 * 1_000_000_000)
                         guard !Task.isCancelled else { return }
-                        for source in ["api", "receiver", "mcp-user", "ssh", BackendWhatsAppKeysStore.source] { changed(source) }
+                        for source in ["api", "receiver", "mcp-user", "ssh", "key-files", "github", "provider-logins", "ai-settings", BackendWhatsAppKeysStore.source, BackendCloudSigningStore.source] { changed(source) }
                     }
                 }
                 return {
+                    stopReleased()
                     port.observe(nil); looks.cancel(); keyLooks.cancel()
+                    stopBrowserPasswords()
+                    stopBrowserData()
                     NativeWhatsAppEngineBox.shared.setKeysChanged(nil)
                     if let connected { Task { await connected.setTokenSaved(nil) } }
                 }
             })
+        live.releasedAISettings = NativeCloudAISettings.factory(production: production, requireWriter: requireWriter)
+        if released.hasGitHub { live.arrivalSources = { try await released.arrivalSources($0) } }
+        return live
     }
 }

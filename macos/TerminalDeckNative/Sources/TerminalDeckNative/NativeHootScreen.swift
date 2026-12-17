@@ -2,16 +2,8 @@ import SwiftUI
 import TerminalDeckBackend
 import TerminalDeckNativeCore
 
-// Hoot's window, drawn in Swift (lane R) — src/renderer/copilot/CopilotView.tsx,
-// with the window bar's Restart (CopilotRestart.tsx) and, while another machine's
-// Hoot is chosen, the bar that names it ("on <machine>").
-//
-// Top to bottom, as the page draws it: the bar (Hoot's session bar and Restart);
-// which machine's Hoot (G's `NativeCopilotMachines`, nothing with one machine);
-// the record strip (sign-in notices, a failed start, the turn that opened the
-// window and A's `NativeTourRecap`), capped and scrolling;
-// then Hoot's terminal — or another machine's conversation (G's
-// `NativeRemoteCopilot`), or the "not running" page with Start it.
+// One Hoot page for this account. Other devices' readable history joins its chat;
+// the local owner still handles sending and AI context.
 
 /// Hoot on this computer: its state, its sign-in, and what the strip reads.
 @MainActor
@@ -114,7 +106,6 @@ final class NativeHootModel {
 struct NativeHootScreen: View {
     private let fixturePhonePanels: [NativeUIGSessionSimulatorController]?
     private let fixtureTrailing: AnyView?
-    @AppStorage("page.hoot.machine21") private var chosenMachine = ""
     @State private var chat: NativeHootChatModel
     @Environment(\.nativeScreenActive) private var screenActive
     private let fixtureMode: Bool
@@ -131,17 +122,12 @@ struct NativeHootScreen: View {
         _chat = State(initialValue: fixture.map { NativeHootChatModel(fixture: $0) } ?? .shared)
     }
     private var local: NativeHootModel? { fixtureMode ? nil : .shared }
-    private var machines: NativeCopilotMachinesModel? { fixtureMode ? nil : .shared }
     var body: some View {
-        let remote = machines?.machine(chosenMachine).flatMap { $0.id.isEmpty ? nil : $0 }
         let profile = !fixtureMode && HootProfileRoute.shared.showing
         ZStack {
         // The chat stays alive under the profile (scroll and draft survive), just hidden.
         VStack(spacing: 0) {
-            header(remote: remote)
-            if let remote {
-                NativeRemoteCopilot(machine: remote).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            header()
                 NativeUIGSessionSimulatorHost(session: NativeHootSimulatorOwner.shared, content: {
                     HStack(spacing: 0) {
                         NativeHootChat(model: chat, notices: notices, lists: lists).frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
@@ -149,11 +135,10 @@ struct NativeHootScreen: View {
                         if let fixtureTrailing { fixtureTrailing }
                     }
                 }, panels: fixtureMode ? (fixturePhonePanels ?? []) : nil)
-            }
         }
         .opacity(profile ? 0 : 1).allowsHitTesting(!profile).accessibilityHidden(profile)
         // Hidden under the profile, the chat's box lets go of the keyboard (its draft stays).
-        .nativeSessionInputScope(ownerID: "hoot/" + chosenMachine + (remote == nil ? "/" + chat.conversationID : ""))
+        .nativeSessionInputScope(ownerID: "hoot/" + chat.conversationID)
         .environment(\.nativeScreenActive, screenActive && !profile)
         // Hoot's profile takes the whole page under the tab strip (it draws its own header).
         if profile { HootProfileView(onBack: { HootProfileRoute.close() }) }
@@ -165,8 +150,14 @@ struct NativeHootScreen: View {
             // 15 Nov (items 17, 23): Hoot's choices and lists are read as the page opens, never after a click.
             if brain.loaded { brain.refreshQuietly() } else { brain.load() }
             lists.load()
-            local?.start(); machines?.start()
+            local?.start()
             local?.readTurnsIfWanted(started: false)
+        }
+        .task(id: fixtureMode ? "fixture" : NativeCloudChats.shared.hootHistoryRevision) {
+            if !fixtureMode { NativeCloudChats.shared.showHootHistory(in: chat) }
+        }
+        .onChange(of: fixtureMode ? 0 : NativeCloudChats.shared.hootHistoryContentRevision) {
+            if !fixtureMode { NativeCloudChats.shared.showHootHistory(in: chat, fetch: false) }
         }
         .onDisappear { if !fixtureMode { local?.focus = nil } }
     }
@@ -175,10 +166,10 @@ struct NativeHootScreen: View {
         let started = HootScreen.started(metas: local.metas, sidebar: AppModel.shared.sidebar)
         return AnyView(HootStrip(model: local, elsewhere: false, started: started, cap: 240))
     }
-    private func header(remote: CopilotMachineRow?) -> some View {
+    private func header() -> some View {
         HStack(spacing: 12) {
             // Hoot's avatar and name open his profile (the status line keeps its own link).
-            HootAvatar(state: chat.avatarState, animated: !fixtureMode, showsStatus: remote == nil)
+            HootAvatar(state: chat.avatarState, animated: !fixtureMode, showsStatus: true)
                 .contentShape(.circle).onTapGesture { if !fixtureMode { HootProfileRoute.open() } }
                 .help("Open Hoot's profile").accessibilityAddTraits(.isButton).accessibilityLabel("Open Hoot's profile")
                 .accessibilityAction { if !fixtureMode { HootProfileRoute.open() } } // L5: a press from VoiceOver opens the profile too
@@ -186,9 +177,6 @@ struct NativeHootScreen: View {
                 Button { if !fixtureMode { HootProfileRoute.open() } } label: {
                     Text("Hoot").font(.system(size: 20, weight: .semibold)).foregroundStyle(.primary)
                 }.buttonStyle(.plain).help("Open Hoot's profile")
-                if let remote {
-                    Text("On \(remote.name)").font(.callout).foregroundStyle(.secondary)
-                } else {
                     // 15 Nov (item 20): Hoot's account where the New session page has its account, after a dot.
                     HStack(spacing: 6) {
                         HootStatusLine(state: chat.avatarState, text: chat.status,
@@ -204,14 +192,11 @@ struct NativeHootScreen: View {
                             .font(.system(size: 11)).foregroundStyle(.orange)
                             .help("Hoot is running without the app's guard on its own records (its action log, routines, trusted devices, access keys and plugin grants). The app tries again every 30 seconds and restarts Hoot with the guard as soon as it holds; the chat is kept. Why: " + off)
                     }
-                }
             }
             Spacer(minLength: 12)
-            if let machines, machines.machines.count > 1 {
-                NativeCopilotMachines(chosen: $chosenMachine)
-            }
+            if !fixtureMode { AgentDoorButton() }
             Button("New chat", systemImage: "square.and.pencil") { chat.newChat() }
-                .buttonStyle(.bordered).disabled(remote != nil || chat.busy || chat.sending || chat.changingConversation)
+                .buttonStyle(.bordered).disabled(chat.busy || chat.sending || chat.changingConversation)
             NativeUIGSessionSimulatorButton(session: NativeHootSimulatorOwner.shared, panels: fixtureMode ? (fixturePhonePanels ?? []) : nil)
                 .disabled(fixtureMode)
             // Asad (12 Oct): no Handoff button up here; each message has its own (under the message).

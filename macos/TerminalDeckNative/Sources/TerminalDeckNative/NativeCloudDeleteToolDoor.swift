@@ -42,6 +42,7 @@ enum NativeCloudDeleteToolDoor {
         all += await recordTargets()
         all += await fileTargets()
         all += await secretTargets()
+        all += try await NativeArrivalWavePresentation.shared.deleteTargets()
         // Sessions in the Cloud: every chat of the account the Cloud holds, by its name (Everywhere, into the Bin).
         all += await MainActor.run { NativeCloudChats.shared.deleteTargets() }
         return all

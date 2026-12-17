@@ -417,3 +417,14 @@ public actor BackendAccountVault {
     public func summaries() throws -> [BackendAccountVaultSummary] { try open(); return allSummaries() }
     public func close() { loaded = nil; lockedReason = nil; setAsideBeforeWrite = false; lease = nil }
 }
+
+
+extension BackendAccountVault {
+    /// Existing owner performs the comparison and removal in one actor turn.
+    func cloudRemoveSlot(_ accountID: String, slot: String, expecting: String) throws -> Bool {
+        try open()
+        guard let current = readSlot(accountID, slot: slot) else { return true }
+        guard current == expecting else { return false }
+        return dropSlot(accountID, slot: slot).ok
+    }
+}

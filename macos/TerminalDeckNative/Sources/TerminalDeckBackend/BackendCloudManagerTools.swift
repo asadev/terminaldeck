@@ -317,9 +317,12 @@ public struct BackendCloudDeleteDoor: Sendable {
         public let kindTitle: String
         public let placeName: String?
         public let folder: String?
-        public init(item: CloudDeleteItem, kindTitle: String? = nil, placeName: String? = nil, folder: String? = nil) {
+        /// A known project without its resolved folder is not an account-wide item.
+        public let projectId: String?
+        public init(item: CloudDeleteItem, kindTitle: String? = nil, placeName: String? = nil, folder: String? = nil,
+                    projectId: String? = nil) {
             self.item = item; self.kindTitle = kindTitle ?? BackendCloudDeleteDoor.title(ofKind: item.kind)
-            self.placeName = placeName; self.folder = folder
+            self.placeName = placeName; self.folder = folder; self.projectId = projectId
         }
     }
     /// The calling session's and agent's NAMES at the moment of the delete (never ids).
@@ -352,6 +355,9 @@ public struct BackendCloudDeleteDoor: Sendable {
     public var now: @Sendable () async -> Int64
     /// Better names than the tool door knows (a task agent's session, Hoot); nil = the door's own.
     public var names: @Sendable (BackendMCPCallContext) async -> CallerNames?
+    /// The existing serving caller/session witness supplies this value. Display-name guesses do
+    /// not create a session identity for Hoot or a keyed caller.
+    public var attributedActor: (@Sendable (BackendMCPCallContext) async throws -> CloudDeleteActor)?
 
     public init(targets: @escaping @Sendable () async throws -> [Target],
                 owners: @escaping @Sendable () async -> [String: any CloudDeleteOwning],
@@ -360,9 +366,12 @@ public struct BackendCloudDeleteDoor: Sendable {
                 thisMac: @escaping @Sendable () async -> Mac?,
                 gateOpen: @escaping @Sendable () async -> Bool,
                 now: @escaping @Sendable () async -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
-                names: @escaping @Sendable (BackendMCPCallContext) async -> CallerNames? = { _ in nil }) {
-        self.targets = targets; self.owners = owners; self.route = route; self.folderOf = folderOf
-        self.thisMac = thisMac; self.gateOpen = gateOpen; self.now = now; self.names = names
+                names: @escaping @Sendable (BackendMCPCallContext) async -> CallerNames? = { _ in nil },
+                attributedActor: (@Sendable (BackendMCPCallContext) async throws -> CloudDeleteActor)? = nil) {
+        self.targets = targets
+        self.owners = { await owners().mapValues { BackendCloudDeleteLiveOwner(owner: $0) } }
+        self.route = route; self.folderOf = folderOf
+        self.thisMac = thisMac; self.gateOpen = gateOpen; self.now = now; self.names = names; self.attributedActor = attributedActor
     }
     /// Before the app installs its own: the Cloud is not open.
     public static let none = BackendCloudDeleteDoor(targets: { throw BackendCloudManagerTools.signedOut }, owners: { [:] },
@@ -399,10 +408,10 @@ public struct BackendCloudDeleteDoor: Sendable {
     /// The caller's project scope: the person and Hoot reach everything; any other caller reaches an item of a project
     /// only when the tool door admits that project's folder; an item in no project is reached by AI sessions on this Mac,
     /// never by a key narrowed to some folders.
-    public static func reaches(folder: String?, caller: BackendDeckToolsAppCaller, access: BackendDeckToolsAppAccess,
+    public static func reaches(folder: String?, projectId: String? = nil, caller: BackendDeckToolsAppCaller, access: BackendDeckToolsAppAccess,
                                context: BackendMCPCallContext) async -> Bool {
         if caller.kind == .local { return true }
-        guard let folder, !folder.isEmpty else { return caller.kind == .session }
+        guard let folder, !folder.isEmpty else { return projectId == nil && caller.kind == .session }
         return (try? await access.knownFolder(context, folder)) != nil
     }
 
@@ -428,12 +437,24 @@ public struct BackendCloudDeleteDoor: Sendable {
     /// One actor for one tool call: by an AI, this Mac, the names, the service time and ONE new group.
     public static func aiActor(names: CallerNames, door: BackendCloudDeleteDoor) async throws -> CloudDeleteActor {
         guard let mac = await door.thisMac() else { throw BackendCloudManagerTools.signedOut }
+        // A connected AI app has no terminal session. Arrival validates its stricter
+        // attribution at the witnessed actor or the active W8 publication boundary.
         return CloudDeleteActor(by: .ai, mac: mac.id, macName: mac.name, session: names.session, agent: names.agent,
                                 at: await door.now(), group: UUID().uuidString.lowercased())
     }
     /// The same for a caller the deck-tools door resolved.
     public static func aiActor(_ context: BackendMCPCallContext, caller: BackendDeckToolsAppCaller, access: BackendDeckToolsAppAccess,
                                door: BackendCloudDeleteDoor) async throws -> CloudDeleteActor {
+        if let witnessed = door.attributedActor {
+            let actor = try await witnessed(context)
+            guard actor.by == .ai, let session = actor.session, !session.isEmpty,
+              let mac = await door.thisMac(), actor.mac.lowercased() == mac.id.lowercased() else {
+                throw BackendArrivalW8Delete.Failure.invalidAuthority
+            }
+            _ = try BackendArrivalRecords.catalogDeleteIntent(actor.intent(place: "", scope: .everywhere),
+              removals: [.init(kind: "memory", projectId: nil, items: try .init(1))])
+            return actor
+        }
         let names: CallerNames
         if let better = await door.names(context) { names = better } else { names = await callerNames(context, caller: caller, access: access) }
         return try await aiActor(names: names, door: door)
@@ -477,7 +498,18 @@ public struct BackendCloudDeleteDoor: Sendable {
             guard let chosen = CloudDeleteScope(rawValue: raw.lowercased()) else { throw NativeRPCError.invalidArguments("scope is everywhere (the default) or cloud.") }
             scope = chosen
         } else { scope = .everywhere }
-        let targets = try await door.targets().filter { !BackendCloudManagerTools.isSidecar($0.item.place) && !BackendCloudManagerTools.isSidecar($0.item.id) }
+        let listed = try await door.targets().filter { !BackendCloudManagerTools.isSidecar($0.item.place) && !BackendCloudManagerTools.isSidecar($0.item.id) }
+        // Active wave routes can describe the same actual item as the released list. Selection
+        // resolves that identity once, before names are matched; the owner map selects its writer.
+        var unique: [String: Target] = [:]
+        for target in listed {
+            let key = door.route(target.item) + "\n" + BackendCloudDeletePage.key(target.item)
+            let previous = unique[key]
+            // A wave replacement must retain the released target's project grant.
+            unique[key] = Target(item: target.item, kindTitle: target.kindTitle, placeName: target.placeName ?? previous?.placeName,
+                folder: target.folder ?? previous?.folder, projectId: target.projectId ?? previous?.projectId)
+        }
+        let targets = unique.keys.sorted().compactMap { unique[$0] }
         var chosen: [Target] = []
         for ref in wanted {
             let target = try pick(targets, ref)
@@ -485,7 +517,7 @@ public struct BackendCloudDeleteDoor: Sendable {
         }
         // Only what the caller's project scope allows; one item outside it and nothing is deleted.
         for target in chosen {
-            if !(await reaches(folder: target.folder, caller: caller, access: access, context: context)) {
+            if !(await reaches(folder: target.folder, projectId: target.projectId, caller: caller, access: access, context: context)) {
                 throw NativeRPCError(code: "not-granted", message: "“\(target.item.name)” belongs to a project this caller cannot reach. Nothing was deleted.")
             }
         }
@@ -670,4 +702,22 @@ public struct BackendCloudDeleteDoor: Sendable {
     public static func recordTarget(kind: String, id: String, name: String, placeName: String?, folder: String?) -> Target {
         .init(item: .init(id: id, kind: kind, name: name, place: id), placeName: placeName, folder: folder)
     }
+}
+
+
+/// The AI door carries only live operations. Denials occur before any underlying Bin or retained
+/// generation call; manual pages obtain their actual owners through their separate existing map.
+private struct BackendCloudDeleteLiveOwner: CloudDeleteOwning {
+  let owner: any CloudDeleteOwning
+  func deleteItems(_ items: [CloudDeleteItem], scope: CloudDeleteScope, by actor: CloudDeleteActor) async throws -> CloudBinGroup {
+    try await owner.deleteItems(items, scope: scope, by: actor)
+  }
+  func bringBack(_ items: [CloudDeleteItem], to destination: CloudBringBackDestination) async throws -> [CloudDeleteItem] {
+    try await owner.bringBack(items, to: destination)
+  }
+  func notHere() async throws -> [CloudNotHereItem] { try await owner.notHere() }
+  func canDeleteEverywhere() async -> Bool { await owner.canDeleteEverywhere() }
+  func binGroups() throws -> [CloudBinGroup] { throw BackendArrivalW8Delete.Failure.manualOnly }
+  func putBackGroup(_ group: String) throws -> [CloudDeleteItem] { throw BackendArrivalW8Delete.Failure.manualOnly }
+  func deleteForGood(_ items: [CloudDeleteItem]) throws { throw BackendArrivalW8Delete.Failure.manualOnly }
 }

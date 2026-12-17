@@ -82,6 +82,99 @@ final class CloudSyncContentsTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try s.contents(thisDevice: mac, held: [held]).held, [held])
     }
 
+    private func op(_ record: String, domain: String, time: Int64, payload: CloudValue? = nil) throws -> CloudOperation {
+        let base = try op(record, device: mac, time: time)
+        let body = payload ?? base.payload
+        return .init(v: 1, opId: base.opId, originDevice: mac, domain: domain, entityId: base.opId, revision: base.opId, parents: [], kind: .put,
+                     projectId: nil, source: .init(sourceId: domain + "/source", recordId: record), createdAt: time, payload: body,
+                     payloadHash: CloudSyncBytes.hash(try CloudSyncCanonical.encode(body)))
+    }
+
+    /// 15 Dec (SYNC-DRAIN.md, Part 2): the window was one for the whole store. 13,500 queued AI files and the ones just sent
+    /// filled it, so agents, tasks, projects, settings, artifacts and notes were not read and the phone showed 0 of each.
+    func testALongQueueOfOneKindNeverHidesTheOthers() throws {
+        let s = try store()
+        var position: UInt64 = 0
+        func sent(_ operation: CloudOperation) throws {
+            position += 1
+            try s.finishApply(id: "segment-\(position)", seq: CloudSequence(position), digest: "d\(position)", operations: [operation], committedAt: operation.createdAt)
+        }
+        // His agents, a task and a note: the oldest records. Then AI files, sent and still going up, far more than the window.
+        for n in 0..<3 { try sent(try op("agent:\(n)", domain: "agents", time: Int64(1_000 + n))) }
+        try sent(try op("task:1", domain: "tasks", time: 1_100))
+        try sent(try op("file/note.md", domain: "brain/memory/i01", time: 1_200))
+        for n in 0..<20 { try sent(try op("file/sent-\(n).md", domain: "brain/files/i09", time: Int64(2_000 + n))) }
+        for n in 0..<20 { _ = try s.enqueue([try op("file/going-\(n).md", domain: "brain/files/i09", time: Int64(3_000 + n))]) }
+        // One of the sent files has a newer version going up: it is not settled.
+        _ = try s.enqueue([try op("file/sent-19.md", domain: "brain/files/i09", time: 4_000)])
+
+        let contents = try s.contents(thisDevice: mac, held: [], limit: 5)
+        func count(_ domain: String, _ standing: CloudSyncContents.Standing) -> Int { contents.items.filter { $0.key.domain == domain && $0.standing == standing }.count }
+        XCTAssertEqual(count("agents", .inCloud), 3)
+        XCTAssertEqual(count("tasks", .inCloud), 1)
+        XCTAssertEqual(count("brain/memory/i01", .inCloud), 1)
+        XCTAssertEqual(count("brain/files/i09", .inCloud), 4, "the newest five that were sent, without the one being replaced")
+        XCTAssertEqual(contents.items.first { $0.key.recordId == "file/sent-19.md" }?.standing, .sending)
+        XCTAssertEqual(contents.items.first { $0.key.recordId == "file/sent-19.md" }?.changes.map(\.at), [4_000, 2_019])
+        XCTAssertEqual(contents.queued, 21, "the number is the whole queue, not the window")
+        XCTAssertTrue(contents.wasRead)
+        XCTAssertFalse(CloudSyncContents.empty.wasRead)
+    }
+
+    /// 15 Dec: his AI files are many and each change is a record, so this kind is read further back; a table of which only
+    /// totals are shown is not read far; every other kind has the caller's window.
+    func testEachKindIsReadAsFarBackAsItNeeds() {
+        XCTAssertEqual(CloudSyncStore.contentsWindow(CloudBootFilesFormat.domain, limit: 20_000), 100_000)
+        XCTAssertEqual(CloudSyncStore.contentsWindow("agents", limit: 20_000), 20_000)
+        XCTAssertEqual(CloudSyncStore.contentsWindow("brain/memory/i01", limit: 20_000), 20_000)
+        XCTAssertEqual(CloudSyncStore.contentsWindow("brain/memory/i02", limit: 20_000), 1_000)
+        XCTAssertEqual(CloudSyncStore.contentsWindow(CloudBootFilesFormat.domain, limit: 5), 5)
+        XCTAssertEqual(CloudSyncStore.contentsWindow("agents", limit: -1), 0)
+    }
+
+    /// The fields are taken inside SQLite. A settled record without its content, a size as a number, and one damaged record
+    /// between good ones: the good ones are all listed, only the damaged one is left out.
+    func testFieldsAreReadWithoutTheContentAndOneDamagedRecordHidesNothing() throws {
+        let s = try store()
+        let number = try op("file/a.md", domain: "brain/memory/i01", time: 1_000, payload: CloudValue(.object([.init("bytes", .number(77))])))
+        let plain = try op("file/b \"quoted\" ü.md", domain: "brain/memory/i01", time: 1_001), bad = try op("file/c.md", domain: "brain/memory/i01", time: 1_002)
+        let bare = try op("file/d.md", domain: "brain/memory/i01", time: 1_003)
+        for (n, operation) in [number, plain, bad, bare].enumerated() {
+            try s.finishApply(id: "segment-\(n + 1)", seq: CloudSequence(UInt64(n + 1)), digest: "d\(n)", operations: [operation], committedAt: nil)
+        }
+        try s.execute("UPDATE records SET bytes=? WHERE opId=?", [try CloudSyncCanonical.encode(CloudSyncStore.skeleton(bare)), Data(bare.opId.utf8)])
+        let whole = try s.contents(thisDevice: mac, held: [])
+        XCTAssertEqual(whole.items.map(\.key.recordId), ["file/d.md", "file/c.md", "file/b \"quoted\" ü.md", "file/a.md"])
+        XCTAssertEqual(whole.items.map(\.bytes), [nil, 2048, 2048, 77])
+        XCTAssertEqual(whole.items.map(\.seq), [CloudSequence(4), CloudSequence(3), CloudSequence(2), CloudSequence(1)])
+        // The damaged one. A new record is added too, so the answer is read again and not the kept one.
+        try s.execute("UPDATE records SET bytes=? WHERE opId=?", [Data("{not json".utf8), Data(bad.opId.utf8)])
+        try s.finishApply(id: "segment-9", seq: CloudSequence(9), digest: "d9", operations: [try op("file/e.md", domain: "brain/memory/i01", time: 1_004)], committedAt: nil)
+        let after = try s.contents(thisDevice: mac, held: [])
+        XCTAssertEqual(after.items.map(\.key.recordId), ["file/e.md", "file/d.md", "file/b \"quoted\" ü.md", "file/a.md"])
+        XCTAssertEqual(after.items.last?.bytes, 77)
+    }
+
+    /// While nothing moves the same answer is given again; whatever moves an item's standing is seen at the next read.
+    func testTheKeptAnswerIsDroppedWhenAnythingMoves() throws {
+        let s = try store()
+        let file = try op("file/a.md", domain: "brain/files/i09", time: 1_000)
+        _ = try s.enqueue([file])
+        XCTAssertEqual(try s.contents(thisDevice: mac, held: []).items.map(\.standing), [.sending])
+        XCTAssertEqual(try s.contents(thisDevice: mac, held: []).items.map(\.standing), [.sending])
+        try s.execute("UPDATE outbox SET state='parked' WHERE opId=?", [Data(file.opId.utf8)])
+        XCTAssertEqual(try s.contents(thisDevice: mac, held: []).items.map(\.standing), [.notSent])
+        try s.execute("UPDATE outbox SET state='queued' WHERE opId=?", [Data(file.opId.utf8)])
+        XCTAssertEqual(try s.contents(thisDevice: mac, held: []).items.map(\.standing), [.sending])
+        try s.finishApply(id: "segment-1", seq: CloudSequence(1), digest: "d1", operations: [file], committedAt: 1_500)
+        let sent = try s.contents(thisDevice: mac, held: [])
+        XCTAssertEqual(sent.items.map(\.standing), [.inCloud])
+        XCTAssertEqual(sent.items.first?.seq, CloudSequence(1))
+        // Waiting devices are never taken from the kept answer.
+        let held = CloudHeldDevice(deviceId: stranger, firstHeldSeq: CloudSequence(7), firstHeldSecretsSeq: nil, packs: 1, operations: 2, byDomain: [], firstSeenAt: 4_200, counting: false)
+        XCTAssertEqual(try s.contents(thisDevice: mac, held: [held]).held, [held])
+    }
+
     func testAnEmptyStoreKnowsNothingAndTheArrivalIsRecordedOnce() throws {
         let s = try store()
         let contents = try s.contents(thisDevice: mac, held: [])

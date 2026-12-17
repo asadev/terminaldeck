@@ -68,6 +68,7 @@ extension DeckMemoryStore {
                 CREATE TABLE IF NOT EXISTS cloud.cloud_memory_receipt_wait(seq INTEGER PRIMARY KEY AUTOINCREMENT,op_id TEXT NOT NULL UNIQUE);
                 CREATE TABLE IF NOT EXISTS cloud.cloud_memory_seq_versions(seq INTEGER NOT NULL,resource_key TEXT NOT NULL,inventory TEXT,version TEXT NOT NULL,parents BLOB NOT NULL,PRIMARY KEY(seq,resource_key));
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_parts_version ON cloud_memory_parts(resource_key,revision,part);
+                CREATE INDEX IF NOT EXISTS cloud.cloud_memory_parts_many ON cloud_memory_parts(store_id,resource_key,revision,part,total) WHERE total>1;
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_versions_key ON cloud_memory_versions(resource_key);
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_versions_revision ON cloud_memory_versions(revision);
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_seq_versions_version ON cloud_memory_seq_versions(version);

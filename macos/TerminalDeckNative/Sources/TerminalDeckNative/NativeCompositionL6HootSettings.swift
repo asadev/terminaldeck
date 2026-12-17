@@ -24,7 +24,7 @@ extension NativeCompositionProduction {
                                    requireWindow: { context in try authority.requireLocalUI(context) })
         let visible: @Sendable (BackendMCPCallContext) async throws -> Void = { native in
             let current = try await authority.resolve(native)
-            guard current.caller.kind == .local, !current.cancellation.isCancelled else {
+            guard current.caller.reachesLikeHoot, !current.cancellation.isCancelled else {
                 throw NativeRPCError(code: "access-denied", message: "Hoot's settings belong to this Mac's owner.")
             }
         }

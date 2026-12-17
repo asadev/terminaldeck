@@ -34,6 +34,14 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
     }
 
     private nonisolated let deletes: RecordsDeleteLedger
+    private final class BoundAccount: @unchecked Sendable {
+        struct Ticket: Sendable { let account: CloudBrainAgentsAccount; let revision: String }
+        private let lock = NSLock()
+        private var value: Ticket?
+        var current: Ticket? { lock.withLock { value } }
+        func set(_ account: CloudBrainAgentsAccount, revision: String) { lock.withLock { value = Ticket(account: account, revision: revision) } }
+    }
+    private nonisolated let boundAccount = BoundAccount()
     private var removeEntry: (@Sendable (String) async throws -> Void)?
     private var restoreEntry: (@Sendable (PROJProject) async throws -> Void)?
     private let registry: BackendPROJRegistry
@@ -254,10 +262,14 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         }
         do {
             if current == nil, binned != nil {
-                guard let restoreEntry else { throw CloudRecordRefusal(reason: "The project registry restore writer has not been connected.") }
-                try await restoreEntry(project)
+                if await registry.arrivalHasProjectScope() {
+                    try await commitProject(.restore(project), expecting: current, mark: mark)
+                } else {
+                    guard let restoreEntry else { throw CloudRecordRefusal(reason: "The project registry restore writer has not been connected.") }
+                    try await restoreEntry(project)
+                }
                 try deletes.takeBin(entity)
-            } else { try await registry.cloudLeanWrite(project) }
+            } else { try await commitProject(.lean(project), expecting: current, mark: mark) }
         }
         catch let error as NativeRPCError { throw CloudRecordRefusal(reason: "Not applied on this Mac: " + error.message) }
         if mark?.mark == .onlyOnThisMac { try deletes.clearMark(entity); try deletes.takeBin(entity) }
@@ -320,7 +332,27 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
     /// The adapter for this owner and one signed-in account. Lane A's wiring registers it through
     /// `CloudBrainRecordActivation`; nothing here registers itself.
     public nonisolated func adapter(store: CloudBrainAgentsStore, account: CloudBrainAgentsAccount, origins: CloudBrainRecordOrigins) throws -> CloudBrainRecordAdapter {
-        try deletes.bind(store: store, account: account)
+        let deletes = self.deletes
+        let revision = try registry.arrivalBindProjectMarks(account: account, bind: {
+            try deletes.bind(store: store, account: account)
+        }, guardCommit: { projects, commit in
+            try deletes.arrivalWithState(lease: nil, externallyFenced: true) { state, _ in
+                for project in projects where try state.mark(at: Self.kind.entity(project)) != nil {
+                    throw CloudFailure.versionChanged
+                }
+                try commit()
+            }
+        }, apply: { effects in
+            try deletes.arrivalWithState(lease: nil, externallyFenced: true) { state, _ in
+                for effect in effects {
+                    let current = try state.mark(at: effect.entity)
+                    guard current == effect.before || current == effect.after else { throw CloudFailure.versionChanged }
+                    if let mark = effect.after { try state.putMark(mark) }
+                    else { try state.clearMark(at: effect.entity) }
+                }
+            }
+        })
+        boundAccount.set(account, revision: revision)
         return try CloudBrainRecordAdapter(domain: Self.domain, inventoryRow: Self.inventoryRow, sourceId: Self.sourceID, kinds: [Self.kind], store: store,
             account: account, owner: self, origins: origins, exclusions: Self.exclusions)
     }
@@ -333,20 +365,44 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
                                 restore: @escaping @Sendable (PROJProject) async throws -> Void) {
         removeEntry = remove; restoreEntry = restore
     }
-    private func removeProjectEntry(_ id: String) async throws {
-        // Without a writer of its own, the registry's entry-only removal (what the app connects anyway).
-        guard let removeEntry else { try await registry.cloudDeleteEntryOnly(id); return }
-        try await removeEntry(id)
+    private func removeProjectEntry(_ id: String, expecting: PROJProject?, mark: CloudDeleteMark?) async throws {
+        if !(await registry.arrivalHasProjectScope()), let removeEntry { try await removeEntry(id); return }
+        try await commitProject(.remove(id), expecting: expecting, mark: mark)
+    }
+    private func commitProject(_ edit: BackendPROJRegistry.ArrivalProjectEdit,
+      expecting: PROJProject?, mark: CloudDeleteMark?) async throws {
+        let deletes = self.deletes
+        let lease = BackendArrivalB9KeeperTransactions.lease
+        let entity = Self.kind.entity(edit.id)
+        let binding = boundAccount.current
+        try await registry.arrivalEditProject(edit, expecting: expecting, account: binding?.account,
+          bindingRevision: binding?.revision, lease: lease) { [deletes] commit in
+            try deletes.arrivalWithState(lease: nil, externallyFenced: true) { state, _ in
+                guard try state.mark(at: entity) == mark else { throw CloudFailure.versionChanged }
+                try commit()
+            }
+        }
+        if case .save = edit { try await registry.arrivalNotifyProjectEdit() }
     }
     /// J-4: only the registry entry is hidden. Its complete folder map is saved locally for Bring back.
     public func removeFromThisMac(_ id: String) async throws {
         guard id != PROJProjects.independentID, let project = try await registry.cloudLeanProjects().first(where: { $0.id == id }) else { throw CloudFailure.invalidRequest }
         let entity = Self.kind.entity(id)
+        let previous = try deletes.mark(entity)
+        let mark = CloudDeleteMark(place: entity, mark: .notOnThisMac, at: deletes.now())
         try deletes.save(entity, project.wireValue)
         try deletes.clearIntent(entity)
-        try deletes.mark(entity, .notOnThisMac, at: deletes.now())
-        do { try await removeProjectEntry(id) }
-        catch { try deletes.clearMark(entity); throw error }
+        try deletes.mark(entity, .notOnThisMac, at: mark.at)
+        do { try await removeProjectEntry(id, expecting: project, mark: mark) }
+        catch {
+            try deletes.arrivalWithState(lease: nil, externallyFenced: true) { state, _ in
+                if try state.mark(at: entity) == mark {
+                    if let previous { try state.putMark(previous) }
+                    else { try state.clearMark(at: entity) }
+                }
+            }
+            throw error
+        }
         _ = refresh(try await registry.cloudLeanProjects())
         await display()
     }
@@ -367,7 +423,8 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         try deletes.putBin(kind: "project", entity: entity, name: saved["name"].string ?? "Project", value: saved, actor: actor)
         if mark.mark == .onlyOnThisMac, removal["deletedScope"].string != CloudDeleteScope.cloud.rawValue,
            let id = Self.kind.id(of: entity) {
-            do { try await removeProjectEntry(id) }
+            let current = try await registry.cloudLeanProjects().first { $0.id == id }
+            do { try await removeProjectEntry(id, expecting: current, mark: mark) }
             catch let error as NativeRPCError { throw CloudRecordRefusal(reason: error.message) }
             try deletes.clearMark(entity)
             _ = refresh(try await registry.cloudLeanProjects())
@@ -378,6 +435,7 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         guard let id = Self.kind.id(of: entity), id != PROJProjects.independentID else { throw CloudFailure.invalidRequest }
         let projects = try await registry.cloudLeanProjects()
         guard let project = projects.first(where: { $0.id == id }) else { return }
+        let mark = try deletes.mark(entity)
         guard CloudBrainRecordAdapter.equal(Self.kept(project), expecting) else { throw CloudRecordRefusal(reason: "This project changed while its removal arrived.") }
         let actor = try await deletes.arriving(removal, entity: entity, device: device, at: at)
         try deletes.putBin(kind: "project", entity: entity, name: project.name, value: project.wireValue, actor: actor)
@@ -385,7 +443,7 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         if removal["deletedScope"].string == CloudDeleteScope.cloud.rawValue {
             try deletes.mark(entity, .onlyOnThisMac, at: actor.at)
         } else {
-            do { try await removeProjectEntry(id) }
+            do { try await removeProjectEntry(id, expecting: project, mark: mark) }
             catch let error as NativeRPCError { throw CloudRecordRefusal(reason: error.message) }
             _ = refresh(try await registry.cloudLeanProjects())
         }
@@ -397,14 +455,21 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
             let id = Self.kind.id(of: item.id) ?? item.id
             guard id != PROJProjects.independentID, let project = try await registry.cloudLeanProjects().first(where: { $0.id == id }) else { continue }
             let entity = Self.kind.entity(id)
+            let mark = try deletes.mark(entity)
             try deletes.putBin(kind: "project", entity: entity, name: project.name, value: project.wireValue, actor: actor)
             try deletes.save(entity, project.wireValue)
             try deletes.clearRestoring(entity)
             try deletes.saveIntent(actor.intent(place: entity, scope: scope))
             if scope == .cloud { try deletes.mark(entity, .onlyOnThisMac, at: actor.at) }
             else {
-                do { try await removeProjectEntry(id); try deletes.clearMark(entity) }
-                catch { try deletes.clearIntent(entity); throw error }
+                do { try await removeProjectEntry(id, expecting: project, mark: mark); try deletes.clearMark(entity) }
+                catch {
+                    let intent = actor.intent(place: entity, scope: scope)
+                    try deletes.arrivalWithState(lease: nil, externallyFenced: true) { state, _ in
+                        if try state.intent(at: entity) == intent { try state.clearIntent(at: entity) }
+                    }
+                    throw error
+                }
             }
             removed.append(.init(id: entity, kind: "project", name: project.name))
         }
@@ -417,6 +482,7 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         for item in items {
             guard let id = Self.kind.id(of: item.id), let saved = try deletes.saved(item.id) else { continue }
             let current = try await registry.cloudLeanProjects().first { $0.id == id }
+            let mark = try deletes.mark(item.id)
             var project = try JSONDecoder().decode(PROJProject.self, from: saved.encodedJSON())
             let newest = try deletes.newest(item.id, table: Self.kind.table)
             if to == .thisMac, newest == nil, try deletes.hasHistory(item.id, domain: Self.domain) { continue }
@@ -428,7 +494,7 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
                 project.leadName = newest["leadName"].string ?? project.leadName
             } else if let current { project = current }
             // save restores the local folder MAP. It never reads, writes or removes anything in those folders.
-            _ = try await registry.save(project)
+            try await commitProject(.save(project), expecting: current, mark: mark)
             try deletes.clearMark(item.id); try deletes.clearIntent(item.id)
             try deletes.save(item.id, project.wireValue, restoring: to == .cloud)
             if to == .cloud { try deletes.takeBin(item.id) }
@@ -439,10 +505,16 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         return restored
     }
     public func notHere() async throws -> [CloudNotHereItem] {
-        try deletes.marks().compactMap { mark in
-            guard Self.kind.id(of: mark.place) != nil, let saved = try deletes.saved(mark.place) else { return nil }
-            return .init(item: .init(id: mark.place, kind: "project", name: saved["name"].string ?? "Project"), mark: mark.mark, at: mark.at)
+        var result: [CloudNotHereItem] = []
+        for mark in try deletes.marks() {
+            guard let id = Self.kind.id(of: mark.place) else { continue }
+            let name: String
+            if let saved = try deletes.saved(mark.place) { name = saved["name"].string ?? "Project" }
+            else if mark.mark == .onlyOnThisMac, let current = try await registry.cloudLeanProjects().first(where: { $0.id == id }) { name = current.name }
+            else { continue }
+            result.append(.init(item: .init(id: mark.place, kind: "project", name: name), mark: mark.mark, at: mark.at))
         }
+        return result
     }
     public func binGroups() async throws -> [CloudBinGroup] {
         RecordsDeleteLedger.groups(try deletes.binRows(kind: "project").map { ($0.item, $0.actor) })
@@ -469,4 +541,139 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         }
     }
 
+}
+
+
+extension BackendCloudLeanProjects: BackendArrivalW8DeleteWriter, BackendArrivalW8DeleteRouting {
+  public func arrivalW8Item(_ entry: ArrivalEntry) throws -> CloudDeleteItem? {
+    let id = Self.kind.id(of: entry.recordId) ?? entry.recordId
+    guard entry.kind == "projects", PROJProjects.isValidID(id), id != PROJProjects.independentID else { return nil }
+    let name = entry.payload.raw["value"]["fields"]["name"].string ?? entry.payload.raw["fields"]["name"].string ?? "Project"
+    return .init(id: Self.kind.entity(id), kind: "project", name: entry.payload.raw["name"].string ?? name)
+  }
+  public func arrivalW8Mark(_ entry: ArrivalEntry, lease: BackendArrivalW8Delete.Lease) async throws -> CloudDeleteMark? {
+    let entity = Self.kind.entity(Self.kind.id(of: entry.recordId) ?? entry.recordId)
+    return try deletes.arrivalWithState(lease: lease) { state, _ in try state.mark(at: entity) }
+  }
+  public func arrivalW8Perform(_ action: BackendArrivalW8Delete.OwnerAction,
+    lease: BackendArrivalW8Delete.Lease) async throws -> BackendArrivalW8Delete.OwnerAnswer {
+    if case .catalog = action {} else if try await registry.arrivalProjectOwns(action, account: lease.account) {
+      let deletes = self.deletes
+      guard let binding = boundAccount.current else { throw BackendArrivalB8Failure.ownerUnavailable }
+      let ids = try await registry.arrivalProjectCopyIds(action, lease: lease)
+      let current = try await registry.arrivalProjectRows(ids, lease: lease)
+      let marks = try ids.compactMap { try deletes.mark(Self.kind.entity($0)) }
+      var copies: [String: PROJProject] = [:]
+      for id in ids {
+        if let project = current.first(where: { $0.id == id }) {
+          try deletes.save(Self.kind.entity(id), project.wireValue)
+        }
+        if let saved = try deletes.saved(Self.kind.entity(id)) { copies[id] = try JSONDecoder().decode(PROJProject.self, from: saved.encodedJSON()) }
+      }
+      let localCopies = copies
+      let expectedProjects = Dictionary(uniqueKeysWithValues: ids.map { id in (id, current.first { $0.id == id }) })
+      let result = try await registry.arrivalProjectAction(action, lease: lease, serviceNow: deletes.serviceNow(), marks: marks,
+        localCopies: localCopies, expectedProjects: expectedProjects,
+        markBinding: (binding.account, binding.revision)) { effects, commit in
+        try deletes.arrivalWithState(lease: nil, externallyFenced: true) { state, _ in
+          for id in ids {
+            let entity = Self.kind.entity(id)
+            guard try state.mark(at: entity) == marks.first(where: { $0.place == entity }) else { throw CloudFailure.versionChanged }
+          }
+          for (id, project) in localCopies {
+            guard let saved = try deletes.arrivalSavedUnlocked(Self.kind.entity(id)),
+              try JSONDecoder().decode(PROJProject.self, from: saved.encodedJSON()) == project else { throw CloudFailure.versionChanged }
+          }
+          if case .useVersion(let id, _) = action,
+            try state.mark(at: id.hasPrefix("projects:") ? "project:" + String(id.dropFirst(9)) : id) != nil {
+            throw CloudFailure.versionChanged
+          }
+          try commit()
+          for effect in effects {
+            if let mark = effect.after { try state.putMark(mark) }
+            else { try state.clearMark(at: effect.entity) }
+          }
+          if case .purge = action {
+            for id in ids where try state.mark(at: Self.kind.entity(id)) == nil { try deletes.arrivalClearSavedUnlocked(Self.kind.entity(id)) }
+          }
+          let restored: [String]
+          switch action {
+          case .bringBack(let items, _): restored = items.map(\.id)
+          case .restore(let entries, _, _): restored = entries.map { Self.kind.entity($0.recordId) }
+          default: restored = []
+          }
+          for id in restored {
+            let entity = id.hasPrefix("projects:") ? "project:" + String(id.dropFirst(9)) : id
+            try state.clearMark(at: entity)
+            try state.clearIntent(at: entity)
+          }
+        }
+      }
+      switch result {
+      case .marks(let values):
+        let local = try await notHere()
+        return .marks(local + values.filter { row in !local.contains { $0.item.id == row.item.id } })
+      case .groups(let values):
+        let local = try await binGroups()
+        return .groups(values + local.filter { row in !values.contains { $0.id == row.id } })
+      default: break
+      }
+      await display()
+      return result
+    }
+    switch action {
+    case .catalog(let entries): try deletes.arrivalRemember(entries, lease: lease); return .done
+    case .pending:
+      let actions = try deletes.arrivalPending(lease: lease).filter { $0.expected.allSatisfy { $0.kind == "projects" } }
+      guard actions.allSatisfy(\.applied) else { throw BackendArrivalW8Delete.Failure.unavailable }
+      return .pending(actions.filter { $0.receipt == nil }.map(\.pending))
+    case .recordPublication(let pending, let receipt): try deletes.arrivalRecordPublication(pending, receipt: receipt, lease: lease); return .done
+    case .published(let pending, let receipt): try deletes.arrivalPublished(pending, receipt: receipt, lease: lease); return .done
+    case .notHere: try lease.check(); return .marks(try await notHere())
+    case .binGroups: try lease.check(); return .groups(try await binGroups())
+    case .purge(let items):
+      try deletes.arrivalWithState(lease: lease) { _, keeper in
+        for item in items { try keeper.arrivalPurge(itemKey: item.id) }
+      }
+      return .done
+    case .delete, .remove, .removeVerified, .bringBack, .putBack, .restore, .useVersion:
+      // BackendPROJRegistry's asynchronous save/remove callbacks have no W8 final synchronous
+      // compare+attachment fence at this base. The archive cannot manufacture that authority.
+      throw BackendArrivalW8Delete.Failure.missingWriterLease
+    }
+  }
+  public func arrivalManualContents() async throws -> [BackendCloudContents.Item] {
+    let projects = try await registry.cloudLeanProjects().filter { $0.id != PROJProjects.independentID }
+    var rows = try deletes.arrivalWithState(lease: nil) { state, keeper in
+      try projects.map { project in
+        let item = CloudDeleteItem(id: Self.kind.entity(project.id), kind: "project", name: project.name)
+        var row = BackendArrivalB9KeeperTransactions.manualItem(item, kind: .projects,
+          bytes: Int64(try project.wireValue.encodedJSON().count), at: 0, versions: try keeper.versions(itemKey: item.id))
+        row.localMark = try state.mark(at: item.id)?.mark
+        // Existing released actions remain in the legacy owner; this wave cannot grant a registry lease.
+        row.canRemove = false
+        row.versions = row.versions.map { version in var copy = version; copy.canUse = false; return copy }
+        return row
+      }
+    }
+    for held in try deletes.binRows(kind: "project") {
+      var row = BackendArrivalB9KeeperTransactions.manualItem(held.item, kind: .projects,
+        bytes: Int64(try held.value.encodedJSON().count), at: held.actor.at, binned: true)
+      row.canPutBack = false
+      if !rows.contains(where: { $0.id == row.id }) { rows.append(row) }
+    }
+    return rows
+  }
+  public func arrivalManualOpen(_ id: String, version: String?) async throws -> Data? {
+    guard let project = Self.kind.id(of: id) else { throw CloudFailure.invalidRequest }
+    if let version {
+      return try deletes.arrivalWithState(lease: nil) { _, keeper in
+        guard try keeper.version(itemKey: id, sha256: version) != nil else { throw CloudFailure.versionChanged }
+        guard let bytes = keeper.content(kind: "project", sha256: version) else { throw CloudFailure.checksumMismatch }
+        return bytes
+      }
+    }
+    if let row = try await registry.cloudLeanProjects().first(where: { $0.id == project }) { return try row.wireValue.encodedJSON(pretty: true) }
+    return try deletes.binnedValue(id)?.encodedJSON(pretty: true)
+  }
 }

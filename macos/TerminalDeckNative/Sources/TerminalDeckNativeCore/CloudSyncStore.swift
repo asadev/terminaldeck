@@ -10,6 +10,8 @@ public final class CloudSyncStore: @unchecked Sendable {
   public let root: URL
   public let subject: CloudSubject
   private let journalFault: CloudSyncFault
+  /// What the last read for the Cloud page and the phones' copy found out (`contents`, memory only).
+  let contentsMemo = CloudSyncContentsMemo()
   private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
   /// Device trust: how many refused packs and how many waiting devices are listed row by row; beyond that only a
   /// count and the lowest unlisted position are kept (CloudSyncTrustStore.swift). Changed only by tests.
@@ -313,6 +315,38 @@ public final class CloudSyncStore: @unchecked Sendable {
     return try !rows("SELECT outbox.opId FROM outbox JOIN operation_projects ON outbox.opId=operation_projects.opId WHERE outbox.state='queued' AND (operation_projects.projectId IS NULL OR length(operation_projects.projectId)=0 OR operation_projects.projectId=?)" + predicate + " LIMIT 1", [Data(projectId.utf8)] + (names ?? []).map { Data($0.utf8) }).isEmpty
   }
   func queuedCount() throws -> Int { Int(String(decoding: try rows("SELECT count(*) FROM outbox WHERE state='queued'")[0][0], as: UTF8.self)) ?? 0 }
+  /// 15 Dec 2026 (CPU-SAMPLE-0.23.6.15): whether any record waits to go up (one row of the waiting-rows index).
+  func hasQueued() throws -> Bool { try !rows("SELECT 1 FROM outbox WHERE state='queued' LIMIT 1").isEmpty }
+  /// 15 Dec 2026 (CPU-SAMPLE-0.23.6.15): counts every row ADDED to the waiting lists (`kind_waiting_packs`,
+  /// `refused_packs`) by this store since it opened. A read of those lists that found nothing to do stays true until a
+  /// row is added (a row going away never gives work), so the engine reads them again only when this moved.
+  var waitingListsAdded: Int { lock.lock(); defer { lock.unlock() }; return addedToWaitingLists }
+  func noteAddedToWaitingLists() { lock.lock(); addedToWaitingLists &+= 1; lock.unlock() }
+  private var addedToWaitingLists = 0
+  /// 14 Dec (SYNC-DRAIN.md): queued records of `domain` whose record id `leftOut` names leave the send queue: state
+  /// 'left-out', which nothing sends, counts as waiting or lists as a gap. Nothing is deleted (the rows stay) and no
+  /// removal is made, here or in the Cloud. A record sealed into a pack that still waits for its receipt is not touched:
+  /// that pack goes as sealed. Read 512 at a time by row, the record id only (not the content).
+  func leaveOut(domain: String, _ leftOut: (String) -> Bool) throws -> Int {
+    var after: Int64 = 0, total = 0
+    while true {
+      let page = try rows("""
+        SELECT outbox.rowid, outbox.opId, json_extract(CAST(r.bytes AS TEXT), '$.source.recordId') FROM outbox JOIN records r ON r.opId=outbox.opId
+          WHERE outbox.state='queued' AND outbox.domain=? AND outbox.rowid>CAST(? AS INTEGER)
+          AND NOT EXISTS (SELECT 1 FROM segment_ops so JOIN segments s ON s.segmentId=so.segmentId WHERE so.opId=outbox.opId AND s.receipt IS NULL
+            AND NOT EXISTS (SELECT 1 FROM segment_bindings b WHERE b.segmentId=s.segmentId AND b.retired=1))
+          ORDER BY outbox.rowid LIMIT 512
+        """, [Data(domain.utf8), Data(String(after).utf8)])
+      guard let last = page.last, let next = Int64(String(decoding: last[0], as: UTF8.self)), next > after else { return total }
+      after = next
+      let named = page.filter { leftOut(String(decoding: $0[2], as: UTF8.self)) }.map { $0[1] }
+      guard !named.isEmpty else { continue }
+      try transaction {
+        for id in named { try execute("UPDATE outbox SET state='left-out' WHERE opId=? AND state='queued'", [id]) }
+      }
+      total += named.count
+    }
+  }
   /// `snapshotPage` pages never fail on unattributed protected files: they are counted and reported
   /// under `unattributedProtectedFiles`, and bootstrap uploads them before any segment can need them.
   func enqueue(_ operations: [CloudOperation], files: [CloudLocalBlob] = [], associations: [CloudFileAssociation] = [], snapshotPage: String? = nil) throws -> CloudLocalReceipt {
@@ -410,7 +444,9 @@ public final class CloudSyncStore: @unchecked Sendable {
   func retireSegment(_ id: String) throws {
     try execute("INSERT INTO segment_bindings(segmentId,deviceId,retired) VALUES (?,CAST('legacy' AS BLOB),1) ON CONFLICT(segmentId) DO UPDATE SET retired=1", [Data(id.utf8)])
   }
-  func unacknowledged(allowSecrets: Bool = true, deviceId: String? = nil) throws -> [(CloudSegment, [String])] {
+  /// `skippingDomains` (13 Dec, SYNC-PARK.md): packs of these kinds are passed over (a held Code backup pack and any
+  /// later pack of its kind, so the order inside the kind stays).
+  func unacknowledged(allowSecrets: Bool = true, deviceId: String? = nil, skippingDomains: Set<String> = []) throws -> [(CloudSegment, [String])] {
     var offset = 0
     while true {
       let ownership = deviceId == nil ? "" : " AND EXISTS (SELECT 1 FROM segment_bindings own WHERE own.segmentId=segments.segmentId AND own.deviceId=?)"
@@ -418,6 +454,7 @@ public final class CloudSyncStore: @unchecked Sendable {
       if page.isEmpty { return [] }
       for row in page {
         let segment = try JSONDecoder().decode(CloudSegment.self, from: row[0])
+        if !skippingDomains.isDisjoint(with: segment.descriptor.domains) { continue }
         if allowSecrets || segment.descriptor.storageClass == .brain {
           return [(segment, try JSONDecoder().decode([String].self, from: row[1]))]
         }

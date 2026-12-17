@@ -60,6 +60,14 @@ actor BackendWhatsAppLink {
     private var polling: Task<Void, Never>?
     private var watching: Task<Void, Never>?
     private var outbox: Task<Void, Never>?
+    // Handles stay owned until the physical operation returns, including a transport that
+    // ignores cancellation. A retired link can never be restarted by a late reconciliation.
+    private var closed = false
+    private var pollActive = false
+    private var work: [UUID: Task<Void, Never>] = [:]
+    private var activities = 0
+    private var activityWaiters: [CheckedContinuation<Void, Never>] = []
+    private var settlementFailed = false
     private var target: WhatsAppTarget?
     /// The receiver's turns already given to him (an answer is sent once).
     private var deliveredTurn: String?
@@ -94,13 +102,62 @@ actor BackendWhatsAppLink {
         keyID = WhatsAppAgentIDs.fingerprint(key)
     }
 
-    func start() {
-        guard polling == nil else { return }
-        polling = Task { [weak self] in await self?.run() }
-        watching = Task { [weak self] in await self?.watch() }
+    private func launch(_ operation: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task<Void, Never> { [weak self] in
+            await operation()
+            await self?.settled(id)
+        }
+        work[id] = task
+        return task
     }
-    func stop() { polling?.cancel(); watching?.cancel(); terminalWaiting?.cancel(); polling = nil; watching = nil; terminalWaiting = nil; terminalReply = nil }
-    var isRunning: Bool { polling != nil }
+    private func settled(_ id: UUID) { work[id] = nil }
+    private func endActivity() {
+        activities -= 1
+        if activities == 0 {
+            let waiters = activityWaiters
+            activityWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
+    }
+
+    func start() {
+        guard !closed, polling == nil else { return }
+        pollActive = true
+        polling = launch { [weak self] in await self?.run() }
+        watching = launch { [weak self] in await self?.watch() }
+    }
+    func stop() {
+        closed = true
+        pollActive = false
+        polling?.cancel()
+        watching?.cancel()
+        terminalWaiting?.cancel()
+    }
+    var isRunning: Bool { pollActive }
+
+    /// G24: seal this exact reader, settle admitted intake and every native/transport
+    /// await, then finish its ordered sends. No settings, key, offset or sending reset.
+    /// Cancellation of the move does not turn unfinished IO into a successful drain.
+    func arrivalDrain() async throws {
+        stop()
+        while !work.isEmpty || activities != 0 {
+            let pending = Array(work.values)
+            for task in pending { await task.value }
+            if activities != 0 {
+                await withCheckedContinuation { activityWaiters.append($0) }
+            }
+            // An admitted intake may have installed a terminal waiter while we waited.
+            terminalWaiting?.cancel()
+        }
+        await outbox?.value
+        terminalReply = nil
+        terminalWaiting = nil
+        polling = nil
+        watching = nil
+        try Task.checkCancellation()
+        guard !settlementFailed else { throw CloudFailure.unavailable }
+    }
     /// The session his messages go to now (nil until the first one, or after it ended).
     var currentTarget: WhatsAppTarget? { target }
 
@@ -111,67 +168,94 @@ actor BackendWhatsAppLink {
             let wait = Timing.pollGap - clock.now().timeIntervalSince(lastPoll)
             if wait > 0 { await clock.sleep(wait) }
         }
+        guard !closed, !Task.isCancelled else { return .nothing }
         lastPoll = clock.now()
         return await transport.poll(key: key, offset: offset, timeout: timeout)
     }
 
     private func run() async {
-        while !Task.isCancelled {
-            guard let record = await read(), !record.removed, !record.refused else { return }
+        defer { pollActive = false }
+        while !closed, !Task.isCancelled {
+            guard let record = await read() else { return }
+            guard !record.removed, !record.refused, !closed, !Task.isCancelled else { return }
             // The session is moving to another computer: no poll from here (no 409 for the taker), the position kept.
             if await holding() { await clock.sleep(Timing.pollGap); continue }
             // First connect of this key: read the backlog only to learn the creator and the head; answer nothing of it.
             if record.offset == nil {
                 guard let head = await learnHead() else { return }
-                guard await stillReader() else { polling = nil; await stopped(.notReader); return }
+                guard !closed, !Task.isCancelled else { return }
+                guard await stillReader() else { await stopped(.notReader); return }
                 let creator = head.creator
                 await update { $0.offset = head.offset; if let creator { $0.creator = creator } }
+                guard await read()?.offset == head.offset else { settlementFailed = true; stop(); return }
                 continue
             }
             let result = await pollSpaced(offset: record.offset, timeout: Timing.pollTimeout)
-            guard !Task.isCancelled else { return }
+            guard !closed, !Task.isCancelled else { return }
             switch result {
             case .nothing: continue
             case .replaced:
                 // Fault 2: another reader polled. While the record still names this computer, try again in ~30 s
                 // (a one-off check or a computer that has not heard yet); otherwise stop and let the settings decide.
-                guard await stillReader() else { polling = nil; await stopped(.notReader); return }
+                guard await stillReader() else { await stopped(.notReader); return }
                 await clock.sleep(Timing.afterReplaced)
-            case .keyRefused: polling = nil; await update { $0.refused = true }; await stopped(.keyRefused); return
+            case .keyRefused: await update { $0.refused = true }; await stopped(.keyRefused); return
             case .backOff(let seconds): await clock.sleep(max(1, seconds))
             case .messages(let messages, let next):
                 // Fault 2: the batch is handled only while the record still names this computer (a take-over is
                 // never answered twice by a computer that woke up late).
-                guard await stillReader() else { polling = nil; await stopped(.notReader); return }
+                guard await stillReader() else { await stopped(.notReader); return }
                 // A batch that arrives as the move starts is not taken and the position not moved: WhatsApp gives it
                 // again from the same position to the computer that takes the session (answered once, there).
                 if await holding() { continue }
-                for message in messages where !Task.isCancelled { await take(message) }
-                let newest = messages.filter { $0.kind != .reaction }.map { $0.timestamp.timeIntervalSince1970 * 1000 }.max()
-                let creator = messages.last?.from
-                await update { record in
-                    record.offset = next
-                    if record.creator == nil, let creator { record.creator = creator }
-                    if let newest { record.lastMessageAt = max(record.lastMessageAt ?? 0, newest) }
-                }
+                guard !closed, !Task.isCancelled else { return }
+                // Once admitted, settle the entire batch before advancing next_offset.
+                // Cancelling the poll must not skip half a batch and acknowledge all of it.
+                let batch = launch { [weak self] in await self?.takeBatch(messages, next: next) }
+                await batch.value
+                if settlementFailed { stop(); return }
             }
+        }
+    }
+
+    private func takeBatch(_ messages: [WhatsAppInbound], next: Int64) async {
+        // launch() admitted this batch before stop sealed the reader. Its task is
+        // intentionally not cancelled with the poll: handover waits for its receipt.
+        for message in messages {
+            await takeAccepted(message)
+            guard !settlementFailed else { return }
+        }
+        let newest = messages.filter { $0.kind != .reaction }.map { $0.timestamp.timeIntervalSince1970 * 1000 }.max()
+        let creator = messages.last?.from
+        await update { record in
+            record.offset = next
+            if record.creator == nil, let creator { record.creator = creator }
+            if let newest { record.lastMessageAt = max(record.lastMessageAt ?? 0, newest) }
+        }
+        // update's legacy callback cannot throw. A failed/held settings writer is
+        // not a saved reading position and cannot yield a successful move receipt.
+        guard let saved = await read(), saved.offset == next else {
+            settlementFailed = true
+            return
         }
     }
 
     /// The backlog read with `timeout=0` until nothing is left: the creator (from any message) and the head.
     private func learnHead() async -> (offset: Int64, creator: String?)? {
         var offset: Int64 = 0, creator: String?
-        while !Task.isCancelled {
-            switch await pollSpaced(offset: offset, timeout: 0) {
+        while !closed, !Task.isCancelled {
+            let result = await pollSpaced(offset: offset, timeout: 0)
+            guard !closed, !Task.isCancelled else { return nil }
+            switch result {
             case .nothing: return (offset, creator)
             case .messages(let messages, let next):
                 if let from = messages.last?.from { creator = from }
                 if next == offset { return (offset, creator) }
                 offset = next
             case .replaced:
-                guard await stillReader() else { polling = nil; await stopped(.notReader); return nil }
+                guard await stillReader() else { await stopped(.notReader); return nil }
                 await clock.sleep(Timing.afterReplaced)
-            case .keyRefused: polling = nil; await update { $0.refused = true }; await stopped(.keyRefused); return nil
+            case .keyRefused: await update { $0.refused = true }; await stopped(.keyRefused); return nil
             case .backOff(let seconds): await clock.sleep(max(1, seconds))
             }
         }
@@ -189,7 +273,14 @@ actor BackendWhatsAppLink {
     }
 
     func take(_ message: WhatsAppInbound) async {
-        guard let record = await read() else { return }
+        guard !closed else { return }
+        activities += 1
+        defer { endActivity() }
+        await takeAccepted(message)
+    }
+
+    private func takeAccepted(_ message: WhatsAppInbound) async {
+        guard let record = await read(), !record.removed, !record.refused else { settlementFailed = true; return }
         // Only the creator can write to an agent; anything else is not his and is left alone.
         if let creator = record.creator, creator != message.from { return }
         if record.creator == nil { let from = message.from; await update { $0.creator = from } }
@@ -199,17 +290,17 @@ actor BackendWhatsAppLink {
         let to = message.from
         if clock.now().timeIntervalSince(message.timestamp) > Timing.lateAfter {
             _ = await transport.markRead(key: key, messageID: message.id, typing: false)
-            send(Words.late, to: to); return
+            enqueue(Words.late, to: to); return
         }
         switch message.kind {
         case .text, .image, .document: break
         default:
             _ = await transport.markRead(key: key, messageID: message.id, typing: false)
-            send(Words.notRead, to: to); return
+            enqueue(Words.notRead, to: to); return
         }
         if record.endedSession {
             _ = await transport.markRead(key: key, messageID: message.id, typing: false)
-            send(Words.ended, to: to)
+            enqueue(Words.ended, to: to)
             await update { $0.endedSession = false }
             return
         }
@@ -230,15 +321,15 @@ actor BackendWhatsAppLink {
             _ = await transport.markRead(key: key, messageID: message.id, typing: false)
             if case .session = record.receiver {
                 await update { $0.receiver = .nowhere }
-                send(Words.ended, to: to)
-            } else { send(Words.nowhere, to: to) }
+                enqueue(Words.ended, to: to)
+            } else { enqueue(Words.nowhere, to: to) }
             return
         }
         if self.target != target { self.target = target; seededTurn = false }
         // Fault 4: a terminal takes text only; a picture or document is never typed into the shell.
         if target.isTerminal, message.kind != .text {
             _ = await transport.markRead(key: key, messageID: message.id, typing: false)
-            send(Words.terminalTextOnly, to: to); return
+            enqueue(Words.terminalTextOnly, to: to); return
         }
         _ = await transport.markRead(key: key, messageID: message.id, typing: true)
         typingFor = message.id; typedAt = clock.now()
@@ -248,14 +339,14 @@ actor BackendWhatsAppLink {
         if message.kind == .image || message.kind == .document, let media = message.mediaID {
             let limit = message.kind == .image ? Timing.imageLimit : Timing.otherLimit
             guard let fetched = await transport.media(key: key, id: media, limit: limit) else {
-                typingFor = nil; send(Words.fileTooLarge, to: to); return
+                typingFor = nil; enqueue(Words.fileTooLarge, to: to); return
             }
             switch Self.attachmentKind(fetched.mimeType) {
             case .chat: attachments.append(.init(data: fetched.data, mimeType: fetched.mimeType, fileName: message.fileName ?? fetched.fileName))
             case .text:
                 let name = message.fileName ?? fetched.fileName ?? "document"
                 text += (text.isEmpty ? "" : "\n\n") + name + ":\n" + String(decoding: fetched.data.prefix(131_072), as: UTF8.self)
-            case .refused: typingFor = nil; send(Words.documentKind, to: to); return
+            case .refused: typingFor = nil; enqueue(Words.documentKind, to: to); return
             }
         }
         if target.isTerminal { await terminal(target, text: text, to: to); return }
@@ -271,7 +362,7 @@ actor BackendWhatsAppLink {
             try await receivers.say(target, text: text, attachments: attachments)
         } catch {
             typingFor = nil
-            send("That did not reach the chat: " + Self.plain(error), to: to)
+            enqueue("That did not reach the chat: " + Self.plain(error), to: to)
         }
     }
 
@@ -295,12 +386,13 @@ actor BackendWhatsAppLink {
         let record = await receivers.terminalRecord(target)
         let sentAt = clock.now().timeIntervalSince1970 * 1_000
         do { try await receivers.type(target, text: text + "\r") }
-        catch { typingFor = nil; send("That did not reach the terminal: " + Self.plain(error), to: to); return }
+        catch { typingFor = nil; enqueue("That did not reach the terminal: " + Self.plain(error), to: to); return }
         let reply = TerminalReply(target: target, text: text, to: to, before: before, sentAt: sentAt)
         guard record != nil else { await terminalScreen(reply); return }
         terminalWaiting?.cancel()
         terminalReply = reply
-        terminalWaiting = Task { [weak self] in await self?.waitForTerminal(reply) }
+        terminalWaiting = launch { [weak self] in await self?.waitForTerminal(reply) }
+        if closed { terminalWaiting?.cancel() }
     }
 
     private func waitForTerminal(_ reply: TerminalReply) async {
@@ -316,19 +408,19 @@ actor BackendWhatsAppLink {
     }
 
     private func lookTerminal(_ reply: TerminalReply) async {
-        guard terminalReply?.id == reply.id else { return }
+        guard !Task.isCancelled, terminalReply?.id == reply.id else { return }
         guard let record = await receivers.terminalRecord(reply.target) else {
-            guard terminalReply?.id == reply.id else { return }
+            guard !Task.isCancelled, terminalReply?.id == reply.id else { return }
             terminalReply = nil; terminalWaiting = nil
             await terminalScreen(reply)
             return
         }
-        guard let ended = record.endedAt, ended > reply.sentAt,
+        guard !Task.isCancelled, let ended = record.endedAt, ended > reply.sentAt,
               let at = record.answeredAt, at > reply.sentAt, at <= ended,
               let answer = record.answer?.trimmingCharacters(in: .whitespacesAndNewlines), !answer.isEmpty,
               terminalReply?.id == reply.id else { return }
         terminalReply = nil; terminalWaiting = nil; typingFor = nil; openApproval = nil
-        if await read()?.isSending == true { send(answer, to: reply.to) }
+        if await read()?.isSending == true { enqueue(answer, to: reply.to) }
     }
 
     private func terminalScreen(_ reply: TerminalReply) async {
@@ -336,6 +428,7 @@ actor BackendWhatsAppLink {
         var last = reply.before, changedAt: Date?
         while !Task.isCancelled {
             await clock.sleep(0.5)
+            guard !Task.isCancelled else { return }
             let now = await receivers.screen(reply.target) ?? last
             if now != last { last = now; changedAt = clock.now() }
             if let changedAt, clock.now().timeIntervalSince(changedAt) >= Timing.terminalQuiet { break }
@@ -345,7 +438,7 @@ actor BackendWhatsAppLink {
         guard !Task.isCancelled else { return }
         typingFor = nil
         let output = Self.cleanTerminal(Self.newLines(before: reply.before, after: last, maximumLines: nil), echo: reply.text)
-        send(output.isEmpty ? Words.noOutput : "```\n" + output + "\n```", to: reply.to, format: false)
+        enqueue(output.isEmpty ? Words.noOutput : "```\n" + output + "\n```", to: reply.to, format: false)
     }
 
     /// Shell fallback only. Keep command output, strip terminal chrome and undecodable glyphs before limiting lines.
@@ -400,6 +493,13 @@ actor BackendWhatsAppLink {
 
     /// One look at the receiver: a new final answer, a new approval, the typing indicator kept alive, an ended session.
     func look() async {
+        guard !closed else { return }
+        activities += 1
+        defer { endActivity() }
+        await lookAccepted()
+    }
+
+    private func lookAccepted() async {
         guard let record = await read(), !record.removed, let to = record.creator else { return }
         if target == nil, record.receiver != .nowhere {
             target = try? await receivers.target(for: record.receiver, conversationName: record.name, agentID: agentID)
@@ -452,11 +552,11 @@ actor BackendWhatsAppLink {
             guard turn.turnID != deliveredTurn else { return }
             deliveredTurn = turn.turnID; typingFor = nil; openApproval = nil
             let clean = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty { send(clean, to: to) }
+            if !clean.isEmpty { enqueue(clean, to: to) }
         case .failed(let reason):
             guard turn.turnID != deliveredTurn else { return }
             deliveredTurn = turn.turnID; typingFor = nil; openApproval = nil
-            send(reason, to: to)
+            enqueue(reason, to: to)
         case .idle: break
         }
     }
@@ -468,7 +568,7 @@ actor BackendWhatsAppLink {
         if let next = approvals.first(where: { !askedApprovals.contains($0.id) }) {
             askedApprovals.insert(next.id)
             openApproval = (target, next.id, clock.now())
-            send(Self.approvalText(next), to: to, format: false)
+            enqueue(Self.approvalText(next), to: to, format: false)
         }
     }
 
@@ -485,6 +585,11 @@ actor BackendWhatsAppLink {
     /// Formatted for WhatsApp (unless already), split at 4096, each piece after the one before. Only ever to `to`,
     /// which is always an inbound `from` (the creator).
     func send(_ text: String, to: String, format: Bool = true) {
+        guard !closed else { return }
+        enqueue(text, to: to, format: format)
+    }
+
+    private func enqueue(_ text: String, to: String, format: Bool = true) {
         let pieces = WhatsAppText.split(format ? WhatsAppText.format(text) : text)
         let previous = outbox
         let key = key, transport = transport, clock = clock

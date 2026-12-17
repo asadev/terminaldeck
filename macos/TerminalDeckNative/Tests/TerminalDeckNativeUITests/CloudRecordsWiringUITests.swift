@@ -18,7 +18,8 @@ struct CloudRecordsWiringUITests {
         #expect(try BackendCloudLeanRecords.domains(BackendCloudLeanRecords.rows).isSubset(of: NativeCloudBrainRegistration.brainDomains))
         // The rows named in the plan are exactly lane A2's two.
         #expect(BackendCloudLeanRecords.rows == ["I10", "I11"])
-        #expect(BackendCloudOverviewBuilder.inventory(.projects) == BackendCloudLeanRecords.rows)
+        // Routines I28 and dev processes I29 (lane rel-tasks) are counted with the projects line too.
+        #expect(BackendCloudOverviewBuilder.inventory(.projects) == BackendCloudLeanRecords.rows.union([CloudRoutinesRules.inventoryRow, CloudDevProcessRules.inventoryRow]))
     }
     @Test func withoutBuiltRowsThereIsNoToolAndNoRowOnThePage() async throws {
         let model = NativeCloudRecords()

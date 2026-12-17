@@ -168,6 +168,78 @@ struct CloudShelfTests {
         #expect(Shelf.settled(held: ("b", now - 30_000), fingerprint: "b", now: now))
     }
 
+    /// 15 Dec (SYNC-DRAIN.md, Part 3): with a long queue the view changed at every look, so nothing was put for days.
+    @Test("while records go up, the view is built every 10 minutes and put as it is; the end of the queue brings the final view")
+    func steadyPaceWhileSending() {
+        let now: Int64 = 1_800_000_000_000, ten = Shelf.sendingPaceMs
+        // The first look of a start, and his switch going on, are never held back.
+        #expect(Shelf.buildDue(sending: true, launch: true, wanted: false, lastBuild: now - 1_000, now: now))
+        #expect(Shelf.buildDue(sending: true, launch: false, wanted: true, lastBuild: 0, now: now))
+        // While sending, something moves at every look: no build before the ten minutes, one after them.
+        #expect(!Shelf.buildDue(sending: true, launch: false, wanted: true, lastBuild: now - ten + 1, now: now))
+        #expect(Shelf.buildDue(sending: true, launch: false, wanted: false, lastBuild: now - ten, now: now))
+        // Nothing sending: as before, at once when something moved, else every ten minutes.
+        #expect(Shelf.buildDue(sending: false, launch: false, wanted: true, lastBuild: now - 1, now: now))
+        #expect(!Shelf.buildDue(sending: false, launch: false, wanted: false, lastBuild: now - ten + 1, now: now))
+        // A clock set back never stops the shelf.
+        #expect(Shelf.buildDue(sending: true, launch: false, wanted: true, lastBuild: now + 5_000, now: now))
+
+        // The view that went up is the one just built; it does not have to hold still for 30 s while sending.
+        #expect(Shelf.putDue(sending: true, rows: 21, lastPut: now - 1, held: nil, fingerprint: "a", now: now))
+        #expect(!Shelf.putDue(sending: false, rows: 21, lastPut: now - 1, held: nil, fingerprint: "a", now: now))
+        #expect(Shelf.putDue(sending: false, rows: 21, lastPut: nil, held: ("a", now - 30_000), fingerprint: "a", now: now))
+    }
+
+    /// A change to one row can enqueue the entire list again.
+    @Test("a list of more than 500 rows goes up at most once an hour, sending or not; a short one keeps its pace")
+    func longListsGoHourly() {
+        let now: Int64 = 1_800_000_000_000, long = Shelf.partMaxRows + 1, still: (fingerprint: String, since: Int64) = ("a", now - 30_000)
+        for sending in [true, false] {
+            // The first time at once (not sending: after it held still for 30 s, as every list).
+            #expect(Shelf.putDue(sending: sending, rows: long, lastPut: nil, held: still, fingerprint: "a", now: now))
+            #expect(!Shelf.putDue(sending: sending, rows: long, lastPut: now - 3_599_999, held: still, fingerprint: "a", now: now))
+            #expect(Shelf.putDue(sending: sending, rows: long, lastPut: now - 3_600_000, held: still, fingerprint: "a", now: now))
+            // 500 rows are still a short list: not held back.
+            #expect(Shelf.putDue(sending: sending, rows: Shelf.partMaxRows, lastPut: now - 31_000, held: still, fingerprint: "a", now: now))
+        }
+        #expect(!Shelf.putDue(sending: false, rows: long, lastPut: now - 3_600_000, held: nil, fingerprint: "a", now: now), "its hour is over, it still has to hold still")
+        // A clock set back never holds a list for ever.
+        #expect(!Shelf.longListWaits(rows: long, lastPut: now + 10_000, now: now))
+    }
+
+    @Test("a long list that did not change is never sent again; a short one once a day; files keep their daily try")
+    func unchangedLongListsStay() {
+        let now: Int64 = 1_800_000_000_000, long = Shelf.partMaxRows + 1, old = now - 30 * Shelf.dayMs
+        #expect(!Shelf.dailyPut(.instructionFiles, rows: long, lastPut: old, now: now))
+        #expect(!Shelf.dailyPut(.memory, rows: long, lastPut: old, now: now))
+        #expect(Shelf.dailyPut(.memory, rows: Shelf.partMaxRows, lastPut: now - Shelf.dayMs, now: now))
+        #expect(!Shelf.dailyPut(.memory, rows: 3, lastPut: now - Shelf.dayMs + 1, now: now))
+        #expect(Shelf.dailyPut(.cloudFolder, rows: long, lastPut: now - Shelf.dayMs, now: now))
+        #expect(Shelf.dailyPut(.instructionFiles, rows: long, lastPut: nil, now: now), "never put yet")
+    }
+
+    @Test("more rows than the service takes: the newest go, in the same order, instead of none")
+    func theNewestFit() {
+        let most = Shelf.partsMax * Shelf.partMaxRows
+        let rows = (0..<(most + 3)).map { Shelf.Row(key: String(format: "k%06d", $0), name: "n", changedAt: Int64($0 < 3 ? 0 : 1_000 + $0)) }
+        let fitting = Shelf.fitting(rows)
+        #expect(fitting.count == most && Shelf.parts(fitting).count == Shelf.partsMax)
+        #expect(fitting.first?.key == "k000003" && fitting.last?.key == rows.last?.key, "the three oldest are left out, the order stays")
+        #expect(Shelf.fitting(Array(rows.prefix(most))).count == most)
+    }
+
+    @Test("his switch going on puts everything again, a long list too")
+    func switchOnPutsEverything() async {
+        let service = FakeService()
+        let putter = BackendCloudShelfPutter(send: service.send, file: Self.scratch())
+        let rows = Self.rows([Self.item("tasks||Ship", .tasks, "Ship the shelf")])
+        _ = await putter.put(.tasks, rows: rows[.tasks] ?? [], throughSeq: "7", from: "Studio Mac", text: Self.textOf([:]))
+        #expect(await putter.state.kinds["tasks"]?.putAt != nil)
+        _ = await putter.setOn(true)
+        #expect(await putter.state.kinds["tasks"]?.putAt == nil)
+        #expect(await putter.state.kinds["tasks"]?.fingerprint == nil)
+    }
+
     @Test("a round that never returns stops the shelf for at most 10 minutes")
     func stuckRoundDoesNotStopTheShelf() {
         let now: Int64 = 1_800_000_000_000

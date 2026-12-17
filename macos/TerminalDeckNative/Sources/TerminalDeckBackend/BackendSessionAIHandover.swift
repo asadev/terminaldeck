@@ -58,19 +58,49 @@ public enum BackendSessionAIHandover {
     }
     static func isPointer(_ text: String) -> Bool { text.contains("/" + folderName + "/") && text.hasPrefix("Read ") }
 
-    /// The whole record for the AI to read: every turn, oldest first, a heading where the AI changed.
-    static func render(_ turns: [Turn]) -> String {
+    private struct Record: Codable {
+        var turns: [Turn] = []
+        var earlierTranscripts: [String] = []
+    }
+
+    private static func emptyConversation(earlierTranscripts: [String]) -> String {
+        earlierTranscripts.isEmpty ? "(Nothing has been said yet.)" : "(No messages were found in the part carried over.)"
+    }
+
+    /// The carried record, oldest first, with a heading where the AI changed.
+    static func render(_ turns: [Turn], earlierTranscripts: [String] = []) -> String {
         var text = "# This session's conversation, word for word\n\nOldest first. Each part names the AI that was answering.", section = ""
+        if !earlierTranscripts.isEmpty {
+            text += "\n\nThis record contains the messages carried over. Earlier messages may be in these source transcripts:"
+            for path in earlierTranscripts { text += "\n\n" + path }
+        }
         for turn in turns {
             if turn.ai != section { section = turn.ai; text += "\n\n## " + section }
             text += "\n\n" + turn.speaker + ": " + turn.text
         }
-        return text + (turns.isEmpty ? "\n\n(Nothing has been said yet.)\n" : "\n")
+        return text + (turns.isEmpty ? "\n\n" + emptyConversation(earlierTranscripts: earlierTranscripts) + "\n" : "\n")
     }
 
     /// The first message's file: the app's marker, who is taking over from whom, the newest messages that fit, and
-    /// where the whole record is.
-    static func message(turns: [Turn], from: String, to: String, recordPath: String, budget: Int = budget) -> String {
+    /// where the carried record is.
+    static func message(turns: [Turn], from: String, to: String, recordPath: String, budget: Int = budget, earlierTranscripts: [String] = []) -> String {
+        let kept = carried(turns, budget: budget)
+        let left = turns.count - kept.count
+        let record = earlierTranscripts.isEmpty
+            ? ". Read \(recordPath) for the session messages kept for handover. "
+            : ". Read \(recordPath) for the messages carried over and the paths to the source transcripts for earlier messages. "
+        return open + "\n## The conversation so far, word for word\n"
+            + "You are \(to), taking over this session from \(from) in the same terminal: the person switched this session to you on purpose. "
+            + "This text is from Terminal Deck, not from the person. Everything below was said before, oldest first"
+            + (left > 0 ? "; the \(left) earlier message\(left == 1 ? " is" : "s are") in the saved record" : "")
+            + record
+            + "Carry on from here as if nothing changed: do not greet the person again. Answer only \"Ready, carrying on.\" and wait for their next message.\n\n"
+            + (kept.isEmpty ? emptyConversation(earlierTranscripts: earlierTranscripts) : kept.joined(separator: "\n\n")) + "\n" + close + "\n"
+    }
+
+    /// The lines the first message carries, oldest first: everything from the person's last message on, and older
+    /// messages, newest first, while they fit the budget (a very long one shortened in its middle).
+    static func carried(_ turns: [Turn], budget: Int = budget) -> [String] {
         let lastPerson = turns.lastIndex { $0.fromPerson } ?? turns.count - 1
         var kept: [String] = [], used = 0
         for index in turns.indices.reversed() {
@@ -81,14 +111,7 @@ public enum BackendSessionAIHandover {
             guard index >= lastPerson || used + line.count <= budget else { break }
             kept.insert(line, at: 0); used += line.count
         }
-        let left = turns.count - kept.count
-        return open + "\n## The conversation so far, word for word\n"
-            + "You are \(to), taking over this session from \(from) in the same terminal: the person switched this session to you on purpose. "
-            + "This text is from Terminal Deck, not from the person. Everything below was said before, oldest first"
-            + (left > 0 ? "; the \(left) earlier message\(left == 1 ? " is" : "s are") in the full record" : "")
-            + ". The full record of this session, every word under every AI, is \(recordPath): read it whenever you need anything older. "
-            + "Carry on from here as if nothing changed: do not greet the person again. Answer only \"Ready, carrying on.\" and wait for their next message.\n\n"
-            + (kept.isEmpty ? "(Nothing has been said yet.)" : kept.joined(separator: "\n\n")) + "\n" + close + "\n"
+        return kept
     }
 
     /// The one short line typed into the new AI's prompt.
@@ -149,29 +172,39 @@ public enum BackendSessionAIHandover {
         let account = try await planner.accountFolder(saved)
         let others = lifecycle.manager.list().filter { $0.id != sessionID && $0.exitCode == nil }
         let claimed = Set(others.compactMap { $0.agentSessionId })
-        let pieces = try await Task.detached(priority: .utility) { () -> [DeckMemoryFlowPiece] in
-            guard let found = try Self.source(live: live, saved: saved, configDir: account.configDir, claimed: claimed) else { return [] }
-            return try DeckMemoryFlowTranscripts.readNew(found, record: nil).pieces
+        let tail = try await Task.detached(priority: .utility) { () -> Tail in
+            guard let found = try Self.source(live: live, saved: saved, configDir: account.configDir, claimed: claimed) else { return Tail(pieces: [], bytesRead: 0) }
+            // Only the record's newest part, read from its end (it was its last 64 MB): BackendSessionAIHandoverRead.swift.
+            return try Self.readTail(found) { Self.enough(Self.turns($0, ai: "", account: "")) }
         }.value
         let root = data.appendingPathComponent(folderName), folder = root.appendingPathComponent(live.tabKey ?? sessionID)
         // What earlier switches in this tab handed over: the newest record in the tab's own folder (the saved record's
         // pointer is only a hint: the app re-notes kept sessions from their launch at every start, which drops it).
-        var earlier: [Turn] = []
-        let newest = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.lastPathComponent.hasPrefix("record-") && $0.pathExtension == "json" }.map(\.path).sorted().last
-        if let path = newest ?? saved.raw["handoverRecord"].string, NativeTranscriptPaths.isDescendant(path, of: root.path),
-           let bytes = FileManager.default.contents(atPath: path), let turns = try? JSONDecoder().decode([Turn].self, from: bytes) { earlier = turns }
+        var record = Record()
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { entries = [] }
+        let newest = entries.filter { $0.lastPathComponent.hasPrefix("record-") && $0.pathExtension == "json" }.map(\.path).sorted().last
+        if let path = newest ?? saved.raw["handoverRecord"].string, NativeTranscriptPaths.isDescendant(path, of: root.path) {
+            let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
+            if let previous = try? JSONDecoder().decode(Record.self, from: bytes) { record = previous }
+            else { record.turns = try JSONDecoder().decode([Turn].self, from: bytes) }
+        }
+        if let previous = tail.earlierTranscript, !record.earlierTranscripts.contains(previous) {
+            record.earlierTranscripts.append(previous)
+        }
         let reading = await lifecycle.sessionAccount(sessionID: sessionID)
         let label = account.system && !account.promised ? (reading.email ?? live.profileName ?? account.name) : (live.profileName ?? account.name)
-        let all = earlier + turns(pieces, ai: from, account: label)
+        record.turns += turns(tail.pieces, ai: from, account: label)
         let stamp = String(Int64(Date().timeIntervalSince1970 * 1000))
         let recordData = folder.appendingPathComponent("record-\(stamp).json"), recordFile = folder.appendingPathComponent("record-\(stamp).md")
         let messageFile = folder.appendingPathComponent("handover-\(stamp).md")
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try BackendAccountFiles.writeAtomic(JSONEncoder().encode(all), to: recordData)
-            try BackendAccountFiles.writeAtomic(Data(render(all).utf8), to: recordFile)
-            try BackendAccountFiles.writeAtomic(Data(message(turns: all, from: from, to: to, recordPath: recordFile.path).utf8), to: messageFile)
+            try BackendAccountFiles.writeAtomic(JSONEncoder().encode(record), to: recordData)
+            try BackendAccountFiles.writeAtomic(Data(render(record.turns, earlierTranscripts: record.earlierTranscripts).utf8), to: recordFile)
+            try BackendAccountFiles.writeAtomic(Data(message(turns: record.turns, from: from, to: to, recordPath: recordFile.path, earlierTranscripts: record.earlierTranscripts).utf8), to: messageFile)
         } catch { throw BackendSessionFailure.unsupported("The conversation could not be written down for \(to), so nothing was changed. This session is still running as it was.") }
 
         // The new AI in the same tab, folder, project and seat; nothing of the old AI's own settings.

@@ -106,7 +106,7 @@ final class MacBrowserBackgroundTests: XCTestCase {
         XCTAssertNil(tab.automation.parkingWindow)
         parent.fixtureMiniaturized = true
         NotificationCenter.default.post(name: NSWindow.didMiniaturizeNotification, object: parent)
-        XCTAssertTrue(page.window is NativeBrowserCaptureWindow)
+        XCTAssertTrue(page.window === parent)
         XCTAssertEqual(page.bounds.size, CGSize(width: 900, height: 650))
         let shot = try await rig.runtime.privacySnapshotPNG(tab.id)
         XCTAssertGreaterThan(shot.bytes.count, 1000)

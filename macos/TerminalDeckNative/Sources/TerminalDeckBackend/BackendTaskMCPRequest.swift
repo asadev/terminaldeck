@@ -44,7 +44,10 @@ struct BackendTaskMCPRequest: Sendable {
         if let project = args["project"].string, !project.isEmpty { try await authority.project(caller, project) }
         if args.has("task") { _ = try await task(args["task"], localOnly: localTool || ["tasks.retry", "tasks.reassign", "tasks.review", "tasks.goals"].contains(id)) }
         if id == "tasks.plan", let project = try await planning.validate(args) { try await authority.project(caller, project) }
-        if ["save", "save-many"].contains(verb) && id == "tasks.agents" { profileKey = try await authority.callerKeyID?(caller) } else { profileKey = nil }
+        if ["save", "save-many"].contains(verb) && id == "tasks.agents" {
+            let ownerMode = try await authority.widensAgents?(caller) ?? false
+            profileKey = ownerMode ? nil : try await authority.callerKeyID?(caller)
+        } else { profileKey = nil }
         if profileKey != nil { reviewOrdinaryProfileFields = try await authority.requiresOwnerProfileEdits?(caller) ?? false } else { reviewOrdinaryProfileFields = false }
         // A lead adds agents to its own project (a new agent's project and manager default to the lead's).
         agentArgs = args

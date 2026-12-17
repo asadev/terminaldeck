@@ -140,11 +140,21 @@ public indirect enum NativeRPCValue: Equatable, Sendable {
                 }
                 return .bytes(bytes)
             }
-            var result = NativeRPCValue.object([])
+            // PERF (15 Dec): one field array per object. `setting` per key copied every field already kept, which made a
+            // 300 KB `.claude.json` cost about a core while the session bar read it. Same rule as `setting`: a repeated
+            // key keeps its first position and takes its last value (and the later spelling of the key).
+            var result: [Field] = []
+            result.reserveCapacity(fields.count)
+            var positions: [String: Int]? = fields.count > 16 ? [:] : nil
             for field in fields where !decodeBytes || field.key != "__proto__" {
-                result = result.setting(field.key, try convert(field.value, decodeBytes: decodeBytes, depth: depth + 1))
+                let value = try convert(field.value, decodeBytes: decodeBytes, depth: depth + 1)
+                var existing: Int?
+                if let positions { existing = positions[field.key] }
+                else { for index in result.indices where result[index].key == field.key { existing = index; break } }
+                if let existing { result[existing] = Field(field.key, value) }
+                else { positions?[field.key] = result.count; result.append(Field(field.key, value)) }
             }
-            return result
+            return .object(result)
         }
     }
 

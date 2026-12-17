@@ -167,7 +167,7 @@ enum NativePhoneStart {
         let projectAI = project == PROJProjects.independentID ? nil
             : (try? await invoke("project-settings:get", [.object([.init("projectId", .string(project))])]))?["values"]["defaultCodingAI"].string
 
-        var providers: [NativeRPCValue] = [], defaults: [String: String] = [:]
+        var providers: [NativeRPCValue] = []
         let rows = NewSessionProviders.rows(detected: CodingAIJSON(detected.foundation), added: [])
         // 28 Oct (phone review: "Shell" twice, both ticked): the catalogue has Shell too; it is added once, below.
         var seen = Set<String>()
@@ -178,7 +178,7 @@ enum NativePhoneStart {
                 .init("efforts", .array(AGSCapabilities.efforts(provider: row.id).map(NativeRPCValue.string)))]
             // The login Settings › Who uses what gives this folder for this AI (profiles:effective, then resolve).
             if let login = await defaultLogin(provider: row.id, folder: folder, invoke: invoke) {
-                fields.append(.init("defaultAccount", .string(login))); defaults[row.id] = login
+                fields.append(.init("defaultAccount", .string(login)))
             }
             providers.append(.object(fields))
         }
@@ -186,25 +186,15 @@ enum NativePhoneStart {
         providers.append(.object([.init("id", .string("shell")), .init("name", .string("Shell")), .init("chat", .bool(false)),
                                   .init("models", .array([])), .init("efforts", .array([]))]))
         let known = Set(providers.compactMap { $0["id"].string })
-        // One row per login, named as the Mac's own New session dialog names it: the same live sign-in facts
-        // (profiles:signin) and the same rule, each AI's start login kept (Reviewer 28 Oct, SHOULD 1).
         let saved = CodingAIAccountsParse.snapshot(CodingAIJSON(profiles.foundation)).accounts
         let signIns = await signInFacts(saved, invoke: invoke)
-        var copies: [String: CodingAIAccount] = [:]
-        for provider in Set(saved.map { $0.provider ?? "claude" }) {
-            let mine = saved.filter { ($0.provider ?? "claude") == provider }
-            copies.merge(CodingAILogins.duplicates(mine, signIn: signIns, prefer: defaults[provider])) { held, _ in held }
-        }
-        // 15 Nov review (items 6-7: "They should come here as with name, not with their Gmail"; "All dark gray, why?"):
-        // each login by the NAME he gave it (`accountName`), its address apart ("email", shown only where two share a
-        // name) and its real state ("state": ready / signIn / limit / unknown) for the one mark that means something.
-        // "name" stays the field the phones read; its value is now the name instead of the address.
+        let names = AccountChipRules.loginNames(saved, signIn: signIns)
         let limited = await limitReached(invoke: invoke)
-        let accounts: [NativeRPCValue] = saved.filter { copies[$0.id] == nil }.compactMap { account in
+        let accounts: [NativeRPCValue] = saved.compactMap { account in
             let provider = account.provider ?? "claude"
             guard known.contains(provider) else { return nil }
             let signIn = signIns[account.id]
-            var fields: [NativeRPCValue.Field] = [.init("id", .string(account.id)), .init("name", .string(accountName(account, signIn))),
+            var fields: [NativeRPCValue.Field] = [.init("id", .string(account.id)), .init("name", .string(names[account.id] ?? accountName(account, signIn))),
                 .init("provider", .string(provider)),
                 .init("state", .string(accountState(signIn, limited: limited.contains(account.id) || (CodingAIAccountLabels.isGenerated(account) && limited.contains(provider == "claude" ? "system" : "system:" + provider)))))]
             if let email = CodingAILogins.normalizedEmail(CodingAIAccountLabels.accountLabel(signIn) ?? signIn?.remembered) { fields.append(.init("email", .string(email))) }
@@ -263,19 +253,8 @@ enum NativePhoneStart {
         } }
     }
 
-    /// A login as a person named it: the name he gave it (an API key's too); this Mac's own install by what it is ("Your
-    /// own Claude Code install"); only a login nobody named shows its address. A saved "name" that is itself an address
-    /// (logins named after their sign-in) is the live address instead: an old one may be stale.
     static func accountName(_ account: CodingAIAccount, _ signIn: CodingAISignIn?) -> String {
-        if account.isAPIKey { return account.name }
-        if CodingAIAccountLabels.hasChosenName(account) {
-            return account.name.contains("@") ? CodingAIAccountLabels.accountLabel(signIn) ?? account.name : account.name
-        }
-        if CodingAIAccountLabels.isGenerated(account) {
-            if account.provider == "codex", signIn?.state == .signedIn, signIn?.plan == "ChatGPT" { return "ChatGPT" }
-            return "Your own " + (CodingAICatalog.agent(account.provider ?? "claude")?.label ?? name(account.provider ?? "claude")) + " install"
-        }
-        return CodingAIAccountLabels.accountLabel(signIn) ?? account.name
+        AccountChipRules.loginName(account, signIn)
     }
 
     /// One word for what a login can do now: "ready" (signed in), "signIn" (needs him to sign in), "limit" (its usage

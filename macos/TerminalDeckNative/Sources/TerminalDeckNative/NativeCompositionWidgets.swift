@@ -149,24 +149,29 @@ final class NativeWidgetWatcher {
     private var writeErrorReported = false
     private var dirty = false
     private var gate = DeckWidgetReloadGate()
+    private var writer = DeckWidgetSnapshotWriter()
+    private var firstReload = true
     private var pendingReload: Task<Void, Never>?
     init(read: @escaping @Sendable () async -> DeckWidgetSnapshot, changed: @escaping @Sendable () async -> Void,
          report: @escaping @Sendable (String) -> Void) { self.read = read; self.changed = changed; self.report = report }
     func start() {
         guard subscriptions.isEmpty else { return }
+        firstReload = true
         for event in ["session:status", "session:created", "session:removed", "session:renamed", "session:exit", "tasks:changed", "usage:update"] {
             subscriptions.append(EngineBridge.shared.on(event) { [weak self] _ in self?.schedule() })
         }
         schedule()
-        // WidgetKit's background budget is 15 minutes. Event-driven changes write immediately; this refreshes idle load.
+    }
+
+    private func scheduleLoadRefresh(after delay: TimeInterval) {
+        clock?.cancel()
         clock = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15 * 60))
-                guard !Task.isCancelled else { break }
-                self?.schedule()
-            }
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.schedule()
         }
     }
+
     func schedule() {
         dirty = true
         guard refresh == nil else { return }
@@ -178,24 +183,32 @@ final class NativeWidgetWatcher {
             dirty = false
             let snapshot = await read()
             guard !Task.isCancelled else { refresh = nil; return }
+            var nextRefresh = DeckWidgetReloadGate.loadInterval
             do {
                 let scratch = Bundle.main.object(forInfoDictionaryKey: "TDAgentConfigReadOnly") as? Bool == true
                 let customGroup = Bundle.main.object(forInfoDictionaryKey: "TDWidgetAppGroup") as? String
                 // A scratch copy writes only into its own group, never the installed app's.
                 if !scratch || (customGroup.map { ![DeckWidgetStore.macAppGroup, DeckWidgetStore.appGroup].contains($0) } ?? false) {
-                    try DeckWidgetStore.write(snapshot)
-                    reloadIfNeeded(snapshot)
+                    let now = Date()
+                    let loadDue = writer.refreshDelay(at: now) == 0
+                    let saved = try writer.saveIfNeeded(snapshot, now: now)
+                    if saved || firstReload {
+                        reloadIfNeeded(snapshot, force: firstReload || loadDue)
+                        firstReload = false
+                    }
+                    nextRefresh = writer.refreshDelay()
                 }
             } catch {
                 if !writeErrorReported { report("Widgets cannot read the shared snapshot: " + error.localizedDescription); writeErrorReported = true }
             }
+            scheduleLoadRefresh(after: nextRefresh)
             await changed()
             refresh = nil
             if dirty { schedule() }
         }
     }
-    private func reloadIfNeeded(_ snapshot: DeckWidgetSnapshot) {
-        guard let delay = gate.decide(snapshot) else { return }
+    private func reloadIfNeeded(_ snapshot: DeckWidgetSnapshot, force: Bool) {
+        guard let delay = gate.decide(snapshot, force: force) else { return }
         if delay == 0 { pendingReload?.cancel(); pendingReload = nil; WidgetCenter.shared.reloadAllTimelines(); return }
         guard pendingReload == nil else { return }
         pendingReload = Task { [weak self] in

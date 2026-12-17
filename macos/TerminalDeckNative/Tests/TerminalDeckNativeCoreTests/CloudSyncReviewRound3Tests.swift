@@ -29,7 +29,10 @@ extension CloudSyncTests {
     // Upload 1 is the single inventory leaf; upload 2 is the root.
     let trip = CloudSyncRound3Trip(.afterUpload, at: 2)
     let (client, store, adapter) = try await engine(root: root, server: server, fault: { try trip.check($0) })
-    let cut = snapshot([try op(entity: "local-cut")])
+    // The cut's record is this Mac's own, in its local store already (26 Nov, cause D: never applied back).
+    let local = try op(entity: "local-cut")
+    await adapter.holdLocally([local])
+    let cut = snapshot([local])
     do { _ = try await client.bootstrap([cut]); XCTFail("Root upload interruption missed") }
     catch { XCTAssertEqual(error as? CloudFailure, .unavailable) }
     let none = try await server.checkpoint()

@@ -410,8 +410,9 @@ final class PHONEChatsTests: XCTestCase {
         XCTAssertTrue(models == ["claude:claude-opus-5"], "the catalogue, the alias in use as its live model, no placeholder")
         XCTAssertTrue(box.value["options"]["model"].string == "claude:claude-opus-5")
         let first = box.value["options"]["models"].elements?.first
-        XCTAssertTrue(first?["detail"].string == "Newest of its line" && first?["more"].bool == false, "a line from the live facts")
-        XCTAssertTrue(BackendPhoneChats.modelDetail(.object([.init("oneMillion", .bool(true))]), older: true) == "Earlier model · 1M context")
+        // 14 Dec (Asad: no filler words): nothing true to say about it, so no line under it.
+        XCTAssertTrue(first?["detail"].string == "" && first?["more"].bool == false, "no line without a live fact")
+        XCTAssertTrue(BackendPhoneChats.modelDetail(.object([.init("oneMillion", .bool(true))])) == "1M context")
         XCTAssertTrue(box.value["options"]["permissionMode"].string == "ask" && box.value["options"]["effort"].string == "xhigh")
         _ = try await chats.handle(try XCTUnwrap(parse(#"{"t":"chats.set","id":"chat-1","model":"claude:claude-opus-5","effort":"high"}"#)), context: Self.context())
         let refused = try await chats.handle(try XCTUnwrap(parse(#"{"t":"chats.set","id":"chat-1","permissionMode":"bypass"}"#)), context: Self.context())

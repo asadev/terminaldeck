@@ -75,10 +75,11 @@ public actor BackendAppDeviceManager {
     private var listWatch: BackendAppDeviceListWatch?
     private var listWatchTried = false
 
-    public func list() async -> NativeRPCValue {
+    public func list(refresh: Bool = false) async -> NativeRPCValue {
         startListWatch()
         lastAsked = clock.now()
-        if let listed, listed.generation == listGeneration, clock.now().timeIntervalSince(listed.at) < Self.listFresh { return listed.value }
+        if refresh, let inventory { await inventory.forgetPending() }
+        if !refresh, let listed, listed.generation == listGeneration, clock.now().timeIntervalSince(listed.at) < Self.listFresh { return listed.value }
         return await readList()
     }
 
@@ -319,7 +320,10 @@ public actor BackendAppDeviceManager {
     }
     public func screenshot(_ id: String) async throws -> Shot {
         let shot = try await capture(id), info = await sessions[id]?.info()
-        let path = try writePicture(shot.png, name: info?["name"].string ?? id, suffix: "")
+        return try saveScreenshot(shot, name: info?["name"].string ?? id)
+    }
+    public func saveScreenshot(_ shot: BackendAppDeviceScreenshot, name: String, suffix: String = "") throws -> Shot {
+        let path = try writePicture(shot.png, name: name, suffix: suffix)
         return .init(path: path, shot: shot)
     }
     private func writePicture(_ png: Data, name: String, suffix: String) throws -> String {

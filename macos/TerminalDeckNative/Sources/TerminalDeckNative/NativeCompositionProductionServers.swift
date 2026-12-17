@@ -72,13 +72,23 @@ final class NativeCompositionServerCaller: @unchecked Sendable {
         lock.withLock { native = native.filter { !$0.value.cancellation.isCancelled }; native[rpc.requestID] = context }
         guard let kind = BackendServersCaller.Kind(rawValue: core.caller.kind.rawValue) else { throw NativeRPCError(code: "access-denied", message: "The server caller's provenance is not supported.") }
         // The authenticated core caller supplies key and machine; never tool arguments.
-        return .init(kind: kind, attended: core.attended, context: rpc, keyID: core.caller.keyID, machineID: core.caller.machineID)
+        return .init(kind: kind, attended: core.attended, context: rpc, keyID: core.caller.keyID, machineID: core.caller.machineID, fullControlKey: core.caller.standsInForHoot)
     }
     func authorize(_ who: BackendServersCaller, _ operation: BackendServersAuthorization) async throws {
         if who.kind == .nativeUI { try authority.requireLocalUI(who.context); return }
         guard let native = lock.withLock({ native[who.context.requestID] }) else { throw NativeRPCError(code: "access-denied", message: "This server operation has no current core caller.") }
-        _ = try await authority.resolve(native)
+        let current = try await authority.resolve(native)
+        guard who.keyID == current.caller.keyID, who.fullControlKey == current.caller.standsInForHoot else {
+            throw NativeRPCError(code: "access-denied", message: "This server caller's access changed. Call the tool again with its current access.")
+        }
         if operation.tier == .read { try authority.authorizeMetadata(who.context); return }
         try await joins.prepareNative(native, tier: operation.tier, sentence: "Use server " + operation.operation)
     }
+}
+
+extension NativeCompositionProduction {
+  func arrivalB8Servers() throws -> BackendServersStore {
+    guard let serversOwner else { throw BackendArrivalB8Failure.ownerUnavailable }
+    return serversOwner.arrivalB8Store()
+  }
 }

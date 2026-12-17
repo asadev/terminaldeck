@@ -85,10 +85,9 @@ struct BrowserBoundaryCoverageTests {
         try BackendBrowserDownloadsStorage.writeLedger(data, root: root)
         #expect(try BackendBrowserDownloadsStorage.readLedger(root: root) == data)
         #expect(try String(contentsOf: outside, encoding: .utf8) == "unchanged")
-        #expect(throws: (any Error).self) {
-            try BackendBrowserDownloadsStorage.writeLedger(Data(repeating: 0, count: 4 * 1_024 * 1_024 + 1), root: root)
-        }
-        #expect(try BackendBrowserDownloadsStorage.readLedger(root: root) == data)
+        let largeData = Data(repeating: 0, count: 4 * 1_024 * 1_024 + 1)
+        try BackendBrowserDownloadsStorage.writeLedger(largeData, root: root)
+        #expect(try BackendBrowserDownloadsStorage.readLedger(root: root) == largeData)
     }
 
     @Test func assetFetchRefusesRemoteAndDeniedLocalCallersBeforeAnyIO() async throws {

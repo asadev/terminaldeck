@@ -199,7 +199,8 @@ struct Routines21ReportsTests {
         let engine = BackendRoutinesEngine(options: .init(store: store, runtime: .init(userData: dir), log: { _ in }))
         let access = BackendDeckToolsAppAccess(caller: { _ in .init(kind: .local) }, knownFolder: { _, path in path }, session: { _, _ in .null }, runnableProject: { _, path in path }, rpc: { _ in .init(caller: .nativeApp, ownerID: "test") }, authorize: { _, _, _, _, _, _ in }, record: { _, _, _, _ in })
         let definitions = try BackendRoutines21MCP.definitions(api: .init(engine: engine, store: store), access: access)
-        #expect(definitions.count == 8)
+        #expect(definitions.count == 9)
+        #expect(definitions.first { $0.spec.id == "routines.chat_view" }?.spec.inputSchema["properties"]["do"]["enum"].elements == ["read", "latest", "earlier", "later"].map(NativeRPCValue.string))
         #expect(definitions.first { $0.spec.id == "routines.reports_chat" }?.spec.inputSchema["properties"]["seenSequence"]["type"].string == "integer")
         #expect(Set(definitions.map { $0.spec.wireName }).contains("routines_test_destination"))
         #expect(definitions.first { $0.spec.id == "routines.set_destinations" }?.spec.inputSchema["properties"]["destinations"]["type"].string == "array")
@@ -217,7 +218,7 @@ struct Routines21ReportsTests {
         #expect(rows.count == kept && rows.first?["id"].string == "run-2" && rows.last?["sequence"].number == Double(kept + 1))
         let chat = try await reports.readChat("daily")
         #expect(chat["entries"].elements?.count == BackendRoutines21Reports.chatEntries && chat["entries"].elements?.last?["id"].string == "run-new")
-        #expect(chat["unread"]["seenSequence"].number == 3 && chat["unread"]["count"].number == Double(kept - 2))
+        #expect(chat["unread"]["seenSequence"].number == Double(kept + 1) && chat["unread"]["count"].number == 0)
     }
     // #335: a question whose job ended with the app is answered as such, not left Working.
     @Test func aQuestionLeftWorkingWhenTheAppClosedSaysSo() async throws {

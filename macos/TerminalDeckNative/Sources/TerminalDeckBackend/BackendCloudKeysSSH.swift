@@ -74,13 +74,10 @@ public struct BackendCloudKeysSSHFolder: Sendable {
         guard mkdir(url.path, 0o700) == 0 || errno == EEXIST else { throw CloudFailure.unavailable }
     }
     private static func write(_ data: Data, to file: URL) throws {
-        let temp = file.deletingLastPathComponent().appendingPathComponent("." + file.lastPathComponent + "." + UUID().uuidString.lowercased())
-        let handle = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard handle >= 0 else { throw CloudFailure.unavailable }
-        let wrote = data.withUnsafeBytes { buffer in buffer.count == 0 ? 0 : Darwin.write(handle, buffer.baseAddress, buffer.count) }
-        let synced = fsync(handle) == 0
-        close(handle)
-        guard wrote == data.count, synced, rename(temp.path, file.path) == 0 else { unlink(temp.path); throw CloudFailure.unavailable }
+        try BackendArrivalW3Keys.withCurrentOwnerMutation { try writeCurrent(data, to: file) }
+    }
+    private static func writeCurrent(_ data: Data, to file: URL) throws {
+        try BackendProjectSecretFilesStore.writePrivate(data, to: file, root: file.deletingLastPathComponent())
     }
     public func value(_ id: String) throws -> BackendCloudKeysSSHValue? {
         let file = try folder(id).appendingPathComponent("value.json")
@@ -92,6 +89,9 @@ public struct BackendCloudKeysSSHFolder: Sendable {
         ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []).filter(Self.validId).sorted()
     }
     public func put(_ id: String, _ value: BackendCloudKeysSSHValue) throws {
+        try BackendArrivalW3Keys.withCurrentOwnerMutation { try putCurrent(id, value) }
+    }
+    private func putCurrent(_ id: String, _ value: BackendCloudKeysSSHValue) throws {
         guard value.valid else { throw CloudFailure.invalidRequest }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try Self.makeFolder(root)
@@ -103,10 +103,23 @@ public struct BackendCloudKeysSSHFolder: Sendable {
         try Self.write(try JSONEncoder().encode(value), to: place.appendingPathComponent("value.json"))
     }
     public func remove(_ id: String) throws {
+        try BackendArrivalW3Keys.withCurrentOwnerMutation { try removeCurrent(id) }
+    }
+    private func removeCurrent(_ id: String) throws {
         let place = try folder(id)
-        for index in 0..<BackendCloudKeysSSHValue.maximumKeys { unlink(place.appendingPathComponent("key-" + String(index)).path) }
-        unlink(place.appendingPathComponent("value.json").path)
-        rmdir(place.path)
+        var parent = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw CloudFailure.unavailable }
+        defer { Darwin.close(parent) }
+        for part in ArrivalNativeSystemPath.path(place.path).split(separator: "/") {
+            let next = openat(parent, String(part), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if next < 0, errno == ENOENT { return }
+            guard next >= 0 else { throw CloudFailure.unsafeConfiguration }
+            Darwin.close(parent); parent = next
+        }
+        for name in (0..<BackendCloudKeysSSHValue.maximumKeys).map({ "key-" + String($0) }) + ["value.json"] {
+            guard unlinkat(parent, name, 0) == 0 || errno == ENOENT else { throw CloudFailure.unavailable }
+        }
+        guard fsync(parent) == 0 else { throw CloudFailure.unavailable }
     }
     /// What a connection to server `id` would use from the copy here (nil: none).
     public func travelled(_ id: String) -> BackendServersSSHTravelled? {

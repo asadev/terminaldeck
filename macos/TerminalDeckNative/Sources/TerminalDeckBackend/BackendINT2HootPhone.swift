@@ -21,6 +21,20 @@ public actor BackendINT2HootPhone: BackendDeckCoreConsentRelay {
     public typealias Attach = @Sendable (_ files: [String], _ text: String, _ provider: String, _ deviceID: String) async throws -> (attachments: [NativeRPCValue], text: String)
     private var attach: Attach?
     public func setAttach(_ attach: Attach?) { self.attach = attach }
+    /// 14 Dec (Asad, 12 Dec: "Hoot should be one everywhere, same chat"): the other devices' Hoot conversations from
+    /// the Cloud, which this Mac's own Hoot page shows with its own conversation, for the account signed in now. `fetch`
+    /// false: only what the Mac holds, nothing downloaded; true: read again where the Cloud's list changed. Nil: none
+    /// (the page is this Mac's only).
+    public typealias Elsewhere = @Sendable (_ fetch: Bool) async -> [HootChatEvent]
+    private var elsewhere: Elsewhere?
+    public func setElsewhere(_ read: Elsewhere?) { elsewhere = read }
+    /// What the watching phones are shown of them, made once in the shape a phone takes. Held only while a phone watches
+    /// Hoot (review H1: nothing of an earlier account waits here): set from what the Mac holds at the first attach, read
+    /// again at every attach and every change of the Cloud's list (`elsewhereChanged`), one read at a time.
+    private var elsewhereEvents: [ElsewhereEvent] = []
+    /// Counts the changes (an account change among them) and the last phone leaving: a read begun before is never used.
+    private var elsewhereGeneration = 0
+    private var readingElsewhere = false, stopped = false
     private var watchers: [UUID: Task<Void, Never>] = [:]
     private var contexts: [UUID: BackendRemoteHostContext] = [:]
     /// The last conversation each phone was sent, so it can read back from it (`hoot.older`).
@@ -80,6 +94,12 @@ public actor BackendINT2HootPhone: BackendDeckCoreConsentRelay {
             guard context.claimedCapabilities.contains("hoot.events"), let chat = owner.structuredChat else {
                 throw NativeRPCError(code: "unavailable", message: "Update the phone to read Hoot's structured conversation.")
             }
+            if watchers.isEmpty, let elsewhere {
+                // The first phone on Hoot: what the Mac holds for the account signed in now, at once (no download).
+                let generation = elsewhereGeneration
+                let held = await elsewhere(false)
+                if generation == elsewhereGeneration { elsewhereEvents = Self.elsewhereRows(held) }
+            }
             watchers[context.connectionID]?.cancel()
             let stream = await chat.subscribe()
             watchers[context.connectionID] = Task { [weak self] in
@@ -88,11 +108,12 @@ public actor BackendINT2HootPhone: BackendDeckCoreConsentRelay {
                     do { try await self.publish(snapshot, context: context) } catch { break }
                 }
             }
+            readElsewhere()
             return []
         case "hoot.older":
             // The page before what the phone has (27 Oct: Hoot showed only its newest ~64 KB, with no way back).
             guard let snapshot = latest[context.connectionID] else { return [] }
-            return [try Self.page(snapshot, before: frame["before"].number.map { Int($0) } ?? 0)]
+            return [try Self.page(snapshot, before: frame["before"].number.map { Int($0) } ?? 0, elsewhere: elsewhereEvents)]
         case "hoot.state": return [try .init(.copilotState, fields: [.init("state", try await owner.invoke("hoot:state", arguments: []))])]
         case "hoot.sessions":
             let visible = try await endpoint.panelSessionIDs(context)
@@ -200,7 +221,81 @@ public actor BackendINT2HootPhone: BackendDeckCoreConsentRelay {
         let current = try await require(context, verb: "hoot.attach")
         guard contexts[current.connectionID] != nil else { throw CancellationError() }
         latest[current.connectionID] = snapshot
-        try await endpoint.sendToConnection(current.connectionID, message: try Self.page(snapshot, before: nil))
+        try await endpoint.sendToConnection(current.connectionID, message: try Self.page(snapshot, before: nil, elsewhere: elsewhereEvents))
+    }
+
+    /// The Cloud's list was read again, so the other devices' Hoot conversations may have changed: the phones watching
+    /// Hoot get them read again, as the Mac's own Hoot page does. False once this bridge has stopped (the Mac then stops
+    /// telling it).
+    public func elsewhereChanged() -> Bool {
+        guard !stopped else { return false }
+        elsewhereGeneration += 1
+        if watchers.isEmpty { elsewhereEvents = [] } else { readElsewhere() }
+        return true
+    }
+    private func readElsewhere() {
+        guard let elsewhere, !stopped, !readingElsewhere else { return }
+        readingElsewhere = true
+        let generation = elsewhereGeneration
+        Task { [weak self] in
+            let events = await elsewhere(true)
+            await self?.elsewhereRead(Self.elsewhereRows(events), generation: generation)
+        }
+    }
+    private func elsewhereRead(_ events: [ElsewhereEvent], generation: Int) async {
+        readingElsewhere = false
+        // Something changed while reading (another account among them): this read is not used; the next one follows.
+        guard generation == elsewhereGeneration else {
+            if !watchers.isEmpty { readElsewhere() }
+            return
+        }
+        guard events != elsewhereEvents else { return }
+        elsewhereEvents = events
+        // Every watching phone gets its page again with them (the newest snapshot it was sent).
+        for id in Array(latest.keys) {
+            guard let context = contexts[id], (try? await require(context, verb: "hoot.attach")) != nil, let snapshot = latest[id],
+                  let frame = try? Self.page(snapshot, before: nil, elsewhere: elsewhereEvents) else { continue }
+            try? await endpoint.sendToConnection(id, message: frame)
+        }
+    }
+
+    /// One event of another device's Hoot conversation, in the shape a phone takes; `id` and `at` are its own.
+    struct ElsewhereEvent: Sendable, Equatable { let id: String, at: Double, wire: NativeRPCValue }
+    /// The other devices' Hoot conversations as this Mac's own Hoot page takes them (`NativeHootChatModel.rows`): their
+    /// messages only (asked, answered, failed; a turn's end goes too, so a phone knows that answer finished), none of a
+    /// background turn, oldest first. Each is marked as that device's (`cloud-hoot:<conversation>:`, as the Mac's rows)
+    /// so it never meets a row of this conversation, and offers no Rewind or Fork (it has no boundary here).
+    static func elsewhereRows(_ events: [HootChatEvent]) -> [ElsewhereEvent] {
+        let kinds: Set<HootChatKind> = [.user, .message, .error, .completed, .interrupted]
+        return events.filter { kinds.contains($0.record.kind) && !$0.turnID.hasPrefix("bg:") }
+            .sorted { $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at }
+            .map { event in
+                let tag = "cloud-hoot:" + event.conversationID + ":"
+                let moved = HootChatEvent(conversationID: event.conversationID, turnID: tag + event.turnID, sequence: event.sequence, provider: event.provider,
+                                          record: .init(event.record.kind, id: tag + event.record.messageID, value: event.record.value), at: event.at)
+                let wire = BackendChatMessageActions.phoneEvent(ChatRenderedContent.phoneEvent(moved.wireValue), actions: [])
+                return ElsewhereEvent(id: event.id, at: event.at, wire: wire.setting("id", .string(tag + String(event.sequence))))
+            }
+    }
+    /// This Mac's own events, in their order, with the other devices' between them by time, as the Mac's Hoot page
+    /// shows them: none this conversation already has, none from before this Mac's last New chat (12 Dec, review R2).
+    /// A phone takes one conversation per page, its events numbered apart and in order, so with any of them every event
+    /// goes as this conversation's, numbered by its place. Without them this Mac's events go exactly as before.
+    static func merged(_ own: [NativeRPCValue], elsewhere: [ElsewhereEvent], conversation: String) -> [NativeRPCValue] {
+        guard !elsewhere.isEmpty, !conversation.isEmpty else { return own }
+        let ids = Set(own.compactMap { $0["id"].string })
+        let since = own.last { $0["kind"].string == HootChatKind.session.rawValue && $0["value"]["newChat"].bool == true }?["at"].number ?? 0
+        let theirs = elsewhere.filter { !ids.contains($0.id) && $0.at >= since }
+        guard !theirs.isEmpty else { return own }
+        var all: [NativeRPCValue] = [], next = 0
+        all.reserveCapacity(own.count + theirs.count)
+        for event in own {
+            let at = event["at"].number ?? 0
+            while next < theirs.count, theirs[next].at < at { all.append(theirs[next].wire); next += 1 }
+            all.append(event)
+        }
+        all += theirs[next...].map(\.wire)
+        return all.enumerated().map { $0.element.setting("conversationId", .string(conversation)).setting("sequence", .number(Double($0.offset + 1))) }
     }
 
     /// The newest events that fit one frame (`before` nil: every push, `reset`), or the page ending just before
@@ -209,10 +304,11 @@ public actor BackendINT2HootPhone: BackendDeckCoreConsentRelay {
         try page(await store.snapshot(limit: 100_000), before: nil)
     }
 
-    static func page(_ snapshot: NativeRPCValue, before: Int?) throws -> BackendRemoteServerMessage {
+    static func page(_ snapshot: NativeRPCValue, before: Int?, elsewhere: [ElsewhereEvent] = []) throws -> BackendRemoteServerMessage {
         // The store's own per-row actions: Hoot's Rewind/Fork enforce provider boundaries, so phones offer only those.
         let actions = snapshot["messageActions"].elements ?? []
-        let all = (snapshot["events"].elements ?? []).map { BackendChatMessageActions.phoneEvent(ChatRenderedContent.phoneEvent($0), actions: actions) }
+        let own = (snapshot["events"].elements ?? []).map { BackendChatMessageActions.phoneEvent(ChatRenderedContent.phoneEvent($0), actions: actions) }
+        let all = merged(own, elsewhere: elsewhere, conversation: snapshot["conversationId"].string ?? "")
         let end = min(max(before ?? all.count, 0), all.count)
         var first = max(0, end - 600)
         var events = Array(all[first..<end])
@@ -265,7 +361,8 @@ public actor BackendINT2HootPhone: BackendDeckCoreConsentRelay {
     }
     public func disconnected(_ id: UUID) async {
         watchers[id]?.cancel(); watchers[id] = nil; latest[id] = nil
+        if watchers.isEmpty { elsewhereEvents = []; elsewhereGeneration += 1 }
         if let context = contexts.removeValue(forKey: id) { try? await consent.callerGone("device:" + context.deviceID) }
     }
-    public func stop() async { for id in Array(contexts.keys) { await disconnected(id) } }
+    public func stop() async { stopped = true; for id in Array(contexts.keys) { await disconnected(id) } }
 }

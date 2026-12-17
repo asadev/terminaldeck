@@ -27,10 +27,10 @@ extension NativeCompositionProduction {
                 let arguments = args["arguments"].isNullish ? NativeRPCValue.object([]) : args["arguments"]
                 try BackendChatProviderFeaturePolicy.validate(operation, arguments: arguments)
                 let resolved = try await gate.authority.resolve(caller)
-                try BackendChatProviderFeaturePolicy.authorize(operation, caller: resolved.caller.kind)
+                try BackendChatProviderFeaturePolicy.authorize(operation, caller: resolved.caller.reachesLikeHoot ? .local : resolved.caller.kind)
                 if id == "hoot" {
                     let ownConversation = await self.providerOwnerConversationID
-                    guard resolved.caller.kind == .local, caller.sessionID.isEmpty || caller.sessionID != ownConversation else { throw NativeRPCError(code: "access-denied", message: "Hoot's provider controls belong to the Mac owner.") }
+                    guard resolved.caller.reachesLikeHoot, caller.sessionID.isEmpty || caller.sessionID != ownConversation else { throw NativeRPCError(code: "access-denied", message: "Hoot's provider controls belong to the Mac owner.") }
                 } else {
                     let meta = try await gate.authority.requireSession(id, native: caller)
                     guard meta.chat == true else { throw NativeRPCError.invalidArguments("Choose a Chat session.") }

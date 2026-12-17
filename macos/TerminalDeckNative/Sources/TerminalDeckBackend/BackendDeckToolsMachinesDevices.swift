@@ -234,18 +234,52 @@ public enum BackendDeckToolsMachinesDeviceRules {
     }
 }
 
+/// App-owned still pictures. The phone engine never sees these targets.
+public struct BackendDeckToolsMacPictures: Sendable {
+    public static let appWindowID = "mac:app"
+    let authorize: @Sendable (BackendDeckToolsMachinesContext) async -> Bool
+    let displays: @Sendable () async -> [NativeRPCValue]
+    let screenshot: @Sendable (String) async throws -> NativeRPCValue
+
+    public init(authorize: @escaping @Sendable (BackendDeckToolsMachinesContext) async -> Bool,
+                displays: @escaping @Sendable () async -> [NativeRPCValue],
+                screenshot: @escaping @Sendable (String) async throws -> NativeRPCValue) {
+        self.authorize = authorize
+        self.displays = displays
+        self.screenshot = screenshot
+    }
+
+    static func permits(_ context: BackendDeckToolsMachinesContext) -> Bool {
+        // Hoot uses the local caller. Paired devices and connected AI-app keys have their own caller kinds.
+        (context.kind == .local || context.kind == .session) && context.machineID.isEmpty && context.deviceID == nil
+    }
+}
+
 public struct BackendDeckToolsMachinesDevices: Sendable {
     public typealias V = NativeRPCValue
     typealias R = BackendDeckToolsMachinesDeviceRules
     typealias S = BackendDeckToolsMachinesShared
     public let service: any BackendDeckToolsMachinesDeviceService
-    public init(service: any BackendDeckToolsMachinesDeviceService) { self.service = service }
+    private let macPictures: BackendDeckToolsMacPictures?
+    public init(service: any BackendDeckToolsMachinesDeviceService, macPictures: BackendDeckToolsMacPictures? = nil) {
+        self.service = service
+        self.macPictures = macPictures
+    }
+
+    private func macTarget(_ tool: String, _ args: V, _ context: BackendDeckToolsMachinesContext) throws -> String? {
+        guard tool == "devices.screenshot", macPictures != nil, BackendDeckToolsMacPictures.permits(context),
+              let id = args["deviceId"].string, id.hasPrefix("mac:") else { return nil }
+        guard id == BackendDeckToolsMacPictures.appWindowID || MacDisplaySelection.isValidID(id) else {
+            throw NativeRPCError.invalidArguments("That is not one of this Mac's displays. Call devices_list for the current IDs.")
+        }
+        return id
+    }
     public static let ids = ["devices.list", "devices.open", "devices.shutdown", "devices.screenshot", "devices.tap", "devices.swipe", "devices.type", "devices.button", "devices.tree", "devices.find", "devices.annotations"]
     public func definitions(environment: any BackendDeckToolsMachinesEnvironment) throws -> [BackendDeckToolsDefinition] {
         try BackendDeckToolsMachinesFactory.definitions(ids: Self.ids, environment: environment, prepare: { [self] in try await self.policy($0, $1, $2) }, run: { [self] in try await self.run($0, $1, $2) })
     }
     public func policy(_ spec: BackendMCPTool, _ args: V, _ context: BackendDeckToolsMachinesContext) async throws -> BackendDeckToolsMachinesPolicy {
-        if spec.id != "devices.list" && spec.id != "devices.annotations" {
+        if spec.id != "devices.list" && spec.id != "devices.annotations", try macTarget(spec.id, args, context) == nil {
             if let reason = await service.unavailable() { throw S.refused("\(reason) \(spec.id) cannot work on this computer, and nothing else here drives a phone or a simulator — do not retry. Say what you would have done instead.") }; _ = try R.id(args)
         }
         switch spec.id {
@@ -285,14 +319,21 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
         if tool == "devices.list" {
             let reason = await service.unavailable(), entries: [V]
             if reason == nil { entries = try await service.catalogue() } else { entries = [] }
-            let usable = entries.filter { $0["available"].bool == true }.count, rows = entries.map(R.deviceRow)
-            var value = S.object(["available": .bool(reason == nil), "devices": .array(rows), "usable": .number(Double(usable))])
+            let macRows = BackendDeckToolsMacPictures.permits(context) ? await macPictures?.displays() ?? [] : []
+            let usable = entries.filter { $0["available"].bool == true }.count + macRows.filter { $0["usable"].bool == true }.count
+            let rows = macRows + entries.map(R.deviceRow)
+            var value = S.object(["available": .bool(reason == nil || !macRows.isEmpty), "devices": .array(rows), "usable": .number(Double(usable))])
             if entries.contains(where: { $0["inThisPanel"].bool != nil }) {
                 // A session sees every device on this Mac; it drives only the ones in its own phone panel.
                 let mine = entries.filter { $0["inThisPanel"].bool == true }.count
                 value = value.setting("inThisPanel", .number(Double(mine))).setting("note", .string(mine == 0
                     ? "No device is in this session’s phone panel yet. Every device on this Mac is listed. To show one in the panel and open an app on it, call devices_open_app with its id; a running device is shown as it is, never restarted."
                     : "Devices with inThisPanel true are in this session’s phone panel and are the ones this session can drive. To show another one there, call devices_open_app with its id."))
+            }
+            if !macRows.isEmpty {
+                let hint = "Use devices_screenshot with a Mac display ID from this list, or mac:app for this app’s front window."
+                let note = value["note"].string.map { hint + " " + $0 } ?? hint
+                value = value.setting("note", .string(note))
             }
             var why = ""
             if let reason { why = reason + " No phone or simulator can be listed or driven from this computer." }
@@ -305,7 +346,8 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
             let reason = all.isEmpty ? "nobody has annotated anything since the app started. A person makes a round with Annotate, on the Simulators page or in the browser, and it appears here as soon as it is saved." : "nobody has annotated a \(kind == "device" ? "device screen" : "browser page") since the app started; there \(other == 1 ? "is 1 round" : "are \(other) rounds") on \(kind == "device" ? "browser pages" : "device screens") — leave kind out to read them."
             return .init(S.empty(S.object(["rounds": .array(rows), "total": .number(Double(matching.count))]), count: rows.count, reason: reason), S.emptySummary(rows.count).setting("rounds", .number(Double(rows.count))).setting("total", .number(Double(matching.count))))
         }
-        let id = try R.id(args), base = S.object(["deviceId": .string(id)])
+        let macID = try macTarget(tool, args, context)
+        let id = try macID ?? R.id(args), base = S.object(["deviceId": .string(id)])
         if tool == "devices.open" {
             let all = try await service.list()
             // An avd:… id of an emulator that is already running names that running one: adopt it, never start a second copy.
@@ -324,7 +366,14 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
             let answer = try await service.shutDown(id); guard answer["ok"].bool == true else { throw NativeRPCError(code: "device-fault", message: answer["message"].string ?? "The device would not shut down.") }; return .init(S.empty(S.object(["id": .string(id), "shutDown": .bool(true)]), count: 1, reason: ""), S.emptySummary(1).setting("id", .string(id)))
         }
         if tool == "devices.screenshot" {
-            let shot = try await service.screenshot(id); var value = shot.setting("deviceId", .string(id))
+            let shot: V
+            if let macID, let macPictures {
+                guard await macPictures.authorize(context) else { throw S.refused("Mac pictures are available only to local sessions.") }
+                shot = try await macPictures.screenshot(macID)
+            } else {
+                shot = try await service.screenshot(id)
+            }
+            var value = shot.setting("deviceId", .string(id))
             if context.kind == .remote { value = value.setting("note", .string("The picture is saved on the computer the device is attached to, where the person can find it in Pictures. The path is not a file you can open from where you are; devices.tree is how to read the screen.")) }
             return .init(value, base.setting("width", shot["width"]).setting("height", shot["height"]))
         }

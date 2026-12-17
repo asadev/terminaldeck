@@ -94,6 +94,13 @@ extension BackendRemoteProtocol {
                     .setting("force", .bool(r["force"].bool == true))
             } else if type == "account.switch" { message = message.setting("accountId", .string(try accountID(r))) }
             return message
+        case BackendPhoneCloudContinue.request:
+            let ref = try r.text("ref", reason: "Continue without a saved conversation", units: 32)
+            guard ref.utf8.count == 32, ref.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw r.bad("Continue without a valid saved conversation")
+            }
+            return message.setting("ref", .string(ref))
+                .setting("rid", .string(try r.id("rid", reason: "Continue without a request id")))
         case "logins.read", "logins.signin", "logins.signout", "settings.read", "settings.apply",
              "github.read", "github.connect", "github.cancel", "github.disconnect", "host.status", "host.restart", "host.stop", "devices.list", "devices.revoke":
             message = message.setting("rid", .string(try r.id("rid", reason: "\(type) without a request id")))

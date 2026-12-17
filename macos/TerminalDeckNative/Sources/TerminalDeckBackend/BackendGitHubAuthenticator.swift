@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import TerminalDeckNativeCore
 
@@ -24,6 +25,17 @@ public actor BackendGitHubAuthenticator {
     private struct Flow: Sendable { let id: UUID; let prompt: NativeRPCValue; let task: Task<Void, Never> }
     private var flow: Flow?
     private var lastFlowFailure: NativeRPCValue?
+    private struct ArrivalSource: Sendable {
+        let lifetime: CloudArrivalWriteLifetime
+        let stateRoot: URL
+        let requireWriter: @Sendable () throws -> Void
+        let deleteGate: @Sendable () async -> Bool
+        let serviceClock: @Sendable () async -> Int64?
+    }
+    private var arrivalConfiguration: ArrivalSource?
+    // The keeper retains its actual writer. A weak back-reference avoids retaining a sealed graph.
+    private weak var arrivalKeeper: BackendProjectSecretFilesSavedDeleteOwner?
+    private var preparingArrivalSource = false
     public init(dataDirectory: URL, environment: [String: String], host: String? = nil,
                 registration: BackendGitHubAppRegistration = .shipping,
                 http: any BackendGitHubHTTPFetching = BackendGitHubURLSessionHTTP(), tools: any BackendGitHubToolRunning,
@@ -74,26 +86,27 @@ public actor BackendGitHubAuthenticator {
         }
     }
     func cloudSavedCredential() throws -> NativeRPCValue? {
-        guard let bytes = try BackendAccountFiles.boundedRead(file, maximum: 256 * 1024) else { return nil }
-        let value = try NativeRPCValue.parseJSON(bytes, maximumBytes: 256 * 1024)
+        guard let bytes = try BackendAccountFiles.boundedRead(file, maximum: Int.max) else { return nil }
+        let value = try NativeRPCValue.parseJSON(bytes, maximumBytes: Int.max)
         try Self.cloudValidate(value, host: host)
         return value
     }
     func cloudHasLocalCredential() throws -> Bool { if envToken() != nil { return true }; return try cloudSavedCredential() != nil }
     func cloudMergeCredential(_ incoming: NativeRPCValue, requireWriter: @Sendable () throws -> Void) async throws -> CloudApplyStatus {
-        try requireWriter()
         try Self.cloudValidate(incoming, host: host)
         // A live login/refresh owns its result; never race it with an import.
         guard flow == nil, renewal == nil else { throw CloudFailure.unavailable }
-        if envToken() != nil { return .keptBoth }
-        if let local = try cloudSavedCredential() {
-            return try CloudSecretsCanonical.encode(CloudValue(local)) == CloudSecretsCanonical.encode(CloudValue(incoming)) ? .alreadyPresent : .keptBoth
+        let outcome = try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            try requireWriter()
+            if envToken() != nil { return CloudApplyStatus.keptBoth }
+            if let local = try cloudSavedCredential() {
+                return try sameCredential(local, incoming) ? .alreadyPresent : .keptBoth
+            }
+            try commitStored(incoming)
+            return .applied
         }
-        try await writeStored(incoming, notify: false)
-        guard let saved = try cloudSavedCredential(),
-              try CloudSecretsCanonical.encode(CloudValue(saved)) == CloudSecretsCanonical.encode(CloudValue(incoming)) else { throw CloudFailure.checksumMismatch }
-        await changed()
-        return .applied
+        if outcome == .applied { await changed() }
+        return outcome
     }
     public func secrets() -> [String] { [envToken(), readStored()?["token"].string, readStored()?["refreshToken"].string].compactMap { $0 } }
     public func scrubSecrets(_ text: String) -> String {
@@ -109,16 +122,39 @@ public actor BackendGitHubAuthenticator {
         let login = credential["login"].string ?? ""
         return (login.isEmpty ? "x-access-token" : login, token)
     }
+    private func sameCredential(_ lhs: NativeRPCValue, _ rhs: NativeRPCValue) throws -> Bool {
+        try CloudSecretsCanonical.encode(CloudValue(lhs)) == CloudSecretsCanonical.encode(CloudValue(rhs))
+    }
+    /// Called only inside the actual actor's synchronous commit and the current owner fences.
+    private func commitStored(_ credential: NativeRPCValue) throws {
+        // Compare against the bytes actually written: a field with no value (an older file without scopes) is left out
+        // of the file, and comparing it to the in-memory value would fail the renewal and then delete the sign-in.
+        let bytes = try credential.encodedJSON(pretty: true), written = try NativeRPCValue.parseJSON(bytes, maximumBytes: Int.max)
+        try BackendAccountFiles.writeAtomic(bytes, to: file)
+        guard let saved = try cloudSavedCredential(), try sameCredential(saved, written) else { throw CloudFailure.checksumMismatch }
+        stored = written; loaded = true; generation += 1; cached = nil; accessCache = nil
+        arrivalKeeper?.arrivalSourceChanged()
+    }
     private func writeStored(_ credential: NativeRPCValue, notify: Bool = true) async throws {
-        try BackendAccountFiles.writeAtomic(try credential.encodedJSON(pretty: true), to: file)
-        stored = credential; loaded = true; generation += 1; cached = nil; accessCache = nil
+        try BackendArrivalW3Keys.withCurrentOwnerMutation { try commitStored(credential) }
         if notify { await changed() }
     }
     private func clearStored() async throws {
         // A failed deletion cannot be presented as successful disconnection.
-        if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
-        stored = nil; loaded = true; generation += 1; cached = nil; accessCache = nil
+        try BackendArrivalW3Keys.withCurrentOwnerMutation { try commitClearStored() }
         await changed()
+    }
+    private func commitClearStored() throws {
+        if try BackendAccountFiles.boundedRead(file, maximum: Int.max) != nil {
+            try FileManager.default.removeItem(at: file)
+            let directory = Darwin.open(file.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+            guard directory >= 0 else { throw CloudFailure.unavailable }
+            defer { Darwin.close(directory) }
+            guard fsync(directory) == 0 else { throw CloudFailure.unavailable }
+        }
+        guard try BackendAccountFiles.boundedRead(file, maximum: Int.max) == nil else { throw CloudFailure.checksumMismatch }
+        stored = nil; loaded = true; generation += 1; cached = nil; accessCache = nil
+        arrivalKeeper?.arrivalSourceChanged()
     }
     private func fail(_ kind: String, _ message: String, detail: String = "", token: String? = nil, action: String? = nil) -> NativeRPCValue {
         BackendGitHubRules.failure(kind, message, action, detail: detail, secrets: secrets() + (token.map { [$0] } ?? []), broad: true)
@@ -333,5 +369,171 @@ public actor BackendGitHubAuthenticator {
         generation += 1; cached = nil; accessCache = nil; lastFlowFailure = nil
         if before["source"].string != "device-flow" { await changed() }
         return await status(cwd: cwd, refresh: true)
+    }
+}
+
+extension BackendGitHubAuthenticator {
+    /// Installs owner dependencies only. The enabled account attachment supplies its existing
+    /// lifetime and delete policy; neither this call nor source construction reads credentials.
+    public func arrivalConfigureSource(lifetime: CloudArrivalWriteLifetime, stateRoot: URL,
+        requireWriter: @escaping @Sendable () throws -> Void,
+        deleteGate: @escaping @Sendable () async -> Bool,
+        serviceClock: @escaping @Sendable () async -> Int64?) async throws {
+        try lifetime.check()
+        let expected = file.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("project-secret-files", isDirectory: true).standardizedFileURL
+        guard stateRoot.isFileURL, stateRoot.standardizedFileURL.path == expected.path,
+            !preparingArrivalSource else { throw CloudFailure.unavailable }
+        if let current = arrivalConfiguration {
+            if current.lifetime === lifetime { return }
+            guard !current.lifetime.isActive else { throw CloudFailure.idReused }
+        }
+        preparingArrivalSource = true
+        defer { preparingArrivalSource = false }
+        // A previous account's keeper never receives the new account's key.
+        if let old = arrivalKeeper { await old.use(keys: nil) }
+        try lifetime.check()
+        arrivalKeeper = nil
+        arrivalConfiguration = .init(lifetime: lifetime, stateRoot: stateRoot,
+            requireWriter: requireWriter, deleteGate: deleteGate, serviceClock: serviceClock)
+    }
+
+    public func arrivalLogicalSource(lifetime: CloudArrivalWriteLifetime, released: Bool = false) async throws -> any CloudSecretsLogicalStore {
+        try lifetime.check()
+        guard let configuration = arrivalConfiguration, configuration.lifetime === lifetime,
+            !preparingArrivalSource else { throw CloudFailure.unavailable }
+        if let arrivalKeeper { return arrivalKeeper }
+        preparingArrivalSource = true
+        defer { preparingArrivalSource = false }
+        let store = BackendArrivalGitHubLogicalStore(owner: self, lifetime: lifetime, released: released)
+        let keeper = BackendProjectSecretFilesSavedDeleteOwner(store: store, stateRoot: configuration.stateRoot,
+            gate: configuration.deleteGate, name: { _ in "GitHub sign-in" },
+            remove: { try await store.remove($0) }, serviceClock: configuration.serviceClock)
+        try await keeper.arrivalBind(lifetime)
+        try lifetime.check()
+        arrivalKeeper = keeper
+        return keeper
+    }
+
+    /// The app's known GitHub App flow uses a single-use refresh token. Expiry or an
+    /// unfamiliar provider field alone is not proof of that exception (U02).
+    nonisolated static func arrivalPortable(_ credential: NativeRPCValue) -> Bool {
+        !(credential["clientKind"].string == "github-app"
+            && credential["refreshToken"].string?.isEmpty == false
+            && credential["expiresAt"].number.map { $0.isFinite && $0 > 0 } == true)
+    }
+
+    private func arrivalOwnerMutation<T>(lifetime: CloudArrivalWriteLifetime, _ operation: () throws -> T) throws -> T {
+        guard let configuration = arrivalConfiguration, configuration.lifetime === lifetime else { throw CloudFailure.versionChanged }
+        if let authority = BackendArrivalW3Keys.mutationAuthority {
+            guard authority.account === lifetime else { throw CloudFailure.versionChanged }
+        }
+        if let lease = BackendArrivalW3Keys.keeperLease {
+            guard lease.account === lifetime else { throw CloudFailure.versionChanged }
+        }
+        if let current = CloudArrivalWriteLifetime.current {
+            guard current === lifetime else { throw CloudFailure.versionChanged }
+        }
+        return try BackendArrivalW3Keys.$additionalOwnerFences.withValue(BackendArrivalW3Keys.additionalOwnerFences + [lifetime]) {
+            try BackendArrivalW3Keys.withCurrentOwnerMutation {
+                try configuration.requireWriter()
+                return try operation()
+            }
+        }
+    }
+
+    fileprivate func arrivalCredential(lifetime: CloudArrivalWriteLifetime) throws -> NativeRPCValue? {
+        try lifetime.check()
+        guard arrivalConfiguration?.lifetime === lifetime else { throw CloudFailure.versionChanged }
+        return try readArrivalCredential()
+    }
+    private func readArrivalCredential() throws -> NativeRPCValue? {
+        do {
+            var root = stat(), directory = stat()
+            let dataRoot = file.deletingLastPathComponent().deletingLastPathComponent()
+            guard lstat(dataRoot.path, &root) == 0, root.st_mode & S_IFMT == S_IFDIR else { throw CloudFailure.unavailable }
+            if lstat(file.deletingLastPathComponent().path, &directory) == 0 {
+                guard directory.st_mode & S_IFMT == S_IFDIR else { throw CloudFailure.unavailable }
+            } else { guard errno == ENOENT else { throw CloudFailure.unavailable } }
+            return try cloudSavedCredential()
+        }
+        catch { throw CloudFailure.unavailable }
+    }
+    fileprivate func arrivalHasCredential(lifetime: CloudArrivalWriteLifetime) throws -> Bool {
+        _ = try arrivalCredential(lifetime: lifetime)
+        return try cloudHasLocalCredential()
+    }
+
+    fileprivate func arrivalMergeCredential(_ incoming: NativeRPCValue,
+        lifetime: CloudArrivalWriteLifetime) async throws -> CloudApplyStatus {
+        try Self.cloudValidate(incoming, host: host)
+        guard Self.arrivalPortable(incoming) else { throw CloudFailure.invalidRequest }
+        let outcome: CloudApplyStatus = try arrivalOwnerMutation(lifetime: lifetime) {
+            guard flow == nil, renewal == nil else { throw CloudFailure.unavailable }
+            if envToken() != nil { return .keptBoth }
+            if let local = try readArrivalCredential() {
+                return try sameCredential(local, incoming) ? .alreadyPresent : .keptBoth
+            }
+            try commitStored(incoming)
+            return .applied
+        }
+        if outcome == .applied { await changed() }
+        return outcome
+    }
+
+    fileprivate func arrivalRemoveCredential(_ expected: NativeRPCValue, lifetime: CloudArrivalWriteLifetime) async throws -> Bool {
+        let removed = try arrivalOwnerMutation(lifetime: lifetime) {
+            guard flow == nil, renewal == nil else { throw CloudFailure.unavailable }
+            guard let local = try readArrivalCredential() else { return false }
+            guard try sameCredential(local, expected) else { return false }
+            try commitClearStored()
+            return true
+        }
+        if removed { await changed() }
+        return removed
+    }
+}
+
+/// A format adapter over the retained authenticator; the existing encrypted saved-secret
+/// keeper owns original identities, imported receipts, marks and versions.
+private struct BackendArrivalGitHubLogicalStore: CloudSecretsLogicalStore {
+    let owner: BackendGitHubAuthenticator
+    let lifetime: CloudArrivalWriteLifetime
+    let released: Bool
+    let sourceId = "github"
+    let inventoryRow = "I13"
+    let domain = CloudSecretsDomain.app
+
+    private func value(_ record: CloudSecretRecord) throws -> NativeRPCValue {
+        let value = try BackendCloudSecretsRecords.decode(BackendCloudSecretsGitHubValue.self,
+            record, source: sourceId, domain: domain)
+        guard value.host == owner.host, record.recordId == "github:" + owner.host else { throw CloudFailure.invalidRequest }
+        try BackendGitHubAuthenticator.cloudValidate(value.credential.raw, host: owner.host)
+        guard BackendGitHubAuthenticator.arrivalPortable(value.credential.raw) else { throw CloudFailure.invalidRequest }
+        return value.credential.raw
+    }
+    func capture() async throws -> [CloudSecretRecord] {
+        guard let credential = try await owner.arrivalCredential(lifetime: lifetime) else { return [] }
+        guard BackendGitHubAuthenticator.arrivalPortable(credential) else {
+            // A known device-bound sign-in uses the existing Connect flow on the new Mac.
+            // It cannot prevent unrelated released app credentials joining their shared domain.
+            if released { return [] }
+            throw CloudFailure.unavailable
+        }
+        return [try BackendCloudSecretsRecords.record(sourceId, "github:" + owner.host, domain,
+            BackendCloudSecretsGitHubValue(host: owner.host, credential: .init(credential)))]
+    }
+    func validate(_ record: CloudSecretRecord) async throws { try lifetime.check(); _ = try value(record) }
+    func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {
+        try await owner.arrivalMergeCredential(value(record), lifetime: lifetime)
+    }
+    func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {
+        let expected = try value(record)
+        if outcome == .keptBoth { return try await owner.arrivalHasCredential(lifetime: lifetime) }
+        guard let local = try await owner.arrivalCredential(lifetime: lifetime) else { return false }
+        return try CloudSecretsCanonical.encode(CloudValue(local)) == CloudSecretsCanonical.encode(CloudValue(expected))
+    }
+    func remove(_ record: CloudSecretRecord) async throws -> Bool {
+        try await owner.arrivalRemoveCredential(value(record), lifetime: lifetime)
     }
 }

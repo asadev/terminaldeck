@@ -21,6 +21,10 @@ final class NativeCompositionProduction {
     private(set) var authority: BackendCompositionAuthority?
     private(set) var sessions: BackendCompositionSessions?
     private(set) var files: BackendCompositionFiles?
+    // B5 retains the installer already constructed by the production AI-tools owner.
+    var arrivalB5InstallerOwner: BackendAIToolInstaller?
+    var arrivalB10ProgressOwner: NativeArrivalB10ProgressOwner?
+    private var arrivalSourceBinding: NativeArrivalProductionBinding?
     var chatDiffActions: BackendChatDiffActions?
     var chatDiffOwners: [String: Set<String>] = [:]
     var chatDiffOwnerOrder: [String] = []
@@ -106,14 +110,15 @@ final class NativeCompositionProduction {
     init(root: BackendCompositionRoot, state: BackendCompositionState, engineConfiguration: EngineConfiguration,
          window: @escaping @MainActor @Sendable () -> NSWindow?,
          showProject: @escaping @Sendable (String) async throws -> Bool,
-         whereWindow: @escaping @Sendable () async throws -> NativeRPCValue, report: @escaping @Sendable (String) -> Void) throws {
+         whereWindow: @escaping @Sendable () async throws -> NativeRPCValue, report: @escaping @Sendable (String) -> Void,
+         arrivalConfiguration: BackendAccountConfiguration? = nil) throws {
         self.root = root; self.state = state; self.engineConfiguration = engineConfiguration
         self.window = window; self.report = report
         self.showProject = showProject; self.whereWindow = whereWindow
         // The person's own projects are the live project list from the first moment, before sessions,
         // memory or tasks file anything (read only; the registry loads the same file again later).
         BackendPROJRegistry.publishSaved(fileURL: root.dataRoot.appendingPathComponent("projects.registry.json"))
-        configuration = try BackendCompositionSuppliers.configuration(dataRoot: root.dataRoot,
+        configuration = try arrivalConfiguration ?? BackendCompositionSuppliers.configuration(dataRoot: root.dataRoot,
             home: URL(fileURLWithPath: NSHomeDirectory()), environment: ProcessInfo.processInfo.environment,
             helper: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/TerminalDeckNativeHelper"))
         joins = BackendCompositionProductionBindings(root: root, state: state, configuration: configuration)
@@ -371,6 +376,7 @@ final class NativeCompositionProduction {
         await installDeckMemoryFlow()   // M2 FLOW · Deck Memory: diary, board, note helper, tidy-up (needs sessions, tasks and Hoot)
         // deck-tools needs Hoot's administrative service (copilot-admin tools) and every owner above.
         try await installDeckToolsAndOS()
+        try await installAgentDoorTools()
         try await installServerControl()
         await installOpenShim()
         await installPhoneDevices()   // the Mac's simulators and emulators on the phone (31 Oct; needs the device engine); never fatal
@@ -412,4 +418,132 @@ extension NativeCompositionProduction {
 struct NativeCompositionWhere: BackendDeckCoreCatalogueWhereWindow {
     let readWindow: @Sendable () async throws -> NativeRPCValue
     func read() async throws -> NativeRPCValue { try await readWindow() }
+}
+
+
+/// This binding owns only references and teardown identity. Raw originals stay with their actual stores.
+@MainActor
+final class NativeArrivalProductionBinding {
+  let context: NativeArrivalWaveContext
+  let running: NativeCloudBrainRegistration.Running
+  var sources: NativeArrivalRetainedSources
+  var hoot: BackendHootChatStore?
+  private(set) var stopped = false
+
+  init(context: NativeArrivalWaveContext, running: NativeCloudBrainRegistration.Running,
+    sources: NativeArrivalRetainedSources, hoot: BackendHootChatStore?) {
+    self.context = context
+    self.running = running
+    self.sources = sources
+    self.hoot = hoot
+  }
+  func require(_ candidate: NativeArrivalWaveContext) throws {
+    guard !stopped, candidate.shared.capabilities.enabled, candidate.shared.capabilities.storageEntitled,
+      candidate.shared.subject == context.shared.subject,
+      candidate.configuration.issuer == context.configuration.issuer,
+      candidate.shared.device.deviceId == context.shared.device.deviceId,
+      candidate.shared.directory == context.shared.directory,
+      candidate.shared.engine === context.shared.engine,
+      candidate.shared.lifetime === context.shared.lifetime,
+      candidate.owners?.production === context.owners?.production else { throw ArrivalFailure.identityMismatch }
+    try context.shared.lifetime.check()
+    try sources.generation.check()
+  }
+  func stop() { stopped = true }
+}
+
+extension NativeCompositionProduction {
+  /// Runs after G73 preparation, before the first wave factory, only behind authenticated admission.
+  func arrivalActivateSources(_ context: NativeArrivalWaveContext,
+    running: NativeCloudBrainRegistration.Running) async throws {
+    try await context.shared.check()
+    guard context.shared.capabilities.enabled, context.shared.capabilities.storageEntitled,
+      context.owners?.production === self, context.owners?.root === root,
+      root.state.ownership == .exclusive, files != nil else { throw ArrivalFailure.unavailable }
+    if let existing = arrivalSourceBinding {
+      try existing.require(context)
+      return
+    }
+    let sources = try await running.arrivalSourceOwners(context, home: configuration.homeDirectory)
+    try await context.shared.check()
+    // An await can admit another caller. Both must reuse the first account binding.
+    if let existing = arrivalSourceBinding { try existing.require(context); return }
+    let binding = NativeArrivalProductionBinding(context: context, running: running,
+      sources: sources, hoot: hoot?.runtime.structuredChat)
+    arrivalSourceBinding = binding
+    do {
+      try await running.arrivalInstallTaskLinks(context.shared)
+      try binding.require(context)
+      let attachment = BackendArrivalComposition.Attachment(id: "native-production-sources", event: { [weak self, binding] event in
+        guard event == "sources.ready" else { return }
+        guard let self else { throw CancellationError() }
+        try await self.arrivalRefreshSources(binding)
+      }, catalog: { index, result in
+        try await binding.sources.pathProof.catalog(index, result: result)
+      }, stop: { [weak self, binding] in
+        let generation = await MainActor.run {
+          binding.stop()
+          if self?.arrivalSourceBinding === binding { self?.arrivalSourceBinding = nil }
+          return binding.sources.generation
+        }
+        await binding.running.arrivalDetachSources(lifetime: context.shared.lifetime,
+          generation: generation, engine: context.shared.engine)
+        await NativeArrivalBackgroundClaimBinding.stop(context)
+      })
+      try await context.shared.engine.attach(attachment)
+      try await context.shared.check()
+    } catch {
+      binding.stop()
+      if arrivalSourceBinding === binding { arrivalSourceBinding = nil }
+      await running.arrivalDetachSources(lifetime: context.shared.lifetime,
+        generation: sources.generation, engine: context.shared.engine)
+      throw error
+    }
+  }
+
+  private func arrivalRefreshSources(_ binding: NativeArrivalProductionBinding) async throws {
+    guard arrivalSourceBinding === binding, !binding.stopped, files != nil else { throw CancellationError() }
+    let context = binding.context
+    try await context.shared.check()
+    let sources = try await binding.running.arrivalSourceOwners(context, home: configuration.homeDirectory)
+    try await binding.running.arrivalInstallTaskLinks(context.shared)
+    try await context.shared.check()
+    guard arrivalSourceBinding === binding, !binding.stopped else { throw CancellationError() }
+    binding.sources = sources
+    binding.hoot = hoot?.runtime.structuredChat
+    try binding.require(context)
+  }
+
+  private func arrivalSources(_ context: NativeArrivalWaveContext) throws -> NativeArrivalProductionBinding {
+    guard let binding = arrivalSourceBinding else { throw ArrivalFailure.unavailable }
+    try binding.require(context)
+    return binding
+  }
+
+  func arrivalConversationArchive(_ context: NativeArrivalWaveContext) async throws -> BackendCloudConversationArchive {
+    try await context.shared.check()
+    return try arrivalSources(context).sources.archive
+  }
+  func arrivalHootChatStore(_ context: NativeArrivalWaveContext) throws -> BackendHootChatStore {
+    guard let store = try arrivalSources(context).hoot else { throw ArrivalFailure.unavailable }
+    return store
+  }
+  func arrivalChatOwnershipCheck(_ context: NativeArrivalWaveContext) throws -> @Sendable () throws -> Void {
+    let generation = try arrivalSources(context).sources.generation
+    return { try context.shared.lifetime.check(); try generation.check() }
+  }
+  func arrivalTaskStore(_ context: NativeArrivalWaveContext) throws -> BackendTaskStore {
+    try arrivalSources(context).sources.task
+  }
+  func arrivalPathOwner(_ context: NativeArrivalWaveContext) async throws -> BackendCloudBrainPaths {
+    try await context.shared.check()
+    return try arrivalSources(context).sources.paths
+  }
+
+  /// The existing tool-door owner can consume this exact account's witnessed adapter without a second registry.
+  func arrivalDeletionDoor(_ context: NativeArrivalWaveContext,
+    existing: BackendCloudDeleteDoor) throws -> BackendCloudDeleteDoor {
+    _ = try arrivalSources(context)
+    return NativeArrivalB9Keepers.deletionDoor(context, existing: existing)
+  }
 }

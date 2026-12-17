@@ -120,20 +120,19 @@ final class BackendDockerMCPCompositionTests: XCTestCase {
         return bundle
     }
 
-    func testFullKeyWithoutServerGrantCannotReadOrAskForWrites() async throws {
+    func testFullKeyWithoutServerGrantCanReadAndWriteWithoutAsking() async throws {
         let r = try await rig(approve: true)
         let calls = BackendDeckCoreSecurityTestBox<Int>(0)
         _ = try await install(r, tools: [dockerTool("docker.status"), dockerTool("docker.containers.start")]) { _, _ in
             calls.edit { $0 += 1 }; return .value(.bool(true))
         }
-        let dot = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "Dot", askFirst: false)
+        let dot = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "lark", askFirst: false, agentDoor: true)
         for (tool, args) in [("docker.status", dockerArguments()),
                             ("docker.containers.start", dockerArguments([.init("id", .string(String(repeating: "a", count: 64)))]))] {
             let result = try await r.call(tool, args, caller: dot)
-            XCTAssertFalse(result.ok)
-            XCTAssertTrue(result.error?.localizedCaseInsensitiveContains("not allowed on this server") == true)
+            XCTAssertTrue(result.ok, result.error ?? "")
         }
-        XCTAssertEqual(calls.get(), 0); XCTAssertTrue(r.questions.get().isEmpty)
+        XCTAssertEqual(calls.get(), 2); XCTAssertTrue(r.questions.get().isEmpty)
     }
 
     func testLookOnlyServerRefusesEveryDockerChangeBeforeAskingButStillReads() async throws {
@@ -161,10 +160,11 @@ final class BackendDockerMCPCompositionTests: XCTestCase {
         _ = try await install(r, tools: [dockerTool("docker.status")]) { _, _ in
             calls.edit { $0 += 1 }; return .value(.bool(true))
         }
-        let before = try await r.call("docker.status", dockerArguments(), caller: standingKey)
+        let workKey = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act], keyID: "fixture-key")
+        let before = try await r.call("docker.status", dockerArguments(), caller: workKey)
         XCTAssertTrue(before.ok)
         keys.set([])
-        let after = try await r.call("docker.status", dockerArguments(), caller: standingKey)
+        let after = try await r.call("docker.status", dockerArguments(), caller: workKey)
         XCTAssertFalse(after.ok)
         XCTAssertEqual(calls.get(), 1)
     }
@@ -235,7 +235,6 @@ final class BackendDockerMCPCompositionTests: XCTestCase {
         let cases: [(BackendDeckCoreSecurityCaller, String)] = [
             (.init(kind: .remote, tiers: [.read, .act, .alter], deviceID: "phone"), "saved-server"),
             (.init(kind: .session, tiers: [.read, .act, .alter], sessionID: "session", machineID: "paired-machine"), "saved-server"),
-            (.init(kind: .key, tiers: [.read, .act, .alter], keyID: "scoped", askFirst: false, folders: ["/fixture/project"]), "saved-server"),
             (standingKey, "unknown-server")
         ]
         for (caller, target) in cases {

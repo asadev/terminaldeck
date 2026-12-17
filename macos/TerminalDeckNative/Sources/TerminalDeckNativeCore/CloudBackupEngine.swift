@@ -49,13 +49,39 @@ public actor CloudBackupEngine {
     self.classify = classify; self.outbox = outbox
   }
 
-  public func snapshot(_ root: CloudBackupRoot, eventCursor: String, at: Int64) async throws -> CloudBackupSnapshot {
+  public func snapshot(_ root: CloudBackupRoot, eventCursor: String, at: Int64, requireComplete: Bool = false,
+    preserveAbsent: Bool = false) async throws -> CloudBackupSnapshot {
     guard !busy else { throw CloudBackupError.unavailable }
     busy = true
     defer { busy = false }
     let run = Run(root: root, eventCursor: eventCursor, at: at, stateDirectory: stateDirectory,
-                  brain: brain, secrets: secrets, classify: classify, outbox: outbox)
+                  brain: brain, secrets: secrets, classify: classify, outbox: outbox, requireComplete: requireComplete, preserveAbsent: preserveAbsent)
     return try await run.execute()
+  }
+
+  /// First capture on a recovered Mac continues from the verified imported
+  /// originals. It must not turn that Mac's later local absences into Cloud loss.
+  /// An existing local catalogue is never replaced by an arriving snapshot.
+  public func adoptVerifiedManifest(_ manifest: CloudBackupManifest, sourceDirectory: URL) throws {
+    guard !busy, sourceDirectory.isFileURL, manifest.v == 1, manifest.scanComplete,
+      UUID(uuidString: manifest.snapshotId) != nil,
+      try CloudBackupDigest.of(manifest.entries) == manifest.inventoryDigest else { throw CloudBackupError.invalidManifest }
+    let parent = try CloudBackupDirectory(path: stateDirectory.deletingLastPathComponent().path)
+    let name = stateDirectory.lastPathComponent
+    if try parent.infoIfPresent(name) == nil { _ = try parent.createDirectory(name) }
+    let state = try parent.directory(name)
+    let catalogueName = try CloudBackupDigest.of([manifest.projectId, manifest.rootId]) + ".json"
+    if try state.infoIfPresent(catalogueName) != nil { return }
+    var catalogue = Catalogue(rootPath: sourceDirectory.path)
+    catalogue.selectionDigest = try CloudBackupDigest.of([String]())
+    catalogue.latest = manifest
+    for entry in manifest.entries {
+      for chunk in entry.chunks {
+        let key = "\(entry.storageClass.rawValue):\(chunk.blob.keyEpoch):\(chunk.plainHash)"
+        catalogue.chunks[key] = chunk
+      }
+    }
+    try state.writeNew(catalogueName, bytes: CloudWire.canonical(catalogue))
   }
 
   /// A single actor owns all snapshot buffers and descriptors across content-port suspension points.
@@ -68,6 +94,8 @@ public actor CloudBackupEngine {
     let secrets: any CloudContentPort
     let classify: Classifier
     let outbox: any CloudOutboxPort
+    let requireComplete: Bool
+    let preserveAbsent: Bool
     let snapshotId = UUID().uuidString.lowercased()
     var source: CloudBackupDirectory!
     var state: CloudBackupDirectory!
@@ -92,9 +120,11 @@ public actor CloudBackupEngine {
     var hardlinks: [String: String] = [:]
 
     init(root: CloudBackupRoot, eventCursor: String, at: Int64, stateDirectory: URL,
-         brain: any CloudContentPort, secrets: any CloudContentPort, classify: @escaping Classifier, outbox: any CloudOutboxPort) {
+         brain: any CloudContentPort, secrets: any CloudContentPort, classify: @escaping Classifier, outbox: any CloudOutboxPort, requireComplete: Bool, preserveAbsent: Bool) {
       self.root = root; self.eventCursor = eventCursor; self.at = at; self.stateDirectory = stateDirectory
       self.brain = brain; self.secrets = secrets; self.classify = classify; self.outbox = outbox
+      self.requireComplete = requireComplete
+      self.preserveAbsent = preserveAbsent
     }
 
     func execute() async throws -> CloudBackupSnapshot {
@@ -153,6 +183,20 @@ public actor CloudBackupEngine {
       for entry in entries {
         if let cached = next.files[CloudBackupPaths.key(entry.relativePath)] { next.files[CloudBackupPaths.key(entry.relativePath)] = .init(stamp: cached.stamp, entry: entry) }
       }
+      if preserveAbsent {
+        let present = Dictionary(uniqueKeysWithValues: entries.map { (CloudBackupPaths.key($0.relativePath), $0.type) })
+        for old in previous.latest?.entries ?? [] where present[CloudBackupPaths.key(old.relativePath)] == nil {
+          let parts = old.relativePath.split(separator: "/")
+          let parentChangedKind = parts.count > 1 && (1..<parts.count).contains { count in
+            let kind = present[CloudBackupPaths.key(parts.prefix(count).joined(separator: "/"))]
+            return kind != nil && kind != .directory
+          }
+          // Code's ordinary local absence is not Cloud delete intent. Reuse the
+          // already sealed original; never read it back into the source project.
+          if !parentChangedKind { entries.append(old) }
+        }
+        entries.sort { CloudBackupPaths.precedes($0.relativePath, $1.relativePath) }
+      }
       var markers: [CloudBackupMarker] = []
       let paths = Set(entries.map { CloudBackupPaths.key($0.relativePath) })
       let oldPaths = Set(previous.latest?.entries.map { CloudBackupPaths.key($0.relativePath) } ?? [])
@@ -179,6 +223,7 @@ public actor CloudBackupEngine {
         entries[index].artifact = artifact.proof
       }
       let inventoryDigest = try CloudBackupDigest.of(entries)
+      if requireComplete, !blocked.isEmpty { throw CloudBackupError.incomplete }
       let manifest = CloudBackupManifest(v: 1, snapshotId: snapshotId, projectId: root.projectId, rootId: root.rootId,
         deviceId: root.deviceId, parentSnapshotId: previous.latest?.snapshotId, at: at, eventCursor: eventCursor,
         scanComplete: blocked.isEmpty, entries: entries, exclusions: exclusions, markers: markers, blocked: blocked, inventoryDigest: inventoryDigest)
@@ -223,7 +268,8 @@ public actor CloudBackupEngine {
       guard sealed.count <= CloudWire.maximumBlobBytes else { throw CloudBackupError.limitExceeded }
       try spool.writeNew(id, bytes: sealed)
       let hash = CloudBackupDigest.sha256(sealed)
-      let local = CloudLocalBlob(blobId: id, sourceId: identity, localURL: spoolURL.appendingPathComponent(id), bytes: Int64(sealed.count), sha256: hash, md5: CloudBackupDigest.md5(sealed), keyEpoch: epoch, storageClass: storageClass, purpose: .backup)
+      let local = CloudLocalBlob(blobId: id, sourceId: identity, localURL: spoolURL.appendingPathComponent(id), bytes: Int64(sealed.count), sha256: hash, md5: CloudSyncBytes.md5(sealed), keyEpoch: epoch, storageClass: storageClass, purpose: .backup)
+      // SYNC checks the base64 MD5 it makes itself (CloudSyncBytes.verify); a hex MD5 here refused every sealed file.
       files.append(local)
       return local.reference
     }
@@ -307,8 +353,8 @@ public actor CloudBackupEngine {
         } else if kind == S_IFLNK {
           let target = try directory.link(name)
           guard CloudBackupDirectory.fingerprint(try directory.info(name)) == CloudBackupDirectory.fingerprint(info) else { throw CloudBackupError.changedDuringRead }
-          // Unsafe links are recorded as blocked, never followed, even during export.
-          do { try CloudBackupPaths.safeLink(target, at: path) }
+          // A link travels as its target text, never followed; only an unreadable/unrecordable one is blocked.
+          do { try CloudBackupPaths.linkAsWritten(target, at: path) }
           catch { blockedPaths.insert(path); blocked.append("unsafe-link-\(id)"); continue }
           entries.append(.init(entryId: id, relativePath: path, type: .symlink, mode: 0o700, mtimeNs: String(mtime), size: Int64(target.utf8.count), plainHash: CloudBackupDigest.sha256(Data(target.utf8)), chunks: [], linkTarget: target, hardlinkGroup: nil, storageClass: storageClass))
         } else if kind == S_IFREG {

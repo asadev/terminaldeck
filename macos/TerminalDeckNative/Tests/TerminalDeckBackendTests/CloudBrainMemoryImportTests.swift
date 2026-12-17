@@ -79,12 +79,15 @@ struct CloudBrainMemoryImportTests {
             _ = try await b.store.cloudApply(interrupted, row: "I01", origin: .init(deviceId: a.deviceId, sequence: .init(1)))
         }
         let receipt = try await b.apply([note], row: "I01")
-        // The one rule: no second live copy. Both first copies carry the same cut time, so revision order (opId) picks
-        // one; whichever it is, the other text is kept as a version.
-        #expect(receipt.results.first?.status == .applied)
+        // The one rule: no second live copy. Both first copies carry the same cut time, so revision order (the larger
+        // opId, the same on every Mac) picks one; whichever it is, the other text is kept as a version. When A's copy
+        // wins, the interrupted try already put it in place, so the retry finds the same bytes there (already present);
+        // when B's own copy wins, the retry keeps A's text as a version (applied). Never a sibling or a conflict copy.
         let siblings = files(under: b.root.appendingPathComponent("hoot/notes")).filter { $0.lastPathComponent.contains("-cloud-") }
         #expect(siblings.isEmpty)
         let live = try text(b.root.appendingPathComponent("hoot/notes/a.md")), kept = try await b.store.oneRuleFixtureKeptTexts()
+        #expect(receipt.results.first?.status == (live.hasSuffix("A retained decision.\n") ? .alreadyPresent : .applied))
+        #expect(!receipt.results.contains { $0.status == .keptBoth })
         let other = live.hasSuffix("B's own different decision.\n") ? "A retained decision.\n" : "B's own different decision.\n"
         #expect(kept.contains { $0.hasSuffix(other) })
         await a.close(); await b.close()

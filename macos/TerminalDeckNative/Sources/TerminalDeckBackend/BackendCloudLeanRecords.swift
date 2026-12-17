@@ -106,6 +106,15 @@ public struct BackendCloudLeanRecords: Sendable {
     public let activation: CloudBrainRecordActivation
     public let tools: BackendCloudLeanTools
     public let store: CloudBrainAgentsStore
+    private let arrivalAccount: CloudBrainAgentsAccount
+    private let arrivalOrigins: CloudBrainRecordOrigins
+
+    /// Reuse the field-merge owner and its account journal, including held/imported revisions.
+    public func arrivalSeats(keyEpoch: Int) throws -> BackendArrivalRecords.Source? {
+        guard let agents else { return nil }
+        return try BackendArrivalRecords.seats(owner: agents, store: store, account: arrivalAccount,
+            origins: arrivalOrigins, keyEpoch: keyEpoch)
+    }
 
     /// - `cloudFolder`: the app's own Cloud folder in its data folder (lane A's `NativeCloudLaunch.folder(dataRoot)`).
     /// - `subjectHash`, `deviceId`: the signed-in account and this Mac's registered device, as the sync store has them.
@@ -165,6 +174,6 @@ public struct BackendCloudLeanRecords: Sendable {
         }
         return .init(projects: projects, agents: agents, adapters: adapters,
             activation: try CloudBrainRecordActivation(adapters: adapters, store: store, every: interval),
-            tools: BackendCloudLeanTools(adapters: adapters), store: store)
+            tools: BackendCloudLeanTools(adapters: adapters), store: store, arrivalAccount: account, arrivalOrigins: origins)
     }
 }

@@ -1,5 +1,11 @@
 import Foundation
 
+public struct CloudRecoveryPolicyLegacyChange: Sendable {
+    public let apply: @Sendable () async throws -> Bool
+    public init(apply: @escaping @Sendable () async throws -> Bool) { self.apply = apply }
+}
+public typealias CloudRecoveryArrivalPolicy = @Sendable (Bool, CloudRecoveryPolicyLegacyChange) async throws -> Bool
+
 /// Setup/recovery is separate from all logical stores, especially the team roster.
 /// Failure cannot clear, migrate, rotate or replace any existing local store.
 public actor CloudRecoveryCoordinator {
@@ -35,6 +41,8 @@ public actor CloudRecoveryCoordinator {
     /// Whether this account has recovery words, once known (the recovery copy is a placeholder after a silent set-up).
     private var wordsKnown: Bool?
     private var wordsAsked = false
+    private var arrivalPolicy: CloudRecoveryArrivalPolicy?
+    public func bindArrivalPolicy(_ action: CloudRecoveryArrivalPolicy?) { arrivalPolicy = action }
     public init(subject: CloudSubject, device: CloudDeviceRegistration, keys: any CloudDeviceKeyPort,
                 local: any CloudSecretsLocalKeyPort, control: any CloudSecretsControlPort,
                 words: any CloudRecoveryWordsCodec, interaction: any CloudSecretsInteractionPort,
@@ -206,6 +214,12 @@ public actor CloudRecoveryCoordinator {
     /// to the service for his other devices. Returns false when the service could not carry it (kept on this Mac only).
     @discardableResult
     public func setAskOnNewDevice(_ value: Bool) async throws -> Bool {
+        if let arrivalPolicy {
+            return try await arrivalPolicy(value, .init(apply: { [self] in try await setLegacyAskOnNewDevice(value) }))
+        }
+        return try await setLegacyAskOnNewDevice(value)
+    }
+    private func setLegacyAskOnNewDevice(_ value: Bool) async throws -> Bool {
         try await permitted()
         guard let bookPort, var book = await readBook() else { throw CloudFailure.unavailable }
         let at = max(policy.now(), book.policyAt + 1)

@@ -11,7 +11,13 @@ public actor BackendDeckCoreSecurityAccessKeys {
     public static let maximumFolders = 20
     public let file: URL
     private let now: @Sendable () -> Double
-    private var state: NativeRPCValue = .object([.init("v", .number(1)), .init("internet", .bool(false)), .init("port", .null), .init("keys", .array([]))])
+    // The synchronous cell is the actor's actual state, not a copied grant table.
+    // Ordinary key edits and Arrival commits enter this SAME exclusion.
+    private let arrivalState = BackendArrivalB10KeyState()
+    private var state: NativeRPCValue {
+        get { arrivalState.read() }
+        set { arrivalState.replace(newValue) }
+    }
     private var loaded = false
     private var problem: String?
     /// U1: the file on disk was not (fully) read; `keptCopy` holds its exact bytes when they could be kept.
@@ -56,26 +62,66 @@ public actor BackendDeckCoreSecurityAccessKeys {
     public func get(id: String) -> NativeRPCValue? { ready(); return records.first { $0["id"].string == id }.map(Self.view) }
     public func internet() -> Bool { ready(); return state["internet"].bool == true }
     public func port() -> Int? { ready(); guard let n = state["port"].number, n >= Double(Int.min), n < Double(Int.max) else { return nil }; return Int(n) }
-    public func create(_ input: NativeRPCValue) throws -> NativeRPCValue {
+    public func create(_ input: NativeRPCValue, agentDoor: Bool = false) throws -> NativeRPCValue {
         ready()
         guard records.count < Self.maximumKeys else { throw Self.refused("There are already 50 keys. Revoke one you no longer use first.") }
         let name = try Self.cleanName(input["name"])
         let level = try Self.level(input["level"])
+        let folders = try Self.cleanFolders(input["folders"])
+        guard !agentDoor || (level == "full" && folders.isNullish && input["askFirst"].bool == false && input["crmOnly"].bool != true) else {
+            throw Self.refused("The agent door requires an unrestricted full-control key.")
+        }
         let secret = Self.keyPrefix + BackendRemoteTrustStorage.base64URL(try BackendRemoteTrustStorage.random(32))
         var key = NativeRPCValue.object([.init("id", .string(UUID().uuidString.lowercased())), .init("name", .string(name)), .init("level", .string(level)),
-            .init("askFirst", .bool(input["askFirst"].bool != false)), .init("folders", try Self.cleanFolders(input["folders"])),
-            .init("tasks", .bool(false)), .init("hash", .string(Self.hash(secret))), .init("createdAt", .number(now())),
+            .init("askFirst", .bool(input["askFirst"].bool != false)), .init("folders", folders),
+            .init("tasks", .bool(agentDoor)), .init("hash", .string(Self.hash(secret))), .init("createdAt", .number(now())),
+            // 16 Dec 2026 (Duet, item 5): keys made from now on get the short list; older keys keep the full one.
+            .init("compact", .bool(true)),
             .init("lastUsedAt", .null), .init("lastApp", .null), .init("lastVia", .null),
             .init("notify", .object([.init("mode", .string("wait")), .init("url", .null), .init("secret", .null)]))])
         if input["crmOnly"].bool == true { key = key.setting("crmOnly", .bool(true)) }
+        if agentDoor { key = key.setting("agentDoor", .bool(true)) }
         state = state.setting("keys", .array(records + [key])); try save()
         return .object([.init("key", .string(secret)), .init("view", Self.view(key))])
     }
+    func confirmAgentDoor(_ request: NativeRPCValue) throws -> Bool {
+        let id = try BackendConnectedAgentKeyPolicy.confirmedAgentDoorID(request)
+        ready()
+        let matches = records.filter { $0["id"].string == id }
+        guard matches.count == 1, let key = matches.first,
+              records.filter({ $0["hash"] == key["hash"] }).count == 1,
+              key["crmOnly"].bool != true, key["level"].string == "full",
+              key["tasks"].bool == true, key["askFirst"].bool == false,
+              key["folders"] == .null else {
+            throw Self.refused("Choose one live Full-control key with tasks on, Ask first off and access to all folders.")
+        }
+        guard key["agentDoor"].bool != true else { return false }
+        _ = try change(id) { $0.setting("agentDoor", .bool(true)) }
+        return true
+    }
+
     public func rename(id: String, name: NativeRPCValue) throws -> NativeRPCValue { try change(id) { try $0.setting("name", .string(Self.cleanName(name))) } }
     public func setLevel(id: String, level: NativeRPCValue) throws -> NativeRPCValue { let level = try Self.level(level); return try change(id) { $0.setting("level", .string(level)) } }
-    public func setAskFirst(id: String, askFirst: NativeRPCValue) throws -> NativeRPCValue { try change(id) { $0.setting("askFirst", .bool(askFirst.bool != false)) } }
+    public func setAskFirst(id: String, askFirst: NativeRPCValue) throws -> NativeRPCValue {
+        try change(id) {
+            guard $0["crmOnly"].bool != true else { throw Self.refused("This integration key has its own approval rules.") }
+            return $0.setting("askFirst", .bool(askFirst.bool != false))
+        }
+    }
+    public func setCompact(id: String, on: NativeRPCValue) throws -> NativeRPCValue {
+        let compact = on.bool == true
+        return try change(id) { key in
+            guard (key["compact"].bool == true) != compact else { return key }
+            return key.setting("compact", .bool(compact))
+        }
+    }
     public func setFolders(id: String, folders: NativeRPCValue) throws -> NativeRPCValue { try change(id) { try $0.setting("folders", Self.cleanFolders(folders)) } }
-    public func setTasks(id: String, on: NativeRPCValue) throws -> NativeRPCValue { try change(id) { $0.setting("tasks", .bool(on.bool == true)) } }
+    public func setTasks(id: String, on: NativeRPCValue) throws -> NativeRPCValue {
+        try change(id) {
+            guard $0["crmOnly"].bool != true else { throw Self.refused("This integration key has its own task grant.") }
+            return $0.setting("tasks", .bool(on.bool == true))
+        }
+    }
     public func revoke(id: String) throws -> Bool {
         ready(); let next = records.filter { $0["id"].string != id }
         guard next.count != records.count else { return false }
@@ -118,16 +164,37 @@ public actor BackendDeckCoreSecurityAccessKeys {
         }
         return found.map(Self.view)
     }
+    nonisolated func permitsLeadDelivery(id: String) -> Bool {
+        guard let key = arrivalState.read()["keys"].elements?.first(where: { $0["id"].string == id }),
+              key["crmOnly"].bool != true else { return false }
+        let caller = BackendDeckCoreSecurityCaller(kind: .key, tiers: Self.tiersFor(key["level"].string ?? "look"),
+            keyID: id, askFirst: key["askFirst"].bool, folders: key["folders"].elements?.compactMap(\.string),
+            agentDoor: key["agentDoor"].bool == true)
+        return BackendMCPTool.permitsAgentDoorBranch(caller)
+    }
+
     public func caller(id: String, nameAtArrival: String) -> BackendDeckCoreSecurityCaller {
-        guard let key = get(id: id) else { return .init(kind: .key, tiers: [], keyID: id, keyName: nameAtArrival) }
+        caller(id: id, nameAtArrival: nameAtArrival, via: nil)
+    }
+    public func caller(id: String, nameAtArrival: String, via: String?) -> BackendDeckCoreSecurityCaller {
+        guard via == nil || via == "internet" || via == "this-mac" else {
+            return .init(kind: .key, tiers: [], keyID: id, keyName: nameAtArrival)
+        }
+        ready()
+        guard let key = records.first(where: { $0["id"].string == id }) else {
+            return .init(kind: .key, tiers: [], keyID: id, keyName: nameAtArrival)
+        }
+        let commit = arrivalState.commit(id: id, internet: via == "internet")
         // A CRM-only key's grant lists crm_task alone (BackendDeckCoreSecurityCallers.crmOnlyTools); crm_task changes
         // tasks, so that key works at the task level whatever level it was saved with, and never asks first.
         if key["crmOnly"].bool == true {
             return .init(kind: .key, tiers: [.read, .act], keyID: id, keyName: key["name"].string, askFirst: false, tasks: true,
-                         folders: key["folders"].elements?.compactMap(\.string))
+                         folders: key["folders"].elements?.compactMap(\.string), arrivalCommit: commit, compactList: key["compact"].bool == true)
         }
-        return .init(kind: .key, tiers: Self.tiersFor(key["level"].string ?? "look"), keyID: id, keyName: key["name"].string,
-                     askFirst: key["askFirst"].bool, tasks: key["tasks"].bool == true, folders: key["folders"].elements?.compactMap(\.string))
+        let level = key["level"].string ?? "look", folders = key["folders"].elements?.compactMap(\.string)
+        return .init(kind: .key, tiers: Self.tiersFor(level), keyID: id, keyName: key["name"].string,
+                     askFirst: key["askFirst"].bool, tasks: key["tasks"].bool == true, folders: folders,
+                     arrivalCommit: commit, compactList: key["compact"].bool == true, agentDoor: key["agentDoor"].bool == true)
     }
     public func noteUsed(id: String, via: String, app: String?) {
         ready(); let at = now(); let label = Self.cleanAppLabel(app)
@@ -148,9 +215,16 @@ public actor BackendDeckCoreSecurityAccessKeys {
     public func onAuthorityChange(_ listener: @escaping @Sendable (Set<String>, Bool) -> Void) -> UUID { let id = UUID(); authorityListeners[id] = listener; return id }
     private func change(_ id: String, _ edit: (NativeRPCValue) throws -> NativeRPCValue) throws -> NativeRPCValue {
         ready(); guard let index = records.firstIndex(where: { $0["id"].string == id }) else { throw Self.refused("That key no longer exists. It may have been revoked.") }
-        var next = records; next[index] = try edit(next[index]); state = state.setting("keys", .array(next)); try save(); return Self.view(next[index])
+        let previous = state, wasUnread = unread
+        var next = records; next[index] = try edit(next[index])
+        if next[index] == records[index] { return Self.view(next[index]) }
+        do { try save(replacing: previous.setting("keys", .array(next))) } catch {
+            unread = wasUnread; dirty = true
+            throw error
+        }
+        return Self.view(next[index])
     }
-    private func save(announce: Bool = true, byPerson: Bool = true) throws {
+    private func save(announce: Bool = true, byPerson: Bool = true, replacing replacement: NativeRPCValue? = nil) throws {
         if unread {
             // Kept in memory only: the unread file stays as it is until the person changes a key, and then only
             // after its exact bytes are kept beside it.
@@ -159,7 +233,10 @@ public actor BackendDeckCoreSecurityAccessKeys {
             unread = false
         }
         lastFlush = now(); dirty = false
-        try BackendAccountFiles.writeAtomic(try state.encodedJSON(pretty: true) + Data([10]), to: file)
+        try BackendAccountFiles.writeAtomic(try (replacement ?? state).encodedJSON(pretty: true) + Data([10]), to: file)
+        // Publish a changed grant only after durable storage, including to
+        // synchronous Arrival handoffs and queued lead deliveries.
+        if let replacement { state = replacement }
         if announce {
             let ids = Set(records.compactMap { $0["id"].string })
             for listener in authorityListeners.values { listener(ids, state["internet"].bool == true) }
@@ -216,10 +293,13 @@ public actor BackendDeckCoreSecurityAccessKeys {
             .init("lastApp", cleanAppLabel(raw["lastApp"].string).map(NativeRPCValue.string) ?? .null),
             .init("lastVia", ["this-mac", "internet"].contains(raw["lastVia"].string ?? "") ? raw["lastVia"] : .null),
             .init("notify", .object([.init("mode", .string(mode)), .init("url", url.map(NativeRPCValue.string) ?? .null), .init("secret", secret.map(NativeRPCValue.string) ?? .null)]))])
-        if raw["crmOnly"].bool == true { key = key.setting("crmOnly", .bool(true)) }; return key
+        if raw["crmOnly"].bool == true { key = key.setting("crmOnly", .bool(true)) }
+        if raw["compact"].bool == true { key = key.setting("compact", .bool(true)) }
+        if raw["agentDoor"].bool == true { key = key.setting("agentDoor", .bool(true)) }
+        return key
     }
     private nonisolated static func view(_ key: NativeRPCValue) -> NativeRPCValue {
-        key.removing("hash").setting("crmOnly", .bool(key["crmOnly"].bool == true))
+        key.removing("hash").removing("agentDoor").setting("crmOnly", .bool(key["crmOnly"].bool == true))
             .setting("grantedScopes", .array(BackendTAGAccessScope.grantedScopes(key).map(NativeRPCValue.string)))
             .setting("notify", key["notify"].removing("secret").setting("hasSecret", .bool(key["notify"]["secret"].string != nil)))
     }
@@ -227,4 +307,36 @@ public actor BackendDeckCoreSecurityAccessKeys {
     private nonisolated static func unhex(_ text: String) -> Data { var bytes: [UInt8] = []; var at = text.startIndex; while at < text.endIndex { let end = text.index(at, offsetBy: 2, limitedBy: text.endIndex) ?? text.endIndex; if let byte = UInt8(text[at..<end], radix: 16) { bytes.append(byte) }; at = end }; return Data(bytes) }
     private nonisolated static func refused(_ message: String) -> NativeRPCError { .init(code: "key-refused", message: message) }
     nonisolated static func prefixUTF16(_ text: String, _ maximum: Int) -> String { String(decoding: text.utf16.prefix(maximum), as: UTF16.self) }
+}
+
+/// One storage cell for the retained access-key actor. Grant handoff and every actor state
+/// replacement serialize here; no actor hop, blocking lock across await or shadow revision.
+private final class BackendArrivalB10KeyState: @unchecked Sendable {
+  private let lock = NSLock()
+  private var state: NativeRPCValue = .object([.init("v", .number(1)), .init("internet", .bool(false)),
+    .init("port", .null), .init("keys", .array([]))])
+
+  func read() -> NativeRPCValue { lock.withLock { state } }
+  func replace(_ value: NativeRPCValue) { lock.withLock { state = value } }
+
+  func commit(id: String, internet: Bool) -> BackendArrivalB10GrantCommit {
+    let expected = lock.withLock { projection(id) }
+    return .init { [self] operation in
+      try lock.withLock {
+        guard let expected, projection(id) == expected, !internet || state["internet"].bool == true else {
+          throw NativeRPCError(code: "scope-changed", message: "The access key was revoked or its grant changed.")
+        }
+        try operation()
+      }
+    }
+  }
+
+  private func projection(_ id: String) -> NativeRPCValue? {
+    guard let key = state["keys"].elements?.first(where: { $0["id"].string == id }) else { return nil }
+    // Usage/webhook bookkeeping is not a grant change. All permission-bearing fields,
+    // including the CRM restriction and the credential digest, remain bound internally.
+    return .object(["id", "hash", "name", "level", "askFirst", "tasks", "folders", "crmOnly", "compact", "agentDoor"].map {
+      .init($0, key[$0])
+    })
+  }
 }

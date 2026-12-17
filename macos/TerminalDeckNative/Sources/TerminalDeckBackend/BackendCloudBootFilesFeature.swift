@@ -30,6 +30,8 @@ extension BackendCloudBootFiles {
         self.outbox = outbox
         self.subjectHash = subjectHash
         do {
+            // 13 Dec: a damaged database is found here, before joining, and set aside once.
+            try await openBeforeJoining()
             try await outbox.register(adapter: self)
             await enter()
             defer { leave() }
@@ -43,6 +45,12 @@ extension BackendCloudBootFiles {
             self.subjectHash = nil
             throw error
         }
+    }
+
+    private func openBeforeJoining() async throws {
+        await enter()
+        defer { leave() }
+        try await openStartingFreshIfDamaged()
     }
 
     /// Sign-out or a closed gate: nothing is read, sent or written after this returns. Nothing is deleted.

@@ -1,16 +1,16 @@
 import Foundation
 
-/// Lean first version, item 8 (inventory row I09): the small text files an AI session boots from.
+/// Inventory row I09: instructions and the original assets an AI session boots from.
 /// Pure rules only; nothing here opens a file. The same rules are used when this Mac reads its own folders, when a
 /// record arrives, and again at the moment a file is written. In plain words: `macos/night/codex/cloud-files-scope.md`.
 public enum CloudBootFilesFormat {
     public static let inventoryRow = "I09"
     /// The file engine's own lower-case name for this row. Nothing else sends or admits records under it.
     public static var domain: String { CloudBrainFilesFormat.domain(inventoryRow) }
-    /// One boot file is at most this large. A larger one stays on its Mac and is named in coverage.
-    public static let maximumFileBytes = 1_048_576
-    public static let maximumFilesPerPlace = 2_000
-    public static let maximumFolderDepth = 12
+    /// The released part engine carries original assets without an owner-imposed size cap.
+    public static let maximumFileBytes = Int.max
+    public static let maximumFilesPerPlace = Int.max
+    public static let maximumFolderDepth = 128
     public static let maximumPathBytes = 512
     /// A project has ONE folder per Mac in this version; every record of a project names it so.
     public static let projectRoot = "primary"
@@ -34,7 +34,7 @@ public enum CloudBootFilesRefusal: String, Codable, Sendable, CaseIterable {
         case .notListed: return "Refused: not a boot file. Only instruction files, agents, skills and commands travel."
         case .hidden: return "Refused: hidden files never travel."
         case .never: return "Refused: this file belongs to one Mac only, or is a sign-in or key file; it never travels."
-        case .rebuildable: return "Refused: installed packages are not boot files."
+        case .rebuildable: return "Refused: installed packages, and an AI app's own bin and download cache, are not boot files."
         }
     }
 }
@@ -96,23 +96,46 @@ public enum CloudBootFilesRules {
         // Setup travels (Asad, 19 Nov: "the guard should be traveling"): the hooks, rules and each AI's agents too, and
         // the whole shared `.agents` folder (Codex and Gemini read skills from `.agents/skills`).
         case .project: return [".claude/agents", ".claude/skills", ".claude/commands", ".claude/hooks", ".claude/rules", ".agents",
-                               ".codex/agents", ".codex/skills", ".gemini/agents", ".gemini/commands", ".gemini/hooks", ".gemini/skills"]
-        case .claude: return ["agents", "skills", "commands"]
-        case .codex, .gemini, .agents: return ["skills"]
+                               ".codex/agents", ".codex/skills", ".codex/rules", ".codex/plugins", ".claude/plugins",
+                               ".gemini/agents", ".gemini/commands", ".gemini/hooks", ".gemini/skills", ".gemini/extensions"]
+        case .claude: return ["agents", "skills", "commands", "rules", "hooks", "plugins"]
+        case .codex: return ["skills", "agents", "rules", "plugins"]
+        case .gemini: return ["skills", "agents", "commands", "hooks", "extensions"]
+        case .agents: return ["skills"]
         }
     }
     /// Setup files of the place by exact path: each AI's project settings (where its hooks, the guards, live) and the
     /// project's Codex configuration. They travel like any boot file; one that holds a password or key stays on its Mac
     /// (`setupHoldsSecret`, asked on the sending Mac and again at the moment of writing).
     public static func setupFiles(_ kind: CloudBootFilesPlaceKind) -> [String] {
-        kind == .project ? [".claude/settings.json", ".codex/hooks.json", ".codex/config.toml", ".gemini/settings.json"] : []
+        switch kind {
+        case .project: return [".claude/settings.json", ".codex/hooks.json", ".codex/config.toml", ".gemini/settings.json"]
+        case .claude, .gemini: return ["settings.json"]
+        case .codex: return ["config.toml", "hooks.json"]
+        case .agents: return []
+        }
+    }
+    public static let portableSetupNames: Set<String> = ["settings.json", "hooks.json", "config.toml", "mcp.json", "mcp_config.json", "mcp-config.json", ".mcp.json", "permissions.json", "plugin.json", "gemini-extension.json"]
+    public static func assetPath(_ relative: String) -> Bool {
+        let parts = relative.split(separator: "/").map(String.init)
+        return ["skills", "plugins", "extensions"].contains { parts.contains($0) }
+    }
+    public static func settingsFile(kind: CloudBootFilesPlaceKind, relative: String) -> Bool {
+        setupFiles(kind).contains(relative) || (assetPath(relative) && portableSetupNames.contains(relative.split(separator: "/").last?.lowercased() ?? ""))
     }
     /// Paths whose content is checked for secrets before they travel: the setup files and everything under the hook folders
     /// and the Codex folder (scripts and settings, where a key is most likely to be written).
+    /// The released rule: setup files and guard folders only; an ordinary skill, rules or asset file is never held back.
+    /// Each AI home follows the same rule as that AI's folder inside a project.
     public static func secretChecked(kind: CloudBootFilesPlaceKind, relative: String) -> Bool {
-        guard kind == .project else { return false }
-        if setupFiles(kind).contains(where: { same($0, relative) }) { return true }
-        return [".claude/hooks/", ".claude/rules/", ".codex/", ".gemini/hooks/", ".gemini/commands/"].contains { relative.hasPrefix($0) }
+        if setupFiles(kind).contains(where: { same($0, relative) }) || settingsFile(kind: kind, relative: relative) { return true }
+        switch kind {
+        case .project: return [".claude/hooks/", ".claude/rules/", ".codex/", ".gemini/hooks/", ".gemini/commands/"].contains { relative.hasPrefix($0) }
+        case .claude: return ["hooks/", "rules/"].contains { relative.hasPrefix($0) }
+        case .codex: return relative != "AGENTS.md"
+        case .gemini: return ["hooks/", "commands/"].contains { relative.hasPrefix($0) }
+        case .agents: return false
+        }
     }
     /// The same list as patterns, for the file engine's own check of a record's path.
     public static func patterns(_ kind: CloudBootFilesPlaceKind) -> [String] { files(kind) + setupFiles(kind) + folders(kind).map { $0 + "/**" } }
@@ -134,16 +157,58 @@ public enum CloudBootFilesRules {
     /// Name beginnings of SSH and similar keys: `id_rsa`, `id_ed25519.pub`, `id_anything`.
     public static let neverNamePrefixes = ["id_"]
     public static let neverFolderNames: Set<String> = ["hooks"]
-    public static let rebuildableFolderNames: Set<String> = ["node_modules", "__pycache__", "venv"]
+    public static let rebuildableFolderNames: Set<String> = ["node_modules", "__pycache__", "venv", ".git"]
+
+    // MARK: What an AI app keeps for itself
+
+    /// 14 Dec (Decker, SYNC-DRAIN.md): what an AI app writes for itself inside its skills and plugins folders is not his
+    /// data and never travels; the app makes it again by itself. Before, the asset-folder exception for hidden names let
+    /// it through, and 35,600 copies (1.13 GB) waited in the MacBook's send queue. Exactly:
+    /// - a bin folder named `.trash` anywhere (Claude's `skills/.trash` and `plugins/.trash`);
+    /// - Codex's plugin download cache: `plugins/cache/` in a Codex home, `.codex/plugins/cache/` in a project;
+    /// - Claude's plugin directory cache: `plugins/plugin-directory-cache*` in a Claude home, `.claude/plugins/…` in a project.
+    /// His skills, synced skills and plugins, marketplaces, agents, rules and every instruction file still travel.
+    public static func appsOwn(kind: CloudBootFilesPlaceKind, relative: String) -> Bool {
+        guard let pieces = parts(relative) else { return false }
+        return appsOwn(kind: kind, pieces)
+    }
+    /// The same for a FOLDER at `relative`: true when nothing below it travels (the walk does not go in).
+    public static func appsOwnFolder(kind: CloudBootFilesPlaceKind, relative: String) -> Bool {
+        guard let pieces = parts(relative) else { return false }
+        return appsOwnFolders(kind: kind, pieces[...])
+    }
+    static func appsOwn(kind: CloudBootFilesPlaceKind, _ pieces: [String]) -> Bool {
+        guard let last = pieces.last else { return false }
+        if appsOwnFolders(kind: kind, pieces.dropLast()) { return true }
+        let claudePlugins: [String]? = kind == .claude ? ["plugins"] : kind == .project ? [".claude", "plugins"] : nil
+        guard let lead = claudePlugins, pieces.count == lead.count + 1, zip(lead, pieces).allSatisfy({ same($0, $1) }) else { return false }
+        return last.lowercased().hasPrefix("plugin-directory-cache")
+    }
+    static func appsOwnFolders(kind: CloudBootFilesPlaceKind, _ folders: ArraySlice<String>) -> Bool {
+        if folders.contains(where: { $0.lowercased() == ".trash" }) { return true }
+        let codexCache: [String]? = kind == .codex ? ["plugins", "cache"] : kind == .project ? [".codex", "plugins", "cache"] : nil
+        guard let lead = codexCache, folders.count >= lead.count else { return false }
+        return zip(lead, folders).allSatisfy { same($0, $1) }
+    }
+    /// A queued record of this row (`file/project/<id>/<path>` or `file/home/<provider>/<id>/<path>`) whose path is one of
+    /// the above. Used once per start to take such copies out of the send queue (`CloudSyncEngine.leaveOutQueued`).
+    public static func appsOwnRecord(_ recordId: String) -> Bool {
+        guard let fields = parts(recordId), fields.count >= 4, same(fields[0], "file") else { return false }
+        let kind: CloudBootFilesPlaceKind?, head: Int
+        if same(fields[1], "project") { kind = .project; head = 3 }
+        else if same(fields[1], "home") { kind = CloudBootFilesPlaceKind(rawValue: fields[2]).flatMap { $0 == .project ? nil : $0 }; head = 4 }
+        else { return false }
+        guard let kind, fields.count > head else { return false }
+        return appsOwn(kind: kind, Array(fields[head...]))
+    }
 
     /// What is left out on purpose, named. Shown with coverage; never a gap.
     public static let exclusions = [
-        "Each AI's project settings and guards travel; a settings or guard file that holds a password or key stays on this Mac. MCP servers travel with your saved passwords.",
+        "AI settings, guards and plugin configuration travel; passwords and keys use saved passwords, together with MCP servers.",
         "Files named for one Mac only (\"local\" in the name) stay on that Mac.",
         "Sign-in and credential files never travel.",
         "The AI's own memory and conversation folders are not boot files.",
-        "Hidden files, links and anything that is not text stay on this Mac.",
-        "Files larger than 1 MB stay on this Mac."
+        "Credentials and runtime state stay with their own owners. Skill and plugin assets travel as original bytes."
     ]
 
     // MARK: Paths
@@ -186,6 +251,7 @@ public enum CloudBootFilesRules {
     /// (`.Claude/skills` is not `.claude/skills`); it is ignored for the names that never travel.
     public static func refusal(kind: CloudBootFilesPlaceKind, relative: String) -> CloudBootFilesRefusal? {
         guard cleanRelative(relative), let pieces = parts(relative) else { return .path }
+        if appsOwn(kind: kind, pieces) { return .rebuildable }
         // One Mac's own files by name (`settings.local.json`, `CLAUDE.local.md`, `x.local`): never travel.
         if let last = pieces.last?.lowercased(), last.contains(".local.") || last.hasSuffix(".local") { return .never }
         if pieces.count == 1, files(kind).contains(where: { same($0, pieces[0]) }) { return nil }
@@ -197,18 +263,32 @@ public enum CloudBootFilesRules {
         }
         guard let rest = below else { return .notListed }
         for (offset, name) in rest.enumerated() {
-            if name.utf8.first == UInt8(ascii: ".") { return .hidden }
+            if name.utf8.first == UInt8(ascii: ".") {
+                if lowerHidden(name) || (!assetPath(relative) && ![".system", ".claude-plugin"].contains(name)) { return .hidden }
+            }
             let lower = name.lowercased()
             if offset < rest.count - 1 {
-                if neverFolderNames.contains(lower) { return .never }
+                if neverFolderNames.contains(lower), !assetPath(relative) { return .never }
                 if rebuildableFolderNames.contains(lower) { return .rebuildable }
-            } else if neverFile(lower) { return .never }
+            } else if neverFile(lower), !settingsFile(kind: kind, relative: relative) { return .never }
         }
         return nil
     }
 
+    private static func lowerHidden(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower == ".git" || lower == ".env" || lower.hasPrefix(".env.") || lower == ".ds_store" || lower.hasPrefix(".terminaldeck-") || lower.hasPrefix(".td-cloud-")
+    }
+
     /// Text: valid UTF-8 with no zero byte.
     public static func isText(_ bytes: Data) -> Bool { !bytes.contains(0) && String(data: bytes, encoding: .utf8) != nil }
+
+    /// Instructions remain text; skill/plugin/extension assets keep their original binary bytes.
+    public static func acceptsContent(kind: CloudBootFilesPlaceKind, relative: String, bytes: Data) -> Bool {
+        if isText(bytes) { return true }
+        let parts = relative.split(separator: "/")
+        return ["skills", "plugins", "extensions"].contains { parts.contains(Substring($0)) }
+    }
 
     // MARK: The decision
 
@@ -256,5 +336,24 @@ public enum CloudBootFilesRules {
         let mine = min(local.at, now), theirs = min(arrived.at, now)
         if mine != theirs { return mine > theirs ? .local : .arrived }
         return local.device.lowercased() > arrived.device.lowercased() ? .local : .arrived
+    }
+
+    /// Whether rule J counts a version without history as a first saved copy. 14 Dec (MacBook, 0.23.6.7): after this
+    /// kind's damaged state folder was set aside, the fresh owner recorded every file this Mac already held again,
+    /// without history, and rule J let ANY version from another device win over them, even a three-week-older one
+    /// (the Mac mini's 20 Nov CLAUDE.md over his 12 Dec one). On a Mac that started fresh, NEITHER side of a pair counts
+    /// as a first copy: only the time decides (`newest`). Review M1: clearing only this Mac's side let his older file
+    /// beat another Mac's newer first copy. A Mac whose state was never set aside keeps rule J.
+    public static func firstCopy(parentless: Bool, startedFresh: Bool) -> Bool {
+        parentless && !startedFresh
+    }
+
+    /// AI instruction files go NEWEST WINS (Asad, 14 Dec: "i go with your recommendation yes, for ai instruction files").
+    /// Rule J does not apply to them: a file of this Mac that is newer (by its time) than the account's version wins
+    /// even as a first saved copy, here and on every other Mac (each decides the same pair the same way), and an older
+    /// one never wins, whatever history it has. The older version is kept 30 days, as always. Every other kind keeps
+    /// `newest` with rule J.
+    public static func newestInstructionFile(local: CloudBootFilesVersionTime, arrived: CloudBootFilesVersionTime, now: Int64) -> CloudBootFilesNewest {
+        newest(local: .init(at: local.at, device: local.device), arrived: .init(at: arrived.at, device: arrived.device), now: now)
     }
 }

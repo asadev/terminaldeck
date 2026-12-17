@@ -54,6 +54,43 @@ struct CloudBrainFilesTests {
         #expect(try FileManager.default.subpathsOfDirectory(atPath: conflicts.path).contains { $0.hasSuffix("provenance.json") })
     }
 
+    /// 26 Nov (cause C, Mac mini): an older version this Mac made itself, read back from the feed after a newer one, is
+    /// not a rival: the newer file stays, nothing is written and no conflict copy is kept.
+    @Test func syncCatchupAnOwnOlderVersionComingBackIsNotKeptBeside() async throws {
+        let f = try F(); defer { f.close() }
+        try f.write("a/notes/skill.md", "version one\n")
+        let a = try f.notes("a", device: f.deviceA)
+        _ = try await a.reconcile()
+        let (first, cursor) = try await F.local(a)
+        #expect(!first.isEmpty)
+        try f.write("a/notes/skill.md", "version two\n")
+        _ = try await a.reconcile()
+        #expect(try await !F.local(a, after: cursor).operations.isEmpty)
+        let receipt = try await F.apply(a, first, device: f.deviceA)
+        #expect(receipt.results.allSatisfy { $0.status == .alreadyPresent })
+        #expect(receipt.results.contains { $0.reason == BackendCloudBrainFiles.ownOlderVersion })
+        #expect(try f.read("a/notes/skill.md") == Data("version two\n".utf8))
+        // The engine makes its conflicts folder at start; nothing may be kept in it.
+        let kept = (try? FileManager.default.subpathsOfDirectory(atPath: f.url("a/state/conflicts").path)) ?? []
+        #expect(kept.isEmpty)
+    }
+
+    /// Review S3: "this Mac's own older version" is decided by the pack's verified signer, never the record's own
+    /// origin field: the same records signed by another device are a rival and are kept beside as before.
+    @Test func syncCatchupOwnOlderVersionIsDecidedByTheVerifiedSigner() async throws {
+        let f = try F(); defer { f.close() }
+        try f.write("a/notes/skill.md", "version one\n")
+        let a = try f.notes("a", device: f.deviceA)
+        _ = try await a.reconcile()
+        let (first, cursor) = try await F.local(a)
+        try f.write("a/notes/skill.md", "version two\n")
+        _ = try await a.reconcile()
+        #expect(try await !F.local(a, after: cursor).operations.isEmpty)
+        let receipt = try await F.apply(a, first, device: f.deviceB)
+        #expect(receipt.results.map { $0.status } == [.keptBoth])
+        #expect(try f.read("a/notes/skill.md") == Data("version two\n".utf8))
+    }
+
     @Test func aDamagedPartOrHashAppliesZeroBytes_S06() async throws {
         let f = try F(); defer { f.close() }
         try f.write("a/notes/two-parts.bin", data: Data(repeating: 7, count: 40 * 1024))

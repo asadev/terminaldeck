@@ -9,6 +9,9 @@ import TerminalDeckNativeCore
 
 /// Where this computer keeps the keys. `ready` false = not open yet (the store then says "locked", never "none").
 public protocol WhatsAppKeyKeeping: Sendable {
+    /// Synchronous final-commit capability. Concrete keepers share this lease with
+    /// every ordinary write; a legacy conformer cannot claim this capability.
+    func arrivalWithKeyMutation<T>(_ operation: () throws -> T) throws -> T
     func ready() async -> Bool
     func ids() async throws -> [String]
     func key(_ id: String) async throws -> String?
@@ -19,78 +22,208 @@ public protocol WhatsAppKeyKeeping: Sendable {
     func remove(_ id: String, expecting: String?) async throws -> Bool
 }
 
+public extension WhatsAppKeyKeeping {
+    /// Preserve source compatibility for older injected keepers, without pretending
+    /// that they acquired the concrete writer's commit lease.
+    func arrivalWithKeyMutation<T>(_ operation: () throws -> T) throws -> T {
+        throw BackendArrivalW3Keys.Failure.ownerUnavailable
+    }
+}
+
+/// The keeper's synchronous commit lease is also used by the generic G24 door.
+/// The actor owns values; this lease extends its exclusion to that synchronous door,
+/// without ever holding a lock across an await or creating another keys owner.
+private final class WhatsAppKeyMutationLease: @unchecked Sendable {
+    private let lock = NSRecursiveLock()
+
+    func withMutation<T>(_ operation: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try checked(operation)
+    }
+
+    private func checked<T>(_ operation: () throws -> T) throws -> T {
+        let deletion = BackendArrivalW3Keys.keeperLease
+        if let account = CloudArrivalWriteLifetime.current {
+            if let keys = BackendArrivalW3Keys.mutationAuthority, keys.account !== account {
+                throw BackendArrivalW3Keys.Failure.changed
+            }
+            if let chats = BackendArrivalW4AI.mutationAuthority, chats.lifetime !== account {
+                throw BackendArrivalW3Keys.Failure.changed
+            }
+            if let deletion, deletion.account !== account { throw BackendArrivalW3Keys.Failure.changed }
+        }
+        if let keys = BackendArrivalW3Keys.mutationAuthority,
+           let chats = BackendArrivalW4AI.mutationAuthority, keys.account !== chats.lifetime {
+            throw BackendArrivalW3Keys.Failure.changed
+        }
+        guard let chats = BackendArrivalW4AI.mutationAuthority else {
+            return try BackendArrivalW3Keys.withCurrentOwnerMutation(operation)
+        }
+        if let deletion, deletion.account !== chats.lifetime { throw BackendArrivalW3Keys.Failure.changed }
+        if BackendArrivalW3Keys.mutationAuthority != nil {
+            // W4's combined path acquires the same account and both attachments.
+            return try chats.withMutation(operation)
+        }
+        // With no paired W3 scope, W4's ordinary helper would skip S15's delete
+        // lease/additional owner checks. Enter S15 once, then only W4's attachment
+        // under that identical already-held account; no recursive account lock.
+        return try CloudArrivalWriteLifetime.$current.withValue(chats.lifetime) {
+            try BackendArrivalW3Keys.withCurrentOwnerMutation {
+                try chats.withAttachmentMutation(under: chats.lifetime, operation)
+            }
+        }
+    }
+}
+
+private enum WhatsAppKeyComparison {
+    struct Expected: Sendable {
+        let id: String
+        let key: String
+    }
+    enum Failure: Error { case changed }
+    @TaskLocal static var expected: Expected?
+}
+
 /// The Keychain keeper: one generic-password item per WhatsApp agent, service "<app> WhatsApp", account = the agent's id.
 /// Never asks the person (no Keychain prompt); readable after the first unlock, this device only (Cloud carries it on).
 public actor BackendWhatsAppKeychain: WhatsAppKeyKeeping {
     public let service: String
-    public init(appName: String) { service = appName + " WhatsApp" }
+    private let mutation = WhatsAppKeyMutationLease()
+    private let access: Access
+
+    /// Only the native calls are injectable. Production always uses Security; test
+    /// ports exercise this same actor/lease/comparison path without opening a Keychain.
+    struct Access: Sendable {
+        let ids: @Sendable (String) throws -> [String]
+        let key: @Sendable (String, String) throws -> String?
+        let update: @Sendable (String, String, Data) -> OSStatus
+        let add: @Sendable (String, String, Data) -> OSStatus
+        let remove: @Sendable (String, String) -> OSStatus
+
+        private static func base(_ service: String, _ id: String? = nil) -> [String: Any] {
+            var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+            if let id { query[kSecAttrAccount as String] = id }
+            return query
+        }
+        static let live = Access(ids: { service in
+            var query = base(service)
+            query[kSecReturnAttributes as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitAll
+            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+            var found: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &found)
+            if status == errSecItemNotFound { return [] }
+            guard status == errSecSuccess, let rows = found as? [[String: Any]] else { throw CloudFailure.secretsLocked }
+            return rows.compactMap { $0[kSecAttrAccount as String] as? String }.filter(WhatsAppAgentIDs.valid).sorted()
+        }, key: { service, id in
+            var query = base(service, id)
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+            var found: CFTypeRef?
+            let status = SecItemCopyMatching(query as CFDictionary, &found)
+            if status == errSecItemNotFound { return nil }
+            guard status == errSecSuccess, let bytes = found as? Data else { throw CloudFailure.secretsLocked }
+            return String(decoding: bytes, as: UTF8.self)
+        }, update: { service, id, bytes in
+            SecItemUpdate(base(service, id) as CFDictionary, [kSecValueData as String: bytes] as CFDictionary)
+        }, add: { service, id, bytes in
+            var query = base(service, id)
+            query[kSecValueData as String] = bytes
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(query as CFDictionary, nil)
+        }, remove: { service, id in
+            SecItemDelete(base(service, id) as CFDictionary)
+        })
+    }
+
+    public init(appName: String) { service = appName + " WhatsApp"; access = .live }
+    init(appName: String, access: Access) { service = appName + " WhatsApp"; self.access = access }
     public func ready() -> Bool { true }
-    private func base(_ id: String? = nil) -> [String: Any] {
-        var query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
-        if let id { query[kSecAttrAccount as String] = id }
-        return query
+    public nonisolated func arrivalWithKeyMutation<T>(_ operation: () throws -> T) throws -> T {
+        try mutation.withMutation(operation)
     }
-    public func ids() throws -> [String] {
-        var query = base()
-        query[kSecReturnAttributes as String] = true; query[kSecMatchLimit as String] = kSecMatchLimitAll
-        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
-        var found: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &found)
-        if status == errSecItemNotFound { return [] }
-        guard status == errSecSuccess, let rows = found as? [[String: Any]] else { throw CloudFailure.secretsLocked }
-        return rows.compactMap { $0[kSecAttrAccount as String] as? String }.filter(WhatsAppAgentIDs.valid).sorted()
+    public func ids() throws -> [String] { try access.ids(service) }
+    public func key(_ id: String) throws -> String? { try access.key(service, id) }
+    private func validate(_ key: String, _ id: String) throws {
+        guard WhatsAppAgentIDs.valid(id), WhatsAppAgentIDs.plausibleKey(key) else { throw WhatsAppProblem.keyRefused }
     }
-    public func key(_ id: String) throws -> String? {
-        var query = base(id)
-        query[kSecReturnData as String] = true; query[kSecMatchLimit as String] = kSecMatchLimitOne
-        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
-        var found: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &found)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let bytes = found as? Data else { throw CloudFailure.secretsLocked }
-        return String(decoding: bytes, as: UTF8.self)
+    private func writeFailure() -> WhatsAppProblem {
+        WhatsAppProblem("macOS did not let Terminal Deck keep this key in the Keychain.")
     }
     public func setKey(_ key: String, for id: String) throws {
-        guard WhatsAppAgentIDs.valid(id), WhatsAppAgentIDs.plausibleKey(key) else { throw WhatsAppProblem.keyRefused }
-        let update = SecItemUpdate(base(id) as CFDictionary, [kSecValueData as String: Data(key.utf8)] as CFDictionary)
-        if update == errSecSuccess { return }
-        guard update == errSecItemNotFound else { throw WhatsAppProblem("macOS did not let Terminal Deck keep this key in the Keychain.") }
-        var add = base(id)
-        add[kSecValueData as String] = Data(key.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else { throw WhatsAppProblem("macOS did not let Terminal Deck keep this key in the Keychain.") }
+        try validate(key, id)
+        try arrivalWithKeyMutation {
+            if let expected = WhatsAppKeyComparison.expected {
+                guard expected.id == id, try self.key(id) == expected.key else { throw WhatsAppKeyComparison.Failure.changed }
+            }
+            let update = access.update(service, id, Data(key.utf8))
+            if update != errSecSuccess {
+                guard update == errSecItemNotFound, access.add(service, id, Data(key.utf8)) == errSecSuccess else { throw writeFailure() }
+            }
+            guard try self.key(id) == key else { throw writeFailure() }
+        }
     }
     public func insertIfAbsent(_ key: String, for id: String) throws -> Bool {
-        if try self.key(id) != nil { return false }
-        try setKey(key, for: id); return true
+        try validate(key, id)
+        return try arrivalWithKeyMutation {
+            // Add itself is insert-only, including a competing Keychain writer
+            // between our observation and Security's final synchronous commit.
+            if try self.key(id) != nil { return false }
+            let status = access.add(service, id, Data(key.utf8))
+            if status == errSecDuplicateItem { return false }
+            guard status == errSecSuccess, try self.key(id) == key else { throw writeFailure() }
+            return true
+        }
     }
     public func remove(_ id: String, expecting: String?) throws -> Bool {
-        guard let current = try key(id) else { return true }
-        if let expecting, current != expecting { return false }
-        let status = SecItemDelete(base(id) as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        try arrivalWithKeyMutation {
+            guard let current = try key(id) else { return true }
+            if let expecting, current != expecting { return false }
+            let status = access.remove(service, id)
+            guard status == errSecSuccess || status == errSecItemNotFound else { return false }
+            return try key(id) == nil
+        }
     }
 }
 
-/// A keeper in memory: tests and fixtures only.
+/// A keeper in memory: tests and fixtures only, with the same final fencing as Security.
 public actor WhatsAppKeysInMemory: WhatsAppKeyKeeping {
     private var keys: [String: String]
     private var isReady: Bool
+    private let mutation = WhatsAppKeyMutationLease()
     public init(_ keys: [String: String] = [:], ready: Bool = true) { self.keys = keys; isReady = ready }
     public func setReady(_ value: Bool) { isReady = value }
     public func ready() -> Bool { isReady }
+    public nonisolated func arrivalWithKeyMutation<T>(_ operation: () throws -> T) throws -> T {
+        try mutation.withMutation(operation)
+    }
     public func ids() throws -> [String] { guard isReady else { throw CloudFailure.secretsLocked }; return keys.keys.sorted() }
     public func key(_ id: String) throws -> String? { guard isReady else { throw CloudFailure.secretsLocked }; return keys[id] }
-    public func setKey(_ key: String, for id: String) throws { guard isReady else { throw CloudFailure.secretsLocked }; keys[id] = key }
+    public func setKey(_ key: String, for id: String) throws {
+        try arrivalWithKeyMutation {
+            guard isReady else { throw CloudFailure.secretsLocked }
+            if let expected = WhatsAppKeyComparison.expected {
+                guard expected.id == id, keys[id] == expected.key else { throw WhatsAppKeyComparison.Failure.changed }
+            }
+            keys[id] = key
+        }
+    }
     public func insertIfAbsent(_ key: String, for id: String) throws -> Bool {
-        guard isReady else { throw CloudFailure.secretsLocked }
-        guard keys[id] == nil else { return false }
-        keys[id] = key; return true
+        try arrivalWithKeyMutation {
+            guard isReady else { throw CloudFailure.secretsLocked }
+            guard keys[id] == nil else { return false }
+            keys[id] = key; return true
+        }
     }
     public func remove(_ id: String, expecting: String?) throws -> Bool {
-        guard let current = keys[id] else { return true }
-        if let expecting, current != expecting { return false }
-        keys[id] = nil; return true
+        try arrivalWithKeyMutation {
+            guard isReady else { throw CloudFailure.secretsLocked }
+            guard let current = keys[id] else { return true }
+            if let expecting, current != expecting { return false }
+            keys[id] = nil; return true
+        }
     }
 }
 
@@ -144,7 +277,7 @@ public actor BackendWhatsAppKeysStore: CloudSecretsLogicalStore {
         guard await keeper.ready() else { throw CloudFailure.secretsLocked }
         var output: [CloudSecretRecord] = []
         for id in try await keeper.ids() where WhatsAppAgentIDs.valid(id) {
-            guard let key = try await keeper.key(id) else { continue }
+            guard let key = try await keeper.key(id) else { throw CloudFailure.unavailable }
             if let last = await exchanged.last(id), let before = try? value(last), before.key == key { output.append(last); continue }
             let name = await names(id) ?? WhatsAppAgentsLimits.defaultName(taken: [])
             output.append(try BackendCloudSecretsRecords.record(sourceId, id, domain, WhatsAppKeyValue(key: key, name: name)))
@@ -171,8 +304,12 @@ public actor BackendWhatsAppKeysStore: CloudSecretsLogicalStore {
             // Replace key pressed on another computer: his is still the value last exchanged here, so the newer one
             // replaces it in place. Both changed: his stays.
             if let last = await exchanged.last(record.recordId), let before = try? value(last), before.key == mine {
-                try await keeper.setKey(incoming.key, for: record.recordId)
-                return .applied
+                do {
+                    try await WhatsAppKeyComparison.$expected.withValue(.init(id: record.recordId, key: mine)) {
+                        try await keeper.setKey(incoming.key, for: record.recordId)
+                    }
+                    return .applied
+                } catch WhatsAppKeyComparison.Failure.changed { return .keptBoth }
             }
             return .keptBoth
         } catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }

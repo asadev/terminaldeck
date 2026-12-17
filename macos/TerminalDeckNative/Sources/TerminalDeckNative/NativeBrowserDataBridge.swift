@@ -27,6 +27,11 @@ final class NativeBrowserDataBridge {
     private var operations: [UUID: (partition: String, task: Task<NativeRPCValue, Error>)] = [:]
     private var blockedPartitions: Set<String> = []
     private var closed = false
+    var arrivalSiteBinding: NativeArrivalWebKitTransaction.Binding?
+    private var arrivalSiteBindingAttempt: UUID?
+    private var arrivalReservedPartitions: Set<String> = []
+    private var arrivalCookieWrites: [UUID: String] = [:]
+    private var arrivalCookieDrains: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private let maximumBodyBytes = 16 * 1024 * 1024
 
     func handle(_ operation: String, _ args: [String: Any]) async throws -> Any {
@@ -37,6 +42,9 @@ final class NativeBrowserDataBridge {
         }
         let partition = try text(args, "partition")
         guard !blockedPartitions.contains(partition) else { throw Refusal(message: "This browser profile is being retired.") }
+        guard !arrivalReservedPartitions.contains(partition) else {
+            throw Refusal(message: "This browser profile is receiving website data.")
+        }
         if operation == "browser-data:bind-isolated" {
             try bindIsolatedPartition(partition, to: text(args, "tabId"))
             return NSNull()
@@ -135,6 +143,11 @@ final class NativeBrowserDataBridge {
     }
     func cloudInsertKeepingLocal(_ incoming: CloudBrowserCookie, beforeFirstNavigation: @MainActor () -> Bool) async throws -> CloudApplyStatus {
         try incoming.validate()
+        let partition = BackendBrowserProfile.partition(for: incoming.profileId)
+        guard !arrivalReservedPartitions.contains(partition) else { throw BackendArrivalW5Browser.Failure.busy }
+        let writeID = UUID()
+        arrivalCookieWrites[writeID] = partition
+        defer { arrivalFinishCookieWrite(writeID) }
         guard BackendBrowserProfiles.validID(incoming.profileId), tabs.profile(incoming.profileId) != nil, !closed,
               !blockedPartitions.contains(BackendBrowserProfile.partition(for: incoming.profileId)) else { throw CloudFailure.invalidRequest }
         let store = try store(for: BackendBrowserProfile.partition(for: incoming.profileId))
@@ -148,6 +161,10 @@ final class NativeBrowserDataBridge {
         guard beforeFirstNavigation(), !tabs.tabs.contains(where: {
             !$0.isolated && BackendBrowserProfiles.normalizedID($0.profile) == incoming.profileId && ($0.url != nil || $0.isLoading)
         }) else { return .keptBoth }
+        try Task.checkCancellation()
+        if let lifetime = CloudArrivalWriteLifetime.current { try lifetime.check() }
+        guard !closed, !blockedPartitions.contains(partition) else { throw CloudFailure.invalidRequest }
+        guard !arrivalReservedPartitions.contains(partition) else { throw BackendArrivalW5Browser.Failure.busy }
         await putCookie(cookie, store: store)
         guard await allCookies(store).contains(where: { migration.cloudAttributesMatch($0, cookie) }) else { throw CloudFailure.checksumMismatch }
         return .applied
@@ -163,6 +180,97 @@ final class NativeBrowserDataBridge {
         guard BackendBrowserProfiles.validID(profileID), tabs.profile(profileID) != nil, !closed,
               !blockedPartitions.contains(BackendBrowserProfile.partition(for: profileID)) else { throw CloudFailure.invalidRequest }
         return try store(for: BackendBrowserProfile.partition(for: profileID)).httpCookieStore
+    }
+
+    /// The attachment retains the existing composition owner and engine range owners here.
+    /// Without that binding the legacy bridge keeps its explicit unavailable behavior.
+    func arrivalB7CaptureSiteValues(profileID: String,
+        lifetime: CloudArrivalWriteLifetime) async throws -> [ArrivalEntry] {
+        try arrivalRequireSiteProfile(profileID, lifetime: lifetime)
+        return try await NativeArrivalWebKitTransaction.capture(profileID: profileID, bridge: self, lifetime: lifetime)
+    }
+    func arrivalB7PlaceSiteValues(_ entry: ArrivalEntry,
+        lifetime: CloudArrivalWriteLifetime) async throws -> ArrivalPlacementReceipt {
+        let record = try NativeArrivalWebKitTransaction.siteRecord(entry)
+        try arrivalRequireSiteProfile(record.profileId, lifetime: lifetime)
+        return try await NativeArrivalWebKitTransaction.place(entry, bridge: self, lifetime: lifetime)
+    }
+    func arrivalB7VerifySiteValues(_ entry: ArrivalEntry,
+        lifetime: CloudArrivalWriteLifetime) async throws -> Bool {
+        let record = try NativeArrivalWebKitTransaction.siteRecord(entry)
+        try arrivalRequireSiteProfile(record.profileId, lifetime: lifetime)
+        return try await NativeArrivalWebKitTransaction.verify(entry, bridge: self, lifetime: lifetime)
+    }
+
+    func arrivalRequireSiteProfile(_ profileID: String, lifetime: CloudArrivalWriteLifetime) throws {
+        try lifetime.check()
+        guard BackendBrowserProfiles.validID(profileID), !closed,
+            !blockedPartitions.contains(BackendBrowserProfile.partition(for: profileID)) else {
+            throw BackendArrivalB7Failure.retired
+        }
+    }
+
+    /// G28 excludes pages/navigation/scripts. This bridge must also drain its own asynchronous
+    /// cookie/fetch writers before that profile cut; a second profile registry cannot do it.
+    func arrivalWithDataReservation<T: Sendable>(profileID: String, lifetime: CloudArrivalWriteLifetime,
+        operation: @escaping @MainActor @Sendable () async throws -> T) async throws -> T {
+        let partition = try await arrivalAcquireDataReservation(profileID: profileID, lifetime: lifetime)
+        defer { arrivalReleaseDataReservation(partition) }
+        let value = try await operation()
+        try arrivalRequireSiteProfile(profileID, lifetime: lifetime)
+        try Task.checkCancellation()
+        return value
+    }
+
+    // G28 retains this bridge's existing reservation until all WebKit readback/rollback ends.
+    // Splitting acquire/release lets the page owner hold it beside its other real writers.
+    func arrivalAcquireDataReservation(profileID: String, lifetime: CloudArrivalWriteLifetime) async throws -> String {
+        try arrivalRequireSiteProfile(profileID, lifetime: lifetime)
+        let partition = BackendBrowserProfile.partition(for: profileID)
+        guard arrivalReservedPartitions.insert(partition).inserted else { throw BackendArrivalW5Browser.Failure.busy }
+        do {
+            let accepted = operations.values.filter { $0.partition == partition }
+            let pending = fetches.values.filter { $0.partition == partition }
+            for item in accepted { item.task.cancel() }
+            for item in pending { item.task.cancel(); item.session.invalidateAndCancel() }
+            for item in pending { _ = await item.task.result }
+            for item in accepted { _ = await item.task.result }
+            await arrivalDrainCookieWrites(partition: partition)
+            try Task.checkCancellation()
+            try arrivalRequireSiteProfile(profileID, lifetime: lifetime)
+            return partition
+        } catch { arrivalReservedPartitions.remove(partition); throw error }
+    }
+    func arrivalReleaseDataReservation(_ partition: String) { arrivalReservedPartitions.remove(partition) }
+
+    private func arrivalFinishCookieWrite(_ id: UUID) {
+        arrivalCookieWrites[id] = nil
+        for waiter in arrivalCookieDrains.removeValue(forKey: id) ?? [] { waiter.resume() }
+    }
+    private func arrivalDrainCookieWrites(partition: String?) async {
+        let accepted = arrivalCookieWrites.filter { partition == nil || $0.value == partition }.map(\.key)
+        for id in accepted {
+            await withCheckedContinuation { continuation in
+                if arrivalCookieWrites[id] == nil { continuation.resume() }
+                else { arrivalCookieDrains[id, default: []].append(continuation) }
+            }
+        }
+    }
+
+    func arrivalBeginSiteBinding() throws -> UUID {
+        guard !closed, arrivalSiteBindingAttempt == nil else { throw BackendArrivalW5Browser.Failure.busy }
+        let token = UUID()
+        arrivalSiteBindingAttempt = token
+        return token
+    }
+    func arrivalEndSiteBinding(_ token: UUID) {
+        if arrivalSiteBindingAttempt == token { arrivalSiteBindingAttempt = nil }
+    }
+    func arrivalInstallSiteBinding(_ binding: NativeArrivalWebKitTransaction.Binding, token: UUID) throws {
+        guard !closed, arrivalSiteBindingAttempt == token, arrivalSiteBinding == nil else {
+            throw BackendArrivalB7Failure.retired
+        }
+        arrivalSiteBinding = binding
     }
 
     private func allCookies(_ store: WKWebsiteDataStore) async -> [HTTPCookie] {
@@ -354,21 +462,30 @@ final class NativeBrowserDataBridge {
     /// clear. The tombstone stays in place; recreating the graph is explicit.
     func cancel(partition: String) async {
         blockedPartitions.insert(partition)
+        if let profileID = BackendBrowserProfile.profileID(fromPartition: partition) {
+            await arrivalSiteBinding?.work.cancel(profileID: profileID)
+        }
         let accepted = operations.values.filter { $0.partition == partition }
         for operation in accepted { operation.task.cancel() }
         let pending = fetches.values.filter { $0.partition == partition }
         for fetch in pending { fetch.task.cancel(); fetch.session.invalidateAndCancel() }
         for fetch in pending { _ = try? await fetch.task.value }
         for operation in accepted { _ = try? await operation.task.value }
+        await arrivalDrainCookieWrites(partition: partition)
     }
     func shutdown() async {
         closed = true
+        let siteBinding = arrivalSiteBinding
+        arrivalSiteBinding = nil
+        arrivalSiteBindingAttempt = nil
+        await siteBinding?.work.stop()
         let accepted = Array(operations.values)
         for operation in accepted { operation.task.cancel() }
         let pending = Array(fetches.values)
         for fetch in pending { fetch.task.cancel(); fetch.session.invalidateAndCancel() }
         for fetch in pending { _ = try? await fetch.task.value }
         for operation in accepted { _ = try? await operation.task.value }
+        await arrivalDrainCookieWrites(partition: nil)
         fetches.removeAll(); isolatedTabs.removeAll()
     }
 

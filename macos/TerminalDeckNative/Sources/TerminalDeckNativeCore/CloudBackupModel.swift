@@ -119,6 +119,12 @@ public enum CloudBackupPaths {
     _ = try components(target)
     _ = try components(path)
   }
+  /// Code keeps a link as a link: its target text travels exactly as written ('..' and '/' included).
+  /// A link is never followed when read, and nothing is ever written through one when placed.
+  public static func linkAsWritten(_ target: String, at path: String) throws {
+    _ = try components(path)
+    guard !target.isEmpty, target.utf8.count < 1024, !target.utf8.contains(0) else { throw CloudBackupError.unsafePath }
+  }
   static func folded(_ path: String) -> String {
     path.precomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
   }

@@ -101,6 +101,28 @@ private struct SecretsDeleteAIWitness: CloudDeleteWitness {
 }
 
 @Suite(.serialized) struct SecretsDeleteRuleTests {
+    /// 15 Dec (MacBook, 0.23.6.12 disk report; SYNC-WRITES.md part 15): items that went at once are marked with ONE save of the
+    /// sealed state. It holds everything (3.1 MB there), and 56 files of one plugin folder went after a cold boot: 56 rewrites.
+    @Test func manyItemsGoneAtOnceAreMarkedWithOneSave() async throws {
+        let f = try SecretsDeleteFixture(); defer { f.close() }
+        let values = SecretsDeleteValues(), clock = f.clock
+        for n in 0..<6 { try await values.set("value \(n)", id: "id\(n)") }
+        let owner = BackendProjectSecretFilesSavedDeleteOwner(store: values, stateRoot: f.state("A"), gate: { clock.gate() },
+            name: { _ in "Example sign-in" }, remove: { await values.remove($0) }, now: { clock.now() },
+            vanished: .init(who: { _, _, _ in .cannotKnow }, device: { "a" }, deviceName: { "Mac mini" }))
+        await owner.use(keys: f.keys("A"))
+        _ = try await owner.capture(); clock.advance()
+        // A look with nothing gone, to know what a look saves by itself.
+        var before = await owner.keeperSavesForTests()
+        _ = try await owner.capture(); clock.advance()
+        let ordinary = await owner.keeperSavesForTests() - before
+        for record in await values.capture() where record.recordId != "id5" { _ = await values.remove(record) }
+        before = await owner.keeperSavesForTests()
+        _ = try await owner.capture()
+        let marks = try await owner.notHere()
+        #expect(marks.count == 5 && marks.allSatisfy { $0.mark == .notOnThisMac })
+        #expect(await owner.keeperSavesForTests() - before == ordinary + 1, "one save for the five")
+    }
     @Test func projectEverywhereKeepsBytesBeforeUnlinkAndPutBackIs0600() async throws {
         let f = try SecretsDeleteFixture(); defer { f.close() }
         let a = try await f.project("A")

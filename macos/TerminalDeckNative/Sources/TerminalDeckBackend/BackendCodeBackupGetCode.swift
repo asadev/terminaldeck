@@ -179,21 +179,28 @@ struct BackendCodeBackupGetCode: Sendable {
     }
 
     /// Moves `from` into `into` without ever replacing anything there (Git's own folder is left for last).
-    static func merge(from source: String, into target: String, relative: String, kept: inout [String]) throws {
+    static func merge(from source: String, into target: String, relative: String, kept: inout [String], gitDirectories: Set<String> = []) throws {
         let manager = FileManager.default
         for name in (try? manager.contentsOfDirectory(atPath: source)) ?? [] {
             if relative.isEmpty && name == ".git" { continue }
             let from = source + "/" + name, to = target + "/" + name, path = relative.isEmpty ? name : relative + "/" + name
+            if gitDirectories.contains(path) { continue }
             var mine = stat(), theirs = stat()
             guard lstat(from, &theirs) == 0 else { continue }
             if lstat(to, &mine) != 0 {
+                if theirs.st_mode & S_IFMT == S_IFDIR, gitDirectories.contains(where: { $0.hasPrefix(path + "/") }) {
+                    guard mkdir(to, 0o700) == 0 || errno == EEXIST else { throw Failure(plain: "A folder could not be placed (\(path))") }
+                    guard lstat(to, &mine) == 0, mine.st_mode & S_IFMT == S_IFDIR else { throw Failure(plain: "A folder could not be placed (\(path))") }
+                    try merge(from: from, into: to, relative: path, kept: &kept, gitDirectories: gitDirectories)
+                    continue
+                }
                 // Exclusive (review 14 Nov): a file that appears at the same instant is never replaced; it is then his.
                 if renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 { continue }
                 guard errno == EEXIST, lstat(to, &mine) == 0 else { throw Failure(plain: "A file could not be placed (\(path))") }
             }
             let mineType = mine.st_mode & S_IFMT, theirType = theirs.st_mode & S_IFMT
             if mineType == S_IFDIR && theirType == S_IFDIR {
-                try merge(from: from, into: to, relative: path, kept: &kept)
+                try merge(from: from, into: to, relative: path, kept: &kept, gitDirectories: gitDirectories)
             } else if mineType == S_IFREG && theirType == S_IFREG {
                 if !manager.contentsEqual(atPath: from, andPath: to) { kept.append(path) }
             } else if mineType == S_IFLNK && theirType == S_IFLNK,

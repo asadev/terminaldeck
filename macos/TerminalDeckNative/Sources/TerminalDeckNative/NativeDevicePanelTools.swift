@@ -10,7 +10,7 @@ extension NativeCompositionProduction {
         return [BackendDeckToolsDefinition(spec: spec, title: "Hoot and session device panels") { caller, args in
             await BackendDeckToolsSupport.reply {
                 let resolved = try await gate.authority.resolve(caller)
-                guard resolved.caller.kind == .local else { throw NativeRPCError(code: "not-granted", message: "Managing panels on this Mac belongs to its owner.") }
+                guard resolved.caller.reachesLikeHoot else { throw NativeRPCError(code: "not-granted", message: "Managing panels on this Mac belongs to its owner.") }
                 let id = try args["sessionId"].requireString("session ID", nonempty: true), action = try args["do"].requireString("action")
                 guard ["read", "open", "close", "pick"].contains(action) else { throw NativeRPCError.invalidArguments("Choose read, open, close or pick.") }
                 if id != "hoot" { let meta = try await gate.authority.requireSession(id, native: caller); guard meta.exitCode == nil else { throw NativeRPCError.invalidArguments("Choose a live local session.") } }

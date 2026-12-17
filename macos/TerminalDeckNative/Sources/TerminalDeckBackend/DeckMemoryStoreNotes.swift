@@ -1,23 +1,34 @@
 import Foundation
 import TerminalDeckNativeCore
 
+/// What a list shows of one version of a note file (R12 CPU, 15 Dec 2026), kept beside the file in `noteFiles`.
+struct DeckMemoryNoteParts: Sendable {
+    let body: String
+    let links: [String]
+    let short: String?
+    let shortBy: DeckMemoryShortTitle.Maker?
+}
+
 // Notes and topics: Markdown files are the truth, the database is their index.
 extension DeckMemoryStore {
     static let noteColumns = "id, path, title, type, owner, project, session, agent, date, source, supersedes, superseded_by, archived, archive_reason, origin_path, updated, hand, job, valid_from, valid_until, diary_first, diary_last, author, hash"
 
-    /// Reuses parsed note text until the indexed content hash changes.
+    /// Reuses parsed note text until the indexed content hash changes. R12 CPU (15 Dec, CPU snapshot of 0.23.6.15): what
+    /// a list shows of the note (body, links, short title) is worked out once per version of the file too; before, every
+    /// note was parsed again (and its link patterns compiled again) for every list.
     func note(_ row: DeckMemoryRow) -> DeckMemoryNote {
         let id = row.text(0), path = row.text(1), owner = DeckMemoryOwner(key: row.text(4)) ?? .hoot
         var body = "", links: [String] = [], short: String?, shortBy: DeckMemoryShortTitle.Maker?
         if noteFiles[id]?.hash != row.text(23), let text = DeckMemoryFiles.read(url(path)) {
-            noteFiles[id] = (row.text(23), DeckMemoryFile(text: text))
+            noteFiles[id] = (row.text(23), DeckMemoryFile(text: text), nil)
         }
-        if let file = noteFiles[id]?.file {
-            let parts = file.headingAndRest
-            body = parts.title == nil ? file.body.trimmingCharacters(in: .whitespacesAndNewlines) : parts.rest
-            links = BackendMemoryParsing.noteLinks(file.body)
-            short = file.value("short").flatMap { $0.isEmpty ? nil : $0 }
-            shortBy = file.value("short_by").flatMap(DeckMemoryShortTitle.Maker.init(rawValue:))
+        if let kept = noteFiles[id] {
+            let parts: DeckMemoryNoteParts
+            if let known = kept.parts { parts = known } else {
+                parts = Self.noteParts(kept.file)
+                noteFiles[id] = (kept.hash, kept.file, parts); notePartsBuilt += 1
+            }
+            body = parts.body; links = parts.links; short = parts.short; shortBy = parts.shortBy
         }
         let date = row.date(8) ?? now()
         var note = DeckMemoryNote(id: row.text(0), title: row.text(2), body: body, type: .init(rawValue: row.text(3)),
@@ -29,6 +40,14 @@ extension DeckMemoryStore {
             author: row.string(22).flatMap(DeckMemoryAuthor.init(rawValue:)))
         note.shortTitle = short; note.shortTitleBy = short == nil ? nil : (shortBy ?? .person)
         return note
+    }
+    /// What a list shows of one version of a note file.
+    static func noteParts(_ file: DeckMemoryFile) -> DeckMemoryNoteParts {
+        let parts = file.headingAndRest
+        return .init(body: parts.title == nil ? file.body.trimmingCharacters(in: .whitespacesAndNewlines) : parts.rest,
+                     links: BackendMemoryParsing.noteLinks(file.body),
+                     short: file.value("short").flatMap { $0.isEmpty ? nil : $0 },
+                     shortBy: file.value("short_by").flatMap(DeckMemoryShortTitle.Maker.init(rawValue:)))
     }
     /// Lower-case with spaces squeezed: two notes that read the same have the same one.
     static func normalized(_ title: String, _ body: String) -> String {
@@ -107,7 +126,7 @@ extension DeckMemoryStore {
             info = DeckMemoryFiles.info(url(path)) ?? info
         }
         let hash = DeckMemoryFiles.hash(text)
-        noteFiles[id] = (hash, file)
+        noteFiles[id] = (hash, file, nil)
         let known = try db.first("SELECT path, hash, missing, archived FROM notes WHERE id = ?", [.text(id)])
         if let known, known.text(0) == path, known.text(1) == hash, known.int(2) == 0, known.isNull(3) != archivedByPath {
             try db.run("UPDATE notes SET mtime = ?, bytes = ? WHERE id = ?", [.real(info.mtime), .int(Int64(info.bytes)), .text(id)])

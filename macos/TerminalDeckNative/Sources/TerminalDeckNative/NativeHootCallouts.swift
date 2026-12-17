@@ -130,9 +130,18 @@ enum HootCallout {
 struct HootReplyText: View {
     let text: String
     var streaming = false
+    var localCapture = false
     /// A Needs-you box with numbered items offers "Reply by number": the numbers go into the message box.
     var onReply: ((String) -> Void)? = nil
     var body: some View {
+        let cleaned = SavedConversationDisplay.parts(text)
+        if cleaned != [.text(text.trimmingCharacters(in: .whitespacesAndNewlines))] {
+            NativeSavedConversationContent(text: text, streaming: streaming, localCapture: localCapture)
+        } else {
+            replyWords
+        }
+    }
+    @ViewBuilder private var replyWords: some View {
         let parts = HootCallout.parts(text, streaming: streaming)
         let single: String? = { if parts.count == 1, case .text(let words) = parts[0] { return words }; return nil }()
         if let single {

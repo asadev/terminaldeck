@@ -110,6 +110,8 @@ public actor BackendNativeLedger: BackendSessionLedger {
         try await store.ledgerFreeze()
     }
     public func entries() async throws -> [NativeOpenSessionLedger.Entry] { try await store.ledgerEntries() }
+    public func arrivalSessionSnapshot() async throws -> [NativeRPCValue] { try await store.arrivalSessionSnapshot() }
+
     public func held() async throws -> [NativeHeldSession] { try await store.heldSessions() }
     public func failures() -> [String] { errors }
 }

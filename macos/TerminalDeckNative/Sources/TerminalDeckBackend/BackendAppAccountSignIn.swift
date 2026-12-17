@@ -173,6 +173,9 @@ public struct BackendAppAccountSignInNativeDependencies: BackendAppAccountSignIn
 /// Account probing uses the existing vault/profile/provider owners. Tokens
 /// never cross this facade; Gemini's security call omits -w deliberately.
 public actor BackendAppAccountSignInService {
+    typealias BeginFlow = @Sendable (isolated BackendAccountSignInFlows, BackendAccountProfile,
+        String, String, [String], [String: String], String) throws -> BackendAccountSignInFlow
+    private let beginFlow: BeginFlow
     public static let channels: Set<String> = ["profiles:signin", "profiles:signout",
         // ACCOUNTS-SPEC §4a: sign in without a terminal (BackendAccountEasySignIn.swift).
         "profiles:signin-prepare", "profiles:signin-start", "profiles:signin-state", "profiles:signin-code", "profiles:signin-cancel"]
@@ -184,12 +187,16 @@ public actor BackendAppAccountSignInService {
     private let authorize: @Sendable (NativeRPCContext) throws -> Void
     private let authorizeRead: @Sendable (NativeRPCContext) throws -> Void
     private var cache: [String: BackendAppAccountSignInReport] = [:]
+    private var arrivalStates: [BackendArrivalProgramSignIns.Requirement: String] = [:]
+    private var arrivalObservers: [UUID: BackendArrivalProviderEvidence.Subscription] = [:]
+    deinit { for subscription in arrivalObservers.values { subscription.finish() } }
     public init(accounts: BackendAccountLaunchAdapter, providers: BackendNativeProviders, configuration: BackendAccountConfiguration,
                 executor: any BackendAppSessionCommandExecuting = BackendAppSessionCommandExecutor(),
                 clock: any BackendAppSessionClock = BackendAppSessionSystemClock(),
                 authorizeMetadata: @escaping @Sendable (NativeRPCContext) throws -> Void,
                 authorizeMutation: @escaping @Sendable (NativeRPCContext) throws -> Void) {
         self.configuration = configuration; self.executor = executor; self.clock = clock
+        beginFlow = Self.startFlow
         dependencies = BackendAppAccountSignInNativeDependencies(accounts: accounts, providers: providers, configuration: configuration)
         authorize = authorizeMutation; authorizeRead = authorizeMetadata
     }
@@ -198,7 +205,21 @@ public actor BackendAppAccountSignInService {
                 authorizeMetadata: @escaping @Sendable (NativeRPCContext) throws -> Void,
                 authorizeMutation: @escaping @Sendable (NativeRPCContext) throws -> Void) {
         self.dependencies = dependencies; configuration = dependencies.configuration; self.executor = executor; self.clock = clock
+        beginFlow = Self.startFlow
         authorize = authorizeMutation; authorizeRead = authorizeMetadata
+    }
+    init(dependencies: any BackendAppAccountSignInDependencies,
+         executor: any BackendAppSessionCommandExecuting, clock: any BackendAppSessionClock,
+         authorizeMetadata: @escaping @Sendable (NativeRPCContext) throws -> Void,
+         authorizeMutation: @escaping @Sendable (NativeRPCContext) throws -> Void,
+         beginFlow: @escaping BeginFlow) {
+        self.dependencies = dependencies; configuration = dependencies.configuration; self.executor = executor; self.clock = clock
+        self.beginFlow = beginFlow
+        authorize = authorizeMutation; authorizeRead = authorizeMetadata
+    }
+    private static func startFlow(flows: isolated BackendAccountSignInFlows, profile: BackendAccountProfile,
+        provider: String, runnable: String, arguments: [String], environment: [String: String], cwd: String) throws -> BackendAccountSignInFlow {
+        try flows.begin(profile: profile, provider: provider, runnable: runnable, arguments: arguments, environment: environment, cwd: cwd)
     }
     public func resetCache() { cache.removeAll() }
     public func attachFlow(_ id: String, profileID: String) async throws {
@@ -237,6 +258,15 @@ public actor BackendAppAccountSignInService {
         return BackendAppAccountSignInParsing.gemini(environment: env, accounts: readJSON(directory.appendingPathComponent("google_accounts.json")), settings: readJSON(directory.appendingPathComponent("settings.json")), credentialsFilePresent: credentials, keychainPresent: keychain.ok)
     }
     public func read(_ profile: BackendAccountProfile, provider requested: String? = nil, refresh: Bool = false) async -> BackendAppAccountSignInReport {
+        let report = await readReport(profile, provider: requested, refresh: refresh)
+        let key = BackendArrivalProgramSignIns.Requirement(provider: report.provider, profileId: report.profileId)
+        if arrivalStates[key] != report.state {
+            arrivalStates[key] = report.state
+            arrivalChanged()
+        }
+        return report
+    }
+    private func readReport(_ profile: BackendAccountProfile, provider requested: String? = nil, refresh: Bool = false) async -> BackendAppAccountSignInReport {
         let provider = requested ?? profile.provider
         guard ["claude", "codex", "gemini"].contains(provider) else {
             return .init(profileId: profile.id, provider: provider, state: "unsupported", account: nil, plan: nil, detail: BackendAppAccountSignInParsing.unsupportedReason(provider), command: "", checkedAt: clock.now().timeIntervalSince1970 * 1000)
@@ -353,8 +383,9 @@ public actor BackendAppAccountSignInService {
                            : env[key].map({ URL(fileURLWithPath: $0).standardizedFileURL.path == URL(fileURLWithPath: profile.configDir).standardizedFileURL.path }) == true else {
                 throw BackendAppSessionError("The sign-in was not started: this account’s own folder could not be set for it.")
             }
-            return try await flows.begin(profile: profile, provider: provider, runnable: runnable, arguments: arguments,
-                                         environment: env, cwd: configuration.homeDirectory.path).wire
+            return try await backendArrivalBeginSignIn(flows: flows, action: BackendArrivalProviderEvidence.action,
+                profile: profile, provider: provider, runnable: runnable, arguments: arguments,
+                environment: env, cwd: configuration.homeDirectory.path, rpc: context, authorize: authorize, begin: beginFlow).wire
         case "profiles:signin-state":
             try authorizeRead(context)
             guard let flow = await flows.flow(id) else { throw BackendAppSessionError("That sign-in is no longer running.") }
@@ -372,7 +403,7 @@ public actor BackendAppAccountSignInService {
                 resetCache()
                 if let profile = try? await dependencies.find(flow.profileID) {
                     let report = await read(profile, refresh: true)
-                    if report.state == "signed-in" { flow.confirmSuccess() }
+                    if report.state == "signed-in" { flow.confirmSuccess(); arrivalChanged() }
                     else { flow.reject("The AI did not confirm this login. Press Try Again to sign in.") }
                 } else { flow.reject("This account is no longer available. Click Add account to start again.") }
             }
@@ -397,5 +428,178 @@ public actor BackendAppAccountSignInService {
             return await signOut(id)
         default: throw BackendAppSessionError("The native sign-in facade does not handle this channel.")
         }
+    }
+
+    public func arrivalRequirements(entries: [ArrivalEntry], rpc: NativeRPCContext) async throws -> [BackendArrivalProgramSignIns.Requirement] {
+        try authorizeRead(rpc)
+        try Task.checkCancellation()
+        let requirements = try BackendArrivalProviderEvidence.candidates(entries)
+        for requirement in requirements {
+            _ = try await arrivalProfile(requirement, rpc: rpc)
+        }
+        try authorizeRead(rpc)
+        try Task.checkCancellation()
+        return requirements
+    }
+
+    private func arrivalProfile(_ requirement: BackendArrivalProgramSignIns.Requirement,
+        rpc: NativeRPCContext) async throws -> BackendAccountProfile {
+        try authorizeRead(rpc)
+        try Task.checkCancellation()
+        guard ["claude", "codex", "gemini"].contains(requirement.provider), !requirement.profileId.isEmpty,
+            !requirement.profileId.contains(where: { $0.isNewline || $0 == "\0" }) else {
+            throw BackendArrivalProviderEvidence.Failure.profileUnavailable
+        }
+        let found: BackendAccountProfile?
+        do {
+            if let scope = BackendArrivalProviderEvidence.readScope {
+                try BackendArrivalProviderEvidence.sameRPC(scope.rpc, rpc)
+                try BackendArrivalProviderEvidence.requireScope(scope, requirement: requirement, subject: scope.subject)
+                guard let owner = dependencies as? any BackendArrivalProviderCredentialOwning else {
+                    throw BackendArrivalProviderEvidence.Failure.providerEvidenceUnavailable
+                }
+                found = try await owner.arrivalProfile(requirement, scope: scope)
+                try scope.withCurrentGrant {}
+            } else { found = try await dependencies.find(requirement.profileId) }
+        }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw BackendArrivalProviderEvidence.Failure.profileUnavailable }
+        guard let profile = found,
+            profile.id == requirement.profileId, profile.provider == requirement.provider else {
+            throw BackendArrivalProviderEvidence.Failure.profileUnavailable
+        }
+        try authorizeRead(rpc)
+        try Task.checkCancellation()
+        return profile
+    }
+
+    public func arrivalInspection(_ requirement: BackendArrivalProgramSignIns.Requirement,
+        rpc: NativeRPCContext) async throws -> BackendArrivalProgramSignIns.Inspection {
+        let profile = try await arrivalProfile(requirement, rpc: rpc)
+        let state: BackendArrivalProviderEvidence.Credential.State
+        let scope = BackendArrivalProviderEvidence.readScope
+        if scope == nil {
+            let report = await read(profile, refresh: true)
+            guard try await arrivalProfile(requirement, rpc: rpc) == profile else {
+                throw BackendArrivalProviderEvidence.Failure.credentialChanged
+            }
+            if report.state == "signed-in" { return .signedIn }
+            state = .init(rawValue: report.state) ?? .unknown
+        } else {
+            // The scoped owner below supplies status and evidence together.
+            // The legacy probe can read all vault summaries before filtering.
+            state = .unknown
+        }
+        // Status is evidence of completion, never of credential portability.
+        guard let owner = dependencies as? any BackendArrivalProviderCredentialOwning else { return .unavailable }
+        let credential: BackendArrivalProviderEvidence.Credential
+        do { credential = try await owner.arrivalCredential(profile: profile, rpc: rpc, scope: scope) }
+        catch is CancellationError { throw CancellationError() }
+        catch { return .unavailable }
+        try credential.validate(for: profile)
+        guard try await arrivalProfile(requirement, rpc: rpc) == profile else {
+            throw BackendArrivalProviderEvidence.Failure.credentialChanged
+        }
+        let currentState = scope == nil ? state : credential.state
+        if currentState == .signedIn { return .signedIn }
+        switch credential.kind {
+        case .portable: return .safeCredentialsWaiting
+        case .notRequired: return .notRequired
+        case .machineBoundRotating:
+            return currentState == .signedOut ? .deviceBoundRotatingSignIn : .unavailable
+        case .unavailable: return .unavailable
+        }
+    }
+
+    public func arrivalAuthorize(_ requirement: BackendArrivalProgramSignIns.Requirement,
+        rpc: NativeRPCContext) async throws -> Bool {
+        try authorize(rpc)
+        let profile = try await arrivalProfile(requirement, rpc: rpc)
+        // Arrival has no ownLogin confirmation token and no Gemini command.
+        // A nativeApp context or an approved MCP call cannot fabricate either.
+        guard !profile.system, BackendAccountStrategies.strategy(profile.provider)?.signInArgs != nil else { return false }
+        let managed = await dependencies.managed(profile)
+        guard try await arrivalProfile(requirement, rpc: rpc) == profile else {
+            throw BackendArrivalProviderEvidence.Failure.credentialChanged
+        }
+        try authorize(rpc)
+        return managed
+    }
+
+    public func arrivalOpen(_ requirement: BackendArrivalProgramSignIns.Requirement, rpc: NativeRPCContext,
+        authority: BackendArrivalW4AI.Authority, scope: BackendArrivalB10Scope) async throws {
+        try BackendArrivalProviderEvidence.sameRPC(scope.rpc, rpc)
+        try BackendArrivalProviderEvidence.requireScope(scope, requirement: requirement, subject: authority.subject)
+        try scope.withCurrentGrant {}
+        try await authority.check()
+        let profile = try await arrivalProfile(requirement, rpc: rpc)
+        guard !profile.system else { throw BackendArrivalProviderEvidence.Failure.ownLoginConfirmationRequired }
+        guard BackendAccountStrategies.strategy(profile.provider)?.signInArgs != nil else {
+            throw BackendArrivalProviderEvidence.Failure.unsupportedAction
+        }
+        guard try await arrivalInspection(requirement, rpc: rpc) == .deviceBoundRotatingSignIn else { return }
+        guard let owner = dependencies as? any BackendArrivalProviderCredentialOwning else {
+            throw BackendArrivalProviderEvidence.Failure.providerEvidenceUnavailable
+        }
+        let credential: BackendArrivalProviderEvidence.Credential
+        do { credential = try await owner.arrivalCredential(profile: profile, rpc: rpc, scope: scope) }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw BackendArrivalProviderEvidence.Failure.providerEvidenceUnavailable }
+        try credential.validate(for: profile)
+        if credential.state == .signedIn { return }
+        guard credential.kind == .machineBoundRotating, credential.state == .signedOut else {
+            throw BackendArrivalProviderEvidence.Failure.credentialChanged
+        }
+        guard try await arrivalAuthorize(requirement, rpc: rpc) else {
+            throw BackendArrivalProviderEvidence.Failure.profileReservationUnavailable
+        }
+        try scope.withCurrentGrant {}
+        try await authority.check()
+        let action = BackendArrivalProviderEvidence.Action(authority: authority, scope: scope, rpc: rpc,
+            profile: profile, credential: credential, owner: owner)
+        _ = try await BackendArrivalProviderEvidence.$action.withValue(action) {
+            try await self.invoke("profiles:signin-start", args: [.string(requirement.profileId)], context: rpc)
+        }
+    }
+
+    public func arrivalObservation(lifetime: CloudArrivalWriteLifetime) throws -> BackendArrivalW4AI.Observation {
+        try lifetime.check()
+        let id = UUID()
+        let subscription = BackendArrivalProviderEvidence.Subscription(lifetime: lifetime)
+        arrivalObservers[id] = subscription
+        // No forwarding task, native watcher, or provider process is acquired.
+        // Finishing and removing the exact continuation is the entire drain.
+        return .init(events: subscription.events, cancel: { [weak self] in
+            subscription.finish()
+            await self?.arrivalCancelObservation(id)
+        })
+    }
+
+    private func arrivalCancelObservation(_ id: UUID) {
+        arrivalObservers.removeValue(forKey: id)?.finish()
+    }
+
+    private func arrivalChanged() {
+        for (id, subscription) in arrivalObservers {
+            do {
+                try subscription.emit()
+            } catch {
+                arrivalObservers.removeValue(forKey: id)?.finish()
+            }
+        }
+    }
+}
+
+
+extension BackendAppAccountSignInService {
+    /// The released protected source asks the existing provider owner for evidence of an
+    /// exception. A token's expiry or refresh field cannot invent device binding.
+    public func releasedCredentialKind(profile: BackendAccountProfile, rpc: NativeRPCContext) async throws -> BackendArrivalProviderEvidence.Credential.Kind? {
+        try authorizeRead(rpc)
+        guard let owner = dependencies as? any BackendArrivalProviderCredentialOwning else { return nil }
+        let credential = try await owner.arrivalCredential(profile: profile, rpc: rpc, scope: nil)
+        try credential.validate(for: profile)
+        try authorizeRead(rpc)
+        return credential.kind
     }
 }

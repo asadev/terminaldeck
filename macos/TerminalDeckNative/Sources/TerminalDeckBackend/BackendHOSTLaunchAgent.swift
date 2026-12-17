@@ -197,16 +197,27 @@ public struct BackendHOSTLaunchAgent: Sendable {
         var register: @Sendable () throws -> Void
         var kickstart: @Sendable () async throws -> Int32
         var loaded: @Sendable () async throws -> Bool
+        /// Run only when launchd holds no job under the label after kickstart (so nothing running can be stopped):
+        /// register the item again although macOS called it enabled, then one more kickstart.
+        var reregister: (@Sendable () async throws -> Void)? = nil
     }
     static func startServiceItem(_ steps: ServiceStart) async throws {
         try steps.writeRequest()
         try steps.register()
         let status = try await steps.kickstart()
-        if status != 0 {
-            guard try await steps.loaded() else {
-                throw BackendHOSTFailure.remote("Terminal Deck's background item could not start the session keeper (status \(status)).")
-            }
-        }
+        if status == 0 { return }
+        if try await steps.loaded() { return }
+        // A retired launch file can leave the background item enabled in macOS after launchd removes the job.
+        // In that state, the normal registration check returns early and launchd cannot kickstart the keeper.
+        guard let reregister = steps.reregister else { throw Self.notStarted(status) }
+        try await reregister()
+        let again = try await steps.kickstart()
+        if again == 0 { return }
+        if try await steps.loaded() { return }
+        throw Self.notStarted(again)
+    }
+    private static func notStarted(_ status: Int32) -> BackendHOSTFailure {
+        .remote("Terminal Deck's background item could not start the session keeper (status \(status)).")
     }
 
     private enum OwnerLock { case locked(BackendHOSTFileLock), attached(BackendHOSTClient) }
@@ -239,11 +250,13 @@ public struct BackendHOSTLaunchAgent: Sendable {
         } else {
             let request = paths.directory.appendingPathComponent(BackendHOSTService.launchRequestFile)
             let namespace = paths.namespace, version = version
+            let loaded: @Sendable () async throws -> Bool = { try await Self.launchctl(["print", service]) == 0 }
             try await Self.startServiceItem(.init(
                 writeRequest: { try BackendHOSTFiles.atomicWrite(Data(version.utf8), to: request) },
                 register: { try BackendHOSTService.ensureRegistered(namespace: namespace) },
                 kickstart: { try await Self.launchctl(["kickstart", service]) },
-                loaded: { try await Self.launchctl(["print", service]) == 0 }))
+                loaded: loaded,
+                reregister: { try await BackendHOSTService.registerAgain(namespace: namespace, loaded: loaded) }))
         }
         // Startup-only retry, bounded to fifteen seconds. No resident polling.
         for _ in 0..<150 {

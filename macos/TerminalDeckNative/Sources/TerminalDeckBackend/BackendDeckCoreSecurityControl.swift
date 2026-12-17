@@ -180,7 +180,9 @@ public actor BackendDeckCoreSecurityControl {
         let parentObserver = options.cancellation.observe { cancellation.cancel() }
         defer { options.cancellation.removeObserver(parentObserver) }
         let args = raw.fields == nil ? NativeRPCValue.object([]) : raw
-        var scrubbed = BackendDeckCoreSecurityActionLog.scrubArguments(args)
+        let policy = policy(named: name)
+        let isConnectionConfirmation = policy?.tool.id == "ai_apps.change" && args.has("agentDoor")
+        var scrubbed = BackendDeckCoreSecurityActionLog.scrubArguments(isConnectionConfirmation ? args.removing("id") : args)
         func record(tool: String, tier: BackendMCPTier, baseTier: BackendMCPTier? = nil, summary: String,
                     outcome: BackendDeckCoreSecurityActionOutcome, confirmed: BackendDeckCoreSecurityConfirmation,
                     result: NativeRPCValue? = nil, error: String? = nil, refusal: BackendDeckCoreSecurityRefusalReason? = nil,
@@ -200,7 +202,6 @@ public actor BackendDeckCoreSecurityControl {
             if let onRow { try? await onRow(written) }
             return .init(ok: outcome == .ok, value: value, error: error, refusal: refusal, row: written)
         }
-        let policy = policy(named: name)
         if policy?.tool.id == "tools.run" {
             do {
                 let target = try BackendDeckCoreCatalogueRunTarget.parse(args)

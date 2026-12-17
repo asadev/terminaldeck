@@ -10,7 +10,8 @@ public final class CloudSyncDiagnostics: @unchecked Sendable {
   private var sink: (@Sendable (String) -> Void)?
   private var refusal: (at: Int64, text: String, status: Int, code: String?)?
   private var lastLine: (at: Int64, text: String)?
-  private var lastKind: (at: Int64, kind: String)?
+  /// `step`: the named setup step the line was written for (nil for the sync core's own steps).
+  private var lastKind: (at: Int64, kind: String, step: String?)?
   private var reason: String?
   private var now: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
 
@@ -48,7 +49,15 @@ public final class CloudSyncDiagnostics: @unchecked Sendable {
 
   /// One line for one failed step. The same line again within a minute is not repeated (automatic retries).
   @discardableResult
-  public func report(_ what: String, _ error: any Error) -> String {
+  public func report(_ what: String, _ error: any Error) -> String { report(what, error, step: nil) }
+  /// One failed setup step of this Mac, by name: `Cloud setup on this Mac (<step>) failed: ...`. 13 Dec (MacBook): a
+  /// step's failure is never folded into ANOTHER step's line (the project folders step's "unavailable" was merged
+  /// into the instruction files' line written a moment before, and never showed).
+  @discardableResult
+  public func reportStep(_ step: String, _ error: any Error) -> String {
+    report("Cloud setup on this Mac (" + step + ")", error, step: step)
+  }
+  private func report(_ what: String, _ error: any Error, step: String?) -> String {
     let (line, sinkNow): (String, (@Sendable (String) -> Void)?) = lock.withLock {
       let at = now()
       let kind = Self.kind(error)
@@ -61,14 +70,18 @@ public final class CloudSyncDiagnostics: @unchecked Sendable {
       busyRefusal = false
       if refusal?.status == -2 { refusal = nil }
       // The same failure passing up through the wiring (engine, then activation, then setup) is one line, not three.
-      if let seen = lastKind, seen.kind == kind || kind == "unavailable", at - seen.at < 5_000, refusal == nil {
-        lastKind = (at, seen.kind); return ("", nil)
+      // A named setup step is merged only into a line that is not another step's (13 Dec).
+      if let seen = lastKind, seen.kind == kind || kind == "unavailable", at - seen.at < 5_000, refusal == nil,
+        step == nil || seen.step == nil || seen.step == step {
+        lastKind = (at, seen.kind, seen.step ?? step); return ("", nil)
       }
-      lastKind = (at, kind)
+      lastKind = (at, kind, step)
       var detail = kind
       var status: Int? = nil, code: String? = nil
       if case .remote(let remote)? = error as? CloudFailure { code = remote.code }
-      if let seen = refusal, at - seen.at < 120_000 {
+      // 13 Dec: a damaged file on this Mac is never given another request's refusal (a "404" from a fetch a minute
+      // earlier pointed at the service); the refusal stays for the line it belongs to.
+      if !(error is CloudStateDamaged), let seen = refusal, at - seen.at < 120_000 {
         detail += seen.status < 0 ? " / " + seen.text
           : " / " + (seen.status > 0 ? "http \(seen.status)" : "no answer") + (seen.code.map { " " + $0 } ?? "") + " at " + seen.text
         status = seen.status; code = code ?? seen.code
@@ -85,6 +98,16 @@ public final class CloudSyncDiagnostics: @unchecked Sendable {
   }
   /// A step finished: the page's reason is cleared.
   public func succeeded() { lock.withLock { reason = nil; refusal = nil } }
+  /// 14 Dec (review D1): a damaged state folder WAS set aside and its kind started fresh. One line in the log, and
+  /// the page says so (`setAsideReason`) until the next Cloud step ends well. A set-aside that did not happen is a
+  /// failure and says `stoppedReason` instead.
+  public func setAside(_ line: String) {
+    let sinkNow: (@Sendable (String) -> Void)? = lock.withLock { reason = Self.setAsideReason; return sink }
+    sinkNow?("cloud sync: " + line)
+  }
+  public static let setAsideReason = "A file this Mac keeps for Cloud sync was damaged. It was set aside, nothing is deleted, and this part started again by itself."
+  public static let stoppedReason = "A file this Mac keeps for Cloud sync is damaged, so this part is stopped. Nothing is deleted."
+
 
   static func plainPath(_ url: URL) -> String {
     // Upload/download links point at the object store: only say which kind of address it was.
@@ -99,6 +122,7 @@ public final class CloudSyncDiagnostics: @unchecked Sendable {
   }
   /// The error's kind in one short word or two: `remote <code>`, a CloudFailure case, or the error's type name.
   public static func kind(_ error: any Error) -> String {
+    if let damaged = error as? CloudStateDamaged { return damaged.description }
     if let failure = error as? CloudFailure {
       switch failure {
       case .remote(let detail): return "remote " + detail.code + (detail.retryable ? " (will retry)" : "")
@@ -129,6 +153,9 @@ public final class CloudSyncDiagnostics: @unchecked Sendable {
     case .some(let other): return "Cloud refused an upload (\(other)). It tries again by itself; if this stays, tell support."
     case nil: break
     }
+    // Reached only when the damage was NOT handled (a second damaged open, a folder that could not be moved, damage
+    // found later while running): the part is stopped. A set-aside that worked says `setAsideReason` (review D1).
+    if error is CloudStateDamaged { return stoppedReason }
     if let status, status < 0 { return "This Mac is still busy with another Cloud step. It continues by itself." }
     if let status, status >= 500 { return "Cloud did not answer properly. It tries again by itself." }
     if let status, status == 0 { return "Cloud could not be reached. Check the internet connection; it tries again by itself." }

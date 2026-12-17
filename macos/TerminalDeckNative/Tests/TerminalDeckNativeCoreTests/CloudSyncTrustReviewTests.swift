@@ -402,7 +402,8 @@ extension CloudSyncTests {
 
   /// Two Macs built exactly as the app builds them (`deviceSigner:trust:`), set up through the paged call lane A
   /// uses. Each sends its baseline, holds the other's until trusted on THAT Mac, releases it, and a later note
-  /// travels each way.
+  /// travels each way. Each Mac's own records are in its local store already and are never applied back to it
+  /// (26 Nov, cause D): the applied order lists arrivals from the other Mac only.
   func testTrustReviewAppPathPagedSetupSendPullHoldAndRelease() async throws {
     let a = CloudSyncTestIdentity(deviceId: device, seed: 7), b = CloudSyncTestIdentity(deviceId: secondMac, seed: 8)
     let server = try CloudSyncFixtureServer(root: scratch(), device: a.deviceId)
@@ -412,24 +413,29 @@ extension CloudSyncTests {
     let noteA = try op(entity: "note-a"), noteB = try op(entity: "note-b", origin: b.deviceId)
     let keyA = try a.jwk(), keyB = try b.jwk()
     func cut() -> CloudSnapshotCut { .init(snapshotId: UUID().uuidString.lowercased(), at: 1000, watermarks: ["fixture-source": "1"]) }
+    await adapterA.holdLocally([noteA])
     await adapterA.setUp(with: [noteA])
     _ = try await macA.bootstrap(sources: [adapterA], cut: cut())
     await server.switchDevice(b.deviceId)
+    await adapterB.holdLocally([noteB])
     await adapterB.setUp(with: [noteB])
     _ = try await macB.bootstrap(sources: [adapterB], cut: cut())
     let waitingOnB = try await macB.heldDevices()
     XCTAssertEqual(waitingOnB.map(\.deviceId), [a.deviceId])
     try await listB.trust(a)
     _ = try await macB.trustDevice(deviceId: a.deviceId, signKey: keyA)
-    var onB = await adapterB.appliedOrder()
-    XCTAssertEqual(onB, [noteB.opId, noteA.opId])
+    var onB = await adapterB.appliedOrder(), bothOnB = await adapterB.count()
+    XCTAssertEqual(onB, [noteA.opId])
+    XCTAssertEqual(bothOnB, 2)
     await server.switchDevice(a.deviceId)
     _ = try await macA.pull()
     try await listA.trust(b)
     _ = try await macA.trustDevice(deviceId: b.deviceId, signKey: keyB)
-    var onA = await adapterA.appliedOrder()
-    XCTAssertEqual(onA, [noteA.opId, noteB.opId])
+    var onA = await adapterA.appliedOrder(), bothOnA = await adapterA.count()
+    XCTAssertEqual(onA, [noteB.opId])
+    XCTAssertEqual(bothOnA, 2)
     let laterA = try op(entity: "later-a")
+    await adapterA.holdLocally([laterA])
     _ = try await macA.enqueue([laterA])
     _ = try await macA.flush()
     await server.switchDevice(b.deviceId)
@@ -437,6 +443,7 @@ extension CloudSyncTests {
     onB = await adapterB.appliedOrder()
     XCTAssertEqual(onB.last, laterA.opId)
     let laterB = try op(entity: "later-b", origin: b.deviceId)
+    await adapterB.holdLocally([laterB])
     _ = try await macB.enqueue([laterB])
     _ = try await macB.flush()
     await server.switchDevice(a.deviceId)

@@ -31,16 +31,17 @@ final class CloudSyncGiveBack0234Tests: XCTestCase, @unchecked Sendable {
       payloadHash: CloudSyncBytes.hash(try CloudSyncCanonical.encode(payload)))
   }
   func makeStore(_ root: URL) throws -> CloudSyncStore { try .init(root: root, subject: .init(issuer: "https://identity.test", sub: subject)) }
-  func engine(root: URL, server: CloudSyncFixtureServer, freeDisk: Int64 = 100 << 30) async throws -> (CloudSyncEngine, CloudSyncStore) {
+  func engine(root: URL, server: CloudSyncFixtureServer, freeDisk: Int64 = 100 << 30, more: Set<String> = [],
+              fault: @escaping CloudSyncFault = { _ in }) async throws -> (CloudSyncEngine, CloudSyncStore) {
     let store = try makeStore(root)
     try store.set("baseline", "feed")
     let adapter = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("domain"))
     let key = Data(0..<32)
     let engine = try CloudSyncEngine(store: store, transport: server, objects: server, content: try CloudSyncContent(subject: subject, epoch: 1, keyProvider: { _ in key }),
-      budget: CloudSyncBudget(store: store), subject: subject, deviceId: device, epoch: 1, brainDomains: ["memory", "notes", pieces],
+      budget: CloudSyncBudget(store: store), subject: subject, deviceId: device, epoch: 1, brainDomains: Set(["memory", "notes", pieces]).union(more),
       signer: { _ in CloudSyncBytes.base64(Data(repeating: 7, count: 64)) }, verifySignature: { descriptor, _ in
         guard descriptor.signature == CloudSyncBytes.base64(Data(repeating: 7, count: 64)) else { throw CloudFailure.checksumMismatch }
-      }, staging: CloudSyncStaging(freeBytes: { _ in freeDisk }))
+      }, staging: CloudSyncStaging(freeBytes: { _ in freeDisk }), fault: fault)
     try await engine.register(adapter: adapter)
     return (engine, store)
   }
@@ -88,13 +89,15 @@ final class CloudSyncGiveBack0234Tests: XCTestCase, @unchecked Sendable {
   }
 
   /// Fault 4a: acknowledged project-folder pieces and their sealed pack leave their content at once (other kinds keep
-  /// theirs until read back), and the feed's read-back of such an own pack settles without a download.
+  /// their sealed copy), and the feed's read-back of an own pack settles without a download. Since 26 Nov (4efa5755b,
+  /// cause D) that holds for an own pack of ANY kind, also one without an adapter here: this Mac made it, the Cloud gave its
+  /// receipt and it was read back byte for byte, so it never waits for its kind. ANOTHER Mac's pack of a kind this Mac does
+  /// not take still waits, untouched: testSecondPassAPackOfAKindThisMacDoesNotTakeWaitsAndStopsNothing.
   func testAcknowledgedPiecesReleaseAtOnceAndTheReadBackDownloadsNothing() async throws {
     let serverRoot = try scratch(), clientRoot = try scratch()
     let server = try CloudSyncFixtureServer(root: serverRoot, device: device)
     let (engine, store) = try await engine(root: clientRoot, server: server)
-    // `notes` has no adapter on this Mac, so its own pack is never applied here and the older rule (release after
-    // the read-back applied it) cannot release it: what it keeps shows what an acknowledgement alone releases.
+    // `notes` has no adapter on this Mac: its own pack is settled from what this Mac kept, never applied.
     let piece = try op(domain: pieces), memory = try op(domain: "notes", size: 2_000)
     _ = try await engine.enqueue([piece])
     _ = try await engine.enqueue([memory])
@@ -103,7 +106,10 @@ final class CloudSyncGiveBack0234Tests: XCTestCase, @unchecked Sendable {
     let pieceBytes = try XCTUnwrap(store.rows("SELECT bytes FROM records WHERE opId=?", [Data(piece.opId.utf8)]).first?[0])
     XCTAssertEqual(pieceBytes, try CloudSyncCanonical.encode(CloudSyncStore.skeleton(piece)), "the piece keeps only its skeleton")
     let memoryBytes = try XCTUnwrap(store.rows("SELECT bytes FROM records WHERE opId=?", [Data(memory.opId.utf8)]).first?[0])
-    XCTAssertEqual(memoryBytes, try CloudSyncCanonical.encode(memory), "other kinds are unchanged")
+    // The step that sent it also read the feed: the own pack was settled there, and only a settled record leaves its content.
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM verified_ops WHERE opId=?", [memory.opId]), 1)
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM op_receipts WHERE opId=?", [memory.opId]), 1, "the Cloud's receipt is kept")
+    XCTAssertEqual(memoryBytes, try CloudSyncCanonical.encode(CloudSyncStore.skeleton(memory)), "a settled own record keeps only its skeleton")
     let sealed = try store.rows("SELECT bytes FROM segments").map { try JSONDecoder().decode(CloudSegment.self, from: $0[0]) }
     XCTAssertEqual(sealed.filter { $0.descriptor.domains == [pieces] }.map(\.ciphertext), [""], "the piece's pack keeps no sealed copy")
     XCTAssertTrue(sealed.filter { $0.descriptor.domains == ["notes"] }.allSatisfy { !$0.ciphertext.isEmpty })
@@ -111,9 +117,9 @@ final class CloudSyncGiveBack0234Tests: XCTestCase, @unchecked Sendable {
     let pieceSegment = try XCTUnwrap(sealed.first { $0.descriptor.domains == [pieces] }).descriptor.segmentId
     XCTAssertEqual(try count(store, "SELECT count(*) FROM applied WHERE segmentId=?", [pieceSegment]), 1, "the own pack is settled")
     XCTAssertEqual(try count(store, "SELECT count(*) FROM verified_ops WHERE opId=?", [piece.opId]), 1)
-    XCTAssertEqual(try count(store, "SELECT count(*) FROM kind_waiting_packs"), 1, "only the other kind's pack waits for its kind")
-    // Each pack was read back once before its acknowledgement; the feed brought neither down again (the other kind's
-    // pack waits for its kind without a download, the piece's pack settled without one).
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM kind_waiting_packs"), 0, "an own pack never waits for its kind")
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM applied"), sealed.count, "both own packs are settled at their position")
+    // Each pack was read back once before its acknowledgement; the feed brought neither down again.
     let downloads = await server.segmentDownloads
     XCTAssertEqual(downloads, sealed.count)
     XCTAssertEqual(try store.rows("SELECT bytes FROM records WHERE opId=?", [Data(piece.opId.utf8)]).first?[0], pieceBytes, "not filled again")
@@ -148,5 +154,37 @@ final class CloudSyncGiveBack0234Tests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(try count(store, "SELECT count(*) FROM records"), 60, "nothing lost; the store's own connection still works")
     let again = await engine.compactIfDue()
     XCTAssertFalse(again, "not again within 7 days")
+  }
+
+  /// 15 Dec (part 15): his AI files are released when the Cloud acknowledges them, like project-folder pieces. A crash at any
+  /// step of a send (the app stops there and starts again on the same store) loses no record and sends none twice.
+  func testAIFilePiecesReleaseAtAcknowledgementAndACrashAtAnyStepLosesNothing() async throws {
+    let ai = CloudBrainFilesFormat.domain("I09")
+    XCTAssertTrue(CloudSyncStore.releasedOnAcknowledge.contains(ai))
+    for point in [CloudSyncKillPoint.afterLocalWrite, .afterUpload, .afterFinalize, .afterCommit] {
+      let serverRoot = try scratch(), clientRoot = try scratch()
+      let server = try CloudSyncFixtureServer(root: serverRoot, device: device)
+      let faults = CloudSyncTests.FaultBox()
+      faults.add(point, CancellationError())
+      let (first, _) = try await engine(root: clientRoot, server: server, more: [ai], fault: { try faults.take($0) })
+      let piece = try op(domain: ai)
+      do { _ = try await first.enqueue([piece]) } catch {}
+      do { _ = try await first.flush() } catch {}
+      await first.stop()
+      // The app starts again on the same store.
+      let (again, store) = try await engine(root: clientRoot, server: server, more: [ai])
+      if point == .afterLocalWrite, try count(store, "SELECT count(*) FROM outbox WHERE opId=?", [piece.opId]) == 0 {
+        _ = try await again.enqueue([piece])   // stopped before the record was kept: the owner hands it over again
+      }
+      _ = try await again.flush()
+      XCTAssertEqual(try count(store, "SELECT count(*) FROM outbox WHERE opId=? AND state='acknowledged'", [piece.opId]), 1, "\(point): acknowledged")
+      let segments = await server.segmentCount()
+      XCTAssertEqual(segments, 1, "\(point): in the Cloud once")
+      let kept = try XCTUnwrap(store.rows("SELECT bytes FROM records WHERE opId=?", [Data(piece.opId.utf8)]).first?[0])
+      XCTAssertEqual(kept, try CloudSyncCanonical.encode(CloudSyncStore.skeleton(piece)), "\(point): only its skeleton is kept")
+      let sealed = try store.rows("SELECT bytes FROM segments").map { try JSONDecoder().decode(CloudSegment.self, from: $0[0]) }
+      XCTAssertEqual(sealed.filter { $0.descriptor.domains == [ai] }.map(\.ciphertext), [""], "\(point): its pack keeps no sealed copy")
+      await again.stop()
+    }
   }
 }

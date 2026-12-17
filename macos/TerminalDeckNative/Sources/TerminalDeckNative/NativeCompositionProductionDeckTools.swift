@@ -277,6 +277,18 @@ extension NativeCompositionProduction {
             machines: machineDefinitions, serverShells: serversOwner.shells, devices: installedDevices.tools,
             sessionAttachments: sessionSimulator?.attachments,
             sessionRecording: sessionSimulator?.recording,
+            macPictures: .init(authorize: { [lifecycle = sessions.lifecycle, runtime = hoot.runtime] caller in
+                if caller.kind == .session, let id = caller.sessionID { return await lifecycle.isUnconfinedLocalSession(id) }
+                guard caller.kind == .local else { return false }
+                guard let id = caller.sessionID else { return true }
+                guard runtime.isCopilotSession(id), let chat = runtime.structuredChat else { return false }
+                return await chat.hasLocalToolTurn
+            }, displays: { await NativeMacScreen.sessionPictureRows() }, screenshot: { id in
+                let shot = try await NativeMacScreen.shot(id, forLocalSession: true)
+                try Task.checkCancellation()
+                let name = id == BackendDeckToolsMacPictures.appWindowID ? BackendSharedBrand.name : id
+                return try await installedDevices.manager.saveScreenshot(shot, name: name, suffix: "-" + UUID().uuidString).wireValue
+            }),
             workers: browser.workers, workerMetadata: BackendCompositionDeckToolsWorkerMetadata(browser: {
                 try await MainActor.run { try NativeCompositionRoot.shared.browserForComposition().service }
             }, signIns: browser.signIns), liftRequest: lift)

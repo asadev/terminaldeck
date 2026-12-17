@@ -35,7 +35,7 @@ final class NewSessionReviewTests: XCTestCase {
         }
         return base.setting("accounts", .array([
             account("system", "Your own Claude Code install", "claude", email: "owner@example.com", state: "ready"),
-            account("c-imza", "Imza Premium", "claude", email: "imza@example.com", state: "ready"),
+            account("c-linden", "Linden Premium", "claude", email: "linden@example.com", state: "ready"),
             account("c-work", "Work", "claude", email: "work@example.com", state: "signIn"),
             account("c-work-2", "Work", "claude", email: "work2@example.com", state: "limit"),
             account("x-1", "ChatGPT", "codex", email: nil, state: "ready")]))
@@ -145,16 +145,16 @@ final class NewSessionReviewTests: XCTestCase {
     func testAccountsShowByNameWithTheirRealState() {
         let model = page()
         let claude = model.accounts.filter { $0.provider == "claude" }
-        XCTAssertEqual(claude.map(\.name), ["Your own Claude Code install", "Imza Premium", "Work", "Work"])
+        XCTAssertEqual(claude.map(\.name), ["Your own Claude Code install", "Linden Premium", "Work", "Work"])
         XCTAssertEqual(claude.filter(\.needsHim).map(\.id), ["c-work", "c-work-2"], "only a login that needs him has a mark")
         XCTAssertEqual(claude.first { $0.id == "c-work" }?.stateWords, "Needs sign-in")
         XCTAssertEqual(claude.first { $0.id == "c-work-2" }?.stateWords, "Limit reached")
-        XCTAssertNil(claude.first { $0.id == "c-imza" }?.stateWords)
+        XCTAssertNil(claude.first { $0.id == "c-linden" }?.stateWords)
         // The Mac's own naming rules.
-        let named = CodingAIAccount(id: "k", name: "Imza Premium", provider: "claude")
-        XCTAssertEqual(NativePhoneStart.accountName(named, CodingAISignIn(state: .signedIn, account: "imza@example.com")), "Imza Premium")
+        let named = CodingAIAccount(id: "k", name: "Linden Premium", provider: "claude")
+        XCTAssertEqual(NativePhoneStart.accountName(named, CodingAISignIn(state: .signedIn, account: "linden@example.com")), "linden")
         let own = CodingAIAccount(id: "system", name: "Default", provider: "claude", system: true)
-        XCTAssertEqual(NativePhoneStart.accountName(own, CodingAISignIn(state: .signedIn, account: "me@example.com")), "Your own Claude Code install")
+        XCTAssertEqual(NativePhoneStart.accountName(own, CodingAISignIn(state: .signedIn, account: "me@example.com")), "me")
         XCTAssertEqual(NativePhoneStart.accountState(CodingAISignIn(state: .signedOut), limited: false), "signIn")
         XCTAssertEqual(NativePhoneStart.accountState(CodingAISignIn(state: .signedIn), limited: true), "limit")
         XCTAssertEqual(NativePhoneStart.accountState(CodingAISignIn(state: .signedIn), limited: false), "ready")
@@ -198,7 +198,7 @@ final class NewSessionReviewPictures: XCTestCase {
         model.apply(lists, detected: LandingNewSessionTests.detected, added: .null, pickLead: false)
         model.chooseProject(LandingNewSessionTests.work)
         model.apply(lists, detected: LandingNewSessionTests.detected, added: .null, pickLead: true)
-        model.pickAccount("c-imza", of: "claude")
+        model.pickAccount("c-linden", of: "claude")
         model.chooseChat(true)
         return model
     }

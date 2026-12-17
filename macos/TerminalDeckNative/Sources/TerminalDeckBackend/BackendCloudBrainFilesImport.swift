@@ -150,7 +150,7 @@ extension BackendCloudBrainFiles {
         for identity in order {
             if let done = try existingStatus(identity) { statuses[identity] = done; continue }
             guard let item = ready[identity] else { continue }
-            let outcome = try await place(item.part)
+            let outcome = try await place(item.part, signer: origin.deviceId)
             statuses[identity] = outcome.status
             records += 1; written += outcome.wrote ? 1 : 0; bytes += item.part.bytes
         }
@@ -223,7 +223,10 @@ extension BackendCloudBrainFiles {
 
     private struct Outcome: Sendable { let status: (CloudApplyStatus, String?); let wrote: Bool }
 
-    private func place(_ p: BackendCloudBrainFilesPart) async throws -> Outcome {
+    /// The reason recorded for an own older version that came back (cause C, 26 Nov).
+    static let ownOlderVersion = "own_older_version"
+    /// `signer`: the pack's VERIFIED signer (review S3), never the record's own origin field.
+    private func place(_ p: BackendCloudBrainFilesPart, signer: String) async throws -> Outcome {
         let db = try database()
         func record(_ status: String, destination: String?, localHash: String?, reason: String?) throws {
             try db.run("""
@@ -260,18 +263,27 @@ extension BackendCloudBrainFiles {
             try record("waiting", destination: nil, localHash: nil, reason: reason)
             return .init(status: (.applied, "retained_waiting"), wrote: false)
         case .write(let destination, let bytes):
-            return try write(p, destination: destination, bytes: bytes, record: record)
+            if let lifetime = CloudArrivalWriteLifetime.current {
+                return try lifetime.withMutation {
+                    try write(p, destination: destination, bytes: bytes, signer: signer, record: record)
+                }
+            }
+            return try write(p, destination: destination, bytes: bytes, signer: signer, record: record)
         }
     }
 
     /// Create-only placement with read-back. Different existing bytes stay; the incoming version is kept beside them (S05).
-    private func write(_ p: BackendCloudBrainFilesPart, destination: URL, bytes: Data,
+    private func write(_ p: BackendCloudBrainFilesPart, destination: URL, bytes: Data, signer: String,
                        record: (String, String?, String?, String?) throws -> Void) throws -> Outcome {
         let db = try database(), fm = FileManager.default
         let target = destination.standardizedFileURL
         guard target.isFileURL, target.path.hasPrefix("/"), !target.path.contains("/../") else { throw CloudFailure.unsafeConfiguration }
         let localHash = BackendCloudBrainMemoryHash.bytes(bytes)
-        let owner = sources.first { target.path.hasPrefix($0.root.standardizedFileURL.path + "/") && $0.included(String(target.path.dropFirst($0.root.standardizedFileURL.path.count + 1))) }
+        // An admitted dynamic source owns its imported file too. Otherwise every later
+        // version would be a conflict because the first import had no adoption record.
+        let incomingOwner = try source(p.sourceId)
+        let candidates = sources.contains(where: { $0.sourceId == incomingOwner.sourceId }) ? sources : sources + [incomingOwner]
+        let owner = candidates.first { target.path.hasPrefix($0.root.standardizedFileURL.path + "/") && $0.included(String(target.path.dropFirst($0.root.standardizedFileURL.path.count + 1))) }
         let ownerRelative = owner.map { String(target.path.dropFirst($0.root.standardizedFileURL.path.count + 1)) }
         func remember(pending: Bool) throws {
             guard let owner, let ownerRelative else { return }
@@ -292,6 +304,14 @@ extension BackendCloudBrainFiles {
                 try record("already_present", target.path, localHash, nil)
                 return .init(status: (.alreadyPresent, nil), wrote: false)
             }
+            // A local projection differs intentionally from its raw source (for example an inert
+            // chat). Its own acknowledged current original is not a conflict or a second copy.
+            if let existing, let owner, let ownerRelative, signer.lowercased() == deviceId,
+               let row = try db.first("SELECT hash,version,raw_hash FROM files WHERE source_id=? AND path=?", [.text(owner.sourceId),.text(ownerRelative)]),
+               row.text(0) == existing, row.text(1) == p.version, row.text(2) == p.resourceHash {
+                try record("already_present", target.path, existing, "own_current_version")
+                return .init(status: (.alreadyPresent, "own_current_version"), wrote: false)
+            }
             // A sequential newer version over an unchanged older import: the replaced bytes are retained first, so nothing is lost.
             if let existing, let owner, let ownerRelative,
                let row = try db.first("SELECT hash,version,pending FROM files WHERE source_id=? AND path=?", [.text(owner.sourceId),.text(ownerRelative)]),
@@ -302,6 +322,16 @@ extension BackendCloudBrainFiles {
                 try remember(pending: false)
                 try record("applied", target.path, localHash, "newer_version")
                 return .init(status: (.applied, "newer_version"), wrote: true)
+            }
+            // 26 Nov (cause C, Mac mini: 6,674 conflict copies of its own old versions): a version THIS Mac made, arriving
+            // again from the feed after a newer one of its own, is not a rival. Nothing is written and no copy is kept.
+            if let existing, let owner, let ownerRelative, signer.lowercased() == deviceId,
+               let row = try db.first("SELECT version,created_at FROM files WHERE source_id=? AND path=?", [.text(owner.sourceId),.text(ownerRelative)]),
+               row.text(0) != p.version,
+               try db.first("SELECT 1 FROM journal WHERE source_id=? AND path=? AND version=? LIMIT 1",
+                            [.text(owner.sourceId),.text(ownerRelative),.text(p.version)]) != nil || row.int(1) >= p.op.createdAt {
+                try record("already_present", target.path, existing, Self.ownOlderVersion)
+                return .init(status: (.alreadyPresent, Self.ownOlderVersion), wrote: false)
             }
             let kept = stateRoot.appendingPathComponent("conflicts/" + p.version + "/" + target.lastPathComponent)
             try fm.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -351,16 +381,24 @@ extension BackendCloudBrainFiles {
 
     /// Retries placements that waited for a destination (for example after a project path is mapped).
     @discardableResult
-    public func reproject(limit: Int = 256) async throws -> Int {
+    public func reproject(limit: Int = 256, all: Bool = false) async throws -> Int {
         let db = try database()
-        var placed = 0
-        for r in try db.rows("SELECT store_id,key,version FROM resources WHERE status='waiting' LIMIT ?", [.int(Int64(max(1, limit)))]) {
-            guard let first = try db.first("SELECT operation FROM parts WHERE store_id=? AND key=? AND version=? ORDER BY part LIMIT 1", [.text(r.text(0)),.text(r.text(1)),.text(r.text(2))]),
-                  let bytes = first.data(0) else { continue }
-            let p = try check(try JSONDecoder().decode(CloudOperation.self, from: bytes))
-            let outcome = try await place(p)
-            if outcome.status.1 != "retained_waiting" { placed += 1 }
-        }
+        var placed = 0, after: Int64 = 0
+        repeat {
+            let rows = try db.rows("SELECT rowid,store_id,key,version FROM resources WHERE status='waiting' AND rowid>? ORDER BY rowid LIMIT ?",
+                [.int(after), .int(Int64(max(1, limit)))])
+            if rows.isEmpty { break }
+            for r in rows {
+                try Task.checkCancellation()
+                after = r.int(0)
+                guard let first = try db.first("SELECT operation FROM parts WHERE store_id=? AND key=? AND version=? ORDER BY part LIMIT 1",
+                    [.text(r.text(1)),.text(r.text(2)),.text(r.text(3))]), let bytes = first.data(0) else { continue }
+                let p = try check(try JSONDecoder().decode(CloudOperation.self, from: bytes))
+                // A waiting record never becomes this Mac's own merely by being retried.
+                let outcome = try await place(p, signer: "")
+                if outcome.status.1 != "retained_waiting" { placed += 1 }
+            }
+        } while all
         return placed
     }
 

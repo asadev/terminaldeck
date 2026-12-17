@@ -25,11 +25,27 @@ struct CloudContentsUITests {
         await model.refresh()
         #expect(asked == 1)
         #expect(model.model?.devices.first?.name == "Studio Mac")
+        #expect(model.contentsRead)
         // Signing out clears what was shown.
         account.fixtureSnapshot(CloudAccountSnapshot(phase: .signedOut, gate: .closed))
         await model.refresh()
         #expect(asked == 1)
         #expect(model.model == nil)
+    }
+
+    /// 15 Dec (SYNC-DRAIN.md, Part 3): a read that failed shows an empty page; it must be told from an empty Cloud, or the
+    /// phones get a copy that says 0 of everything.
+    @Test func aFailedReadIsNotAnEmptyCloud() async {
+        let account = NativeCloudAccount()
+        account.fixtureSnapshot(F.snapshot(now: now))
+        for failed in [nil, CloudSyncContents.empty] {
+            let model = NativeCloudContentsModel(account: account, read: { failed })
+            await model.refresh()
+            #expect(!model.contentsRead)
+        }
+        let empty = NativeCloudContentsModel(account: account, read: { CloudSyncContents(thisDevice: "33333333-3333-4333-8333-333333333333") })
+        await empty.refresh()
+        #expect(empty.contentsRead, "nothing in the Cloud, really read")
     }
 
     /// Owner, 14 Nov: no mystery button in Settings; Cloud is a page of the side panel, inside the main window.

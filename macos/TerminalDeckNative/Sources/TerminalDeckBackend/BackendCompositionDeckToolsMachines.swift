@@ -71,6 +71,7 @@ public enum BackendCompositionDeckToolsMachines {
                                    devices: any BackendDeckToolsMachinesDeviceService,
                                    sessionAttachments: BackendUIGSessionSimulatorAttachments? = nil,
                                    sessionRecording: BackendUIGSessionSimulatorRecording? = nil,
+                                   macPictures: BackendDeckToolsMacPictures? = nil,
                                    workers: BackendBrowserWorkers,
                                    workerMetadata: any BackendDeckToolsMachinesWorkerMetadata,
                                    liftRequest: [BackendDeckToolsDefinition]) async throws -> [BackendDeckToolsDefinition] {
@@ -85,7 +86,7 @@ public enum BackendCompositionDeckToolsMachines {
         definitions += try await servers.definitions(environment: environment)
         definitions += try await remote.definitions(environment: environment)
         if let sessionAttachments {
-            definitions += try BackendUIGSessionSimulatorMCP(service: devices, attachments: sessionAttachments, recording: sessionRecording).definitions(environment: environment)
+            definitions += try BackendUIGSessionSimulatorMCP(service: devices, attachments: sessionAttachments, recording: sessionRecording, macPictures: macPictures).definitions(environment: environment)
             // ANDROID: one call to open an app on a phone shown in the calling session's panel.
             definitions += try BackendANDROIDPhoneOpenApp(service: devices, attachments: sessionAttachments).definitions(environment: environment)
         } else {

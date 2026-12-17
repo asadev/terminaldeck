@@ -400,9 +400,9 @@ public enum BackendCloudOverviewBuilder {
     public static func inventory(_ kind: BackendCloudOverview.Kind) -> Set<String> {
         switch kind {
         case .memory: return Set(CloudBrainMemoryFormat.inventoryRows)
-        case .projects: return ["I10", "I11"]
+        case .projects: return ["I10", "I11", CloudRoutinesRules.inventoryRow, CloudDevProcessRules.inventoryRow]
         case .bootFiles: return [CloudBootFilesFormat.inventoryRow, CloudProjectFoldersRules.inventoryRow]
-        case .tasks: return [BackendCloudKinds.tasksRow]
+        case .tasks: return [BackendCloudKinds.tasksRow, CloudTaskFilesRules.inventoryRow]
         case .settings: return [BackendCloudKinds.settingsRow]
         case .cloudFolder: return [CloudFolderFormat.inventoryRow]
         case .artifacts: return [CloudArtifactsFormat.inventoryRow]

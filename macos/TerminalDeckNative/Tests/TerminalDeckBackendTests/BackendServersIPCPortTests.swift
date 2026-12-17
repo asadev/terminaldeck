@@ -6,6 +6,23 @@ import TerminalDeckNativeCore
 @Suite("Servers IPC TypeScript cases through native facade")
 struct BackendServersIPCPortTests {
     private func opened(_ app: BackendServersIPCPortFixture, cols: Double = 100, rows: Double = 40) async throws -> String { let reply = try await app.call("servers:shell:open", .string("s1"), .number(cols), .number(rows)); #expect(reply["ok"].bool == true); return try #require(reply["shellId"].string) }
+    @Test func fullKeyCannotChangeServerPolicyThroughManageChannels() async throws {
+        let a = try BackendServersIPCPortFixture(keyCaller: true)
+        defer { a.cleanup() }
+        _ = try a.store.setLookOnly("s1", true)
+        let grants = await a.room.grants
+        _ = try grants.grant("s1", asker: "local", forMilliseconds: 60_000)
+        for (channel, argument) in [("servers:access:set", NativeRPCValue.object([.init("lookOnly", .bool(false))])),
+                                    ("servers:drive-windows", .bool(true)), ("servers:revoke", .null)] {
+            let reply = try await a.call(channel, .string("s1"), argument)
+            #expect(reply["ok"].bool == false)
+        }
+        #expect(try a.store.get("s1")?.isLookOnly == true)
+        #expect(try a.store.drivesWindows("s1") == false)
+        #expect(grants.state("s1") != nil)
+        #expect(a.dialer.count == 0)
+        await a.stop()
+    }
     @Test func listDoesNotConnect() async throws {
         let a = try BackendServersIPCPortFixture(); defer { a.cleanup() }; let list = try await a.call("servers:list")
         #expect(list.elements?.count == 1); #expect(list.elements?.first?["id"].string == "s1" && list.elements?.first?["name"].string == "demo" && list.elements?.first?["address"].string == "example.test" && list.elements?.first?["username"].string == "root")

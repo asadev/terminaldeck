@@ -65,6 +65,25 @@ public actor BackendCodeBackupActions {
     private var lastAutomatic: [String: Date] = [:]
     private var quietAnswers: [String: (quiet: Bool, at: Date)] = [:]
     private var loop: Task<Void, Never>?
+    private var cloudLook: (id: UUID, run: @Sendable () async -> Void)?
+
+    public func bindCloudCode(id: UUID, look: @escaping @Sendable () async -> Void) { cloudLook = (id, look) }
+    public func unbindCloudCode(id: UUID) { if cloudLook?.id == id { cloudLook = nil } }
+
+    /// Account recovery shares the Code owner's per-project writer lock with Get/Take
+    /// code. It never replaces an existing repository or pushes to a provider.
+    public func recoverCloudCode(projectID: String, folder: String, package: URL, scratch: URL,
+        current: @escaping @Sendable () throws -> Void) async throws -> [String] {
+        guard !busy.contains(projectID), let project = try await projects.arrivalB2RegisteredProjects().first(where: { $0.id == projectID }),
+          project.folders.contains(folder), !Self.atOrAboveProtected(folder, bounds: bounds()) else { throw CloudFailure.versionChanged }
+        busy.insert(projectID)
+        defer { busy.remove(projectID) }
+        let result = try await BackendCodeBackupTakeCode.recoverSealed(package: package, folder: URL(fileURLWithPath: folder), scratch: scratch, current: current)
+        ledger.setKept(projectID, result)
+        notes[projectID] = result.isEmpty ? "Code is here" : "Code is here · kept your differing files"
+        await projects.forget(projectID)
+        return result
+    }
 
     public init(projects: BackendCodeBackupProjects, ledger: BackendCodeBackupLedger, account: any BackendCodeBackupAccount,
                 git: any BackendCodeBackupGitRunning, host: String = "github.com", mac: String? = nil, macTitle: String? = nil,
@@ -515,6 +534,7 @@ public actor BackendCodeBackupActions {
     /// One automatic look at every project set (or defaulted) to Automatic.
     public func look() async {
         guard network() else { return }
+        await cloudLook?.run()
         guard let login = await account.login() else { return }
         let repositories = await account.repositories()
         for project in await projects.list() where !busy.contains(project.id) && ledger.getting(project.id) == nil {

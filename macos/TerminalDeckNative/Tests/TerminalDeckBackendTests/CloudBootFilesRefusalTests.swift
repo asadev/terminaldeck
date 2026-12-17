@@ -29,14 +29,13 @@ struct CloudBootFilesRefusalTests {
             (project + ".claude/skills/../../../outside.md", "plain path"), (project + "../outside.md", "plain path"),
             (project + "/etc/passwd", "plain path"), (project + ".claude/skills/x/..", "plain path"),
             // Settings, hooks, MCP and sign-in files.
-            (project + ".claude/settings.json", "not a boot file"), (project + ".claude/settings.local.json", "not a boot file"),
-            (project + ".mcp.json", "not a boot file"), (project + ".claude/skills/review/settings.json", "never travel"),
-            (project + ".claude/skills/review/hooks/pre.md", "never travel"), (project + ".claude/agents/hooks.json", "never travel"),
-            (project + ".claude/skills/review/mcp.json", "never travel"), (project + ".claude/skills/review/auth.json", "never travel"),
+            (project + ".claude/settings.local.json", "never"),
+            (project + ".mcp.json", "not a boot file"), (project + ".claude/agents/hooks.json", "never travel"),
+            (project + ".claude/skills/review/auth.json", "never travel"),
             (project + ".claude/skills/review/.env", "hidden"),
             // A provider's own memory, chats, settings and sign-in.
             (home + "projects/-Users-x-app/memory/MEMORY.md", "not a boot file"), (home + "projects/-Users-x-app/chat.jsonl", "not a boot file"),
-            (home + ".credentials.json", "not a boot file"), (home + "settings.json", "not a boot file"),
+            (home + ".credentials.json", "not a boot file"),
             // Not a key of this row at all.
             ("file/idle/idle", "not a boot file"), ("file/project/NOT-A-TOKEN/CLAUDE.md", "not a boot file"), ("notes/x.md", "not a boot file"),
             ("file/home/project/" + BackendCloudBrainFilesNames.token("x") + "/CLAUDE.md", "not a boot file")
@@ -60,25 +59,32 @@ struct CloudBootFilesRefusalTests {
         let b = try await synced(f)
         let project = F.prefix(project: "p")
         let good = try F.forged(key: project + ".claude/commands/ok.md", text: "fine\n", device: f.deviceA)
-        let bad = try F.forged(key: project + ".claude/settings.json", text: "{}", device: f.deviceA)
-        let refusal = await F.refusal(b, [good, bad])
+        let setup = try F.forged(key: project + ".claude/settings.json", text: "{}", device: f.deviceA)
+        let bad = try F.forged(key: project + ".claude/settings.local.json", text: "{}", device: f.deviceA)
+        let refusal = await F.refusal(b, [good, setup, bad])
         #expect(refusal?.operationIds == [bad.opId])
-        // Applied alone (as the sync core does after parking the bad one), the good record is written.
-        try await F.apply(b, [good], device: f.deviceA)
+        // After parking the local-only record, the command and shared setup both travel.
+        try await F.apply(b, [good, setup], device: f.deviceA)
         #expect(f.text("b/app/.claude/commands/ok.md") == "fine\n")
+        let waitingSetup = try #require(try await b.items().first { $0.relative == ".claude/settings.json" })
+        #expect(waitingSetup.kind == .needsAccept && waitingSetup.canAccept)
         #expect(!f.exists("b/app/.claude/settings.json"))
+        let acceptedSetup = try await b.accept([waitingSetup.id])
+        #expect(acceptedSetup == [waitingSetup.id])
+        #expect(f.text("b/app/.claude/settings.json") == "{}")
+        #expect(!f.exists("b/app/.claude/settings.local.json"))
     }
 
-    @Test func anOverSizeOrBinaryRecordAndARecordOfAnotherRowAreRefused() async throws {
+    @Test func largeAssetsUsePartsButBinaryInstructionsAndAnotherRowAreRefused() async throws {
         let f = try F(); defer { f.close() }
         let b = try await synced(f)
         let folder = f.listing("b/app"), project = F.prefix(project: "p")
         // The record says the file is larger than the cap (its first part is all one record carries).
         let big = try F.forged(key: project + ".claude/skills/review/big.md", data: Data(repeating: 0x61, count: CloudBrainFilesFormat.partBytes),
-                               declaredBytes: CloudBootFilesFormat.maximumFileBytes + 1, device: f.deviceA)
+                               declaredBytes: 1_048_577, device: f.deviceA)
         let bigRefusal = await F.refusal(b, [big])
-        #expect(bigRefusal?.reason.contains("1 MB") == true)
-        let binary = try F.forged(key: project + ".claude/skills/review/blob.md", data: Data([0x41, 0x00, 0x42]), device: f.deviceA)
+        #expect(bigRefusal == nil)
+        let binary = try F.forged(key: project + "CLAUDE.md", data: Data([0x41, 0x00, 0x42]), device: f.deviceA)
         let binaryRefusal = await F.refusal(b, [binary])
         #expect(binaryRefusal?.reason.contains("not a text") == true)
         let foreign = try F.forged(key: project + "CLAUDE.md", data: Data("x\n".utf8), domain: "brain/files/i08", device: f.deviceA)

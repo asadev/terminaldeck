@@ -126,17 +126,18 @@ struct BackendCloudBrainFilesWalk: Sendable {
         guard let e = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in
             problems.unreadable += 1; return true
         }) else { walk.blocked = ["This folder could not be read."]; walk.reliable = false; return walk }
-        let base = root.path
-        let resolvedRoot = root.resolvingSymlinksInPath().path
+        let base = ArrivalNativeSystemPath.path(root.path)
+        let resolvedRoot = ArrivalNativeSystemPath.path(root.resolvingSymlinksInPath().path)
         var links = 0, binary = 0
         for case let url as URL in e {
-            guard url.path.hasPrefix(base + "/") else { problems.unreadable += 1; continue }
-            let relative = String(url.path.dropFirst(base.count + 1))
+            let local = ArrivalNativeSystemPath.path(url.path)
+            guard local.hasPrefix(base + "/") else { problems.unreadable += 1; continue }
+            let relative = String(local.dropFirst(base.count + 1))
             guard let info = try? url.resourceValues(forKeys: Set(keys)) else { problems.unreadable += 1; continue }
             if info.isSymbolicLink == true {
                 // The enumerator never descends a link. A link back inside this root is an alias of content that is walked anyway.
                 if source.included(relative) || source.mayContain(directory: relative) {
-                    let target = url.resolvingSymlinksInPath().path
+                    let target = ArrivalNativeSystemPath.path(url.resolvingSymlinksInPath().path)
                     if !target.hasPrefix(resolvedRoot + "/") { links += 1 }
                 }
                 continue

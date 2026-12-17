@@ -7,7 +7,7 @@ public struct BackendCloudSecretsVoiceValue: Codable, Equatable, Sendable {
     public let key: String
     public init(provider: String, endpoint: String, key: String) { self.provider = provider; self.endpoint = endpoint; self.key = key }
 }
-public actor BackendCloudSecretsVoiceStore: CloudSecretsLogicalStore {
+public actor BackendCloudSecretsVoiceStore: CloudSecretsLogicalStore, BackendArrivalB3ReplacingSecret {
     public nonisolated let sourceId: String
     public nonisolated let inventoryRow = "I13"
     public nonisolated let domain = CloudSecretsDomain.app
@@ -26,6 +26,10 @@ public actor BackendCloudSecretsVoiceStore: CloudSecretsLogicalStore {
     }
     public func validate(_ record: CloudSecretRecord) async throws { _ = try value(record) }
     public func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus { try await owner.cloudMergeKey(value(record)) }
+    public func arrivalReplace(_ record: CloudSecretRecord, expecting: CloudSecretRecord?) async throws -> CloudApplyStatus {
+        let old = try expecting.map { try value($0) }
+        return try await owner.arrivalReplaceKey(value(record), expecting: old)
+    }
     public func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {
         let local = try await owner.cloudSavedKey()
         return outcome == .keptBoth ? local != nil : local == (try value(record))

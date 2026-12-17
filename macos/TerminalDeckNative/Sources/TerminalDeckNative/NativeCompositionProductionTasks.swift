@@ -363,7 +363,9 @@ extension NativeCompositionProduction {
             let (tool, args) = try await joins.nativeTool(native)
             let readingGoals = tool == "tasks.goals" && ["list", "get"].contains(args["do"].string ?? "list") || tool == "tasks.progress"
             if let self, await self.allowsINT2PhoneTasks(caller, mutation: !readingGoals) { return }
-            guard caller.kind == .local else { throw NativeRPCError(code: "not-granted", message: "This task operation belongs to Hoot.") }
+            guard caller.reachesLikeHoot, caller.kind != .key || caller.tasks else {
+                throw NativeRPCError(code: "not-granted", message: "This task operation belongs to Hoot.")
+            }
         }, visible: { [authority, store, weak self] native, task in
             let caller = try await authority.resolve(native).caller
             if caller.kind == .local { return true }
@@ -372,8 +374,8 @@ extension NativeCompositionProduction {
                 return await self.allowsINT2PhoneTasks(caller, mutation: false, project: task.project)
             }
             if caller.kind == .key {
-                guard caller.tasks, task.isLocal || task.value["keyId"].string == caller.keyID else { return false }
-                return caller.folders == nil || caller.folders!.contains { BackendCompositionAuthority.within(task.project, $0) }
+                guard caller.tasks, caller.folders == nil || BackendTAGProjectGrant.permits(task.project, caller: caller, openProjects: [], allowedFolders: []) else { return false }
+                return caller.standsInForHoot || task.isLocal || task.value["keyId"].string == caller.keyID
             }
             // L4-AGENTS: the session filling a lead seat sees the seat's tasks and the parts it handed on.
             if caller.kind == .session, let seat = await BackendAGTLeadSeats.shared?.address(ofSession: caller.sessionID) {
@@ -437,7 +439,13 @@ extension NativeCompositionProduction {
                 if caller.kind == .session, let seat = await BackendAGTLeadSeats.shared?.address(ofSession: caller.sessionID) { return "taskagent:" + seat }
                 return caller.kind == .local ? "hoot" : BackendTaskActor.appActor(caller.keyName ?? "AI app")
             },
-            crmKeyID: { [authority] native in guard let key = try await authority.resolve(native).caller.keyID else { throw NativeRPCError(code: "not-granted", message: "This caller is not a CRM key.") }; return key },
+            crmKeyID: { [authority] native in
+                let caller = try await authority.resolve(native).caller
+                guard caller.kind == .key, caller.tasks, let key = caller.keyID else {
+                    throw NativeRPCError(code: "not-granted", message: "This caller has no integration task grant.")
+                }
+                return key
+            },
             callerProject: { [sessions, state, store] native in BackendTaskProjectScope.callerProject(sessionID: native.sessionID, taskProject: native.sessionID.isEmpty ? nil : try await store.bySession(native.sessionID)?.project, sessionFolder: sessions.manager.list().first { $0.id == native.sessionID }?.cwd, openProjects: state.listProjects().compactMap { $0["path"].string }) },
             callerKeyID: { [authority] native in try await authority.resolve(native).caller.keyID },
             inheritedPermissionMode: { [root] in
@@ -464,7 +472,8 @@ extension NativeCompositionProduction {
                 let caller = try await authority.resolve(native).caller
                 if ["tasks.get", "tasks.delegate"].contains(tool), let self,
                    await self.allowsINT2PhoneTasks(caller, mutation: tool != "tasks.get") { return }
-                if caller.kind == .local || ["tasks.delegate", "tasks.get"].contains(tool) && caller.kind == .key && caller.tasks { return }
+                if caller.kind == .local { return }
+                if caller.kind == .key, caller.tasks, caller.standsInForHoot || ["tasks.delegate", "tasks.get"].contains(tool) { return }
                 if caller.kind == .session, let session = caller.sessionID, let worker = try await store.bySession(session), worker.assigneeKind == "agent" { return }
                 if caller.kind == .session, await BackendAGTLeadSeats.shared?.address(ofSession: caller.sessionID) != nil { return }   // L4-AGENTS: a lead seat's session
                 throw NativeRPCError(code: "not-granted", message: "This task operation needs Hoot or its assigned task agent.")
@@ -485,7 +494,7 @@ extension NativeCompositionProduction {
                 // Asad, 12 Oct: Hoot has full control except its own settings, so it may widen any agent; a project's lead
                 // may widen its own project's agents (the agent scope keeps it there). Keys keep their own rules; others narrow.
                 let caller = try await authority.resolve(native).caller
-                if caller.kind == .local { return true }
+                if caller.reachesLikeHoot { return true }
                 guard caller.kind == .session else { return false }
                 if let address = await BackendAGTLeadSeats.shared?.address(ofSession: caller.sessionID), BackendAGTLeadSeats.projectID(address) != nil { return true }
                 if let session = caller.sessionID, let worker = try await store.bySession(session) {
@@ -562,6 +571,7 @@ extension NativeCompositionProduction {
         let routineReports = routines21Reports(config: config, specs: specs)
         routineOptions.agentRun = routines21AgentRun(local: local, store: store, changes: changes, reports: routineReports)
         routineOptions.reports = routineReports
+        routineOptions.arrivalTasks = BackendRoutinesArrivalTaskOwner(engine: engine, store: store, changes: changes)
         let routines = await BackendRoutinesService.create(options: routineOptions)
         // Lifecycle facts come from the one accepted fanout (BackendCompositionEvents publishes
         // session:created / session:status); exits come from the coordinator's ordered observer.

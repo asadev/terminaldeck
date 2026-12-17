@@ -81,6 +81,21 @@ final class BackendMemoryTests: XCTestCase {
         XCTAssertEqual(BackendMemoryTextIndex.tokens("Grüße, 東京 2026!"), ["grüße", "東京", "2026"])
         XCTAssertTrue(BackendMemoryTextIndex.snippet(String(repeating: "x ", count: 80) + "needle " + String(repeating: "y ", count: 80), words: ["needle"]).hasPrefix("…"))
     }
+    /// 15 Dec (memory_search timed out): a long note is split into words in time that grows with its length, not its
+    /// length squared. Two 256 KB session notes held the memory worker for about 25 minutes and every search waited.
+    func testALongNoteIsIndexedQuicklyWithTheSameWords() {
+        let line = "Relay Café step 42 · Décker said “ship it” — 東京 ok\n"
+        let words = ["relay", "café", "step", "42", "décker", "said", "ship", "it", "東京", "ok"]
+        XCTAssertEqual(BackendMemoryTextIndex.tokens(line), words)
+        let long = String(repeating: line, count: 1_200)   // about 77 KB: before the fix about 23 s per split in a debug build
+        var index = BackendMemoryTextIndex()
+        let started = Date()
+        let tokens = BackendMemoryTextIndex.tokens(long)
+        index.put(id: "long", title: "Overnight session", body: long)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3)
+        XCTAssertEqual(tokens, Array(Array(repeating: words, count: 1_200).joined()))
+        XCTAssertEqual(index.search("décker").map(\.id), ["long"])
+    }
     func testDiscoveryGroupsSharedStoresAndConfirmsProjects() async throws {
         let root = try temp(); defer { try? FileManager.default.removeItem(atPath: root) }; let (env, memory) = try fixture(root)
         let found = BackendMemorySpaces.discover(env.input), alpha = try XCTUnwrap(found.first { $0.space.kind == .claudeProject })

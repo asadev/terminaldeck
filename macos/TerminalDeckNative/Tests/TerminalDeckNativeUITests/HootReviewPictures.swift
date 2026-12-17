@@ -140,6 +140,24 @@ import TerminalDeckBackend
     }
 
     /// Items 18, 19: Hoot's lists are the New session page's lists (every account, API keys included; every model by name).
+    func testSyncedPictureMarkerCannotReuseAWarmedLocalThumbnail() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let captures = root.appendingPathComponent("browser-screenshots")
+        try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true)
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"))
+        let path = captures.appendingPathComponent("picture.png")
+        try png.write(to: path)
+        XCTAssertNotNil(HootSavedPicture.thumbnail(path: path.path, localCapture: true, dataRoot: root))
+        XCTAssertNil(HootSavedPicture.thumbnail(path: path.path, localCapture: false, dataRoot: root))
+        let unrelated = root.appendingPathComponent("picture.png")
+        try png.write(to: unrelated)
+        XCTAssertNil(HootSavedPicture.thumbnail(path: unrelated.path, localCapture: true, dataRoot: root))
+        try FileManager.default.removeItem(at: path)
+        try FileManager.default.createSymbolicLink(at: path, withDestinationURL: unrelated)
+        XCTAssertNil(HootSavedPicture.thumbnail(path: path.path, localCapture: true, dataRoot: root))
+    }
+
     func testHootUsesTheNewSessionPagesLists() {
         let lists = HootSharedLists(fixture: Self.lists)
         XCTAssertEqual(lists.ais.map(\.id), ["claude", "codex"])

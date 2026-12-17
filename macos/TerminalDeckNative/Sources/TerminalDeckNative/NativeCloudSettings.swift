@@ -89,16 +89,18 @@ struct NativeCloudSettings: View {
     let model: NativeCloudAccount
     let secrets: NativeCloudSecrets
     let parts: NativeCloudFeatureParts
+    let arrival: NativeArrivalStore
     /// Pictures: the details under the top row drawn open or folded (nil = as the state says).
     var fixtureDetailsOpen: Bool? = nil
     @Environment(\.deckSettingsOpen) private var openSettings
     /// His own press on the row's words; nil = as the state says (`NativeCloudCalm.startsOpen`).
     @State private var detailsOpen: Bool?
     init(model: NativeCloudAccount = .shared, secrets: NativeCloudSecrets = .shared, parts: NativeCloudFeatureParts = .shared,
-         fixtureDetailsOpen: Bool? = nil) {
+         fixtureDetailsOpen: Bool? = nil, arrival: NativeArrivalStore = .shared) {
         self.model = model
         self.secrets = secrets
         self.parts = parts
+        self.arrival = arrival
         self.fixtureDetailsOpen = fixtureDetailsOpen
     }
     /// Review B-M4: the switch says both directions, like the question it changes.
@@ -165,6 +167,7 @@ struct NativeCloudSettings: View {
     /// waits is ONE row at the top in plain words with its details folded under it; when nothing waits, nothing more.
     var body: some View {
         DeckSettingsScaffold(title: "Cloud") {
+            NativeArrivalView(store: arrival)
             let overview = NativeCloudOverview.current(model: model, secrets: secrets, parts: parts)
             // Owner, 15 Nov: the Cloud line and its Sync now left the side panel and live here, at the top. While Cloud
             // is paused here the one button is Resume (pausing stays with the cloud.sync tool and "Use Cloud on this Mac").
@@ -176,7 +179,8 @@ struct NativeCloudSettings: View {
                 let devices = NativeCloudOverviewSection.devicesNeedALook(overview)
                 let passwordLines = NativeCloudCalm.passwordLines(secrets.shown)
                 let summary = NativeCloudCalm.hasSummary(overview, changes: parts.changes.count)
-                let hasDetails = summary || !passwordLines.isEmpty
+                let placement = NativeCloudOverview.placement(model: model)
+                let hasDetails = summary || !passwordLines.isEmpty || placement != nil
                 let open = fixtureDetailsOpen ?? detailsOpen ?? NativeCloudCalm.startsOpen(overview)
                 DeckSettingsGroup {
                     NativeCloudSettingsStatusRow(line: Self.statusLine(line, devices: devices),
@@ -206,6 +210,7 @@ struct NativeCloudSettings: View {
                                 Text(text).font(DeckTokens.Typography.callout).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
+                            if let placement { NativeCloudPlacementDetails(rows: placement) }
                             if let overview, summary {
                                 NativeCloudOverviewSection(overview: overview, model: model, secrets: secrets, parts: parts, compact: true,
                                                            hiding: [NativeCloudCalm.passwordsGapsID])

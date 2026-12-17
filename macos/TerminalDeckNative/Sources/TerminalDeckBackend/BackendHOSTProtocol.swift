@@ -83,9 +83,11 @@ public enum BackendHOSTProtocol {
         public var hostedTask: Bool? = nil
         public var rememberTab: Bool
         public var isAppComposed: Bool
+        public var fromWindow: Bool? = nil
         public init(_ context: BackendLaunchContext) {
             deviceBoundary = context.deviceBoundary; appFenceID = context.appFenceID
             rememberTab = context.rememberTab; isAppComposed = context.isAppComposed
+            fromWindow = context.fromWindow ? true : nil
         }
     }
 

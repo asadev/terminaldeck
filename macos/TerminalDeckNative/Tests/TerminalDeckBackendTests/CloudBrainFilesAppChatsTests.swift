@@ -21,7 +21,7 @@ struct CloudBrainFilesAppChatsTests {
         let a = try BackendCloudBrainAppChats.adapter(dataRoot: f.url("a/data"), hootRoot: f.url("a/hoot"), deviceId: f.deviceA, stateRoot: f.url("a/state"))
         let b = try BackendCloudBrainAppChats.adapter(dataRoot: f.url("b/data"), hootRoot: f.url("b/hoot"), deviceId: f.deviceB, stateRoot: f.url("b/state"))
         let inventory = try await a.sourceInventory()
-        #expect(inventory.map { $0.items } == [4, 1, 1, 1, 1, 0])
+        #expect(inventory.map { $0.items } == [4, 1, 1, 1, 1, 0, 0, 0, 0])
         // Conversation links are not built: the row stays visibly incomplete instead of reporting a silent zero.
         #expect(inventory.last.map { !$0.complete && !$0.blockedReasons.isEmpty } == true)
         let snapshot = try await F.snapshot(a)

@@ -7,6 +7,7 @@ public struct BackendRemoteHostWire: Sendable {
     /// Set by the listener after exact localhost Host and Origin validation, never by hello.
     public let localWebBootstrap: Bool
     public let send: @Sendable (String) async throws -> Void
+    var authorizedSend: (@Sendable (String, BackendMCPCancellation?) async throws -> Void)?
     public let close: @Sendable (Int, String) async -> Void
     /// The sealed channel's Noise channel binding (relay connections only; stream-anywhere binds the screen's direct
     /// connection to it). Nil on any connection without a sealed channel.
@@ -30,6 +31,7 @@ public struct BackendRemoteHostContext: Sendable {
     public let claimedCapabilities: Set<String>
     public let reach: BackendRemoteDeviceReach
     public var phoneAccess: BackendINT2PhoneAccessLevel? = nil
+    var phoneListGrant: BackendMCPCancellation? = nil
     /// The sealed channel's binding (relay connections only; see `BackendRemoteHostWire.channelBinding`).
     public var channelBinding: Data? = nil
     public var rpcContext: NativeRPCContext { .init(caller: .pairedDevice, ownerID: deviceID, capabilities: ["filesystem.read", "git.read", "state.read"]) }
@@ -139,10 +141,9 @@ public actor BackendRemoteHost {
     /// waited 157 ms behind `sims.list` and 349 ms behind `account.read`; a key waits the same way).
     public static let terminalLane: Set<String> = ["attach", "take", "detach", "input", "resize"]
     /// connect-fix (17 Nov: the chat model list took 2.2-3.7 s and held every request behind it up to 6.7 s): frames
-    /// answered on the side. Each still waits for the frame running alone when it arrives (so a setting written before
-    /// it is seen), but nothing waits for it: its answer carries its request's rid and the phone matches it by that,
-    /// and it changes nothing another frame could read.
-    public static let sideLane: Set<String> = ["chats.choices"]
+    /// answered on the side. Each waits for the frame running alone, then answers by request id. A cloud continuation
+    /// can take minutes and publishes its shared state through the move journal and the ordinary session list.
+    public static let sideLane: Set<String> = ["chats.choices", BackendPhoneCloudContinue.request]
     /// connect-fix (17 Nov: direct-link setup waited up to 6 s behind other requests): the link's own signalling runs
     /// in a lane of its own, in order among itself (an answer before its candidates), never behind another frame. It
     /// touches only the link's state, which no other frame reads, and it never answers the phone with a reply.
@@ -281,7 +282,7 @@ public actor BackendRemoteHost {
         /// PHONE2: when this connection last typed into each session (host clock, ms).
         var lastInput: [String: Double] = [:]
         /// #192: when each attached session's output was last cleared for this connection (host clock, ms).
-        var outputChecked: [String: Double] = [:]
+        var outputChecked: [String: (at: Double, grant: BackendMCPCancellation)] = [:]
         /// 27 Oct: the size this connection asked for each attached session (attach and resize), when it asked
         /// (`claimOrder`, for "the latest ask"), and the last `size` frame it was sent per session.
         var viewSizes: [String: BackendTerminalSize] = [:]
@@ -386,6 +387,18 @@ public actor BackendRemoteHost {
         }
         return current
     }
+    public func phoneContinuationList(_ sessionID: String, for previous: BackendRemoteHostContext) async throws -> BackendRemoteServerMessage {
+        let current = try await refreshedContext(previous)
+        guard current.kind == .mine, current.phoneAccess == .full else {
+            throw NativeRPCError(code: "unauthorized", message: "Continuing a saved conversation needs your own device with Full control.")
+        }
+        let rows = try await sessions(current)
+        guard rows.contains(where: { $0["id"].string == sessionID && $0["status"].string != "exited" }) else {
+            throw NativeRPCError(code: "unavailable", message: "The continued session couldn’t be opened from this phone.")
+        }
+        return try .init(.sessions, fields: Self.withMachine([.init("sessions", .array(rows))]))
+    }
+
     public func panelSessionIDs(_ previous: BackendRemoteHostContext) async throws -> Set<String> {
         let current = try await refreshedContext(previous)
         try await trust.requirePhoneAccess(current.deviceID, message: "list")
@@ -519,7 +532,7 @@ public actor BackendRemoteHost {
     public func remoteServeFoldersChanged(_ id: String) async {
         for connection in live.keys.filter({ live[$0]?.device?.id == id }) {
             guard let context = try? await context(connection) else { continue }
-            try? await send(connection, .init(.folders, fields: [.init("folders", .array(context.reach.folders.map(NativeRPCValue.string)))]))
+            try? await sendFolders(connection, context: context)
         }
         await refreshGrants()
     }
@@ -533,12 +546,22 @@ public actor BackendRemoteHost {
                 await disconnect(id, code: 1012, reason: "This phone's access changed.")
                 continue
             }
+            let access = await trust.phoneAccess(deviceID)
+            if access?.permits("attach") != true { await detachTerminalSessions(id) }
             try? await sendPhoneAccess(id, deviceID: deviceID)
-            guard await trust.phoneAccess(deviceID) == nil else { continue }
-            live[id]?.attached.removeAll(); live[id]?.attachmentBoundaries.removeAll()
-            live[id]?.pendingAttachmentEvents.removeAll()
         }
         announce()
+    }
+    private func detachTerminalSessions(_ id: UUID) async {
+        guard let row = live[id], !row.attached.isEmpty else { return }
+        live[id]?.attached.removeAll()
+        live[id]?.attachmentBoundaries.removeAll()
+        live[id]?.pendingAttachmentEvents.removeAll()
+        live[id]?.outputChecked.removeAll()
+        signalPTYWaiters()
+        for session in row.attached {
+            try? await send(id, .init(.detached, fields: [.init("id", .string(session))]))
+        }
     }
     private func sendPhoneAccess(_ id: UUID, deviceID: String) async throws {
         guard live[id]?.capabilities.contains("device.access") == true else { return }
@@ -648,28 +671,48 @@ public actor BackendRemoteHost {
         let session: String
         switch event { case .data(let id, _), .exit(let id, _), .status(let id, _), .removed(let id, _): session = id }
         guard live[connectionID]?.attached.contains(session) == true else { return }
+        if case .removed = event {
+            live[connectionID]?.attached.remove(session); live[connectionID]?.attachmentBoundaries[session] = nil
+            live[connectionID]?.pendingAttachmentEvents[session] = nil; signalPTYWaiters()
+            if let device = live[connectionID]?.device?.id {
+                let (access, grant) = await trust.phoneListAccess(device)
+                if access?.permits("attach") == true, let grant {
+                    try? await send(connectionID, .init(.detached, fields: [.init("id", .string(session))]), grant: grant)
+                }
+            }
+            return
+        }
+        guard let grant = try? await outputGrant(session, connectionID: connectionID, recheck: !event.isOutput) else {
+            let detached = live[connectionID]?.attached.remove(session) != nil
+            live[connectionID]?.attachmentBoundaries[session] = nil
+            live[connectionID]?.pendingAttachmentEvents[session] = nil
+            signalPTYWaiters()
+            if detached { try? await send(connectionID, .init(.detached, fields: [.init("id", .string(session))])) }
+            return
+        }
         do {
-            if case .removed = event {
-                live[connectionID]?.attached.remove(session); live[connectionID]?.attachmentBoundaries[session] = nil
-                try await send(connectionID, .init(.detached, fields: [.init("id", .string(session))])); return
-            }
-            guard try await outputAllowed(session, connectionID: connectionID, recheck: !event.isOutput) else {
-                live[connectionID]?.attached.remove(session); live[connectionID]?.attachmentBoundaries[session] = nil; return
-            }
             switch event {
-            case .data(_, let text): for chunk in BackendRemoteProtocol.chunkOutput(text) { try await send(connectionID, .init(.output, fields: [.init("id", .string(session)), .init("data", .string(chunk))])) }
-            case .status(_, let value): try await send(connectionID, .init(.status, fields: statusFields(session, value)))
+            case .data(_, let text):
+                for chunk in BackendRemoteProtocol.chunkOutput(text) {
+                    try await send(connectionID, .init(.output, fields: [.init("id", .string(session)), .init("data", .string(chunk))]), grant: grant)
+                }
+            case .status(_, let value):
+                try await send(connectionID, .init(.status, fields: statusFields(session, value)), grant: grant)
             case .exit(_, let code):
-                try await send(connectionID, .init(.exit, fields: [.init("id", .string(session)), .init("exitCode", .number(Double(code)))]))
+                try await send(connectionID, .init(.exit, fields: [.init("id", .string(session)), .init("exitCode", .number(Double(code)))]), grant: grant)
                 live[connectionID]?.attached.remove(session); live[connectionID]?.attachmentBoundaries[session] = nil
             case .removed: break
             }
-        } catch { await disconnect(connectionID, code: 1011, reason: "Session output could not be delivered.") }
+        } catch where grant.isCancelled { return }
+        catch { await disconnect(connectionID, code: 1011, reason: "Session output could not be delivered.") }
     }
     /// The session as it is now, then its live output: `attached`, who has its size (`size`), its screen as history
     /// (flagged `replay`), its `status`. For an attach, and again for a device that takes the session back (`take`):
     /// a device's terminal starts clean from `attached` each time.
-    private func deliverSession(_ id: UUID, _ sessionID: String, from ptySource: any BackendRemoteServePTYSource) async throws {
+    func deliverSession(_ id: UUID, _ sessionID: String, from ptySource: any BackendRemoteServePTYSource) async throws {
+        guard let grant = try await outputGrant(sessionID, connectionID: id, recheck: true) else {
+            throw NativeRPCError(code: "unauthorized", message: "This device’s current access does not permit terminal output.")
+        }
         // No await from the owner-queue snapshot to installing this peer's
         // watermark. Earlier queued events are excluded from its replay.
         let snapAt = clock()
@@ -683,16 +726,16 @@ public actor BackendRemoteHost {
         live[id]?.attachmentBoundaries[sessionID] = .init(sequence: snapshot.sequence, ready: false)
         live[id]?.pendingAttachmentEvents[sessionID] = []
         do {
-            try await send(id, .init(.attached, fields: [.init("id", .string(sessionID))]))
+            try await send(id, .init(.attached, fields: [.init("id", .string(sessionID))]), grant: grant)
             // Before the snapshot: who has the size (a phone that shows pictures sizes its picture first).
-            try await sendSize(id, sessionID)
+            try await sendSize(id, sessionID, grant: grant)
             // Flagged as history (27 Oct): the phone's first unflagged frame, or the `status` below, ends its hold.
             let packAt = clock()
             let frames = try Self.historyFrames(sessionID, snapshot.replay, deflate: deflate)
             let packMs = Int(clock() - packAt), sendAt = clock()
-            for frame in frames { try await send(id, frame) }
+            for frame in frames { try await send(id, frame, grant: grant) }
             let current = accepted[sessionID] ?? snapshot.status
-            try await send(id, .init(.status, fields: statusFields(sessionID, current)))
+            try await send(id, .init(.status, fields: statusFields(sessionID, current)), grant: grant)
             // Timings only (13 Nov, phone speed): never the screen's text. `KB` raw, then what went on the wire.
             let wire = frames.reduce(0) { $0 + ($1.value["z"].string ?? $1.value["data"].string ?? "").utf8.count }
             BackendRemoteRelayClient.note("open: snapshot \(sessionID.prefix(8)) \(snapshot.replay.utf8.count / 1024) KB, \(wire / 1024) KB sent\(deflate ? " (z)" : "") in \(frames.count) frames; read \(readMs) ms, pack \(packMs) ms, send \(Int(clock() - sendAt)) ms (link \(live[id]?.link.path.hasMoved == true ? "moved" : "not moved"))")
@@ -742,9 +785,9 @@ public actor BackendRemoteHost {
         let id = UUID()
         // Every message to this device goes through one ordered writer into its path: the relay until the link's
         // `link.moved`, the link after it (stream step 2).
-        let path = BackendRemoteLinkPath(relay: wire.send)
+        let path = BackendRemoteLinkPath(relay: wire.send, authorizedRelay: wire.authorizedSend)
         live[id] = Connection(wire: wire, link: BackendRemoteLinkState(path: path),
-                              writer: BackendRemoteServeWireWriter(write: { text in try await path.write(text) }), connectedAt: clock())
+                              writer: BackendRemoteServeWireWriter(authorizedWrite: { text, grant in try await path.write(text, grant: grant) }), connectedAt: clock())
         path.onResync { [weak self] session in Task { await self?.resyncSession(id, session) } }
         path.onListsLost { [weak self] in Task { await self?.forgetPushedLists(id) } }
         live[id]?.timer = Task { [weak self] in
@@ -1095,7 +1138,14 @@ public actor BackendRemoteHost {
             if message.type == "panel.read", message["panel"].string == "agents" { noteAgentRead(id, message) }
             // `chats.new` (14 Nov): a first message it holds begins only after its answers went out.
             defer { if message.type == "chats.new" { startDeliveries(id) } }
-            for answer in try await feature.handle(message, context) { try await send(id, answer) }
+            let grant: BackendMCPCancellation?
+            if message.type == BackendPhoneCloudContinue.request {
+                guard let current = await trust.phoneContinuationGrant(context.deviceID) else {
+                    throw NativeRPCError(code: "unauthorized", message: "Continuing a saved conversation needs your own device with Full control.")
+                }
+                grant = current
+            } else { grant = nil }
+            for answer in try await feature.handle(message, context) { try await send(id, answer, grant: grant) }
         }
     }
     private func hello(_ id: UUID, _ message: BackendRemoteClientMessage) async throws {
@@ -1197,10 +1247,12 @@ public actor BackendRemoteHost {
         live[id]?.timer?.cancel(); live[id]?.timer = nil
         guard let context = try await context(id) else { return }
         var fields: [NativeRPCValue.Field] = [.init("protocol", .number(1)), .init("deviceId", .string(device.id)), .init("deviceName", .string(device.name)),
-            .init("token", .null), .init("sessions", .array(context.phoneAccess == nil || context.phoneAccess == .hoot ? [] : try await sessions(context))), .init("capabilities", .array(capabilities(context).map(NativeRPCValue.string))),
+            .init("token", .null), .init("sessions", .array(context.phoneListGrant == nil ? [] : try await sessions(context))), .init("capabilities", .array(capabilities(context).map(NativeRPCValue.string))),
             .init("hostPlatform", .string("darwin")), .init("hostName", .string(self.name)), .init("appVersion", .string(appVersion)), .init("hostKind", .string("desktop"))]
         fields = Self.withMachine(fields)
-        if serveLease?.suppliers.create != nil || serveLease == nil && operations.create != nil { fields.append(.init("folders", .array(context.reach.folders.map(NativeRPCValue.string)))) }
+        if context.phoneListGrant != nil, serveLease?.suppliers.create != nil || serveLease == nil && operations.create != nil {
+            fields.append(.init("folders", .array(context.reach.folders.map(NativeRPCValue.string))))
+        }
         if let link = await Self.hootWelcomeLink(context, served: features["hoot.hello"] != nil, trust: trust) { fields.append(.init("hoot", link)) } // PHONE2
         // Phones claiming link-only get dc2 welcome terms so TURN can keep control on the relay socket. Web clients
         // keep link-only terms; without a link the welcome still lists link.only so the client knows this Mac is new.
@@ -1226,7 +1278,13 @@ public actor BackendRemoteHost {
         } else if phoneOrWeb {
             row.link.path.set(.noLink)
         }
-        try await send(id, .init(.welcome, fields: fields)); announce()
+        do { try await send(id, .init(.welcome, fields: fields), grant: context.phoneListGrant) }
+        catch where context.phoneListGrant?.isCancelled == true {}
+        if context.phoneListGrant?.isCancelled == true {
+            await disconnect(id, code: 1012, reason: "This phone’s access changed.")
+            return
+        }
+        announce()
         // 13 Nov (phone speed): the next connection's resume ticket, to a phone that claimed it on a sealed connection.
         if row.wire.channelBinding != nil, let key = row.wire.peerPublicKey, live[id]?.capabilities.contains(BackendRemoteResume.capability) == true,
            let ticket = try? await trust.issueResume(deviceID: device.id, key: key) {
@@ -1308,6 +1366,7 @@ public actor BackendRemoteHost {
     private func context(_ id: UUID) async throws -> BackendRemoteHostContext? {
         guard let row = live[id], let device = row.device else { return nil }
         guard await trust.isApproved(device.id) else { await disconnect(id, code: 1008, reason: "This device is no longer approved."); return nil }
+        let (access, listGrant) = await trust.phoneListAccess(device.id)
         let sessionRows = sessionSource
         let hidden: @Sendable (String) -> Bool
         if let supplied = serveLease?.suppliers.isHidden { hidden = supplied }
@@ -1328,20 +1387,25 @@ public actor BackendRemoteHost {
         } else { effective = reach }
         return .init(connectionID: id, deviceID: device.id, kind: reach.kind, address: row.wire.address,
             peerPublicKey: row.wire.peerPublicKey, claimedCapabilities: row.capabilities, reach: effective,
-            phoneAccess: await trust.phoneAccess(device.id), channelBinding: row.wire.channelBinding)
+            phoneAccess: access, phoneListGrant: listGrant, channelBinding: row.wire.channelBinding)
     }
     /// #192: a session's output is checked once per connection, then again only after grants,
     /// folders, sessions or phone access change, or a few seconds on; never per output piece.
-    private func outputAllowed(_ session: String, connectionID: UUID, recheck: Bool) async throws -> Bool {
+    private func outputGrant(_ session: String, connectionID: UUID, recheck: Bool) async throws -> BackendMCPCancellation? {
         let now = clock(), epoch = outputCheckEpoch
-        if !recheck, let checked = live[connectionID]?.outputChecked[session], now - checked < Self.outputRecheckMS,
-           !(serveLease.map { $0.suppliers.isHidden(session) } ?? BackendRemoteServeSessionHidden.shared.contains(session)) { return true }
-        guard let context = try await context(connectionID), try await visible(session, context: context) else {
-            live[connectionID]?.outputChecked[session] = nil; return false
+        if !recheck, let checked = live[connectionID]?.outputChecked[session], !checked.grant.isCancelled,
+           now - checked.at < Self.outputRecheckMS,
+           !(serveLease.map { $0.suppliers.isHidden(session) } ?? BackendRemoteServeSessionHidden.shared.contains(session)) {
+            return checked.grant
+        }
+        guard let context = try await context(connectionID), context.phoneAccess?.permits("attach") == true,
+              let grant = context.phoneListGrant, !grant.isCancelled,
+              try await visible(session, context: context), !grant.isCancelled else {
+            live[connectionID]?.outputChecked[session] = nil; return nil
         }
         // A change that landed during the check is not overwritten by its older answer.
-        if epoch == outputCheckEpoch { live[connectionID]?.outputChecked[session] = now }
-        return true
+        if epoch == outputCheckEpoch { live[connectionID]?.outputChecked[session] = (now, grant) }
+        return grant
     }
     static let outputRecheckMS: Double = 5_000
     private func forgetOutputChecks(device: String? = nil) {
@@ -1498,24 +1562,7 @@ public actor BackendRemoteHost {
         }
         if case .exit(let session, _) = event { accepted[session] = nil }
         if case .removed(let session, _) = event { accepted[session] = nil }
-        for id in Array(live.keys) {
-            let session: String
-            switch event { case .data(let id, _), .exit(let id, _), .status(let id, _), .removed(let id, _): session = id }
-            guard live[id]?.attached.contains(session) == true else { continue }
-            if case .removed = event {
-                guard (try? await context(id)) != nil else { continue }
-                live[id]?.attached.remove(session); try? await send(id, .init(.detached, fields: [.init("id", .string(session))])); continue
-            }
-            guard (try? await outputAllowed(session, connectionID: id, recheck: !event.isOutput)) == true else { live[id]?.attached.remove(session); continue }
-            do {
-                switch event {
-                case .data(_, let text): for chunk in BackendRemoteProtocol.chunkOutput(text) { try await send(id, .init(.output, fields: [.init("id", .string(session)), .init("data", .string(chunk))])) }
-                case .status(_, let current): try await send(id, .init(.status, fields: statusFields(session, current)))
-                case .exit(_, let code): try await send(id, .init(.exit, fields: [.init("id", .string(session)), .init("exitCode", .number(Double(code)))]))
-                case .removed: break
-                }
-            } catch { await disconnect(id, code: 1011, reason: "Session output could not be delivered.") }
-        }
+        for id in Array(live.keys) { await deliverSessionEvent(event, connectionID: id) }
         if case .exit = event { try? await broadcastSessions() }
         if case .removed = event { try? await broadcastSessions() }
     }
@@ -1525,11 +1572,14 @@ public actor BackendRemoteHost {
         await linkRefreshLogins()
         for id in Array(live.keys) {
             guard let context = try? await context(id) else { continue }
+            if context.phoneAccess?.permits("attach") != true { await detachTerminalSessions(id) }
             for session in live[id]?.attached ?? [] where (try? await visible(session, context: context)) != true {
                 live[id]?.attached.remove(session); try? await send(id, .init(.detached, fields: [.init("id", .string(session))]))
             }
-            try? await sendSessions(id, context: context)
-            if serveLease?.suppliers.create != nil || serveLease == nil && operations.create != nil { try? await send(id, .init(.folders, fields: [.init("folders", .array(context.reach.folders.map(NativeRPCValue.string)))])) }
+            if context.phoneListGrant != nil {
+                try? await sendSessions(id, context: context)
+                if serveLease?.suppliers.create != nil || serveLease == nil && operations.create != nil { try? await sendFolders(id, context: context) }
+            }
         }
         announce()
     }
@@ -1676,10 +1726,30 @@ public actor BackendRemoteHost {
         return await pushRememberedReads(panel: "agents") { $0.agentReads.values.map { $0 } }
     }
 
-    private func broadcastSessions() async throws { agentsChanged(); for id in Array(live.keys) { if let context = try await context(id) { try await sendSessions(id, context: context) } } }
-    private func sendSessions(_ id: UUID, context: BackendRemoteHostContext) async throws { try await send(id, .init(.sessions, fields: Self.withMachine([.init("sessions", .array(try await sessions(context)))]))) }
-    private func send(_ id: UUID, _ message: BackendRemoteServerMessage) async throws {
+    private func broadcastSessions() async throws {
+        agentsChanged()
+        for id in Array(live.keys) {
+            guard let context = try await context(id), let grant = context.phoneListGrant else { continue }
+            if grant.isCancelled { continue }
+            do { try await sendSessions(id, context: context) }
+            catch where grant.isCancelled { continue }
+        }
+    }
+    private func sendSessions(_ id: UUID, context: BackendRemoteHostContext) async throws {
+        guard let grant = context.phoneListGrant, !grant.isCancelled else {
+            throw NativeRPCError(code: "unauthorized", message: "This device’s access does not permit session lists.")
+        }
+        try await send(id, .init(.sessions, fields: Self.withMachine([.init("sessions", .array(try await sessions(context)))])), grant: grant)
+    }
+    private func sendFolders(_ id: UUID, context: BackendRemoteHostContext) async throws {
+        guard let grant = context.phoneListGrant, !grant.isCancelled else { return }
+        try await send(id, .init(.folders, fields: [.init("folders", .array(context.reach.folders.map(NativeRPCValue.string)))]), grant: grant)
+    }
+    private func send(_ id: UUID, _ message: BackendRemoteServerMessage, grant: BackendMCPCancellation? = nil) async throws {
         guard let row = live[id] else { throw NativeRPCError(code: "unavailable", message: "The remote connection is closed.") }
+        if (message.kind == .sessions || message.kind == .folders), grant == nil {
+            throw NativeRPCError(code: "unauthorized", message: "This device’s access does not permit session or folder lists.")
+        }
         let stamped = Self.stamped(message, to: id), text = try BackendRemoteProtocol.serialize(stamped)
         // A refusal without a rid goes out only after every frame before its own has been answered (29 Oct): a phone
         // matches it to its oldest waiting read, so it never overtakes an earlier read's answer.
@@ -1688,7 +1758,7 @@ public actor BackendRemoteHost {
             live[id]?.pipeline.held[ticket.number, default: []].append(text)
             return
         }
-        try await row.writer.send(text)
+        try await row.writer.send(text, grant: grant)
     }
     /// 19 Nov free plan (Decker, 20 Nov: "when the plan becomes free (a lapse), close any open browser or screen stream
     /// at the next plan read"): every connection that was served a paid kind ends whole, which ends its browser, screen
@@ -1800,14 +1870,18 @@ public actor BackendRemoteHost {
                 .init("cols", size.map { .number(Double($0.cols)) } ?? .null), .init("rows", size.map { .number(Double($0.rows)) } ?? .null),
                 .init("owner", .string(owner)), .init("name", .string(name))]
     }
-    private func sendSize(_ id: UUID, _ session: String) async throws {
+    private func sendSize(_ id: UUID, _ session: String, grant existingGrant: BackendMCPCancellation? = nil) async throws {
         guard let row = live[id], !row.capabilities.isDisjoint(with: [Self.pictureCapability, Self.handoffCapability]) else { return }
+        let grant: BackendMCPCancellation?
+        if let existingGrant { grant = existingGrant }
+        else { grant = try await outputGrant(session, connectionID: id, recheck: false) }
+        guard let grant, !grant.isCancelled else { return }
         let fields = Self.sizeFields(session, state: (ptySource ?? (manager as any BackendRemoteServePTYSource)).viewerSizes(session),
                                      viewer: row.device?.id ?? id.uuidString, hostName: name)
         let frame = NativeRPCValue.object(fields)
         guard live[id]?.sentSize[session] != frame else { return }
         live[id]?.sentSize[session] = frame
-        try await send(id, .init(.terminalSize, fields: fields))
+        try await send(id, .init(.terminalSize, fields: fields), grant: grant)
     }
     private func announce() {
         // Attachments change only where this is said (attach, detach, a closed connection, access taken away):
@@ -1876,6 +1950,7 @@ public actor BackendRemoteHost {
         "sims.touch": ["sims.touch"],
         "localhost": ["ports", "tunnel.open", "tunnel.close", "net.open", "net.data", "net.ack", "net.close"],
         "upload": ["upload.begin", "upload.data", "upload.end", "upload.cancel"], "credential": ["credential.ack", "credential.answer", "credential.deny"],
+        BackendPhoneCloudContinue.capability: [BackendPhoneCloudContinue.request],
         "github": ["github.read", "github.connect", "github.cancel", "github.disconnect"], "host.control": ["host.status", "host.restart", "host.stop"],
         "devserver": ["dev.status", "dev.start"], "routines": ["routines", "routine.text", "routine.run", "routine.resume", "routine.delete", "routine.pause"],
         "hoot": ["hoot.hello", "hoot.attach", "hoot.detach", "hoot.state", "hoot.sessions", "hoot.pending", "hoot.start", "hoot.cancel", "hoot.stop", "hoot.bye", "hoot.answer", "hoot.say", "hoot.log", "hoot.interactive"],

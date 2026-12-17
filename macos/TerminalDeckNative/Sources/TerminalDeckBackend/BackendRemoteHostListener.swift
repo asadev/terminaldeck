@@ -152,10 +152,15 @@ private actor BackendRemoteHostWebSocket {
                 timeout.cancel()
                 let address: String
                 if case .hostPort(let host, _) = connection.endpoint { address = String(describing: host) } else { address = "direct" }
-                endpointID = await host.accept(.init(address: address, localWebBootstrap: BackendRemoteWebPolicy.localBootstrap(origin: headers["origin"], host: named), send: { [weak self] text in
+                var wire = BackendRemoteHostWire(address: address, localWebBootstrap: BackendRemoteWebPolicy.localBootstrap(origin: headers["origin"], host: named), send: { [weak self] text in
                     guard let self else { throw NativeRPCError(code: "disconnected", message: "The remote socket closed") }
                     try await self.sendText(text)
-                }, close: { [weak self] code, text in await self?.close(code, text) }))
+                }, close: { [weak self] code, text in await self?.close(code, text) })
+                wire.authorizedSend = { [weak self] text, grant in
+                    guard let self else { throw NativeRPCError(code: "disconnected", message: "The remote socket closed") }
+                    try await self.sendText(text, grant: grant)
+                }
+                endpointID = await host.accept(wire)
                 guard !closed, let endpointID else { await notifyEndpointClosed(); throw CancellationError() }
                 heartbeat = Task { [weak self] in
                     while !Task.isCancelled { try? await Task.sleep(for: .seconds(30)); guard !Task.isCancelled else { return }; await self?.ping() }
@@ -206,7 +211,9 @@ private actor BackendRemoteHostWebSocket {
         awaitingPong = true
         do { try await sendFrame(opcode: 9, payload: Data()) } catch { await close(1001, "The client stopped answering.") }
     }
-    func sendText(_ text: String) async throws { try await sendFrame(opcode: 1, payload: Data(text.utf8)) }
+    func sendText(_ text: String, grant: BackendMCPCancellation? = nil) async throws {
+        try await sendFrame(opcode: 1, payload: Data(text.utf8), grant: grant)
+    }
     func close(_ code: Int, _ reason: String) async {
         if let closing { await closing.value; return }
         guard !closed else { return }
@@ -283,7 +290,7 @@ private actor BackendRemoteHostWebSocket {
             else { continuation.resume(throwing: NativeRPCError(code: "disconnected", message: done ? "The remote socket closed" : "The remote socket returned no bytes")) }
         } }
     }
-    private func sendFrame(opcode: UInt8, payload: Data, permitClosed: Bool = false) async throws {
+    private func sendFrame(opcode: UInt8, payload: Data, permitClosed: Bool = false, grant: BackendMCPCancellation? = nil) async throws {
         guard permitClosed || !closed else { throw NativeRPCError(code: "disconnected", message: "The remote socket closed") }
         guard payload.count <= 98304 else { throw NativeRPCError(code: "backpressure", message: "The remote output queue is full") }
         var frame = Data([0x80 | opcode])
@@ -294,7 +301,7 @@ private actor BackendRemoteHostWebSocket {
         guard sendingBytes + frame.count <= 1024 * 1024 else { throw NativeRPCError(code: "backpressure", message: "The remote output queue is full") }
         sendingBytes += frame.count
         defer { sendingBytes -= frame.count }
-        try await sendRaw(frame)
+        try await output.send(frame, grant: grant)
     }
     private func sendRaw(_ data: Data) async throws { try await output.send(data) }
     private func http(_ status: Int, _ reason: String, _ data: Data, contentType: String = "text/plain", length: Int? = nil) async throws {

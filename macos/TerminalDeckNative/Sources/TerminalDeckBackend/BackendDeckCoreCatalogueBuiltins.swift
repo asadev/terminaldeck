@@ -319,13 +319,27 @@ public enum BackendDeckCoreCatalogueBuiltins {
             let text = try Rules.sanitizeSendText(Rules.string(args, "text")), submit = try Rules.optionalBool(args, "submit", fallback: true)
             guard session["exitCode"] == .null else { throw NativeRPCError.invalidArguments("session \(session["id"].string ?? "") has already exited; there is nothing to type into") }
             let sentAt = context.now(), sessionID = session["id"].string ?? ""
-            if session["chat"].bool == true {
-                guard submit else { throw NativeRPCError.invalidArguments("Chat messages must be submitted together. Use sessions_chat with do: draft to edit a draft.") }
-                try await surface.sendChat(sessionID, text: text)
-            } else {
-                try await BackendDeckCoreTyping.typeLine(write: { data in try await surface.writeToSession(sessionID, data: data) }, text: text, submit: submit, clock: typingClock)
+            let delivery = BackendConnectedAgentDelivery.message(BackendAgentDoorTurn.mark(text), caller: context.caller)
+            let ticket = BackendAgentDoorTurn.sendingTicket
+            if session["chat"].bool == true, !submit {
+                throw NativeRPCError.invalidArguments("Chat messages must be submitted together. Use sessions_chat with do: draft to edit a draft.")
             }
-            noteTyped(sessionID: sessionID, text: text, caller: context.caller)
+            if let ticket {
+                noteTyped(sessionID: sessionID, text: delivery, caller: context.caller, exact: true)
+                await BackendAgentDoorNotificationsHook.willSend(session: sessionID, key: context.caller.keyID, ticket: ticket)
+            }
+            do {
+                if session["chat"].bool == true {
+                    try await surface.sendChat(sessionID, text: delivery)
+                } else {
+                    try await BackendDeckCoreTyping.typeLine(write: { data in try await surface.writeToSession(sessionID, data: data) }, text: delivery, submit: submit, bracketed: surface.bracketedPaste(sessionID), clock: typingClock)
+                }
+            } catch {
+                if let ticket { await BackendAgentDoorNotificationsHook.didSend(session: sessionID, ticket: ticket, delivered: false) }
+                throw error
+            }
+            if ticket == nil { noteTyped(sessionID: sessionID, text: delivery, caller: context.caller) }
+            if let ticket { await BackendAgentDoorNotificationsHook.didSend(session: sessionID, ticket: ticket, delivered: true) }
             return .init(value: Rules.object([("sessionId", session["id"]), ("sent", .number(Double(text.utf16.count))), ("submitted", .bool(submit)), ("sentAt", .number(sentAt))]),
                 summary: Rules.object([("sessionId", session["id"]), ("chars", .number(Double(text.utf16.count))), ("submitted", .bool(submit)), ("text", .string(text))]))
         case "sessions.stop":
@@ -363,8 +377,9 @@ public enum BackendDeckCoreCatalogueBuiltins {
             let stores = surface.readSettings(), settings = stores["settings"], preferences = stores["preferences"]
             return .init(value: Rules.object([("settings", settings), ("preferences", preferences),
                 ("writablePreferences", Rules.strings(Rules.writablePreferences)),
-                ("protectedSettingKeys", Rules.strings(Rules.isHoot(context.caller) ? [] : Rules.protectedKeys)),
-                ("protectedSettingPrefixes", Rules.strings(Rules.isHoot(context.caller) ? Rules.hootOwnPrefixes : Rules.protectedPrefixes))]), summary: .object([.init("keys", .number(Double(settings.fields?.count ?? 0)))]))
+                ("protectedSettingKeys", Rules.strings(Rules.isHoot(context.caller) || context.caller.standsInForHoot ? [] : Rules.protectedKeys)),
+                ("protectedSettingPrefixes", Rules.strings(context.caller.standsInForHoot ? Rules.standInClosedPrefixes
+                    : Rules.isHoot(context.caller) ? Rules.hootOwnPrefixes : Rules.protectedPrefixes))]), summary: .object([.init("keys", .number(Double(settings.fields?.count ?? 0)))]))
         case "settings.write":
             let request = try await prepareSettingsWriteAsync(args, surface: surface, caller: context.caller)
             let values: NativeRPCValue
@@ -425,13 +440,13 @@ public enum BackendDeckCoreCatalogueBuiltins {
     public static let startBriefBudgetSeconds: Double = 60
     /// Deck Memory: words this app's assistant (or a lead's or agent's session) typed into a session are
     /// theirs in the diary, never the person's. An outside AI app is left to the capture's own rule.
-    private static func noteTyped(sessionID: String, text: String, caller: BackendDeckCoreSecurityCaller) {
+    private static func noteTyped(sessionID: String, text: String, caller: BackendDeckCoreSecurityCaller, exact: Bool = false) {
         guard caller.kind != .key, !sessionID.isEmpty else { return }
         var author = DeckMemoryAuthor.orchestrator
         if caller.kind == .session, let id = caller.sessionID, let holder = DeckMemorySessionCenter.shared?.owner(sessionID: id) {
             author = holder.kind == .lead ? .lead : .agent
         }
-        DeckMemoryFlowInbox.typed(sessionID: sessionID, text: text, by: author)
+        DeckMemoryFlowInbox.typed(sessionID: sessionID, text: text, by: author, exact: exact)
     }
     private static func start(args: NativeRPCValue, context: Context, surface: any BackendDeckCoreCatalogueSurface) async throws -> Output {
         // Repeat the refusal rules when reached without a precheck.

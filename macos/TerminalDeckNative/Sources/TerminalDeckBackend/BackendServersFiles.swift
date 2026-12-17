@@ -189,6 +189,7 @@ public actor BackendServersFiles {
     public nonisolated let limits: BackendServersFolderLimits
     private let store: BackendServersStore, transport: any BackendServersFilesTransport, check: Check
     private let cacheRoot: URL, previewRoot: URL, downloads: URL
+    private let authorizeUpload: @Sendable (BackendServersCaller, String, URL) async throws -> Void
     private let publish: @Sendable (String, NativeRPCValue) async -> Void
     private let shownApps: BackendServersShownApps
     private let now: @Sendable () -> Double
@@ -204,8 +205,11 @@ public actor BackendServersFiles {
     public init(store: BackendServersStore, transport: any BackendServersFilesTransport, dataRoot: URL, policy: BackendServersStoragePolicy,
                 downloads: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads"),
                 check: @escaping Check, publish: @escaping @Sendable (String, NativeRPCValue) async -> Void = { _, _ in },
-                now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }, shownApps: BackendServersShownApps = .shared) {
-        self.shownApps = shownApps
+                now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 }, shownApps: BackendServersShownApps = .shared,
+                authorizeUpload: @escaping @Sendable (BackendServersCaller, String, URL) async throws -> Void = { caller, _, _ in
+                    guard caller.kind == .nativeUI else { throw BackendServersFilesRefusal("access-denied", "The local file needs the caller's file authority.") }
+                }) {
+        self.shownApps = shownApps; self.authorizeUpload = authorizeUpload
         self.store = store; self.transport = transport; self.check = check; self.publish = publish; self.now = now; self.downloads = downloads
         limits = BackendServersFolderLimits(dataRoot: dataRoot, policy: policy)
         cacheRoot = dataRoot.appendingPathComponent("files-cache", isDirectory: true)
@@ -433,6 +437,12 @@ public actor BackendServersFiles {
         forget(id)
     }
     public func upload(_ id: String, local: URL, folder: String, caller: BackendServersCaller) async throws -> String {
+        let canonical = local.standardizedFileURL.resolvingSymlinksInPath()
+        try await authorizeUpload(caller, id, canonical)
+        if caller.kind != .nativeUI, try BackendDeckCoreArguments.sendableFile(local.path) != canonical.path {
+            throw BackendServersFilesRefusal("source-changed", "The local file changed while its folder access was checked. Choose it again.")
+        }
+        let local = canonical
         let target = try await resolve(id, folder)
         guard (try await transport.stat(id, target)).isFolder else { throw BackendServersFilesRefusal("not-folder", "Files can only be added into a folder.") }
         var isDirectory: ObjCBool = false
@@ -440,6 +450,8 @@ public actor BackendServersFiles {
         let size = (try? FileManager.default.attributesOfItem(atPath: local.path)[.size] as? NSNumber)?.int64Value ?? 0
         guard size <= 2 * 1024 * 1024 * 1024 else { throw BackendServersFilesRefusal("too-big", "That file is larger than 2 GB.") }
         try await requireChange(id, "servers:files:upload", .object([.init("from", .string(local.path)), .init("folder", .string(target))]), caller: caller)
+        // Connecting to the server may await; recheck the same canonical source's current grant before reading it.
+        try await authorizeUpload(caller, id, local)
         let placed = try await transport.upload(id, local: local, folder: target)
         forget(id); return placed
     }

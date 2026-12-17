@@ -20,6 +20,13 @@ public enum BackendCloudBrainFlow {
 
     public static func adapter(dataRoot: URL, hootRoot: URL, deviceId: String, stateRoot: URL, projects: [BackendCloudBrainProjectRoot],
                                resolveProject: @escaping @Sendable (String, String) async -> URL?) throws -> BackendCloudBrainFiles {
+        return try BackendCloudBrainFiles(inventoryRow: "I08", deviceId: deviceId, stateRoot: stateRoot,
+            sources: sources(dataRoot: dataRoot, hootRoot: hootRoot, projects: projects, resolveProject: resolveProject))
+    }
+
+    /// Reuse the same knowledge/path projection in the bulk arrival owner; no second knowledge store.
+    public static func sources(dataRoot: URL, hootRoot: URL, projects: [BackendCloudBrainProjectRoot],
+                               resolveProject: @escaping @Sendable (String, String) async -> URL?) -> [BackendCloudBrainFilesSource] {
         let knowledgeRoot = dataRoot.appendingPathComponent("knowledge", isDirectory: true)
         var byKey: [String: (projectId: String, rootId: String)] = [:]
         for project in projects {
@@ -41,10 +48,30 @@ public enum BackendCloudBrainFlow {
                 guard let folder = relative.split(separator: "/").first else { return nil }
                 return keys[String(folder)]
             })
-        return try BackendCloudBrainFiles(inventoryRow: "I08", deviceId: deviceId, stateRoot: stateRoot, sources: [flow, hoot, knowledge])
+        return [flow, hoot, knowledge]
     }
 
-    static func placeKnowledge(_ incoming: BackendCloudBrainFilesIncoming, knowledgeRoot: URL,
+    /// The same declared project field and path-key rule used by the legacy knowledge importer.
+    /// A project must be registered before this is called; an absent map remains Waiting.
+    public static func knowledgePath(relative: String, project: URL, knowledgeRoot: URL) throws -> URL {
+        guard BackendCloudBrainFilesSource.safeRelative(relative) else { throw CloudFailure.invalidRequest }
+        let parts = relative.split(separator: "/", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { throw CloudFailure.invalidRequest }
+        let real = (try? BackendKnowledgeFormat.realProject(project.path)) ?? project.resolvingSymlinksInPath().path
+        return knowledgeRoot.appendingPathComponent(BackendKnowledgeFormat.projectKey(real)).appendingPathComponent(parts[1])
+    }
+
+    public static func arrivalPathFields(owner: BackendArrivalAppChats.Owner, relative: String,
+                                         identity: BackendArrivalAppChats.Identity) throws -> [PathField] {
+        guard owner == .knowledge, (relative as NSString).lastPathComponent == "project.json" else { return identity.pathFields }
+        guard let projectId = identity.projectId, let rootId = identity.rootId else { throw CloudFailure.invalidRequest }
+        let project = try PortablePath(anchor: .project, projectId: projectId, rootId: rootId)
+        let expected = PathField(pointer: "/project", syntax: .json, path: project)
+        guard identity.pathFields.filter({ $0.pointer == "/project" }).allSatisfy({ $0 == expected }) else { throw CloudFailure.invalidRequest }
+        return identity.pathFields.filter { $0.pointer != "/project" } + [expected]
+    }
+
+    public static func placeKnowledge(_ incoming: BackendCloudBrainFilesIncoming, knowledgeRoot: URL,
                                resolveProject: @Sendable (String, String) async -> URL?) async throws -> BackendCloudBrainFilesPlacement {
         guard let projectId = incoming.projectId, let rootId = incoming.rootId else {
             return .waiting("This knowledge belongs to a project folder that is not registered.")
@@ -52,7 +79,7 @@ public enum BackendCloudBrainFlow {
         guard let local = await resolveProject(projectId, rootId) else { return .waiting("The project's folder is not on this Mac yet.") }
         let real = (try? BackendKnowledgeFormat.realProject(local.path)) ?? local.resolvingSymlinksInPath().path
         let parts = incoming.relative.split(separator: "/", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { throw CloudFailure.invalidRequest }
+        guard BackendCloudBrainFilesSource.safeRelative(incoming.relative), parts.count == 2 else { throw CloudFailure.invalidRequest }
         var bytes = incoming.bytes
         if parts[1] == "project.json" {
             // Only the known path field is projected; message text is never rewritten.
@@ -67,6 +94,43 @@ public enum BackendCloudBrainFlow {
             guard replaced else { throw CloudFailure.unsupportedFormat }
             bytes = try NativeRPCValue.object(mapped).encodedJSON()
         }
-        return .write(knowledgeRoot.appendingPathComponent(BackendKnowledgeFormat.projectKey(real)).appendingPathComponent(parts[1]), bytes)
+        return .write(try knowledgePath(relative: incoming.relative, project: local, knowledgeRoot: knowledgeRoot), bytes)
     }
+}
+
+
+extension BackendCloudBrainFlow {
+  /// I07 is supplied separately by its registered provider owner. No profile/home guessing.
+  public static func arrivalRoots(dataRoot: URL, hootRoot: URL, projects: [BackendCloudBrainProjectRoot],
+    resolveProject: @escaping @Sendable (String, String) async -> URL?,
+    identify: @escaping @Sendable (BackendArrivalAppChats.Owner, String, String) async throws -> BackendArrivalAppChats.Identity
+  ) throws -> [BackendArrivalAppChats.Root] {
+    guard Set(projects.map { $0.projectId + "\0" + $0.rootId }).count == projects.count else {
+      throw BackendCloudBrainAppChats.ArrivalFailure.invalidBinding
+    }
+    return try sources(dataRoot: dataRoot, hootRoot: hootRoot, projects: projects,
+      resolveProject: resolveProject).map { source in
+      let owner: BackendArrivalAppChats.Owner
+      switch source.sourceId {
+      case "flow": owner = .flow
+      case "hoot": owner = .hootKnowledge
+      case "knowledge": owner = .knowledge
+      default: throw BackendCloudBrainAppChats.ArrivalFailure.invalidBinding
+      }
+      // The registered knowledge owner owns the complete project subtree, including assets and
+      // historical originals. The legacy markdown display list is not a custody inventory.
+      let complete = BackendCloudBrainFilesSource(sourceId: source.sourceId, root: source.root,
+        include: owner == .knowledge ? ["*/**"] : source.include, exclude: source.exclude,
+        optional: source.optional, projection: source.projection, project: source.project, modifiedAt: source.modifiedAt)
+      return BackendArrivalAppChats.Root(owner: owner, source: complete, identify: { relative in
+        let identity = try await identify(owner, complete.sourceId, relative)
+        try identity.validate()
+        if owner == .knowledge {
+          guard let project = complete.project?(relative), identity.projectId == project.projectId,
+            identity.rootId == project.rootId else { throw BackendCloudBrainAppChats.ArrivalFailure.invalidBinding }
+        }
+        return identity
+      })
+    }
+  }
 }

@@ -67,6 +67,7 @@ public actor CloudConversationExport {
   private let deviceID: String
   private let cut: CloudSnapshotCut
   private let chunkBytes: Int
+  private let admit: @Sendable (CloudConversationFile) async throws -> Bool
   private var current: Progress?
   private var phase = Phase.files
   private var present = Set<String>()
@@ -74,11 +75,12 @@ public actor CloudConversationExport {
   private var pendingSent: [String] = []
   private var reading = false
   public init(roots: [CloudConversationRoot], chunks: any CloudConversationChunkPort, journal: any CloudConversationJournalPort,
-              deviceID: String, cut: CloudSnapshotCut, chunkBytes: Int = 1024 * 1024) throws {
+              deviceID: String, cut: CloudSnapshotCut, chunkBytes: Int = 1024 * 1024,
+              admit: @escaping @Sendable (CloudConversationFile) async throws -> Bool = { _ in true }) throws {
     guard (1...CloudWire.maximumPlainChunkBytes).contains(chunkBytes) else { throw CloudFailure.invalidRequest }
     try CloudSyncBytes.transportID(deviceID)
     enumerator = try .init(roots: roots); self.chunks = chunks; self.journal = journal
-    self.deviceID = deviceID; self.cut = cut; self.chunkBytes = chunkBytes
+    self.deviceID = deviceID; self.cut = cut; self.chunkBytes = chunkBytes; self.admit = admit
   }
   deinit { if let current, current.descriptor >= 0 { Darwin.close(current.descriptor) } }
 
@@ -103,6 +105,11 @@ public actor CloudConversationExport {
       case .files:
         if current == nil {
           guard let file = try await enumerator.next() else { phase = .markers; continue }
+          guard try await admit(file) else {
+            // Withholding is not disappearance; do not author an archive marker for this source.
+            await enumerator.reportFailure(sourceID: file.root.sourceID)
+            continue
+          }
           let opened = try await begin(file)
           if !opened { continue }
         }

@@ -23,16 +23,39 @@ public struct BackendDeckCoreSecurityCaller: Sendable {
     /// Set only by the phone panel door for a Tasks call (`BackendINT2PhonePanelScope.defaultTaskFolder`), never from
     /// the wire; nil for every other caller (guests, lower levels, app keys, sessions, the app).
     public let defaultTaskFolder: String?
+    /// Supplied only by the credential owner that also serializes grant changes.
+    /// A missing synchronous handoff cannot be replaced by an async caller lookup.
+    public let arrivalCommit: BackendArrivalB10GrantCommit?
+    /// 16 Dec 2026 (Duet, item 5): an AI-app key made from now on lists only the short "connected agent" set;
+    /// every other tool it may use stays reachable through tools_describe + tools_run. Never set for other callers.
+    public let compactList: Bool
+    private let agentDoor: Bool
     public init(kind: Kind, tiers: Set<BackendMCPTier>, deviceID: String? = nil,
                 keyID: String? = nil, keyName: String? = nil, askFirst: Bool? = nil,
                 tasks: Bool = false, folders: [String]? = nil, sessionID: String? = nil, machineID: String? = nil,
-                projectRoot: String? = nil, taskProject: String? = nil, defaultTaskFolder: String? = nil) {
+                projectRoot: String? = nil, taskProject: String? = nil, defaultTaskFolder: String? = nil,
+                arrivalCommit: BackendArrivalB10GrantCommit? = nil, compactList: Bool = false, agentDoor: Bool = false) {
         self.kind = kind; self.tiers = tiers; self.deviceID = deviceID; self.keyID = keyID
-        self.keyName = keyName; self.askFirst = askFirst; self.tasks = tasks; self.folders = folders
+        self.keyName = keyName; self.askFirst = askFirst
+        self.tasks = tasks; self.folders = folders
         self.sessionID = sessionID; self.machineID = machineID; self.projectRoot = projectRoot; self.taskProject = taskProject
+        self.arrivalCommit = arrivalCommit
         self.defaultTaskFolder = kind == .remote ? defaultTaskFolder : nil
+        self.compactList = kind == .key && compactList
+        self.agentDoor = agentDoor
     }
     public static let local = Self(kind: .local, tiers: [.read, .act, .alter])
+    /// Full control is the saved tier, including for a key's own inbox.
+    public var isFullControlKey: Bool { kind == .key && tiers.contains(.alter) }
+    /// The explicitly trusted key can use Hoot-level tools.
+    /// Still closed for EVERY key (no click for him, and a lost key cannot lock him out): making, changing or revoking
+    /// AI-app keys and server access lists, the AI-app internet switch, signing a device out or removing one, which
+    /// devices may reach this Mac, and the settings under remote., deckControl. and security.
+    public var standsInForHoot: Bool {
+        isFullControlKey && agentDoor && folders == nil && askFirst == false
+    }
+    /// Hoot and this Mac's window (`.local`), or a key that stands in for Hoot.
+    public var reachesLikeHoot: Bool { kind == .local || standsInForHoot }
     public var actsAsOwner: Bool { kind == .local || kind == .key }
     public var starter: String { kind == .key && keyID != nil ? "key:\(keyID!)" : "copilot" }
     public var sessionOrigin: NativeRPCValue {
@@ -136,9 +159,11 @@ public struct BackendDeckCoreSecurityToolPolicy: Sendable {
         self.escalate = escalate; self.ownerMustAnswer = ownerMustAnswer; self.redactArgs = redactArgs; self.run = run
     }
     public func visible(to granted: Set<String>?, caller: BackendDeckCoreSecurityCaller) -> Bool {
-        (granted == nil || granted!.contains(tool.id) || granted!.contains(tool.wireName) || aliases.contains { granted!.contains($0) }) &&
-        !(audience == "keys" && caller.kind != .key) && !(audience == "copilot" && caller.kind == .key) &&
-        !(caller.kind == .key && keyRequiresTasks && !caller.tasks)
+        let grant = tool.effectiveKeyGrant
+        if (grant == "agent-door" || grant == "owner-only") && !tool.permitsKeyGrant(caller) { return false }
+        return (granted == nil || granted!.contains(tool.id) || granted!.contains(tool.wireName) || aliases.contains { granted!.contains($0) }) &&
+        !(audience == "keys" && caller.kind != .key) && !(audience == "copilot" && caller.kind == .key && !caller.standsInForHoot) &&
+        !(caller.kind == .key && (keyRequiresTasks || tool.id.hasPrefix("tasks.") || tool.id == "crm.task" || tool.id == "hoot.island") && !caller.tasks)
     }
 }
 
@@ -165,8 +190,12 @@ public struct BackendDeckCoreSecurityCallOptions: Sendable {
 }
 public protocol BackendDeckCoreSecurityEvents: Sendable {
     func list() async throws -> NativeRPCValue
+    func list(keyID: String) async throws -> NativeRPCValue
     func subscribe(keyID: String, via: String, parameters: NativeRPCValue) async throws -> NativeRPCValue
     func unsubscribe(keyID: String, parameters: NativeRPCValue) async throws -> NativeRPCValue
+}
+public extension BackendDeckCoreSecurityEvents {
+    func list(keyID: String) async throws -> NativeRPCValue { try await list() }
 }
 public struct BackendDeckCoreSecurityProtocolError: Error, LocalizedError, Sendable {
     public let code: Int

@@ -335,9 +335,10 @@ public actor BackendCloudAccount {
         let version = generation
         guard let progress = try? await bound.outbox.restoreProgress() else { return false }
         let baseline = try? await bound.outbox.baselineProgress()
+        let placement = await bound.outbox.placementProgress()
         guard generation == version, [.signedIn, .paused].contains(current.phase), refreshing == nil else { return false }
         let fresh = current.withLocalProgress(coverage: progress.coverage, waitingRecords: progress.queued, blockedRecords: progress.blocked,
-                                              baseline: baseline, fetched: progress.brainSeq)
+                                              baseline: baseline, fetched: progress.brainSeq, placement: placement)
         if fresh != current { publish(fresh) }
         return true
     }
@@ -704,16 +705,19 @@ public actor BackendCloudAccount {
             let refusedBeyond = (try? await bound.outbox.refusedBeyondList()) ?? 0
             // This Mac's first save can take a while; the page shows how far it is, never a spinner.
             let baseline = try? await bound.outbox.baselineProgress()
+            let placement = await bound.outbox.placementProgress()
             refreshStage = "trusted devices"
             let (rows, trustNotice) = await trustRows(bound, devices: devices.devices, held: held)
             guard generation == version else { throw CancellationError() }
             let wasOpen = current.visible(at: 0)
             // `remote.headSeq` is the newest position of the feed, `progress.brainSeq` how far this Mac has read it:
             // the page says from the two whether this Mac is level with the Cloud or catching up.
-            publish(.init(phase: userPaused ? .paused : .signedIn, gate: gate, displayName: session.user.displayName, devices: devices.devices,
+            var signedIn = CloudAccountSnapshot(phase: userPaused ? .paused : .signedIn, gate: gate, displayName: session.user.displayName, devices: devices.devices,
                           coverage: progress.coverage, waitingRecords: progress.queued, blockedRecords: progress.blocked, trust: rows,
                           heldChanges: held.reduce(0) { $0 + $1.operations }, refusedPacks: refused.count + refusedBeyond, trustNotice: trustNotice, baseline: baseline,
-                          cloudHead: [remote.headSeq, devices.headSeq].compactMap { $0 }.max(), fetched: progress.brainSeq))
+                          cloudHead: [remote.headSeq, devices.headSeq].compactMap { $0 }.max(), fetched: progress.brainSeq)
+            signedIn.placement = placement
+            publish(signedIn)
             if !wasOpen { await sessionHook?(.signedIn) }
             startBackgroundCheck()
             describeSelfOnce(bound, subject: session.user.id, listed: devices.devices)

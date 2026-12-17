@@ -233,11 +233,15 @@ public actor BackendPhoneChats {
         for provider in ["claude", "codex", "gemini"] {
             let live = options["catalog"][provider], rows = live["models"].elements ?? []
             let featured = Set((live["featured"].elements ?? []).compactMap(\.string))
-            for listed in ((live["featured"].elements ?? []) + (live["more"].elements ?? [])).compactMap(\.string) {
-                guard let row = rows.first(where: { $0["id"].string == listed }) else { continue }
-                let older = !featured.contains(listed)
-                add(provider + ":" + listed, row["name"].string ?? listed, names[provider] ?? provider,
-                    detail: modelDetail(row, older: older), more: older)
+            var listed: [(id: String, name: String, detail: String, more: Bool)] = []
+            for id in ((live["featured"].elements ?? []) + (live["more"].elements ?? [])).compactMap(\.string) {
+                guard let row = rows.first(where: { $0["id"].string == id }) else { continue }
+                listed.append((provider + ":" + id, row["name"].string ?? id, modelDetail(row), !featured.contains(id)))
+            }
+            // 14 Dec (Asad: no filler words): a line every model of this AI shares tells nothing about the choice.
+            let same = listed.count > 1 && Set(listed.map { $0.detail }).count == 1
+            for model in listed {
+                add(model.id, model.name, names[provider] ?? provider, detail: same ? "" : model.detail, more: model.more)
             }
         }
         for row in options["models"].elements ?? [] {
@@ -251,14 +255,15 @@ public actor BackendPhoneChats {
     }
 
     /// A model's one line under its name in the phone's Select model sheet, from the live catalogue's own facts
-    /// (never a written description): the newest of its line or an earlier one, and how much it can read at once.
-    static func modelDetail(_ row: NativeRPCValue, older: Bool) -> String {
+    /// (never a written description): the AI's own words for it, else how much it can read at once, else nothing.
+    /// 14 Dec (Asad: no filler words): no "Newest of its line" (it stood under every model) and no "Earlier model"
+    /// (those already sit under More models).
+    static func modelDetail(_ row: NativeRPCValue) -> String {
         // Claude Code's own list says it in its own words ("Opus 5.5 · Best for everyday, complex tasks").
         if let about = row["description"].string, !about.isEmpty { return about }
         let window = max(row["maxContextWindow"].number ?? 0, row["contextWindow"].number ?? 0)
-        let context = row["oneMillion"].bool == true || window >= 1_000_000 ? "1M context"
-            : window >= 1000 ? "\(Int(window / 1000))K context" : nil
-        return [older ? "Earlier model" : "Newest of its line", context].compactMap { $0 }.joined(separator: " · ")
+        return row["oneMillion"].bool == true || window >= 1_000_000 ? "1M context"
+            : window >= 1000 ? "\(Int(window / 1000))K context" : ""
     }
 
     /// The New session form's lists for one folder, bounded (a list bomb never reaches a phone).

@@ -124,6 +124,13 @@ extension NativeCompositionProduction {
                 return (try? await sessions.profiles.list(provider: provider)) ?? []
                 #endif
             })
+            do { try NativeChatOutbox.use(dataRoot: root.dataRoot) }
+            catch { _ = CloudSyncDiagnostics.shared.report("Cloud native chat draft setup", error) }
+            NativeCloudChats.shared.historyHomes = { [weak self] in
+                guard let self else { throw CloudFailure.unavailable }
+                return try await self.releasedChatHomes()
+            }
+            NativeCloudChats.shared.historyChanged = { [weak self] in await self?.refreshReleasedChatHistory() }
             NativeCloudChats.codeAt = { projectID in await BackendCodeBackupHolder.shared.actions?.lastBackup(projectID: projectID) }
         }
         joins.bindRemote(trust: trust, host: endpoint, windows: windows)

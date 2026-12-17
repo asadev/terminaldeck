@@ -9,6 +9,26 @@ extension CloudSyncTests {
 
   // MARK: C. Verification with no fallback: the signer decides
 
+  func testParkedWakeWaitsForSenderTrustToReturn() async throws {
+    let mac = CloudSyncTestIdentity(deviceId: device, seed: 7), other = CloudSyncTestIdentity(deviceId: secondMac, seed: 8)
+    let server = try CloudSyncFixtureServer(root: scratch(), device: mac.deviceId)
+    let trust = try CloudSyncFixtureTrust([mac, other])
+    let (engine, store, _) = try await trustEngine(root: scratch(), server: server, identity: mac, trust: trust)
+    let at = CloudSyncBytes.now() - 1000
+    let origin = try JSONEncoder().encode(CloudImportOrigin(deviceId: other.deviceId, sequence: .init(1)))
+    try store.execute("""
+      INSERT INTO parked_ops VALUES ('waiting','memory','waiting','fixture-source','',x'',?,'refused',0,0,\(at),\(at))
+      """, [origin])
+    let original = try await engine.nextParkedRetry()
+    XCTAssertEqual(original, at)
+    await trust.stop(other.deviceId)
+    let stopped = try await engine.nextParkedRetry()
+    XCTAssertNil(stopped)
+    try await trust.trust(other)
+    let resumed = try await engine.nextParkedRetry()
+    XCTAssertEqual(resumed, at)
+  }
+
   /// A pack applies only if its signature checks under a key on THIS Mac's list. With no key for its device
   /// nothing of it is applied, downloaded or fetched from the service, although the service accepted the pack.
   func testTrustNothingAppliesWithoutAKeyOnThisMacsList() async throws {
@@ -34,7 +54,8 @@ extension CloudSyncTests {
 
   /// "Own" is proved by signature, never by the device id: a pack the service attributes to THIS Mac but that
   /// does not check under this Mac's stored key is refused, recorded, never downloaded; the feed moves on and
-  /// this Mac's real pack behind it applies.
+  /// this Mac's real pack behind it is taken. Since 26 Nov (cause D) a Mac never applies its own sent pack again:
+  /// the genuine pack is settled from what this Mac kept (its record is in the local store already).
   func testTrustForgedOwnPackIsRefusedAndTheFeedMovesOn() async throws {
     let mac = CloudSyncTestIdentity(deviceId: device, seed: 7), intruder = CloudSyncTestIdentity(deviceId: secondMac, seed: 9)
     let server = try CloudSyncFixtureServer(root: scratch(), device: mac.deviceId)
@@ -43,10 +64,14 @@ extension CloudSyncTests {
     let forged = try op(entity: "forged", text: "not written on this Mac")
     let forgedSegment = try await commit([forged], as: mac, signedBy: intruder, on: server, then: mac)
     let genuine = try op(entity: "genuine")
+    await adapter.holdLocally([genuine])
     _ = try await engine.enqueue([genuine])
     _ = try await engine.flush()
-    let order = await adapter.appliedOrder()
-    XCTAssertEqual(order, [genuine.opId], "only the pack signed with this Mac's key applied")
+    let order = await adapter.appliedOrder(), held = await adapter.count()
+    XCTAssertEqual(order, [], "neither pack is applied: the forged one is refused, the genuine one is this Mac's own")
+    XCTAssertEqual(held, 1)
+    XCTAssertEqual(try store.rows("SELECT seq FROM applied").map { String(decoding: $0[0], as: UTF8.self) }, ["2"],
+                   "only the pack signed with this Mac's key was taken")
     XCTAssertEqual(try store.value("brainSeq") as CloudSequence?, CloudSequence(2))
     XCTAssertEqual(try store.operations().map(\.opId), [genuine.opId])
     let refused = try await engine.refusedPacks()
@@ -112,6 +137,7 @@ extension CloudSyncTests {
     let trust = try CloudSyncFixtureTrust([mac, trusted])
     let (engine, store, adapter) = try await trustEngine(root: scratch(), server: server, identity: mac, trust: trust)
     let own = try op(entity: "own-note")
+    await adapter.holdLocally([own])                    // this Mac's own record, never applied back (26 Nov, cause D)
     _ = try await engine.bootstrap([feedSetup([own])])                                                   // position 1
     let u1 = try op(entity: "unknown-1", origin: unknown.deviceId), t1 = try op(entity: "trusted-1", origin: trusted.deviceId)
     let u2 = try op(entity: "unknown-2", origin: unknown.deviceId), u3 = try op(entity: "unknown-3", origin: unknown.deviceId)
@@ -123,7 +149,9 @@ extension CloudSyncTests {
     _ = try await engine.pull()
 
     let order = await adapter.appliedOrder()
-    XCTAssertEqual(order, [own.opId, t1.opId, t2.opId], "the trusted device's changes were not delayed")
+    XCTAssertEqual(order, [t1.opId, t2.opId], "the trusted device's changes were not delayed")
+    let held = await adapter.count()
+    XCTAssertEqual(held, 3)
     XCTAssertEqual(try store.value("brainSeq") as CloudSequence?, CloudSequence(5), "the feed did not stop")
     let waiting = try await engine.heldDevices()
     XCTAssertEqual(waiting.count, 1)
@@ -573,19 +601,21 @@ extension CloudSyncTests {
     let (macB, _, adapterB) = try await trustEngine(root: scratch(), server: server, identity: b, trust: listB)
     let noteA = try op(entity: "note-a", text: "baseline of A"), noteB = try op(entity: "note-b", text: "baseline of B", origin: b.deviceId)
     let keyA = try a.jwk(), keyB = try b.jwk()
+    // Each Mac's own records are in its local store already; only the other Mac's arrive (26 Nov, cause D).
+    await adapterA.holdLocally([noteA]); await adapterB.holdLocally([noteB])
 
     _ = try await macA.bootstrap([feedSetup([noteA])])               // position 1
     await server.switchDevice(b.deviceId)
     _ = try await macB.bootstrap([feedSetup([noteB])])               // A's pack waits on B; B's baseline is position 2
     var onB = await adapterB.appliedOrder()
-    XCTAssertEqual(onB, [noteB.opId])
+    XCTAssertEqual(onB, [])
     let sheetOnB = try await macB.heldDevices()
     XCTAssertEqual(sheetOnB.map(\.deviceId), [a.deviceId])
     XCTAssertEqual(sheetOnB.first?.packs, 1)
     await server.switchDevice(a.deviceId)
     _ = try await macA.pull()
     var onA = await adapterA.appliedOrder()
-    XCTAssertEqual(onA, [noteA.opId])
+    XCTAssertEqual(onA, [])
     let rowOnA = try await macA.heldDevices()
     XCTAssertEqual(rowOnA.map(\.deviceId), [b.deviceId])
 
@@ -594,19 +624,20 @@ extension CloudSyncTests {
     try await listB.trust(a)
     _ = try await macB.trustDevice(deviceId: a.deviceId, signKey: keyA)
     onB = await adapterB.appliedOrder()
-    XCTAssertEqual(onB, [noteB.opId, noteA.opId])
+    XCTAssertEqual(onB, [noteA.opId])
     await server.switchDevice(a.deviceId)
     _ = try await macA.pull()
     onA = await adapterA.appliedOrder()
-    XCTAssertEqual(onA, [noteA.opId], "trust given on B is not trust on A")
+    XCTAssertEqual(onA, [], "trust given on B is not trust on A")
     // Then B on A, in A's window.
     try await listA.trust(b)
     _ = try await macA.trustDevice(deviceId: b.deviceId, signKey: keyB)
     onA = await adapterA.appliedOrder()
-    XCTAssertEqual(onA, [noteA.opId, noteB.opId])
+    XCTAssertEqual(onA, [noteB.opId])
 
     // A note written on A appears on B, and one written on B appears on A, in order and not late.
     let laterA = try op(entity: "later-a", text: "written on A")
+    await adapterA.holdLocally([laterA])
     _ = try await macA.enqueue([laterA])
     _ = try await macA.flush()
     await server.switchDevice(b.deviceId)
@@ -615,6 +646,7 @@ extension CloudSyncTests {
     XCTAssertEqual(arrivedOnB?.deviceId, a.deviceId)
     XCTAssertNil(arrivedOnB?.late)
     let laterB = try op(entity: "later-b", text: "written on B", origin: b.deviceId)
+    await adapterB.holdLocally([laterB])
     _ = try await macB.enqueue([laterB])
     _ = try await macB.flush()
     let readyB = try await macB.contextReady(projectId: "fixture-project")

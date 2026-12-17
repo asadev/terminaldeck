@@ -88,6 +88,29 @@ public enum BackendAppDeviceInventoryParsing {
         let name = text("name")
         return .init(udid: udid.uppercased(), name: name.isEmpty ? udid : name, runtime: text("runtime"), state: state == 3 ? "ready" : state == 2 ? "booting" : state == 1 ? "shutdown" : "unknown")
     }
+    /// A persisted Booted flag is never evidence that a simulator survived a Mac restart.
+    public static func verifiedSimulators(_ disk: [BackendAppDeviceDiskSimulator], json: String?) -> [BackendAppDeviceDiskSimulator] {
+        let value = json.flatMap { try? NativeRPCValue.parseJSON(Data($0.utf8)) }
+        let groups = value?["devices"].fields
+        var states: [String: String] = [:]
+        for group in groups ?? [] {
+            for device in group.value.elements ?? [] {
+                guard let udid = device["udid"].string else { continue }
+                let state: String
+                switch device["state"].string {
+                case "Booted": state = "ready"
+                case "Booting": state = "booting"
+                case "Shutdown", "Shutting Down": state = "shutdown"
+                default: state = "unknown"
+                }
+                states[udid.uppercased()] = state
+            }
+        }
+        return disk.map { sim in
+            .init(udid: sim.udid, name: sim.name, runtime: sim.runtime,
+                  state: states[sim.udid.uppercased()] ?? (groups == nil ? "unknown" : "shutdown"))
+        }
+    }
     public static func diskEntry(_ sim: BackendAppDeviceDiskSimulator, last: NativeRPCValue? = nil) -> NativeRPCValue {
         let runtime = plainRuntime(sim.runtime)
         return BackendAppDeviceParsing.object([("id", .string("ios:" + sim.udid)), ("platform", .string("ios")), ("kind", .string("simulator")), ("state", .string(sim.state)),
@@ -250,6 +273,13 @@ public struct BackendAppDevicePlatform: Sendable {
             return BackendAppDeviceInventoryParsing.plist(xml)
         }
     }
+    /// Names and runtimes persist on disk; running state must come from CoreSimulator now.
+    public func currentSimulators() async -> [BackendAppDeviceDiskSimulator] {
+        let disk = diskSimulators()
+        guard !disk.isEmpty else { return [] }
+        let out = await run("/usr/bin/xcrun", ["simctl", "list", "devices", "--json"], 10_000)
+        return BackendAppDeviceInventoryParsing.verifiedSimulators(disk, json: out.ok ? out.stdout : nil)
+    }
     public func avds() async -> [String] {
         if let emulator = tool("emulator/emulator") {
             let out = await run(emulator, ["-list-avds"], 10_000)
@@ -298,7 +328,7 @@ public struct BackendAppDevicePlatform: Sendable {
             let out = await run(adb, ["devices", "-l"], 8_000)
             guard out.ok else { return nil }
             return BackendAppDeviceAndroidParsing.devices(out.stdout).map(BackendAppDeviceAndroidParsing.row)
-        }, diskSimulators: { diskSimulators() }, avds: { await avds() }, avdName: { await avdName($0) },
+        }, diskSimulators: { await currentSimulators() }, avds: { await avds() }, avdName: { await avdName($0) },
            runningAVDs: { await runningAVDs() }, adbEmulators: { await adbEmulators() },
            liveEmulatorIDs: {
                guard let adb = tool("platform-tools/adb") else { return nil }

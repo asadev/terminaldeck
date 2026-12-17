@@ -143,6 +143,8 @@ public actor DeckMemoryFlowEngine {
     static let settleAtMost: Double = 30_000
     private var problem: String?
     private var started = false
+    /// When this run of the engine started (milliseconds). Hoot's chat said before it is older than the memory's reading.
+    private var startedAt: Double = 0
 
     public init(_ dependencies: Dependencies) {
         deps = dependencies
@@ -161,6 +163,7 @@ public actor DeckMemoryFlowEngine {
     public func start() async {
         guard !started else { return }
         started = true
+        startedAt = deps.clock.now()
         state = deps.stateFile.load()
         let store = await deps.store()
         self.store = store
@@ -281,7 +284,7 @@ public actor DeckMemoryFlowEngine {
         case .sessionRemoved(let id):
             let seat = board.sessions[id]?.stamp.owner
             await write(board.sessionRemoved(id: id))
-            if state.records.removeValue(forKey: id) != nil { save() }
+            if state.forget(session: id) { save() }
             turns[id] = nil; signalOnlyUntil[id] = nil; taskSessions[id] = nil
             DeckMemoryFlowInbox.forgetTyped(sessionID: id)
             if let seat { await closed(session: id, seat: seat) }
@@ -433,16 +436,18 @@ public actor DeckMemoryFlowEngine {
             conversation = target.conversation
             let floor = max((info?.createdAt ?? 0) - 5_000, signalOnlyUntil[id] ?? 0)
             target.notBefore = floor > 0 ? floor : nil
-            let earlier = state.records[id], fixed = target
+            // 15 Dec: a session new to this file (a reopened conversation has a new id) continues where the file was last read.
+            let earlier = state.records[id], shared = state.shared(NativeTranscriptPaths.canonical(target.path)), fixed = target
             do {
-                let read = try await Task.detached(priority: .utility) { try DeckMemoryFlowTranscripts.readNew(fixed, record: earlier) }.value
-                pieces = read.pieces; record = read.record
+                let read = try await Task.detached(priority: .utility) { try DeckMemoryFlowTranscripts.readNew(fixed, record: earlier, shared: shared) }.value
+                pieces = read.pieces
+                if !read.useTurnSignal { record = read.record }
             } catch { deps.report("A session's conversation could not be read into the diary: " + error.localizedDescription) }
         }
-        if record == nil, let turn {
-            // No record to read: keep what the turn-end signal itself carried.
-            pieces = DeckMemoryFlowTranscripts.fromSignal(turn)
-            if !pieces.isEmpty { signalOnlyUntil[id] = turn.at }
+        let fallback = record == nil ? turn : nil
+        if let fallback {
+            // The record could not supply messages. Keep what the turn-end signal itself carried.
+            pieces = DeckMemoryFlowTranscripts.fromSignal(fallback)
         }
         if !pieces.isEmpty {
             // "user" in a session's record is not always the person: the app says who typed it when it
@@ -471,6 +476,7 @@ public actor DeckMemoryFlowEngine {
                 // The position is not moved: the same lines are read again at the next signal.
                 deps.report("The diary could not be written: " + error.localizedDescription); return
             }
+            if let fallback { signalOnlyUntil[id] = fallback.at }
         }
         if let record, record != state.records[id] { state.records[id] = record; save() }
     }
@@ -478,14 +484,13 @@ public actor DeckMemoryFlowEngine {
     /// Hoot's own stream: its events after the last one already in the diary.
     private func readHoot() async {
         guard let store else { return }
-        var turnEnded = false, first = false, lastRow: Int64?
+        var turnEnded = false, lastRow: Int64?, firstNew: Int64?
         for _ in 0..<400 {
             guard let answer = await deps.hootRead(hootReader?.position),
                   let conversation = answer["conversationId"].string else { return }
             if hootReader?.conversation != conversation {
                 // Another conversation is on Hoot's desk (first read, a new chat, another AI):
                 // read it again from where this conversation was left.
-                first = state.hoot[conversation] == nil
                 hootReader = DeckMemoryFlowHootReader(conversation: conversation, cursor: state.hoot[conversation] ?? 0)
                 continue
             }
@@ -507,8 +512,12 @@ public actor DeckMemoryFlowEngine {
                         conversation: conversation, turn: item.turn.isEmpty ? nil : item.turn, externalID: item.piece.key, at: item.piece.at,
                         meta: item.source.isEmpty ? ["ai": item.provider] : ["ai": item.provider, "source": item.source], author: author)
                 }
-                do { lastRow = try await store.appendDiary(drafts).last?.id ?? lastRow }
-                catch {
+                do {
+                    let added = try await store.appendDiary(drafts)
+                    lastRow = added.last?.id ?? lastRow
+                    // The first row said since this run started (a row already in the diary comes back with its own, older time).
+                    if let new = added.first(where: { $0.at.timeIntervalSince1970 * 1000 >= startedAt })?.id { firstNew = min(firstNew ?? new, new) }
+                } catch {
                     // Start over from the remembered position at the next move of the stream.
                     deps.report("Hoot's diary could not be written: " + error.localizedDescription)
                     hootReader = nil; return
@@ -523,11 +532,17 @@ public actor DeckMemoryFlowEngine {
             turnEnded = turnEnded || output.turnEnded
             if answer["hasMore"].bool != true { break }
         }
-        // A chat that was there before the memory existed is kept in the diary, not sent to the helper.
+        // A chat that was there before the memory existed is kept in the diary, not sent to the helper. 13 Dec (G4): only what
+        // was said BEFORE this run started counts as that (and Hoot rows already in the diary from elsewhere); the first exchange
+        // of a new chat is read like every other one, whether or not its conversation was seen empty before.
         let cursorKey = DeckMemoryKeys.helperCursor + "." + DeckMemoryFlowNames.hootSession
-        if first, let lastRow, (try? await store.value(cursorKey, owner: nil)) == nil {
-            try? await store.setValue(String(lastRow), key: cursorKey, owner: nil)
-            turnEnded = false
+        if let lastRow, (try? await store.value(cursorKey, owner: nil)) == nil {
+            if let firstNew {
+                try? await store.setValue(String(firstNew - 1), key: cursorKey, owner: nil)
+            } else {
+                try? await store.setValue(String(lastRow), key: cursorKey, owner: nil)
+                turnEnded = false
+            }
         }
         if turnEnded {
             let settings = await settings()
@@ -721,13 +736,25 @@ public actor DeckMemoryFlowEngine {
             // The AI proposed; the app's one rule function decides what is written, under the app's own labels.
             let writes = DeckMemoryFlowRules.turn(answer, stamp: stamp,
                 boardRow: isHoot ? DeckMemoryFlowNames.hootBoardRow : DeckMemoryFlowNames.sessionRow(session), boardKind: isHoot ? .chat : .session,
-                asking: board.sessions[session]?.status == "input", at: last.at, personSpoke: !personal.isEmpty, stored: stored, rows: first.id...last.id)
-            var written = 0, corrected = false
+                asking: board.sessions[session]?.status == "input", at: last.at, personSpoke: !personal.isEmpty, stored: stored, rows: first.id...last.id,
+                personWords: personal.map(\.text))
+            var written = 0, corrected = false, copied = 0
             for draft in writes.notes {
                 let note = try await store.addNote(draft)
                 // The store answers honestly when the same words were already in the seat: nothing was written.
                 if note.duplicateOf == nil { written += 1 }
                 if draft.type == .correction || draft.type == .preference { corrected = true }
+            }
+            // 13 Dec (G4): Hoot is one over every lead. What the person corrected or asked of a lead is also a new note in
+            // Hoot's own folder, in the same words, so Hoot knows it too. A copy never replaces anything there.
+            if case .lead(let project) = owner {
+                for draft in writes.notes where draft.author == .person && (draft.type == .correction || draft.type == .preference) {
+                    var copy = draft
+                    copy.stamp = DeckMemoryStamp(owner: .hoot, project: stamp.project ?? project, session: stamp.session, agent: stamp.agent)
+                    copy.supersedes = nil
+                    do { if try await store.addNote(copy).duplicateOf == nil { copied += 1 } }
+                    catch { deps.report("A correction was not copied into Hoot's memory: " + error.localizedDescription) }
+                }
             }
             for topic in writes.topics { try await store.updateTopic(owner, title: topic.title, body: topic.text, stamp: stamp) }
             if let update = writes.board { try await store.updateBoard(update) }
@@ -737,6 +764,7 @@ public actor DeckMemoryFlowEngine {
             try await store.setValue(String(slice.lastID), key: cursorKey, owner: nil)
             var wrote: [String] = []
             if written > 0 { wrote.append(written == 1 ? "1 note" : "\(written) notes") }
+            if copied > 0 { wrote.append(copied == 1 ? "1 copied to Hoot" : "\(copied) copied to Hoot") }
             if !writes.topics.isEmpty { wrote.append(writes.topics.count == 1 ? "1 topic updated" : "\(writes.topics.count) topics updated") }
             if writes.board?.lastResult != nil { wrote.append("the board's result line") }
             var summary = wrote.isEmpty ? "Read \(slice.rows) messages, nothing worth a note." : "Read \(slice.rows) messages, wrote " + wrote.joined(separator: ", ") + "."
@@ -949,10 +977,11 @@ public actor DeckMemoryFlowEngine {
             }
             // 3. The diary is looked at again ONLY where the person seemed to correct something and no correction was noted.
             let misses = (state.missed ?? []).filter { $0.owner == owner.key }
-            var missedLines: [String] = []
+            var missedLines: [String] = [], missedWords: [String] = []
             for miss in misses.suffix(12) {
                 let rows = (try? await store.diary(.init(session: miss.session, after: miss.first - 1, limit: 60, authors: [.person]))) ?? []
                 for row in rows where row.id <= miss.last && missedLines.count < 40 {
+                    missedWords.append(row.text)
                     missedLines.append(DeckMemoryFlowHelperPrompt.line(row, cap: 1_500, format: DeckMemoryFlowHelperPrompt.stamp()))
                 }
             }
@@ -982,12 +1011,15 @@ public actor DeckMemoryFlowEngine {
                     guard try await archive(id, as: byID[id], replacedBy: replacedBy, reason: reason) else { continue }
                     if reason == "merged" || reason == "duplicate" { merged += 1 } else if reason.hasPrefix("done") { closed += 1 } else { replaced += 1 }
                 case .add(let type, let title, let text):
-                    // A missed correction is taken only from rows the person wrote, so it holds the person's words;
-                    // it points back at those diary rows (so a rewind of that stretch takes the note with it).
+                    // The second pass needs the same evidence as the turn helper. Keep the diary range for rewind.
+                    let personal = type == .correction || type == .preference
+                    let words = personal ? DeckMemoryFlowRules.hisWords(text, in: missedWords) : nil
+                    let suggestion = personal && words == nil
                     let shownMisses = misses.suffix(12)
                     let rows: ClosedRange<Int64>? = shownMisses.map(\.first).min().flatMap { low in shownMisses.map(\.last).max().map { low...max(low, $0) } }
-                    let note = try await store.addNote(.init(title: title, body: text, type: type, stamp: DeckMemoryStamp(owner: owner), source: "tidy-up",
-                                                             diaryRange: rows, author: .person))
+                    let note = try await store.addNote(.init(title: title, body: words ?? text, type: suggestion ? "suggestion" : type,
+                        stamp: DeckMemoryStamp(owner: owner), source: "tidy-up", diaryRange: rows,
+                        author: suggestion ? (owner == .hoot ? .orchestrator : .agent) : .person))
                     if note.duplicateOf == nil { added += 1 }
                 case .ask: continue
                 }

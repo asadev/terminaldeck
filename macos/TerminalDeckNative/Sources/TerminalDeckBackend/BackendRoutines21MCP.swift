@@ -47,7 +47,7 @@ public enum BackendRoutines21MCP {
                     let caller = try await access.caller(context)
                     let viewAction = operation == "chat-view" ? try args["do"].requireString("action") : "read"
                     if operation == "chat-view" {
-                        guard caller.kind == .local, ["read", "latest", "earlier", "later"].contains(viewAction) else {
+                        guard caller.reachesLikeHoot, ["read", "latest", "earlier", "later"].contains(viewAction) else {
                             throw NativeRPCError(code: "not-granted", message: "These chat controls belong to the Mac owner.")
                         }
                     }

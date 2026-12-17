@@ -3,6 +3,30 @@ import Observation
 import TerminalDeckBackend
 import TerminalDeckNativeCore
 
+/// Arrival stays on Cloud (C18). Both the page and pictures draw this actual component.
+struct NativeArrivalProgressLine: View {
+    let model: CloudArrivalProgress.Model
+    var body: some View {
+        VStack(alignment: .leading, spacing: DeckTokens.Spacing.s8) {
+            Text(NativeArrivalWords.summary(model))
+                .font(DeckTokens.Typography.callout).monospacedDigit().lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .accessibilityIdentifier("arrival.total")
+            Group {
+                if model.catalogComplete {
+                    ProgressView(value: Double(model.percent ?? 0), total: 100)
+                } else {
+                    ProgressView().progressViewStyle(.linear)
+                }
+            }
+                .tint(DeckTokens.meter)
+                .accessibilityLabel("Checked on this Mac")
+                .accessibilityValue(model.percent.map { "\($0)%" } ?? model.title)
+        }
+        .help(model.title + " · " + NativeArrivalWords.counts(model.totals))
+    }
+}
+
 /// The one Cloud status line (owner, 14 Nov). It lives in the side panel's bottom bar, above his profile and the gear:
 /// the place the window frame already has on every page. One state in plain words (`BackendCloudStatusLineBuilder`)
 /// and one "Sync now". A click on the line opens the side panel's Cloud page; nothing else.
@@ -36,6 +60,7 @@ final class NativeCloudStatusLineModel {
         var made = BackendCloudStatusLineInput(snapshot: account.snapshot, savedSignIn: saved, online: account.online, overview: overview,
                                                memoryAnswer: memoryAnswer, syncingNow: account.syncingNow,
                                                progressRead: account.progressRead, levelAt: levelAt)
+        made.placement = NativeCloudOverview.placement(model: account)
         made.memoryChecked = memoryChecked
         made.folderAnswer = folderAnswer
         made.artifactsAnswer = artifactsAnswer
@@ -50,7 +75,8 @@ final class NativeCloudStatusLineModel {
     }
     /// The line's state changed (or a pass ended): a level state is stamped with the time it was seen level.
     func noted(_ kind: BackendCloudStatusLine.Kind, now: Date = Date()) {
-        if kind == .level { levelAt = now } else if kind == .signedOut { levelAt = nil }
+        if kind == .level, NativeStateChanges.differs(levelAt, now, "cloud.levelAt") { levelAt = now }
+        if kind == .signedOut, NativeStateChanges.differs(levelAt, nil, "cloud.levelAt") { levelAt = nil }
         // Review fix 2: while it says "Everything is…", this Mac's queue is re-read every 10 seconds (no notice exists).
         account.lineSays(level: kind == .level)
     }
@@ -58,12 +84,14 @@ final class NativeCloudStatusLineModel {
     func readMemoryAnswer() async {
         memoryTries += 1
         // This keeps the existing status refresh cadence; no delete question is read or answered.
-        memoryAnswer = nil; folderAnswer = nil; artifactsAnswer = nil
+        if NativeStateChanges.differs(memoryAnswer, nil, "cloud.memoryAnswer") { memoryAnswer = nil }
+        if NativeStateChanges.differs(folderAnswer, nil, "cloud.folderAnswer") { folderAnswer = nil }
+        if NativeStateChanges.differs(artifactsAnswer, nil, "cloud.artifactsAnswer") { artifactsAnswer = nil }
         // Only for "<N> removed by an AI tonight · Bin": the Bin groups alone, at most once a minute (the line itself
         // refreshes every 10 seconds; the owners' Bin reads are not needed that often).
         if binReadAt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true, let groups = await NativeCloudDeleteOwners.binGroups() {
             binReadAt = Date()
-            if binGroups != groups { binGroups = groups }
+            if NativeStateChanges.differs(binGroups, groups, "cloud.binGroups") { binGroups = groups }
         }
         if !memoryChecked { memoryChecked = true }
     }
@@ -75,7 +103,11 @@ final class NativeCloudStatusLineModel {
     /// `cloud.status`: the line and the space per kind, exactly as on screen.
     func wire() -> NativeRPCValue {
         let space = BackendCloudSpace.make(account.snapshot, bytesLeft: account.storageLeft)
-        return .object([.init("statusLine", current().wireValue), .init("space", space.wireValue)])
+        var fields: [NativeRPCValue.Field] = [.init("statusLine", current().wireValue), .init("space", space.wireValue)]
+        if let rows = NativeCloudOverview.placement(model: account) {
+            fields.append(.init("placement", .array(rows.map(\.wireValue))))
+        }
+        return .object(fields)
     }
 }
 
@@ -141,8 +173,7 @@ struct SidebarCloudStatusLine: View {
 }
 
 /// Same everywhere (15 Nov): the line left the side panel ("Just keep it inside the settings. Inside the cloud section"),
-/// but what kept it current stays, drawing nothing: the queue re-read while level, the time it was last level, and the
-/// memory question read every 10 seconds, so the Cloud item's mark and Settings › Cloud say the same as before.
+/// The invisible sidebar mark watches attention and account status. The Cloud page owns the live progress reads.
 struct NativeCloudStatusWatch: View {
     var account = NativeCloudAccount.shared
     var model = NativeCloudStatusLineModel.shared
@@ -158,13 +189,13 @@ struct NativeCloudStatusWatch: View {
         if NativeCloudOffers.shows(.syncSwitches), NativeCloudDisplayGate.shared.shows || account.snapshot.phase != .signedOut {
             let kind = model.current().kind
             Color.clear.frame(width: 0, height: 0).accessibilityHidden(true).allowsHitTesting(false)
-                .onAppear { account.lineShown(true); model.noted(kind) }
-                .onDisappear { account.lineShown(false) }
+                .onAppear { model.noted(kind) }
                 .onChange(of: kind) { _, next in model.noted(next) }
                 .onChange(of: account.syncingNow) { _, running in if !running { model.noted(model.current().kind) } }
                 .task {
                     while !Task.isCancelled {
                         await model.readMemoryAnswer()
+                        await account.refreshSidebarProgressIfDue()
                         try? await Task.sleep(for: .seconds(10))
                     }
                 }
@@ -293,10 +324,14 @@ struct NativeCloudStatusShortLive: View {
     let open: () -> Void
     var body: some View {
         if NativeCloudOffers.shows(.syncSwitches), NativeCloudDisplayGate.shared.shows || account.snapshot.phase != .signedOut {
-            NativeCloudStatusShort(line: model.current(), open: {
+            let line = model.current()
+            NativeCloudStatusShort(line: line, open: {
                 if model.current().opensBin { NativeCloudContentsModel.shared.chooseShelf(kind: nil) }
                 open()
             })
+            .onAppear { account.lineShown(true); model.noted(line.kind) }
+            .onDisappear { account.lineShown(false) }
+            .onChange(of: line.kind) { _, kind in model.noted(kind) }
         }
     }
 }

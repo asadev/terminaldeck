@@ -10,6 +10,18 @@ import TerminalDeckBackend
             .init("model", .string("test")), .init("sequence", .number(0)), .init("events", .array([])),
             .init("alive", .bool(true)), .init("busy", .bool(true))]), source: .session(UUID().uuidString, provider: "codex"))
     }
+    func testConnectedAgentQueueEditsKeepTheActualEditorOutsideTheText() async throws {
+        let chat = model()
+        let first = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "first", keyName: "First")
+        let second = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "second", keyName: "Second")
+        _ = try await chat.queueTool("queue", id: nil, text: BackendConnectedAgentDelivery.message("Original", caller: first),
+            context: BackendConnectedAgentDelivery.context(.object([]), caller: first), caller: first)
+        let id = try XCTUnwrap(chat.queuedMessages.first?.id)
+        _ = try await chat.queueTool("edit", id: id, text: BackendConnectedAgentDelivery.message("Edited", caller: second),
+            context: BackendConnectedAgentDelivery.context(.object([]), caller: second), caller: second)
+        XCTAssertEqual(chat.queuedMessages.first?.draft.text, "From Second (your connected agent): Edited")
+        XCTAssertEqual(chat.queuedMessages.first?.context?["source"]["kind"], .string("connected-agent:second"))
+    }
     func testBusyCaptureKeepsImageAndNoteWithoutChangingDraft() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("capture-queue-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

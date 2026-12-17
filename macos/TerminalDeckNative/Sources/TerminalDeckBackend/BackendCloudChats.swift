@@ -42,6 +42,19 @@ public enum BackendCloudChats {
     public static let maximumRawBytes = 8 * 1_048_576
     public static let toolStreamsMax = 256
     public static let tailCheckBytes = 4_096
+    /// 14 Dec (SYNC-UPLOADER.md, A): the service's rule for a tool stream's name (`tool:` + 1-200 of `A-Za-z0-9._-`,
+    /// raised from 100 on the service in the same batch). ONE part with a longer name made the service refuse the WHOLE
+    /// 6.4 MB tick, which went again every ~45 s for 8 days (4.2 GB). A file the rule would refuse is not sent.
+    public static let toolNameMax = 200
+    public static func toolNameAllowed(_ name: String) -> Bool {
+        (1...toolNameMax).contains(name.utf8.count) && name.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a) || byte == 0x2e || byte == 0x5f || byte == 0x2d
+        }
+    }
+    /// After the service refuses a tick, piece or snap (not 404, not `chats_full`): wait, 10 minutes doubling to 1 hour,
+    /// instead of sending the same bytes again at the next round.
+    public static let refusedWaitMs: Int64 = 600_000
+    public static let refusedWaitMaxMs: Int64 = 3_600_000
 
     // MARK: The list row (contract §1, the Mac's own list)
 
@@ -237,6 +250,15 @@ public final class BackendCloudChatsLocator: @unchecked Sendable {
     /// Terminal Deck's own AI login folders' parents (`<data>/account-logins`, `<data>/agent-homes`): earlier chats.
     public let ownRoots: [URL]
     private let lock = NSLock()
+    /// Tool files already named in the log as not sent (`toolNameAllowed`): each is said once per launch, not every round.
+    private var skippedTools: Set<String> = []
+    private func noteSkipped(_ names: [String]) {
+        let new = lock.withLock { names.filter { skippedTools.insert($0).inserted } }
+        for name in new {
+            CloudSyncDiagnostics.shared.info("chats: a tool result file is not sent: its name (\(name.utf8.count) characters) is longer than "
+                + "\(BackendCloudChats.toolNameMax) or not plain letters, digits, dot, dash or underscore; the chat itself still goes up")
+        }
+    }
     private var codexFound: [String: (url: URL?, at: Date)] = [:]
     private var geminiFound: [String: (url: URL?, at: Date)] = [:]
     public init(claudeHomes: [String], codexHomes: [String], geminiHome: String, chats: URL, hoot: URL, ownRoots: [URL] = []) {
@@ -268,10 +290,13 @@ public final class BackendCloudChatsLocator: @unchecked Sendable {
             }
             guard let raw = best?.0 else { return .none }
             let side = raw.deletingPathExtension().appendingPathComponent("tool-results", isDirectory: true)
-            let tools = ((try? FileManager.default.contentsOfDirectory(at: side, includingPropertiesForKeys: nil)) ?? [])
-                .filter { !$0.lastPathComponent.hasPrefix(".") }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-                .prefix(BackendCloudChats.toolStreamsMax)
-            return .init(raw: raw, tools: Array(tools), readable: .claude, provider: .claude)
+            let listed = ((try? FileManager.default.contentsOfDirectory(at: side, includingPropertiesForKeys: nil)) ?? [])
+                .filter { !$0.lastPathComponent.hasPrefix(".") }
+            // A name the service would refuse is not sent (the chat's own history still goes up); one line per file.
+            let tools = listed.filter { BackendCloudChats.toolNameAllowed($0.lastPathComponent) }
+            if tools.count < listed.count { noteSkipped(listed.map(\.lastPathComponent).filter { !BackendCloudChats.toolNameAllowed($0) }) }
+            return .init(raw: raw, tools: Array(tools.sorted { $0.lastPathComponent < $1.lastPathComponent }.prefix(BackendCloudChats.toolStreamsMax)),
+                         readable: .claude, provider: .claude)
         case "codex":
             guard let raw = cached(&codexFound, id, find: {
                 for home in codexHomes {
@@ -422,6 +447,16 @@ public actor BackendCloudChatsUploader {
     var closeSoon: Set<String> = []
     /// A tick whose answer was lost: sent again, same id and bytes, before anything new.
     var pendingTick: (body: Data, plans: [Plan], list: String?, introduce: [String], close: [String])?
+    /// 14 Dec (SYNC-UPLOADER.md, A): after the service refused a tick, piece or snap (not 404, not `chats_full`), nothing
+    /// goes up until this time: 10 minutes, doubling to 1 hour, back to 10 after an accepted call. One log line each time.
+    var refusedUntil: Int64 = 0
+    var refusedWait: Int64 = 0
+    func refused(_ path: String, status: Int, code: String?) {
+        refusedWait = refusedWait == 0 ? BackendCloudChats.refusedWaitMs : min(refusedWait * 2, BackendCloudChats.refusedWaitMaxMs)
+        refusedUntil = clock() + refusedWait
+        CloudSyncDiagnostics.shared.info("chats: the Cloud refused POST /v1" + path + " (" + String(status) + (code.map { " " + $0 } ?? "")
+            + "); chats wait " + String(refusedWait / 60_000) + " min before the next try")
+    }
     /// Files the catch-up still has to send (for the status line), by the last look.
     public private(set) var sourceBytes: Int64 = 0
     let clock: @Sendable () -> Int64
@@ -723,6 +758,7 @@ public actor BackendCloudChatsUploader {
     public func round(_ listed: [BackendCloudChats.Listed]) async -> Outcome {
         guard !missing else { return .missing }
         guard !full else { return .later }
+        guard clock() >= refusedUntil else { return .later }
         await resume()
         guard !missing else { return .missing }
         for session in needsHead { await refreshHead(session) }
@@ -813,9 +849,10 @@ public actor BackendCloudChatsUploader {
             return .later
         case .refused(let status, let code, _):
             if status == 404 { return .missing }
-            if code == "chats_full" { full = true }
+            if code == "chats_full" { full = true } else { refused("/chats/tick", status: status, code: code) }
             return .later
         case .ok(let answer):
+            refusedWait = 0
             let decoded = try? JSONDecoder().decode(TickAnswer.self, from: answer)
             if let list {
                 state.listFingerprint = list; state.listAt = clock()
@@ -882,6 +919,7 @@ public actor BackendCloudChatsUploader {
         guard now.gen == held.gen, now.pieces == held.pieces, now.pieced == held.pieced else { return false }
         switch answer {
         case .ok(let reply):
+            refusedWait = 0
             let decoded = try? JSONDecoder().decode(PieceAnswer.self, from: reply)
             now.pieced = decoded?.pieced ?? (held.pieced + Int64(bytes.count))
             now.pieces = (decoded?.index).map { $0 + 1 } ?? (held.pieces + 1)
@@ -899,14 +937,14 @@ public actor BackendCloudChatsUploader {
             setStream(session, name, now)
             save()
             return true
-        case .refused(_, let code, _):
+        case .refused(let status, let code, _):
             switch code {
             case "binned": var s = state.sessions[session] ?? Session(); s.binned = true; state.sessions[session] = s
             case "not_yours": var s = state.sessions[session] ?? Session(); s.notYours = true; state.sessions[session] = s; movedAway(session, nil)
             case "chats_full": full = true
             case "piece_boundary", "piece_mismatch", "chat_offset", "old_gen":
                 if name == "read" { restart(session, "read", source: now.source) } else { needsHead.insert(session) }
-            default: break
+            default: refused("/chats/piece", status: status, code: code)
             }
             save()
             return false
@@ -920,7 +958,7 @@ public actor BackendCloudChatsUploader {
     /// ONE catch-up piece: the readable copies of every listed session first, then the histories themselves, newest
     /// used first. The caller waits 2 s between steps, at background priority. False: nothing is left to catch up.
     public func catchUpStep(_ listed: [BackendCloudChats.Listed], earlier: Bool = true) async -> Bool {
-        guard !missing, !full, headChecked else { return false }
+        guard !missing, !full, headChecked, clock() >= refusedUntil else { return false }
         let now = clock()
         let order = listed.sorted { $0.row.lastUsedAt > $1.row.lastUsedAt }
         for item in order where item.source.readable == .claude || item.source.readable == .codex {
@@ -1039,11 +1077,12 @@ public actor BackendCloudChatsUploader {
         switch await call("POST", "/chats/snap", data) {
         case .ok:
             var after = state.sessions[id] ?? Session(); after.snapSha = sha; after.snapChangedAt = nil; state.sessions[id] = after
-        case .refused(_, let code, _):
+        case .refused(let status, let code, _):
             var after = state.sessions[id] ?? Session()
             if code == "binned" { after.binned = true }
             if code == "not_yours" { after.notYours = true; movedAway(id, nil) }
             if code == "chats_full" { full = true }
+            if ![Optional("binned"), "not_yours", "chats_full"].contains(code) { refused("/chats/snap", status: status, code: code) }
             state.sessions[id] = after
         case .lost: break
         }
@@ -1202,6 +1241,8 @@ public enum BackendCloudSessionsRead {
         /// The service's `self`: a session of this very machine.
         public let mine: Bool?
         public let readable: Bool?
+        /// Readable stream event count, maintained separately from the last-use time.
+        public var readEventCount: Int?
         public let closedAt: Double?
         /// Step 2: what the session needs to continue on another Mac (the owner's list row), and its move.
         public var cwd: String?
@@ -1229,6 +1270,7 @@ public enum BackendCloudSessionsRead {
         enum CodingKeys: String, CodingKey {
             case ref, sessionId, name, lastUsedAt, project, ai, kind, status, machine, machineName, machineOn, readable, closedAt
             case cwd, login, conversationId, startedAt, codeAt, move, movedFrom, movedAt
+            case readEventCount = "events"
             case mine = "self"
         }
         public init(ref: String, name: String, lastUsedAt: Double, project: BackendCloudChats.Project?, ai: String?, kind: String? = nil,
@@ -1260,10 +1302,11 @@ public enum BackendCloudSessionsRead {
                       first: Int(value["first"].number ?? 0), count: Int(value["count"].number ?? Double(events.count)), events: events)
         }
     }
-    /// The account's sessions, every page (at most 10 pages of 500). `earlier`: the closed sessions whose chat is kept.
+    /// The account's sessions, every page. Conversation age and account size never truncate history.
     public static func list(_ send: BackendCloudChatsUploader.Send, earlier: Bool) async -> (machines: [Machine], rows: [Row])? {
         var machines: [Machine] = [], rows: [Row] = [], after: String?
-        for _ in 0..<10 {
+        var cursors = Set<String>()
+        while true {
             var path = "/sessions?limit=500" + (earlier ? "&earlier=1" : "")
             if let after, let query = after.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) { path += "&after=" + query }
             guard let answer = try? await send("GET", path, Data()), answer.status == 200,
@@ -1271,17 +1314,35 @@ public enum BackendCloudSessionsRead {
             if machines.isEmpty { machines = page.machines ?? [] }
             rows += page.sessions ?? []
             guard let next = page.next, !next.isEmpty else { break }
+            guard cursors.insert(next).inserted else { return nil }
             after = next
         }
         return (machines, rows)
     }
-    /// One page of a session's readable copy: the newest (`before` nil) or the one before event `before`; `after`: new
-    /// events since (polling while it is open).
-    public static func chat(_ send: BackendCloudChatsUploader.Send, ref: String, before: Int? = nil, after: Int? = nil) async -> ChatPage? {
-        guard let query = ref.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) else { return nil }
+    public enum ChatRead: Sendable {
+        case page(ChatPage)
+        case wait(Duration)
+        case unavailable
+    }
+
+    /// One page of a session's readable copy; a throttled reader can resume the same cursor when allowed.
+    public static func chatRead(_ send: BackendCloudChatsUploader.Send, ref: String, before: Int? = nil, after: Int? = nil) async -> ChatRead {
+        guard let query = ref.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-_."))) else {
+            return .unavailable
+        }
         var path = "/chats/read?session=" + query
         if let before { path += "&before=\(before)&limit=200" } else if let after { path += "&after=\(after)&limit=200" } else { path += "&last=200" }
-        guard let answer = try? await send("GET", path, Data()), answer.status == 200 else { return nil }
-        return ChatPage(answer.data)
+        guard let answer = try? await send("GET", path, Data()) else { return .unavailable }
+        if answer.status == 429 {
+            let delay = (try? NativeRPCValue.parseJSON(answer.data))?["error"]["retryAfterMs"].number ?? 60_000
+            return .wait(.milliseconds(Int64(max(250, min(delay, 60_000)))))
+        }
+        guard answer.status == 200, let page = ChatPage(answer.data) else { return .unavailable }
+        return .page(page)
+    }
+
+    public static func chat(_ send: BackendCloudChatsUploader.Send, ref: String, before: Int? = nil, after: Int? = nil) async -> ChatPage? {
+        guard case .page(let page) = await chatRead(send, ref: ref, before: before, after: after) else { return nil }
+        return page
     }
 }

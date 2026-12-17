@@ -222,12 +222,12 @@ struct NativeAIKeySettingsEditor: View {
 
                     AiLevelPicker(level: Binding(get: { key.level }, set: { model.setLevel(key.id, $0) }), disabled: model.busy)
 
-                    if key.level == .full {
-                        Text(AiAppsLines.askingNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-
                     AiSwitchRow(label: "Your tasks", help: AiAppsLines.tasksHelp(key.tasks, limited: key.folders != nil),
                                 more: AiAppsLines.tasksMore, isOn: key.tasks, disabled: model.busy) { model.setTasks(key.id, $0) }
+
+                    AiSwitchRow(label: "Compact tool list", help: "Show the everyday tools first.",
+                                more: "All other allowed tools stay available through tools_describe and tools_run.",
+                                isOn: key.compact, disabled: model.busy) { model.setCompact(key.id, $0) }
 
                     AiFolderPicker(available: state.folders, chosen: key.folders, busy: model.busy) { model.setFolders(key.id, $0) }
 
@@ -441,7 +441,6 @@ private struct AiNewKeyForm: View {
     let model: AiAppsSettingsModel
     @State private var name = ""
     @State private var level: AiAccessLevel = .work
-    @State private var askFirst = true
     @State private var limit: [String]?
     @FocusState private var focused: Bool
 
@@ -457,9 +456,6 @@ private struct AiNewKeyForm: View {
                     .onChange(of: name) { _, value in if value.count > 60 { name = String(value.prefix(60)) } }
             }
             AiLevelPicker(level: $level, disabled: false)
-            if level == .full {
-                Text(AiAppsLines.askingNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
             AiFolderPicker(available: folders, chosen: limit, busy: model.busy) { limit = $0 }
             HStack {
                 NativeSessionButton("Make key", action: make)
@@ -476,7 +472,7 @@ private struct AiNewKeyForm: View {
     private func make() {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return }
-        model.create(name: trimmed, level: level, askFirst: askFirst, folders: limit)
+        model.create(name: trimmed, level: level, folders: limit)
     }
 }
 
@@ -495,6 +491,7 @@ private struct AiNewKeyMade: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("“\(made.name)” is ready").font(.headline)
             NativeCodingAINotice(tone: .warn, text: "Copy the key now. It is shown only this once — lose it and you make a new one.")
+            Text("Key").font(.callout)
             HStack {
                 Text(made.key).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                 Spacer(minLength: 8)
@@ -536,11 +533,22 @@ private struct AiNewKeyMade: View {
                 }
             }
 
+            if let address = setup.address {
+                Text("Address").font(.callout)
+                AiSnippet(text: address)
+                AiCopyButton(id: "address", value: address)
+            }
+            if let header = setup.header {
+                Text("Header").font(.callout)
+                AiSnippet(text: header)
+                AiCopyButton(id: "header", value: header)
+            }
+
             if let snippet = setup.snippet {
                 AiSnippet(text: snippet)
                 HStack {
                     AiCopyButton(id: "snippet-\(app.rawValue)-\(place.rawValue)", value: snippet)
-                    if app.web {
+                    if shownApp == .chatgpt {
                         Text("The link holds the key. Treat it like a password.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -649,14 +657,14 @@ final class AiAppsSettingsModel {
     func setInternet(_ on: Bool) { if NativeCloudOffers.shows(.aiAppsInternet) { run("ai-apps:internet", [on]) } }
     func rename(_ id: String, _ name: String) { run("ai-apps:rename", [id, name]) }
     func setLevel(_ id: String, _ level: AiAccessLevel) { run("ai-apps:level", [id, level.rawValue]) }
-    func setAskFirst(_ id: String, _ on: Bool) { run("ai-apps:ask-first", [id, on]) }
+    func setCompact(_ id: String, _ on: Bool) { run("ai-apps:compact", [id, on]) }
     func setTasks(_ id: String, _ on: Bool) { run("ai-apps:tasks", [id, on]) }
     func setFolders(_ id: String, _ folders: [String]?) { run("ai-apps:folders", [id, folders.map { $0 as Any } ?? NSNull()]) }
     func revoke(_ id: String) { run("ai-apps:revoke", [id]) }
     func stopPush(_ id: String, _ subscription: String) { run("ai-apps:events-stop", [id, subscription]) }
 
-    func create(name: String, level: AiAccessLevel, askFirst: Bool, folders: [String]?) {
-        let input: [String: Any] = ["name": name, "level": level.rawValue, "askFirst": askFirst, "folders": folders.map { $0 as Any } ?? NSNull()]
+    func create(name: String, level: AiAccessLevel, folders: [String]?) {
+        let input: [String: Any] = ["name": name, "level": level.rawValue, "folders": folders.map { $0 as Any } ?? NSNull()]
         run("ai-apps:create", [input]) { [weak self] result in
             guard let self, let result, result.ok, let key = result.key, let id = result.id else { return }
             self.making = false

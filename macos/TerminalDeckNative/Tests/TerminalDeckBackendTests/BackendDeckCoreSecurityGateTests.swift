@@ -99,7 +99,7 @@ final class BackendDeckCoreSecurityGateTests: XCTestCase {
         let ordinary = try policy { _, _ in .init(value: .object([.init("ok", .bool(true))]), summary: .object([.init("changed", .number(1))])) }
         let forced = try policy("password.fill", tier: .read, mustAnswer: true, run: { _, _ in .init(value: .null) })
         let control = try BackendDeckCoreSecurityControl(log: .init(directory: try temporary()), consent: broker, policies: [ordinary, forced])
-        let caller = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "key1", keyName: "ChatGPT", askFirst: false)
+        let caller = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "key1", keyName: "ChatGPT", askFirst: true)
         let done = await control.call(name: "settings.write", arguments: .object([]), options: .init(caller: caller))
         XCTAssertTrue(done.ok); XCTAssertEqual(done.row["confirmed"]["by"], .string("standing:key:key1")); XCTAssertTrue(done.row["detail"].string?.contains("without asking") == true)
         // Asad, 11 Oct: no app card for a forced tool either; it runs as a recorded change.

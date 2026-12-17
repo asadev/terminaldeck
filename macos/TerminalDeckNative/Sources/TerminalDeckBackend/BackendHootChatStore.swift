@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import TerminalDeckNativeCore
 
 /// One app-owned durable conversation. No CLI transcript or terminal fallback.
@@ -158,6 +159,9 @@ public actor BackendHootChatStore {
     /// The person's last message whose answer the app's end cut off (found when this store opened at launch): Hoot
     /// carries on with it by itself once it is awake, once. Cleared when the person sends something else.
     private var pendingContinuation: (turn: String, text: String)?
+    /// The person's last turn of a conversation that arrived from another Mac (P2-M5): it is never carried on by
+    /// itself here. Written in the file's header on every save, so the mark outlives the arrived copy's own flag.
+    private var inertTurn: String?
     /// Why the next stop happens ("person": the Stop button; "quit": the app is closing), written on its interrupted line.
     private var stopReason: String?
     /// 15 Nov (Asad's recording: every reply was "[ede_diagnostic] …"): the turn an interrupt was sent for, and who
@@ -254,7 +258,7 @@ public actor BackendHootChatStore {
         events.removeAll { sequences.contains($0.sequence) }
         setAside.append(.object([.init("id", .string(id)), .init("at", .number(Date().timeIntervalSince1970 * 1000)), .init("reason", .string(reason)),
                                  .init("events", .array(gone.map(\.wireValue)))]))
-        if setAside.count > 40 { setAside.removeFirst(setAside.count - 40) }
+        // Set-aside exchanges are original chat history, with no age or count cutoff.
         // The CLI still remembers what was taken out: its next start is a clean desk built from what is left.
         sessionID = nil; deskTokens = 0; deskMeasuredTurn = ""
         do { try persist() } catch { events = before; setAside = parts; throw error }
@@ -630,6 +634,43 @@ public actor BackendHootChatStore {
     /// The conversation was saved with its pictures inline and they are now files: its next save keeps the original
     /// as `chat.json.pre-media` first and is written to the disk before it replaces the file (Reviewer 28 Oct).
     private var convertedInline = false
+    /// Raw records are immutable between saves in the usual append-only path. Keep their JSON
+    /// once, so a small metadata change does not re-encode a lifetime of conversations.
+    private struct HistoryFileStamp: Equatable {
+        let inode: UInt64, size: Int64, modifiedSeconds: Int, modifiedNanoseconds: Int
+        static func read(_ file: URL) -> Self? {
+            var value = stat()
+            guard lstat(file.path, &value) == 0 else { return nil }
+            return .init(inode: UInt64(value.st_ino), size: value.st_size,
+                         modifiedSeconds: value.st_mtimespec.tv_sec, modifiedNanoseconds: value.st_mtimespec.tv_nsec)
+        }
+    }
+    private struct HistoryEncoding {
+        var events: [HootChatEvent] = []
+        var bytes = Data("{\"events\":[".utf8)
+        var ends: [Int] = []
+        var persistedFile: URL?
+        var persistedStamp: HistoryFileStamp?
+
+        mutating func update(_ current: [HootChatEvent]) throws -> Int {
+            var common = 0
+            while common < min(events.count, current.count), events[common] == current[common] { common += 1 }
+            let offset = common == 0 ? Data("{\"events\":[".utf8).count : ends[common - 1]
+            if common == events.count, common == current.count { return offset }
+            bytes.removeSubrange(offset..<bytes.count)
+            ends.removeSubrange(common..<ends.count)
+            for event in current.dropFirst(common) {
+                if !ends.isEmpty { bytes.append(0x2c) }
+                bytes.append(try event.wireValue.encodedJSON())
+                ends.append(bytes.count)
+            }
+            events = current
+            return offset
+        }
+    }
+    private var historyEncoding = HistoryEncoding()
+    /// Actual bytes written by the last save, excluding APFS's shared unchanged blocks.
+    private(set) var lastHistoryBytesWritten = 0
     public init(file: URL, provider: HootChatProvider = .claude, consent: BackendDeckCoreSecurityConsentBroker? = nil,
                 consentNow: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 * 1000 }, retainAllHistory: Bool = false) throws {
         self.retainAllHistory = retainAllHistory
@@ -654,7 +695,15 @@ public actor BackendHootChatStore {
         forkHistoryPrefix = savedBoundary?["forkHistoryPrefix"].bool == true
         appliedWindow = history.window; handover = history.handover; lastContext = history.lastContext
         // Opened at launch: an answer the app's last end cut off is carried on by itself once Hoot is awake.
-        pendingContinuation = forkHistoryPrefix ? nil : Self.cutOffTurn(history.events, uncertain: history.queued, before: Date().timeIntervalSince1970 * 1000)
+        inertTurn = history.inertTurn ?? (history.cloudInert ? Self.lastPersonTurn(history.events) : nil)
+        pendingContinuation = forkHistoryPrefix || history.cloudInert ? nil : Self.cutOffTurn(history.events, uncertain: history.queued, before: Date().timeIntervalSince1970 * 1000, inert: inertTurn)
+        _ = try historyEncoding.update(events)
+        let loadedStamp = HistoryFileStamp.read(file)
+        if !convertedInline, let loadedStamp, let saved = try? Data(contentsOf: file, options: .mappedIfSafe),
+           loadedStamp == HistoryFileStamp.read(file), saved.starts(with: historyEncoding.bytes) {
+            historyEncoding.persistedFile = file
+            historyEncoding.persistedStamp = loadedStamp
+        }
     }
     /// Older journals saved queued user rows without their delivery id. Bind them before
     /// the queue can be removed, so a later restart cannot mistake them for accepted input.
@@ -668,39 +717,41 @@ public actor BackendHootChatStore {
     }
     struct History { var id: String, events: [HootChatEvent], sessionID: String?, contextKey: String?, setAside: [NativeRPCValue], window: Int?, handover: String?
         var lastContext: (tokens: Int, at: Double, session: String)? = nil
-        var queued: [BackendHootQueuedMessage] = [] }
+        var queued: [BackendHootQueuedMessage] = []
+        var cloudInert = false
+        var inertTurn: String? = nil }
     /// The file's own provider must match (a file is one AI's), but the events in it may come from several AIs: the
     /// conversation the person sees travels with Hoot when it changes AI (Asad, 12 Oct). The CLI's own id never does.
     static func readHistory(file: URL, provider: HootChatProvider, retainAllHistory: Bool = false) throws -> History {
         if FileManager.default.fileExists(atPath: file.path) {
             let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
-            let value = try NativeRPCValue.parseJSON(bytes, maximumBytes: retainAllHistory ? max(bytes.count, historyByteLimit) : historyByteLimit)
+            let value = try NativeRPCValue.parseJSON(bytes, maximumBytes: max(bytes.count, historyByteLimit))
             guard value["provider"].string == provider.rawValue else { throw NativeRPCError.malformed("Hoot's saved conversation belongs to another provider.") }
             let savedID = try value["conversationId"].requireString("conversationId", nonempty: true)
             let events = try (value["events"].elements ?? []).map(HootChatEvent.init(wire:))
-            guard (retainAllHistory || events.count <= 4000), events.allSatisfy({ $0.conversationID == savedID }),
+            guard events.allSatisfy({ $0.conversationID == savedID }),
                   zip(events, events.dropFirst()).allSatisfy({ $0.sequence < $1.sequence }) else { throw NativeRPCError.malformed("Hoot's saved events are inconsistent.") }
             return .init(id: savedID, events: events, sessionID: value["sessionId"].string, contextKey: value["contextKey"].string,
                          setAside: value["setAside"].elements ?? [], window: value["window"].number.map { Int($0) }, handover: value["handover"].string,
                          lastContext: value["contextReading"]["tokens"].number.flatMap { tokens in
                              value["contextReading"]["sessionId"].string.map { (tokens: Int(tokens), at: value["contextReading"]["at"].number ?? 0, session: $0) } },
-                         queued: try (value["queuedMessages"].elements ?? []).map(BackendHootQueuedMessage.init(wire:)))
+                         queued: try (value["queuedMessages"].elements ?? []).map(BackendHootQueuedMessage.init(wire:)),
+                         cloudInert: value["cloudHistoryInert"].bool == true, inertTurn: value["cloudInertTurn"].string)
         }
         return .init(id: UUID().uuidString.lowercased(), events: [], sessionID: nil, contextKey: nil, setAside: [], window: nil, handover: nil)
     }
     /// The person's last message (not a background turn, not one the app sent in) when the app's end cut its answer
     /// off: no "completed", not stopped by the person, not carried on before, last written before `before` and less
     /// than a day ago. nil otherwise.
-    static func cutOffTurn(_ events: [HootChatEvent], uncertain: [BackendHootQueuedMessage] = [], before: Double) -> (turn: String, text: String)? {
-        guard let cut = unanswered(events, uncertain: uncertain) else { return nil }
+    static func cutOffTurn(_ events: [HootChatEvent], uncertain: [BackendHootQueuedMessage] = [], before: Double, inert: String? = nil) -> (turn: String, text: String)? {
+        guard let cut = unanswered(events, uncertain: uncertain), cut.turn != inert else { return nil }
         guard let last = events.filter({ $0.turnID == cut.turn }).map(\.at).max(), last < before, before - last < 86_400_000 else { return nil }
         return cut
     }
     /// The person's last message when its answer never finished and nobody chose that: no "completed", not stopped by
     /// the person, not carried on before.
     static func unanswered(_ events: [HootChatEvent], uncertain: [BackendHootQueuedMessage] = []) -> (turn: String, text: String)? {
-        guard let user = events.last(where: { $0.record.kind == .user && !$0.turnID.hasPrefix(BackendHootBackgroundTurn.turnPrefix)
-                && ($0.record.value["context"]["source"]["kind"].string ?? "").isEmpty }) else { return nil }
+        guard let user = lastPersonMessage(events) else { return nil }
         let turn = events.filter { $0.turnID == user.turnID }
         // A saved user row precedes stdin. Only its matching receipt permits an automatic restart.
         if let delivery = user.record.value["clientMessageId"].string {
@@ -716,6 +767,11 @@ public actor BackendHootChatStore {
               !turn.contains(where: { $0.record.kind == .error && !restartLines.contains($0.record.value["text"].string ?? "") }) else { return nil }
         return (user.turnID, user.record.value["text"].string ?? "")
     }
+    private static func lastPersonMessage(_ events: [HootChatEvent]) -> HootChatEvent? {
+        events.last(where: { $0.record.kind == .user && !$0.turnID.hasPrefix(BackendHootBackgroundTurn.turnPrefix)
+            && ($0.record.value["context"]["source"]["kind"].string ?? "").isEmpty })
+    }
+    static func lastPersonTurn(_ events: [HootChatEvent]) -> String? { lastPersonMessage(events)?.turnID }
     /// The chat's own lines when Hoot's program ended under it (a cut, not a failure of the AI).
     static let restartLines: Set<String> = ["Hoot stopped before finishing that answer. It is starting again.",
                                             "Hoot stopped unexpectedly and is starting again."]
@@ -790,6 +846,110 @@ public actor BackendHootChatStore {
         try persist()
     }
     public var historyFileURL: URL { file }
+
+    /// Sign-in can finish after Hoot's empty owner was constructed. Adopt the arriving
+    /// document only before this owner has work; never interrupt a process or submit input.
+    @discardableResult public func reloadCloudHistoryIfEmpty() throws -> Bool {
+        guard events.isEmpty, process == nil, !busy, !rebinding, initialization == nil,
+            hostedSessionID == nil, queuedMessages.isEmpty,
+            FileManager.default.fileExists(atPath: file.path) else { return false }
+        let saved = try Self.readHistory(file: file, provider: provider, retainAllHistory: true)
+        guard !saved.events.isEmpty else { return false }
+        identity.set(provider: provider, conversation: saved.id)
+        events = saved.events.map { BackendChatMedia.keep($0, in: Self.mediaFolder(file)) }
+        convertedInline = events != saved.events
+        sequence = saved.events.last?.sequence ?? 0
+        sessionID = saved.sessionID; contextKey = saved.contextKey
+        setAside = saved.setAside; appliedWindow = saved.window; handover = saved.handover
+        lastContext = saved.lastContext
+        // A source Mac's unfinished turn and delivery queue never become startup work here.
+        pendingContinuation = nil; queuedMessages = []; turnID = saved.events.last?.turnID ?? ""
+        inertTurn = saved.inertTurn ?? Self.lastPersonTurn(saved.events)
+        completedTurn = saved.events.last(where: { [.user, .completed, .interrupted].contains($0.record.kind) })?.record.kind == .completed
+        publish(reset: true)
+        return true
+    }
+
+    public struct ArrivalRawMaterial: Sendable {
+        public let conversationID: String
+        public let provider: HootChatProvider
+        public let file: URL
+        public let raw: BackendArrivalChats.Raw
+    }
+    /// Reads the native persisted document, with runtime state still present in the raw bytes.
+    /// Projection is a separate placement step. An unsaved stream is unavailable, never reconstructed.
+    public func arrivalRawMaterial() throws -> ArrivalRawMaterial {
+        guard !rebinding, !streamUnsaved else { throw BackendArrivalChats.Failure.changedSource }
+        let raw = try BackendArrivalAppChats.openRaw(root: file.deletingLastPathComponent(), relative: file.lastPathComponent)
+        return .init(conversationID: conversationID, provider: provider, file: file, raw: raw)
+    }
+
+    private var arrivalCaptureBinding: BackendCloudBrainAppChats.ArrivalCaptureOwner?
+    private var arrivalRawObservers: [UUID: (BackendCloudBrainAppChats.ArrivalCaptureOwner, AsyncStream<Void>.Continuation)] = [:]
+
+    public struct ArrivalRawObservation: Sendable {
+        public let events: AsyncStream<Void>
+        public let cancel: @Sendable () async -> Void
+    }
+
+    public func arrivalObserveRawChanges(subject: String, lifetime: CloudArrivalWriteLifetime) throws -> ArrivalRawObservation {
+        let owner = try arrivalCaptureOwner(subject: subject, lifetime: lifetime)
+        let id = UUID(), pair = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        arrivalRawObservers[id] = (owner, pair.continuation)
+        pair.continuation.onTermination = { [weak self] _ in Task { await self?.arrivalRemoveRawObserver(id) } }
+        return .init(events: pair.stream, cancel: { [weak self] in await self?.arrivalRemoveRawObserver(id) })
+    }
+
+    private func arrivalRemoveRawObserver(_ id: UUID) {
+        arrivalRawObservers.removeValue(forKey: id)?.1.finish()
+    }
+
+    /// Called by the retained enabled account assembly, with its real root/identity/keeper owners.
+    /// Binding compares identities only; it performs no file, key, provider or process IO.
+    public func arrivalBindCapture(_ owners: BackendCloudBrainAppChats.ArrivalCaptureOwners,
+      context: BackendArrivalComposition.AttachmentContext, authority: BackendArrivalW4AI.Authority) async throws {
+        guard context.capabilities.enabled, context.capabilities.storageEntitled,
+          context.subject == authority.subject, context.lifetime === authority.lifetime,
+          context.capabilities.unlock.brainEpoch == owners.brainEpoch else {
+            throw BackendCloudBrainAppChats.ArrivalFailure.invalidBinding
+        }
+        try await context.check()
+        try arrivalBindCapture(owners, authority: authority)
+    }
+
+    func arrivalBindCapture(_ owners: BackendCloudBrainAppChats.ArrivalCaptureOwners,
+      authority: BackendArrivalW4AI.Authority) throws {
+        try authority.checkSynchronous()
+        guard arrivalCaptureBinding == nil,
+          owners.roots.hootRoot.standardizedFileURL.path == initialFile.deletingLastPathComponent().standardizedFileURL.path else {
+            throw BackendCloudBrainAppChats.ArrivalFailure.invalidBinding
+        }
+        arrivalCaptureBinding = .init(owners: owners, authority: authority, validateHoot: { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await self.arrivalCheckSavedHistory()
+        })
+    }
+
+    private func arrivalCheckSavedHistory() throws {
+        guard !rebinding, !streamUnsaved else { throw BackendCloudBrainAppChats.ArrivalFailure.changedOriginal }
+    }
+
+    public func arrivalCaptureOwner(subject: String, lifetime: CloudArrivalWriteLifetime) throws
+      -> BackendCloudBrainAppChats.ArrivalCaptureOwner {
+        guard let owner = arrivalCaptureBinding, owner.subject == subject, owner.lifetime === lifetime else {
+            throw BackendCloudBrainAppChats.ArrivalFailure.ownerUnavailable
+        }
+        return owner
+    }
+
+    public func arrivalUnbindCapture(subject: String, lifetime: CloudArrivalWriteLifetime) async {
+        guard let owner = arrivalCaptureBinding, owner.subject == subject, owner.lifetime === lifetime else { return }
+        arrivalCaptureBinding = nil
+        let observations = arrivalRawObservers.filter { $0.value.0 === owner }.map(\.key)
+        for id in observations { arrivalRemoveRawObserver(id) }
+        await owner.stop()
+    }
+
     public var alive: Bool { hostedSnapshot?["alive"].bool ?? (process?.alive == true) }
     /// Why Hoot's CLI last ended (exit, crash, or a settings change), for the log.
     private var endReason: String?
@@ -800,6 +960,12 @@ public actor BackendHootChatStore {
     public func takeEndReason() -> String? { defer { endReason = nil }; return endReason }
     public var processPID: Int32? { process?.processPID }
     public var isBusy: Bool { busy }
+    public var hasLocalToolTurn: Bool {
+        guard busy, consentOrigin == "window", let user = events.last(where: { $0.record.kind == .user }),
+              user.turnID == turnID else { return false }
+        // Connected agents retain their authenticated source even when the desk owns the consent surface.
+        return user.record.value["context"]["source"]["kind"].string?.hasPrefix("connected-agent:") != true
+    }
 
     // MARK: Background tasks whose process is gone (9 Nov, Asad: "Working · 1 running" for two days)
     // An idle chat's AI writes no finish for a background task until its next turn, so the record is closed here when
@@ -1330,7 +1496,7 @@ public actor BackendHootChatStore {
         guard !busy else { throw NativeRPCError(code: "busy", message: "Hoot is already answering.") }
         guard let process, process.alive else { throw NativeRPCError(code: "unavailable", message: "Hoot is not awake yet.") }
         // Still the person's last message, still without an answer (they may have sent something else meanwhile).
-        guard Self.unanswered(events, uncertain: queuedMessages)?.turn == turn else { return }
+        guard Self.unanswered(events, uncertain: queuedMessages)?.turn == turn, turn != inertTurn else { return }
         let token = generation
         let line = BackendHootHandover.restartLine(text)
         var delivered = line
@@ -1369,15 +1535,15 @@ public actor BackendHootChatStore {
         if FileManager.default.fileExists(atPath: file.path) { archive = try Self.archive(file, conversation: previousID) }
         await stop()
         try Task.checkCancellation()
-        let previousEvents = events, previousSequence = sequence, previousSession = sessionID, previousContext = contextKey
-        events = []; sequence = 0; sessionID = nil; contextKey = nil; setAside = []; undoable = nil; handover = nil; pendingContinuation = nil; claudeResumeAt = nil; forkHistoryPrefix = false
+        let previousEvents = events, previousSequence = sequence, previousSession = sessionID, previousContext = contextKey, previousInert = inertTurn
+        events = []; sequence = 0; sessionID = nil; contextKey = nil; setAside = []; undoable = nil; handover = nil; pendingContinuation = nil; claudeResumeAt = nil; forkHistoryPrefix = false; inertTurn = nil
         turnID = ""; lastError = nil; pending = [:]; answered = []; completedTurn = false; cliStatus = nil
         identity.set(provider: provider, conversation: UUID().uuidString.lowercased())
         do {
             try append(.init(.session, value: .object([.init("newChat", .bool(true))])))
             return snapshot().setting("archivedPath", .string(archive.path))
         } catch {
-            events = previousEvents; sequence = previousSequence; sessionID = previousSession; contextKey = previousContext
+            events = previousEvents; sequence = previousSequence; sessionID = previousSession; contextKey = previousContext; inertTurn = previousInert
             identity.set(provider: provider, conversation: previousID)
             throw error
         }
@@ -1807,35 +1973,46 @@ public actor BackendHootChatStore {
         let record = BackendChatMedia.keep(record, in: Self.mediaFolder(file))
         let event = HootChatEvent(conversationID: conversationID, turnID: turn ?? turnID, sequence: sequence, provider: provider, record: record)
         events.append(event)
-        if !retainAllHistory, events.count > 4000 {
-            events = Self.projectedRoutingHistory(events)
-            if events.count > 4000 { events.removeFirst(events.count - 4000) }
-        }
         if Self.streamed(record) { streamUnsaved = true; streamUnpublished = true; scheduleStreamFlush(); return }
         try persist()
         publish(reset: false)
     }
-    /// Hoot's own conversation file stays under this size (the reader refuses a bigger one).
+    /// Legacy parser buffer hint. This is not a raw conversation retention limit.
     static let historyByteLimit = 16 * 1_048_576
-    private func encodedHistory() throws -> Data {
+    private func historyValue(includeEvents: Bool) -> NativeRPCValue {
         var value = NativeRPCValue.object([.init("version", .number(1)), .init("conversationId", .string(conversationID)),
             .init("provider", .string(provider.rawValue)), .init("sessionId", sessionID.map(NativeRPCValue.string) ?? .null),
-            .init("contextKey", contextKey.map(NativeRPCValue.string) ?? .null), .init("claudeResumeAt", claudeResumeAt.map(NativeRPCValue.string) ?? .null), .init("forkHistoryPrefix", .bool(forkHistoryPrefix)), .init("events", .array(events.map(\.wireValue)))])
+            .init("contextKey", contextKey.map(NativeRPCValue.string) ?? .null), .init("claudeResumeAt", claudeResumeAt.map(NativeRPCValue.string) ?? .null), .init("forkHistoryPrefix", .bool(forkHistoryPrefix)), .init("events", .array(includeEvents ? events.map(\.wireValue) : []))])
         if !queuedMessages.isEmpty { value = value.setting("queuedMessages", .array(queuedMessages.map(\.wire))) }
         if !setAside.isEmpty { value = value.setting("setAside", .array(setAside)) }
         if let appliedWindow { value = value.setting("window", .number(Double(appliedWindow))) }
         if let handover { value = value.setting("handover", .string(handover)) }
+        if let inertTurn { value = value.setting("cloudInertTurn", .string(inertTurn)) }
         if let lastContext, lastContext.session == sessionID {
             value = value.setting("contextReading", .object([.init("tokens", .number(Double(lastContext.tokens))), .init("at", .number(lastContext.at)), .init("sessionId", .string(lastContext.session))]))
         }
-        return try value.encodedJSON()
+        return value
     }
-    /// Whole-file writes so far (tests count them).
+    private func encodedHistory() throws -> Data { try historyValue(includeEvents: true).encodedJSON() }
+    /// Successful history saves so far (tests count them).
     private(set) var historyWrites = 0
     private func persist() throws {
-        var bytes = try encodedHistory()
-        if !retainAllHistory, bytes.count > Self.historyByteLimit { try shed(); bytes = try encodedHistory() }
-        guard retainAllHistory || bytes.count <= Self.historyByteLimit else { throw NativeRPCError(code: "history-limit", message: "Hoot's conversation reached its storage limit.") }
+        var encoding = historyEncoding
+        let unchanged = try encoding.update(events)
+        // Put the small changing header after the raw array; this is the same version-1 JSON
+        // document, with member order changed so appending never shifts old conversation bytes.
+        let header = historyValue(includeEvents: false)
+        let fields = (header.fields ?? []).filter { $0.key != "events" }
+        var tail = Data("]".utf8)
+        for field in fields {
+            tail.append(0x2c)
+            tail.append(try NativeRPCValue.string(field.key).encodedJSON())
+            tail.append(0x3a)
+            tail.append(try field.value.encodedJSON())
+        }
+        tail.append(0x7d)
+        var bytes = encoding.bytes
+        bytes.append(tail)
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if convertedInline {
             // The first save without the inline pictures: the original kept once, then this save made durable.
@@ -1843,11 +2020,36 @@ public actor BackendHootChatStore {
             BackendChatMedia.syncFolder(Self.mediaFolder(file))
             try BackendChatMedia.durableWrite(bytes, to: file)
             convertedInline = false
+            lastHistoryBytesWritten = bytes.count
+        } else if encoding.persistedFile == file, let stamp = encoding.persistedStamp,
+                  stamp == HistoryFileStamp.read(file) {
+            let temporary = file.deletingLastPathComponent().appendingPathComponent(".hoot-save-" + UUID().uuidString)
+            defer { unlink(temporary.path) }
+            if clonefile(file.path, temporary.path, UInt32(CLONE_NOFOLLOW)) == 0,
+               stamp == HistoryFileStamp.read(file) {
+                let handle = try FileHandle(forWritingTo: temporary)
+                defer { try? handle.close() }
+                try handle.seek(toOffset: UInt64(unchanged))
+                try handle.write(contentsOf: bytes[unchanged...])
+                try handle.truncate(atOffset: UInt64(bytes.count))
+                try handle.synchronize()
+                guard rename(temporary.path, file.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                lastHistoryBytesWritten = bytes.count - unchanged
+            } else {
+                // Other filesystems retain the previous atomic full-write behavior.
+                try bytes.write(to: file, options: .atomic)
+                lastHistoryBytesWritten = bytes.count
+            }
         } else {
             try bytes.write(to: file, options: .atomic)
+            lastHistoryBytesWritten = bytes.count
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        encoding.persistedFile = file
+        encoding.persistedStamp = HistoryFileStamp.read(file)
+        historyEncoding = encoding
         streamUnsaved = false; streamSavedAt = .now; historyWrites += 1
+        for observer in arrivalRawObservers.values { observer.1.yield(()) }
     }
     /// Over the size limit the conversation sheds its oldest parts by size, the way the 4,000-event cap sheds them by
     /// count: refusing the write cut every later answer off and restarted Hoot again and again until a New chat (#84).
@@ -1894,16 +2096,11 @@ public actor BackendHootChatStore {
         let archive = folder.appendingPathComponent("chat-archive-" + id + "-" + UUID().uuidString.lowercased() + ".json")
         try FileManager.default.copyItem(at: source, to: archive)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600, .modificationDate: Date()], ofItemAtPath: archive.path)
-        pruneArchives(in: folder)
         return archive
     }
-    static func pruneArchives(in folder: URL, keep: Int = keptArchives) {
-        let key = URLResourceKey.contentModificationDateKey
-        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [key]) else { return }
-        let dated = files.filter { $0.lastPathComponent.hasPrefix("chat-archive-") && $0.pathExtension == "json" }
-            .map { ($0, (try? $0.resourceValues(forKeys: [key]).contentModificationDate) ?? .distantPast) }
-        for (old, _) in dated.sorted(by: { $0.1 > $1.1 }).dropFirst(keep) { try? FileManager.default.removeItem(at: old) }
-    }
+    /// Compatibility entry point for old callers. These are current conversation originals, not
+    /// replaced-version/Bin expiry. Only the retained raw keeper may retire its acknowledged refs.
+    static func pruneArchives(in folder: URL, keep: Int = keptArchives) {}
     private func accept(_ incoming: HootChatRecord, token: UUID) throws {
         guard generation == token else { return }
         var record = incoming

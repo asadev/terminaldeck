@@ -212,7 +212,7 @@ public enum BackendHootChatCLI {
     /// Hoot's deck tools that only read: they never ask, at the CLI or in the app.
     public static let readOnlyDeckTools: Set<String> = ["tools_describe", "sessions_list", "sessions_get", "sessions_result", "sessions_transcript",
         "projects_list", "git_status", "git_diff", "alerts_list", "settings_read", "memory_search", "memory_card_read", "memory_board_read",
-        "memory_diary_read", "playbook_read", "hoot_chat_read", "hoot_chat_background"]
+        "memory_diary_read", "playbook_read", "hoot_chat_read", "hoot_chat_background", DeckMemoryBriefing.wireName]
     /// The mode the person chose always reaches the CLI, whatever this Mac's own Claude settings say (H10, 11 Oct:
     /// with no flag, a personal `defaultMode: bypassPermissions` and `allow: Bash` let "Ask first" ask nothing).
     /// Ask first uses the CLI's `default` mode plus ask rules (which beat a personal allow rule);

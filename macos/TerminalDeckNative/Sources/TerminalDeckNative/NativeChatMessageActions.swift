@@ -4,7 +4,7 @@ import TerminalDeckNativeCore
 
 extension NativeHootChatModel {
     func messageAction(_ action: String, row: HootChatRow) -> Bool {
-        guard !readOnly else { return false }
+        guard !readOnly, row.sequence > 0 else { return false }
         if source.isHoot { return action == "rewind" ? canRewind : action == "fork" && HootChatActions.fork != nil }
         guard !providerConversationMissing else { return false }
         return messageActions.contains { ($0["rowId"].string == row.id || $0["sequence"].number == Double(row.sequence)) && $0[action].bool == true }
@@ -41,7 +41,7 @@ extension NativeCompositionProduction {
                 let id = try args["sessionId"].requireString("session", nonempty: true)
                 let resolved = try await gate.authority.resolve(caller)
                 let meta = try await gate.authority.requireSession(id, native: caller)
-                guard resolved.caller.kind == .local, meta.chat == true else { throw NativeRPCError(code: "not-granted", message: "Ask the Mac owner to rewind this Chat.") }
+                guard resolved.caller.reachesLikeHoot, meta.chat == true else { throw NativeRPCError(code: "not-granted", message: "Ask the Mac owner to rewind this Chat.") }
                 guard let number = args["sequence"].number, number.isFinite, number.rounded() == number, number > 0, number < Double(Int.max / 2) else { throw NativeRPCError.invalidArguments("Choose a recorded message sequence.") }
                 try await gate.authorize(caller, .act, "Rewind to here? Later messages in this chat are removed from the conversation.", true)
                 let result = try await chats.rewind(id, sequence: Int(number))

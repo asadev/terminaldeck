@@ -100,7 +100,7 @@ private struct SRVFILESRig {
     let ui = BackendServersCaller(kind: .nativeUI, attended: true, context: .init(caller: .nativeApp, ownerID: "srvfiles"))
     let ai = BackendServersCaller(kind: .key, attended: false, context: .init(caller: .internalEngine, ownerID: "srvfiles"), keyID: "k1")
     let shown = BackendServersShownApps()
-    init(lookOnly: Bool = false) throws {
+    init(lookOnly: Bool = false, uploadRoot: URL? = nil) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("srvfiles-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         store = BackendServersStore(dataRoot: root, policy: .init(mayRead: true, mayWrite: true), serverAccessEnabled: false)
@@ -109,7 +109,12 @@ private struct SRVFILESRig {
         let checks = self.checks
         files = BackendServersFiles(store: store, transport: fake, dataRoot: root, policy: .init(mayRead: true, mayWrite: true),
             downloads: root.appendingPathComponent("Downloads", isDirectory: true),
-            check: { _, request in await checks.note(request.operation, request.tier) }, shownApps: shown)
+            check: { _, request in await checks.note(request.operation, request.tier) }, shownApps: shown,
+            authorizeUpload: { caller, _, file in
+                if caller.kind == .nativeUI { return }
+                let authority = BackendFilesystemAuthority(scope: { _ in .init(readRoots: uploadRoot.map { [$0] } ?? []) })
+                _ = try await authority.authorize(file.path, context: caller.context)
+            })
         fake.add("/home/deploy/notes.txt", "hello server")
         fake.add("/home/deploy/.env", "SECRET=1")
         fake.add("/home/deploy/media/beach.jpg", String(repeating: "j", count: 300))
@@ -126,6 +131,53 @@ private struct SRVFILESRig {
 }
 
 @Suite("SRVFILES server files") struct SRVFILESTests {
+    @Test func fullKeyUploadKeepsLocalFolderAuthorityIncludingSymlinkEscapes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("agent-upload-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let allowed = root.appendingPathComponent("allowed"), outside = root.appendingPathComponent("outside.txt")
+        try FileManager.default.createDirectory(at: allowed, withIntermediateDirectories: true)
+        let inside = allowed.appendingPathComponent("inside.txt"), escape = allowed.appendingPathComponent("escape.txt")
+        try Data("fixture outside".utf8).write(to: outside); try Data("fixture inside".utf8).write(to: inside)
+        try FileManager.default.createSymbolicLink(at: escape, withDestinationURL: outside)
+        let rig = try SRVFILESRig(uploadRoot: allowed)
+        defer { try? FileManager.default.removeItem(at: rig.root) }
+        let full = BackendServersCaller(kind: .key, attended: false, context: .init(caller: .internalEngine, ownerID: "srvfiles"), keyID: "full", machineID: nil, fullControlKey: true)
+        for source in [outside, escape] {
+            await #expect(throws: NativeRPCError.self) {
+                _ = try await BackendServersFilesTools.invoke("servers.files_change", arguments: .object([
+                    .init("serverId", .string(rig.server)), .init("do", .string("upload")), .init("path", .string("/home/deploy")), .init("localPath", .string(source.path))]), caller: full, files: rig.files)
+            }
+        }
+        #expect(rig.fake.uploaded.isEmpty)
+        let result = try await BackendServersFilesTools.invoke("servers.files_change", arguments: .object([
+            .init("serverId", .string(rig.server)), .init("do", .string("upload")), .init("path", .string("/home/deploy")), .init("localPath", .string(inside.path))]), caller: full, files: rig.files)
+        #expect(result["path"].string == "/home/deploy/inside.txt")
+        #expect(rig.fake.uploaded == ["/home/deploy/inside.txt"])
+        let otherFolder = root.appendingPathComponent("other-folder"), alias = root.appendingPathComponent("alias")
+        try FileManager.default.createDirectory(at: otherFolder, withIntermediateDirectories: true)
+        try Data("outside after check".utf8).write(to: otherFolder.appendingPathComponent("inside.txt"))
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: allowed)
+        let authority = BackendFilesystemAuthority(scope: { _ in .init(readRoots: [allowed]) })
+        let racing = BackendServersFiles(store: rig.store, transport: rig.fake, dataRoot: root.appendingPathComponent("racing"),
+            policy: .init(mayRead: true, mayWrite: true), check: { _, _ in }, authorizeUpload: { caller, _, file in
+                _ = try await authority.authorize(file.path, context: caller.context)
+                try FileManager.default.removeItem(at: alias)
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: otherFolder)
+            })
+        await #expect(throws: BackendServersFilesRefusal.self) {
+            _ = try await racing.upload(rig.server, local: alias.appendingPathComponent("inside.txt"), folder: "/home/deploy", caller: full)
+        }
+        let revoked = SRVFILESClock(); revoked.value = 0
+        let changingGrant = BackendServersFiles(store: rig.store, transport: rig.fake, dataRoot: root.appendingPathComponent("revoking"),
+            policy: .init(mayRead: true, mayWrite: true), check: { _, _ in revoked.value = 1 }, authorizeUpload: { caller, _, file in
+                guard revoked.value == 0 else { throw NativeRPCError(code: "access-denied", message: "Fixture folder grant removed") }
+                _ = try await authority.authorize(file.path, context: caller.context)
+            })
+        await #expect(throws: NativeRPCError.self) {
+            _ = try await changingGrant.upload(rig.server, local: inside, folder: "/home/deploy", caller: full)
+        }
+        #expect(rig.fake.uploaded == ["/home/deploy/inside.txt"])
+    }
     @Test func listsHomeByDefaultWithFoldersFirstAndPages() async throws {
         let rig = try SRVFILESRig()
         let page = try await rig.files.list(rig.server, path: "", caller: rig.ui)

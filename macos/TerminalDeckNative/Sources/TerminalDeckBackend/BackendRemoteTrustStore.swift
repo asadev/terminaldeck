@@ -71,6 +71,8 @@ public actor BackendRemoteTrustStore {
     var kinds: [String: KindRecord] = [:]
     var windowAllowed: Set<String> = [], windowDenied: Set<String> = []
     var phoneAccessLevels: [String: BackendINT2PhoneAccessLevel] = [:]
+    private var phoneListGrants: [String: (BackendRemoteDeviceKind, BackendINT2PhoneAccessLevel, BackendMCPCancellation)] = [:]
+    private var phoneContinuationGrants: [String: BackendMCPCancellation] = [:]
     /// Reach by account (R2): devices of this Mac's account admitted by the sealed handshake and the reach gate, by
     /// their host id (`reach-<deviceId>`, never a minted pairing id). In memory only, never in remote-auth.json; the
     /// pairing roster, its credentials and its approvals are not touched. Full access, as the person's own device.
@@ -89,7 +91,33 @@ public actor BackendRemoteTrustStore {
         let id = UUID(); changeObservers[id] = handler; return id
     }
     public func removeChangeObserver(_ id: UUID) { changeObservers[id] = nil }
-    func changed() { onChanged?(); for handler in changeObservers.values { handler() } }
+    func changed() {
+        invalidatePhoneGrants()
+        onChanged?(); for handler in changeObservers.values { handler() }
+    }
+    func phoneContinuationGrant(_ id: String) -> BackendMCPCancellation? {
+        guard kindOf(id) == .mine, phoneAccess(id) == .full else { return nil }
+        if let grant = phoneContinuationGrants[id] { return grant }
+        let grant = BackendMCPCancellation()
+        phoneContinuationGrants[id] = grant
+        return grant
+    }
+    func phoneListAccess(_ id: String) -> (BackendINT2PhoneAccessLevel?, BackendMCPCancellation?) {
+        let level = phoneAccess(id)
+        guard let level, level.permits("list") else { return (level, nil) }
+        if let saved = phoneListGrants[id] { return (level, saved.2) }
+        let grant = BackendMCPCancellation()
+        phoneListGrants[id] = (kindOf(id), level, grant)
+        return (level, grant)
+    }
+    private func invalidatePhoneGrants() {
+        for (id, saved) in phoneListGrants where kindOf(id) != saved.0 || phoneAccess(id) != saved.1 {
+            phoneListGrants.removeValue(forKey: id)?.2.cancel()
+        }
+        for id in Array(phoneContinuationGrants.keys) where kindOf(id) != .mine || phoneAccess(id) != .full {
+            phoneContinuationGrants.removeValue(forKey: id)?.cancel()
+        }
+    }
     public func approvedPhoneCount() -> Int {
         devices.filter { $0.approved && !$0.revoked && (phoneAccessLevels[$0.id] != nil || ["ios", "android"].contains($0.platform ?? "")) }.count
     }
@@ -105,7 +133,7 @@ public actor BackendRemoteTrustStore {
             identity = loaded; lease = held
         } catch { throw error }
     }
-    public func close() { localWebPairing.cancel(); cancelPairing(); lease = nil; identity = nil; devices = []; attempts = [:]; decoySalt = Data(); phoneAccessLevels = [:]; reachAdmitted = [:]; resumeTickets = [:] }
+    public func close() { localWebPairing.cancel(); cancelPairing(); lease = nil; identity = nil; devices = []; attempts = [:]; decoySalt = Data(); phoneAccessLevels = [:]; reachAdmitted = [:]; resumeTickets = [:]; invalidatePhoneGrants() }
     public func hostIdentity() throws -> BackendRemoteHostIdentity { try requireOpen(); guard let identity else { throw BackendRemoteTrustFailure.closed }; return identity }
     public func listDevices() -> [BackendRemoteDevice] { devices.map(\.publicDevice) }
     public func device(_ id: String) -> BackendRemoteDevice? { devices.first { $0.id == id }?.publicDevice }
@@ -121,6 +149,7 @@ public actor BackendRemoteTrustStore {
     /// Removed, switched off or signed out: nil forgets every reach device.
     public func forgetReachDevice(_ hostDeviceId: String?) {
         if let hostDeviceId { reachAdmitted[hostDeviceId] = nil } else { reachAdmitted = [:] }
+        invalidatePhoneGrants()
     }
     public func isReachDevice(_ id: String) -> Bool { reachAdmitted[id] != nil }
     public func handshakePolicy() -> (knownKeys: Set<Data>, permitUnknown: Bool) {

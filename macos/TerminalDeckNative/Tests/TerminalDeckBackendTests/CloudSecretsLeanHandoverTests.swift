@@ -114,11 +114,12 @@ final class CloudSecretsLeanHandoverTests: XCTestCase {
     func testEverySourceIsNamedAsSavedOrNotSavedAndTheStatusToolSaysSo() async throws {
         // The same list lane A admits (BackendCloudSecretsLean.sources): nothing on it can go unnamed.
         let lean = Array(BackendCloudSecretsLean.sources.keys)
-        check(Set(BackendCloudSecretsLeanCoverage.order) == Set(lean))
-        check(BackendCloudSecretsLeanCoverage.order.count == lean.count)
+        let legacy = Set(lean)
+        check(Set(BackendCloudSecretsLeanCoverage.order) == legacy)
+        check(BackendCloudSecretsLeanCoverage.order.count == legacy.count)
         check(BackendCloudSecretsLeanCoverage.order.first == "servers") // what Asad named first
         let none = BackendCloudSecretsLeanCoverage.lines(registered: [])
-        check(none.count == lean.count)
+        check(none.count == legacy.count)
         check(none.allSatisfy { $0.notSaved?.isEmpty == false && !$0.title.isEmpty })
         // 14 Nov (owner): project secret files joined the lean list; they can be saved, like the other three.
         let files = BackendProjectSecretFilesRules.sourceId
@@ -127,7 +128,7 @@ final class CloudSecretsLeanHandoverTests: XCTestCase {
         let bound = BackendCloudSecretsLeanCoverage.lines(registered: ["servers", "voice", "mcp-user", files])
         check(Set(bound.filter { $0.notSaved == nil }.map(\.sourceId)) == ["servers", "voice", "mcp-user", files])
         let left = BackendCloudSecretsLeanCoverage.notSaved(registered: ["servers", "voice", "mcp-user", files])
-        check(left.count == 5)   // 15 Nov: WhatsApp keys joined the lean list
+        check(left.count == 12)   // Released keys, key files, AI and GitHub sign-ins, browser logins, signing, browser data and AI program settings share the existing source list
         // Keys travel (15 Nov): API keys, task tokens and Receiver secrets travel; only the SSH folder's line is left.
         check(left.allSatisfy { !$0.contains("not saved") && !$0.contains("in this version") && $0.contains("saved in Cloud as soon as") })
         check(left.contains { $0.hasPrefix("API keys") } && left.contains { $0.hasPrefix("Connected-task tokens") }

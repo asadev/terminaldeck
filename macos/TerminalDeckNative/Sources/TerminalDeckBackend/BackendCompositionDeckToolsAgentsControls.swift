@@ -1,4 +1,5 @@
 import Foundation
+import os
 import TerminalDeckNativeCore
 
 /// The agent-controls owner the native graph did not have (INT-A, 7 Oct 2026).
@@ -498,10 +499,20 @@ extension BackendCompositionDeckToolsAgentControls {
     /// agent-controls.ts:1409 readModelFromTranscript: the newest transcript
     /// across every store (the session's own store replacing the primary one),
     /// walked back at most 4000 lines to the newest assistant line a real model served.
-    func readModelFromTranscript(cwd: String, configDir: String?) -> String? {
+    func readModelFromTranscript(cwd: String, configDir: String?, conversationID: String? = nil) -> String? {
         var scope = transcripts
-        if let configDir { scope.configDirectory = configDir }
-        guard let newest = try? NativeTranscriptPaths.newest(cwd, scope: scope),
+        if let configDir {
+            scope.configDirectory = configDir
+            scope.additionalConfigDirectories = []
+            scope.deviceHomesRoot = nil
+        }
+        let newest: NativeTranscriptFile?
+        if let conversationID {
+            newest = (try? NativeTranscriptPaths.projectDirectories(cwd, scope: scope))?.lazy.compactMap {
+                try? NativeTranscriptPaths.transcript(named: conversationID, in: $0, scope: scope)
+            }.first
+        } else { newest = try? NativeTranscriptPaths.newest(cwd, scope: scope) }
+        guard let newest,
               let data = try? Data(contentsOf: URL(fileURLWithPath: newest.path), options: .alwaysMapped) else { return nil }
         return Self.newestModel(in: data)
     }
@@ -540,13 +551,66 @@ extension BackendCompositionDeckToolsAgentControls {
     }
 }
 
+/// PERF (15 Dec): the session bar asks for its controls while a session prints, and every ask parsed the account's
+/// whole `.claude.json` (200-300 KB here, up to 32 MB) only to take `additionalModelOptionsCache`. That list is now
+/// parsed once per version of the file: read again only when its size, modification date or file number changed.
+final class BackendClaudeModelOptionsCache: Sendable {
+    static let shared = BackendClaudeModelOptionsCache()
+    static let maximumBytes = 32 * 1024 * 1024
+    private struct Version: Equatable, Sendable { let size: Int; let modified: Date?; let file: Int? }
+    private struct Entry: Sendable { let version: Version; let rows: [NativeRPCValue] }
+    private struct State: Sendable { var entries: [String: Entry] = [:]; var parses = 0 }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    /// Files parsed so far (for tests).
+    var parses: Int { state.withLock { $0.parses } }
+
+    /// `additionalModelOptionsCache` of that `.claude.json`: [] when it is missing, empty, over 32 MB or not JSON.
+    func rows(at file: URL) -> [NativeRPCValue] {
+        let path = file.path
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        let size = (attributes?[.size] as? Int) ?? 0
+        guard size > 0, size <= Self.maximumBytes else {
+            state.withLock { _ = $0.entries.removeValue(forKey: path) }
+            return []
+        }
+        let version = Version(size: size, modified: attributes?[.modificationDate] as? Date, file: attributes?[.systemFileNumber] as? Int)
+        if let kept = state.withLock({ $0.entries[path] }), kept.version == version { return kept.rows }
+        let raw = try? Data(contentsOf: file)
+        let rows = raw.flatMap { try? NativeRPCValue.parseJSON($0, maximumBytes: Self.maximumBytes) }?["additionalModelOptionsCache"].elements ?? []
+        state.withLock { current in
+            current.parses += 1
+            // One row per account store; a runaway number of paths starts over rather than growing.
+            if current.entries.count >= 64 { current.entries.removeAll() }
+            current.entries[path] = Entry(version: version, rows: rows)
+        }
+        return rows
+    }
+}
+
 // MARK: - readControls (agent-controls.ts:1587)
 
 extension BackendCompositionDeckToolsAgentControls {
     func readControls(sessionID: String?, cwd: String?, provider: String?, local: Bool) async -> NativeRPCValue {
+        // Session metadata wins over an early page read that has not received session:list yet.
+        let meta = if let sessionID { await access.session(sessionID) } else { nil as BackendSessionMeta? }
+        let cwd = meta?.cwd ?? cwd
+        let provider = meta?.provider ?? provider
         // Read once, so every fallback below asks about the same account (agent-controls.ts:1603).
         let store: String?
         if local, let sessionID, let configDir = access.configDir { store = await configDir(sessionID) } else { store = nil }
+        let modelOptions: NativeRPCValue
+        if local, provider == "claude", let store {
+            let directory = URL(fileURLWithPath: store)
+            let file = (directory.lastPathComponent == ".claude" ? directory.deletingLastPathComponent() : directory).appendingPathComponent(".claude.json")
+            let extras = BackendClaudeModelOptionsCache.shared.rows(at: file)
+            modelOptions = .array(extras.prefix(40).compactMap { row in
+                guard let id = row["value"].string, BackendSharedModelCatalog.isTypeableModelValue(id) else { return nil }
+                let name = row["description"].string?.components(separatedBy: " · ").first ?? row["label"].string ?? BackendCompositionSuppliers.modelLabel(id)
+                guard name.count <= 60 else { return nil }
+                return .object([.init("id", .string(id)), .init("name", .string(name))])
+            })
+        } else { modelOptions = .array([]) }
         let screen: String?
         if let sessionID { screen = await access.screen(sessionID) } else { screen = nil }
         let agent = Presence.screen(screen.flatMap(Self.readAgentFromScreen))
@@ -560,7 +624,7 @@ extension BackendCompositionDeckToolsAgentControls {
         }
         func reading(model: Reading, effort: Reading, fast: Reading, permission: Reading) -> NativeRPCValue {
             .object([.init("model", model.wire), .init("effort", effort.wire), .init("fast", fast.wire), .init("permission", permission.wire),
-                .init("live", .bool(screen != nil)), .init("agent", agent.wire), .init("gate", gate)])
+                .init("live", .bool(screen != nil)), .init("agent", agent.wire), .init("gate", gate), .init("modelOptions", modelOptions)])
         }
         if let foreign = Self.refuseByProvider(provider, agent) {
             let blocked = Reading(unavailableReason: foreign)
@@ -572,7 +636,7 @@ extension BackendCompositionDeckToolsAgentControls {
         let settings = local ? readClaudeSettings(store) : .object([])
         let model: Reading
         if let screen, let confirmed = Self.readModelFromScreen(screen) { model = Reading(value: confirmed, label: confirmed, source: "screen") }
-        else if let cwd, !cwd.isEmpty, local, let raw = readModelFromTranscript(cwd: cwd, configDir: store) {
+        else if let cwd, !cwd.isEmpty, local, store != nil, let raw = readModelFromTranscript(cwd: cwd, configDir: store, conversationID: meta?.agentSessionId) {
             model = Reading(value: raw, label: BackendCompositionSuppliers.modelLabel(raw), source: "transcript")
         } else if let screen, let welcomed = Self.readModelFromWelcome(screen) { model = Reading(value: welcomed, label: welcomed, source: "screen") }
         else { model = Self.modelFromSettings(settings) }

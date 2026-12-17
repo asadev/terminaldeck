@@ -127,6 +127,11 @@ enum BackendCloudBootFilesDisk {
     }
 
     static func read(_ folder: Int32, _ name: String, cap: Int) -> Found {
+        var stamp: BackendCloudBootFilesLooks.Stamp?
+        return read(folder, name, cap: cap, stamp: &stamp)
+    }
+    /// `stamp`: the file the bytes came from, only when it did not change while it was read.
+    private static func read(_ folder: Int32, _ name: String, cap: Int, stamp: inout BackendCloudBootFilesLooks.Stamp?) -> Found {
         guard let found = lookup(folder, name) else { return .blocked("unreadable") }
         if found == .absent { return .absent }
         if found == .twin { return .blocked("twin") }
@@ -140,6 +145,9 @@ enum BackendCloudBootFilesDisk {
         guard info.st_nlink == 1 else { return .blocked("link") }
         guard info.st_size <= off_t(cap) else { return .blocked("too-large") }
         guard let bytes = contents(descriptor, limit: cap) else { return .blocked("unreadable") }
+        var after = stat()
+        let opened = BackendCloudBootFilesLooks.Stamp(info)
+        if fstat(descriptor, &after) == 0, BackendCloudBootFilesLooks.Stamp(after) == opened, Int64(bytes.count) == opened.size { stamp = opened }
         return bytes.count <= cap ? .file(bytes) : .blocked("too-large")
     }
 
@@ -178,13 +186,15 @@ enum BackendCloudBootFilesDisk {
     /// it stays on its Mac and is counted ("secret"), asked on the sending Mac and again before a write.
     static func setupHoldsSecret(kind: CloudBootFilesPlaceKind, relative: String, bytes: Data) -> Bool {
         guard CloudBootFilesRules.secretChecked(kind: kind, relative: relative) else { return false }
-        return BackendSharedRedact.containsKnownSecret(String(decoding: bytes, as: UTF8.self))
+        // Its own pool (15 Dec): the patterns make system strings of the whole text, which otherwise stay until the look ends
+        // (2 GB over 26,860 files on the MacBook).
+        return autoreleasepool { BackendSharedRedact.containsKnownSecret(String(decoding: bytes, as: UTF8.self)) }
     }
 
     /// The new bytes under a private name in the same folder, synchronised. Returns that name.
-    private static func stage(_ folder: Int32, _ bytes: Data) throws -> String {
+    private static func stage(_ folder: Int32, _ bytes: Data, mode: mode_t? = nil) throws -> String {
         let name = ".td-cloud-" + UUID().uuidString.lowercased()
-        let descriptor = openat(folder, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, isScript(bytes) ? 0o755 : 0o644)
+        let descriptor = openat(folder, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode ?? (isScript(bytes) ? 0o755 : 0o644))
         guard descriptor >= 0 else { throw Stop(reason: "unwritable") }
         var failed = false
         bytes.withUnsafeBytes { raw in
@@ -217,12 +227,12 @@ enum BackendCloudBootFilesDisk {
     }
 
     /// A NEW file. Throws `changed` when anything already holds the name, `twin` when a twin does.
-    static func create(root: URL, relative: String, bytes: Data) throws {
+    static func create(root: URL, relative: String, bytes: Data, mode: mode_t? = nil) throws {
         let place = try open(root, relative, create: true)
         defer { close(place.folder) }
         guard let found = lookup(place.folder, place.name) else { throw Stop(reason: "unreadable") }
         guard found == .absent else { throw Stop(reason: found == .twin ? "twin" : "changed") }
-        let staged = try stage(place.folder, bytes)
+        let staged = try stage(place.folder, bytes, mode: mode)
         let linked = linkat(place.folder, staged, place.folder, place.name, 0)
         let code = errno
         unlinkat(place.folder, staged, 0)
@@ -233,7 +243,7 @@ enum BackendCloudBootFilesDisk {
 
     /// Replaces a file whose bytes have the fingerprint `expecting`, and nothing else. Returns the bytes replaced.
     @discardableResult
-    static func replace(root: URL, relative: String, bytes: Data, expecting: String) throws -> Data {
+    static func replace(root: URL, relative: String, bytes: Data, expecting: String, mode: mode_t? = nil) throws -> Data {
         let place = try open(root, relative, create: false)
         defer { close(place.folder) }
         guard let found = lookup(place.folder, place.name) else { throw Stop(reason: "unreadable") }
@@ -241,7 +251,7 @@ enum BackendCloudBootFilesDisk {
         // Looked at first: a link, a folder or other bytes under the name end it here, before anything is staged.
         guard case .file(let current) = read(place.folder, place.name, cap: CloudBootFilesFormat.maximumFileBytes),
               BackendCloudBrainMemoryHash.bytes(current) == expecting else { throw Stop(reason: "changed") }
-        let staged = try stage(place.folder, bytes)
+        let staged = try stage(place.folder, bytes, mode: mode)
         if renameatx_np(place.folder, staged, place.folder, place.name, UInt32(RENAME_SWAP)) == 0 {
             // `staged` now names what was there. Only the expected bytes may go.
             if case .file(let previous) = read(place.folder, staged, cap: CloudBootFilesFormat.maximumFileBytes),
@@ -286,7 +296,8 @@ enum BackendCloudBootFilesDisk {
     /// The boot files of one place, by the list in `CloudBootFilesRules`. Only the listed top-level files and the
     /// listed folders are opened. Of anything else in the place, at most its NAME is seen (in the listing of the
     /// place's top folder and of `.claude`, `.agents`, `.codex`, `.gemini`); it is never opened, read or entered.
-    static func walk(root: URL, kind: CloudBootFilesPlaceKind) -> Walk {
+    /// `looks` (15 Dec): a file that did not change since an earlier look keeps that look's answer and is not read again.
+    static func walk(root: URL, kind: CloudBootFilesPlaceKind, skipSetup: Bool = false, looks: BackendCloudBootFilesLooks? = nil) -> Walk {
         var walk = Walk()
         guard let top = openRoot(root) else {
             walk.reliable = false
@@ -294,6 +305,8 @@ enum BackendCloudBootFilesDisk {
             return walk
         }
         defer { close(top) }
+        let pass = looks?.begin(root, kind)
+        defer { if let pass { looks?.end(pass, whole: walk.reliable) } }
         for name in CloudBootFilesRules.files(kind) {
             guard let found = lookup(top, name) else {
                 walk.reliable = false
@@ -301,10 +314,10 @@ enum BackendCloudBootFilesDisk {
                 continue
             }
             if found == .twin { walk.gaps["twin", default: 0] += 1 }
-            if found == .exact { file(top, name, relative: name, kind: kind, into: &walk) }
+            if found == .exact { file(top, name, relative: name, kind: kind, skipSetup: skipSetup, pass: pass, into: &walk) }
         }
         // Setup files by exact path (`.claude/settings.json`, ...): only their own folder is opened, never followed.
-        for path in CloudBootFilesRules.setupFiles(kind) {
+        for path in (skipSetup ? [] : CloudBootFilesRules.setupFiles(kind)) {
             let parts = path.split(separator: "/").map(String.init)
             guard let name = parts.last else { continue }
             do {
@@ -312,7 +325,7 @@ enum BackendCloudBootFilesDisk {
                 defer { close(opened) }
                 guard let found = lookup(opened, name) else { walk.reliable = false; walk.gaps["unreadable", default: 0] += 1; continue }
                 if found == .twin { walk.gaps["twin", default: 0] += 1 }
-                if found == .exact { file(opened, name, relative: path, kind: kind, into: &walk) }
+                if found == .exact { file(opened, name, relative: path, kind: kind, skipSetup: skipSetup, pass: pass, into: &walk) }
             } catch let stop as Stop {
                 if stop.reason == "link" { walk.excluded["link", default: 0] += 1 }
                 else { walk.reliable = false; walk.gaps[stop.reason, default: 0] += 1 }
@@ -322,7 +335,7 @@ enum BackendCloudBootFilesDisk {
             do {
                 guard let opened = try descend(top, folder.split(separator: "/").map(String.init), create: false) else { continue }
                 defer { close(opened) }
-                scan(opened, prefix: folder + "/", kind: kind, depth: 1, into: &walk)
+                scan(opened, prefix: folder + "/", kind: kind, depth: 1, skipSetup: skipSetup, pass: pass, into: &walk)
             } catch let stop as Stop {
                 if stop.reason == "link" { walk.excluded["link", default: 0] += 1 }
                 else {
@@ -334,7 +347,8 @@ enum BackendCloudBootFilesDisk {
         return walk
     }
 
-    private static func scan(_ folder: Int32, prefix: String, kind: CloudBootFilesPlaceKind, depth: Int, into walk: inout Walk) {
+    private static func scan(_ folder: Int32, prefix: String, kind: CloudBootFilesPlaceKind, depth: Int, skipSetup: Bool,
+                             pass: BackendCloudBootFilesLooks.Pass?, into walk: inout Walk) {
         guard let listed = names(in: folder) else {
             walk.reliable = false
             walk.gaps["unreadable", default: 0] += 1
@@ -358,12 +372,14 @@ enum BackendCloudBootFilesDisk {
                 continue
             }
             guard (info.st_mode & S_IFMT) == S_IFDIR else {
-                file(folder, name, relative: relative, kind: kind, into: &walk)
+                file(folder, name, relative: relative, kind: kind, skipSetup: skipSetup, pass: pass, into: &walk)
                 continue
             }
-            if name.utf8.first == UInt8(ascii: ".") { walk.excluded["hidden", default: 0] += 1; continue }
+            // 14 Dec (SYNC-DRAIN.md): an AI app's own bin and download cache are not walked (`appsOwnFolder`).
+            if CloudBootFilesRules.appsOwnFolder(kind: kind, relative: relative) { walk.excluded["rebuildable", default: 0] += 1; continue }
+            if name.utf8.first == UInt8(ascii: "."), !CloudBootFilesRules.assetPath(relative), ![".system", ".claude-plugin"].contains(name) { walk.excluded["hidden", default: 0] += 1; continue }
             let lower = name.lowercased()
-            if CloudBootFilesRules.neverFolderNames.contains(lower) { walk.excluded["never", default: 0] += 1; continue }
+            if CloudBootFilesRules.neverFolderNames.contains(lower), !CloudBootFilesRules.assetPath(relative) { walk.excluded["never", default: 0] += 1; continue }
             if CloudBootFilesRules.rebuildableFolderNames.contains(lower) { walk.excluded["rebuildable", default: 0] += 1; continue }
             guard depth < CloudBootFilesFormat.maximumFolderDepth else { walk.gaps["too-deep", default: 0] += 1; continue }
             let child = openat(folder, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -372,12 +388,14 @@ enum BackendCloudBootFilesDisk {
                 walk.gaps["unreadable", default: 0] += 1
                 continue
             }
-            scan(child, prefix: relative + "/", kind: kind, depth: depth + 1, into: &walk)
+            autoreleasepool { scan(child, prefix: relative + "/", kind: kind, depth: depth + 1, skipSetup: skipSetup, pass: pass, into: &walk) }
             close(child)
         }
     }
 
-    private static func file(_ folder: Int32, _ name: String, relative: String, kind: CloudBootFilesPlaceKind, into walk: inout Walk) {
+    private static func file(_ folder: Int32, _ name: String, relative: String, kind: CloudBootFilesPlaceKind, skipSetup: Bool,
+                             pass: BackendCloudBootFilesLooks.Pass?, into walk: inout Walk) {
+        if skipSetup, CloudBootFilesRules.settingsFile(kind: kind, relative: relative) { walk.present.insert(relative); return }
         if let refusal = CloudBootFilesRules.refusal(kind: kind, relative: relative) {
             switch refusal {
             case .hidden, .never, .rebuildable: walk.excluded[refusal.rawValue, default: 0] += 1
@@ -391,20 +409,20 @@ enum BackendCloudBootFilesDisk {
             walk.present.insert(relative)
             return
         }
-        switch read(folder, name, cap: CloudBootFilesFormat.maximumFileBytes) {
+        if let known = pass?.known(folder, name, relative: relative, kind: kind) { take(known, relative, into: &walk); return }
+        var stamp: BackendCloudBootFilesLooks.Stamp?
+        switch read(folder, name, cap: CloudBootFilesFormat.maximumFileBytes, stamp: &stamp) {
         case .absent: return
         case .file(let bytes):
-            guard CloudBootFilesRules.isText(bytes) else {
-                walk.excluded["not-text", default: 0] += 1
-                walk.present.insert(relative)
-                return
-            }
-            if setupHoldsSecret(kind: kind, relative: relative, bytes: bytes) {
-                walk.excluded["secret", default: 0] += 1
-                walk.present.insert(relative)
-                return
-            }
-            walk.files.append(.init(relative: relative, bytes: Int64(bytes.count), hash: BackendCloudBrainMemoryHash.bytes(bytes)))
+            let accepted = CloudBootFilesRules.acceptsContent(kind: kind, relative: relative, bytes: bytes)
+            let checked = accepted && CloudBootFilesRules.secretChecked(kind: kind, relative: relative)
+            let secret: Bool? = checked ? setupHoldsSecret(kind: kind, relative: relative, bytes: bytes) : nil
+            let verdict = BackendCloudBootFilesLooks.Verdict(
+                stamp: stamp ?? .init(device: 0, inode: 0, size: Int64(bytes.count), modified: 0, changed: .max),
+                hash: accepted && secret != true ? BackendCloudBrainMemoryHash.bytes(bytes) : "", accepted: accepted, secret: secret)
+            // No stamp: it changed while it was read. This answer is used now and not remembered.
+            if stamp != nil { pass?.learned(relative, verdict) }
+            take(verdict, relative, into: &walk)
         case .blocked(let reason):
             walk.present.insert(relative)
             // A pipe, a device or a folder under a file's name is not text either.
@@ -415,5 +433,11 @@ enum BackendCloudBootFilesDisk {
                 if reason == "unreadable" { walk.reliable = false }
             }
         }
+    }
+    /// What a file's answer means for the walk, the same for a file read now and one that did not change.
+    private static func take(_ verdict: BackendCloudBootFilesLooks.Verdict, _ relative: String, into walk: inout Walk) {
+        if verdict.travels { walk.files.append(.init(relative: relative, bytes: verdict.stamp.size, hash: verdict.hash)); return }
+        walk.excluded[verdict.accepted ? "secret" : "not-text", default: 0] += 1
+        walk.present.insert(relative)
     }
 }

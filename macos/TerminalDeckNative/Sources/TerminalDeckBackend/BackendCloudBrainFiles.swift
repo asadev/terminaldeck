@@ -57,6 +57,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     let stateRoot: URL
     let sources: [BackendCloudBrainFilesSource]
     let pendingCategories: [String]
+    let captureAdmission: @Sendable (String, String) -> Bool
     /// Incoming records for a folder this Mac does not have (another AI account, an unmapped project) get a
     /// non-walked source from the owner so they are retained and wait for a destination instead of failing the import.
     let dynamicSource: (@Sendable (String) -> BackendCloudBrainFilesSource?)?
@@ -73,6 +74,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
 
     public init(inventoryRow: String, deviceId: String, stateRoot: URL, sources: [BackendCloudBrainFilesSource], pendingCategories: [String] = [],
                 dynamicSource: (@Sendable (String) -> BackendCloudBrainFilesSource?)? = nil, lean: Bool = false,
+                captureAdmission: (@Sendable (String, String) -> Bool)? = nil,
                 now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) throws {
         guard CloudBrainFilesFormat.engineRows.contains(inventoryRow), UUID(uuidString: deviceId) != nil, stateRoot.isFileURL, !sources.isEmpty,
               Set(sources.map(\.sourceId)).count == sources.count,
@@ -81,7 +83,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         let state = stateRoot.standardizedFileURL.path
         guard !sources.contains(where: { state == $0.root.standardizedFileURL.path || state.hasPrefix($0.root.standardizedFileURL.path + "/") }) else { throw CloudFailure.unsafeConfiguration }
         inventoryRows = [inventoryRow]; row = inventoryRow; self.deviceId = deviceId.lowercased(); self.stateRoot = stateRoot
-        self.sources = sources; self.pendingCategories = pendingCategories; self.dynamicSource = dynamicSource; self.now = now; self.lean = lean
+        self.sources = sources; self.pendingCategories = pendingCategories; self.dynamicSource = dynamicSource; self.now = now; self.lean = lean; self.captureAdmission = captureAdmission ?? { _, _ in true }
     }
 
     func database() throws -> BackendCloudBrainFilesDatabase {
@@ -139,6 +141,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
             let present = Set(walk.files)
             for relative in walk.files where paths == nil || paths!.contains(relative) {
                 if journaled >= limit { remaining = true; break }
+                guard captureAdmission(source.sourceId, relative) else { continue }
                 if try capture(source, relative: relative, db: db) { journaled += 1 }
             }
             // Removal is inferred only from a complete, reliable walk; an unreadable or missing folder never archives anything.
@@ -231,7 +234,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     // MARK: Versions (the one rule)
 
     /// Parents for the next version recorded of a path, in place of "the version the copy holds". Used once.
-    func setNextParents(sourceId: String, relative: String, parents: [String]) { nextParents[sourceId + "\n" + relative] = parents }
+    func setNextParents(sourceId: String, relative: String, parents: [String]?) { nextParents[sourceId + "\n" + relative] = parents }
 
     /// Sends this Mac's current version of a path again as a new version on top of itself, with the SAME bytes and the
     /// SAME time, so another Mac that no longer lists the clash decides it again by the one rule. false when none.
@@ -552,6 +555,7 @@ public actor BackendCloudBrainFilesPump {
     private let bound: BackendCloudBrainFilesPumpBound?
     private var task: Task<Void, Never>?
     private var draining = false
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
     /// Bytes the pump may still hand over before it reads the queue again (never more than the real room: only sends
     /// shrink the queue, and this pump is the only producer of its kind). nil = read it at the next handover.
     private var room: Int64?
@@ -590,7 +594,12 @@ public actor BackendCloudBrainFilesPump {
     /// Advances the source cursor only after every returned operation has a durable LocalReceipt.
     @discardableResult public func drainOnce(limit: Int = 16) async throws -> Int {
         guard !draining else { throw CloudFailure.unavailable }
-        draining = true; defer { draining = false }
+        draining = true
+        defer {
+            draining = false
+            let waiting = idleWaiters; idleWaiters = []
+            for waiter in waiting { waiter.resume() }
+        }
         guard (1...128).contains(limit) else { throw CloudFailure.invalidRequest }
         guard await mayHandOver() else { holding = true; room = nil; return 0 }
         holding = false
@@ -604,6 +613,12 @@ public actor BackendCloudBrainFilesPump {
         try await engine.saveLocalCursor(cursor, scope: scope)
         if let left = room { room = left - Int64(operations.count) * BackendCloudBrainFilesPumpBound.pieceBytes }
         return operations.count
+    }
+    /// The account owner can await this journal's durable handover without polling it.
+    /// A full queue/closed gate still returns: the existing holding mechanism resumes it later.
+    public func handOverAvailable() async throws {
+        while draining { await withCheckedContinuation { idleWaiters.append($0) } }
+        while try await drainOnce() > 0 { try Task.checkCancellation(); await Task.yield() }
     }
     /// 0.23.4: the owner's look (every 10 s for project folders) carries on a held pump; nothing when not holding.
     public func resumeIfHolding() async {

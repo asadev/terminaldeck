@@ -3,6 +3,32 @@ import Testing
 @testable import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
 
+private actor ArrivalLegacyPolicyProbe {
+    var observed = false
+    func note(_ value: Bool) { observed = value }
+}
+
+extension CloudSecretsAutoHandoverTests {
+    @Test func arrivalPolicyDecoratorRunsTheOriginalSignedLegacyAction() async throws {
+        let server = CloudSecretsFixtureServer()
+        await server.useServiceFacts()
+        let d = try await device(server)
+        await d.graph.catchUp()
+        let local = d.client.local, probe = ArrivalLegacyPolicyProbe()
+        await d.client.coordinator.bindArrivalPolicy { strict, legacy in
+            let carried = try await legacy.apply()
+            let book = try await local.handOverBook()
+            await probe.note(carried && book?.askOnNewDevice == strict)
+            return carried
+        }
+        do {
+            #expect(try await d.client.coordinator.setAskOnNewDevice(true))
+            #expect(await probe.observed)
+            await d.graph.seal()
+        } catch { await d.graph.seal(); throw error }
+    }
+}
+
 /// Owner's decision (14 Nov): saved passwords are on by default and open by themselves on his devices; review of
 /// 6e8f1d50 (blocker 1, points 2–8). Fixtures only: in-memory keys, the fixture service (with the pending service
 /// change: signed requests), no Keychain, no network, no real-time waits (`pause` returns at once).

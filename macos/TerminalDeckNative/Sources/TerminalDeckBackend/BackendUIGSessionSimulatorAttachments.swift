@@ -132,7 +132,7 @@ public actor BackendUIGSessionSimulatorAttachments {
         if let value = epochs[key] { return value }
         let value = UUID(); epochs[key] = value; return value
     }
-    private func live(_ id: String, slot: Int = 0) async throws -> BackendUIGSessionSimulatorIdentity {
+    func live(_ id: String, slot: Int = 0) async throws -> BackendUIGSessionSimulatorIdentity {
         guard !id.isEmpty else { throw Self.refused("A live local session is required.") }
         guard Self.slots.contains(slot) else { throw Self.refused("A session can show at most two devices.") }
         let key = Self.key(id, slot: slot)

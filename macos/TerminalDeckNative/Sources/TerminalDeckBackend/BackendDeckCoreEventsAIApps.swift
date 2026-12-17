@@ -11,7 +11,7 @@ public struct BackendDeckCoreEventsRelayFacts: Sendable {
 /// Owner-only settings, intentionally absent from the MCP tool catalogue.
 public struct BackendDeckCoreEventsAIApps: Sendable {
     public static let changedChannel = "ai-apps:changed"
-    public static let channels = ["ai-apps:state","ai-apps:create","ai-apps:rename","ai-apps:level","ai-apps:ask-first","ai-apps:tasks","ai-apps:folders","ai-apps:revoke","ai-apps:internet","ai-apps:notify","ai-apps:notify-secret","ai-apps:notify-test","ai-apps:events-stop"]
+    public static let channels = ["ai-apps:state","ai-apps:create","ai-apps:rename","ai-apps:level","ai-apps:ask-first","ai-apps:tasks","ai-apps:compact","ai-apps:folders","ai-apps:confirm-agent-door","ai-apps:revoke","ai-apps:internet","ai-apps:notify","ai-apps:notify-secret","ai-apps:notify-test","ai-apps:events-stop"]
     public let keys: BackendDeckCoreSecurityAccessKeys
     public let hub: BackendDeckCoreEventsHub?
     public let events: BackendDeckCoreEvents?
@@ -78,11 +78,17 @@ public struct BackendDeckCoreEventsAIApps: Sendable {
             switch channel {
             case "ai-apps:create":
                 let raw = argument(0), input = BackendDeckCoreEventsSupport.object([("name",raw["name"]),("level",raw["level"]),("askFirst",raw["askFirst"]),("folders",raw["folders"])])
-                let made = try await keys.create(input)
+                let made = try await keys.create(input, agentDoor: raw["agentDoor"].bool == true)
                 return await result(ok:true).setting("key",made["key"]).setting("id",made["view"]["id"])
+            case "ai-apps:confirm-agent-door":
+                guard args.count == 1 else { throw NativeRPCError.invalidArguments("Give one confirmation request.") }
+                let changed = try await keys.confirmAgentDoor(argument(0))
+                return .object([.init("ok", .bool(true)), .init("agentDoor", .bool(true)),
+                                .init("changed", .array(changed ? [.string("agentDoor")] : []))])
             case "ai-apps:rename": _ = try await keys.rename(id:id(),name:argument(1))
             case "ai-apps:level": _ = try await keys.setLevel(id:id(),level:argument(1))
             case "ai-apps:ask-first": _ = try await keys.setAskFirst(id:id(),askFirst:argument(1))
+            case "ai-apps:compact": _ = try await keys.setCompact(id:id(),on:argument(1))
             case "ai-apps:tasks": _ = try await keys.setTasks(id:id(),on:argument(1))
             case "ai-apps:folders": _ = try await keys.setFolders(id:id(),folders:argument(1))
             case "ai-apps:revoke":

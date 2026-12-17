@@ -100,7 +100,10 @@ public actor CloudConversationEnumerator {
         guard let next = cursor?.nextObject() as? URL else { finishRoot(); continue }
         file = next
       }
-      let relative = String(file.path.dropFirst(root.directory.path.count + 1))
+      let base = ArrivalNativeSystemPath.path(root.directory.path)
+      let local = ArrivalNativeSystemPath.path(file.path)
+      guard local.hasPrefix(base + "/") else { blocked(root.sourceID, "An unsafe source path was refused."); continue }
+      let relative = String(local.dropFirst(base.count + 1))
       guard Self.safeRelative(relative) else { blocked(root.sourceID, "An unsafe source path was refused."); continue }
       var info = stat()
       guard lstat(file.path, &info) == 0 else { blocked(root.sourceID, "A source entry could not be inspected."); continue }
@@ -158,8 +161,9 @@ public enum CloudConversationFileAccess {
     guard root.path.hasPrefix("/") else { throw CloudFailure.unsafeConfiguration }
     var descriptor = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     guard descriptor >= 0 else { throw CloudFailure.unavailable }
-    let rootParts = root.standardizedFileURL.path.split(separator: "/").map(String.init)
+    let rootParts = ArrivalNativeSystemPath.path(root.path).split(separator: "/").map(String.init)
     for part in rootParts {
+      guard PortablePath.validSegment(part) else { Darwin.close(descriptor); throw CloudFailure.unsafeConfiguration }
       let next = openat(descriptor, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
       Darwin.close(descriptor)
       guard next >= 0 else { throw CloudFailure.unavailable }; descriptor = next

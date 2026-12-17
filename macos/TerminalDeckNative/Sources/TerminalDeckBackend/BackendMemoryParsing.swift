@@ -7,14 +7,28 @@ public enum BackendMemoryParsing {
         public let front: [String: String]; public let body: String
         public let name: String?; public let title: String; public let links: [String]
     }
+    /// R12 CPU (15 Dec 2026, CPU snapshot of 0.23.6.15): each pattern is compiled once and kept; the link patterns were
+    /// compiled again for every note of every list (up to 5,000 notes after each memory change). Every pattern is a fixed
+    /// text in this file; at most 64 are kept. A compiled NSRegularExpression is immutable and safe to share between threads.
+    private final class Compiled: @unchecked Sendable { let lock = NSLock(); var kept: [String: NSRegularExpression] = [:] }
+    private static let compiled = Compiled()
+    static func regex(_ pattern: String) -> NSRegularExpression? {
+        if let kept = compiled.lock.withLock({ compiled.kept[pattern] }) { return kept }
+        guard let made = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return compiled.lock.withLock { () -> NSRegularExpression in
+            if let first = compiled.kept[pattern] { return first }
+            if compiled.kept.count < 64 { compiled.kept[pattern] = made }
+            return made
+        }
+    }
     static func matches(_ pattern: String, _ text: String) -> [NSTextCheckingResult] {
-        (try? NSRegularExpression(pattern: pattern).matches(in: text, range: NSRange(text.startIndex..., in: text))) ?? []
+        regex(pattern)?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []
     }
     static func group(_ match: NSTextCheckingResult, _ index: Int, _ text: String) -> String {
         guard let range = Range(match.range(at: index), in: text) else { return "" }; return String(text[range])
     }
     static func replace(_ text: String, _ pattern: String, _ with: String) -> String {
-        (try? NSRegularExpression(pattern: pattern).stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: with)) ?? text
+        regex(pattern)?.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: with) ?? text
     }
     static func trim(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     static func cut(_ text: String, _ length: Int) -> String { cut(text, 0, length) }
@@ -131,8 +145,12 @@ public struct BackendMemoryTextIndex: Sendable {
     public init() {}
     public var size: Int { docs.count }
     public func has(_ id: String) -> Bool { docs[id] != nil }
+    /// 15 Dec (memory_search timed out): the text is lower-cased ONCE. It was lower-cased again for every word found,
+    /// so a note's cost grew with its length squared: a 256 KB session note took about 5 minutes per call, a space with
+    /// two of them held the memory worker for about 25 minutes, and every memory_search waited behind it.
     public static func tokens(_ text: String) -> [String] {
-        BackendMemoryParsing.matches(#"[\p{L}\p{N}]+"#, text.lowercased()).map { BackendMemoryParsing.group($0, 0, text.lowercased()) }
+        let lower = text.lowercased()
+        return BackendMemoryParsing.matches(#"[\p{L}\p{N}]+"#, lower).map { BackendMemoryParsing.group($0, 0, lower) }
     }
     public mutating func put(id: String, title: String, body: String) {
         remove(id)

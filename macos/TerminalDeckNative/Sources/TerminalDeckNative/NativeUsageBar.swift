@@ -23,7 +23,8 @@ final class NativeUsageState {
     @ObservationIgnored private var watching = false
     /// How many bars show this session (the cluster can hold more than one while it re-fits).
     @ObservationIgnored private var shown = 0
-    @ObservationIgnored private var lastContextRead = Date.distantPast
+    @ObservationIgnored private var readingContext = false
+    @ObservationIgnored private var contextAgain = false
     @ObservationIgnored private var cap: Task<Void, Never>?
     @ObservationIgnored private var chatContext = false
     /// The engine's answer to the last usage:watch, still on its way (18 Oct, #651).
@@ -37,8 +38,8 @@ final class NativeUsageState {
     }
     func acceptChatContext(_ snapshot: Any?) {
         guard let row = snapshot as? [String: Any], row.keys.contains("contextReading") else { return }
-        guard let next = ContextReading.decode(row["contextReading"]) else { context = nil; return }
-        if next != context { context = next }
+        let next = ContextReading.decode(row["contextReading"])
+        if NativeStateChanges.differs(context, next, "usage.context") { context = next }
     }
 
     var withheld: String? {
@@ -60,6 +61,7 @@ final class NativeUsageState {
             subscriptions.append(EngineBridge.shared.on("usage:update") { [weak self] args in
                 guard let self, let next = UsageReport.update(args, sessionID: id) else { return }
                 self.acceptReport(next)
+                self.readContext(force: true)
             })
             watchCall = Task { [weak self] in
                 let next = UsageReport.decode(try? await EngineBridge.shared.invoke("usage:watch", [id]))
@@ -94,12 +96,17 @@ final class NativeUsageState {
         }
     }
 
-    /// The context window, re-read when the session prints (at most once a second) and on focus.
+    /// Read on existing output, usage and focus events. One request in flight keeps the final event.
     func readContext(force: Bool) {
-        guard withheld == nil, force || Date().timeIntervalSince(lastContextRead) >= 1 else { return }
-        lastContextRead = Date()
+        guard withheld == nil else { return }
+        if readingContext { contextAgain = true; return }
+        readingContext = true
         Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.readingContext = false
+                if self.contextAgain { self.contextAgain = false; self.readContext(force: true) }
+            }
             let raw: Any?
             switch self.target {
             case .local(let id):
@@ -112,8 +119,10 @@ final class NativeUsageState {
             case .machine: raw = await self.machine("context", force: false)
             case .server: raw = nil
             }
-            // PERF: only a changed reading is written (each write redraws the bar, once a second while output flows).
-            if let next = ContextReading.decode(raw), next != self.context { self.context = next }
+            // Only a changed reading redraws the header; a pending event is read once this call returns.
+            // 12 Dec (R7): a failed or empty read clears the ring, never keeps an older figure.
+            let next = ContextReading.decode(raw)
+            if NativeStateChanges.differs(self.context, next, "usage.context") { self.context = next }
         }
     }
 
@@ -164,17 +173,14 @@ final class NativeUsageState {
 
     private func acceptReport(_ next: UsageReport) {
         if next.account != report?.account || !next.numberedReadings.isEmpty {
-            blocked = nil
-            noLimits = false
-            failed = false
-            detail = nil
+            if NativeStateChanges.differs(blocked, nil, "usage.blocked") { blocked = nil }
+            if NativeStateChanges.differs(noLimits, false, "usage.noLimits") { noLimits = false }
+            if NativeStateChanges.differs(failed, false, "usage.failed") { failed = false }
+            if NativeStateChanges.differs(detail, nil, "usage.detail") { detail = nil }
         }
-        if next != report { report = next }
-        readAccount()
-    }
-
-    private func readAccount() {
-        accountLabel = report?.accountLabel
+        if NativeStateChanges.differs(report, next, "usage.report") { report = next }
+        let label = report?.accountLabel
+        if NativeStateChanges.differs(accountLabel, label, "usage.accountLabel") { accountLabel = label }
     }
 
 }
@@ -196,9 +202,7 @@ struct NativeUsageBar: View {
     @State private var hovering: Set<String> = []
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
-            bar(now: context.date.timeIntervalSince1970 * 1000)
-        }
+        bar(now: Date().timeIntervalSince1970 * 1000)
         .onAppear { usage.start() }
         .onDisappear { usage.stop() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in usage.readContext(force: false) }
@@ -213,28 +217,14 @@ struct NativeUsageBar: View {
         let whose = [agent, account].compactMap { $0 }.joined(separator: " · ")
         let title = UsageBarRules.title(readouts: readouts, whose: whose, unwired: !EngineBridge.shared.isReady, withheld: usage.withheld,
                                         blocked: usage.blocked, report: usage.report)
-        let reading = usage.withheld == nil && (usage.context?.isFresh(now: now) ?? false) ? usage.context : nil
-        let figure = reading?.figure(compact: tight)
-        let folded = tight && figure != nil
+        let reading = usage.withheld == nil && usage.context?.state == .ok && usage.context?.rivals == 0 ? usage.context : nil
         return HStack(spacing: 4) {
-            if let reading, figure != nil, !folded {
-                Button { send(.press(.context)) } label: {
-                    ContextStrip(reading: reading, figure: figure)
-                        .padding(.horizontal, 5).frame(height: 26)
-                        .background(Color.primary.opacity(hovering.contains("context") ? 0.07 : 0), in: .rect(cornerRadius: 7, style: .continuous))
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .onHover { hover("context", $0) }
-                .accessibilityLabel(reading.summary(now: now) ?? "Context window")
-                .deckMenu(isPresented: binding(.context), alignment: .trailing, width: 280) {
-                    if let breakdown = reading.panel(now: now) { ContextSection(panel: breakdown).deckMenuInset() }
-                }
-            }
             Button { send(.press(.plan)) } label: {
                 HStack(spacing: 5) {
-                    if folded, let reading { ContextStrip(reading: reading, figure: figure) }
-                    DeckUsageRing(percent: worst?.percent, level: worst?.level ?? .ok, reading: usage.checking)
+                    if let reading, reading.share == nil, let figure = reading.figure(compact: tight) {
+                        ContextStrip(reading: reading, figure: figure)
+                    }
+                    DeckUsageRing(percent: reading?.share ?? worst?.percent, level: reading?.level ?? worst?.level ?? .ok, reading: usage.checking)
                 }
                 .padding(.horizontal, 5).frame(height: 26)
                 .background(Color.primary.opacity(hovering.contains("plan") ? 0.07 : 0), in: .rect(cornerRadius: 7, style: .continuous))
@@ -242,10 +232,10 @@ struct NativeUsageBar: View {
             }
             .buttonStyle(.plain)
             .onHover { hover("plan", $0) }
-            .help(title)
-            .accessibilityLabel(folded && reading != nil ? "\(reading?.summary(now: now) ?? "") Plan limits: \(title)" : "Plan limits: \(title)")
+            .help(reading?.summary(now: now) ?? title)
+            .accessibilityLabel(reading != nil ? "\(reading?.summary(now: now) ?? "") Plan limits: \(title)" : "Plan limits: \(title)")
             .deckMenu(isPresented: binding(.plan), alignment: .trailing, width: 280) {
-                if folded, let breakdown = reading?.panel(now: now) {
+                if let breakdown = reading?.panel(now: now) {
                     ContextSection(panel: breakdown).deckMenuInset()
                     DeckMenuDivider()
                 }
@@ -320,6 +310,14 @@ struct NativeUsagePlanPanel: View {
 enum DeckUsageWords {
     static let none = "No reading yet"
 
+    static func name(_ value: String) -> String {
+        value.replacingOccurrences(of: "Current week (all models)", with: "Weekly")
+            .replacingOccurrences(of: "Current week (", with: "Weekly · ")
+            .replacingOccurrences(of: "Current session", with: "Session")
+            .replacingOccurrences(of: " only)", with: "")
+            .replacingOccurrences(of: ")", with: "")
+    }
+
     /// "Resets in 3 h 12 min" from the limit's own reset instant; its own words when it only describes one; nil when
     /// nothing is known about the reset.
     static func resets(_ readout: UsageReadout, now: Double) -> String? {
@@ -354,7 +352,7 @@ struct DeckUsageLimitRow: View {
         let percent = min(100, max(0, readout.percent ?? 0))
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(readout.name).font(.system(size: 12)).lineLimit(1)
+                Text(DeckUsageWords.name(readout.name)).font(.system(size: 12)).lineLimit(1)
                 Spacer(minLength: 8)
                 if readout.bar, let used = readout.percent {
                     Text(UsageFormat.percent(used) + " used").font(.system(size: 12).monospacedDigit())
@@ -410,20 +408,21 @@ struct DeckUsageRing: View {
     let percent: Double?
     let level: UsageLevel
     let reading: Bool
-    @State private var turning = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    static let spin = Animation.linear(duration: 1.1).repeatForever(autoreverses: false)
+
+    static func angle(turning: Bool) -> Double { turning ? 270 : -90 }
 
     var body: some View {
         let filled = percent.map { max(0, min(100, $0)) / 100 } ?? 0
         ZStack {
             Circle().stroke(Color.primary.opacity(0.16), lineWidth: 2)
             if reading, !reduceMotion {
-                Circle().trim(from: 0, to: 0.25)
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .rotationEffect(.degrees(turning ? 270 : -90))
-                    .animation(.linear(duration: 1.1).repeatForever(autoreverses: false), value: turning)
-                    .onAppear { turning = true }
-                    .onDisappear { turning = false }
+                NativePresentationRepeat(animation: Self.spin) { turning in
+                    Circle().trim(from: 0, to: 0.25)
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(Self.angle(turning: turning)))
+                }
             } else if filled > 0 {
                 Circle().trim(from: 0, to: max(filled, 0.03))
                     .stroke(levelColor(level), style: StrokeStyle(lineWidth: 2, lineCap: .round))
@@ -472,7 +471,7 @@ struct ContextSection: View {
                 HStack {
                     Text(fact.label).font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Text(fact.value).font(.caption)
+                    Text(fact.label == "Model" ? NativeLandingModels.name(fact.value) : fact.value).font(.caption).lineLimit(1)
                 }
             }
         }

@@ -3,8 +3,13 @@ import XCTest
 @testable import TerminalDeckNativeCore
 
 final class CloudBackupGitTests: XCTestCase, @unchecked Sendable {
+  private func scratchRoot() -> URL {
+    URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().appendingPathComponent(".arrival-legacy-git-" + UUID().uuidString.lowercased())
+  }
+
   func testS13OfflineRestoreRetainsUnpushedAndPartiallyStagedWork() async throws {
-    let f = try CloudBackupFixture(); defer { f.clean() }
+    let f = try CloudBackupFixture(gitScratchRoot: scratchRoot()); defer { f.clean() }
     let control = f.base.appendingPathComponent("git-control")
     try FileManager.default.createDirectory(at: control, withIntermediateDirectories: false)
     func git(_ args: [String], at root: URL? = nil) throws -> Data { try CloudBackupGit.run(root ?? f.source, args, control: control) }
@@ -55,7 +60,7 @@ final class CloudBackupGitTests: XCTestCase, @unchecked Sendable {
   }
 
   func testGitHistoryWithProtectedFilesIsBlockedRatherThanDowngraded() async throws {
-    let f = try CloudBackupFixture(); defer { f.clean() }
+    let f = try CloudBackupFixture(gitScratchRoot: scratchRoot()); defer { f.clean() }
     let control = f.base.appendingPathComponent("control")
     try FileManager.default.createDirectory(at: control, withIntermediateDirectories: false)
     _ = try CloudBackupGit.run(f.source, ["init"], control: control)
@@ -67,5 +72,16 @@ final class CloudBackupGitTests: XCTestCase, @unchecked Sendable {
       XCTFail("Protected Git history was exported as ordinary bytes")
     } catch { XCTAssertEqual(error as? CloudBackupError, .incomplete) }
     XCTAssertFalse(FileManager.default.fileExists(atPath: f.base.appendingPathComponent("blocked/history.bundle").path))
+  }
+}
+
+private extension CloudBackupFixture {
+  /// These checks run on either Mac; the shared legacy fixture's donor-machine path is not a test root.
+  init(gitScratchRoot: URL) throws {
+    base = gitScratchRoot
+    source = gitScratchRoot.appendingPathComponent("source")
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true,
+      attributes: [.posixPermissions: 0o700])
+    _ = try CloudBackupDirectory(path: source.path)
   }
 }

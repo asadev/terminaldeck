@@ -516,7 +516,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
     func testOnlyThePersonsOwnWordsCanBecomeAPreferenceOrACorrection() async throws {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) })
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
-        let answer = "{\"notes\": [{\"type\": \"preference\", \"title\": \"Short answers\", \"text\": \"Answers must be short.\"}, {\"type\": \"result\", \"title\": \"Login\", \"text\": \"The login screen was rebuilt.\"}]}"
+        let answer = "{\"notes\": [{\"type\": \"preference\", \"title\": \"Short answers\", \"text\": \"Answers must be short.\", \"said\": \"Always answer in short sentences\"}, {\"type\": \"result\", \"title\": \"Login\", \"text\": \"The login screen was rebuilt.\"}]}"
         let runner = Runner([.success(answer), .success(answer)])
         // A session Hoot started: the "user" side is Hoot, not the person.
         let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imatch"), userSide: .orchestrator)
@@ -1031,6 +1031,53 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(read.pieces.map(\.role), [.user, .assistant]); XCTAssertEqual(read.record.family, "items")
     }
 
+    func testOversizedGeminiJSONReadsZeroBytesAndCapturesEachTurnSignal() async throws {
+        let file = folder.appendingPathComponent("session-long.json")
+        var json = Data(#"{"messages":[{"id":"first","type":"user","content":"Old context"},{"id":"large","type":"gemini","content":""#.utf8)
+        json.append(Data(repeating: 0x61, count: 9 * 1024 * 1024))
+        json.append(Data(#""}]}"#.utf8))
+        try json.write(to: file)
+        let target = DeckMemoryFlowRecordTarget(path: file.path, roots: [folder.path], provider: "gemini", conversation: "long")
+        let initial = try DeckMemoryFlowTranscripts.readNew(target, record: nil)
+        let repeated = try DeckMemoryFlowTranscripts.readNew(target, record: initial.record)
+        for read in [initial, repeated] {
+            XCTAssertTrue(read.useTurnSignal)
+            XCTAssertEqual(read.bytesRead, 0)
+            XCTAssertTrue(read.pieces.isEmpty)
+            XCTAssertNil(read.record.lastMessageID)
+        }
+
+        let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) })
+        await store.set("0", DeckMemoryFlowKeys.tidyOn)
+        await store.set("0", DeckMemoryFlowKeys.helperOn)
+        let engine = DeckMemoryFlowEngine(.init(store: { store }, clock: clock,
+            stateFile: .init(url: folder.appendingPathComponent("flow-state.json")), runner: Runner([]),
+            locate: { _, _ in target }))
+        await engine.start()
+        for number in 1...2 {
+            var signal = turn("gemini-session", prompt: "Question \(number)", answer: "Answer \(number)", at: clock)
+            signal.provider = "gemini"
+            engine.post(.signal(.sessionTurnEnded(signal)))
+            await engine.settle()
+            clock.advance(1_000)
+        }
+        let rows = await store.rows
+        XCTAssertEqual(rows.map(\.text), ["Question 1", "Answer 1", "Question 2", "Answer 2"])
+        XCTAssertEqual(rows.map(\.conversation), Array(repeating: "long", count: 4))
+        await engine.stop()
+    }
+
+    func testMalformedGeminiJSONReportsTheBytesItActuallyRead() throws {
+        let file = folder.appendingPathComponent("session-incomplete.json")
+        let bytes = Data(#"{"messages":["#.utf8)
+        try bytes.write(to: file)
+        let target = DeckMemoryFlowRecordTarget(path: file.path, roots: [folder.path], provider: "gemini", conversation: "incomplete")
+        let read = try DeckMemoryFlowTranscripts.readNew(target, record: nil)
+        XCTAssertTrue(read.useTurnSignal)
+        XCTAssertTrue(read.pieces.isEmpty)
+        XCTAssertEqual(read.bytesRead, Int64(bytes.count))
+    }
+
     // MARK: Hoot's stream
 
     private func event(_ sequence: Int, _ kind: HootChatKind, id: String = "", turn: String = "t1", _ value: NativeRPCValue = .null) -> HootChatEvent {
@@ -1124,6 +1171,16 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(DeckMemoryFlowTidy.nextOpening(after: day(1), hour: 3, calendar: utc), day(3))
     }
 
+    func testMarkedShortHootDeliveryKeepsItsDiaryAuthor() {
+        let session = UUID().uuidString
+        defer { DeckMemoryFlowInbox.forgetTyped(sessionID: session) }
+        let text = "Use staging only", delivery = "[Lead request t-fixture] " + text
+        DeckMemoryFlowInbox.typed(sessionID: session, text: delivery, by: .orchestrator, exact: true)
+        XCTAssertNil(DeckMemoryFlowInbox.typedAuthor(sessionID: session, text: text))
+        XCTAssertEqual(DeckMemoryFlowInbox.typedAuthor(sessionID: session, text: delivery), .orchestrator)
+        XCTAssertNil(DeckMemoryFlowInbox.typedAuthor(sessionID: session, text: text))
+    }
+
     func testANoteIsReplacedOnlyByOneThatBecameTrueLaterAndNeverThePersonsByAnAgents() throws {
         // 1 = Friday (said 8:00), 2 = Monday (said 15:00), 3 = the person's own rule, 4 = an agent's result,
         // 5 = written LAST but about an EARLIER state (an import, or the nightly second look).
@@ -1153,7 +1210,18 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(late.refused.count, 2)
         let later = DeckMemoryFlowRules.turn(answer, stamp: stamp, boardRow: "chat:hoot", boardKind: .chat, asking: false, at: day(18),
                                              personSpoke: true, stored: notes, rows: 5...9)
-        XCTAssertEqual(later.notes.map(\.supersedes), ["n-2", "n-3", nil], "An explicit replacement, later in time, with the person in the conversation.")
+        XCTAssertEqual(later.notes.map(\.supersedes), ["n-2", nil, nil])
+        answer.notes = [.init(type: .correction, title: "Always release at midnight", text: "Invented rule.", replaces: 3, said: "Thanks"),
+                        .init(type: .correction, title: "Released daily", text: "Invented rule.", replaces: 3, said: "Thanks again for looking."),
+                        .init(type: .correction, title: "Invented color", text: "Make it green.", replaces: 3, said: "No, the buttons should be grey.")]
+        let verified = DeckMemoryFlowRules.turn(answer, stamp: stamp, boardRow: "chat:hoot", boardKind: .chat, asking: false,
+            at: day(18), personSpoke: true, stored: notes, personWords: ["Thanks", "Thanks again for looking.", "No, the buttons should be grey."])
+        XCTAssertEqual(verified.notes.first?.type, "suggestion")
+        XCTAssertNil(verified.notes.first?.supersedes)
+        XCTAssertEqual(verified.notes[1].type, "suggestion")
+        XCTAssertNil(verified.notes[1].supersedes)
+        XCTAssertEqual(verified.notes.last?.title, "No, the buttons should be grey.")
+        XCTAssertEqual(verified.notes.last?.supersedes, "n-3")
         XCTAssertEqual(later.notes.map(\.validFrom), [day(18), day(18), day(18)]); XCTAssertEqual(later.notes.first?.diaryRange, 5...9)
 
         // "What waits for you": an AI's turn alone never clears it; the person's answer does.

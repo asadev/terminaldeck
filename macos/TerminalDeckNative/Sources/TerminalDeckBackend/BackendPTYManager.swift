@@ -149,6 +149,26 @@ public final class BackendPTYManager: @unchecked Sendable {
         detachHOSTFrontend(); return true
     }
     public func localSessionCount() -> Int { synchronized { sessions.values.filter { $0.meta.exitCode == nil && !$0.process.exited }.count } }
+
+    private var localPresence: Bool?
+    private var localPresenceObserver: (@Sendable (Bool) -> Void)?
+    /// The notice only needs to know whether any PTY still runs in the app.
+    public func observeLocalSessionPresence(_ changed: @escaping @Sendable (Bool) -> Void) -> Bool {
+        synchronized {
+            localPresenceObserver = changed
+            let present = hasLocalSession
+            localPresence = present
+            return present
+        }
+    }
+    private var hasLocalSession: Bool { sessions.values.contains { $0.meta.exitCode == nil && !$0.process.exited } }
+    private func publishLocalSessionPresence() {
+        guard let localPresenceObserver else { return }
+        let present = hasLocalSession
+        guard localPresence != present else { return }
+        localPresence = present
+        localPresenceObserver(present)
+    }
     public func preferLocalChat(_ id: String, _ local: Bool) { synchronized { hostFrontend }?.preferLocalChat(id, local) }
     public func isHostedSession(_ id: String) -> Bool { synchronized { hostFrontend }?.owns(id) ?? false }
     /// A finished job's history is opened again in the helper: let its row back into this app's list.
@@ -232,6 +252,9 @@ public final class BackendPTYManager: @unchecked Sendable {
             process.onData = { [weak self] bytes in self?.received(id: id, bytes: bytes) }
             process.onExit = { [weak self] code in self?.exited(id: id, session: session, code: code) }
             process.start()
+            #if TD_HOST_INTEGRATED
+            publishLocalSessionPresence()
+            #endif
             return meta
         }
     }
@@ -917,6 +940,9 @@ public final class BackendPTYManager: @unchecked Sendable {
         session.settle?.cancel(); session.settle = nil
         order.removeAll { $0 == id }
         session.process.terminate()
+        #if TD_HOST_INTEGRATED
+        publishLocalSessionPresence()
+        #endif
         emit(.removed(id: id, reason: reason))
     }
 
@@ -959,6 +985,9 @@ public final class BackendPTYManager: @unchecked Sendable {
             emit(.data(id: id, text: final))
         }
         session.meta.exitCode = code
+        #if TD_HOST_INTEGRATED
+        publishLocalSessionPresence()
+        #endif
         session.settle?.cancel(); session.settle = nil
         // Even a removed session gets its one process-exit event, independently
         // of the removal event. No session is inserted back into the live map.

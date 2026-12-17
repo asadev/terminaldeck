@@ -93,6 +93,11 @@ extension NativeCompositionProduction {
             let resolved = try await NativePhoneAttachments.resolve(files, text: text, provider: provider, deviceID: device, uploads: uploads, trust: trust)
             return (resolved.attachments, resolved.text)
         }
+        // 14 Dec (Asad, 12 Dec: "Hoot should be one everywhere, same chat"): a phone's Hoot page shows the other devices'
+        // Hoot conversations from the Cloud with this Mac's, as this Mac's own Hoot page does, read again at the same moments
+        // and only for the account signed in now.
+        await bridge.setElsewhere { fetch in await NativeCloudChats.shared.hootHistoryEvents(fetch: fetch) }
+        NativeCloudChats.shared.followHootHistory { [weak bridge] in await bridge?.elsewhereChanged() ?? false }
         let owner = "native.phone-hoot"
         let lease = try await endpoint.installFeatures(ownerID: owner, features: [await bridge.feature()],
             connectionClosed: { await bridge.disconnected($0) })

@@ -122,6 +122,15 @@ public actor BackendHOSTAccountControl {
             try BackendHOSTAccountScope.require(context, mutation: request.mutation)
             guard let hookRPC else { throw BackendHOSTFailure.unavailable }
             value = try await hookRPC.invoke(request.channel, args: arguments, context: context)
+        } else if request.channel == BackendCloudProviderLoginsRPC.channel {
+            try BackendHOSTAccountScope.require(context, mutation: request.mutation)
+            guard context.caller == .nativeApp else { throw BackendHOSTFailure.authentication }
+            let signIn = signIn
+            let profiles = await service.accounts.profiles, vault = await service.accounts.vault, broker = await service.accounts.broker
+            let owner = BackendCloudProviderLogins(profiles: profiles, vault: vault, broker: broker,
+                requireWriter: { try BackendHOSTAccountScope.require(context, mutation: true) },
+                evidence: { profile in try await signIn.releasedCredentialKind(profile: profile, rpc: context) })
+            value = try await BackendCloudProviderLoginsRPC.perform(owner: owner, arguments: arguments, context: context)
         } else if request.channel == "host.usage.probe" {
             try BackendHOSTAccountScope.require(context, mutation: false)
             guard let input = arguments.first, input["provider"].string == "claude", let id = input["id"].string,
@@ -149,8 +158,10 @@ public actor BackendHOSTAccountControl {
                     field.value.string.map { (field.key, $0) }
                 })
                 value = try await BackendDefaultClaudeLogin.$environmentOverrides.withValue(overrides) {
-                    try encoded(await profiles.resolve(sessionProfileID: arg(0)["sessionProfileId"].string,
-                        projectPath: arg(0)["projectPath"].string, provider: arg(0)["provider"].string))
+                    try await BackendDefaultClaudeLogin.$asksForChoice.withValue(arg(0)["askClaudeChoice"].bool == true) {
+                        try encoded(await profiles.resolve(sessionProfileID: arg(0)["sessionProfileId"].string,
+                            projectPath: arg(0)["projectPath"].string, provider: arg(0)["provider"].string))
+                    }
                 }
             case "host.profiles.managed":
                 guard let profile = try await profiles.find(arg(0).requireString("account id", nonempty: true)) else { throw BackendAccountFailure("That account no longer exists.") }

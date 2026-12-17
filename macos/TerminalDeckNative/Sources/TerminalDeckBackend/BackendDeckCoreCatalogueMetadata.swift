@@ -5,6 +5,41 @@ import TerminalDeckNativeCore
 public typealias BackendDeckCoreCatalogueMetadata = BackendMCPTool
 
 public extension BackendMCPTool {
+    /// These routes had no ordinary-key entry in 0.23.6. Legacy routes that
+    /// gained an owner branch keep their existing audience and use the same
+    /// connected-assistant proof at the branch.
+    var effectiveKeyGrant: String? { Self.releaseKeyGrant(for: id) ?? keyGrant }
+
+    static func releaseKeyGrant(for id: String) -> String? {
+        switch id {
+        case "ai_apps.change":
+            return "owner-only"
+        case "lead.ask", "lead.answer", "inbox.read", "plugins.change", "plugins.manage", "memory.briefing":
+            return "agent-door"
+        case _ where id.hasPrefix("cloud.arrival.") || id.hasPrefix("cloud.browser.arrival."):
+            return "agent-door"
+        default: return nil
+        }
+    }
+
+    static func permitsAgentDoorBranch(_ caller: BackendDeckCoreSecurityCaller) -> Bool {
+        caller.standsInForHoot
+    }
+
+    static func leadNotificationRequiresAgentDoor(_ event: NativeRPCValue) -> Bool {
+        !event["ticket"].isNullish || event["type"].string == "stuck"
+    }
+
+    func permitsKeyGrant(_ caller: BackendDeckCoreSecurityCaller) -> Bool {
+        guard caller.kind == .key else { return true }
+        switch effectiveKeyGrant {
+        case nil: return true
+        case "tasks": return caller.tasks
+        case "agent-door": return Self.permitsAgentDoorBranch(caller)
+        default: return false
+        }
+    }
+
     var advertisedValue: NativeRPCValue {
         BackendDeckCoreCatalogueRules.object([
             ("name", .string(tool.wireName)), ("title", .string(title)), ("description", .string(tool.description)),
@@ -16,16 +51,35 @@ public extension BackendMCPTool {
     }
     func visible(to granted: Set<String>?, caller: BackendDeckCoreSecurityCaller) -> Bool {
         if audience == "keys" && caller.kind != .key { return false }
-        if audience == "copilot" && caller.kind == .key { return false }
-        if keyGrant != nil && caller.kind == .key && !(keyGrant == "tasks" && caller.tasks) { return false }
+        if audience == "copilot" && caller.kind == .key && !caller.standsInForHoot { return false }
+        if !permitsKeyGrant(caller) { return false }
         return granted == nil || granted!.contains(tool.id) || granted!.contains(tool.wireName) || aliases.contains { granted!.contains($0) }
     }
-    func asListed(keyCaller: Bool) -> Self? {
+    /// `hootLevel`: a Full-control key that stands in for Hoot (Hoot's own tools are shown to it). `compact` (16 Dec,
+    /// Duet item 5): only `BackendDeckCoreCatalogueDescribe.compactListed` stays listed; every other tool is held behind
+    /// tools_describe + tools_run, where it still runs exactly as before.
+    func asListed(keyCaller: Bool, hootLevel: Bool = false, compact: Bool = false) -> Self? {
         guard BackendUIGMemoryDiscovery.showsTool(tool) else { return nil }
-        if audience == "keys" && !keyCaller || audience == "copilot" && keyCaller { return nil }
-        return Self(tool: tool, title: title, aliases: aliases, index: index ?? (keyCaller ? keyIndex : nil),
+        if audience == "keys" && !keyCaller || audience == "copilot" && keyCaller && !hootLevel { return nil }
+        if keyCaller && tool.id == DeckMemoryBriefing.toolID { return Self(tool: tool, title: title, aliases: aliases, index: nil, audience: audience, keyIndex: nil, keyGrant: keyGrant) }
+        var held = index ?? (keyCaller ? keyIndex : nil)
+        if compact {
+            held = BackendDeckCoreCatalogueDescribe.compactListed(tool.wireName) ? nil : (title.isEmpty ? tool.wireName : title)
+        }
+        return Self(tool: tool, title: title, aliases: aliases, index: held,
                     audience: audience, keyIndex: keyIndex, keyGrant: keyGrant)
     }
+    func advertised(to caller: BackendDeckCoreSecurityCaller) throws -> Self {
+        guard caller.kind == .key, !Self.permitsAgentDoorBranch(caller) else { return self }
+        switch id {
+        case "notifications.wait":
+            return try replacingDescription(description.replacingOccurrences(of: "leads you asked that look stuck (checked when you call); ", with: ""))
+        case "notifications.list":
+            return try replacingDescription(description.replacingOccurrences(of: " Also checks leads you asked for repeated tool calls and queues stuck news.", with: ""))
+        default: return self
+        }
+    }
+
     func replacingDescription(_ description: String) throws -> Self {
         let replacement = try BackendMCPTool(id: tool.id, wireName: tool.wireName, description: description,
             inputSchema: tool.inputSchema, tier: tool.tier, advertised: tool.advertised, implementation: tool.implementation)
@@ -66,7 +120,8 @@ public struct BackendDeckCoreCatalogueRegistry: Sendable {
         metadata.first { $0.tool.id == name || $0.tool.wireName == name || $0.aliases.contains(name) }
     }
     public func listing(granted: Set<String>? = nil, caller: BackendDeckCoreSecurityCaller = .local) throws -> [BackendDeckCoreCatalogueMetadata] {
-        try BackendDeckCoreCatalogueDescribe.advertised(metadata.filter { $0.visible(to: granted, caller: caller) }, run: BackendDeckCoreCatalogueDescribe.needsRunner(caller), keyCaller: caller.kind == .key, runOnlyWithHeld: caller.kind == .session)
+        try BackendDeckCoreCatalogueDescribe.advertised(try metadata.filter { $0.visible(to: granted, caller: caller) }.map { try $0.advertised(to: caller) }, run: BackendDeckCoreCatalogueDescribe.needsRunner(caller), keyCaller: caller.kind == .key, runOnlyWithHeld: caller.kind == .session,
+            hootLevel: caller.standsInForHoot, compact: caller.compactList)
     }
 }
 
@@ -114,6 +169,13 @@ public enum BackendDeckCoreCatalogueDescribe {
         .init(id: "memory", covers: "your own memory notes — the ones your agent keeps and reads at the start — searched and read, with their links", prefixes: ["memory"]),
         .init(id: "app", covers: "this app itself: version, logs, diagnostics, updates, settings, notifications, Hoot, clicks in its window, sessions in windows of their own and the monitors, opening links, access requests, and what this tool server covers", prefixes: ["app", "settings", "updates", "notifications", "hoot", "ui", "windows", "links", "tools", "access", "privacy"])
     ]
+    /// 16 Dec 2026 (Duet, item 5): what a key made from now on is listed. A name no tool has yet (other lanes add
+    /// lead_ask, lead_answer, inbox_read, memory_briefing) is simply not listed; nothing fails.
+    public static let compactNames: Set<String> = ["lead_ask", "lead_answer", "inbox_read", "memory_briefing", "memory_search",
+        "memory_note_add", "sessions_list", "sessions_send", "sessions_wait", "sessions_result", wire, runWire]
+    public static func compactListed(_ wireName: String) -> Bool {
+        compactNames.contains(wireName) || wireName.hasPrefix("notifications_")
+    }
     public static let description = "Call with no arguments to list tool areas, with an area to list its available tools, or with tool names to get their full arguments. Get the full schema for one of the tools listed below. They are real tools you can call; their arguments are fetched here rather than sent on every turn. Ask for the ones you need, then call them."
     public static let areaDescription = "Most of this server’s tools are held back to keep this list short, grouped into the areas below. Call this with an area to list what it has, then with the tool names you want to get their arguments, then call them."
     public static func areaOf(_ id: String) -> String {
@@ -134,15 +196,15 @@ public enum BackendDeckCoreCatalogueDescribe {
         }.map { "\($0) — \(covers($0)) (\(counts[$0]!) tools)" }.joined(separator: "\n")
     }
     public static func advertised(_ visible: [BackendDeckCoreCatalogueMetadata], run: Bool = false, keyCaller: Bool? = nil,
-                                  runOnlyWithHeld: Bool = false) throws -> [BackendDeckCoreCatalogueMetadata] {
+                                  runOnlyWithHeld: Bool = false, hootLevel: Bool = false, compact: Bool = false) throws -> [BackendDeckCoreCatalogueMetadata] {
         // Listing the dispatcher does not change caller identity or audience.
-        let mine = visible.compactMap { $0.asListed(keyCaller: keyCaller ?? run) }
+        let mine = visible.compactMap { $0.asListed(keyCaller: keyCaller ?? run, hootLevel: hootLevel, compact: compact) }
         let behind = mine.filter { $0.index != nil }
         // A session is shown the runner only when something of its grant is held (nothing to run otherwise).
         let run = run && !(runOnlyWithHeld && behind.isEmpty)
         let full = mine.filter { $0.index == nil && $0.tool.id != id && ($0.tool.id != runID || run) }
-        guard !behind.isEmpty else { return full }
-        guard let describe = mine.first(where: { $0.tool.id == id }) else { return full + behind }
+        guard !behind.isEmpty else { return compact ? full + mine.filter { $0.tool.id == id } : full }
+        guard let describe = mine.first(where: { $0.tool.id == id }) else { return compact ? full : full + behind }
         let how = run ? " Your client can only call listed tools, so call these through tools_run." : ""
         let text = behind.count > inlineIndexMax ? areaDescription + how + "\n\n" + areaIndex(behind) : describe.tool.description + how + "\n\n" + index(behind)
         return full + [try describe.replacingDescription(text)]
@@ -152,8 +214,9 @@ public enum BackendDeckCoreCatalogueDescribe {
         // Local Hoot's client needs the existing runner before its lease binds.
         // Keep local/Hoot audience rules separate from key-client disclosure.
         let needsDispatcher = needsRunner(caller)
-        return try advertised(metadata.filter { $0.visible(to: granted, caller: caller) }, run: needsDispatcher,
-                              keyCaller: caller.kind == .key, runOnlyWithHeld: caller.kind == .session).map { spec in
+        return try advertised(try metadata.filter { $0.visible(to: granted, caller: caller) }.map { try $0.advertised(to: caller) }, run: needsDispatcher,
+                              keyCaller: caller.kind == .key, runOnlyWithHeld: caller.kind == .session,
+                              hootLevel: caller.standsInForHoot, compact: caller.compactList).map { spec in
             guard spec.tool.id == runID else { return spec.advertisedValue }
             let value = spec.advertisedValue
             let annotations = value["annotations"]
@@ -180,7 +243,7 @@ public enum BackendDeckCoreCatalogueDescribe {
     public static func answer(_ args: NativeRPCValue, catalogue: [BackendDeckCoreCatalogueMetadata], granted: Set<String>?, caller: BackendDeckCoreSecurityCaller) throws -> BackendDeckCoreSecurityToolOutput {
         let names = names(args), area = requestedArea(args)
         if names.isEmpty, area == nil {
-            let available = catalogue.compactMap { $0.asListed(keyCaller: caller.kind == .key) }
+            let available = catalogue.compactMap { $0.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList) }
                 .filter { $0.tool.id != id && $0.visible(to: granted, caller: caller) }
             let overview = areas.map { area in
                 BackendDeckCoreCatalogueRules.object([
@@ -194,7 +257,7 @@ public enum BackendDeckCoreCatalogueDescribe {
         guard names.count <= maxNames else { throw BackendDeckCoreSecurityRefusal(.notPermitted, "describe at most \(maxNames) tools in one call") }
         var answer = NativeRPCValue.object([]), unknown: [String] = [], described: [NativeRPCValue] = [], heldCount = 0
         if let area {
-            let inside = catalogue.compactMap { $0.asListed(keyCaller: caller.kind == .key) }.filter {
+            let inside = catalogue.compactMap { $0.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList) }.filter {
                 $0.tool.id != id && areaOf($0.tool.id) == area && $0.visible(to: granted, caller: caller)
             }
             if inside.isEmpty {
@@ -236,10 +299,10 @@ public enum BackendDeckCoreCatalogueDescribe {
         }
         for name in names {
             guard let found = catalogue.first(where: { $0.tool.id == name || $0.tool.wireName == name || $0.aliases.contains(name) }),
-                  let spec = found.asListed(keyCaller: caller.kind == .key), spec.visible(to: granted, caller: caller) else {
+                  let spec = found.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList), spec.visible(to: granted, caller: caller) else {
                 unknown.append("no tool called \(name)"); continue
             }
-            described.append(spec.advertisedValue)
+            described.append(try spec.advertised(to: caller).advertisedValue)
         }
         if !names.isEmpty { answer = answer.setting("tools", .array(described)) }
         if !unknown.isEmpty { answer = answer.setting("unknown", BackendDeckCoreCatalogueRules.strings(unknown)) }

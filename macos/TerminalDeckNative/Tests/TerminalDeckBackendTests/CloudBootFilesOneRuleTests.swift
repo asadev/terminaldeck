@@ -73,6 +73,17 @@ struct CloudBootFilesOneRuleTests {
         #expect(stays == .local)
     }
 
+    @Test func syncCatchupAVersionBuiltOnThisMacsCurrentOneIsTheNextOneWhateverItsTime() {
+        let mine = BackendCloudBrainFiles.VersionInfo(version: "v2", parents: ["v1"], createdAt: F.past + 60_000, rawHash: "h2", originDevice: Self.a)
+        // The other Mac's clock is behind: its edit on top of v2 carries an earlier time, and is still the next version.
+        #expect(!BackendCloudBootFiles.arrivedIsOlder(mine: mine, version: "v3", parents: ["v2"], createdAt: F.past))
+        // An old version coming back (built on v1, earlier time) is older: never written as the next version.
+        #expect(BackendCloudBootFiles.arrivedIsOlder(mine: mine, version: "v1b", parents: ["v1"], createdAt: F.past))
+        // This Mac's very version, or nothing recorded here: not older.
+        #expect(!BackendCloudBootFiles.arrivedIsOlder(mine: mine, version: "v2", parents: ["v1"], createdAt: F.past))
+        #expect(!BackendCloudBootFiles.arrivedIsOlder(mine: nil, version: "v3", parents: [], createdAt: F.past))
+    }
+
     @Test func theStepUsesTheNewestAndASuccessorStillAppliesSilently() {
         // The next version of what this Mac last saw: written, whatever the times.
         #expect(Rules.step(local: "a", copy: "x", base: "a", runs: false, accepted: false, newest: .local) == .write)

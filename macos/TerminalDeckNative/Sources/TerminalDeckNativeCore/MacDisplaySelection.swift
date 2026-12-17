@@ -12,6 +12,8 @@ public enum MacDisplaySelection {
         public var wireID: String { "mac:\(uuid?.uuidString ?? String(number))" }
     }
 
+    public static func needsChooser(displayCount: Int) -> Bool { displayCount > 1 }
+
     public enum Failure: Error, Equatable { case invalidID, noDisplays }
 
     public static func isValidID(_ id: String) -> Bool {
@@ -20,16 +22,20 @@ public enum MacDisplaySelection {
         return UUID(uuidString: key) != nil || UInt32(key) != nil || key == "main"
     }
 
-    public static func resolve(_ id: String, displays: [Display]) throws -> Display {
+    public static func resolve(_ id: String, displays: [Display], fallsBackToMain: Bool = true) throws -> Display {
         guard id.hasPrefix("mac:") else { throw Failure.invalidID }
         let key = String(id.dropFirst(4))
         let uuid = UUID(uuidString: key), number = UInt32(key)
         guard uuid != nil || number != nil || key == "main" else { throw Failure.invalidID }
         guard let main = displays.first(where: \.main) ?? displays.first else { throw Failure.noDisplays }
         // Never interpret a missing UUID as a number: a reused CG id must not select another monitor.
-        if let uuid { return displays.first { $0.uuid == uuid } ?? main }
-        if let number { return displays.first { $0.number == number } ?? main }
-        return main
+        if key == "main" { return main }
+        let match: Display?
+        if let uuid { match = displays.first { $0.uuid == uuid } }
+        else { match = displays.first { $0.number == number } }
+        if let match { return match }
+        if fallsBackToMain { return main }
+        throw Failure.invalidID
     }
 
     /// Empty capture inventories are not evidence that a physically connected monitor was unplugged.

@@ -7,7 +7,13 @@ import TerminalDeckNativeCore
 @MainActor @Observable
 final class NativeCompositionINT2HOSTCore {
     static var current: NativeCompositionINT2HOSTCore?
-    var notice: NativeHOSTNotice.State = .checking
+    private var noticeValue: NativeHOSTNotice.State = .checking
+    var notice: NativeHOSTNotice.State {
+        get { noticeValue }
+        set {
+            if NativeStateChanges.differs(noticeValue, newValue, "host.notice") { noticeValue = newValue }
+        }
+    }
     private(set) var mayRestore = true
     private(set) var preservingHosted = false
     private var connected = false
@@ -17,7 +23,7 @@ final class NativeCompositionINT2HOSTCore {
     private let dataRoot: URL
     private let home: URL
     private var updateDeferred = false
-    private var lifecycleObserver: UUID?
+    @ObservationIgnored private var observingLocalSessions = false
     private var dispatchInstalled = false
     private var generation: UInt64 = 0
     init(sessions: BackendCompositionSessions, dataRoot: URL, home: URL) {
@@ -32,12 +38,8 @@ final class NativeCompositionINT2HOSTCore {
         self.client = client; self.bridge = bridge; connected = client.isConnected
         dispatchInstalled = true // Managed launcher already has its actual resolved dispatch.
         mayRestore = connected; updateDeferred = true // Existing core process remains unchanged.
-        if lifecycleObserver == nil {
-            lifecycleObserver = await sessions.lifecycle.observe { [weak self] _ in
-                await MainActor.run { self?.refreshNotice() }
-            }
-        }
-        refreshNotice(); record()
+        observeLocalSessions()
+        record()
     }
     #endif
     func start() async {
@@ -105,7 +107,7 @@ final class NativeCompositionINT2HOSTCore {
                           input.originRoutineId == nil, input.originRunId == nil,
                           input.origin == nil || input.origin == .app,
                           await accounts.hostIndependent(account) else {
-                        await self?.noteFallback(); return nil
+                        return nil
                     }
                     guard let self else { throw BackendHOSTFailure.unavailable }
                     return try await self.create(input, spawn: spawn, context: context)
@@ -113,12 +115,7 @@ final class NativeCompositionINT2HOSTCore {
                 dispatchInstalled = true
             }
             connected = true; mayRestore = true
-            if lifecycleObserver == nil {
-                lifecycleObserver = await sessions.lifecycle.observe { [weak self] _ in
-                    await MainActor.run { self?.refreshNotice() }
-                }
-            }
-            notice = .running
+            observeLocalSessions()
             NativeCompositionRoot.note("HOST core attached, protocol2; independent sessions survive quit/update")
             // The line is back after a loss (the notice's Restart, or the next session asking for it):
             // every page that failed meanwhile reads again by itself (DeckReconnect).
@@ -143,11 +140,11 @@ final class NativeCompositionINT2HOSTCore {
         guard connected else {
             // No create was sent. Only a proven empty/prelaunch fallback may
             // use the original owner; unseen/uncertain kept sessions stay held.
-            if mayRestore { noteFallback(); return nil }
+            if mayRestore { return nil }
             throw BackendHOSTFailure.unavailable
         }
         let made = try sessions.manager.createHOST(input, spawn: spawn, context: context, machineID: "", independent: true)
-        refreshNotice(); record()
+        record()
         return made
     }
     var canKeepWithoutApp: Bool {
@@ -174,16 +171,22 @@ final class NativeCompositionINT2HOSTCore {
     func keepAndDetach(stoppingLocalForUpdate: Bool = false) -> Bool { false } // same shape as the host build (NativeSVResident calls it)
     func prepareShutdown() {}
 #endif
-    /// A session that runs in the app by design (not host-eligible yet): never a warning. A host that really
-    /// failed keeps its own failure notice (it is not overwritten here).
-    private func noteFallback() { guard connected else { return }; notice = .inApp; record() }
-    private func refreshNotice() {
 #if TD_HOST_INTEGRATED
-        guard connected else { return }
-        if sessions.manager.localSessionCount() > 0 { noteFallback() }
-        else { notice = .running }
-#endif
+    private func observeLocalSessions() {
+        if observingLocalSessions {
+            notice = sessions.manager.localSessionCount() > 0 ? .inApp : .running
+            return
+        }
+        observingLocalSessions = true
+        let present = sessions.manager.observeLocalSessionPresence { [weak self] present in
+            DispatchQueue.main.async {
+                guard let self, self.connected else { return }
+                self.notice = present ? .inApp : .running
+            }
+        }
+        notice = present ? .inApp : .running
     }
+#endif
     private var wasLost = false
     private func disconnected() { wasLost = true; connected = false; mayRestore = false; notice = .fallback(reason: "Kept sessions are disconnected. Restore is paused."); record() }
     func retry() async throws -> NativeHOSTNotice.State { await start(); return notice }

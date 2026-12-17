@@ -81,7 +81,8 @@ struct ChatModelListTests {
                 "the alias in use is not listed twice")
         #expect(frame.value["options"]["model"].string == "claude:claude-opus-5-5[1m]", "the sheet ticks Opus 5.5 1M")
         let million = frame.value["options"]["models"].elements?[1]
-        #expect(million?["name"].string == "Opus 5.5 1M" && million?["detail"].string == "Newest of its line · 1M context")
+        #expect(million?["name"].string == "Opus 5.5 1M" && million?["detail"].string == "1M context")
+        #expect(frame.value["options"]["models"].elements?.first?["detail"].string == "200K context", "each line a fact, no filler")
         #expect(frame.value["options"]["models"].elements?.last?["more"].bool == true, "Opus 4.1 under More models")
         // A model in use that the list does not have still shows, as in use.
         let other = merged.setting("model", .string("claude:claude-opus-4")).setting("models", .array([

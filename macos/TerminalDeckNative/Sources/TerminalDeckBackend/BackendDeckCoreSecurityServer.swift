@@ -391,12 +391,37 @@ public actor BackendDeckCoreSecurityServer {
             }
             let called = budgeted
             guard let called else { return result(Self.toolResult(value: .null, error: "the call could not be authenticated for this exchange")) }
-            return result(Self.toolResult(value: called.value, error: called.ok ? nil : called.error ?? "the call failed"))
+            var value = called.value
+            if caller.kind == .key {
+                // The control result's audit row names the executed policy, even through tools_run.
+                let executed = called.row["tool"].string ?? ""
+                let doorTool = BackendMCPTool.releaseKeyGrant(for: executed) == "agent-door"
+                let notifications = value["notifications"].elements ?? []
+                let sharedNotifications = executed == "notifications.wait" || executed == "notifications.list"
+                let hasLeadItems = sharedNotifications && notifications.contains(where: BackendMCPTool.leadNotificationRequiresAgentDoor)
+                if doorTool || hasLeadItems {
+                    let live = await grant.caller()
+                    let stillHasDoor = caller.keyID != nil && live.keyID == caller.keyID &&
+                        BackendMCPTool.permitsAgentDoorBranch(live) && !scope.isCancelled
+                    if !stillHasDoor {
+                        if doorTool {
+                            return result(Self.toolResult(value: .null, error: "no tool called \(name)"))
+                        }
+                        let ordinary = notifications.filter { !BackendMCPTool.leadNotificationRequiresAgentDoor($0) }
+                        value = value.setting("notifications", .array(ordinary))
+                        if executed == "notifications.wait", ordinary.isEmpty {
+                            value = value.setting("timedOut", .bool(true))
+                                .setting("note", .string("Nothing happened in your sessions or tasks while waiting. Call notifications_wait again."))
+                        }
+                    }
+                }
+            }
+            return result(Self.toolResult(value: value, error: called.ok ? nil : called.error ?? "the call failed"))
         case "events/list", "events/subscribe", "events/unsubscribe":
             guard modern, let events = grant.events, let keyID = grant.keyID else { return Self.rpcError(id: id, code: -32601, message: "Method not found", status: modern ? 404 : 200) }
             do {
                 let value: NativeRPCValue
-                if method == "events/list" { value = try await events.list() }
+                if method == "events/list" { value = try await events.list(keyID: keyID) }
                 else if method == "events/subscribe" { value = try await events.subscribe(keyID: keyID, via: grant.via ?? "this-mac", parameters: message["params"]) }
                 else { value = try await events.unsubscribe(keyID: keyID, parameters: message["params"]) }
                 return result(value)
@@ -549,7 +574,7 @@ public actor BackendDeckCoreSecurityServer {
     }
     private nonisolated static func toolResult(value: NativeRPCValue, error: String?) -> NativeRPCValue {
         if let error { return .object([.init("content", .array([.object([.init("type", .string("text")), .init("text", .string(error))])])), .init("isError", .bool(true))]) }
-        let text = (try? value.encodedJSON(pretty: true)).map { String(decoding: $0, as: UTF8.self) } ?? "null"
+        let text = value.string ?? (try? value.encodedJSON(pretty: true)).map { String(decoding: $0, as: UTF8.self) } ?? "null"
         return .object([.init("content", .array([.object([.init("type", .string("text")), .init("text", .string(text))])])), .init("structuredContent", value.fields != nil ? value : .missing)])
     }
     public nonisolated static func instructionsFor(grant: BackendDeckCoreSecurityGrant, caller: BackendDeckCoreSecurityCaller) -> String {

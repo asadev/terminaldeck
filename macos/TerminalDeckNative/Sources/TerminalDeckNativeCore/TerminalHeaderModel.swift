@@ -212,6 +212,7 @@ public struct McpRow: Equatable, Sendable, Identifiable {
 /// What `agent:controls:read` answers (`SessionReadings`).
 public struct TerminalControls: Equatable, Sendable {
     public let model: TerminalControlReading
+    public let modelOptions: [TerminalControlOption]
     public let effort: TerminalControlReading
     public let fast: TerminalControlReading
     public let permission: TerminalControlReading
@@ -226,8 +227,9 @@ public struct TerminalControls: Equatable, Sendable {
 
     public init(model: TerminalControlReading, effort: TerminalControlReading, fast: TerminalControlReading = .unread,
                 permission: TerminalControlReading = .unread, live: Bool, agentRunning: Bool, agentSaid: Bool = true,
-                canType: Bool, gateReason: String?, connectors: [McpRow]? = nil) {
+                canType: Bool, gateReason: String?, connectors: [McpRow]? = nil, modelOptions: [TerminalControlOption] = []) {
         self.model = model
+        self.modelOptions = modelOptions
         self.effort = effort
         self.fast = fast
         self.permission = permission
@@ -254,7 +256,11 @@ public struct TerminalControls: Equatable, Sendable {
             agentSaid: running != nil,
             canType: TerminalJSON.bool(gate?["canType"]) == true,
             gateReason: gate?["reason"] as? String,
-            connectors: record["connectors"] == nil ? nil : McpRow.list(record["connectors"]))
+            connectors: record["connectors"] == nil ? nil : McpRow.list(record["connectors"]),
+            modelOptions: (record["modelOptions"] as? [[String: Any]] ?? []).compactMap { row in
+                guard let id = row["id"] as? String, let name = row["name"] as? String else { return nil }
+                return TerminalControlOption(id: id, label: name)
+            })
     }
 
     public func reading(_ control: String) -> TerminalControlReading {
@@ -271,7 +277,7 @@ public struct TerminalControls: Equatable, Sendable {
         TerminalControls(model: control == "model" ? reading : model, effort: control == "effort" ? reading : effort,
                          fast: control == "fast" ? reading : fast, permission: control == "permission" ? reading : permission,
                          live: live, agentRunning: agentRunning, agentSaid: agentSaid, canType: canType,
-                         gateReason: gateReason, connectors: connectors)
+                         gateReason: gateReason, connectors: connectors, modelOptions: modelOptions)
     }
 
     /// Why a control cannot be changed right now, or nil when it can (`blockedFor`,
@@ -348,7 +354,7 @@ public enum TerminalControlCatalog {
         }
         let long = text.range(of: "1m", options: .caseInsensitive) != nil
         var name = text
-        for pattern in [#"\((?:default|recommended)\)"#, #"\(1m context\)|with 1m context|·\s*1m"#] {
+        for pattern in [#"\((?:default|recommended)\)"#, #"\(1m context\)|with 1m context|·\s*1m|\s+1m$"#] {
             name = name.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
         }
         name = name.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).terminalTrimmed
@@ -369,7 +375,7 @@ public enum TerminalControlCatalog {
         let lower = text.lowercased()
         let long = lower.contains("1m")
         var name = lower
-        for pattern in [#"\((?:default|recommended)\)"#, #"\(1m context\)|with 1m context|·\s*1m"#] {
+        for pattern in [#"\((?:default|recommended)\)"#, #"\(1m context\)|with 1m context|·\s*1m|\s+1m$"#] {
             name = name.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
         }
         name = name.replacingOccurrences(of: #"[^a-z0-9. ]+"#, with: " ", options: .regularExpression)

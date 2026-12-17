@@ -132,6 +132,7 @@ extension NativeCompositionProduction {
         let owner = DeckMemoryTools.ownerID
         let joins = self.joins, root = self.root
         let definitions = try DeckMemoryTools.definitions(access: access) + DeckMemoryProfileTools.definitions(access: access) // L5: the Memory area's own controls
+            + DeckMemoryBriefing.definitions(access: access)   // 16 Dec: the briefing for AI apps with a key, Hoot and sessions
         let policies = definitions.map { joins.nativePolicy($0) }
         let area = try BackendDeckToolsSupport.area(id: DeckMemoryTools.area, definitions: definitions)
         let bundle = try BackendDeckCoreAreaIntegration.bundle(area: area, metadata: definitions.map(\.catalogueMetadata), policies: policies)

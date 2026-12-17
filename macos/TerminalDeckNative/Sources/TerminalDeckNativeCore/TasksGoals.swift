@@ -70,3 +70,29 @@ public struct TasksProblem: Error, Equatable, Sendable {
     public var message: String
     public init(_ message: String) { self.message = message }
 }
+
+/// The execution and goal links that must survive until a task's final removal commit.
+/// This is a value projection; authority and persistence remain with the backend owners.
+public struct TaskRemovalState: Equatable, Sendable {
+  public let taskID: String
+  public let goalID: String?
+  public let sessionID: String?
+  public let seatSessionID: String?
+  public let runID: String?
+  public let process: String
+  public let hootTurnOpen: Bool
+
+  public init(record: NativeRPCValue) throws {
+    guard let id = record["id"].string, !id.isEmpty,
+      record["local"].bool == true else {
+      throw NativeRPCError.invalidArguments("That task is not owned by the local task engine.")
+    }
+    taskID = id
+    goalID = record["goalId"].string
+    sessionID = record["sessionId"].string
+    seatSessionID = record["seatSession"].string
+    runID = record["agoptRunID"].string
+    process = record["process"].string ?? "idle"
+    hootTurnOpen = record["hootTurnOpen"].bool == true
+  }
+}

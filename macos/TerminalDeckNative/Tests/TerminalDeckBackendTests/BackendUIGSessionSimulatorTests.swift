@@ -69,11 +69,72 @@ final class BackendUIGSessionSimulatorTests: XCTestCase, @unchecked Sendable {
     }
     private func call(_ tool: String, _ args: NativeRPCValue, attachments: BackendUIGSessionSimulatorAttachments,
                       service: BackendDeckToolsMachinesPortDevices, context: BackendDeckToolsMachinesContext,
-                      environment: (any BackendDeckToolsMachinesEnvironment)? = nil) async throws -> BackendMCPToolReply {
+                      environment: (any BackendDeckToolsMachinesEnvironment)? = nil,
+                      macPictures: BackendDeckToolsMacPictures? = nil) async throws -> BackendMCPToolReply {
         let environment = environment ?? BackendDeckToolsMachinesPortEnvironment(context)
-        let definitions = try BackendUIGSessionSimulatorMCP(service: service, attachments: attachments).definitions(environment: environment)
+        let definitions = try BackendUIGSessionSimulatorMCP(service: service, attachments: attachments, macPictures: macPictures).definitions(environment: environment)
         return try await XCTUnwrap(definitions.first { $0.spec.id == tool }).handler(BackendDeckToolsMachinesPortNativeContext(), args)
     }
+    func testMacPictureDoesNotGrantPhoneAccessOrRemoteScreenAccess() async throws {
+        let (attachments, service, _) = rig()
+        let mac = BackendDeckToolsMacPictures(authorize: { $0.sessionID != "s2" }, displays: {
+            [BackendDeckToolsMachinesPortObject(["id": .string("mac:main"), "usable": .bool(true)])]
+        }, screenshot: { id in BackendDeckToolsMachinesPortObject(["path": .string("/fixture/" + id + ".png")]) })
+        let local = BackendDeckToolsMachinesPortContext(.session, session: "s1")
+        let phone = BackendDeckToolsMachinesPortObject(["deviceId": .string(id)])
+        let screen = BackendDeckToolsMachinesPortObject(["deviceId": .string("mac:main")])
+        let unattached = try await call("devices.screenshot", phone, attachments: attachments, service: service, context: local, macPictures: mac)
+        XCTAssertTrue(unattached.isError)
+        XCTAssertTrue(unattached.content.first?["text"].string?.contains("not in this session’s phone panel") == true)
+        var phoneCaptures = await service.seen("screenshot")
+        XCTAssertTrue(phoneCaptures.isEmpty)
+
+        _ = try await attachments.attach(sessionID: "s1", deviceID: id, service: service)
+        let attached = try await call("devices.screenshot", phone, attachments: attachments, service: service, context: local, macPictures: mac)
+        XCTAssertFalse(attached.isError)
+        phoneCaptures = await service.seen("screenshot")
+        XCTAssertEqual(phoneCaptures, [[.string(id)]])
+
+        let unsupported = [
+            BackendDeckToolsMachinesPortContext(.session, session: "s1", machine: "another-mac"),
+            BackendDeckToolsMachinesPortContext(.session, session: "s2"), // a device-confined launch, even on this Mac
+            BackendDeckToolsMachinesPortContext(.remote),
+            BackendDeckToolsMachinesPortContext(.key, key: "connected-app")
+        ]
+        for caller in unsupported {
+            let refusal = try await call("devices.screenshot", screen, attachments: attachments, service: service, context: caller, macPictures: mac)
+            XCTAssertTrue(refusal.isError)
+            if caller.machineID.isEmpty {
+                let list = try await call("devices.list", .object([]), attachments: attachments, service: service, context: caller, macPictures: mac)
+                XCTAssertFalse(list.structuredContent?["devices"].elements?.contains(where: { $0["id"].string == "mac:main" }) ?? true)
+            }
+        }
+        let tap = screen.setting("x", .number(0.5)).setting("y", .number(0.5))
+        let input = try await call("devices.tap", tap, attachments: attachments, service: service, context: local, macPictures: mac)
+        XCTAssertTrue(input.isError)
+        let taps = await service.seen("tap")
+        XCTAssertTrue(taps.isEmpty)
+    }
+
+    func testHootLocalReadUsesMacPicturesWithThePhoneEngineUnavailable() async throws {
+        let (attachments, service, _) = rig()
+        await service.configure(reason: "The phone engine is unavailable.")
+        let mac = BackendDeckToolsMacPictures(authorize: { _ in true }, displays: {
+            [BackendDeckToolsMachinesPortObject(["id": .string("mac:main"), "usable": .bool(true)])]
+        }, screenshot: { id in BackendDeckToolsMachinesPortObject(["path": .string("/fixture/" + id + ".png")]) })
+        let hoot = BackendDeckToolsMachinesPortContext(.local, session: "hoot")
+        let environment = BackendUIGSessionSimulatorApprovalEnvironment(source: hoot, duringApproval: {})
+        let screen = BackendDeckToolsMachinesPortObject(["deviceId": .string("mac:app")])
+        let reply = try await call("devices.screenshot", screen, attachments: attachments, service: service, context: hoot, environment: environment, macPictures: mac)
+        XCTAssertEqual(reply.structuredContent?["path"].string, "/fixture/mac:app.png")
+        let list = try await call("devices.list", .object([]), attachments: attachments, service: service, context: hoot, environment: environment, macPictures: mac)
+        XCTAssertEqual(list.structuredContent?["available"], .bool(true))
+        XCTAssertEqual(list.structuredContent?["devices"].elements?.first?["id"].string, "mac:main")
+        let policies = await environment.captured()
+        XCTAssertEqual(policies.map(\.tier), [.read, .read])
+        XCTAssertFalse(policies.contains(where: \.ownerMustAnswer))
+    }
+
     /// 13 Oct: a session with an empty panel was told "this computer has no iOS Simulator, no Android emulator…"
     /// while 22 simulators and two running emulators were there. It now sees the whole Mac, its own panel marked first.
     func testSessionListShowsTheWholeMacWithItsOwnPanelMarkedFirst() async throws {

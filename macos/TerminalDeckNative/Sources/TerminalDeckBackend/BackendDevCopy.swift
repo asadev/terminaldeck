@@ -151,10 +151,25 @@ public enum BackendScratchAgentHomes {
         withoutInstalledLogin(environment, home: home, bundleID: bundleID)
             .merging(additions(environment: environment, home: home, bundleID: bundleID)) { current, _ in current }
     }
+    /// What the program that opened Claude Code's own shell leaves in an app it opens (`open` keeps the caller's environment).
+    public static let launchingSessionMarkers = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"]
+    /// 12 Dec (his MacBook, 0.23.6.1): the installed app, opened by an install step from inside a Claude Code session,
+    /// kept that session's CLAUDE_CONFIG_DIR (one kept login's folder). The app took it for this Mac's own Claude login;
+    /// the session host, started by launchd, did not; so Hoot's start found two folders for one login and refused
+    /// ("The selected account changed after agent settings preparation"). Opened that way, the installed app drops it.
+    /// Opened from the Dock or Finder it never has it, and a scratch copy keeps its own rule below.
+    public static func launchingSessionRoute(environment: [String: String], home: URL, bundleID: String? = Bundle.main.bundleIdentifier) -> [String] {
+        guard scratchData(environment: environment, home: home, bundleID: bundleID) == nil, environment["CLAUDE_CONFIG_DIR"] != nil,
+              launchingSessionMarkers.contains(where: { !(environment[$0] ?? "").isEmpty }) else { return [] }
+        return ["CLAUDE_CONFIG_DIR"]
+    }
     /// At the very start of the app, before anything reads its environment: the inherited login route dropped, the
-    /// homes made (0700) and set, and a copied profile taken out of the Claude home. Nothing at all for the installed app.
-    public static func apply(home: URL = URL(fileURLWithPath: NSHomeDirectory()), bundleID: String? = Bundle.main.bundleIdentifier) {
-        let inherited = ProcessInfo.processInfo.environment
+    /// homes made (0700) and set, and a copied profile taken out of the Claude home. For the installed app only the
+    /// route of a Claude Code session that opened it (`launchingSessionRoute`).
+    public static func apply(home: URL = URL(fileURLWithPath: NSHomeDirectory()), bundleID: String? = Bundle.main.bundleIdentifier,
+                             environment: [String: String]? = nil, unset: (String) -> Void = { _ = unsetenv($0) }) {
+        let inherited = environment ?? ProcessInfo.processInfo.environment
+        for key in launchingSessionRoute(environment: inherited, home: home, bundleID: bundleID) { unset(key) }
         guard let data = scratchData(environment: inherited, home: home, bundleID: bundleID) else { return }
         for key in inheritedLogin where inherited[key] != nil { unsetenv(key) }
         if let path = inherited["PATH"], case let clean = withoutInstalledFolders(path, home: home), clean != path { setenv("PATH", clean, 1) }

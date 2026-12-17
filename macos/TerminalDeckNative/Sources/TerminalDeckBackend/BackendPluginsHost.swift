@@ -152,19 +152,34 @@ public actor BackendPluginsHost {
             guard !closed else { throw BackendPluginsManifestReader.refusal("The app is closing, so nothing was allowed.") }
             if let unknown = projects.first(where: { !known.contains($0) }) { throw BackendPluginsManifestReader.refusal("\(unknown) is not one of your projects in this app.") }
             if scoped && projects.isEmpty { throw BackendPluginsManifestReader.refusal("Choose at least one project for it to read about, or leave that one off.") }
+            let standing = BackendConnectedAgentKeyPolicy.pluginAllowance
+            func checkStanding() async throws {
+                guard let standing else { return }
+                guard standing.id == id, standing.input == input, await standing.isCurrent(), !Task.isCancelled else {
+                    throw BackendPluginsManifestReader.refusal("The connected assistant’s grant changed. Nothing was allowed.")
+                }
+            }
             if let current = grants.valid(id, hash: hash), wanted.allSatisfy(strings(current["capabilities"]).contains), projects.allSatisfy(strings(current["projects"]).contains) {
                 await revokeExtension(id, reason: "Plugin access changed; resume explicitly.", projects: projects)
+                try await checkStanding()
                 try grants.grant(id, current.setting("capabilities", array(wanted)).setting("projects", array(projects)), enabled: grants.record(id)["enabled"].bool == true)
                 await changed(); return await result()
             }
-            guard !asking else { throw BackendPluginsManifestReader.refusal("Another plugin question is already on screen. Answer that one first.") }
-            asking = true
-            let outcome = await consent.ask(question(entry, manifest: manifest, hash: hash, wanted: wanted, projects: projects)); asking = false
+            let outcome: BackendPluginsConsentOutcome
+            if standing != nil {
+                try await checkStanding()
+                outcome = .init(granted: true, reason: "allowed")
+            } else {
+                guard !asking else { throw BackendPluginsManifestReader.refusal("Another plugin question is already on screen. Answer that one first.") }
+                asking = true
+                outcome = await consent.ask(question(entry, manifest: manifest, hash: hash, wanted: wanted, projects: projects)); asking = false
+            }
             guard !closed else { throw BackendPluginsManifestReader.refusal("The app is closing, so nothing was allowed.") }
             guard outcome.granted else { throw BackendPluginsManifestReader.refusal(refusal(outcome.reason)) }
             let after = await look(id)
             guard after.hash == hash else { throw BackendPluginsManifestReader.refusal("Its files changed while you were deciding, so nothing was allowed. Look again and allow it again.") }
             await revokeExtension(id, reason: "Plugin was allowed again; resume explicitly.", projects: projects)
+            try await checkStanding()
             try grants.grant(id, .object([.init("hash", .string(hash)), .init("capabilities", array(wanted)), .init("projects", array(projects)), .init("grantedAt", .number(outcome.at))]), enabled: true)
             entries[id]?.stopped = nil; await changed(); await tryStart(id); return await result()
         } catch { return await result((error as? NativeRPCError)?.message ?? "That did not work: \(error.localizedDescription)") }

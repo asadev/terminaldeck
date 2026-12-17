@@ -353,14 +353,17 @@ public actor BackendSessionLifecycleCoordinator {
             else { acceptedStatuses[id] = nil }
             observedAgents[id] = nil
             await launch.processExited(id); await attribution.drop(sessionID: id)
-            do { try await cleanup.release(id); try await store.ledgerFlush() } catch { failures.append(error.localizedDescription) }
+            do { try await cleanup.release(id); await launch.arrivalResourcesReleased(id); try await store.ledgerFlush() } catch { failures.append(error.localizedDescription) }
         case .removed(let id, let reason):
             statuses[id] = nil; hookStatus[id] = nil; stopWatchingTurn(id)
             acceptedStatuses[id] = nil
             observedAgents[id] = nil
             launchFacts[id] = nil
             await launch.removed(id, reason: reason); await attribution.drop(sessionID: id)
-            do { try await cleanup.release(id) } catch { failures.append(error.localizedDescription) }
+            do {
+                try await cleanup.release(id)
+                // Only the ordered exit path releases its folder reservation.
+            } catch { failures.append(error.localizedDescription) }
         }
         // Every observer hears events in order, on its own line. Output and status are handed
         // over without waiting; an exit or removal waits until each observer has handled it.
@@ -412,6 +415,17 @@ public actor BackendSessionLifecycleCoordinator {
             session: manager.list().first { $0.id == id }, owner: DeckMemorySessionCenter.shared?.owner(sessionID: id), projects: projects)
     }
     public func launchInput(_ id: String) -> BackendCreateSessionInput? { launchFacts[id]?.input }
+    public func isUnconfinedLocalSession(_ id: String) -> Bool {
+        if let context = launchFacts[id]?.context {
+            return context.deviceBoundary == nil && context.appFenceID == nil && !context.isAppComposed
+        }
+        #if TD_HOST_ACCOUNT_BRIDGE
+        // The local host rejects fenced launches and keeps its sessions when the app is replaced.
+        return manager.isHostedSession(id)
+        #else
+        return false
+        #endif
+    }
     public func cleanupFailures() -> [String] { failures }
     public func stopAccepting() {
         #if TD_HOST_ACCOUNT_BRIDGE

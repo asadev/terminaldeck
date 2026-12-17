@@ -113,12 +113,37 @@ public actor BackendOSVoiceService {
               !incoming.key.isEmpty, incoming.key.utf8.count <= 16_384,
               incoming.key.rangeOfCharacter(from: .controlCharacters) == nil else { throw CloudFailure.invalidRequest }
         if let local = try cloudSavedKey() { return local == incoming ? .alreadyPresent : .keptBoth }
-        try cipher.prepareForWrites(existingVault: false)
-        let bytes = try cipher.encrypt(BackendOSVoiceRules.encodeKey(provider: provider.id, key: incoming.key), existingVault: false)
-        guard bytes.starts(with: Data("v10".utf8)) else { throw CloudFailure.unsupportedFormat }
-        try BackendAccountFiles.writeAtomic(bytes, to: activeFile)
+        try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            guard active, try cloudSavedKey() == nil else { throw CloudFailure.versionChanged }
+            try cipher.prepareForWrites(existingVault: false)
+            let bytes = try cipher.encrypt(BackendOSVoiceRules.encodeKey(provider: provider.id, key: incoming.key), existingVault: false)
+            guard bytes.starts(with: Data("v10".utf8)) else { throw CloudFailure.unsupportedFormat }
+            try BackendAccountFiles.writeAtomic(bytes, to: activeFile)
+        }
         guard try cloudSavedKey() == incoming else { throw CloudFailure.checksumMismatch }
         return .applied
+    }
+    func arrivalReplaceKey(_ incoming: BackendCloudSecretsVoiceValue, expecting: BackendCloudSecretsVoiceValue?) throws -> CloudApplyStatus {
+        guard active, let provider = BackendOSVoiceRules.provider(incoming.provider), provider.endpoint == incoming.endpoint,
+            !incoming.key.isEmpty, incoming.key.utf8.count <= 16_384,
+            incoming.key.rangeOfCharacter(from: .controlCharacters) == nil else { throw CloudFailure.invalidRequest }
+        return try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            guard active, try cloudSavedKey() == expecting else { throw CloudFailure.versionChanged }
+            try cipher.prepareForWrites(existingVault: expecting != nil)
+            let bytes = try cipher.encrypt(BackendOSVoiceRules.encodeKey(provider: incoming.provider, key: incoming.key), existingVault: expecting != nil)
+            guard bytes.starts(with: Data("v10".utf8)) else { throw CloudFailure.unsupportedFormat }
+            try BackendAccountFiles.writeAtomic(bytes, to: activeFile)
+            guard try cloudSavedKey() == incoming else { throw CloudFailure.checksumMismatch }
+            return .applied
+        }
+    }
+    func arrivalRemoveKey(expecting: BackendCloudSecretsVoiceValue) throws -> Bool {
+        guard active else { throw CloudFailure.unavailable }
+        return try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            guard active, try cloudSavedKey() == expecting else { return false }
+            try FileManager.default.removeItem(at: activeFile)
+            return try cloudSavedKey() == nil
+        }
     }
     func cloudNeedsRecovery() throws -> Bool {
         guard try BackendAccountFiles.boundedRead(activeFile, maximum: 64 * 1024) != nil else { return false }
@@ -176,7 +201,9 @@ public actor BackendOSVoiceService {
         } catch { return .object([.init("ok", .bool(false)), .init("message", .string("The key was accepted but could not be securely saved: " + error.localizedDescription))]) }
         return .object([.init("ok", .bool(true)), .init("message", .string("\(provider.label) accepted the key and answered with \(provider.model)."))])
     }
-    public func forget() throws { guard active else { throw NativeRPCError(code: "unavailable", message: "The native voice writer has not taken ownership.") }; if FileManager.default.fileExists(atPath: activeFile.path) { try FileManager.default.removeItem(at: activeFile) } }
+    public func forget() throws { guard active else { throw NativeRPCError(code: "unavailable", message: "The native voice writer has not taken ownership.") }; try BackendArrivalW3Keys.withCurrentOwnerMutation {
+        if FileManager.default.fileExists(atPath: activeFile.path) { try FileManager.default.removeItem(at: activeFile) }
+    } }
     public func transcribeStored(audio: Data?, filename: String?) async throws -> NativeRPCValue {
         let stored = try stored()
         guard let stored else { return Self.result(false, message: "No transcription key is set.") }

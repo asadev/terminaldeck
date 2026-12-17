@@ -15,6 +15,11 @@ public struct CloudRestorePlan: Codable, Equatable, Sendable {
     public let localHash: String?
     public let cloudHash: String
   }
+  /// An entry left out of placement, with the reason. Only that entry; the rest of the restore goes on.
+  public struct Refused: Codable, Equatable, Sendable {
+    public let relativePath: String
+    public let reason: String
+  }
   public let restoreId: String
   public let projectId: String
   public let rootId: String
@@ -29,6 +34,7 @@ public struct CloudRestorePlan: Codable, Equatable, Sendable {
   public let existingFingerprint: String
   public let members: [Member]
   public let conflicts: [Conflict]
+  public let refused: [Refused]
   public let bytes: Int64
   public let blocked: Int
   public let digest: String
@@ -90,7 +96,7 @@ public actor CloudRestorePlanner {
       if entry.type == .symlink {
         guard let target = entry.linkTarget, entry.size == target.utf8.count,
           entry.plainHash == CloudBackupDigest.sha256(Data(target.utf8)) else { throw CloudBackupError.invalidManifest }
-        try CloudBackupPaths.safeLink(target, at: entry.relativePath)
+        try CloudBackupPaths.linkAsWritten(target, at: entry.relativePath)
       }
       if entry.type == .directory { guard entry.size == 0, entry.plainHash.isEmpty, entry.linkTarget == nil else { throw CloudBackupError.invalidManifest } }
       if entry.type == .file {
@@ -105,14 +111,21 @@ public actor CloudRestorePlanner {
         guard length == entry.size, entry.linkTarget == nil else { throw CloudBackupError.invalidManifest }
       } else { guard entry.chunks.isEmpty else { throw CloudBackupError.invalidManifest } }
     }
+    // Nothing is ever written through a link: an entry under a link is refused alone, never the whole restore.
+    var refused: [CloudRestorePlan.Refused] = []
     for entry in manifest.entries {
       let parts = try CloudBackupPaths.components(entry.relativePath)
       for count in 1..<parts.count {
         let prefix = parts.prefix(count).joined(separator: "/")
+        if originals[CloudBackupPaths.key(prefix)] == .symlink {
+          refused.append(.init(relativePath: entry.relativePath, reason: "its folder " + prefix + " is a link; nothing is written through a link"))
+          break
+        }
         guard originals[CloudBackupPaths.key(prefix)] == .directory else { throw CloudBackupError.unsafePath }
       }
     }
-    let ordered = manifest.entries.sorted {
+    let refusedKeys = Set(refused.map { CloudBackupPaths.key($0.relativePath) })
+    let ordered = manifest.entries.filter { !refusedKeys.contains(CloudBackupPaths.key($0.relativePath)) }.sorted {
       let a = $0.relativePath.split(separator: "/").count, b = $1.relativePath.split(separator: "/").count
       return a == b ? CloudBackupPaths.precedes($0.relativePath, $1.relativePath) : a < b
     }
@@ -149,11 +162,11 @@ public actor CloudRestorePlanner {
     let final = destination.deletingLastPathComponent().appendingPathComponent(finalName).path
     let unsigned = CloudRestorePlan(restoreId: id, projectId: manifest.projectId, rootId: manifest.rootId, snapshotId: manifest.snapshotId,
       sourceManifestHash: sourceManifestHash, inventoryDigest: manifest.inventoryDigest, sourceDeviceId: manifest.deviceId, sourceSnapshotAt: manifest.at, requestedDestination: destination.path, destination: final, parentIdentity: identity,
-      existingFingerprint: fingerprint, members: members, conflicts: conflicts, bytes: total, blocked: manifest.blocked.count, digest: "")
+      existingFingerprint: fingerprint, members: members, conflicts: conflicts, refused: refused, bytes: total, blocked: manifest.blocked.count, digest: "")
     let digest = try CloudBackupDigest.of(unsigned)
     let plan = CloudRestorePlan(restoreId: id, projectId: unsigned.projectId, rootId: unsigned.rootId, snapshotId: unsigned.snapshotId,
       sourceManifestHash: sourceManifestHash, inventoryDigest: manifest.inventoryDigest, sourceDeviceId: manifest.deviceId, sourceSnapshotAt: manifest.at, requestedDestination: unsigned.requestedDestination, destination: final, parentIdentity: identity,
-      existingFingerprint: fingerprint, members: members, conflicts: conflicts, bytes: total, blocked: unsigned.blocked, digest: digest)
+      existingFingerprint: fingerprint, members: members, conflicts: conflicts, refused: refused, bytes: total, blocked: unsigned.blocked, digest: digest)
     let prepared = Prepared(plan: plan, manifest: manifest)
     try journal?.write(prepared, id: id, kind: "plan")
     plans[id] = prepared
@@ -290,7 +303,7 @@ public actor CloudRestorePlanner {
       sourceManifestHash: plan.sourceManifestHash, inventoryDigest: plan.inventoryDigest, sourceDeviceId: plan.sourceDeviceId,
       sourceSnapshotAt: plan.sourceSnapshotAt, requestedDestination: plan.requestedDestination, destination: plan.destination,
       parentIdentity: plan.parentIdentity, existingFingerprint: plan.existingFingerprint, members: plan.members, conflicts: plan.conflicts,
-      bytes: plan.bytes, blocked: plan.blocked, digest: "")
+      refused: plan.refused, bytes: plan.bytes, blocked: plan.blocked, digest: "")
     return try CloudBackupDigest.of(unsigned)
   }
   private static func reusableChunk(_ folders: [CloudBackupDirectory], path: String, offset: Int64, chunk: CloudBackupChunk) -> Data? {

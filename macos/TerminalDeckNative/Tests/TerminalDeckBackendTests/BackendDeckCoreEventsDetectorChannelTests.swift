@@ -38,6 +38,31 @@ final class BackendDeckCoreEventsDetectorChannelTests: XCTestCase {
         let events = await surface.read(); XCTAssertEqual(events.map { $0.0 },["B","A"]); XCTAssertEqual(events.map { $0.1["type"].string },["finished","exited"])
         XCTAssertTrue(events[1].1["crashed"].bool == true); await detector.stop()
     }
+    func testLeadCompletionDoesNotFallBackToTheSessionsLatestAnswer() async {
+        let surface = BackendDeckCoreEventsTestSurface(), clock = BackendDeckCoreEventsTestClock(), detector = detector(surface, clock)
+        await detector.noteLeadSend(session: "s1", key: "B", ticket: "unconfirmed-fixture")
+        await detector.settleLeadSend(session: "s1", ticket: "unconfirmed-fixture", delivered: true)
+        await detector.noteStatus(sessionId: "s1", status: "working")
+        await detector.noteStatus(sessionId: "s1", status: "completed")
+        await detector.awaitIdle()
+        let events = await surface.read()
+        XCTAssertTrue(events.isEmpty)
+        await detector.stop()
+    }
+
+    func testFailedLeadSendLeavesTheActiveInputRecipientInPlace() async {
+        let surface = BackendDeckCoreEventsTestSurface(), clock = BackendDeckCoreEventsTestClock(), detector = detector(surface, clock)
+        await detector.noteStatus(sessionId: "s1", status: "working")
+        await detector.noteLeadSend(session: "s1", key: "B", ticket: "failed")
+        await detector.settleLeadSend(session: "s1", ticket: "failed", delivered: false)
+        await detector.noteStatus(sessionId: "s1", status: "input")
+        await detector.awaitIdle()
+        let events = await surface.read()
+        XCTAssertEqual(events.map { $0.0 }, ["A"])
+        XCTAssertEqual(events.first?.1["type"].string, "needs-input")
+        await detector.stop()
+    }
+
     func testCopilotTurnAndCopilotSessionNotifyNobody() async {
         let surface = BackendDeckCoreEventsTestSurface(), clock = BackendDeckCoreEventsTestClock(), detector = detector(surface,clock,starter:"copilot")
         await detector.noteStatus(sessionId:"s1",status:"working"); await detector.noteStatus(sessionId:"s1",status:"input"); await detector.noteExit(sessionId:"s1",exitCode:0)

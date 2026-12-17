@@ -191,18 +191,22 @@ final class NativeCompositionINT2HOSTManaged {
         appAccounts = BackendHOSTAccountControlApp(client: active, currentAttachment: { relays.attachmentID() },
             authorizeRPC: { try await authority.authorizeSessionRPC($0, channel: $1, arguments: $2) },
             authorizeMetadata: { try authority.authorizeMetadata($0) }, authorizeMutation: { try authority.authorizeMutation($0) },
-            originalProviders: providers)
+            originalProviders: providers, configuration: dependencies.accounts)
         let app = appAccounts!
         let appSignIn = BackendHOSTAppAccountSignIn(configuration: dependencies.accounts, frontend: app.facade, providers: providers,
             executor: dependencies.authCommands, sessionsUsing: { id in manager.list().filter { $0.exitCode == nil && $0.profileId == id }.map(\.title) },
-            authorizeMetadata: { try authority.authorizeMetadata($0) }, authorizeMutation: { try authority.authorizeMutation($0) })
+            authorizeMetadata: { try authority.authorizeMetadata($0) }, authorizeMutation: { try authority.authorizeMutation($0) },
+            hostAuthority: app.authority)
         self.appSignIn = appSignIn
         // Keys travel (15 Nov): API accounts' keys ride saved passwords through this one service. 0.23.6: with the app's
         // own local context, which the account authority accepts (the engine's own context was refused at every look).
-        await appSignIn.apiAccounts.useCloudCaller { try authority.localContext() }
+        await appSignIn.apiAccounts.useCloudCaller {
+            try BackendArrivalAccountCall.callerContext { try authority.localContext() }
+        }
         NativeCloudKeysOwners.apiAccounts = appSignIn.apiAccounts
         NativeAPIAccounts.shared.configure { id, key in
-            try await appSignIn.apiAccounts.storeNativeKey(id: id, key: key, context: authority.localContext())
+            let context = try BackendArrivalAccountCall.callerContext { try authority.localContext() }
+            try await appSignIn.apiAccounts.storeNativeKey(id: id, key: key, context: context)
         }
         await app.facade.installLocalAccountHandler { channel, args, context, olderHost in
             if channel == "profiles:vault-status" { return try accountRecovery.status() }
@@ -347,6 +351,18 @@ final class NativeCompositionINT2HOSTManaged {
                         rememberTab: scope.rememberTab, isAppComposed: scope.isAppComposed, requiresInAppOwner: true))
             }
         }
+        // The old helper already keeps the latest conversation per live session. Hydrate those facts once on
+        // adoption; waiting for the next hook leaves idle Codex/Gemini sessions unknown after an app restart.
+        do {
+            let value = try await managedClient.resource("hooks.snapshot", arguments: .object([]))
+            let facts = try JSONDecoder().decode([BackendHOSTHookProjection].self, from: value.encodedJSON())
+            for fact in facts {
+                guard let meta = sessions.manager.list().first(where: { $0.id == fact.sessionID && $0.exitCode == nil }),
+                      meta.provider == fact.provider, ["claude", "codex", "gemini"].contains(fact.provider) else { continue }
+                await sessions.lifecycle.noteAgentObservation(sessionID: fact.sessionID, provider: fact.provider,
+                    conversationID: fact.conversationID, ended: false)
+            }
+        } catch { NSLog("[native header] Existing session conversation facts were unavailable from the helper") }
         // 28 Oct (bug A): a kept session that moved to another conversation (/clear) before this app started is
         // written down with the conversation it is in now, so a later restore resumes the right one.
         await DeckMemorySessionCenter.shared?.reconcileConversations()

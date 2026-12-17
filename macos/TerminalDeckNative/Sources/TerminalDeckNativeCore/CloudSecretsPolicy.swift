@@ -129,10 +129,43 @@ public actor CloudSecretsContent: CloudContentPort {
     /// The sealed shelf (15 Nov): the confirmed key of `epoch`, under the same checks as every seal (policy, confirmed,
     /// not behind the Cloud). Only `shelfSealer(epoch:)` uses it, and derives the shelf root from it at once.
     func shelfKey(epoch: Int) async throws -> CloudSecretsLocalKey { try await key(.secret, stage: .upload, epoch: epoch) }
+    /// Opens only roots already verified by the account's existing unlock owner. This does not
+    /// release, install or promote a root. In particular, possession of an archive alone cannot
+    /// unlock this account: its current confirmed key must still be available first.
+    /// Internal custody callers must clear the returned Data after deriving/opening their store.
+    public func arrivalHistoricalStoreKey(storageClass: CloudStorageClass, epoch: Int) async throws -> Data {
+        guard storageClass == .secrets else { throw CloudFailure.unsupportedFormat }
+        guard epoch > 0 else { throw CloudFailure.invalidRequest }
+        try Task.checkCancellation()
+        try CloudArrivalWriteLifetime.current?.check()
+        let current = try await key(.secret, stage: .capture)
+        guard epoch <= current.epoch else { throw CloudFailure.secretsLocked }
+        let saved: CloudSecretsLocalKey
+        if epoch == current.epoch { saved = current }
+        else {
+            guard let archived = try await local.archived(epoch: epoch) else { throw CloudFailure.secretsLocked }
+            saved = archived
+        }
+        guard saved.subject == subject, saved.deviceId == deviceId, saved.epoch == epoch,
+              saved.root.count == 32, saved.version > .zero, saved.acknowledged != false else {
+            throw CloudFailure.secretsLocked
+        }
+        // Archive IO can suspend across rotation, sign-out or a changed capability. Re-read the
+        // current authority rather than allowing a retained key to bypass the current-key gate.
+        let latest = try await key(.secret, stage: .capture)
+        guard latest.epoch == current.epoch, latest.version == current.version,
+              latest.root == current.root else { throw CloudFailure.versionChanged }
+        try Task.checkCancellation()
+        return try CloudArrivalWriteLifetime.withCurrentMutation { saved.root }
+    }
+    /// Historical keys use exactly the original labels, epoch and device salt. Replacing an old
+    /// ledger's keys with current ones would select an empty slot and lose its original IDs/marks.
+    /// This only hands keys to the real keyed owner; it never moves or rewrites that owner's files.
     public func storeKeys(label: String, epoch: Int) async throws -> CloudSecretsStoreKeys {
-        let key = try await key(.secret, stage: .capture, epoch: epoch)
-        let shared = SymmetricKey(data: CloudSecretsCrypto.derive(key.root, salt: Data(), info: "TD-CLOUD-SHARED-ID-1\n\(label)\n\(epoch)"))
-        let local = SymmetricKey(data: CloudSecretsCrypto.derive(key.root, salt: Data(), info: "TD-CLOUD-DEVICE-HOLD-1\n\(deviceId)\n\(label)\n\(epoch)"))
+        var root = try await arrivalHistoricalStoreKey(storageClass: .secrets, epoch: epoch)
+        defer { root.resetBytes(in: 0..<root.count) }
+        let shared = SymmetricKey(data: CloudSecretsCrypto.derive(root, salt: Data(), info: "TD-CLOUD-SHARED-ID-1\n\(label)\n\(epoch)"))
+        let local = SymmetricKey(data: CloudSecretsCrypto.derive(root, salt: Data(), info: "TD-CLOUD-DEVICE-HOLD-1\n\(deviceId)\n\(label)\n\(epoch)"))
         return .init(epoch: epoch, shared: .init(key: shared), local: local)
     }
 }

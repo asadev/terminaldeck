@@ -8,6 +8,142 @@ public protocol BackendTaskExecuting: Sendable {
     func cancel(_ id: String, reason: String) async throws
 }
 
+/// Arrival uses the actual task engine, including its execution effects, before the record writer.
+public protocol BackendArrivalTaskEffects: Sendable {
+  func arrivalRemove(_ entry: ArrivalEntry, actor: CloudDeleteActor,
+    lease: BackendArrivalW8Delete.Lease) async throws
+}
+
+/// A capability acquired by the engine for one expected original. The ledger remains the
+/// record owner's existing ledger. No blocking lock is retained while an effect suspends.
+public final class BackendArrivalTaskRemovalAuthority: @unchecked Sendable {
+  public let entry: ArrivalEntry
+  public let expected: BackendTaskRecord
+  public let actor: CloudDeleteActor
+  public let lease: BackendArrivalW8Delete.Lease
+  public let state: TaskRemovalState
+  let originals: [ArrivalEntry]
+  let received: (ArrivalCounter, Int64)?
+  private let ledger: RecordsDeleteLedger
+  private let active = CloudArrivalWriteLifetime()
+  private let lock = NSLock()
+  private var completed = false
+  private let publicationValidation: (@Sendable () throws -> Void)?
+  @TaskLocal public static var current: BackendArrivalTaskRemovalAuthority?
+
+  init(entry: ArrivalEntry, expected: BackendTaskRecord, actor: CloudDeleteActor,
+    lease: BackendArrivalW8Delete.Lease, originals: [ArrivalEntry], ledger: RecordsDeleteLedger,
+    validatePublication: BackendArrivalTaskRuntimeAccess.PublicationValidation? = nil) throws {
+    try entry.validate()
+    guard entry.kind == "tasks", BackendCloudKindsTasks.kind.id(of: entry.recordId) == expected.id,
+      !originals.isEmpty, originals.allSatisfy({ $0.kind == "tasks" && $0.recordId == entry.recordId && $0.removed == nil }) else {
+      throw BackendArrivalW8Delete.Failure.invalidAuthority
+    }
+    let intent = actor.intent(place: entry.recordId, scope: .everywhere)
+    if entry.removed != nil {
+      guard try BackendArrivalW8Delete.intent(entry) == intent,
+        Set(originals.map(\.versionId)) == Set(entry.parents) else { throw CloudFailure.versionChanged }
+      guard let index = BackendArrivalB9KeeperTransactions.acceptedIndex,
+        let publication = index.publication, index.scanComplete, index.entries.contains(entry),
+        let committedAt = publication.committedAt else { throw BackendArrivalW8Delete.Failure.invalidHistory }
+      guard let validatePublication else { throw BackendArrivalW8Delete.Failure.invalidHistory }
+      try lease.withMutation { try validatePublication(index) }
+      publicationValidation = { try validatePublication(index) }
+      _ = try BackendArrivalW8Delete.retentionEnd(committedAt)
+      received = (index.generation, committedAt)
+    } else {
+      guard originals == [entry] else { throw CloudFailure.versionChanged }
+      received = nil
+      publicationValidation = nil
+    }
+    _ = try BackendArrivalB9KeeperTransactions.pending(entries: originals, intent: intent)
+    self.entry = entry; self.expected = expected; self.actor = actor; self.lease = lease
+    self.originals = originals; self.ledger = ledger
+    state = try TaskRemovalState(record: expected.value)
+  }
+
+  /// Each transitive owner calls this INSIDE its final synchronous change after acquiring
+  /// its own exclusion. It must not call back into the record ledger while this is held.
+  public func withMutation<T>(_ operation: () throws -> T) throws -> T {
+    try ledger.arrivalWithState(lease: lease, expected: originals, table: BackendCloudKindsTasks.table) { state, _ in
+      try publicationValidation?()
+      let retained = try state.arrivalOriginals()
+      guard originals.allSatisfy(retained.contains) else { throw CloudFailure.versionChanged }
+      return try active.withMutation(operation)
+    }
+  }
+  public func check() throws { try withMutation {} }
+
+  /// Called under the task store's existing final ledger/lifetime transaction. TaskLocal
+  /// presence alone is insufficient: the exact engine-acquired capability must be live,
+  /// drained and bound to the complete expected row, including goal and session links.
+  public func requireFinalRecord(_ record: BackendTaskRecord) throws {
+    try active.withMutation {
+      try lease.require(originals)
+      guard lock.withLock({ completed }), record == expected else { throw CloudFailure.versionChanged }
+    }
+  }
+
+  func retainOriginal() throws {
+    try ledger.arrivalWithState(lease: lease, expected: originals, table: BackendCloudKindsTasks.table) { state, keeper in
+      try active.withMutation {
+        try publicationValidation?()
+        let retained = try state.arrivalOriginals()
+        guard originals.allSatisfy(retained.contains) else { throw CloudFailure.versionChanged }
+        let pending = try BackendArrivalB9KeeperTransactions.pending(entries: originals,
+          intent: actor.intent(place: entry.recordId, scope: .everywhere))
+        let action = entry.removed == nil ? try BackendArrivalB9KeeperTransactions.actionIdentity(pending) : actor.group
+        try keeper.arrivalRetain(action: action, itemKey: entry.recordId, kind: "task", content: expected.value.encodedJSON())
+        if let received { try state.arrivalReceived(entry, generation: received.0, committedAt: received.1) }
+        else { try state.arrivalPrepare(pending, expected: originals, actor: actor) }
+      }
+    }
+  }
+  /// Removal consumes a received original. Final engine bookkeeping therefore validates
+  /// the completed owner action rather than asking that removed original to still be live.
+  func withBookkeeping<T>(_ operation: () throws -> T) throws -> T {
+    try ledger.arrivalWithState(lease: lease) { state, _ in
+      try active.withMutation {
+        try lease.require(originals)
+        try publicationValidation?()
+        guard lock.withLock({ completed }) else { throw CloudFailure.versionChanged }
+        if received == nil {
+          let pending = try BackendArrivalB9KeeperTransactions.pending(entries: originals,
+            intent: actor.intent(place: entry.recordId, scope: .everywhere))
+          guard try state.arrivalActions().contains(where: { $0.pending == pending && $0.applied && $0.expected == originals }) else {
+            throw CloudFailure.checksumMismatch
+          }
+        }
+        return try operation()
+      }
+    }
+  }
+  func effectsCompleted() throws { try withMutation { lock.withLock { completed = true } } }
+  func invalidate() { active.invalidate() }
+}
+
+/// Installed only by the retained execution owners. These operations reserve their actual
+/// session/Hoot writers, carry authority to each final change, and return after exact drain.
+/// A legacy bare-id callback is deliberately not promoted to this capability.
+public struct BackendArrivalTaskRuntimeAccess: Sendable {
+  public typealias PublicationValidation = @Sendable (ArrivalVerifiedIndex) throws -> Void
+  public typealias Remove = @Sendable (BackendTaskRecord, BackendArrivalTaskRemovalAuthority) async throws -> Void
+  public typealias Start = @Sendable (String, BackendRoutinesLaunchInput, BackendArrivalBackgroundLeaseV2,
+    any BackendArrivalBackgroundLaunchPermit) async throws -> BackendArrivalBackgroundStart
+  public typealias Fence = @Sendable (String, BackendArrivalBackgroundLeaseV2) async throws -> Void
+  public let removeSession: Remove?
+  public let removeHoot: Remove?
+  public let commitRemoval: Remove?
+  public let startRoutine: Start?
+  public let fenceRoutine: Fence?
+  public let validatePublication: PublicationValidation?
+  public init(removeSession: Remove? = nil, removeHoot: Remove? = nil, commitRemoval: Remove? = nil,
+    startRoutine: Start? = nil, fenceRoutine: Fence? = nil, validatePublication: PublicationValidation? = nil) {
+    self.removeSession = removeSession; self.removeHoot = removeHoot; self.commitRemoval = commitRemoval
+    self.startRoutine = startRoutine; self.fenceRoutine = fenceRoutine; self.validatePublication = validatePublication
+  }
+}
+
 public actor BackendTaskLocalService {
     public nonisolated static let statuses = TaskStatuses.all
     public let store: BackendTaskStore
@@ -113,6 +249,15 @@ public actor BackendTaskLocalService {
         }; return after
     }
     public func remove(_ id: String, by: String = BackendTaskActor.current, deletedBy actor: CloudDeleteActor? = nil) async throws {
+        if let lease = BackendArrivalB9KeeperTransactions.lease {
+          try lease.check()
+          let originals = BackendArrivalB9KeeperTransactions.expected.filter { $0.recordId == "task:" + id }
+          guard originals.count == 1, let entry = originals.first else { throw BackendArrivalW8Delete.Failure.missingWriterLease }
+          let given: CloudDeleteActor
+          if let actor { given = actor } else { given = await store.recordDeletes.currentActor(by: by) }
+          try await arrivalRemove(entry, actor: given, lease: lease)
+          return
+        }
         let record = try await task(id)
         // U70: stopping its session (which can start the next queued task) runs outside the lock.
         if record.sessionID != nil { try await engine.cancel(id, reason: "the task was deleted.") }
@@ -263,4 +408,29 @@ public actor BackendTaskLocalService {
 
 extension Optional where Wrapped == String {
     func asyncMap<T>(isolation: isolated (any Actor)? = #isolation, _ transform: (String) async throws -> T) async rethrows -> T? { guard let value = self else { return nil }; return try await transform(value) }
+}
+
+extension BackendTaskLocalService: BackendArrivalTaskEffects {
+  public func arrivalRemove(_ entry: ArrivalEntry, actor: CloudDeleteActor,
+    lease: BackendArrivalW8Delete.Lease) async throws {
+    guard let effects = engine as? any BackendArrivalTaskEffects else {
+      throw BackendArrivalW8Delete.Failure.missingWriterLease
+    }
+    try await effects.arrivalRemove(entry, actor: actor, lease: lease)
+  }
+}
+
+extension BackendTaskEngine: BackendArrivalTaskEffects {
+  public func arrivalRemove(_ entry: ArrivalEntry, actor: CloudDeleteActor,
+    lease: BackendArrivalW8Delete.Lease) async throws {
+    try await arrivalDispatchRemoval(entry, actor: actor, lease: lease)
+  }
+  public func arrivalRun(_ input: BackendRoutinesLaunchInput,
+    lease: BackendArrivalBackgroundLeaseV2,
+    permit: any BackendArrivalBackgroundLaunchPermit) async throws -> BackendArrivalBackgroundStart {
+    try await arrivalRunOwned(input, lease: lease, permit: permit)
+  }
+  public func arrivalFenceRun(runId: String, lease: BackendArrivalBackgroundLeaseV2) async throws {
+    try await arrivalFenceOwnedRun(runId: runId, lease: lease)
+  }
 }

@@ -45,6 +45,7 @@ public struct BackendCloudStatusLine: Sendable, Equatable {
 /// Everything the line is made from. All of it is already in hand on the Mac; nothing here asks the network.
 public struct BackendCloudStatusLineInput: Sendable {
     public var snapshot: CloudAccountSnapshot
+    public var placement: [CloudReleasedProgress.Row]? = nil
     /// A saved sign-in exists while Cloud cannot be reached ("reaching"): not signed out.
     public var savedSignIn: Bool
     /// The network path (`NWPathMonitor`): false = no internet at all.
@@ -250,6 +251,9 @@ public enum BackendCloudStatusLineBuilder {
         // memory question read since start-up.
         if let notice = W.removedTonight(input.binGroups, now: now) {
             return .init(kind: .level, text: notice, canSyncNow: true, levelAt: input.levelAt, opensBin: true)
+        }
+        if input.placement?.contains(where: { $0.state == .coming }) == true {
+            return .init(kind: .checking, text: "Some things are still coming to this Mac", canSyncNow: true)
         }
         if input.overview?.standing == .upToDate, input.memoryChecked {
             if input.shelfFilesTotal > input.shelfFilesDone {

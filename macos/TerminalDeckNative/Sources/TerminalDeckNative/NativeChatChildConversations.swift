@@ -72,7 +72,7 @@ extension NativeCompositionProduction {
                 let action = try args["do"].requireString("action", nonempty: true)
                 let resolved = try await gate.authority.resolve(caller)
                 _ = try await gate.authority.requireSession(id, native: caller)
-                if action == "resume", resolved.caller.kind != .local { throw NativeRPCError(code: "not-granted", message: "Ask the Mac owner to open this child's saved Chat.") }
+                if action == "resume", !resolved.caller.reachesLikeHoot { throw NativeRPCError(code: "not-granted", message: "Ask the Mac owner to open this child's saved Chat.") }
                 try await gate.authorize(caller, action == "resume" ? .act : .read, "Read or resume this provider child", action == "resume")
                 let result = try await self.chatChildFeature(id, action: action, arguments: args, context: gate.authority.rpc(caller))
                 if let started = result["session"]["id"].string { resolved.noteStarted(started); await gate.noteResult(caller, result) }

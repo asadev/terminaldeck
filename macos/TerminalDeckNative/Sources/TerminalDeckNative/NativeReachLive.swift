@@ -134,9 +134,16 @@ enum NativeCloudLiveChoice: Equatable {
         }
     }
 
+    static func listed(_ row: BackendCloudSessionsRead.Row, links: MachinesSnapshot) -> Bool {
+        SessionListRule.shows(deviceOn: row.machineOn == true || links.liveTwin(sessionId: row.sessionId,
+            machineRef: row.machine, machineName: row.machineName) != nil,
+            readable: row.readable == true && row.ai != "shell", hoot: row.isHootConversation)
+    }
+
     /// The side panel's one-row rule: a Cloud row whose live twin is already open here (its own row) is not listed.
     static func shownOthers(_ others: [BackendCloudSessionsRead.Row], ownIDs: Set<String>, links: MachinesSnapshot, liveRefs: [String: String] = [:]) -> [BackendCloudSessionsRead.Row] {
         others.filter { row in
+            guard listed(row, links: links) else { return false }
             if ownIDs.contains(where: { liveRefs[$0] == row.ref }) { return false }
             guard let twin = links.liveTwin(sessionId: row.sessionId, machineRef: row.machine, machineName: row.machineName) else { return true }
             return !ownIDs.contains(twin.tabId)

@@ -12,6 +12,8 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
     private let environment: [String: String]
     private let home: String
     private let runner: BackendCommandRunner
+    private let binaryProbeOverride: (@Sendable (String, [String: String]) async -> (ok: Bool, line: String?))?
+    var arrivalMetadataOwners: (id: UUID, generation: UUID, owners: BackendArrivalResolvedLaunch.Owners)?
     private var cachedSessionEnvironment: [String: String]?
     private var cachedPath: String?
     private struct PathAnswer: Sendable { let path: String; let measured: Bool }
@@ -32,12 +34,14 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
     }
 
     public init(store: NativeStateStore, dataRoot: URL, inheritedEnvironment: [String: String], home: String,
-                runner: BackendCommandRunner, loginPath loginPathOverride: (@Sendable () async throws -> String)? = nil) throws {
+                runner: BackendCommandRunner, loginPath loginPathOverride: (@Sendable () async throws -> String)? = nil,
+                binaryProbe: (@Sendable (String, [String: String]) async -> (ok: Bool, line: String?))? = nil) throws {
         guard dataRoot.isFileURL, dataRoot.path.hasPrefix("/"), home.hasPrefix("/"),
               !home.contains("\0") else { throw BackendSessionFailure.invalidInput("Provider resolution needs the app's own data root and absolute user home.") }
         self.store = store; self.dataRoot = dataRoot.standardizedFileURL
         environment = BackendSessionEnvironment.stripInherited(inheritedEnvironment)
         self.home = home; self.runner = runner; self.loginPathOverride = loginPathOverride
+        binaryProbeOverride = binaryProbe
     }
 
     public func resetCaches() {
@@ -88,9 +92,9 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
     }
 
     public func loginPath() async throws -> String {
-        if let loginPathOverride { return try await loginPathOverride() }
-        if let cachedPath { return cachedPath }
-        if let probingPath { return Self.withOfficialInstallFolder(await probingPath.value.path, home: home) }
+        if let loginPathOverride { return withAppToolsFolders(try await loginPathOverride()) }
+        if let cachedPath { return withAppToolsFolders(cachedPath) }
+        if let probingPath { return withAppToolsFolders(Self.withOfficialInstallFolder(await probingPath.value.path, home: home)) }
         let spec = Self.loginPathSpec(environment: environment)
         let env = environment, runner = runner, home = home
         let fallback = env["PATH"] ?? ""
@@ -112,7 +116,7 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
         let answer = PathAnswer(path: Self.withOfficialInstallFolder(raw.path, home: home), measured: raw.measured)
         probingPath = nil
         if answer.measured { cachedPath = answer.path }
-        return answer.path
+        return withAppToolsFolders(answer.path)
     }
 
     /// CONNECT-SKILLS (11 Oct): Claude Code's and Codex's official installers put the AI in ~/.local/bin, and
@@ -125,7 +129,42 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
         return (parts + [folder]).joined(separator: ":")
     }
 
+    /// App installs have a physical executable, not a link in a global bin directory.
+    /// Add only installed folders so an empty app root preserves the legacy PATH.
+    private func withAppToolsFolders(_ path: String) -> String {
+        var parts = path.components(separatedBy: ":")
+        for id in ["claude", "codex", "gemini", "gh", "node"] {
+            guard let executable = appOwnedExecutable(id), Self.lookup(executable, path: "") != nil else { continue }
+            let folder = URL(fileURLWithPath: executable).deletingLastPathComponent().path
+            if !parts.contains(where: { $0 == folder || $0 == folder + "/" }) { parts.append(folder) }
+        }
+        // The portable packages carry Node/npm/npx. Child tools use those same verified
+        // local runtimes; a clean sign-in never needs the old machine's Node installation.
+        for id in ["node", "gemini"] {
+            guard let installed = appOwnedExecutable(id), Self.lookup(installed, path: "") != nil else { continue }
+            let runtime = URL(fileURLWithPath: installed).resolvingSymlinksInPath().deletingLastPathComponent()
+                .appendingPathComponent("runtime/bin", isDirectory: true)
+            if Self.lookup(runtime.appendingPathComponent("node").path, path: "") != nil,
+                !parts.contains(runtime.path) { parts.append(runtime.path) }
+        }
+        return parts.joined(separator: ":")
+    }
+
+    private func appOwnedExecutable(_ id: String) -> String? {
+        guard ["claude", "codex", "gemini", "gh", "node"].contains(id) else { return nil }
+        return dataRoot.appendingPathComponent("tools", isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true).appendingPathComponent(id).path
+    }
+
     public func resolve(_ input: BackendCreateSessionInput, loginPath: String) async throws -> BackendProviderSpec {
+        if let resolved = BackendArrivalResolvedLaunch.current {
+            try resolved.requireResolver(self)
+            try resolved.requireInput(input)
+            try await resolved.revalidate()
+            let provider = try await runnable(resolved.providerMetadata(), path: loginPath, refresh: true)
+            try await resolved.revalidate()
+            return provider
+        }
         let preferences = await store.getPreferences()
         let requested = input.provider ?? preferences["defaultProvider"].string ?? "claude"
         if requested == "shell" {
@@ -159,11 +198,49 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
             resumeArgs: requested == "claude" ? ["--continue"] : requested == "codex" ? arguments + ["resume", "--last"] : [])
     }
 
+    /// Selection metadata deliberately has no executable precondition. Only resolve()
+    /// may turn it into a runnable provider, after the caller's readiness barrier.
+    func arrivalProviderMetadata(_ input: BackendCreateSessionInput) async throws -> BackendProviderSpec {
+        let preferences = await store.getPreferences()
+        let requested = input.provider ?? input.agentSettings?.provider ?? preferences["defaultProvider"].string ?? "claude"
+        if let settings = input.agentSettings, settings.provider != requested { throw BackendSessionFailure.providerMismatch }
+        if requested == "shell" {
+            let shell = environment["SHELL"].flatMap { $0.hasPrefix("/") ? $0 : nil } ?? "/bin/zsh"
+            return .init(id: requested, command: shell, args: ["-l"], resumeArgs: [])
+        }
+        if requested.hasPrefix("custom:") {
+            let agents = BackendCustomAgentsRules.read(dataRoot.appendingPathComponent(BackendCustomAgentsRules.fileName))
+            guard let custom = agents.first(where: { $0["id"].string == requested }),
+                let command = custom["command"].string, !command.isEmpty else { throw BackendSessionFailure.providerMismatch }
+            return .init(id: requested, command: command, args: (custom["args"].elements ?? []).compactMap(\.string),
+                resumeArgs: (custom["resumeArgs"].elements ?? []).compactMap(\.string))
+        }
+        guard ["claude", "codex", "gemini"].contains(requested) else { throw BackendSessionFailure.providerMismatch }
+        let arguments = requested == "codex" ? BackendAgentStartup.codexArguments : []
+        return .init(id: requested, command: requested, args: arguments,
+            resumeArgs: requested == "claude" ? ["--continue"] : requested == "codex" ? arguments + ["resume", "--last"] : [])
+    }
+
+    private func runnable(_ metadata: BackendProviderSpec, path: String, refresh: Bool) async throws -> BackendProviderSpec {
+        let command: String
+        if ["claude", "codex", "gemini"].contains(metadata.id) {
+            let binary = await resolveBinary(metadata.id, path: path, refresh: refresh)
+            guard let found = binary.runnable else { throw BackendSessionFailure.unsupported("The selected agent is not runnable on this computer.") }
+            command = found
+        } else {
+            guard let found = Self.lookup(metadata.command, path: path) else { throw BackendSessionFailure.providerMismatch }
+            command = found
+        }
+        return .init(id: metadata.id, command: command, args: metadata.args, resumeArgs: metadata.resumeArgs)
+    }
+
     public func resolveBinary(_ id: String, path: String, refresh: Bool = false) async -> Binary {
-        let key = id + ":" + path
+        // A newly arrived app executable must not stay hidden by a cached miss.
+        let appOwned = appOwnedExecutable(id).flatMap { Self.lookup($0, path: "") }
+        let key = id + ":" + path + ":" + (appOwned ?? "")
         let now = Date()
         if !refresh, let cached = binaryCache[key], now.timeIntervalSince(cached.checkedAt) < 20 { return cached }
-        let onPath = ["claude", "codex", "gemini"].contains(id) ? Self.lookup(id, path: path) : nil
+        let onPath = ["claude", "codex", "gemini", "gh", "node"].contains(id) ? Self.lookup(id, path: path) : nil
         var env = environment
         env["PATH"] = path
         var said: String?
@@ -179,7 +256,7 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
         }
         // A broken copy earlier on PATH hides the fresh one the app's Install put in the official folder.
         let official = URL(fileURLWithPath: home).appendingPathComponent(".local/bin/" + id).path
-        var alternates = [official]
+        var alternates = [official] + (appOwned.map { [$0] } ?? [])
         if id == "codex" { alternates.append(URL(fileURLWithPath: home).appendingPathComponent(".codex/plugins/.plugin-appserver/codex").path) }
         for alternate in alternates where ["claude", "codex", "gemini"].contains(id) && alternate != onPath {
             if Self.lookup(alternate, path: path) != nil {
@@ -194,12 +271,13 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
             }
         }
         let result = Binary(id: id, onPath: onPath, runnable: nil, version: nil,
-            broken: onPath != nil, said: said, usedAlternate: false, checkedAt: now)
+            broken: onPath != nil || appOwned != nil, said: said, usedAlternate: false, checkedAt: now)
         binaryCache[key] = result
         return result
     }
 
     private func versionProbe(_ command: String, environment: [String: String]) async -> (ok: Bool, line: String?) {
+        if let binaryProbeOverride { return await binaryProbeOverride(command, environment) }
         do {
             let result = try await runner.run(command: command, arguments: ["--version"], environment: environment,
                 cwd: home, timeoutMilliseconds: 6_000)

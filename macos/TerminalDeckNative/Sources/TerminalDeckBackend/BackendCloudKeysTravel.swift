@@ -149,7 +149,7 @@ public struct BackendCloudKeysLateAPIOwner: BackendCloudKeysAPIOwner {
     }
 }
 
-public actor BackendCloudKeysAPIStore: CloudSecretsLogicalStore {
+public actor BackendCloudKeysAPIStore: CloudSecretsLogicalStore, BackendArrivalB3ReplacingSecret {
     public nonisolated let sourceId: String
     public nonisolated let inventoryRow = "I13"
     public nonisolated let domain = CloudSecretsDomain.apiKey
@@ -246,6 +246,16 @@ public actor BackendCloudKeysAPIStore: CloudSecretsLogicalStore {
         do { try await owner.cloudCreate(accountID: record.recordId, name: incoming.name, value: incoming) }
         catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
         catch { throw CloudFailure.unavailable }
+        return .applied
+    }
+    public func arrivalReplace(_ record: CloudSecretRecord, expecting: CloudSecretRecord?) async throws -> CloudApplyStatus {
+        guard let expecting else { return try await merge(record) }
+        let incoming = try value(record), previous = try value(expecting)
+        guard record.recordId == expecting.recordId, incoming.provider == previous.provider,
+            incoming.kind == previous.kind, incoming.baseURL == previous.baseURL,
+            incoming.workspaceID == previous.workspaceID else { throw CloudFailure.versionChanged }
+        let localId = aliases.local(record.recordId)
+        guard try await owner.cloudReplaceKey(accountID: localId, key: incoming.key, expectingKey: previous.key) else { throw CloudFailure.versionChanged }
         return .applied
     }
     public func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {

@@ -32,8 +32,10 @@ extension CloudSyncTests {
     let progress = try await passwordsOnly.restoreProgress()
     XCTAssertEqual(progress.blocked, 0)
 
-    // Its own saved-password change goes out and comes back.
+    // Its own saved-password change, already in its local store, goes out; read back from the feed it is never
+    // applied again (26 Nov, cause D).
     let own = try await reviewProtectedOperation(protected)
+    await adapter.holdLocally([own])
     _ = try await passwordsOnly.enqueue([own])
     let sent = try await passwordsOnly.flush()
     XCTAssertEqual(sent.count, 1)

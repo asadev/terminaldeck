@@ -51,7 +51,7 @@ public struct BackendDockerMCPServerApproval: Sendable {
         guard caller.kind != .remote, caller.machineID?.isEmpty != false else {
             throw NativeRPCError(code: "access-denied", message: "This caller cannot use the Mac's saved server connections.")
         }
-        if caller.kind == .key, caller.folders != nil {
+        if caller.kind == .key, !caller.standsInForHoot, caller.folders != nil {
             throw NativeRPCError(code: "access-denied", message: "A folder-scoped key has no saved-server grant.")
         }
         if let target, !target.isEmpty, target != "local", !(try await knownServer(target)) {
@@ -62,7 +62,7 @@ public struct BackendDockerMCPServerApproval: Sendable {
             guard let key = caller.keyID, !key.isEmpty else {
                 throw NativeRPCError(code: "access-denied", message: BackendDockerMCPServerKeyScope.refusal)
             }
-            if let target, !target.isEmpty, !(try await keyAllowed(key, target)) {
+            if !caller.standsInForHoot, let target, !target.isEmpty, !(try await keyAllowed(key, target)) {
                 throw NativeRPCError(code: "access-denied", message: BackendDockerMCPServerKeyScope.refusal)
             }
         }

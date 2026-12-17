@@ -24,6 +24,7 @@ extension NativeCompositionProduction {
                 return await BackendAGTHands.shared.helperRole(agent: task.agentID, title: task.value["title"].string)
             })
         BackendAGTMemoryOwners.shared = owners
+        if let registry = BackendPROJRegistry.installed { await config.setArrivalSeatEffects(registry: registry, store: store) }
         // A deleted agent never stays a project's lead: cleared when it is deleted, and once at start (for one
         // deleted before this existed). The lead seat keeps its memory and shows as vacant with memory.
         await config.setAgentRemoved { [report] id in

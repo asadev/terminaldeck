@@ -128,9 +128,19 @@ final class NativeCompositionRoot {
                     let joins = assembled.joins, dataRoot = graph.dataRoot
                     // Saved passwords (lean item 3): the app's own live owners, handed over only when an account is
                     // built with saved passwords switched on. Nothing is read or constructed here.
+                    NativeArrivalB10Bindings.install()
+                    NativeArrivalWave.liveOwners = { [weak self, weak assembled] in
+                        guard let assembled else { return nil }
+                        return NativeArrivalWaveOwners(root: assembled.root, production: assembled, browser: { [weak self] in
+                            guard let self else { throw CloudFailure.unavailable }
+                            return try self.browserForComposition()
+                        })
+                    }
+                    NativeArrivalWave.liveLaunch = { [weak assembled] in assembled?.sessions?.launch }
                     NativeCloudApplication.liveSecrets = { [weak assembled] appName in
                         guard let assembled else { return nil }
-                        return try NativeCloudSecretsOwners.live(appName: appName, production: assembled)
+                        return try NativeCloudSecretsOwners.live(appName: appName, production: assembled,
+                            browserPasswords: NativeArrivalWavePresentation.shared.browserPasswords)
                     }
                     let activate: @MainActor () async -> BackendCloudAccount? = { [weak self] in
                         guard let self else { return nil }

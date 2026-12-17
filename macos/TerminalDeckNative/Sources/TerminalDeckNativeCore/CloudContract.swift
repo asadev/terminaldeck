@@ -1559,6 +1559,10 @@ public extension CloudTransportPort {
 }
 
 public protocol CloudOutboxPort: Sendable {
+    /// Local owner reads only. A nil reader detaches the account-bound owner.
+    func bindPlacementProgress(owner: String, read: CloudReleasedProgress.Read?) async
+    func placementProgress() async -> [CloudReleasedProgress.Measurement]
+
     func enqueue(_ operations: [CloudOperation], files: [CloudLocalBlob]) async throws -> CloudLocalReceipt
     /// Names which sealed files belong to which operation, so a protected multi-record batch is attributable.
     func enqueue(_ operations: [CloudOperation], files: [CloudLocalBlob], associations: [CloudFileAssociation]) async throws -> CloudLocalReceipt
@@ -1647,8 +1651,28 @@ public protocol CloudOutboxPort: Sendable {
     /// `stopAfter` (asking costs a bounded walk, however long the queue is). nil = not known: the project-folders pump then
     /// holds (it protects the disk), as it does when the measure fails.
     func queuedBytes(domain: String, stopAfter: Int64) async throws -> Int64?
+    /// 15 Dec 2026: one read of the Cloud for an owner that must not send before it. It waits its turn (it is never refused
+    /// because sync is busy) and returns when everything the Cloud held when it asked has been read and applied here.
+    /// `domains`: the owner's registered kinds. Throws `unavailable` when its time is over (ask again), a cancellation when
+    /// the caller or sync stops. Never call it inside the setup's own order: it can take long.
+    func firstRead(owner: String, domains: Set<String>) async throws
+    /// 15 Dec 2026: these kinds have no owner here any more. Their records wait, as for a kind that never registered, instead
+    /// of meeting a stopped owner. They can be registered again.
+    func withdraw(domains: Set<String>) async
+    /// 15 Dec 2026 (SYNC-WRITES.md, part 11): packs of these kinds stay in the Cloud, not fetched and not lost, until `takeAgain`.
+    /// Their owner stays registered: its page lines and everything else go on. For a kind that must not write here yet.
+    func hold(domains: Set<String>) async
+    func takeAgain(domains: Set<String>) async
 }
 public extension CloudOutboxPort {
+    func hold(domains: Set<String>) async {}
+    func takeAgain(domains: Set<String>) async {}
+    /// Defaults for outboxes without a scheduler: one fetch now; nothing is kept registered.
+    func firstRead(owner: String, domains: Set<String>) async throws { _ = try await pull() }
+    func withdraw(domains: Set<String>) async {}
+    func bindPlacementProgress(owner: String, read: CloudReleasedProgress.Read?) async {}
+    func placementProgress() async -> [CloudReleasedProgress.Measurement] { [] }
+
     /// Default for outboxes that do not measure their queue: not known.
     func queuedBytes(domain: String, stopAfter: Int64) async throws -> Int64? { nil }
     /// X3 (13 Nov): sync waits for the account to say whether the person paused it. Not a pause by the person: the

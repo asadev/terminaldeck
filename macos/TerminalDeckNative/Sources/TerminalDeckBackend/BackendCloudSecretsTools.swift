@@ -12,6 +12,9 @@ public actor BackendCloudSecretsTools {
     /// Plain sentences for sources this build does not save in Cloud (`BackendCloudSecretsLeanCoverage`): named in
     /// every status answer, never silently missing.
     private let notSaved: [String]
+    private var coverage: (@Sendable () async throws -> [String])?
+    private var coverageRevision: UInt64 = 0
+    private var stopped = false
     /// This Mac's own stores, as the local-store check sees them (`BackendCloudRecoveryLocalStores.standing()`), the
     /// same answer the page uses. Anything but `.ready` means nothing from this Mac was sent: never "protected"
     /// (review A-M1). nil only where no local store is wired.
@@ -25,6 +28,12 @@ public actor BackendCloudSecretsTools {
                 saveFailures: (@Sendable () async -> [String])? = nil) {
         self.secrets = secrets; self.policy = policy; self.browser = browser; self.notSaved = notSaved; self.localStanding = localStanding
         self.saveFailures = saveFailures
+    }
+    /// The retained graph supplies current admission, rather than its construction snapshot.
+    public func arrivalCoverage(_ read: @escaping @Sendable () async throws -> [String]) async {
+        guard !stopped else { return }
+        coverageRevision &+= 1
+        coverage = read
     }
     /// The one state word of the status answer and its sentence. "protected" only when Cloud has saved passwords,
     /// this Mac holds the confirmed key, its own stores open and nothing is left out.
@@ -65,7 +74,9 @@ public actor BackendCloudSecretsTools {
                 .init("requestId", .object([.init("type", .string("string"))]))]))]))
     }
     public func invoke(_ tool: String, arguments: CloudValue) async throws -> CloudValue {
+        guard !stopped else { throw CloudFailure.unavailable }
         try await policy.require(tool == "cloud.browser" ? .browser : .secret, stage: .download)
+        guard !stopped else { throw CloudFailure.unavailable }
         let value = arguments.raw
         let optional = tool == "cloud.browser" ? "profileId" : "approvalId"
         guard let fields = value.fields, Set(fields.map(\.key)).count == fields.count,
@@ -80,6 +91,18 @@ public actor BackendCloudSecretsTools {
         guard tool == "cloud.secrets", ["status", "setup", "request_device", "open_approval", "recover", "reset"].contains(action),
               action == "open_approval" ? value["approvalId"].string != nil : !value.has("approvalId") else { throw CloudFailure.invalidRequest }
         if action == "status" {
+            let revision = coverageRevision
+            let currentNotSaved: [String]
+            var coverageFailed = false
+            if let coverage {
+                do { currentNotSaved = try await coverage() }
+                catch {
+                    // A provider can contain credential-bearing errors. Only fixed words escape.
+                    currentNotSaved = ["Saved-item coverage could not be checked on this Mac."]
+                    coverageFailed = true
+                }
+            } else { currentNotSaved = notSaved }
+            guard !stopped, revision == coverageRevision else { throw CloudFailure.versionChanged }
             // A status that cannot be read (this Mac's key blocked, Cloud not answering) is "can't check", not an error.
             let status: CloudSecretsStatus? = try? await secrets.status()
             let service = secrets as? CloudSecretsService
@@ -89,7 +112,7 @@ public actor BackendCloudSecretsTools {
             // "Finished" while a gap exists (round-6 review R6-1).
             let bySource: [String: [String]] = await service?.gaps() ?? [:]
             let failed: [String] = await saveFailures?() ?? []
-            let gaps: [String] = Array(Set(bySource.values.flatMap { $0 })).sorted() + failed.sorted()
+            let gaps: [String] = Array(Set(bySource.values.flatMap { $0 } + failed + currentNotSaved)).sorted()
             // Recovery words are no longer offered on the normal path (owner, 14 Nov); "recover" stays for older accounts.
             let steps: [NativeRPCValue] = waiting ? [.string("request_device")] : []
             // Items from other devices that were closed here without being applied, with their plain reason.
@@ -99,10 +122,11 @@ public actor BackendCloudSecretsTools {
             }
             let skippedCount: Int = noticed.values.reduce(0, +)
             let local: BackendCloudRecoveryLocalStanding = await localStanding?() ?? .ready
-            let said = Self.standing(status: status, waiting: waiting, local: local, gaps: gaps, outcome: outcome)
+            let said = Self.standing(status: coverageFailed ? nil : status, waiting: waiting, local: local, gaps: gaps, outcome: outcome)
             // Read only: the owner's stricter setting as this Mac applies it (nil where this Mac holds no key).
             var ask = NativeRPCValue.null
             if said.state == "protected" || said.state == "gaps", let service { ask = .bool(await service.askOnNewDevice()) }
+            guard !stopped, revision == coverageRevision else { throw CloudFailure.versionChanged }
             return .init(.object([.init("protected", .bool(said.state == "protected")), .init("state", .string(said.state)),
                 .init("waitingForCloud", .bool(waiting)),
                 .init("epoch", .number(Double(status?.epoch ?? 0))),
@@ -111,7 +135,7 @@ public actor BackendCloudSecretsTools {
                 .init("askOnNewDevice", ask),
                 .init("gaps", .array(gaps.map(NativeRPCValue.string))), .init("gapCount", .number(Double(gaps.count))),
                 .init("skipped", .array(skipped)), .init("skippedCount", .number(Double(skippedCount))),
-                .init("notSaved", .array(notSaved.map(NativeRPCValue.string))),
+                .init("notSaved", .array(currentNotSaved.map(NativeRPCValue.string))),
                 .init("nextSteps", .array(steps)),
                 .init("message", .string(said.message))]))
         }
@@ -138,5 +162,8 @@ public actor BackendCloudSecretsTools {
         return .init(.object([.init("pending", .bool(true)), .init("message", .string("Continue in the secure Cloud sheet on this Mac."))]))
     }
     private func finished(_ message: String) { flow = nil; outcome = message }
-    public func stop() { flow?.cancel(); flow = nil }
+    public func stop() {
+        stopped = true; coverageRevision &+= 1; coverage = nil
+        flow?.cancel(); flow = nil
+    }
 }

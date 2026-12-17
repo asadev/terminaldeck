@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import TerminalDeckNativeCore
 
@@ -693,6 +694,9 @@ extension DeckMemoryStore {
     /// removal). A different text now at that place is kept as a version first, and the result says so.
     @discardableResult
     public func memoryPutBack(path: String) async throws -> DeckMemoryPutBackResult {
+      try BackendArrivalB9KeeperTransactions.withMutation { try arrivalMemoryPutBack(path: path) }
+    }
+    private func arrivalMemoryPutBack(path: String) throws -> DeckMemoryPutBackResult {
         let keeper = try cloudKeeper(), item = Self.oneRuleItemKey(path)
         guard let binned = try keeper.bin(itemKey: item), let content = keeper.content(kind: binned.kind, sha256: binned.sha256) else {
             throw missing("That item is not in the Bin any more.")
@@ -714,7 +718,9 @@ extension DeckMemoryStore {
         return back
     }
     /// Makes a kept text the one in use, on every Mac: it becomes the newest version; the text it replaces is kept.
-    public func memoryUseVersion(path: String, versionId: String) async throws { try cloudUseKeptVersion(path: path, versionId: versionId) }
+    public func memoryUseVersion(path: String, versionId: String) async throws {
+      try BackendArrivalB9KeeperTransactions.withMutation { try cloudUseKeptVersion(path: path, versionId: versionId) }
+    }
     /// The body of `memoryUseVersion`, for the one-time default repair (the step is not async).
     func cloudUseKeptVersion(path: String, versionId: String) throws {
         let keeper = try cloudKeeper(), item = Self.oneRuleItemKey(path)
@@ -1687,6 +1693,18 @@ extension DeckMemoryStore {
 
 extension DeckMemoryStore: CloudDeleteOwning {
     public func deleteItems(_ items: [CloudDeleteItem], scope: CloudDeleteScope, by actor: CloudDeleteActor) async throws -> CloudBinGroup {
+      try BackendArrivalB9KeeperTransactions.withMutation {
+        let paths = Set(try items.map(cloudMemoryPath))
+        let expected = try CloudDeleteState(memory: db).arrivalOriginals().filter {
+          guard $0.removed == nil, (try? BackendArrivalW8Delete.deletionPlace($0)).map(paths.contains) == true else { return false }
+          do { try arrivalCompareMemory($0); return true }
+          catch CloudFailure.versionChanged { return false }
+        }
+        return try arrivalDeleteItems(items, expected: expected, scope: scope, actor: actor)
+      }
+    }
+    private func arrivalDeleteItems(_ items: [CloudDeleteItem], expected: [ArrivalEntry],
+      scope: CloudDeleteScope, actor: CloudDeleteActor) throws -> CloudBinGroup {
         guard cloudMemoryEnabled, cloudStateRoot != nil, try cloudAttached(), cloudMemoryRootAvailable() else { throw CloudFailure.unavailable }
         guard UUID(uuidString: actor.group) != nil else { throw CloudFailure.invalidRequest }
         if scope == .cloud, !cloudDeleteRuleIsOpen() { throw DeckMemoryError(.invalid, CloudDeleteWords.cloudNeedsUpdatedMacs) }
@@ -1697,6 +1715,26 @@ extension DeckMemoryStore: CloudDeleteOwning {
         }
         let state = try CloudDeleteState(memory: db)
         var deleted: [CloudDeleteItem] = []
+        let pending: BackendArrivalW8Delete.PendingPublication?
+        if !expected.isEmpty {
+          guard Set(try expected.map(BackendArrivalW8Delete.deletionPlace)) == Set(paths) else { throw CloudFailure.versionChanged }
+          let retained = try state.arrivalOriginals()
+          var currentPaths = Set<String>()
+          for entry in expected {
+            do { try arrivalCompareMemory(entry); currentPaths.insert(try BackendArrivalW8Delete.deletionPlace(entry)) }
+            catch CloudFailure.versionChanged {
+              guard retained.contains(entry) else { throw CloudFailure.versionChanged }
+            }
+          }
+          guard currentPaths == Set(paths) else { throw CloudFailure.versionChanged }
+          let prepared = try BackendArrivalB9KeeperTransactions.pending(entries: expected, intent: actor.intent(place: "", scope: scope))
+          pending = prepared
+          try state.arrivalPrepare(prepared, expected: expected, actor: actor)
+          for path in Set(paths).sorted() {
+            let bytes = try Data(contentsOf: DeckMemoryCloudSchema.safePath(path, root: root))
+            try cloudKeeper().arrivalRetain(action: BackendArrivalB9KeeperTransactions.actionIdentity(prepared), itemKey: Self.oneRuleItemKey(path), kind: Self.oneRuleKind, content: bytes)
+          }
+        } else { pending = nil }
         // One press/tool call carries one actor/group, even when it spans cards, notes, playbooks and topics.
         for path in Set(paths).sorted() {
             let file = try DeckMemoryCloudSchema.safePath(path, root: root)
@@ -1730,9 +1768,17 @@ extension DeckMemoryStore: CloudDeleteOwning {
             guard outcome == .done else { continue }
             deleted.append(cloudMemoryItem(path))
         }
+        if let pending {
+          guard deleted.count == Set(paths).count else { throw CloudFailure.versionChanged }
+          try arrivalMemoryDeadline(group: pending.intent.group, until: Int64.max)
+          try state.arrivalApplied(pending)
+        }
         return .init(id: actor.group, by: actor.by, macName: actor.macName, session: actor.session, agent: actor.agent, at: actor.at, items: deleted)
     }
     public func notHere() async throws -> [CloudNotHereItem] {
+      try BackendArrivalB9KeeperTransactions.withMutation { try arrivalNotHere() }
+    }
+    private func arrivalNotHere() throws -> [CloudNotHereItem] {
         guard cloudMemoryEnabled, try cloudAttached() else { return [] }
         let state = try CloudDeleteState(memory: db)
         var out: [CloudNotHereItem] = []
@@ -1757,6 +1803,9 @@ extension DeckMemoryStore: CloudDeleteOwning {
         return true
     }
     public func bringBack(_ items: [CloudDeleteItem], to destination: CloudBringBackDestination) async throws -> [CloudDeleteItem] {
+      try BackendArrivalB9KeeperTransactions.withMutation { try arrivalBringBack(items, destination: destination) }
+    }
+    private func arrivalBringBack(_ items: [CloudDeleteItem], destination: CloudBringBackDestination) throws -> [CloudDeleteItem] {
         guard cloudMemoryEnabled, try cloudAttached(), cloudMemoryRootAvailable() else { throw CloudFailure.unavailable }
         let state = try CloudDeleteState(memory: db)
         var back: [CloudDeleteItem] = []
@@ -1864,16 +1913,15 @@ extension DeckMemoryStore: CloudDeleteOwning {
         return .init(back: back, notBack: notBack)
     }
     public func deleteForGood(_ items: [CloudDeleteItem]) async throws {
-        let keeper = try cloudKeeper(), database = try keeper.database()
+      try BackendArrivalB9KeeperTransactions.withMutation { try arrivalDeleteForGood(items) }
+    }
+    private func arrivalDeleteForGood(_ items: [CloudDeleteItem]) throws -> Void {
+        let keeper = try cloudKeeper()
         // Person-UI only. Delete just the selected Bin rows; a kept version with the same bytes retains its own date.
         for item in items {
             let path = try cloudMemoryPath(item), key = Self.oneRuleItemKey(path)
             guard let binned = try keeper.bin(itemKey: key) else { continue }
-            try database.run("DELETE FROM bin WHERE item_key=? AND kind=?", [.text(key), .text(Self.oneRuleKind)])
-            if try database.first("SELECT 1 FROM versions WHERE kind=? AND sha256=?", [.text(binned.kind), .text(binned.sha256)]) == nil,
-               try database.first("SELECT 1 FROM bin WHERE kind=? AND sha256=?", [.text(binned.kind), .text(binned.sha256)]) == nil {
-                try FileManager.default.removeItem(at: keeper.contentURL(kind: binned.kind, sha256: binned.sha256))
-            }
+            try keeper.arrivalPurge(itemKey: key)
             try db.run("DELETE FROM cloud_memory_control WHERE key=?", [.text("deleteRule:bin:" + path)])
             for row in try db.rows("SELECT key,value FROM cloud_memory_control WHERE substr(key,1,?)=?", [.int(Int64(Self.binMemberPrefix.count)), .text(Self.binMemberPrefix)])
             where Self.binMemberPath(row.text(0)) == path {
@@ -1978,4 +2026,480 @@ extension DeckMemoryStore {
         }
         return true
     }
+}
+
+
+extension DeckMemoryStore: BackendArrivalW8DeleteWriter, BackendArrivalW8DeleteRouting {
+  private func arrivalMemoryDeadline(group: String, until: Int64) throws {
+    let prefix = Self.binMemberPrefix + group + "|"
+    for row in try db.rows("SELECT key,value FROM cloud_memory_control WHERE substr(key,1,length(?))=?", [.text(prefix), .text(prefix)]) {
+      let member = try JSONDecoder().decode(MemoryBinMember.self, from: Data(row.text(1).utf8))
+      guard member.attribution.intent.group == group else { throw CloudFailure.versionChanged }
+      let accepted = MemoryBinMember(attribution: member.attribution, path: member.path, name: member.name,
+        device: member.device, removedAt: member.removedAt, keptUntil: until)
+      try db.run("UPDATE cloud_memory_control SET value=? WHERE key=?",
+        [.text(String(decoding: try JSONEncoder().encode(accepted), as: UTF8.self)), .text(row.text(0))])
+    }
+  }
+  private func arrivalCompareMemory(_ entry: ArrivalEntry) throws {
+    let operation = try BackendArrivalB9KeeperTransactions.operation(entry)
+    guard let row = entry.payload.raw["row"].string else { throw CloudFailure.versionChanged }
+    let part = try cloudValidatePart(operation, row: row)
+    let path = try BackendArrivalW8Delete.deletionPlace(entry)
+    guard try CloudDeleteState(memory: db).mark(at: path) == nil,
+      cloudEnabledRows?.contains(row) != false, cloudMemoryEnabled, !closed, try cloudAttached() else { throw CloudFailure.unavailable }
+    guard cloudMemoryRootAvailable() else { throw CloudFailure.unavailable }
+    let file = try DeckMemoryCloudSchema.safePath(path, root: root)
+    guard FileManager.default.fileExists(atPath: file.path) else { throw CloudFailure.versionChanged }
+    let bytes = try Data(contentsOf: file)
+    guard BackendCloudBrainMemoryHash.bytes(bytes) == part.resourceHash,
+      case .known(let ref) = try cloudLocalSide(path: path, key: nil, current: part.resourceHash),
+      ref.storeId == part.storeId, ref.version == part.version else { throw CloudFailure.versionChanged }
+  }
+  public func arrivalW8Item(_ entry: ArrivalEntry) throws -> CloudDeleteItem? {
+    guard entry.kind == "memory" else { return nil }
+    guard let target = try BackendArrivalW8Delete.recordTarget(entry) else { return nil }
+    _ = try cloudMemoryPath(target.item)
+    return target.item
+  }
+  public func arrivalW8Mark(_ entry: ArrivalEntry, lease: BackendArrivalW8Delete.Lease) throws -> CloudDeleteMark? {
+    guard let item = try arrivalW8Item(entry) else { return nil }
+    return try arrivalW8Mark(path: cloudMemoryPath(item), lease: lease)
+  }
+  public func arrivalW8Perform(_ action: BackendArrivalW8Delete.OwnerAction,
+    lease: BackendArrivalW8Delete.Lease) async throws -> BackendArrivalW8Delete.OwnerAnswer {
+    if case .restore(let entries, let current, let group) = action {
+      // No lock crosses the awaited G40 call. The actual actor re-acquires BOTH lifetimes and
+      // compares its account attachment again inside the synchronous recovery/commit below.
+      let attachment = try lease.withMutation { () throws -> URL in
+        guard let state = cloudStateRoot, !closed, cloudMemoryEnabled, try cloudAttached() else { throw CloudFailure.unavailable }
+        guard !entries.isEmpty, entries.allSatisfy({ $0.kind == "memory" }) else { throw CloudFailure.invalidRequest }
+        try lease.require(entries)
+        return state
+      }
+      var restored: [ArrivalEntry] = [], resources: [String: String] = [:]
+      let selectedByPath = try Dictionary(grouping: entries, by: BackendArrivalW8Delete.deletionPlace)
+      let currentByIdentity = Dictionary(grouping: current, by: BackendArrivalW8Delete.identity)
+      for entry in entries {
+        let path = try BackendArrivalW8Delete.deletionPlace(entry)
+        let version: String
+        if let prepared = resources[path] { version = prepared }
+        else {
+          guard let selected = selectedByPath[path] else { throw CloudFailure.invalidRequest }
+          let heads = selected.flatMap { currentByIdentity[BackendArrivalW8Delete.identity($0)] ?? [] }
+          let first = try arrivalRecoverMemory(entry, selected: selected, current: heads,
+            group: group, attachment: attachment, lease: lease)
+          let part = try cloudValidatePart(BackendArrivalB9KeeperTransactions.operation(first), row: first.payload.raw["row"].string ?? "")
+          version = part.version
+          resources[path] = version
+        }
+        restored.append(try await BackendArrivalMemoryRestoration.restore(entry, lease: lease, recover: { original in
+          try await self.arrivalReadRestoredMemory(original, version: version, attachment: attachment, lease: lease)
+        }))
+      }
+      return .entries(restored)
+    }
+    return try lease.withMutation {
+      guard !closed, cloudMemoryEnabled, cloudStateRoot != nil, try cloudAttached() else { throw CloudFailure.unavailable }
+      let state = try CloudDeleteState(memory: db)
+      switch action {
+      case .catalog(let entries):
+        for entry in entries {
+          guard try arrivalW8Item(entry) != nil else { throw CloudFailure.invalidRequest }
+          // Another device may have a newer version. It is placed by the real receiver; never
+          // adopt its revision as the current local file merely because the catalog was verified.
+          do { try arrivalCompareMemory(entry) } catch CloudFailure.versionChanged { continue }
+          try state.arrivalRemember(entry)
+        }
+        return .done
+      case .delete(let items, let expected, let scope, let actor):
+        try lease.require(expected)
+        return .group(try arrivalDeleteItems(items, expected: expected, scope: scope, actor: actor))
+      case .pending:
+        for action in try state.arrivalActions() where !action.applied {
+          let paths = Set(try action.expected.map(BackendArrivalW8Delete.deletionPlace))
+          let removed = try paths.allSatisfy { path in
+            let file = try DeckMemoryCloudSchema.safePath(path, root: root)
+            return action.pending.intent.scope == "cloud"
+              ? try state.mark(at: path)?.mark == .onlyOnThisMac
+              : !FileManager.default.fileExists(atPath: file.path)
+          }
+          if removed {
+            let keeper = try cloudKeeper()
+            for path in paths {
+              guard try keeper.arrivalRetained(action: BackendArrivalB9KeeperTransactions.actionIdentity(action.pending),
+                itemKey: Self.oneRuleItemKey(path), kind: Self.oneRuleKind) != nil else { throw CloudFailure.unavailable }
+            }
+            try arrivalMemoryDeadline(group: action.pending.intent.group, until: Int64.max)
+            try state.arrivalApplied(action.pending)
+          } else {
+            let i = action.pending.intent
+            let actor = action.actor ?? CloudDeleteActor(by: i.by == "ai" ? .ai : .person, mac: i.mac,
+              macName: cloudMemoryMacName(i.mac), session: i.session, agent: i.agent, at: i.at, group: i.group)
+            _ = try arrivalDeleteItems(paths.sorted().map(cloudMemoryItem), expected: action.expected,
+              scope: i.scope == "cloud" ? .cloud : .everywhere, actor: actor)
+          }
+        }
+        return .pending(try state.arrivalActions().filter { $0.applied && $0.receipt == nil }.map(\.pending))
+      case .recordPublication(let pending, let receipt):
+        try state.arrivalRecordPublication(pending, receipt: receipt)
+        return .done
+      case .published(let pending, let receipt):
+        try BackendArrivalB9KeeperTransactions.requireAcceptedIndex(pending, receipt: receipt)
+        // Keeper acknowledgement first is replayable if the owner-state commit is interrupted.
+        guard try state.arrivalActions().contains(where: { $0.pending == pending && $0.applied }) else { throw CloudFailure.versionChanged }
+        try cloudKeeper().arrivalAccept(pending, receipt: receipt)
+        try arrivalMemoryDeadline(group: pending.intent.group, until: BackendArrivalW8Delete.retentionEnd(receipt.committedAt))
+        _ = try state.arrivalPublished(pending, receipt: receipt)
+        return .done
+      case .remove: throw BackendArrivalW8Delete.Failure.unavailable
+      case .removeVerified(let entry, let intent, let generation, let committedAt):
+        try lease.require([entry])
+        guard try BackendArrivalW8Delete.intent(entry) == intent, let item = try arrivalW8Item(entry) else { throw CloudFailure.invalidRequest }
+        let path = try cloudMemoryPath(item), file = try DeckMemoryCloudSchema.safePath(path, root: root)
+        let known = try state.arrivalOriginals().filter {
+          (try? BackendArrivalW8Delete.deletionPlace($0)) == path && entry.parents.contains($0.versionId)
+        }
+        if FileManager.default.fileExists(atPath: file.path) {
+          guard !known.isEmpty else { throw CloudFailure.versionChanged }
+          for original in known { try arrivalCompareMemory(original) }
+          let bytes = try Data(contentsOf: file), keeper = try cloudKeeper()
+          try state.arrivalReceived(entry, generation: generation, committedAt: committedAt)
+          try keeper.arrivalRetain(action: intent.group, itemKey: Self.oneRuleItemKey(path), kind: Self.oneRuleKind, content: bytes)
+          let binned = try keeper.binPut(kind: Self.oneRuleKind, itemKey: Self.oneRuleItemKey(path), name: item.name,
+            place: Self.oneRulePlace(path), path: path, removedAt: intent.at, device: intent.mac,
+            content: bytes, shown: true, now: committedAt)
+          try cloudRememberBin(binned, intent: intent, era: .current)
+          try state.arrivalReceived(entry, generation: generation, committedAt: committedAt)
+          try keeper.arrivalAcceptVerified(action: intent.group, generation: generation, committedAt: committedAt)
+          if intent.scope == .cloud { try state.putMark(.init(place: path, mark: .onlyOnThisMac, at: intent.at)) }
+          else { try FileManager.default.removeItem(at: file); _ = try reindexNow(paths: [path]) }
+        } else {
+          try state.arrivalReceived(entry, generation: generation, committedAt: committedAt)
+        }
+        try state.arrivalReceivedApplied(entry)
+        return .receipt(BackendArrivalB9KeeperTransactions.receipt(entry))
+      case .bringBack(let items, let destination): return .items(try arrivalBringBack(items, destination: destination))
+      case .notHere: return .marks(try arrivalNotHere())
+      case .binGroups: return .groups(try cloudBinGroupsDetailed().map(\.group))
+      case .putBack(let group):
+        guard let found = try cloudBinGroupsDetailed().first(where: { $0.group.id == group }) else { throw CloudFailure.unavailable }
+        for item in found.group.items {
+          let path = try cloudMemoryPath(item)
+          guard let sha = found.shas[path], let bytes = try cloudKeeper().content(kind: Self.oneRuleKind, sha256: sha) else { throw CloudFailure.unavailable }
+          _ = try cloudWriteAsNewest(path: path, content: bytes)
+        }
+        return .items(found.group.items)
+      case .purge(let items): try arrivalDeleteForGood(items); return .done
+      case .useVersion(let item, let version):
+        let path = item.hasPrefix("memory:") ? String(item.dropFirst(7)) : item
+        try cloudUseKeptVersion(path: path, versionId: version)
+        return .done
+      case .restore: throw BackendArrivalW8Delete.Failure.unexpectedAnswer
+      }
+    }
+  }
+}
+
+
+extension DeckMemoryStore {
+  public func arrivalManualContents() throws -> [BackendCloudContents.Item] {
+    guard !closed, cloudMemoryEnabled, cloudStateRoot != nil, try cloudAttached(), cloudMemoryRootAvailable() else { throw CloudFailure.unavailable }
+    let state = try CloudDeleteState(memory: db), keeper = try cloudKeeper()
+    let paths = Set(try state.arrivalOriginals().compactMap { try arrivalW8Item($0)?.place })
+    var rows: [BackendCloudContents.Item] = []
+    for path in paths.sorted() {
+      let item = cloudMemoryItem(path), file = try DeckMemoryCloudSchema.safePath(path, root: root)
+      if FileManager.default.fileExists(atPath: file.path) {
+        let bytes = try Data(contentsOf: file)
+        var row = BackendArrivalB9KeeperTransactions.manualItem(item, kind: .memory, bytes: Int64(bytes.count), at: 0,
+          versions: try keeper.versions(itemKey: item.id))
+        row.localMark = try state.mark(at: path)?.mark
+        rows.append(row)
+      } else if let held = try keeper.bin(itemKey: item.id) {
+        guard keeper.content(kind: held.kind, sha256: held.sha256) != nil else { throw CloudFailure.checksumMismatch }
+        rows.append(BackendArrivalB9KeeperTransactions.manualItem(item, kind: .memory, bytes: held.bytes, at: held.removedAt,
+          versions: try keeper.versions(itemKey: item.id), binned: true))
+      }
+    }
+    for held in try keeper.binList(kind: Self.oneRuleKind) where !paths.contains(held.path) {
+      guard keeper.content(kind: held.kind, sha256: held.sha256) != nil else { throw CloudFailure.checksumMismatch }
+      rows.append(BackendArrivalB9KeeperTransactions.manualItem(cloudMemoryItem(held.path), kind: .memory,
+        bytes: held.bytes, at: held.removedAt, versions: try keeper.versions(itemKey: held.itemKey), binned: true))
+    }
+    return rows
+  }
+  public func arrivalManualOpen(_ id: String, version: String?) throws -> Data? {
+    guard id.hasPrefix("memory:"), try cloudAttached(), !closed else { throw CloudFailure.unavailable }
+    let path = String(id.dropFirst(7)), keeper = try cloudKeeper()
+    if let version {
+      guard try keeper.version(itemKey: id, sha256: version) != nil else { throw CloudFailure.versionChanged }
+      guard let bytes = keeper.content(kind: Self.oneRuleKind, sha256: version) else { throw CloudFailure.checksumMismatch }
+      return bytes
+    }
+    let file = try DeckMemoryCloudSchema.safePath(path, root: root)
+    if FileManager.default.fileExists(atPath: file.path) { return try Data(contentsOf: file) }
+    guard let held = try keeper.bin(itemKey: id) else { return nil }
+    guard let bytes = keeper.content(kind: held.kind, sha256: held.sha256) else { throw CloudFailure.checksumMismatch }
+    return bytes
+  }
+}
+
+extension DeckMemoryStore {
+  /// G40's recovery supplier, on the actual memory actor. `selected` and `current` are the
+  /// authenticated retained cut and fresh head supplied by W8, never the visible local file list.
+  public func arrivalRecoverMemory(_ entry: ArrivalEntry, selected: [ArrivalEntry], current: [ArrivalEntry],
+    group: String, attachment: URL, lease: BackendArrivalW8Delete.Lease) throws -> ArrivalEntry {
+    try lease.withMutation {
+      try lease.require(selected)
+      guard !closed, cloudMemoryEnabled, !cloudCaptureLost, cloudStateRoot == attachment,
+        try cloudAttached(), cloudMemoryRootAvailable(), cloudClockReady(),
+        let device = cloudDeviceId else { throw CloudFailure.unavailable }
+      try CloudArrivalWire.uuid(device)
+      try CloudArrivalWire.uuid(group)
+      guard selected.contains(entry), !selected.isEmpty,
+        Set(selected.map { $0.recordId + "\n" + $0.versionId }).count == selected.count else {
+        throw CloudFailure.invalidRequest
+      }
+      let path = try BackendArrivalW8Delete.deletionPlace(entry)
+      let originals = try selected.filter { try BackendArrivalW8Delete.deletionPlace($0) == path }
+      let operations = try originals.map(BackendArrivalB9KeeperTransactions.operation)
+      let row = entry.payload.raw["row"].string ?? ""
+      guard CloudBrainMemoryFormat.inventoryRows.contains(row), cloudEnabledRows?.contains(row) != false else { throw CloudFailure.unavailable }
+      let parts = try operations.map { try cloudValidatePart($0, row: row) }
+      guard let first = parts.first, first.key == "file/" + path,
+        parts.count == first.count, Set(parts.map(\.index)) == Set(0..<first.count),
+        parts.allSatisfy({ $0.storeId == first.storeId && $0.key == first.key && $0.version == first.version
+          && $0.resourceHash == first.resourceHash && $0.bytes == first.bytes && $0.parents == first.parents
+          && $0.count == first.count }),
+        originals.allSatisfy({ $0.kind == "memory" && $0.projectId == entry.projectId && $0.keyEpoch == entry.keyEpoch }) else {
+        throw CloudFailure.unavailable
+      }
+      var removals: [ArrivalEntry] = []
+      let currentByIdentity = Dictionary(grouping: current, by: BackendArrivalW8Delete.identity)
+      for original in originals {
+        let matches = currentByIdentity[BackendArrivalW8Delete.identity(original)] ?? []
+        guard matches.count == 1, let removal = matches.first, removal.removed?.group == group,
+          removal.parents.contains(original.versionId) else { throw CloudFailure.versionChanged }
+        try removal.validate()
+        removals.append(removal)
+      }
+      try lease.require(removals)
+      // Original parts contain the original author, source identity and body, including on a fresh
+      // computer. Validate the entire resource before admitting any part to the existing journal.
+      if parts.count == 1, let bytes = Data(base64Encoded: first.data), DeckMemoryRemoval.parse(bytes) != nil {
+        throw CloudFailure.checksumMismatch
+      }
+      guard let length = Int64(first.bytes), let placement = try cloudPlacementPath(path, origin: first.storeId) else { throw CloudFailure.unavailable }
+      let file = try DeckMemoryCloudSchema.safePath(placement, root: root)
+      let state = try CloudDeleteState(memory: db)
+      let mark = try state.mark(at: placement)
+      guard try state.intent(at: placement) == nil else { throw CloudFailure.versionChanged }
+      let version = BackendCloudBrainMemoryHash.uuid(try CloudSyncBytes.hash(CloudWire.canonical(
+        [first.version, first.resourceHash, group] + removals.map(\.versionId).sorted())))
+      let recordedProjection = try db.first("""
+        SELECT projected_hash FROM cloud_memory_versions
+        WHERE store_id=? AND resource_key=? AND revision=? AND content_hash=? AND projection=?
+        """, [.text(first.storeId), .text(first.key), .text(version), .text(first.resourceHash), .text(placement)])?.string(0)
+      // Unpublished local work is intervening work too. Keep it in use rather than overwriting it
+      // merely because the service head still contains the removal.
+      let localBefore = FileManager.default.fileExists(atPath: file.path) ? try cloudHashFile(file) : nil
+      // The existing index may add note labels; only this exact restoration's recorded projection proves replay.
+      let replayProjection = localBefore != nil && localBefore == recordedProjection
+      if let local = localBefore, local != first.resourceHash, !replayProjection {
+        let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber
+        guard let size, size.int64Value < 16_384,
+          let marker = DeckMemoryRemoval.parse(try Data(contentsOf: file)),
+          case .intent(let intent) = try CloudDeleteTravel.read(marker.travel, place: path, mac: marker.by, at: marker.at),
+          intent.group == group else { throw CloudFailure.versionChanged }
+      }
+      let journalKey = "arrival:memory:restore:" + CloudSyncBytes.hash(try CloudWire.canonical(
+        [group, path] + originals.map(\.versionId).sorted() + removals.map(\.versionId).sorted()))
+      let source = try BackendArrivalRecords.memory(store: self, deviceId: device, row: row,
+        snapshotRoot: attachment.appendingPathComponent("snapshots"), keyEpoch: entry.keyEpoch)
+      for (index, original) in originals.enumerated() {
+        guard try BackendArrivalBatcher.logicalHash(source.entry(operations[index])) == BackendArrivalBatcher.logicalHash(original) else {
+          throw CloudFailure.checksumMismatch
+        }
+      }
+      let originalFile = try arrivalStageRestorationOriginal(parts, length: length)
+      let authored: [ArrivalEntry]
+      if let saved = try db.first("SELECT value FROM cloud_memory_control WHERE key=?", [.text(journalKey)])?.string(0) {
+        authored = try JSONDecoder().decode([ArrivalEntry].self, from: Data(saved.utf8))
+        guard authored.count == originals.count else { throw CloudFailure.checksumMismatch }
+      } else {
+        // Revision identity depends on original content and causal heads, never on the clock or path.
+        guard let removalParent = removals.map(\.versionId).sorted().first else { throw CloudFailure.versionChanged }
+        let resourceParents = [first.version, removalParent]
+        let at = cloudNowMs()
+        var values: [ArrivalEntry] = []
+        try db.transaction {
+          // Parent part zero must exist before the shared stamp owner computes its ancestry floor.
+          for operation in operations { try arrivalStoreRestorationPart(operation, row: row) }
+          for (index, original) in originals.enumerated() {
+            let old = parts[index], operation = operations[index]
+            let unstamped = CloudBrainMemoryPart(storeId: old.storeId, inventoryRow: row, key: old.key,
+              version: version, resourceHash: old.resourceHash, bytes: old.bytes, index: old.index,
+              count: old.count, parents: resourceParents, data: old.data)
+            let stamp = try cloudStampForExport(unstamped, createdAt: Int64(Date().timeIntervalSince1970 * 1000))
+            let payload = CloudBrainMemoryPart(storeId: old.storeId, inventoryRow: row, key: old.key,
+              version: version, resourceHash: old.resourceHash, bytes: old.bytes, index: old.index,
+              count: old.count, parents: resourceParents, data: old.data, stamp: String(stamp.stamp), baseline: stamp.baseline)
+            let value = try JSONDecoder().decode(CloudValue.self, from: CloudWire.canonical(payload))
+            let revision = Self.cloudOperationId(version: version, index: old.index, device: device)
+            let restored = CloudOperation(v: operation.v, opId: revision, originDevice: device,
+              domain: operation.domain, entityId: operation.entityId, revision: revision,
+              parents: [original.versionId, removals[index].versionId], kind: .put,
+              projectId: operation.projectId, rootId: operation.rootId, source: operation.source,
+              createdAt: at, payload: value, payloadHash: CloudSyncBytes.hash(try CloudWire.canonical(value)))
+            try arrivalStoreRestorationPart(restored, row: row)
+            let next = try source.entry(restored)
+            try lease.require([next])
+            try state.arrivalRemember(original)
+            try state.arrivalRemember(next)
+            values.append(next)
+          }
+          try db.run("INSERT INTO cloud_memory_control(key,value) VALUES (?,?)",
+            [.text(journalKey), .text(String(decoding: try JSONEncoder().encode(values), as: UTF8.self))])
+          try db.run("""
+            INSERT INTO cloud_memory_export_heads(resource_key,hash,version,parents,base_version,inventory,bytes)
+            VALUES (?,?,?,?,?,?,?) ON CONFLICT(resource_key) DO UPDATE SET hash=excluded.hash,version=excluded.version,
+              parents=excluded.parents,base_version=excluded.base_version,inventory=excluded.inventory,bytes=excluded.bytes
+            """, [.text(first.storeId + ":" + first.key), .text(first.resourceHash), .text(version),
+              .blob(try CloudWire.canonical(resourceParents)), .text(version), .text(row), .int(length)])
+        }
+        authored = values
+      }
+      // SQLite FULL synchronous commit precedes an independent stored-operation/body readback.
+      // No input hash or callback answer stands in for what the actual source now holds.
+      for result in authored {
+        let operation = try BackendArrivalB9KeeperTransactions.operation(result)
+        guard let saved = try db.first("SELECT operation,op_hash FROM cloud_memory_parts WHERE op_id=?", [.text(operation.opId)]),
+          let bytes = saved.data(0), CloudSyncBytes.hash(bytes) == saved.text(1),
+          try JSONDecoder().decode(CloudOperation.self, from: bytes) == operation,
+          try source.entry(operation) == result else { throw CloudFailure.checksumMismatch }
+        _ = try cloudValidatePart(operation, row: row)
+      }
+      guard let result = authored.first(where: { $0.recordId == entry.recordId }),
+        result.parents.contains(entry.versionId) else { throw CloudFailure.checksumMismatch }
+      let restoredPart = try cloudValidatePart(BackendArrivalB9KeeperTransactions.operation(result), row: row)
+      guard restoredPart.resourceHash == first.resourceHash, restoredPart.bytes == first.bytes,
+        try cloudHashFile(originalFile) == first.resourceHash else { throw CloudFailure.checksumMismatch }
+      // A lasting hand-delete mark survives Put back in Cloud. An explicit Cloud-only removal's
+      // Only-here mark can clear; unrelated local intent is never cleared by this restoration.
+      if mark?.mark != .notOnThisMac {
+        try lease.require([entry, result] + removals)
+        guard try state.intent(at: placement) == nil, try state.mark(at: placement) == mark else { throw CloudFailure.versionChanged }
+        let localNow = FileManager.default.fileExists(atPath: file.path) ? try cloudHashFile(file) : nil
+        guard localNow == localBefore else { throw CloudFailure.versionChanged }
+        if !replayProjection {
+          try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+          let temporary = file.deletingLastPathComponent().appendingPathComponent(".cloud-arrival-restore-" + UUID().uuidString.lowercased())
+          defer { try? FileManager.default.removeItem(at: temporary) }
+          try FileManager.default.copyItem(at: originalFile, to: temporary)
+          try BackendCloudBrainMemoryHash.synchronize(temporary)
+          guard try cloudHashFile(temporary) == first.resourceHash else { throw CloudFailure.checksumMismatch }
+          try lease.require([entry, result] + removals)
+          guard try DeckMemoryCloudSchema.safePath(placement, root: root) == file,
+            (FileManager.default.fileExists(atPath: file.path) ? try cloudHashFile(file) : nil) == localBefore else { throw CloudFailure.versionChanged }
+          guard Darwin.rename(temporary.path, file.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+          try BackendCloudBrainMemoryHash.synchronize(file)
+          guard try cloudHashFile(file) == first.resourceHash else { throw CloudFailure.checksumMismatch }
+        }
+        try cloudAdoptMemoryHead(.init(store: restoredPart.storeId, key: restoredPart.key,
+          version: restoredPart.version, hash: restoredPart.resourceHash), path: placement)
+        try state.clearMark(at: placement)
+        _ = try reindexNow(paths: [placement])
+        let projectedHash = try cloudHashFile(file)
+        let resource = DeckMemoryCloudResource(sequence: 0, row: row, key: restoredPart.key,
+          hash: restoredPart.resourceHash, bytes: length, data: nil, file: originalFile,
+          originStoreId: restoredPart.storeId, projectionPath: placement, physicalHash: projectedHash)
+        try cloudRecordExport(resource, storeId: restoredPart.storeId, version: restoredPart.version, parents: restoredPart.parents)
+        try db.run("INSERT INTO cloud_memory_files(path,hash) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET hash=excluded.hash,bytes=NULL,mtime=NULL",
+          [.text(placement), .text(projectedHash)])
+      }
+      try lease.require([entry, result] + removals)
+      return result
+    }
+  }
+
+  private func arrivalReadRestoredMemory(_ original: ArrivalEntry, version: String,
+    attachment: URL, lease: BackendArrivalW8Delete.Lease) throws -> ArrivalEntry {
+    try lease.withMutation {
+      try lease.require([original])
+      guard !closed, cloudMemoryEnabled, !cloudCaptureLost, cloudStateRoot == attachment,
+        try cloudAttached(), let device = cloudDeviceId,
+        let row = original.payload.raw["row"].string, CloudBrainMemoryFormat.inventoryRows.contains(row),
+        cloudEnabledRows?.contains(row) != false else { throw CloudFailure.unavailable }
+      let old = try cloudValidatePart(BackendArrivalB9KeeperTransactions.operation(original), row: row)
+      let id = Self.cloudOperationId(version: version, index: old.index, device: device)
+      guard let saved = try db.first("SELECT operation,op_hash,body FROM cloud_memory_parts WHERE op_id=?", [.text(id)]),
+        let bytes = saved.data(0), CloudSyncBytes.hash(bytes) == saved.text(1) else { throw CloudFailure.checksumMismatch }
+      let operation = try JSONDecoder().decode(CloudOperation.self, from: bytes)
+      let part = try cloudValidatePart(operation, row: row)
+      guard part.data == old.data, saved.data(2) == Data(base64Encoded: old.data),
+        part.resourceHash == old.resourceHash, part.bytes == old.bytes,
+        operation.parents.contains(original.versionId) else { throw CloudFailure.checksumMismatch }
+      let source = try BackendArrivalRecords.memory(store: self, deviceId: device, row: row,
+        snapshotRoot: attachment.appendingPathComponent("snapshots"), keyEpoch: original.keyEpoch)
+      let entry = try source.entry(operation)
+      try lease.require([entry])
+      return entry
+    }
+  }
+
+  /// Reuses memory's existing immutable incoming content, not another raw store. Temporary bytes
+  /// have no owner references; cancellation/failure removes just that temporary file.
+  private func arrivalStageRestorationOriginal(_ parts: [CloudBrainMemoryPart], length: Int64) throws -> URL {
+    guard let first = parts.first else { throw CloudFailure.unavailable }
+    let folder = try cloudIncomingFolder().appendingPathComponent(first.storeId)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let file = folder.appendingPathComponent(first.resourceHash)
+    let alreadyHeld = FileManager.default.fileExists(atPath: file.path)
+    if alreadyHeld {
+      guard try cloudHashFile(file) == first.resourceHash,
+        (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value == length else { throw CloudFailure.checksumMismatch }
+    }
+    let temporary = folder.appendingPathComponent(".cloud-arrival-restore-" + UUID().uuidString.lowercased())
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    guard FileManager.default.createFile(atPath: temporary.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+    let writer = try FileHandle(forWritingTo: temporary)
+    do {
+      var written: Int64 = 0
+      for part in parts.sorted(by: { $0.index < $1.index }) {
+        try Task.checkCancellation()
+        guard let bytes = Data(base64Encoded: part.data), Int64(bytes.count) <= length - written else { throw CloudFailure.checksumMismatch }
+        try writer.write(contentsOf: bytes)
+        written += Int64(bytes.count)
+      }
+      guard written == length else { throw CloudFailure.checksumMismatch }
+      try writer.synchronize()
+      try writer.close()
+    } catch {
+      try? writer.close()
+      throw error
+    }
+    guard try cloudHashFile(temporary) == first.resourceHash else { throw CloudFailure.checksumMismatch }
+    if alreadyHeld { return file }
+    try FileManager.default.moveItem(at: temporary, to: file)
+    try BackendCloudBrainMemoryHash.synchronize(file)
+    guard try cloudHashFile(file) == first.resourceHash else { throw CloudFailure.checksumMismatch }
+    return file
+  }
+
+  private func arrivalStoreRestorationPart(_ operation: CloudOperation, row: String) throws {
+    let part = try cloudValidatePart(operation, row: row)
+    let bytes = try CloudWire.canonical(operation)
+    if let saved = try db.first("SELECT operation,op_hash FROM cloud_memory_parts WHERE op_id=?", [.text(operation.opId)]) {
+      guard saved.data(0) == bytes, saved.text(1) == CloudSyncBytes.hash(bytes) else { throw CloudFailure.idReused }
+      return
+    }
+    guard let body = Data(base64Encoded: part.data), let length = Int64(part.bytes) else { throw CloudFailure.checksumMismatch }
+    try db.run("""
+      INSERT INTO cloud_memory_parts(op_id,op_hash,operation,entity_id,parents,store_id,inventory,resource_key,revision,content_hash,part,total,bytes,body)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      """, [.text(operation.opId), .text(CloudSyncBytes.hash(bytes)), .blob(bytes), .text(operation.entityId),
+        .blob(try CloudWire.canonical(part.parents)), .text(part.storeId), .text(row), .text(part.key), .text(part.version),
+        .text(part.resourceHash), .int(Int64(part.index)), .int(Int64(part.count)), .int(length), .blob(body)])
+  }
 }

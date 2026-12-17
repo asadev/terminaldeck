@@ -16,7 +16,7 @@ struct CloudBootFilesCoverageTests {
         try f.write("a/p/.claude/skills/s/.hidden.md", "hidden\n")
         try f.write("a/p/.claude/skills/s/settings.json", "{}")
         try f.write("a/p/.claude/skills/s/node_modules/pkg/readme.md", "installed\n")
-        try f.write("a/p/.claude/skills/s/big.md", data: Data(repeating: 0x61, count: CloudBootFilesFormat.maximumFileBytes + 1))
+        try f.write("a/p/.claude/skills/s/big.md", data: Data(repeating: 0x61, count: 1_048_577))
         try f.write("a/outside.md", "outside\n")
         try FileManager.default.createSymbolicLink(at: f.url("a/p/.claude/skills/s/linked.md"), withDestinationURL: f.url("a/outside.md"))
         let a = try await f.mac("a", device: f.deviceA, places: [f.project("p", "a/p")])
@@ -25,11 +25,11 @@ struct CloudBootFilesCoverageTests {
         let place = try #require(coverage.first)
         #expect(place.sourceId == "files/I09/project/" + BackendCloudBrainFilesNames.token("p") && place.inventoryRow == "I09")
         #expect(place.complete && place.blockedReasons.isEmpty)
-        #expect(place.items == 2 && place.bytes == 12)
+        #expect(place.items == 6 && place.bytes == 1_048_602)
         // The rules, by name, always; then what this folder holds of each.
         for rule in CloudBootFilesRules.exclusions { #expect(place.exclusions.contains(rule), "\(rule)") }
-        let held = ["1 file that is not text stays on this Mac.", "1 linked item stays on this Mac.", "1 file larger than 1 MB stays on this Mac.",
-                    "1 hidden item stays on this Mac.", "1 settings, hooks or sign-in item stays on this Mac.",
+        let held = ["1 linked item stays on this Mac.",
+
                     "1 folder of installed packages stays on this Mac."]
         for line in held { #expect(place.exclusions.contains(line), "\(line)") }
         #expect(place.exclusions.count == CloudBootFilesRules.exclusions.count + held.count)
@@ -37,11 +37,11 @@ struct CloudBootFilesCoverageTests {
         let inventory = try await a.sourceInventory()
         #expect(inventory.count == 1)
         let row = try #require(inventory.first)
-        #expect(row.domain == "brain/files/i09" && row.sourceId == place.sourceId && row.complete && row.items == 2 && row.exclusions == place.exclusions)
+        #expect(row.domain == "brain/files/i09" && row.sourceId == place.sourceId && row.complete && row.items == 6 && row.exclusions == place.exclusions)
         let snapshot = try await F.snapshot(a)
         #expect(snapshot.coverage == coverage)
         let ready = try await a.readiness()
-        #expect(ready.verified && ready.counts.blocked == 0 && ready.counts.files == 2 && ready.reasons.isEmpty)
+        #expect(ready.verified && ready.counts.blocked == 0 && ready.counts.files == 6 && ready.reasons.isEmpty)
     }
 
     @Test func whatWaitsIsSaidWithItsReasonAndMakesThePlaceIncomplete() async throws {

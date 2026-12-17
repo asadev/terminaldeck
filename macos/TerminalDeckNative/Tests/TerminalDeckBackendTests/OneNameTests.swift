@@ -122,6 +122,32 @@ final class OneNameTests: XCTestCase {
         XCTAssertEqual(failing.items, ["request"], "no kickstart after a refused registration")
     }
 
+    /// macOS called the item enabled while launchd held no job (113 on every retry until the app
+    /// restarted). The item is registered again only when launchd holds no job, then one more kickstart; a job launchd
+    /// already holds is never touched, and a second failure stays an honest error.
+    func testServiceStartRegistersAgainOnlyWhenLaunchdHoldsNoJob() async throws {
+        let recovered = OneNameOrder(), kicks = OneNameOrder()
+        try await BackendHOSTLaunchAgent.startServiceItem(.init(writeRequest: { recovered.add("request") }, register: { recovered.add("register") },
+            kickstart: { kicks.add("k"); recovered.add("kickstart"); return kicks.items.count == 1 ? 113 : 0 },
+            loaded: { recovered.add("loaded"); return false }, reregister: { recovered.add("register again") }))
+        XCTAssertEqual(recovered.items, ["request", "register", "kickstart", "loaded", "register again", "kickstart"])
+
+        let held = OneNameOrder()
+        try await BackendHOSTLaunchAgent.startServiceItem(.init(writeRequest: {}, register: {}, kickstart: { held.add("kickstart"); return 37 },
+            loaded: { held.add("loaded"); return true }, reregister: { held.add("register again") }))
+        XCTAssertEqual(held.items, ["kickstart", "loaded"], "a job launchd holds is never registered again")
+
+        let stuck = OneNameOrder()
+        do {
+            try await BackendHOSTLaunchAgent.startServiceItem(.init(writeRequest: {}, register: {}, kickstart: { stuck.add("kickstart"); return 113 },
+                loaded: { stuck.add("loaded"); return false }, reregister: { stuck.add("register again") }))
+            XCTFail("a label launchd still does not hold must fail")
+        } catch let failure as BackendHOSTFailure {
+            XCTAssertTrue(failure.localizedDescription.contains("status 113"), failure.localizedDescription)
+        }
+        XCTAssertEqual(stuck.items, ["kickstart", "loaded", "register again", "kickstart", "loaded"], "one more try, never a loop")
+    }
+
     /// review-one-name-0609 #3: packaging gives a test copy's items labels of its own; the release keeps the real ones.
     func testPackagingGivesTestCopiesTheirOwnItemLabels() throws {
         for (bundle, expected) in [("dev.terminaldeck.app", ["dev.terminaldeck.session-host", "dev.terminaldeck.session-host.agents"]),

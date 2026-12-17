@@ -38,6 +38,12 @@ public enum BackendAISetupKeeper {
     private static let recent = OSAllocatedUnfairLock(initialState: [String: Date]())
     /// For a session start: aligned on a background thread, at most once per project every 5 seconds.
     public static func alignSoon(cwd: String) {
+        // Arrival must drain the exact caller's reserved write. A detached task
+        // would lose its file reservation and continue after attachment stop.
+        guard BackendArrivalW4AI.mutationAuthority == nil, BackendArrivalW3Keys.mutationAuthority == nil else {
+            log.error("AI setup: a reserved settings alignment must finish through its owner.")
+            return
+        }
         guard let root = projectRoot(containing: cwd, home: FileManager.default.homeDirectoryForCurrentUser) else { return }
         let key = root.standardizedFileURL.path, now = Date()
         let due = recent.withLock { seen -> Bool in
@@ -47,6 +53,29 @@ public enum BackendAISetupKeeper {
         }
         guard due else { return }
         Task.detached(priority: .utility) { align(project: root, now: now) }
+    }
+
+    /// Hook regeneration uses AGS's existing pending/file/metadata transaction.
+    /// The caller computes only this instance's hook bytes, retaining imported
+    /// prose. It supplies the authentic portable record and original entry.
+    public static func arrivalCommit(_ placement: BackendArrivalAISettings.Placement,
+        expected: Data?, entry: ArrivalEntry, settings: BackendAGSStore,
+        files: BackendArrivalB1FileAuthority, sourceId: String, paths: BackendArrivalPaths,
+        authority: BackendArrivalW4AI.Authority, grant: BackendArrivalB10Scope? = nil,
+        retain: @escaping @Sendable (BackendArrivalAISettings.OwnedOriginal) throws -> Void
+    ) async throws {
+        guard expected.map(CloudSecretsCrypto.hash) == placement.expectedRevision,
+            entry.kind == "ai-settings", entry.recordId == placement.record.recordId,
+            placement.record.format != .asset else { throw CloudFailure.versionChanged }
+        let destination = URL(fileURLWithPath: placement.destination)
+        try await BackendArrivalAISettings.withReservedFileMutation(files: files, sourceId: sourceId,
+            entry: entry, destination: destination, expected: expected, paths: paths, authority: authority, grant: grant) {
+            try await settings.arrivalCommit(placement, originalEntry: entry, authority: authority,
+                withPlacement: { actual, target, work in
+                    guard actual == entry, target == destination else { throw CloudFailure.versionChanged }
+                    return try BackendArrivalAISettings.withCurrentFileMutation(at: target, expected: expected, work)
+                }, retain: retain)
+        }
     }
 
     /// Every part, in an order where each one sees the others' results. Returns the log lines (one per change).
@@ -182,11 +211,13 @@ public enum BackendAISetupKeeper {
             } else if !hadMarker, regularFile(ownMarker) {
                 try fm.removeItem(at: ownMarker)
             }
-            if exists(target) {
-                // The replaced copy is never destroyed: it goes to the Trash, where the person can take it back.
-                try discard(target)
+            try BackendArrivalAISettings.withCurrentFileMutation(at: target, expected: nil) {
+                    if exists(target) {
+                        // Ordinary alignment keeps its existing discard owner.
+                        try discard(target)
+                    }
+                    try fm.moveItem(at: stage, to: target)
             }
-            try fm.moveItem(at: stage, to: target)
             return true
         } catch {
             log.error("AI setup: a skill copy could not be made the same: \(error.localizedDescription, privacy: .public)")
@@ -356,7 +387,15 @@ public enum BackendAISetupKeeper {
             if realFolder(folder) {
                 for file in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where file.hasSuffix("." + target.ext) && !wanted.contains(file) {
                     let url = folder.appendingPathComponent(file)
-                    if appMade(url), (try? discard(url)) != nil { removed += 1 }
+                    if appMade(url) {
+                        do {
+                            try BackendArrivalAISettings.withCurrentFileMutation(at: url, expected: try Data(contentsOf: url)) {
+                                guard appMade(url) else { throw CloudFailure.versionChanged }
+                                try discard(url)
+                            }
+                            removed += 1
+                        } catch { log.error("AI setup: an agent copy could not be retired: \(error.localizedDescription, privacy: .public)") }
+                    }
                 }
             }
             if made > 0 { lines.append("AI setup: \(made) agent\(made == 1 ? "" : "s") made the same for " + target.ai + ".") }
@@ -564,8 +603,9 @@ public enum BackendAISetupKeeper {
             let temporary = url.deletingLastPathComponent().appendingPathComponent(".terminaldeck-" + UUID().uuidString)
             try bytes.write(to: temporary, options: .withoutOverwriting)
             defer { try? fm.removeItem(at: temporary) }
-            guard link(temporary.path, url.path) == 0 else { return false }
-            return true
+            return try BackendArrivalAISettings.withCurrentFileMutation(at: url, expected: nil) {
+                link(temporary.path, url.path) == 0
+            }
         } catch {
             log.error("AI setup: \(url.lastPathComponent, privacy: .public) could not be made: \(error.localizedDescription, privacy: .public)")
             return false
@@ -576,8 +616,12 @@ public enum BackendAISetupKeeper {
         guard regularFile(url) else { return false }
         let mode = (try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions]) as? NSNumber
         do {
-            try bytes.write(to: url, options: .atomic)
-            if let mode { try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path) }
+            let expected = try Data(contentsOf: url)
+            try BackendArrivalAISettings.withCurrentFileMutation(at: url, expected: expected) {
+                guard regularFile(url), try Data(contentsOf: url) == expected else { throw CloudFailure.versionChanged }
+                try bytes.write(to: url, options: .atomic)
+                if let mode { try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path) }
+            }
             return true
         } catch {
             log.error("AI setup: \(url.lastPathComponent, privacy: .public) could not be updated: \(error.localizedDescription, privacy: .public)")

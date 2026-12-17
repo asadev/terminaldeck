@@ -41,6 +41,7 @@ final class NativeBrowserCookieMigration {
 
     private var runs: [String: Task<Report, Never>] = [:]
     private var finishedRoots: Set<String> = []
+    private var arrivalReservations: [String: UUID] = [:]
     private(set) var lastReport: Report?
     private let storagePassword: (@MainActor (URL) throws -> Data)?
     private let storeForProfile: @MainActor (String) -> WKWebsiteDataStore
@@ -51,10 +52,26 @@ final class NativeBrowserCookieMigration {
         self.storeForProfile = storeForProfile ?? { NativeBrowserTabs.shared.store(for: $0) }
     }
 
+    // Arrival and the person's migration retry share this existing native cookie writer.
+    func arrivalReserve(dataRoot: URL) async throws -> UUID {
+        let key = dataRoot.standardizedFileURL.path, token = UUID()
+        guard arrivalReservations[key] == nil else { throw ArrivalReceiveFailure.ownerBusy }
+        arrivalReservations[key] = token
+        if let running = runs[key] { _ = await running.value }
+        return token
+    }
+    func arrivalRelease(dataRoot: URL, token: UUID) {
+        let key = dataRoot.standardizedFileURL.path
+        if arrivalReservations[key] == token { arrivalReservations[key] = nil }
+    }
+
     /// A failed migration is retryable explicitly; a completed profile is
     /// skipped durably. Share one run per data root to avoid concurrent writes.
     func run(dataRoot: URL, retry: Bool = false) async -> Report {
         let key = dataRoot.standardizedFileURL.path
+        guard arrivalReservations[key] == nil else {
+            return .init(errors: ["Browser sign-ins are receiving their saved data. Retry migration after that finishes."])
+        }
         if retry && finishedRoots.contains(key) {
             runs[key] = nil
             finishedRoots.remove(key)

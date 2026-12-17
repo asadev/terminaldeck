@@ -59,6 +59,7 @@ public actor BackendServersFeature {
     public nonisolated let files: BackendServersFiles
     private let resolveIPC: @Sendable (NativeRPCContext) async throws -> BackendServersCaller
     private let credentials: BackendServersCredentials
+    private var arrivalCredentialReferences: (subject: String, read: @Sendable () throws -> [String: [String]])?
     /// Kept only for `cloudSecrets(sourceId:)` below.
     private let store: BackendServersStore
     /// Keys travel: his home, only for `cloudSSHKeys(folder:)` (nil = SSH settings off).
@@ -73,9 +74,9 @@ public actor BackendServersFeature {
     public init(_ input: BackendServersFeatureInputs) {
         let ssh = BackendServersSSH(scratchRoot: input.scratchRoot, policy: input.sshPolicy, sshHome: input.sshHome,
                                     agentSocket: input.sshHome == nil ? nil : BackendServersSSH.personAgentSocket())
-        let store = BackendServersStore(dataRoot: input.dataRoot, policy: input.storagePolicy)
         let credentials = BackendServersCredentials(dataRoot: input.dataRoot, cipher: input.cipher, policy: input.storagePolicy, keyValidator: ssh.keyValidator(),
                                                     earlierKey: input.earlierKey)
+        let store = BackendServersStore(dataRoot: input.dataRoot, policy: input.storagePolicy, credentialOwner: credentials)
         let connections = BackendServersConnections(store: store, credentials: credentials, dialer: ssh)
         let grants = BackendServersGrants(assistantName: BackendSharedBrand.assistant, knows: { (try? store.get($0)) != nil })
         let journal = BackendServersFileJournal(storageDirectory: input.dataRoot, policy: input.storagePolicy)
@@ -124,7 +125,7 @@ public actor BackendServersFeature {
         resolveIPC = input.ipc.resolve
         let files = BackendServersFiles(store: store, transport: BackendServersFilesLive(connections: connections), dataRoot: input.dataRoot,
             policy: input.storagePolicy, check: { try await room.check($0, $1) },
-            publish: { channel, value in try? await registry.publish(channel, arguments: [value]) })
+            publish: { channel, value in try? await registry.publish(channel, arguments: [value]) }, authorizeUpload: hooks.uploadFile)
         self.files = files
         delivery = Task {
             for await event in stateEvents.stream {
@@ -191,6 +192,7 @@ public actor BackendServersFeature {
         await shells.beginStopping(); await ipc.stopFlows(); await windowDrives.stop(); await shells.stop()
         await windowReach.stop(); await reach.stop(); await ipc.stop()
         credentials.close(); stateEvents.finish(); delivery.cancel()
+        await delivery.value
     }
     private func removeChannels(installationOwner: String? = nil) async {
         guard let owner = installationOwner ?? registrationOwner else { return }
@@ -209,4 +211,258 @@ final class BackendServersStateEvents: @unchecked Sendable {
     init() { let pair = AsyncStream<Event>.makeStream(); stream = pair.stream; continuation = pair.continuation }
     func append(_ channel: String, _ value: NativeRPCValue) { continuation.yield(.init(channel: channel, value: value)) }
     func finish() { continuation.finish() }
+}
+
+extension BackendServersFeature {
+  /// SAME saved-server owner used by the screen, SSH and logical secrets graph; no new store is opened.
+  public nonisolated func arrivalB8Store() -> BackendServersStore { store }
+}
+
+extension BackendServersFeature {
+  public func arrivalB8Read(context: NativeRPCContext, projects: Set<String>? = nil) async throws -> [BackendArrivalServer] {
+    let caller = try await resolveIPC(context)
+    try await room.check(caller, .init(operation: "servers:list", tier: .read))
+    let saved = try store.arrivalB8Saved()
+    let selected = saved.filter { row in
+      let keyAllowed = !BackendDockerMCPServerKeyScope.enabled || caller.kind != .key
+        || (caller.keyID.map { row.aiKeyIDs?.contains($0) == true } ?? false)
+      return keyAllowed && (projects?.contains(row.resolvedProjectId) ?? true)
+    }
+    try await room.check(caller, .init(operation: "servers:list", tier: .read))
+    return try selected.map { try BackendServersStore.arrivalProjection($0, identityOnly: true) }
+  }
+}
+
+extension BackendServersFeature {
+  /// B3 supplies a pure snapshot from the SAME activated credentials/reference graph. The legacy
+  /// cloudRecords() read can migrate/repair, so it is deliberately not a discovery observation.
+  public func arrivalB8InstallCredentialDiscovery(subject: String,
+    read: @escaping @Sendable () throws -> [String: [String]]) {
+    arrivalCredentialReferences = (subject, read)
+  }
+  public func arrivalB8Capture(subject: String, device: String, epoch: Int,
+    fence: BackendArrivalW6Background.Fence) throws -> [BackendArrivalServer] {
+    guard !stopped, let binding = arrivalCredentialReferences, binding.subject == subject else {
+      throw BackendArrivalB8Failure.ownerUnavailable
+    }
+    let refs = try binding.read()
+    guard refs.isEmpty else { throw BackendArrivalB8Failure.ownerUnavailable }
+    return try store.arrivalB8Capture(device: device, epoch: epoch, fence: fence, credentialReferences: refs)
+  }
+}
+
+/// Opaque custody identity only. Scalar selectors are declared by the saved-server format owner.
+public struct BackendArrivalServerCredentialReference: Sendable, Hashable {
+  public let serverId: String
+  public let reference: String
+  public let field: String?
+  public init(serverId: String, reference: String, field: String?) {
+    self.serverId = serverId
+    self.reference = reference
+    self.field = field
+  }
+}
+
+extension BackendServersFeature {
+  /// The retained graph supplies its already-admitted saved-server originals. Reading those heads
+  /// never calls capture(), use(keys:), arrivalOriginal(), or the legacy migrating credential reader.
+  public func arrivalB8InstallCredentialDiscovery(subject: String, account: CloudArrivalWriteLifetime,
+    attachment: CloudArrivalWriteLifetime, graph: BackendCloudSecretsGraph) async throws {
+    guard !stopped else { throw BackendArrivalB8Failure.ownerUnavailable }
+    let (_, _, owners) = try await graph.arrivalOwners()
+    guard let owner = owners.first(where: { $0.sourceId == "servers" }) as? BackendProjectSecretFilesSavedDeleteOwner,
+      owner.domain == .server else { throw BackendArrivalB8Failure.ownerUnavailable }
+    let graphFence = try await graph.arrivalMutationFence()
+    guard !stopped else { throw BackendArrivalB8Failure.ownerUnavailable }
+    try credentials.arrivalInstallReferences(subject: subject, account: account, attachment: attachment,
+      graphFence: graphFence, metadataWriter: { [weak owner] operation in
+        guard let owner else { throw BackendArrivalB8Failure.ownerUnavailable }
+        return try await owner.arrivalWithWriter(operation)
+      }, read: { [weak owner] in
+        guard let owner else { throw BackendArrivalB8Failure.ownerUnavailable }
+        try await owner.arrivalReady()
+        return try await owner.arrivalKnown().flatMap { original in
+          try BackendArrivalW3Keys.Value.logical(original).validate()
+          let record = original.record
+          guard record.sourceId == "servers", record.domain == CloudSecretsDomain.server.rawValue,
+            original.identity.recordId == "servers:" + record.recordId else { throw BackendArrivalB8Failure.changed }
+          let value = try BackendCloudSecretsRecords.decode(BackendCloudSecretsServerValue.self, record, source: "servers", domain: .server)
+          let credential = try value.credential()
+          return BackendServersCredentials.arrivalFields(credential).sorted().map {
+            BackendArrivalServerCredentialReference(serverId: record.recordId, reference: original.identity.versionId, field: $0)
+          }
+        }
+      }, resolve: { [weak owner] reference in
+        guard let owner else { throw BackendArrivalB8Failure.ownerUnavailable }
+        try await owner.arrivalReady()
+        let matches = try await owner.arrivalKnown().filter { $0.identity.versionId == reference }
+        guard matches.count == 1, let original = matches.first else { throw BackendArrivalB8Failure.ownerUnavailable }
+        return original.record
+      })
+  }
+
+  func arrivalInstallReferences(subject: String, account: CloudArrivalWriteLifetime,
+    attachment: CloudArrivalWriteLifetime,
+    read: @escaping @Sendable () async throws -> [BackendArrivalServerCredentialReference],
+    resolve: @escaping @Sendable (String) async throws -> CloudSecretRecord) throws {
+    guard !stopped else { throw BackendArrivalB8Failure.ownerUnavailable }
+    try credentials.arrivalInstallReferences(subject: subject, account: account, attachment: attachment,
+      read: read, resolve: resolve)
+  }
+
+  public func arrivalB8EndCredentialDiscovery(account: CloudArrivalWriteLifetime,
+    attachment: CloudArrivalWriteLifetime) {
+    credentials.arrivalEndReferences(account: account, attachment: attachment)
+  }
+
+  public func arrivalCredentialReferenceSnapshot() async throws -> [BackendArrivalServerCredentialReference] {
+    guard !stopped else { throw BackendArrivalB8Failure.ownerUnavailable }
+    return try await credentials.arrivalReferenceSnapshot().references
+  }
+
+  public func arrivalB8Capture(subject: String, device: String, epoch: Int,
+    fence: BackendArrivalW6Background.Fence) async throws -> [BackendArrivalServer] {
+    guard !stopped else { throw BackendArrivalB8Failure.ownerUnavailable }
+    let credentials = self.credentials, store = self.store
+    let owner = try credentials.arrivalReferenceOwner()
+    guard let writer = owner.metadataWriter else { throw BackendArrivalB8Failure.ownerUnavailable }
+    _ = try await writer {
+      let snapshot = try await credentials.arrivalReferenceSnapshot()
+      guard snapshot.owner === owner else { throw BackendArrivalB8Failure.changed }
+      _ = try store.arrivalB8Capture(subject: subject, device: device, epoch: epoch, fence: fence, credentialSnapshot: snapshot)
+      return .init(recordId: "definitions", outcome: .applied)
+    }
+    return try store.arrivalB8CapturedProjection(fence: fence)
+  }
+
+  /// Definitions wait for their sealed credentials to arrive. No key, session or remote process is created here.
+  public func arrivalB8Apply(_ entry: ArrivalEntry, fence: BackendArrivalW6Background.Fence,
+    required: @escaping @Sendable () throws -> Bool) async throws -> ArrivalPlacementReceipt {
+    guard !stopped else { throw BackendArrivalB8Failure.ownerUnavailable }
+    let credentials = self.credentials, store = self.store
+    let projection = try JSONDecoder().decode(BackendArrivalServer.self, from: CloudWire.canonical(entry.payload))
+    if projection.credentialRefs.isEmpty {
+      _ = try store.arrivalB8Apply(entry, fence: fence, required: required)
+    } else {
+      let owner = try credentials.arrivalReferenceOwner()
+      guard let writer = owner.metadataWriter else { throw BackendArrivalB8Failure.ownerUnavailable }
+      let placed = try await writer {
+        let snapshot = try await credentials.arrivalImportReferences(serverId: projection.serverId,
+          references: projection.credentialRefs)
+        guard snapshot.owner === owner else { throw BackendArrivalB8Failure.changed }
+        let receipt = try store.arrivalB8Apply(entry, fence: fence, required: required, credentialSnapshot: snapshot)
+        return .init(recordId: receipt.recordId, outcome: .applied)
+      }
+      guard placed.recordId == entry.recordId, placed.outcome == .applied else { throw BackendArrivalB8Failure.changed }
+    }
+    return try store.arrivalB8ObservedPlacement(entry, fence: fence)
+  }
+
+}
+
+/// Carries existing authorities across staging awaits; only a real owner's synchronous commit acquires them.
+/// There is no grant, lease, storage or host authority manufactured by this adapter.
+public enum BackendArrivalServerTokenWriter {
+  @TaskLocal public static var callerScope: BackendArrivalB10Scope?
+  private struct Roots: Sendable {
+    let account: CloudArrivalWriteLifetime
+    let reservation: BackendPROJRegistry.ArrivalRootReservation
+  }
+  @TaskLocal private static var roots: Roots?
+  @TaskLocal private static var committing = false
+  @TaskLocal private static var accountHeld = false
+  @TaskLocal private static var rootHeld = false
+  @TaskLocal private static var heldFences: Set<ObjectIdentifier> = []
+
+  public static func withRegisteredRoots<T: Sendable>(registry: BackendPROJRegistry, projectIds: [String],
+    expectedRevision: String, lifetime: CloudArrivalWriteLifetime,
+    operation: @Sendable () async throws -> T) async throws -> T {
+    let reservation = try await registry.arrivalReserveRoots(projectIds: projectIds,
+      expectedRevision: expectedRevision, lifetime: lifetime)
+    do {
+      let result = try await $roots.withValue(.init(account: lifetime, reservation: reservation), operation: operation)
+      await reservation.release()
+      return result
+    } catch {
+      await reservation.release()
+      throw error
+    }
+  }
+
+  #if TD_HOST_ACCOUNT_BRIDGE
+  private struct Hosted: Sendable {
+    let authority: BackendHOSTAccountControlAuthority
+    let context: BackendHOSTAccountControlContext
+  }
+  @TaskLocal private static var hosted: Hosted?
+  public static func withHostAuthority<T: Sendable>(_ authority: BackendHOSTAccountControlAuthority,
+    context: BackendHOSTAccountControlContext, operation: @Sendable () async throws -> T) async throws -> T {
+    try await $hosted.withValue(.init(authority: authority, context: context), operation: operation)
+  }
+  #endif
+
+  static func withFence<T>(_ fence: BackendArrivalW6Background.Fence, operation: () throws -> T) throws -> T {
+    if let authority = BackendArrivalW3Keys.mutationAuthority, authority.account !== fence.account {
+      throw BackendArrivalB8Failure.changed
+    }
+    if let current = CloudArrivalWriteLifetime.current, current !== fence.account { throw BackendArrivalB8Failure.changed }
+    if committing {
+      guard heldFences.contains(ObjectIdentifier(fence.account)) else { throw BackendArrivalB8Failure.changed }
+      return try fence.withAttachmentMutation(account: fence.account, operation)
+    }
+    func perform() throws -> T { try $accountHeld.withValue(true) { try withMutation(operation) } }
+    if let roots {
+      guard roots.account === fence.account else { throw BackendArrivalB8Failure.changed }
+      return try roots.reservation.withCommit {
+        try $rootHeld.withValue(true) { try fence.withAttachmentMutation(account: fence.account, perform) }
+      }
+    }
+    return try fence.withMutation {
+      try CloudArrivalWriteLifetime.$current.withValue(fence.account, operation: perform)
+    }
+  }
+
+  static func withMutation<T>(_ operation: () throws -> T) throws -> T {
+    var fences = BackendArrivalW3Keys.additionalOwnerFences
+    if let authority = BackendArrivalW3Keys.mutationAuthority { fences += [authority.account, authority.attachment] }
+    if let account = CloudArrivalWriteLifetime.current { fences.append(account) }
+    if let roots { fences.append(roots.account) }
+    let requested = Set(fences.map(ObjectIdentifier.init))
+    if committing {
+      guard requested.isSubset(of: heldFences) else { throw BackendArrivalB8Failure.changed }
+      return try operation()
+    }
+    func granted() throws -> T {
+      #if TD_HOST_ACCOUNT_BRIDGE
+      func commit() throws -> T {
+        if let hosted { return try hosted.authority.arrivalWithCommit(context: hosted.context, operation: operation) }
+        return try operation()
+      }
+      #else
+      func commit() throws -> T { try operation() }
+      #endif
+      func perform() throws -> T {
+        try $heldFences.withValue(requested) { try $committing.withValue(true, operation: commit) }
+      }
+      if let callerScope { return try callerScope.withCurrentGrant(perform) }
+      return try perform()
+    }
+    if let roots, !rootHeld {
+      let account = BackendArrivalW3Keys.mutationAuthority?.account ?? CloudArrivalWriteLifetime.current
+      guard account == nil || account === roots.account else { throw BackendArrivalB8Failure.changed }
+      return try roots.reservation.withCommit {
+        try CloudArrivalWriteLifetime.$current.withValue(roots.account) {
+          try BackendArrivalW3Keys.withCurrentOwnerMutationInsideAccount {
+            try CloudArrivalWriteLifetime.$current.withValue(nil, operation: granted)
+          }
+        }
+      }
+    }
+    if accountHeld {
+      return try BackendArrivalW3Keys.withCurrentOwnerMutationInsideAccount {
+        try CloudArrivalWriteLifetime.$current.withValue(nil, operation: granted)
+      }
+    }
+    return try BackendArrivalW3Keys.withCurrentOwnerMutation(granted)
+  }
 }

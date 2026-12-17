@@ -71,6 +71,24 @@ struct BackendRemoteLinkOutboxTests {
         return box
     }
 
+
+    @Test func cancelledListsAreDroppedWhileTheChannelIsFull() {
+        let channel = FakeChannel(rate: nil)
+        channel.hold = true
+        let outbox = Self.box(channel, resyncs: .init())
+        defer { outbox.stop() }
+        let grant = BackendMCPCancellation()
+        for text in [#"{"t":"sessions","sessions":[],"rid":"list"}"#, #"{"t":"folders","folders":["/project"]}"#] {
+            #expect(outbox.put(.init(text: text, grant: grant)))
+        }
+        #expect(outbox.waitingBytes > 0)
+        grant.cancel()
+        channel.hold = false
+        outbox.pump()
+        #expect(channel.texts.isEmpty)
+        #expect(outbox.waitingBytes == 0)
+    }
+
     @Test("the classes: the heartbeat answer and answers by rid first; output, pictures, lists and rid-less refusals in order")
     func classes() {
         #expect(BackendRemoteLinkOutbox.classOf(#"{"t":"pong"}"#) == .answer)

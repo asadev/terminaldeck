@@ -33,6 +33,48 @@ enum NativeProjectSecretFiles {
         return made
     }
 
+    static func looseFiles(production: NativeCompositionProduction, dataRoot: URL,
+        retained: BackendProjectSecretFilesStore, requireWriter: @escaping @Sendable () throws -> Void) -> BackendProjectSecretFilesSavedDeleteOwner {
+        let source = Source(production), registry = production.root.registry
+        let home = production.configuration.homeDirectory
+        let projects: @Sendable () async throws -> [BackendProjectSecretFilesStore.Project] = {
+            guard let authority = await source.authority() else { throw CloudFailure.unavailable }
+            let context = try authority.localContext()
+            return try await NativeCompositionProduction.registeredProjects(registry: registry, context: context)
+                .map { .init(id: $0.id, name: $0.name, folders: $0.folders) }
+        }
+        let files = BackendCloudLooseKeyFiles(stateRoot: stateRoot(dataRoot), paths: {
+            var anchors = [try BackendArrivalPaths.Anchor(identity: PortablePath(anchor: .home, segments: []), localPath: home.path)]
+            for project in try await projects() {
+                for folder in project.folders {
+                    let rootId = project.folders.count == 1 ? "primary" : URL(fileURLWithPath: folder).lastPathComponent
+                    guard let real = try BackendCloudLooseKeyFiles.projectRoot(folder, home: home.path) else { continue }
+                    anchors.append(try .init(identity: PortablePath(anchor: .project, projectId: project.id, rootId: rootId, segments: []), localPath: real, legacyAliases: real == folder ? [] : [folder]))
+                }
+            }
+            return try BackendArrivalPaths(anchors: anchors)
+        }, roots: {
+            let names = try BackendArrivalKeys.Disk.children(home.path)
+            let global = names.filter { name in
+                [".ssh", ".aws", ".kube", ".config", ".gnupg", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".token", ".tokens", ".credentials"].contains(name)
+                    || name.hasPrefix(".env") || name.hasSuffix(".token")
+                    || name.lowercased().contains("keys") || name.lowercased().contains("credentials")
+                    || ["key", "pem", "p8", "p12", "pfx", "asc", "jks"].contains((name as NSString).pathExtension.lowercased())
+            }.map { home.appendingPathComponent($0).path }
+            let folders = try await projects().flatMap(\.folders)
+            return global + (try folders.compactMap { try BackendCloudLooseKeyFiles.projectRoot($0, home: home.path) })
+        }, excluding: [dataRoot], credentialFiles: { try await source.credentialFiles() },
+            ownedFiles: { try await retained.releasedOwnedPaths() }, requireWriter: requireWriter)
+        let vanished = BackendCloudKeysVanished(who: { id, seen, gone in
+            guard let path = try? await files.localPath(recordID: id) else { return .cannotKnow }
+            return await CloudDeleteWitnessSlot.shared.who(removed: URL(fileURLWithPath: path),
+                lastSeen: Date(timeIntervalSince1970: Double(seen) / 1000),
+                seenGoneAt: Date(timeIntervalSince1970: Double(gone) / 1000))
+        }, device: { await deleteIdentity()?.mac }, deviceName: { deviceName() }, judgesAbsence: false)
+        return files.deleteRuleStore(stateRoot: stateRoot(dataRoot), gate: { await deleteRuleGate() },
+            serviceClock: { await deleteIdentity()?.at }, vanished: vanished)
+    }
+
     nonisolated static func deleteRuleGate() async -> Bool {
         guard let store = await MainActor.run(body: { DeckMemoryCenter.shared.isReady ? DeckMemoryCenter.shared.store as? DeckMemoryStore : nil }) else { return false }
         return await store.cloudDeleteRuleIsOpen()
@@ -88,6 +130,24 @@ enum NativeProjectSecretFiles {
         weak var production: NativeCompositionProduction?
         init(_ production: NativeCompositionProduction) { self.production = production }
         func authority() -> BackendCompositionAuthority? { production?.authority }
+        func credentialFiles() async throws -> [String] {
+            guard let sessions = production?.sessions, let authority = production?.authority,
+                let configuration = production?.configuration else { throw CloudFailure.unavailable }
+            let context = try authority.localContext()
+            let profiles: [BackendAccountProfile]
+            #if TD_HOST_ACCOUNT_BRIDGE
+            profiles = try await BackendHOSTProfileScope.withContext(context) { try await sessions.profiles.list(provider: nil) }
+            #else
+            profiles = try await sessions.profiles.list()
+            #endif
+            return profiles.filter { ["claude", "codex", "gemini"].contains($0.provider) }.flatMap { profile in
+                let names = BackendCloudProviderLogins.credentialFiles(profile.provider)
+                let directory = profile.provider == "gemini" && profile.system
+                    ? BackendAppAccountSignInParsing.geminiDirectory(environment: configuration.inheritedEnvironment, home: configuration.homeDirectory.path)
+                    : profile.configDir
+                return names.map { URL(fileURLWithPath: directory).appendingPathComponent($0).standardizedFileURL.resolvingSymlinksInPath().path }
+            }
+        }
     }
 
     nonisolated static func toolActions() -> BackendProjectSecretFilesTools.Actions {

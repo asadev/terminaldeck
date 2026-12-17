@@ -147,7 +147,8 @@ public actor BackendHOSTAccountService {
         guard !stopped else { throw BackendSessionFailure.closed }
         let context = BackendLaunchContext(deviceBoundary: scope?.deviceBoundary, appFenceID: scope?.appFenceID,
             rememberTab: scope?.rememberTab ?? true, environmentOverrides: environmentOverrides,
-            removeEnvironment: removeEnvironment, isAppComposed: scope?.isAppComposed ?? false)
+            removeEnvironment: removeEnvironment, isAppComposed: scope?.isAppComposed ?? false,
+            fromWindow: scope?.fromWindow ?? false)
         let account = try await accounts.resolve(input, provider: provider, loginPath: loginPath, context: context)
         guard !stopped else { await accounts.abandon(account); throw BackendSessionFailure.closed }
         let handle = UUID().uuidString.lowercased()

@@ -82,7 +82,7 @@ extension NativeCompositionProduction {
         return [BackendDeckToolsDefinition(spec: spec, title: "Organize Chat") { caller, args in
             await BackendDeckToolsSupport.reply {
                 let resolved = try await gate.authority.resolve(caller)
-                guard resolved.caller.kind == .local else { throw NativeRPCError(code: "not-granted", message: "Sidebar organization belongs to the Mac owner.") }
+                guard resolved.caller.reachesLikeHoot else { throw NativeRPCError(code: "not-granted", message: "Sidebar organization belongs to the Mac owner.") }
                 let id = try args["sessionId"].requireString("chat session", nonempty: true)
                 let meta = try await gate.authority.requireSession(id, native: caller)
                 guard meta.chat == true else { throw NativeRPCError.invalidArguments("Choose a Chat session.") }

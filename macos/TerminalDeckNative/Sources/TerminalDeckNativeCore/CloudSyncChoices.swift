@@ -37,15 +37,18 @@ public enum CloudSyncKind: String, CaseIterable, Codable, Sendable {
     public var rows: Set<String> {
         switch self {
         case .memory: return Set(CloudBrainMemoryFormat.inventoryRows).subtracting([CloudSyncChoices.accountMarksRow])
-        case .projects: return ["I11"]
-        case .agents: return ["I10"]
+        // Dev processes (I29) travel with the projects; routines (I28) with the agents that run them: one switch each.
+        case .projects: return ["I11", "I29"]
+        case .agents: return ["I10", "I28"]
         // Project folders (I26) travel with the project's instruction files: one switch, nothing new to find.
         case .instructionFiles: return ["I09", "I26"]
-        case .tasks: return ["I12"]
+        // Files uploaded into tasks (I27) travel with the tasks: one switch.
+        case .tasks: return ["I12", "I27"]
         case .settings: return ["I21"]
         case .artifacts: return ["I23"]
         case .cloudFolder: return ["I24"]
-        case .secrets, .codeBackup, .sessions: return []
+        case .sessions: return ["I08", "I17", "I18", "I19", "I20"]
+        case .secrets, .codeBackup: return []
         }
     }
 }

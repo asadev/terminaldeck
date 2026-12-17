@@ -289,6 +289,14 @@ public actor NativeStateStore {
     private var ledgerActivityWrittenAt: Double = 0
     public func ledgerGet(_ id: String) throws -> NativeRPCValue { guard let ledger else { throw ledgerUnavailable() }; return ledger.get(id) ?? .null }
     public func ledgerEntries() throws -> [NativeOpenSessionLedger.Entry] { guard let ledger else { throw ledgerUnavailable() }; return ledger.entries() }
+    /// One cut from the actual ledger: pending, held/failed and live rows in its recovery order.
+    /// This is read-only; it never re-notes a row or changes the manager's process list.
+    public func arrivalSessionSnapshot() throws -> [NativeRPCValue] {
+        guard !closed, unreadable == nil else { throw CloudFailure.unavailable }
+        guard let ledger else { throw ledgerUnavailable() }
+        return ledger.snapshot()
+    }
+
     public func ledgerFlush() throws {
         guard let ledger else { throw ledgerUnavailable() }
         if !ledger.isFrozen { try commit(ledgerState(ledger)) }

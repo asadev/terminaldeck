@@ -106,7 +106,8 @@ final class CloudSecretsServerPortTests: XCTestCase {
         check(try b.list.rename(password.id, name: "Renamed here"))
         check(try b.list.setDrivesWindows(password.id, allowed: true))
         let changed = try record(password.id, .password("fixture-server-value"), name: "Renamed there", address: "other.fixture.invalid")
-        check(try await b.port.store.merge(changed) == .alreadyPresent)
+        // 26 Nov rule (3cd4b1176): a copy whose server points elsewhere is kept beside, never matched to this server.
+        check(try await b.port.store.merge(changed) == .keptBoth)
         let kept = try XCTUnwrap(try b.list.get(password.id))
         check(kept.name == "Renamed here" && kept.address == "box.fixture.invalid" && kept.drivesWindows)
         // A different sign-in for a server that is here is kept beside the local one, never over it.

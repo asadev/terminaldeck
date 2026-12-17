@@ -215,7 +215,7 @@ extension NativeCompositionProduction {
                 let resolved = try await gate.authority.resolve(caller)
                 _ = try await gate.authority.requireSession(id, native: caller)
                 let changes = ["fork", "worktree-chat", "worktree-remove"].contains(action)
-                if changes, resolved.caller.kind != .local { throw NativeRPCError(code: "not-granted", message: "Ask the Mac owner to fork this Chat or change its worktree.") }
+                if changes, !resolved.caller.reachesLikeHoot { throw NativeRPCError(code: "not-granted", message: "Ask the Mac owner to fork this Chat or change its worktree.") }
                 try await gate.authorize(caller, changes ? .act : .read, "Fork, worktree or location for this Chat", changes)
                 var options = NativeRPCValue.object([])
                 for key in ["throughTurn", "throughSequence", "worktree", "title", "session"] where !args[key].isNullish { options = options.setting(key, args[key]) }

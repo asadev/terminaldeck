@@ -141,6 +141,32 @@ struct LoginAgainTests {
         #expect(BackendAccountShimParsing.serviceName(slot: "keychain:Claude Code-credentials", directory: BackendAccountBroker.agentLaunchDir(system, inherited: [:])) == "Claude Code-credentials")
     }
 
+    /// 12 Dec (his MacBook, 0.23.6.1): the installed app opened by an install step from inside a Claude Code session
+    /// kept that session's CLAUDE_CONFIG_DIR and took it for this Mac's own login; the session host (launchd) used
+    /// ~/.claude, and Hoot did not start ("The selected account changed after agent settings preparation").
+    @Test func theInstalledAppOpenedFromAClaudeCodeSessionUsesThisMacsOwnClaudeHome() throws {
+        let home = URL(fileURLWithPath: "/Users/someone")
+        let leaked = "/Users/someone/Library/Application Support/terminaldeck/account-logins/33a4e036"
+        let opened = ["CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CONFIG_DIR": leaked, "PATH": "/usr/bin"]
+        var removed: [String] = []
+        BackendScratchAgentHomes.apply(home: home, bundleID: "dev.terminaldeck.app", environment: opened, unset: { removed.append($0) })
+        #expect(removed == ["CLAUDE_CONFIG_DIR"])
+        var after = opened
+        for key in removed { after[key] = nil }
+        let configuration = try BackendAccountConfiguration(dataDirectory: URL(fileURLWithPath: "/Users/someone/Library/Application Support/terminaldeck"),
+            homeDirectory: home, appName: "Terminal Deck", appID: BackendSharedBrand.id, helperExecutable: URL(fileURLWithPath: "/bin/true"), inheritedEnvironment: after)
+        // The app's "this Mac's own login" is now the same folder the session host uses.
+        #expect(configuration.systemDirectory("claude") == "/Users/someone/.claude")
+        // Opened from the Dock or Finder (no Claude Code session): a CLAUDE_CONFIG_DIR he set himself stays.
+        var kept: [String] = []
+        BackendScratchAgentHomes.apply(home: home, bundleID: "dev.terminaldeck.app", environment: ["CLAUDE_CONFIG_DIR": "/Users/someone/.claude-work"], unset: { kept.append($0) })
+        #expect(kept.isEmpty)
+        // A scratch copy keeps its own rule (a proof run sets its own Claude home from an agent's shell).
+        let dev = "/Users/someone/Library/Application Support/Terminal Deck Dev"
+        #expect(BackendScratchAgentHomes.launchingSessionRoute(environment: [NativeLaunchSwitches.dataFolder: dev, "CLAUDECODE": "1", "CLAUDE_CONFIG_DIR": dev + "/proof-claude"],
+            home: home, bundleID: BackendDevCopy.bundleID).isEmpty)
+    }
+
     /// Keeper restart 00:52: one chat was refused "changed during launch" because a sibling's Claude Code rewrote
     /// .claude.json. Only what a launch uses is compared now.
     @Test func aLaunchComparesOnlyTheClaudeConfigItUses() throws {

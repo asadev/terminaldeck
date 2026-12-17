@@ -81,6 +81,7 @@ public struct AiAccessKey: Equatable, Sendable, Identifiable {
     public let hasSecret: Bool
     /// Owner-granted scopes reported by the backend; nil reads older key views.
     public var grantedScopes: [String]? = nil
+    public var compact: Bool = false
 }
 
 public struct AiDelivery: Equatable, Sendable {
@@ -163,7 +164,8 @@ public struct AiAppsState: Equatable, Sendable {
             notifyMode: mode,
             notifyURL: notify["url"].text,
             hasSecret: notify["hasSecret"].isTrue,
-            grantedScopes: raw["grantedScopes"].array.map { $0.compactMap(\.string) }
+            grantedScopes: raw["grantedScopes"].array.map { $0.compactMap(\.string) },
+            compact: raw["compact"].isTrue
         )
     }
 
@@ -443,6 +445,8 @@ public struct AiSetup: Equatable, Sendable {
     public let needsInternet: Bool
     public let after: String?
     public let extra: Extra?
+    public var address: String? = nil
+    public var header: String? = nil
 }
 
 public enum AiAppsSetup {
@@ -459,10 +463,11 @@ public enum AiAppsSetup {
                 return AiSetup(
                     steps: [
                         "In Claude on the web or in the Claude desktop app, open Settings, then Connectors, and choose Add custom connector.",
-                        "Name it “\(name)” and paste the link below as the server URL. Leave the advanced settings empty.",
+                        "Name it “\(name)” and paste the address below as the server URL. In the header field, use Authorization with the value Bearer followed by your key.",
                         "In a chat, switch it on from the tools menu.",
                     ],
-                    snippet: link, missing: missing, needsInternet: true, after: nil, extra: nil)
+                    snippet: nil, missing: missing, needsInternet: true, after: nil, extra: nil,
+                    address: internetBase, header: "Authorization: \(bearer)")
             }
             return AiSetup(
                 steps: [
@@ -488,7 +493,7 @@ public enum AiAppsSetup {
         let server = AiAppsCopy.serverKey
         func made(_ steps: [String], _ snippet: String?, extra: AiSetup.Extra? = nil) -> AiSetup {
             AiSetup(steps: steps, snippet: snippet, missing: missing, needsInternet: needsInternet,
-                    after: AiAppsCopy.idleSentence, extra: extra)
+                    after: AiAppsCopy.idleSentence, extra: extra, address: url, header: "Authorization: \(bearer)")
         }
         switch app {
         case .claudeCode:

@@ -105,6 +105,8 @@ final class NativeBrowserTab: Identifiable {
     @ObservationIgnored private weak var owner: NativeBrowserTabs?
     /// The address to load when the page is first made (a restored tab).
     @ObservationIgnored private var pendingURL: URL?
+    /// Review P2-S5: the page was asked for while a Cloud placement held this profile; it opens when the placement ends.
+    @ObservationIgnored private var waitingForPage = false
     /// WebKit's configuration for a page that asked for this window.
     @ObservationIgnored private var givenConfiguration: WKWebViewConfiguration?
     /// Made for a page's window request: WebKit loads it, so no start view meanwhile.
@@ -157,6 +159,15 @@ final class NativeBrowserTab: Identifiable {
     /// Make the page if it does not exist yet (and load the remembered address).
     func ensurePage() {
         guard webView == nil, let owner else { return }
+        if let browser = owner.browserComposition,
+           !browser.arrivalMayCreatePage(profileID: profile, isolated: isolated) {
+            waitingForPage = true
+            if browser.cloudProfileUnsettled(profile) {
+                failure = .init(message: NativeCompositionBrowser.cloudUnsettledWords, url: url)
+            }
+            return
+        }
+        waitingForPage = false
         let configuration = givenConfiguration ?? owner.makeConfiguration(profile: profile, isolated: isolated)
         owner.browserComposition?.prepareConfiguration(configuration)
         givenConfiguration = nil
@@ -238,11 +249,20 @@ final class NativeBrowserTab: Identifiable {
 
     func load(_ target: URL) {
         crashCount = 0
-        ensurePage()
+        // "Try again" on the unsettled line is his retry of that profile (review P2-S5).
+        if failure?.message == NativeCompositionBrowser.cloudUnsettledWords { owner?.browserComposition?.cloudRetryUnsettled(profile) }
         failure = nil
         showingHome = false
         url = target
-        if let webView { loadView(webView, target: target) }
+        ensurePage()
+        if let webView { loadView(webView, target: target) } else { pendingURL = target }
+    }
+
+    /// The Cloud placement that held this profile ended: a page asked for meanwhile is made now.
+    func pageMayOpen() {
+        guard waitingForPage, webView == nil else { return }
+        if failure?.message == NativeCompositionBrowser.cloudUnsettledWords { failure = nil }
+        ensurePage()
     }
 
     /// The request for a navigation this tab starts, with any headers an agent set (browser_page route).
@@ -284,7 +304,15 @@ final class NativeBrowserTab: Identifiable {
 
     func reload(fromOrigin: Bool = false) {
         crashCount = 0
-        guard let webView else { return }
+        guard let webView else {
+            // A page that never opened (review P2-S5): Reload asks for it again.
+            if waitingForPage, let target = failure?.url ?? url { load(target) }
+            else if waitingForPage {
+                if failure?.message == NativeCompositionBrowser.cloudUnsettledWords { owner?.browserComposition?.cloudRetryUnsettled(profile) }
+                failure = nil; ensurePage()
+            }
+            return
+        }
         if let failed = failure?.url {
             load(failed)
         } else if webView.url == nil, let url {

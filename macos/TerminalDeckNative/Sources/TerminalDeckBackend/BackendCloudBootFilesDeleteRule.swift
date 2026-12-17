@@ -79,6 +79,10 @@ extension BackendCloudBootFiles: CloudDeleteOwning {
     func travelOperations(_ operations: [CloudOperation]) async throws -> [CloudOperation] {
         var expanded: [CloudOperation] = []
         for operation in operations {
+            // 15 Dec (SYNC-DRAIN.md, "The 216"): an AI app's own bin or cache copy that an older build recorded is never handed
+            // to the queue. The journal is handed over a little at a time, so some came after the once-per-start clean-up
+            // (`leaveOutQueued`) and would have gone up. Nothing is deleted, here or in the Cloud, and no removal is sent.
+            if CloudBootFilesRules.appsOwnRecord(operation.source.recordId) { continue }
             if operation.kind == .archive {
                 let item = try Self.describe(operation), key = Self.deletePlace(item.sourceId, item.relative)
                 let intent = try CloudFileDeleteRecords.intent(for: operation, place: key, in: state())

@@ -101,8 +101,20 @@ public struct BackendFilesystemTransfers: Sendable {
         let stem = suffix.isEmpty ? safe : String(safe.dropLast(suffix.count + 1))
         for attempt in 1...99 {
             let candidate = attempt == 1 ? safe : stem + " (\(attempt))" + (suffix.isEmpty ? "" : "." + suffix)
-            if linkat(directoryFD, temporary, directoryFD, candidate, 0) == 0 { return real.appendingPathComponent(candidate).path }
-            if errno != EEXIST { throw NativeRPCError(code: "filesystem", message: "The upload could not be published (POSIX status \(errno))") }
+            let target = real.appendingPathComponent(candidate)
+            let published = try BackendArrivalB1FileAuthority.Locks().withWriter(at: target) {
+                try CloudArrivalWriteLifetime.withCurrentMutation {
+                    try Task.checkCancellation()
+                    guard linkat(directoryFD, temporary, directoryFD, candidate, 0) == 0 else {
+                        if errno == EEXIST { return false }
+                        throw NativeRPCError(code: "filesystem", message: "The upload could not be published")
+                    }
+                    guard fsync(directoryFD) == 0 else { throw ArrivalReceiveFailure.diskIO }
+                    return true
+                }
+            }
+            if published { return target.path }
+
         }
         throw NativeRPCError(code: "filesystem", message: "Every attachment name is already taken")
     }

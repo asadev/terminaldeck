@@ -5,8 +5,43 @@ import TerminalDeckNativeCore
 public struct BackendRoutinesLaunchInput: Sendable {
     public let command: String, args: [String], cwd: String, env: [String: String], stdin: String
     public let cancellation: BackendMCPCancellation, timeoutMs: Double
+    public let arrivalPermit: (any BackendArrivalBackgroundLaunchPermit)?
+    /// The task engine consumes the original request, rather than reconstructing a routine from a command line.
+    public let arrivalRequest: BackendRoutinesRunRequest?
+    public let arrivalAgent: NativeRPCValue?
+    private let arrivalCommit: (@Sendable (() throws -> Void) throws -> Void)?
     public init(command: String, args: [String], cwd: String, env: [String: String], stdin: String, cancellation: BackendMCPCancellation, timeoutMs: Double) {
-        self.command = command; self.args = args; self.cwd = cwd; self.env = env; self.stdin = stdin; self.cancellation = cancellation; self.timeoutMs = timeoutMs
+        self.init(command: command, args: args, cwd: cwd, env: env, stdin: stdin, cancellation: cancellation,
+            timeoutMs: timeoutMs, arrivalPermit: nil)
+    }
+    public init(command: String, args: [String], cwd: String, env: [String: String], stdin: String,
+        cancellation: BackendMCPCancellation, timeoutMs: Double,
+        arrivalPermit: (any BackendArrivalBackgroundLaunchPermit)?,
+        arrivalRequest: BackendRoutinesRunRequest? = nil, arrivalAgent: NativeRPCValue? = nil,
+        arrivalCommit: (@Sendable (() throws -> Void) throws -> Void)? = nil) {
+        self.command = command; self.args = args; self.cwd = cwd; self.env = env; self.stdin = stdin
+        self.cancellation = cancellation; self.timeoutMs = timeoutMs; self.arrivalPermit = arrivalPermit
+        self.arrivalRequest = arrivalRequest; self.arrivalAgent = arrivalAgent; self.arrivalCommit = arrivalCommit
+    }
+    /// Called by the actual final task/session/native writer, after its last suspension, inside its reservation.
+    /// The supplied service permit remains the authority; this owner check adds the expected routine and attachment.
+    public func withArrivalLaunch<T>(_ operation: () throws -> T) throws -> T {
+        guard !cancellation.isCancelled else { throw CancellationError() }
+        guard let arrivalPermit else {
+            guard arrivalRequest == nil else { throw BackendArrivalB8Failure.accountClaimUnavailable }
+            return try operation()
+        }
+        return try arrivalPermit.withLaunch {
+            guard !cancellation.isCancelled else { throw CancellationError() }
+            if let arrivalCommit {
+                var result: Result<T, Error>?
+                try arrivalCommit { result = Result { try operation() } }
+                guard let result else { throw BackendArrivalB8Failure.unconfirmedStart }
+                return try result.get()
+            }
+            guard arrivalRequest == nil else { throw BackendArrivalB8Failure.ownerUnavailable }
+            return try operation()
+        }
     }
 }
 public struct BackendRoutinesLaunchResult: Sendable, Equatable {
@@ -81,6 +116,9 @@ public struct BackendRoutinesCopilotRunner: BackendRoutinesRunner {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]); return folder
     }
     public func run(_ request: BackendRoutinesRunRequest) async -> BackendRoutinesRunOutcome {
+        if let managed = BackendRoutinesArrivalMutation.execution {
+            return await managed.run(request, agent: nil)
+        }
         guard BackendROUTINESBinding.agentID(unknown: request.routine.unknown) == "@hoot" else {
             return .init(ok: false, error: "The assigned agent’s scoped routine runner is unavailable. Nothing was started.")
         }
@@ -109,7 +147,8 @@ public struct BackendRoutinesCopilotRunner: BackendRoutinesRunner {
             }
             result = try await options.launch(.init(command: launch.command, args: plan.args, cwd: folder.path,
                 env: launch.environment.merging(plan.environment) { _, new in new }, stdin: Self.runPrompt(request),
-                cancellation: request.cancellation, timeoutMs: Self.runTimeoutMs))
+                cancellation: request.cancellation, timeoutMs: Self.runTimeoutMs,
+                arrivalPermit: BackendRoutinesArrivalMutation.permit))
         } catch {
             await launch.release()
             return .init(ok: false, error: "The run could not be started: \(error.localizedDescription)")
@@ -256,6 +295,8 @@ public enum BackendRoutinesNativeLauncher {
 }
 private final class BackendRoutinesProcess: @unchecked Sendable {
     private let lock = NSRecursiveLock()
+    private let legacyPermit = BackendArrivalB8RoutineMutation.permit
+    private var arrivalGroup: Int32?
     private let input: BackendRoutinesLaunchInput
     private var continuation: CheckedContinuation<BackendRoutinesLaunchResult, any Error>?
     /// Dropped at exit: its callbacks hold this object, so keeping it would keep both forever.
@@ -274,16 +315,25 @@ private final class BackendRoutinesProcess: @unchecked Sendable {
         do {
             // Held across the launch so its exit, however fast, finds `child` set and drops it.
             let child: NativeChild = try lock.withLock {
-                let started = try NativeChild.start(spec, queue: queue, output: { [self] in receive($0, isError: false) },
+                var spawned: NativeChild?
+                let launch: () throws -> Void = { [self] in
+                  spawned = try NativeChild.start(spec, queue: queue, output: { [self] in receive($0, isError: false) },
                                                     errors: { [self] in receive($0, isError: true) },
                                                     // Comes once both pipes are drained and it is reaped.
                                                     exit: { [self] end in
-                    lock.lock(); self.child = nil; exitCode = end.signal == nil ? Int(end.code) : nil; let result = answer(); lock.unlock()
+                    lock.lock(); self.child = nil; exitCode = end.signal == nil ? Int(end.code) : nil; let result = answer(); let group = arrivalGroup; lock.unlock()
+                    if let group { legacyPermit?.confirmedExit(processGroup: group) }
                     finish(.success(result))
-                })
+                  })
+                }
+                try input.withArrivalLaunch {
+                    if let legacyPermit { try legacyPermit.withSpawn(launch) } else { try launch() }
+                }
+                guard let started = spawned else { throw BackendArrivalB8Failure.unconfirmedStart }
                 // A Claude Code routine is never stopped during a sign-in renewal (`NativeChild.claudeFolder`).
                 started.claudeFolder = NativeSignInRenewal.folder(command: input.command, arguments: input.args, environment: input.env)
                 self.child = started
+                arrivalGroup = started.pid
                 if stopping { BackendRoutinesNativeLauncher.stop(started) }
                 return started
             }
@@ -314,4 +364,63 @@ private final class BackendRoutinesProcess: @unchecked Sendable {
         if let observation { input.cancellation.removeObserver(observation) }; observation = nil
         lock.unlock(); continuation.resume(with: result)
     }
+}
+
+
+/// Retained around the existing reporting/profile runner; ordinary local routines are unchanged.
+public struct BackendArrivalB8RoutineRunner: BackendRoutinesRunner {
+  private let owner: BackendRoutinesStore
+  private let runner: any BackendRoutinesRunner
+  public var cancellable: Bool { runner.cancellable }
+  public init(owner: BackendRoutinesStore, runner: any BackendRoutinesRunner) { self.owner = owner; self.runner = runner }
+  public func run(_ request: BackendRoutinesRunRequest) async -> BackendRoutinesRunOutcome {
+    do {
+      if let managed = try owner.arrivalExecution(request) {
+        return await BackendRoutinesArrivalMutation.$execution.withValue(managed) {
+          await BackendRoutinesArrivalMutation.$permit.withValue(managed.permit) {
+            if let custom = runner as? any BackendRoutinesArrivalCustomRunner {
+              return await managed.runCustom(custom, request: request)
+            }
+            if let custom = runner as? any BackendRoutinesArrivalRunner {
+              return await custom.run(request, lease: managed.lease, permit: managed.permit)
+            }
+            return .init(ok: false, error: "This routine's custom runner has no final launch-permit capability.")
+          }
+        }
+      }
+      let permit = try await owner.arrivalB8Permit(request)
+      return await BackendArrivalB8RoutineMutation.$permit.withValue(permit) { await runner.run(request) }
+    } catch {
+      return .init(ok: false, error: "The routine's current account ownership could not be confirmed. Nothing was started.")
+    }
+  }
+}
+
+/// Custom runners opt in only when their actual final primitive can consume this same permit.
+public protocol BackendRoutinesArrivalRunner: BackendRoutinesRunner {
+  func run(_ request: BackendRoutinesRunRequest, lease: BackendArrivalBackgroundLeaseV2,
+    permit: any BackendArrivalBackgroundLaunchPermit) async -> BackendRoutinesRunOutcome
+}
+
+enum BackendRoutinesArrivalMutation {
+  @TaskLocal static var execution: BackendRoutinesArrivalExecution?
+  @TaskLocal static var permit: (any BackendArrivalBackgroundLaunchPermit)?
+}
+
+extension BackendRoutinesCopilotRunner: BackendRoutinesArrivalRunner {
+  public func run(_ request: BackendRoutinesRunRequest, lease: BackendArrivalBackgroundLeaseV2,
+    permit: any BackendArrivalBackgroundLaunchPermit) async -> BackendRoutinesRunOutcome {
+    guard let execution = BackendRoutinesArrivalMutation.execution, execution.lease == lease else {
+      return .init(ok: false, error: "The routine has no current managed execution.")
+    }
+    return await execution.run(request, agent: nil)
+  }
+}
+
+/// A provided custom primitive must also retain and confirm its exact run. It cannot return a running
+/// task/session and rely on the routine's async wrapper as its final writer or exit authority.
+public protocol BackendRoutinesArrivalCustomRunner: BackendRoutinesRunner {
+  func arrivalRun(_ input: BackendRoutinesLaunchInput, lease: BackendArrivalBackgroundLeaseV2,
+    permit: any BackendArrivalBackgroundLaunchPermit) async -> BackendRoutinesRunOutcome
+  func arrivalFenceRun(runId: String, lease: BackendArrivalBackgroundLeaseV2) async throws
 }

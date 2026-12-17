@@ -115,6 +115,7 @@ final class NativeSafariSessionLift {
     }
     private var submittedWrites: [UUID: SubmittedWrite] = [:]
     private var retiredProfiles: Set<String> = []
+    private var arrivalReservedProfiles: Set<String> = []
     private var closed = false
     private let changed: @MainActor @Sendable () -> Void
     private let seedOutcome: @MainActor @Sendable (BackendBrowserSessionLiftReport) -> Void
@@ -143,6 +144,12 @@ final class NativeSafariSessionLift {
     }
     /// Revoke endpoints/seeds first, then require actual cookie/script writer
     /// completion. A cancelled caller wait is not evidence that WebKit stopped.
+    func arrivalReserve(profileID: String) async throws {
+        guard arrivalReservedProfiles.insert(profileID).inserted else { throw ArrivalReceiveFailure.ownerBusy }
+        do { try await drainSubmittedWrites(profileID: profileID) }
+        catch { arrivalReservedProfiles.remove(profileID); throw error }
+    }
+    func arrivalRelease(profileID: String) { arrivalReservedProfiles.remove(profileID) }
     func stop(profileID: String) async throws {
         let id = BackendBrowserProfiles.normalizedID(profileID)
         guard BackendBrowserProfiles.validID(id) else { throw NativeRPCError.invalidArguments("Session-transfer retirement needs its actual profile ID.") }
@@ -412,7 +419,7 @@ final class NativeSafariSessionLift {
             })
     }
     private func currentProfile(_ endpoint: BackendBrowserSessionLiftEndpoint) -> Profile? {
-        guard !closed, !retiredProfiles.contains(endpoint.profileID) else { return nil }
+        guard !closed, !retiredProfiles.contains(endpoint.profileID), !arrivalReservedProfiles.contains(endpoint.profileID) else { return nil }
         guard let profile = profiles[endpoint.profileID], profile.endpoint == endpoint else { return nil }; return profile
     }
     private func currentSource(_ source: BackendBrowserSessionLiftSource) -> Page? {
@@ -536,7 +543,7 @@ final class NativeSafariSessionLift {
         } onCancel: { reply.finish(.failure(CancellationError())) }
     }
     private func put(_ cookie: HTTPCookie, into store: WKWebsiteDataStore, profileID: String) async throws {
-        guard !closed, !retiredProfiles.contains(profileID) else { throw NativeRPCError(code: "lift-profile-retiring", message: "This session-transfer destination is being retired.") }
+        guard !closed, !retiredProfiles.contains(profileID), !arrivalReservedProfiles.contains(profileID) else { throw NativeRPCError(code: "lift-profile-retiring", message: "This session-transfer destination is being retired.") }
         let reply = NativeSafariSessionLiftReply<Bool>()
         let deadline = Task {
             do { try await Task.sleep(for: .seconds(10)); try Task.checkCancellation() } catch { return }
@@ -547,7 +554,7 @@ final class NativeSafariSessionLift {
             try await withCheckedThrowingContinuation { continuation in
                 reply.install(continuation)
                 guard !Task.isCancelled else { reply.finish(.failure(CancellationError())); return }
-                guard !closed, !retiredProfiles.contains(profileID) else {
+                guard !closed, !retiredProfiles.contains(profileID), !arrivalReservedProfiles.contains(profileID) else {
                     reply.finish(.failure(NativeRPCError(code: "lift-profile-retiring", message: "This cookie writer's profile is being retired."))); return
                 }
                 let id = UUID(), completed = NativeSafariSessionLiftCompletion()
@@ -560,7 +567,7 @@ final class NativeSafariSessionLift {
         } onCancel: { reply.finish(.failure(CancellationError())) }
     }
     private func submitStorageWrite(_ view: WKWebView, profileID: String, arguments: [String: Any]) async throws -> NativeRPCValue {
-        guard !closed, !retiredProfiles.contains(profileID) else { throw NativeRPCError(code: "lift-profile-retiring", message: "This storage-seed destination is being retired.") }
+        guard !closed, !retiredProfiles.contains(profileID), !arrivalReservedProfiles.contains(profileID) else { throw NativeRPCError(code: "lift-profile-retiring", message: "This storage-seed destination is being retired.") }
         let reply = NativeSafariSessionLiftReply<NativeRPCValue>()
         let deadline = Task {
             do { try await Task.sleep(for: .seconds(10)); try Task.checkCancellation() } catch { return }
@@ -571,7 +578,7 @@ final class NativeSafariSessionLift {
             try await withCheckedThrowingContinuation { continuation in
                 reply.install(continuation)
                 guard !Task.isCancelled else { reply.finish(.failure(CancellationError())); return }
-                guard !closed, !retiredProfiles.contains(profileID) else {
+                guard !closed, !retiredProfiles.contains(profileID), !arrivalReservedProfiles.contains(profileID) else {
                     reply.finish(.failure(NativeRPCError(code: "lift-profile-retiring", message: "This storage writer's profile is being retired."))); return
                 }
                 let id = UUID(), completed = NativeSafariSessionLiftCompletion()

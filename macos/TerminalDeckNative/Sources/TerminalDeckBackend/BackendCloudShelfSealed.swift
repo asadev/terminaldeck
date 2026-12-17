@@ -114,6 +114,20 @@ public enum BackendCloudShelfSealed {
     struct Line { let name: String; let purpose: String; let place: String?; let fields: [CloudSecretsShelfSeal.Field] }
     static func password(_ record: CloudSecretRecord) -> Line? {
         switch record.sourceId {
+        case "key-files":
+            // Range material is not another saved item and never appears as a password.
+            guard record.payload.raw["parent"].string == nil,
+                let file = try? BackendCloudSecretsRecords.decode(BackendCloudLooseKeyFiles.File.self, record, source: "key-files", domain: .project) else { return nil }
+            let path = (file.path.anchor == .home ? "~/" : "") + file.path.segments.joined(separator: "/")
+            return Line(name: file.path.segments.last ?? "Key file", purpose: "Key file", place: path,
+                fields: [.init(label: "File", value: path, secret: false), .init(label: "Bytes", value: String(file.bytes), secret: false)])
+        case "provider-logins":
+            guard let value = try? BackendCloudSecretsRecords.decode(BackendCloudProviderLogins.Value.self, record, source: "provider-logins", domain: .app) else { return nil }
+            let fields = value.slots.sorted { $0.key < $1.key }.enumerated().map { index, slot in
+                CloudSecretsShelfSeal.Field(label: value.slots.count == 1 ? "Sign-in" : "Sign-in " + String(index + 1), value: slot.value, secret: true)
+            }
+            return Line(name: value.profile.name, purpose: BackendAccountProfile.providerLabel(value.profile.provider), place: nil,
+                fields: fields.isEmpty ? [.init(label: "Sign-in", value: "Sign in on this computer", secret: false)] : fields)
         case "servers":
             guard let value = try? BackendCloudSecretsRecords.decode(BackendCloudSecretsServerValue.self, record, source: record.sourceId, domain: .server) else { return nil }
             var fields: [CloudSecretsShelfSeal.Field] = []

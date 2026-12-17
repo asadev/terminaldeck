@@ -39,13 +39,16 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
     public let hidden: BackendRemoteServeSessionHidden
     private let hootHomeScope: NativeTranscriptHomeScope
     private let remote: BackendCompositionRemoteAuthority?
-    private let lock = NSLock()
+    // A final writer may synchronously call authorizeMutation again. Rechecking that
+    // SAME ticket must not deadlock while close/revocation still wait for its commit.
+    private let lock = NSRecursiveLock()
     private var graph: BackendCompositionSessions?
     private var open = true
     private var uiAlive = true
     private struct Ticket: Sendable {
         let native: BackendMCPCallContext
         let context: NativeRPCContext
+        let caller: BackendDeckCoreSecurityCaller
         var effects: Set<BackendMCPTier> = []
         var derived = false
     }
@@ -107,7 +110,7 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
             // Page keeps filesystem limits enforced; a keyed/session caller is
             // never translated into nativeApp/internalEngine owner authority.
             let rpc = NativeRPCContext(caller: .page, ownerID: "core-call:" + core.callID, capabilities: capabilities)
-            tickets[rpc.requestID] = Ticket(native: native, context: rpc); return (rpc, true)
+            tickets[rpc.requestID] = Ticket(native: native, context: rpc, caller: core.caller); return (rpc, true)
         }
         // #176: the ticket (and the call context it holds) goes the moment its call ends, not at a later call or at
         // quit. Registered outside the lock: an already ended call answers at once.
@@ -127,7 +130,7 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
         try lock.withLock {
             guard open, let current = tickets[context.requestID], current.native.cancellation === proof.native.cancellation,
                   !proof.native.cancellation.isCancelled else { throw unavailable("a live parent call for this nested request") }
-            var child = Ticket(native: current.native, context: next)
+            var child = Ticket(native: current.native, context: next, caller: current.caller)
             child.effects = current.effects; child.derived = true
             tickets[next.requestID] = child
         }
@@ -149,6 +152,33 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
             return ticket
         }
     }
+    /// Final synchronous handoff for an already resolved original RPC. The credential
+    /// owner's commit capability must exclude revoke/permission edits itself. Ticket
+    /// checks alone, or a second cancellation lock, cannot provide that authority.
+    public func arrivalB10Commit(_ native: BackendMCPCallContext, rpc: NativeRPCContext,
+                                caller: BackendDeckCoreSecurityCaller) throws -> BackendArrivalB10GrantCommit {
+        guard let credential = caller.arrivalCommit else {
+            throw unavailable("the credential owner's synchronous final grant handoff")
+        }
+        return BackendArrivalB10GrantCommit { [self] operation in
+            try credential.withCurrentGrant {
+                try lock.withLock {
+                    guard open, let proof = tickets[rpc.requestID],
+                          proof.native.cancellation === native.cancellation,
+                          !native.cancellation.isCancelled,
+                          proof.context.requestID == rpc.requestID, proof.context.ownerID == rpc.ownerID,
+                          proof.context.caller == rpc.caller, proof.context.origin == rpc.origin,
+                          proof.context.capabilities == rpc.capabilities,
+                          BackendArrivalB10CallerScope.sameCaller(proof.caller, caller) else { throw CancellationError() }
+                    guard !proof.effects.isDisjoint(with: [.act, .alter]) else {
+                        throw NativeRPCError(code: "access-denied", message: "This original call has no accepted mutation receipt.")
+                    }
+                    try operation()
+                }
+            }
+        }
+    }
+
     public func authorizeMutation(_ context: NativeRPCContext) throws {
         if context.caller == .nativeApp { try requireLocalUI(context); return }
         let proof = try ticket(context)

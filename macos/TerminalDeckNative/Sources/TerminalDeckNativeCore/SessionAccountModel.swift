@@ -43,6 +43,42 @@ public enum AccountChipRules {
     public static let switchedInPlace = "Switched here, in the same session: its requests go out as this account. Claude Code’s own /status keeps naming the account this session started on until it starts again."
     public static let blockedFoot = "Change the default coding tool in Settings to start a session under one of these."
 
+    /// A saved login keeps its place even when a different copy is selected or used.
+    public static func loginNames(_ accounts: [CodingAIAccount], signIn: [String: CodingAISignIn]) -> [String: String] {
+        var counts: [String: Int] = [:]
+        var names: [String: String] = [:]
+        // Number saved logins in store order. An install's own login must not
+        // take the unsuffixed name away from an existing saved login.
+        for account in accounts.filter({ !$0.system }) + accounts.filter(\.system) {
+            let fact = signIn[account.id]
+            let base = loginName(account, fact)
+            guard !account.isAPIKey, let login = CodingAIAccountLabels.accountLabel(fact),
+                  !login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                names[account.id] = base
+                continue
+            }
+            let key = (account.provider ?? "claude") + "\u{0}" + login.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let copy = counts[key, default: 0] + 1
+            counts[key] = copy
+            names[account.id] = copy == 1 ? base : "\(base) · copy \(copy)"
+        }
+        return names
+    }
+
+    public static func loginName(_ account: CodingAIAccount, _ signIn: CodingAISignIn?) -> String {
+        if account.isAPIKey { return account.name }
+        if let login = CodingAIAccountLabels.accountLabel(signIn),
+           !login.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return CodingAIAccountLabels.chatName(login, provider: account.provider)
+        }
+        if signIn?.state == .signedOut, signIn?.remembered != nil { return "Not signed in" }
+        if !CodingAIAccountLabels.isGenerated(account) || CodingAIAccountLabels.hasChosenName(account) {
+            return CodingAIAccountLabels.chatName(account.name, provider: account.provider)
+        }
+        if account.provider == "codex", signIn?.state == .signedIn, signIn?.plan == "ChatGPT" { return "ChatGPT" }
+        return "Your own \(CodingAICatalog.label(account.provider ?? "claude")) install"
+    }
+
     /// `signInStateSummary`.
     public static func stateSummary(_ signIn: CodingAISignIn?) -> AccountIdentity {
         guard let signIn, signIn != .checking else {
@@ -236,6 +272,7 @@ public struct MachineAccount: Equatable, Sendable, Identifiable {
     public let color: String?
     public let system: Bool
     public let signIn: CodingAISignIn?
+    public var displayName: String? = nil
 
     /// `NOT_REPORTED`: a build over there too old to say which login it holds.
     public static let notReported = CodingAISignIn(state: .unknown, detail: "That machine is running a build that does not say which login it is signed in as.")
@@ -249,7 +286,8 @@ public struct MachineAccount: Equatable, Sendable, Identifiable {
         guard let r = raw as? [String: Any], let id = TerminalJSON.text(r["id"]), let name = TerminalJSON.text(r["name"]) else { return nil }
         return MachineAccount(id: id, name: name, provider: r["provider"] as? String, color: TerminalJSON.text(r["color"]),
                               system: TerminalJSON.bool(r["system"]) == true,
-                              signIn: (r["signIn"] as? [String: Any]).map { CodingAIAccountsParse.signIn(CodingAIJSON($0)) })
+                              signIn: (r["signIn"] as? [String: Any]).map { CodingAIAccountsParse.signIn(CodingAIJSON($0)) },
+                              displayName: TerminalJSON.text(r["displayName"]))
     }
 
     /// `readAccountState`: the session's own account and the rest of the machine's.
