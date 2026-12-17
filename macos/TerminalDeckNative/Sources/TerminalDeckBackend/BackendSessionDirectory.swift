@@ -48,11 +48,12 @@ public enum BackendSessionDirectory {
 
     public static func say(_ id: String, text: String, chats: BackendSessionChats, rows: [NativeRPCValue],
                            context: NativeRPCValue = .object([]), clientMessageID: String? = nil,
+                           caller: BackendDeckCoreSecurityCaller = .local,
                            readTarget: (@Sendable () async throws -> Void)? = nil) async throws -> NativeRPCValue {
         guard let row = try resolve(id, rows: rows), let canonical = row["id"].string else { throw BackendSessionFailure.missingSession }
         guard row["chat"].bool == true else { throw NativeRPCError.invalidArguments("Choose a Chat session from sessions_list.") }
         let delivery = BackendChatDeliveryQueue.identity(clientMessageID)
-        let result = try await chats.say(canonical, text: text, context: context, clientMessageID: delivery)
+        let result = try await chats.say(canonical, text: BackendConnectedAgentDelivery.message(text, caller: caller), context: context, clientMessageID: delivery)
         // Message permission never grants the recipient's history, thoughts or pending approvals.
         var canRead = false
         if let readTarget { do { try await readTarget(); canRead = true } catch is CancellationError { throw CancellationError() } catch { } }

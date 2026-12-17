@@ -163,7 +163,9 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         // is applied earlier, where the launcher picks the agent's account (it must be the SAME account
         // the agent-settings step prepared for, or BackendAGSLaunchBinding.requireAccount refuses the launch).
         let login = try await BackendDefaultClaudeLogin.$environmentOverrides.withValue(context.environmentOverrides) {
-            try await profiles.resolve(sessionProfileID: input.profileId, projectPath: input.cwd, provider: provider.id)
+            try await BackendDefaultClaudeLogin.$asksForChoice.withValue(context.fromWindow) {
+                try await profiles.resolve(sessionProfileID: input.profileId, projectPath: input.cwd, provider: provider.id)
+            }
         }
         guard login.provider == provider.id else { throw BackendAccountFailure("This account belongs to a different agent.") }
         let api = try BackendAPIAccountRecord.read(login)
@@ -325,6 +327,10 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         configuration.homeScopes
     }
     public func createProfile(name: String, provider: String = "claude", configDir: String? = nil) async throws -> BackendAccountProfile {
+        // create's beforeCommit is async and precedes its metadata append. It
+        // cannot carry a synchronous final guard. Refuse before the folder or
+        // stale-vault cleanup, rather than fencing only either side of await.
+        guard !BackendArrivalAccountCall.isArrival else { throw CloudFailure.unavailable }
         let broker = self.broker, vault = self.vault, codex = self.codex, profiles = self.profiles
         let profile = try await profiles.create(name: name, provider: provider, configDir: configDir, vaultManaged: true) { draft in
             if await profiles.managed(draft), draft.promised {
@@ -340,6 +346,10 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
     }
     public struct DeleteResult: Sendable { public let removed: Bool; public let filesDeleted: Bool; public let credentialsRetained: Bool; public let warning: String? }
     public func deleteProfile(id: String, deleteFiles: Bool = false) async throws -> DeleteResult {
+        let call = BackendArrivalAccountCall.current
+        if BackendArrivalAccountCall.isArrival, call == nil { throw CloudFailure.unavailable }
+        try call?.requireHostedCommit()
+        let context = call?.context
         guard let profile = try await profiles.find(id), !profile.system else {
             _ = try await profiles.removeMetadata(id: id)   // throws the TS sentence (profiles.ts:1226 own install / :1234 no profile)
             throw BackendAccountFailure("no profile with id \(id)")
@@ -348,20 +358,38 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         // TS profiles.ts:1243: isolation is read before the files go; keptInApp = profileKeptBy(profile) === 'app'.
         let isolation = BackendAccountProfileStatus.isolation(credentialsInConfigDir: BackendAccountProfileStatus.hasCredentialFile(profile))
         let keptInApp = BackendSessionSwitchKeptLogin.keptBy(profile, managed: managed, usable: await vault.openState() == .ready) == .app
-        await broker.revoke(accountID: id)
+        try await broker.arrivalCommit(call, context: context) { $0.revoke(accountID: id) }
         var warning: String?
         if managed {
-            if profile.provider == "codex" { try await codex.forget(profile) }
-            do { try await vault.forget(accountID: id) } catch { warning = error.localizedDescription }
+            if profile.provider == "codex" {
+                try await codex.arrivalCommit(call, context: context) { try $0.forget(profile) }
+            }
+            do { try await vault.arrivalCommit(call, context: context) { try $0.forget(accountID: id) } }
+            catch {
+                // A lost Arrival capability must not become a successful
+                // metadata deletion with a credential-retained warning.
+                if call != nil { throw error }
+                warning = error.localizedDescription
+            }
         }
-        _ = try await profiles.removeMetadata(id: id)
-        let deleted = deleteFiles ? try await profiles.deleteManagedDirectory(profile) : false
+        _ = try await profiles.arrivalCommit(call, context: context) { owner in
+            if call != nil, try owner.find(id) != profile { throw CloudFailure.versionChanged }
+            return try owner.removeMetadata(id: id)
+        }
+        let deleted = deleteFiles ? try await profiles.arrivalCommit(call, context: context) { owner in
+            if call != nil, try owner.find(id) != nil { throw CloudFailure.versionChanged }
+            return try owner.deleteManagedDirectory(profile)
+        } : false
         let retained = BackendAccountProfileStatus.credentialsRetained(keptInApp: keptInApp, forgot: warning == nil, filesDeleted: deleted, isolation: isolation)
         return DeleteResult(removed: true, filesDeleted: deleted, credentialsRetained: retained, warning: warning)
     }
     /// A folded copy is removed only after its folder can be kept in a backup.
     /// A failed vault forget leaves the entry and folder in place.
     public func removeCopy(id: String) async throws -> (removed: Bool, backup: String?) {
+        // This transaction archives/removes a folder before awaiting several
+        // independent owners, then restores it on failure. It has no exact
+        // retained-original/receipt handoff for Arrival yet.
+        guard !BackendArrivalAccountCall.isArrival else { throw CloudFailure.unavailable }
         guard let profile = try await profiles.find(id), !profile.system else {
             throw BackendAccountFailure("This Mac's own account cannot be removed. Choose Remove copy beside the saved copy.")
         }
@@ -407,4 +435,54 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         reservations.removeAll(); sessions.removeAll(); boundReservations.removeAll(); sessionTitles.removeAll(); endedSessions.removeAll()
         return releases
     }
+}
+
+// These callbacks run on the retained writer actors themselves. The actors'
+// existing exclusive leases stay authoritative; this adds no parallel lock.
+extension BackendAccountProfileStore {
+  func arrivalCommit<T: Sendable>(_ call: BackendArrivalAccountCall?, context: NativeRPCContext?,
+    _ operation: @Sendable (isolated BackendAccountProfileStore) throws -> T) throws -> T {
+    guard let call else {
+      guard !BackendArrivalAccountCall.isArrival else { throw CloudFailure.unavailable }
+      return try operation(self)
+    }
+    guard let context else { throw CloudFailure.unavailable }
+    return try call.withCommit(context: context) { try operation(self) }
+  }
+}
+
+extension BackendAccountVault {
+  func arrivalCommit<T: Sendable>(_ call: BackendArrivalAccountCall?, context: NativeRPCContext?,
+    _ operation: @Sendable (isolated BackendAccountVault) throws -> T) throws -> T {
+    guard let call else {
+      guard !BackendArrivalAccountCall.isArrival else { throw CloudFailure.unavailable }
+      return try operation(self)
+    }
+    guard let context else { throw CloudFailure.unavailable }
+    return try call.withCommit(context: context) { try operation(self) }
+  }
+}
+
+extension BackendAccountCodexLease {
+  func arrivalCommit<T: Sendable>(_ call: BackendArrivalAccountCall?, context: NativeRPCContext?,
+    _ operation: @Sendable (isolated BackendAccountCodexLease) throws -> T) throws -> T {
+    guard let call else {
+      guard !BackendArrivalAccountCall.isArrival else { throw CloudFailure.unavailable }
+      return try operation(self)
+    }
+    guard let context else { throw CloudFailure.unavailable }
+    return try call.withCommit(context: context) { try operation(self) }
+  }
+}
+
+extension BackendAccountBroker {
+  func arrivalCommit<T: Sendable>(_ call: BackendArrivalAccountCall?, context: NativeRPCContext?,
+    _ operation: @Sendable (isolated BackendAccountBroker) throws -> T) throws -> T {
+    guard let call else {
+      guard !BackendArrivalAccountCall.isArrival else { throw CloudFailure.unavailable }
+      return try operation(self)
+    }
+    guard let context else { throw CloudFailure.unavailable }
+    return try call.withCommit(context: context) { try operation(self) }
+  }
 }

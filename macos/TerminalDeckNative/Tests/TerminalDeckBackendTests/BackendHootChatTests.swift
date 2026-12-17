@@ -79,6 +79,30 @@ final class BackendHootChatTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(urlReply["response"]["response"]["action"].string, "accept")
         XCTAssertFalse(urlReply["response"]["response"].has("content"), "Claude requires URL content to be omitted rather than null.")
     }
+    func testMacPictureAuthorityFollowsTheCurrentHootTurnOrigin() async throws {
+        let root = try scratch()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try BackendHootChatStore(file: root.appendingPathComponent("history.json"))
+        let script = "read first; read second"
+        let empty = NativeRPCValue.object([])
+        let key = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read], keyID: "connected-app")
+        let callers: [(BackendDeckCoreSecurityCaller, NativeRPCValue, Bool)] = [
+            (.local, empty, true),
+            (.init(kind: .remote, tiers: [.read], deviceID: "phone"), empty, false),
+            (key, empty, false),
+            (.local, BackendConnectedAgentDelivery.context(empty, caller: key), false)
+        ]
+        for (caller, context, permitted) in callers {
+            try await store.attach(.init(command: "/bin/sh", arguments: ["-c", script], cwd: root.path, environment: [:]))
+            _ = try await store.say("Take a picture", consentCaller: caller, messageContext: context)
+            let hasLocalTurn = await store.hasLocalToolTurn
+            XCTAssertEqual(hasLocalTurn, permitted)
+            await store.stop()
+            let idle = await store.hasLocalToolTurn
+            XCTAssertFalse(idle)
+        }
+    }
+
     func testConcurrentSendRejectedAndStopClearsPendingState() async throws {
         let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
         let store = try BackendHootChatStore(file: root.appendingPathComponent("history.json"))

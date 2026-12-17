@@ -47,6 +47,7 @@ public actor BackendHOSTAppAccountSignIn {
     public nonisolated let apiAccounts: BackendAPIAccountService
     private let configuration: BackendAccountConfiguration
     private let frontend: any BackendHOSTAppAccountFrontend
+    private let hostAuthority: BackendHOSTAccountControlAuthority?
     /// The titles of the open sessions running as an account.
     private let sessionsUsing: @Sendable (String) -> [String]
     private let drafts: BackendAppAccountSignInDrafts
@@ -65,22 +66,30 @@ public actor BackendHOSTAppAccountSignIn {
                 executor: any BackendAppSessionCommandExecuting = BackendAppSessionCommandExecutor(),
                 sessionsUsing: @escaping @Sendable (String) -> [String] = { _ in [""] },
                 authorizeMetadata: @escaping @Sendable (NativeRPCContext) throws -> Void,
-                authorizeMutation: @escaping @Sendable (NativeRPCContext) throws -> Void) {
+                authorizeMutation: @escaping @Sendable (NativeRPCContext) throws -> Void,
+                hostAuthority: BackendHOSTAccountControlAuthority? = nil) {
         self.configuration = configuration; self.frontend = frontend
+        self.hostAuthority = hostAuthority
         self.sessionsUsing = sessionsUsing
         apiAccounts = BackendAPIAccountService(configuration: configuration, access: .init(
             find: { try await frontend.find($0, context: $1) },
             list: { try await frontend.list(provider: nil, context: $0) },
             create: { name, provider, directory, context in
-                let value = try await frontend.invoke("profiles:create", args: [.string(name),
-                    .object([.init("provider", .string(provider)), .init("configDir", .string(directory))])], context: context)
+                let value = try await Self.accountCall(context: context, authority: hostAuthority) {
+                    try await frontend.invoke("profiles:create", args: [.string(name),
+                        .object([.init("provider", .string(provider)), .init("configDir", .string(directory))])], context: context)
+                }
                 return try JSONDecoder().decode(BackendAccountProfile.self, from: value.encodedJSON())
             }, rename: { id, name, context in
-                let value = try await frontend.invoke("profiles:rename", args: [.string(id), .string(name)], context: context)
+                let value = try await Self.accountCall(context: context, authority: hostAuthority) {
+                    try await frontend.invoke("profiles:rename", args: [.string(id), .string(name)], context: context)
+                }
                 return try JSONDecoder().decode(BackendAccountProfile.self, from: value.encodedJSON())
             }, remove: { id, context in
-                try await BackendAPIAccountDeletion.$insideCleanup.withValue(true) {
-                    try await frontend.invoke("profiles:delete", args: [.string(id), .object([.init("deleteFiles", .bool(false))])], context: context)
+                try await Self.accountCall(context: context, authority: hostAuthority) {
+                    try await BackendAPIAccountDeletion.$insideCleanup.withValue(true) {
+                        try await frontend.invoke("profiles:delete", args: [.string(id), .object([.init("deleteFiles", .bool(false))])], context: context)
+                    }
                 }
             }),
             authorizeMutation: authorizeMutation, inUse: { BackendAccountUse(sessions: sessionsUsing($0)) })
@@ -88,8 +97,34 @@ public actor BackendHOSTAppAccountSignIn {
         service = BackendAppAccountSignInService(dependencies: BackendHOSTAppAccountSignInDependencies(configuration: configuration, reader: frontend, providers: providers, drafts: drafts),
             executor: executor, clock: BackendAppSessionSystemClock(), authorizeMetadata: authorizeMetadata, authorizeMutation: authorizeMutation)
     }
+    /// Only the already authenticated host authority supplies the final
+    /// capability. A legacy/test frontend without that owner stays ordinary;
+    /// it cannot opt an Arrival mutation into local pre/post fencing.
+    static func accountCall<T: Sendable>(context: NativeRPCContext,
+      authority: BackendHOSTAccountControlAuthority?,
+      operation: @Sendable () async throws -> T) async throws -> T {
+        guard BackendArrivalAccountCall.isArrival else { return try await operation() }
+        guard let authority else { throw CloudFailure.unavailable }
+        if let call = BackendArrivalAccountCall.current {
+            try call.require(context)
+            return try await call.bindingHost(authority).call(operation)
+        }
+        let call = BackendArrivalAccountCall(context: context, hostAuthority: authority)
+        return try await call.call(operation)
+    }
     public func invoke(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext, olderHost: Bool) async throws -> NativeRPCValue? {
-        if BackendAPIAccountService.channels.contains(channel) { return try await apiAccounts.invoke(channel, args: args, context: context) }
+        if BackendAPIAccountService.channels.contains(channel) {
+            return try await Self.accountCall(context: context, authority: hostAuthority) {
+                try await self.apiAccounts.invoke(channel, args: args, context: context)
+            }
+        }
+        if BackendArrivalAccountCall.isArrival,
+           ["profiles:add-signin", "profiles:signin-discard", "profiles:remove-copy"].contains(channel) {
+            // These paths create/remove folders and metadata across separate
+            // owners without a synchronous final callback. Provider sign-in
+            // and cancellation retain their original service/lifecycle owner.
+            throw CloudFailure.unavailable
+        }
         let starts = channel == "profiles:add-signin" || channel == "profiles:signin-start"
         if starts {
             guard !closing else { throw BackendAccountFailure("The sign-in is closing with the app. Quit and reopen Terminal Deck to start another sign-in.") }

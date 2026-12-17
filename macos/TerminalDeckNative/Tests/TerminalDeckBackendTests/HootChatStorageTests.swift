@@ -52,8 +52,8 @@ final class HootChatStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertNotEqual(code, 0, "The app stopped the CLI whose output nobody read")
     }
 
-    // #84: past the size limit the oldest parts go; the write never fails and the file stays readable.
-    func testOverTheSizeLimitTheOldestPartsGoInsteadOfFailingEveryWrite() async throws {
+    // D21: raw conversation history is retained whole, regardless of its size.
+    func testOverTheFormerSizeLimitAllPartsStay() async throws {
         let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("chat.json")
         let store = try BackendHootChatStore(file: file)
@@ -62,15 +62,15 @@ final class HootChatStorageTests: XCTestCase, @unchecked Sendable {
         }
         try await store.seedTerminalHistory(pieces, conversation: nil)
         let size = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int)
-        XCTAssertLessThanOrEqual(size, BackendHootChatStore.historyByteLimit)
+        XCTAssertGreaterThan(size, BackendHootChatStore.historyByteLimit)
         let saved = try BackendHootChatStore.readHistory(file: file, provider: .claude)
         let texts = saved.events.compactMap { $0.record.value["text"].string }
         XCTAssertTrue(texts.contains { $0.hasPrefix("23:") }, "The newest words stay")
-        XCTAssertFalse(texts.contains { $0.hasPrefix("0:") }, "The oldest words went")
+        XCTAssertTrue(texts.contains { $0.hasPrefix("0:") }, "D21 keeps the oldest words too")
         XCTAssertTrue(texts.allSatisfy { $0.count == 0 || $0.count > 900_000 }, "Kept words are kept whole")
     }
-    // #84: one part bigger than the whole limit keeps its start and says it was cut.
-    func testOnePartBiggerThanTheLimitKeepsItsStart() async throws {
+    // D21: a large raw message keeps its exact original text.
+    func testOnePartBiggerThanTheFormerLimitStaysWhole() async throws {
         let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("chat.json")
         let store = try BackendHootChatStore(file: file)
@@ -79,8 +79,7 @@ final class HootChatStorageTests: XCTestCase, @unchecked Sendable {
                                              DeckMemoryFlowPiece(role: .assistant, text: huge, at: nil, key: "1")], conversation: nil)
         let saved = try BackendHootChatStore.readHistory(file: file, provider: .claude)
         let kept = try XCTUnwrap(saved.events.compactMap { $0.record.value["text"].string }.first { $0.hasPrefix("start-") })
-        XCTAssertLessThan(kept.count, 70_000)
-        XCTAssertTrue(kept.hasSuffix("KB too large to keep)"))
+        XCTAssertEqual(kept, huge)
     }
 
     // #181: streamed words are written in batches, and still reach the file without waiting for the turn to end.
@@ -106,16 +105,17 @@ final class HootChatStorageTests: XCTestCase, @unchecked Sendable {
         await store.stop()
     }
 
-    // #186: each New chat keeps a copy of the old one, but only the newest few copies stay.
-    func testOnlyTheNewestChatCopiesStay() async throws {
+    // D21: each New chat keeps the old conversation; no archive ages out.
+    func testAllChatCopiesStay() async throws {
         let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
         let store = try BackendHootChatStore(file: root.appendingPathComponent("chat.json"))
+        try await store.seedTerminalHistory([.init(role: .user, text: "First retained conversation", at: nil, key: "first")], conversation: nil)
         var newest = ""
         for _ in 0..<(BackendHootChatStore.keptArchives + 3) {
             newest = try await store.newConversation()["archivedPath"].string ?? ""
         }
         let archives = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix("chat-archive-") && $0.hasSuffix(".json") }
-        XCTAssertEqual(archives.count, BackendHootChatStore.keptArchives)
+        XCTAssertEqual(archives.count, BackendHootChatStore.keptArchives + 3)
         XCTAssertTrue(FileManager.default.fileExists(atPath: newest), "The copy just made stays")
     }
 }

@@ -17,6 +17,7 @@ public struct BackendRemoteServerMessage: Equatable, Sendable {
         case controlsReading = "controls.reading", controlsApplied = "controls.applied", usageReading = "usage.reading", accountState = "account.state", accountSwitched = "account.switched"
         case loginState = "logins.state", loginSignedIn = "logins.signedin", loginSignedOut = "logins.signedout", settingsState = "settings.state", settingsApplied = "settings.applied", settingsChanged = "settings.changed"
         case githubState = "github.state", githubChanged = "github.changed", hostState = "host.state", sessionSent = "session.sent"
+        case cloudSessionContinued = "cloud.session.continued"
         case deviceRows = "devices.rows", deviceRevoked = "devices.revoked", devicesChanged = "devices.changed"
         case deviceAccess = "device.access", hootEvents = "hoot.events", chatsEvents = "chats.events", chatsOptions = "chats.options", chatsChoices = "chats.choices"
         case chatsApp = "chats.app", chatsAppResult = "chats.app.result"
@@ -68,6 +69,7 @@ public struct BackendRemoteServerMessage: Equatable, Sendable {
             .loginState: "rid:s accounts:a", .loginSignedIn: "rid:s ok:b message:s session:s?", .loginSignedOut: "rid:s ok:b message:s session:s?",
             .settingsState: "rid:s settings:a", .settingsApplied: "rid:s ok:b message:s setting:o", .settingsChanged: "settings:a",
             .githubState: "rid:s github:o", .githubChanged: "github:o", .hostState: "rid:s host:o", .sessionSent: "rid:s id:s ok:b message:s",
+            .cloudSessionContinued: "rid:s id:s",
             .deviceRows: "rid:s devices:a", .deviceRevoked: "rid:s ok:b message:s devices:a", .devicesChanged: "devices:a",
             .deviceAccess: "level:s?", .hootEvents: "conversationId:s reset:b events:a",
             .chatsEvents: "id:s conversationId:s reset:b busy:b events:a",

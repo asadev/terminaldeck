@@ -44,7 +44,18 @@ public final class DeckMemorySessionCenter: @unchecked Sendable {
         var taskID: String?
         var taskProject: String?
         var projectId: String?
+        /// 13 Dec (lead memory, G1): a compaction is under way. Set at pre-compact, cleared at the next session-start. While it
+        /// is set, every rebuild of start.md is the compaction's own (its frame and its last messages), so a memory change in
+        /// between (the snapshot topic, a helper note) no longer replaces it before the chat reads it.
+        var compacting: Compacting?
     }
+    struct Compacting: Codable, Equatable {
+        struct Message: Codable, Equatable { var role: String; var text: String }
+        var at: Double
+        var messages: [Message]
+    }
+    /// A compaction that never reached its session-start (cancelled, the CLI stopped) stops counting after this long.
+    static let compactingHold: Double = 15 * 60 * 1000
     private struct Event: Decodable {
         struct Input: Decodable { let session_id: String?; let transcript_path: String?; let source: String?; let prompt: String?; let trigger: String?; let last_assistant_message: String? }
         let event: String, session: String, name: String, at: Double
@@ -158,7 +169,7 @@ public final class DeckMemorySessionCenter: @unchecked Sendable {
             let owner = await seated(await owners.owner(input, session: session), session: session, taskID: entry.taskID)
             guard owner != entry.owner else { continue }
             _ = update(session.id) { $0.owner = owner }
-            await rebuild(session, owner: owner, reason: "start", lastMessages: [])
+            await rebuildDesk(session, owner: owner)
             if owner.hasDesk, session.provider == "claude" {
                 current.report("\(session.title) now has a memory card (\(owner.kind.rawValue)); it is laid down at its next clean desk.")
             }
@@ -207,7 +218,7 @@ public final class DeckMemorySessionCenter: @unchecked Sendable {
             // 28 Oct (CPU): the board changes with every session's status (several times a turn); each change rewrote
             // every desk's prompt lines with a board query. They are written 2 s after the first change of a spell.
             if change.area == .board { scheduleBoardLines(session.id) }
-            else { await rebuild(session, owner: entry.owner, reason: "start", lastMessages: []) }
+            else { await rebuildDesk(session, owner: entry.owner) }
         }
     }
     /// Notes a desk whose prompt lines are behind the board; the first note of a quiet spell books one flush.
@@ -305,6 +316,14 @@ public final class DeckMemorySessionCenter: @unchecked Sendable {
         put(start, "start.md", session.id)
         await writePromptLines(session, owner: owner, services: services)
     }
+    /// start.md after a memory change: the compaction's own while one is under way (G1, 13 Dec), else the plain start.
+    private func rebuildDesk(_ session: BackendSessionMeta, owner: DeckMemorySessionOwner) async {
+        if let pending = load(session.id)?.compacting, Self.now() - pending.at < Self.compactingHold {
+            await rebuild(session, owner: owner, reason: "compact", lastMessages: pending.messages.map { ($0.role, $0.text) })
+        } else {
+            await rebuild(session, owner: owner, reason: "start", lastMessages: [])
+        }
+    }
 
     // MARK: Hook events
     private func handle(_ file: URL) async {
@@ -340,7 +359,8 @@ public final class DeckMemorySessionCenter: @unchecked Sendable {
         switch event.event {
         case "session-start":
             // start.md was just printed. (After a compaction, or a clear the person typed himself, it is the fresh one.)
-            break
+            // The compaction, if one was under way, has now been handed over: later changes lay down the plain start again.
+            if entry.compacting != nil { _ = update(session.id) { $0.compacting = nil } }
         case "prompt":
             entry = update(session.id) {
                 $0.lastPrompt = event.input?.prompt.map { String($0.prefix(20_000)) }; $0.working = true
@@ -355,8 +375,11 @@ public final class DeckMemorySessionCenter: @unchecked Sendable {
         case "pre-compact":
             // Safety net: topics saved and a fresh start.md on disk BEFORE the CLI compacts; then let it go.
             if entry.owner.hasDesk {
+                // G1 (13 Dec): marked BEFORE the topic is saved, because saving it is itself a memory change that rebuilds start.md.
+                let last = Self.lastMessages(entry.transcriptPath)
+                entry = update(session.id) { $0.compacting = .init(at: Self.now(), messages: last.map { .init(role: $0.role, text: $0.text) }) }
                 await current.saveTopics(entry.owner, session)
-                await rebuild(session, owner: entry.owner, reason: "compact", lastMessages: Self.lastMessages(entry.transcriptPath))
+                await rebuild(session, owner: entry.owner, reason: "compact", lastMessages: last)
             }
             put("", "ack-" + event.name, session.id)
         default: break

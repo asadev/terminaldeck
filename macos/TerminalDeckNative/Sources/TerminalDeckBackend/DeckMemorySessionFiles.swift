@@ -169,15 +169,33 @@ public enum DeckMemorySessionFiles {
                 return a.updatedAt > b.updatedAt
             }
         }
-        var rows: [DeckMemoryBoardRow] = []
-        if template?.has(.board) ?? true, let db = try? DeckMemoryDatabase(path: root.appendingPathComponent("memory.db").path, readOnly: true) {
+        var rows: [DeckMemoryBoardRow] = [], said: [DeckMemoryNote] = []
+        let wantsBoard = template?.has(.board) ?? true, wantsNotes = template?.has(.notes) ?? true
+        if wantsBoard || wantsNotes, let db = try? DeckMemoryDatabase(path: root.appendingPathComponent("memory.db").path, readOnly: true) {
             defer { db.close() }
-            let scope = DeckMemoryStore.scopeClause(owner)
-            let filter = scope.map { " AND " + $0.sql } ?? ""
-            rows = ((try? db.rows("SELECT \(DeckMemoryStore.boardColumns) FROM board WHERE archived IS NULL" + filter + " ORDER BY updated DESC, id LIMIT ?",
-                                 (scope?.args ?? []) + [.int(Int64(DeckMemoryBrief.boardRowsInOpening))])) ?? []).map { DeckMemoryStore.boardRow($0, now: Date()) }
+            if wantsBoard {
+                let scope = DeckMemoryStore.scopeClause(owner)
+                let filter = scope.map { " AND " + $0.sql } ?? ""
+                rows = ((try? db.rows("SELECT \(DeckMemoryStore.boardColumns) FROM board WHERE archived IS NULL" + filter + " ORDER BY updated DESC, id LIMIT ?",
+                                     (scope?.args ?? []) + [.int(Int64(DeckMemoryBrief.boardRowsInOpening))])) ?? []).map { DeckMemoryStore.boardRow($0, now: Date()) }
+            }
+            // 13 Dec (G2): the person's own corrections and rules, the same ones the store hands over.
+            if wantsNotes {
+                let found = (try? db.rows("SELECT id, path, title, type, valid_from, date FROM notes WHERE owner = ? AND archived IS NULL AND missing = 0"
+                    + " AND author = 'person' AND type IN ('correction', 'preference') ORDER BY COALESCE(valid_from, date) DESC, id DESC LIMIT ?",
+                    [.text(owner.key), .int(Int64(DeckMemoryBrief.personNotesInOpening))])) ?? []
+                for row in found {
+                    guard let text = DeckMemoryFiles.read(root.appendingPathComponent(row.text(1))) else { continue }
+                    let file = DeckMemoryFile(text: text), parts = file.headingAndRest
+                    let date = row.date(5) ?? Date()
+                    said.append(.init(id: row.text(0), title: row.text(2), body: parts.title == nil ? file.body.trimmingCharacters(in: .whitespacesAndNewlines) : parts.rest,
+                                      type: .init(rawValue: row.text(3)), labels: .init(owner: owner, date: date, type: row.text(3)), path: row.text(1),
+                                      updatedAt: date, validFrom: row.date(4) ?? date, author: .person))
+                }
+            }
         }
-        return DeckMemoryBrief.opening(card: card, template: template, projectCard: project, topics: topics, rows: rows, root: root, owner: owner, limit: limit)
+        return DeckMemoryBrief.opening(card: card, template: template, projectCard: project, topics: topics, rows: rows, said: said, job: job,
+                                       root: root, owner: owner, limit: limit)
     }
     static let reportForm = "## Report form (use it when you report back to your lead or Hoot)\ndone or not · the result in three lines · proof · what you need. Long output stays in this session."
 

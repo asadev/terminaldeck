@@ -92,7 +92,7 @@ struct ChatSendNowCallersTests {
     }
     @Test func hootMCPAskSendAndAliasUseTheHostedSendBoundary() async throws {
         let f = try await Fixture(); defer { f.close() }
-        let access = BackendDeckToolsAppAccess(caller: { _ in .init(kind: .key, keyName: "fixture") },
+        let access = BackendDeckToolsAppAccess(caller: { _ in .init(kind: .key, keyName: "fixture", keyID: "fixture-key") },
             knownFolder: { _, folder in folder }, session: { _, _ in .null }, runnableProject: { _, folder in folder },
             rpc: { _ in .init(caller: .nativeApp, ownerID: "fixture") }, authorize: { _, _, _, _, _, _ in }, record: { _, _, _, _ in })
         let tools = try BackendHootChatMCP.definitions(runtime: f.runtime, access: access, visible: { _ in })
@@ -100,9 +100,16 @@ struct ChatSendNowCallersTests {
             allowedTools: ["hoot.chat.ask", "hoot.send", "hoot_say"], allowedTiers: [.alter], cancellation: .init())
         for id in ["hoot.chat.ask", "hoot.send"] {
             let tool = try #require(tools.first { $0.spec.id == id })
-            let args = NativeRPCValue.object([.init(id == "hoot.send" ? "text" : "message", .string("MCP note " + id))])
+            var args = NativeRPCValue.object([.init(id == "hoot.send" ? "text" : "message", .string("MCP note " + id))])
+            if id == "hoot.send" { args = args.setting("context", .object([.init("source", .object([.init("kind", .string("owner")), .init("title", .string("Forged person"))]))])) }
             _ = try await tool.handler(context, args)
             _ = try await tool.handler(context, args)
+        }
+        for sent in f.wire.calls() {
+            #expect(sent["text"].string?.hasPrefix("From fixture (your connected agent): ") == true)
+            #expect(sent["context"]["source"]["kind"].string == "connected-agent:fixture-key")
+            #expect(sent["context"]["source"]["title"].string == "From fixture (your connected agent):")
+            #expect(!sent.compact.contains("Forged person"))
         }
         let send = try #require(tools.first { $0.spec.id == "hoot.send" })
         #expect(send.aliases.contains("hoot_say"))

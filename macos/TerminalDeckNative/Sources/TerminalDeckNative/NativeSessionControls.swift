@@ -21,7 +21,8 @@ final class NativeSessionControlsState {
     private(set) var connectorsLoaded = false
 
     @ObservationIgnored weak var session: NativeTerminalSession?
-    @ObservationIgnored private var settle: Task<Void, Never>?
+    @ObservationIgnored private var isReading = false
+    @ObservationIgnored private var readAgain = false
     @ObservationIgnored private var noticeTimer: Task<Void, Never>?
     @ObservationIgnored private var seenAgent = false
     @ObservationIgnored private var mcpSubscription: EngineSubscription?
@@ -37,13 +38,28 @@ final class NativeSessionControlsState {
 
     func options(_ control: String) -> [TerminalControlOption] {
         guard control == "model" else { return TerminalControlCatalog.options(control) }
-        let current = BackendSharedModelCatalog.fallbackModels.map {
-            TerminalControlOption(id: $0.alias, label: $0.model, hint: $0.recommended ? "your account’s default" : nil)
+        return Self.modelOptions(provider: provider ?? "claude", reading: reading("model"), extras: readings?.modelOptions ?? [])
+    }
+
+    static func modelOptions(provider: String, reading running: TerminalControlReading?, extras: [TerminalControlOption]) -> [TerminalControlOption] {
+        let id = running?.value
+        let rows = NativeLandingModels.builtIn(provider, default: id, extras: extras.map { ($0.id, $0.label) })
+        let runningName = running?.label.map(TerminalControlCatalog.shortModelLabel)
+        var options = rows.map { TerminalControlOption(id: $0.0, label: TerminalControlCatalog.shortModelLabel($0.1)) }
+            .filter { $0.label != runningName }
+        if let id, let label = running?.label {
+            options.insert(TerminalControlOption(id: id, label: TerminalControlCatalog.shortModelLabel(label)), at: 0)
         }
-        let previous = BackendSharedModelCatalog.previousModels.enumerated().map { index, row in
-            TerminalControlOption(id: row.alias, label: row.model, group: index == 0 ? "Earlier models" : nil)
-        }
-        return TerminalControlCatalog.options(control, models: current + previous)
+        return options
+    }
+
+    /// Context is another existing session reading, including providers without Claude's controls.
+    func reading(_ control: String) -> TerminalControlReading? {
+        let read = readings?.reading(control)
+        let own = control == "model" && ["settings", "env"].contains(read?.source ?? "") ? nil : read
+        guard control == "model", own?.source != "screen",
+              let context = session?.usageState.context, context.rivals == 0, let id = context.model else { return own }
+        return TerminalControlReading(value: id, label: context.modelLabel.flatMap { $0 == id ? nil : $0 } ?? NativeLandingModels.name(id), source: "transcript")
     }
 
     // The facts the cluster is drawn from.
@@ -62,21 +78,32 @@ final class NativeSessionControlsState {
 
     // MARK: Reading
 
-    /// Read again once output has been quiet for a moment (`SETTLE_MS`).
-    func outputArrived() {
-        settle?.cancel()
-        settle = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
-            self?.read()
-        }
+    /// Coalesce output events without waiting for quiet (a streaming turn may never go quiet).
+    /// PERF (15 Dec): at most one read a second while output keeps coming. Every output batch used to start the next
+    /// read the moment the last one ended, so a printing session kept the engine reading its controls back to back
+    /// (about a core per visible session in the 0.23.6.15 CPU snapshot). The first output after a quiet spell still
+    /// reads at once and the last output is always read; picks, opening the session and refresh read at once as before.
+    func outputArrived() { outputPacer.request() }
+    @ObservationIgnored private lazy var outputPacer = AGTRefreshPacer(spacing: Self.outputReadSpacing) { [weak self] in
+        guard let self else { return }
+        self.read()
+        await self.readTask?.value
     }
+    @ObservationIgnored private var readTask: Task<Void, Never>?
+    nonisolated static let outputReadSpacing: Duration = .seconds(1)
 
     func read() {
-        guard !exited, let call = call(read: true) else { return }
-        Task { [weak self] in
+        guard !exited else { return }
+        if isReading { readAgain = true; return }
+        guard let call = call(read: true) else { return }
+        isReading = true
+        readTask = Task { [weak self] in
             let answer = try? await EngineBridge.shared.invoke(call.0, call.1)
             guard let self else { return }
+            self.isReading = false
+            defer {
+                if self.readAgain { self.readAgain = false; self.read() }
+            }
             if let parsed = TerminalControls.decode(answer) {
                 // PERF: an unchanged reading is not written back — every write redraws the session bar.
                 if parsed != self.readings { self.readings = parsed }
@@ -99,6 +126,7 @@ final class NativeSessionControlsState {
     // MARK: Changing
 
     func pick(_ control: String, _ value: String) {
+        if control == "model", value == reading(control)?.value { return }
         guard busy == nil, let call = call(read: false, control: control, value: value) else { return }
         busy = control
         notice = nil
@@ -217,7 +245,8 @@ final class NativeSessionControlsState {
 
     /// Exited, or the ended sessions' readings go: the screen they were read from is a photograph.
     func sessionEnded() {
-        settle?.cancel()
+        outputPacer.cancel()
+        readAgain = false
         readings = nil
     }
 }
@@ -228,7 +257,7 @@ final class NativeSessionControlsState {
 /// first, then a pill per control — or, when the bar is too narrow, one pill with
 /// both values that opens a panel of every control. Absent for a bare shell.
 /// Review of 18 Nov: small solid pills (item 17), no Connectors drop-down here (item 21), a value that is not known
-/// yet shows the control's own name, never "Unknown" (item 20's look), and every list is the app's own menu.
+/// yet leaves the model absent (12 Dec, R5); every list is the app's own menu.
 struct NativeSessionControls: View {
     let session: NativeTerminalSession
 
@@ -245,7 +274,7 @@ struct NativeSessionControls: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 6) {
                         usage(tight: false)
-                        ForEach(TerminalControlCatalog.rowControls, id: \.self) { control in
+                        ForEach(TerminalControlCatalog.rowControls.filter { $0 != "model" || state.reading($0)?.label != nil }, id: \.self) { control in
                             ControlChip(state: state, control: control, blocked: blocked(control),
                                         nestedFast: control == "model" ? blocked("fast") : nil)
                         }
@@ -369,7 +398,7 @@ private struct ControlChip: View {
     @State private var open = false
 
     var body: some View {
-        let reading = state.readings?.reading(control)
+        let reading = state.reading(control)
         let busy = state.busy == control
         let known = reading?.label != nil
         let name = TerminalControlCatalog.name(control)
@@ -400,10 +429,10 @@ private struct OptionRows: View {
     let disabled: Bool
 
     var body: some View {
-        let reading = state.readings?.reading(control)
+        let reading = state.reading(control)
         ForEach(state.options(control)) { option in
             if let group = option.group { DeckMenuSection(group) }
-            DeckMenuRow(option.label, detail: option.hint, checked: TerminalControlCatalog.isCurrent(reading, option),
+            DeckMenuRow(option.label, detail: nil, checked: TerminalControlCatalog.isCurrent(reading, option),
                         enabled: !(disabled || state.busy != nil)) {
                 state.pick(control, option.id)
             }
@@ -428,7 +457,7 @@ private struct FastSwitchRow: View {
             DeckMenuSection("Fast mode")
             DeckMenuNote(blocked)
         } else if read {
-            DeckMenuToggleRow(title: "Fast mode", detail: busy ? "Working…" : "off if you switch model",
+            DeckMenuToggleRow(title: "Fast mode", detail: busy ? "Working…" : nil,
                               isOn: Binding(get: { isOn }, set: { state.pick("fast", $0 ? "on" : "off") }),
                               enabled: state.busy == nil)
                 .help("Fast mode: \(busy ? "Working…" : TerminalControlCatalog.value(reading, control: "fast")) — \(TerminalControlCatalog.sourceNote(reading?.source)) · \(TerminalControlCatalog.reach("fast") ?? "")")
@@ -449,11 +478,11 @@ private struct SummaryChip: View {
     @State private var open = false
 
     var body: some View {
-        let model = state.readings?.model
+        let model = state.reading("model")
         let effort = state.readings?.effort
         let modelValue = TerminalControlCatalog.value(model, control: "model")
         let effortValue = TerminalControlCatalog.value(effort, control: "effort")
-        let modelShown = model?.label == nil ? TerminalControlCatalog.name("model") : TerminalControlCatalog.shortModelLabel(modelValue)
+        let modelShown = model?.label == nil ? "" : TerminalControlCatalog.shortModelLabel(modelValue)
         let effortShown = effort?.label == nil ? TerminalControlCatalog.name("effort") : effortValue
         let label = model?.label == nil && effort?.label == nil ? "Model and effort: not read from this session yet"
             : TerminalControlCatalog.summaryLabel(model: modelShown, effort: effortShown, withConnectors: false)
@@ -462,8 +491,10 @@ private struct SummaryChip: View {
                 if glyph {
                     Image(systemName: "slider.horizontal.3").font(.system(size: 11, weight: .medium))
                 } else {
-                    Text(modelShown).foregroundStyle(model?.label == nil ? .secondary : .primary)
-                    Text("·").foregroundStyle(.secondary)
+                    if !modelShown.isEmpty {
+                        Text(modelShown).foregroundStyle(.primary)
+                        Text("·").foregroundStyle(.secondary)
+                    }
                     Text(effortShown).foregroundStyle(effort?.label == nil ? .secondary : .primary)
                 }
                 Image(systemName: "chevron.down").font(.system(size: 7, weight: .semibold)).foregroundStyle(.secondary)
@@ -487,7 +518,7 @@ private struct ControlSection: View {
     let blocked: String?
 
     var body: some View {
-        let reading = state.readings?.reading(control)
+        let reading = state.reading(control)
         let name = TerminalControlCatalog.name(control)
         let toggle = state.options(control).count == 2
         if toggle, reading?.value == "on" || reading?.value == "off", blocked == nil {

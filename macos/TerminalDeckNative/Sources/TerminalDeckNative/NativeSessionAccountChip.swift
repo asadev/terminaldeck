@@ -99,7 +99,6 @@ struct NativeLocalAccountChip: View {
             }
         }
         .task(id: session.sessionId) { await start() }
-        .task(id: EngineBridge.shared.isReady) { await NativeChatAccountNames.shared.start() }
         // 12 Oct: the chip's switch is the app's own (NativeAccountSwitch.swift), its dialog shown here.
         .modifier(NativeAccountChipSwitchSheet(sessionId: session.sessionId))
         .onChange(of: agentRunning) { Task { await readSessionAccount(); await loadAccounts() } }
@@ -107,7 +106,7 @@ struct NativeLocalAccountChip: View {
             if usesDefaultClaude, state == .signedIn || state == .signedOut { Task { await loadAccounts() } }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await loadAccounts() }
+            Task { await loadAccounts(); lists.load() }
         }
         // A switch made in place changes the account under the same session: read it again.
         .onChange(of: switchNote?.state) { _, state in
@@ -148,22 +147,20 @@ struct NativeLocalAccountChip: View {
     private var accountChip: some View {
         let known: (id: String, name: String, provider: String?)? = {
             guard case .known(let provider, let dir, let profileId, let profileName, let email) = established else { return nil }
-            return (profileId ?? dir, email ?? profileName ?? dir, provider)
+            return (profileId ?? dir, email ?? profileName ?? "Account", provider)
         }()
         let withheld: String? = { if case .withheld(let why) = established { return why }; return nil }()
         let recorded: (id: String, name: String, provider: String?)? =
-            info?.profileId.map { ($0, info?.profileName ?? $0, info?.provider) }
+            info?.profileId.map { ($0, info?.profileName ?? "Account", info?.provider) }
         let named = known ?? recorded
         let currentId = named?.id
-        let rows = AccountChipRules.oneRowPerLogin(snapshot.accounts, signIn: signIn, prefer: currentId)
+        let rows = snapshot.accounts
         let listed = currentId.flatMap { id in rows.first { $0.id == id } }
         let current = currentId.map { (id: $0, name: listed?.name ?? named?.name ?? $0, system: listed?.system as Bool?) }
         let identityId: String? = { if case .known(_, _, nil, _, _) = established { return nil }; return currentId }()
         let knownEmail: String? = { if case .known(_, _, _, _, let email) = established { return email }; return nil }()
         let identity = AccountChipRules.chipIdentity(knownEmail: knownEmail, current: current,
             live: currentId.flatMap { signIn[$0] }?.state == .signedOut ? currentId.flatMap { signIn[$0] } : identityId.flatMap { signIn[$0] })
-        let chosen = current.flatMap { ($0.system ?? CodingAIAccountLabels.isSystemAccountId($0.id)) ? nil : $0.name }
-        let chosenName = chosen == identity.label ? nil : chosen
         let names = named != nil
         let unnamed: (label: String, detail: String?) = withheld.map { ("Account not known", $0) }
             ?? (established == nil ? ("Checking…", "Reading which account the agent in this session is running as.") : ("No login", nil))
@@ -171,15 +168,20 @@ struct NativeLocalAccountChip: View {
         let sessionAgent = info?.provider == "shell" ? nil : (named?.provider ?? info?.provider)
         let switching = sessionAgent != nil
         let blocked = NewSessionProviders.isolationNotice(defaultProvider, apiAccountAvailable: rows.contains(where: \.isAPIKey))
-        // R9 (6 Nov): the account's chosen name, else the first part of its address, else which install; never "Default".
-        let sessionSignIn: CodingAISignIn? = knownEmail.map { CodingAISignIn(state: .signedIn, account: $0) } ?? currentId.flatMap { signIn[$0] }
-        let chipName = NativeChatAccountNames.shared.label(currentId, fallback: listed?.name ?? named?.name ?? identity.label,
-                                                           provider: mark, signIn: sessionSignIn)
+        let groups = SessionAccountMenu.groups(lists.menuGroups, sessionAgent: sessionAgent)
+        let selected = SessionAccountMenu.selected(in: groups, id: currentId)
+        let live = currentId.flatMap { signIn[$0] }
+        let sessionSignIn = live?.state == .signedIn || live?.state == .signedOut
+            ? live : knownEmail.map { CodingAISignIn(state: .signedIn, account: $0) } ?? live
+        let fallback = listed ?? CodingAIAccount(id: currentId ?? "", name: named?.name ?? identity.label,
+                                                  provider: mark, system: currentId.map(CodingAIAccountLabels.isSystemAccountId) == true)
+        let chipName = selected?.name ?? AccountChipRules.loginName(fallback, sessionSignIn)
+        let attention = selected?.stateWords ?? (selected == nil && live?.state == .signedOut ? "Needs sign-in" : nil)
         return Button {
             open.toggle()
         } label: {
             AccountChipLabel {
-                NativeCodingAIDot(token: names ? listed?.color : nil)
+                SessionAccountAttention(words: attention)
                 NativeCodingAIProviderMark(provider: mark, size: 13)
                 Text(names ? chipName : unnamed.label)
                     .help(knownEmail ?? identity.detail ?? "")
@@ -188,14 +190,16 @@ struct NativeLocalAccountChip: View {
                                      : names && identity.verified ? Color.primary : Color.secondary)
                     .animation(.easeOut(duration: 1.6), value: switchNote?.lightsTheName == true)
                 if let armed {
-                    Text("→ \(armed.accountName)").foregroundStyle(Color.accentColor).help(armed.help)
+                    let target = SessionAccountMenu.selected(in: groups, id: armed.profileId)?.name ?? armed.accountName
+                    Text("→ \(target)").foregroundStyle(Color.accentColor)
+                        .help("Switching to \(target) when you send your next message.")
                 } else if let armedUnreadable {
                     Text("→ ?").foregroundStyle(.secondary).help(armedUnreadable)
                 }
             }
         }
         .buttonStyle(.plain)
-        .help(names ? AccountChipRules.chipHelp(switching: switching, named: true, chosenName: chosenName, identityDetail: identity.detail,
+        .help(names ? AccountChipRules.chipHelp(switching: switching, named: true, chosenName: nil, identityDetail: identity.detail,
                                                 switchedInPlace: info?.switchedInPlace == true)
                     : (unnamed.detail ?? ""))
         .deckMenu(isPresented: $open) {
@@ -205,7 +209,6 @@ struct NativeLocalAccountChip: View {
             // as, an orange dot only where one needs him; then Add account. Picking one still switches this session (or,
             // from a shell, opens a new session). 18 Nov: drawn in the app's own menu (DeckMenu), never an address.
             let shownCurrent = names ? currentId : nil
-            let groups = SessionAccountMenu.groups(lists.menuGroups, sessionAgent: sessionAgent)
             let chosenAI = groups.first { $0.accounts.contains { $0.id == shownCurrent } }?.provider ?? sessionAgent ?? "claude"
             VStack(alignment: .leading, spacing: 0) {
                 if info?.provider == "shell" { DeckMenuNote(Self.shellAccountHelp) }
@@ -216,7 +219,7 @@ struct NativeLocalAccountChip: View {
                                            guard let accountId, let account = groups.first(where: { $0.provider == provider })?
                                                .accounts.first(where: { $0.id == accountId }) else { return }
                                            choose(account, currentId: shownCurrent, switching: switching, blocked: blocked,
-                                                  from: names ? identity.label : unnamed.label)
+                                                  from: names ? chipName : unnamed.label)
                                        },
                                        addAccount: { NativeAccountSwitcher.addAccount(provider: sessionAgent) })
             }
@@ -331,24 +334,24 @@ struct NativeMachineAccountChip: View {
     }
 
     private var chip: some View {
-        let identity = AccountChipRules.identity(current.map { ($0.id, $0.name, $0.system) }, current?.signInOrNotReported)
-        let named = current != nil && (identity.verified || identity.label == current?.name)
+        let groups = SessionAccountMenu.machineGroups(accounts)
+        let selected = SessionAccountMenu.selected(in: groups, id: current?.id)
+        let label = selected?.name ?? current.map { $0.displayName ?? AccountChipRules.loginName($0.asAccount, $0.signIn) } ?? "No login"
         return Button {
             if !open { Task { await read() } }
             open.toggle()
         } label: {
             AccountChipLabel {
-                NativeCodingAIDot(token: current?.color)
+                SessionAccountAttention(words: selected?.stateWords)
                 NativeCodingAIProviderMark(provider: current?.provider, size: 13)
-                Text(current == nil ? "No login" : identity.label)
+                Text(label)
             }
         }
         .buttonStyle(.plain)
-        .help(current == nil ? "" : named ? "Account: \(identity.label)." : "\(identity.label).")
+        .help(label)
         .deckMenu(isPresented: $open) {
             // 15 Nov (DESIGN-FIXES H-5): names only; no Add account (that machine's accounts are added on that
             // machine). Another AI's login, or a pick while one is running, does nothing. 18 Nov: the app's own menu.
-            let groups = SessionAccountMenu.machineGroups(accounts)
             SessionAccountDeckMenu(groups: groups, chosenProvider: current?.provider ?? "claude", chosenAccount: current?.id,
                                    pick: { _, accountId in
                                        guard let accountId, let account = accounts.first(where: { $0.id == accountId }) else { return }
@@ -364,10 +367,7 @@ struct NativeMachineAccountChip: View {
         guard case .machine(let machineId, let sessionId) = session.target,
               let state = MachineAccount.state(try? await EngineBridge.shared.invoke("machines:account:read", [machineId, sessionId])) else { return }
         current = state.current
-        let rows = state.accounts.map(\.asAccount)
-        let reports = Dictionary(state.accounts.compactMap { account in account.signIn.map { (account.id, $0) } }, uniquingKeysWith: { first, _ in first })
-        let shown = Set(CodingAILogins.oneRowPerEmail(rows, signIn: reports, prefer: state.current?.id).map(\.id))
-        accounts = state.accounts.filter { shown.contains($0.id) }
+        accounts = state.accounts
     }
 
     private func pick(_ accountId: String) {
@@ -477,6 +477,17 @@ enum DeckAccountWords {
     }
 }
 
+private struct SessionAccountAttention: View {
+    let words: String?
+
+    var body: some View {
+        if let words {
+            Circle().fill(DeckTokens.warn).frame(width: 7, height: 7)
+                .help(words).accessibilityLabel(words)
+        }
+    }
+}
+
 /// The header's account menu, in the app's own menu (DeckMenu): one quiet title per AI with its mark, the accounts by
 /// name, an accent check on the one the session runs as, an orange dot only where one needs him, Add account last.
 struct SessionAccountDeckMenu: View {
@@ -491,14 +502,11 @@ struct SessionAccountDeckMenu: View {
         ForEach(groups) { group in
             DeckMenuSection(title: group.name) { NativeCodingAIProviderMark(provider: group.provider, size: 11) }
             ForEach(group.accounts) { account in
-                DeckMenuRow(DeckAccountWords.shown(account.name),
-                            detail: sharesName(account, in: group) ? account.email.map(DeckAccountWords.shown) : nil,
+                DeckMenuRow(account.name,
                             checked: group.provider == chosenProvider && account.id == chosenAccount,
                             action: { pick(group.provider, account.id) },
                             trailing: {
-                                if account.needsHim, let words = account.stateWords {
-                                    Circle().fill(DeckTokens.warn).frame(width: 7, height: 7).help(words).accessibilityLabel(words)
-                                }
+                                SessionAccountAttention(words: account.stateWords)
                             })
             }
         }
@@ -506,10 +514,6 @@ struct SessionAccountDeckMenu: View {
             DeckMenuDivider()
             DeckMenuRow("Add account", symbol: "plus", action: addAccount)
         }
-    }
-
-    private func sharesName(_ account: NativeLandingModel.Account, in group: NewSessionAccountGroup) -> Bool {
-        group.accounts.filter { DeckAccountWords.shown($0.name).caseInsensitiveCompare(DeckAccountWords.shown(account.name)) == .orderedSame }.count > 1
     }
 }
 
@@ -525,6 +529,11 @@ enum SessionAccountMenu {
         return withAccounts.filter { $0.provider == first } + withAccounts.filter { $0.provider != first }
     }
 
+    static func selected(in groups: [NewSessionAccountGroup], id: String?) -> NativeLandingModel.Account? {
+        guard let id else { return nil }
+        return groups.lazy.flatMap(\.accounts).first { $0.id == id }
+    }
+
     /// What a pick does: the session's own account nothing; with an AI in the session, a switch in place (any kind of
     /// account, API key or subscription alike); from a shell a new session, unless the default tool holds one login.
     static func action(_ accountId: String, currentId: String?, switching: Bool, blocked: String?) -> Action {
@@ -538,7 +547,7 @@ enum SessionAccountMenu {
         for account in accounts where !order.contains(account.provider ?? "claude") { order.append(account.provider ?? "claude") }
         return order.map { ai in
             NewSessionAccountGroup(provider: ai, name: NativePhoneStart.name(ai), accounts: accounts.filter { ($0.provider ?? "claude") == ai }.map { account in
-                NativeLandingModel.Account(id: account.id, name: NativePhoneStart.accountName(account.asAccount, account.signIn), provider: ai,
+                NativeLandingModel.Account(id: account.id, name: account.displayName ?? NativePhoneStart.accountName(account.asAccount, account.signIn), provider: ai,
                                            state: account.signIn?.state == .signedOut ? .signIn : account.signIn?.state == .signedIn ? .ready : .unknown)
             })
         }

@@ -28,6 +28,15 @@ actor CloudToolsSitePorts: CloudContentPort, CloudOutboxPort {
   func setPaused(_ paused: Bool) throws { throw CloudFailure.unsupportedFormat }
 }
 
+/// Fixture scratch root: this machine's temporary folder with links resolved (the safe open never follows a link;
+/// realpath, because Foundation's link resolution drops the leading /private). It replaces a hard-coded home folder
+/// of one Mac, so the test runs on any machine.
+private let cloudToolsSiteScratch: String = {
+  let temporary = FileManager.default.temporaryDirectory.path
+  guard let resolved = realpath(temporary, nil) else { return temporary }
+  defer { free(resolved) }
+  return String(cString: resolved)
+}()
 /// Only this test's PTY/process group is owned here. No installed session manager or hook adapter is constructed.
 private final class CloudToolsSiteSession: BackendDevSessionAccess, @unchecked Sendable {
   private let queue = DispatchQueue(label: "cloud-backup.fixture-site")
@@ -45,7 +54,7 @@ private final class CloudToolsSiteSession: BackendDevSessionAccess, @unchecked S
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
       queue.async { [self] in
         do {
-          guard text == "npm run dev\r", let folder, folder.hasPrefix("/Users/imatch/Deck Dev/notes/cloud-test-20261112/bkp/") else { throw CloudBackupError.unsafePath }
+          guard text == "npm run dev\r", let folder, folder.hasPrefix(cloudToolsSiteScratch + "/cloud-test-20261112/bkp/") else { throw CloudBackupError.unsafePath }
           let child = try BackendPTYProcess.spawn(command: "/usr/bin/env", args: ["npm", "run", "dev"], environment: environment, cwd: folder, cols: 120, rows: 30, queue: queue)
           process = child
           child.onData = { [weak self] data in guard let self else { return }; self.buffer += String(decoding: data, as: UTF8.self) }
@@ -78,17 +87,18 @@ private struct CloudToolsSiteNoPorts: BackendDevPortScanning {
 
 final class CloudToolsSiteTests: XCTestCase, @unchecked Sendable {
   func testRestoredSyntheticSiteStartsAndAnswersOnLocalhost() async throws {
-    let paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init).filter { $0.hasPrefix("/") }
+      + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
     guard paths.contains(where: { FileManager.default.isExecutableFile(atPath: $0 + "/npm") }),
       paths.contains(where: { FileManager.default.isExecutableFile(atPath: $0 + "/node") }) else { throw XCTSkip("The existing Node/npm tools are unavailable; no installer is run by this fixture.") }
-    let notes = try CloudBackupDirectory(path: "/Users/imatch/Deck Dev/notes")
+    let notes = try CloudBackupDirectory(path: cloudToolsSiteScratch)
     if mkdirat(notes.fd, "cloud-test-20261112", 0o700) != 0 && errno != EEXIST { throw CloudBackupError.unsafePath }
     let day = try notes.directory("cloud-test-20261112")
     if mkdirat(day.fd, "bkp", 0o700) != 0 && errno != EEXIST { throw CloudBackupError.unsafePath }
     let scope = try day.directory("bkp"), id = UUID().uuidString
     let owned = try scope.createDirectory(id)
     _ = try owned.createDirectory("source")
-    let base = URL(fileURLWithPath: "/Users/imatch/Deck Dev/notes/cloud-test-20261112/bkp").appendingPathComponent(id)
+    let base = URL(fileURLWithPath: cloudToolsSiteScratch + "/cloud-test-20261112/bkp").appendingPathComponent(id)
     defer { try? FileManager.default.removeItem(at: base) }
     let source = base.appendingPathComponent("source")
     let files = [
@@ -107,9 +117,12 @@ final class CloudToolsSiteTests: XCTestCase, @unchecked Sendable {
     let plan = try await planner.plan(manifest: reader.manifest(snapshot.root), sourceManifestHash: snapshot.root.sha256, destination: base.appendingPathComponent("restored"))
     let restored = try await planner.restore(restoreId: plan.restoreId, planDigest: plan.digest)
     XCTAssertTrue(restored.ready)
+    // npm refuses to load one path as both its user and global config. Keep both isolated from real settings.
+    let userConfig = base.appendingPathComponent("npm-user-config"), globalConfig = base.appendingPathComponent("npm-global-config")
+    try Data().write(to: userConfig); try Data().write(to: globalConfig)
     let environment = ["HOME": base.path, "TD_NATIVE_DATA_DIR": base.appendingPathComponent("app-data").path, "PATH": paths.joined(separator: ":"),
       "NO_UPDATE_NOTIFIER": "1", "npm_config_update_notifier": "false", "npm_config_audit": "false", "npm_config_fund": "false",
-      "npm_config_offline": "true", "npm_config_userconfig": "/dev/null", "npm_config_globalconfig": "/dev/null"]
+      "npm_config_offline": "true", "npm_config_userconfig": userConfig.path, "npm_config_globalconfig": globalConfig.path]
     let authority = BackendFilesystemAuthority { _ in .init(readRoots: [base], writeRoots: [base]) }
     let fileService = BackendFilesystemService(authority: authority)
     let sessions = CloudToolsSiteSession(environment: environment)

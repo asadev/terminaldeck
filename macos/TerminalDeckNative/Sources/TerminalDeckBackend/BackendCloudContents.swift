@@ -536,14 +536,17 @@ public enum BackendCloudContentsWords {
     }
     /// True for anything that looks like an id, a key, a hash or a code.
     public static func looksLikeCode(_ text: String) -> Bool {
-        let patterns = [
-            "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-            "[0-9a-fA-F]{12,}",
-            "[A-Za-z0-9+=]{28,}",
-            "\\b[A-Z0-9]{4}( [A-Z0-9]{4}){3,}\\b",
-        ]
-        return patterns.contains { text.range(of: $0, options: .regularExpression) != nil }
+        let range = NSRange(text.startIndex..., in: text)
+        return codePatterns.contains { $0.firstMatch(in: text, range: range) != nil }
     }
+    /// Compiled once (15 Dec, part 15): `range(of:options:.regularExpression)` compiled all four again for every row.
+    static let codePatternSources = [
+        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        "[0-9a-fA-F]{12,}",
+        "[A-Za-z0-9+=]{28,}",
+        "\\b[A-Z0-9]{4}( [A-Z0-9]{4}){3,}\\b",
+    ]
+    nonisolated(unsafe) static let codePatterns: [NSRegularExpression] = codePatternSources.compactMap { try? NSRegularExpression(pattern: $0) }
     /// A reason sentence from the sync core, made plain: no bracketed codes, first clause, lower-case start.
     public static func reason(_ text: String?, fallback: String) -> String {
         guard var line = text else { return fallback }
@@ -671,6 +674,10 @@ public enum BackendCloudContentsBuilder {
             }
             let stored = key.recordId.hasPrefix("file/") ? String(key.recordId.dropFirst(5)) : key.recordId
             return memoryFile(stored, project: project, titles: names.notes, names: names, placement: placements[stored], handle: handle)
+        }
+        if domain.hasPrefix("conversations-") || domain == CloudBrainFilesFormat.domain("I20") {
+            return Shape(kind: .sessions, name: "Chat", place: project, group: "sessions|" + key.recordId,
+                handle: handle(), isText: false, grouped: false)
         }
         if domain.hasPrefix("brain/files/") {
             var path = key.recordId.hasPrefix("file/") ? String(key.recordId.dropFirst(5)) : key.recordId
@@ -822,11 +829,14 @@ public enum BackendCloudContentsBuilder {
                 let relative = handles[items[index].id]?.relative ?? ""
                 return relative.split(separator: "/").dropLast().map(String.init).filter { !BackendCloudContentsWords.looksLikeCode($0) && safePiece($0) }
             }
+            // 15 Dec (part 15): how many of the group hold each folder, counted once. Comparing each row with every other one
+            // was quadratic and held the main thread for seconds with thousands of rows of one name.
+            var holders: [String: Int] = [:]
+            for parts in folders { for part in Set(parts) { holders[part, default: 0] += 1 } }
             for (position, index) in indexes.enumerated() {
-                // The first folder (from the end) in which this one differs from every other of the group.
+                // The first folder (from the end) in which this one differs from every other of the group: no other holds it.
                 let mine = folders[position]
-                let others = folders.enumerated().filter { $0.offset != position }.map(\.element)
-                let differing = mine.reversed().first { part in others.allSatisfy { !$0.contains(part) } }
+                let differing = mine.reversed().first { holders[$0] == 1 }
                 let said = differing.flatMap { BackendCloudContentsWords.seatWords($0) ?? BackendCloudContentsWords.plain($0) }
                     ?? (items[index].changedAt > 0 ? BackendCloudContentsWords.time(items[index].changedAt) : nil)
                 if let said { items[index].place = [items[index].place, said].compactMap { $0 }.joined(separator: " · ") }
@@ -863,9 +873,11 @@ public enum BackendCloudContentsBuilder {
         return said
     }
     static let instructionNameLimit = 120
+    /// Made once (15 Dec, part 15): it was made again for every piece of every row.
+    static let safePieceCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
     /// One piece of an instruction file's path that may become part of a name.
     static func safePiece(_ piece: String) -> Bool {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let allowed = safePieceCharacters
         return !piece.isEmpty && piece.count <= 64 && piece.unicodeScalars.allSatisfy { allowed.contains($0) && $0.value >= 0x20 && !(0x7f...0x9f).contains($0.value) }
     }
     /// A piece used as words (a skill, an agent, a seat): also plain and free of code-like runs.

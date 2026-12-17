@@ -36,7 +36,10 @@ struct HootScreenTests {
         #expect(HootScreen.notices(stage: .firstRun, problem: nil, elsewhere: false).first?.paragraphs.count == 2)
         #expect(HootScreen.notices(stage: .unverified, problem: nil, elsewhere: false).first?.kind == .unverified)
         #expect(HootScreen.notices(stage: .stopped, problem: "No Claude Code on this Mac.", elsewhere: false)
-                == [HootScreen.Notice(kind: .problem, title: nil, paragraphs: ["No Claude Code on this Mac."])])
+                == [HootScreen.Notice(kind: .problem, title: nil, paragraphs: ["Hoot could not start. Start Hoot to try again."])])
+        // 12 Dec: the start's inner check never reaches the page.
+        #expect(HootScreen.notices(stage: .stopped, problem: "The selected account changed after agent settings preparation. No session was started.", elsewhere: false)
+                .flatMap(\.paragraphs) == ["Hoot could not start. Start Hoot to try again."])
         #expect(HootScreen.notices(stage: .stopped, problem: nil, elsewhere: false).isEmpty)
         // About this computer's Hoot only.
         #expect(HootScreen.notices(stage: .firstRun, problem: nil, elsewhere: true).isEmpty)

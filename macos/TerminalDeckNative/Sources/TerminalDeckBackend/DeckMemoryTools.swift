@@ -10,7 +10,10 @@ public enum DeckMemoryTools {
     /// Tools a terminal session may call (its grant is a positive list). `memory.search` is already on that list.
     public static let sessionToolIDs = ["memory.card.read", "memory.board.read", "memory.diary.read", "memory.note.add", "memory.note.archive",
                                         "memory.topic.update", "playbook.read", "handoff.present", JobFlowWords.toolID]
-    public static var sessionToolNames: Set<String> { Set(sessionToolIDs.flatMap { [$0, $0.replacingOccurrences(of: ".", with: "_")] }) }
+    /// The briefing (`DeckMemoryBriefing`, its own file) is granted to sessions too: a session reads its own project's.
+    public static var sessionToolNames: Set<String> {
+        Set((sessionToolIDs + [DeckMemoryBriefing.toolID]).flatMap { [$0, $0.replacingOccurrences(of: ".", with: "_")] })
+    }
     /// Every tool this file registers (`memory.search` is the existing tool, extended in BackendDeckToolsAppMemory).
     public static let toolIDs = sessionToolIDs + ["playbook.update"]
     /// Memory tools that stay listed although the old Memory page's tools are paused.
@@ -26,7 +29,7 @@ public enum DeckMemoryTools {
         var kind: BackendDeckToolsAppCaller.Kind
         var author: DeckMemoryAuthor
     }
-    static func caller(_ access: BackendDeckToolsAppAccess, _ context: BackendMCPCallContext) async throws -> Caller {
+    static func caller(_ access: BackendDeckToolsAppAccess, _ context: BackendMCPCallContext, memoryCenter: DeckMemoryCenter = .shared) async throws -> Caller {
         let who = try await access.caller(context)
         switch who.kind {
         case .local:
@@ -37,15 +40,14 @@ public enum DeckMemoryTools {
             guard who.machineID == nil || who.machineID == "" else { throw K.refused("This session runs on another computer, and the memory is on this one.") }
             guard let id = who.sessionID, !id.isEmpty else { throw K.refused("This session is not one this app is running.") }
             // The seat a session sits in is the app's knowledge (L4's registry), never the session's own claim.
-            if var stamp = await DeckMemoryCenter.shared.stamp(forSession: id) {
+            if var stamp = await memoryCenter.stamp(forSession: id) {
                 stamp.session = stamp.session ?? id
                 return .init(stamp: stamp, seesAll: false, kind: .session, author: stamp.owner.category == .lead ? .lead : .agent)
             }
             let session: NativeRPCValue
             do { session = try await access.session(context, id) } catch { throw K.refused("This session is not one this app is running.") }
-            let project = session["projectId"].string.flatMap { $0.isEmpty ? nil : $0 }
-                ?? DeckMemoryOwner.slug(URL(fileURLWithPath: session["cwd"].string ?? "").lastPathComponent)
-            return .init(stamp: .init(owner: .project(project), project: project, session: id, agent: session["provider"].string),
+            let stamp = DeckMemorySessionBinding.plainStamp(sessionID: id, folder: session["cwd"].string, provider: session["provider"].string)
+            return .init(stamp: stamp,
                          seesAll: false, kind: .session, author: .agent)
         default:
             throw K.refused("Memory is read and written on this computer only: by Hoot, by sessions this app runs, and by AI apps the person gave a key to.")

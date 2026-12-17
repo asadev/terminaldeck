@@ -96,24 +96,34 @@ enum HootTurnEnd: Equatable {
     }
 
     static func isAllowed(_ path: String, folders: [String]) -> Bool {
+        allowedPath(path, folders: folders) != nil
+    }
+
+    private static func allowedPath(_ path: String, folders: [String]) -> String? {
         let expanded = (path as NSString).expandingTildeInPath
-        guard expanded.hasPrefix("/"), !expanded.contains("/../") else { return false }
+        guard expanded.hasPrefix("/"), !expanded.contains("/../") else { return nil }
         let real = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().standardizedFileURL.path
         let ext = (real as NSString).pathExtension.lowercased()
-        guard ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff"].contains(ext) else { return false }
-        return folders.contains { real.hasPrefix($0) }
+        guard ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff"].contains(ext) else { return nil }
+        return folders.contains { real.hasPrefix($0) } ? real : nil
     }
 
     static func thumbnail(for value: NativeRPCValue, dataRoot: URL? = nil) -> NSImage? {
         let source = value["context"]["source"]
         guard let path = HootMessageDisplay.picturePath(text: value["text"].string ?? "", source: source) else { return nil }
-        if let image = cache[path] { return image }
-        if missing.contains(path) { return nil }
+        return thumbnail(path: path, localCapture: true, dataRoot: dataRoot)
+    }
+
+    /// A path from another device is only a label, even if the exact spelling exists here.
+    static func thumbnail(path: String, localCapture: Bool, dataRoot: URL? = nil) -> NSImage? {
+        guard localCapture else { return nil }
         let root = dataRoot ?? AppModel.shared.engine.configuration.engineDataDirectory
-        guard isAllowed(path, folders: allowedFolders(dataRoot: root)),
-              let image = load((path as NSString).expandingTildeInPath) else { missing.insert(path); return nil }
+        guard let canonical = allowedPath(path, folders: allowedFolders(dataRoot: root)) else { return nil }
+        if let image = cache[canonical] { return image }
+        if missing.contains(canonical) { return nil }
+        guard let image = load(canonical) else { missing.insert(canonical); return nil }
         if cache.count > 40 { cache.removeAll() }
-        cache[path] = image
+        cache[canonical] = image
         return image
     }
 

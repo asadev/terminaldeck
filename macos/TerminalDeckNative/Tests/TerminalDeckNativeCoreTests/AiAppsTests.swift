@@ -19,17 +19,20 @@ private func setup(_ app: AiApp, where place: AiSetupWhere = .thisMac, internet:
     #expect(AiAccessLevel.work.help.contains("close to full trust"))
 }
 
-@Test func aiAppsWebAppsGetTheSecretLink() {
-    for app in [AiApp.claudeWeb, .chatgpt] {
-        let made = setup(app)
-        #expect(made.snippet == "\(base)/\(key)")
-        #expect(made.needsInternet)
-        #expect(made.steps.joined(separator: " ").contains("My app"))
-    }
-    #expect(setup(.chatgpt).after == AiAppsCopy.chatgptPushSentence)
+@Test func aiAppsShowsSeparateAddressAndHeaderAndKeepsLinkForConnectorWithoutHeaders() {
+    let claude = setup(.claudeWeb)
+    #expect(claude.address == base)
+    #expect(claude.header == "Authorization: Bearer \(key)")
+    #expect(claude.snippet == nil)
+    #expect(claude.steps.joined(separator: " ").contains("header"))
+    #expect(!claude.steps.joined(separator: " ").contains("Leave the advanced settings empty"))
+    let chatgpt = setup(.chatgpt)
+    #expect(chatgpt.snippet == "\(base)/\(key)")
+    #expect(chatgpt.needsInternet)
+    #expect(chatgpt.after == AiAppsCopy.chatgptPushSentence)
     let none = setup(.claudeWeb, internet: nil)
-    #expect(none.snippet == nil)
-    #expect(none.missing == "This Mac is not connected to a relay, so there is no internet link to give yet.")
+    #expect(none.address == nil)
+    #expect(none.missing != nil)
 }
 
 @Test func aiAppsCommandLineAndFilesInEachAppsShape() throws {

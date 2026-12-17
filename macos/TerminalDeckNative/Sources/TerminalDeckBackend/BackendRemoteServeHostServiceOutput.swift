@@ -6,7 +6,7 @@ import TerminalDeckNativeCore
 final class BackendRemoteServeHostServiceOutput: @unchecked Sendable {
     typealias Write = @Sendable (Data, @escaping @Sendable (Error?) -> Void) -> Void
     private struct Entry {
-        let id: UUID, data: Data, completion: CheckedContinuation<Void, Error>
+        let id: UUID, data: Data, grant: BackendMCPCancellation?, completion: CheckedContinuation<Void, Error>
     }
     private let queue = DispatchQueue(label: "native.remote.peer.output", qos: .userInitiated)
     private let write: Write
@@ -14,11 +14,11 @@ final class BackendRemoteServeHostServiceOutput: @unchecked Sendable {
     private var current: Entry?
     private var ended: Error?
     init(write: @escaping Write) { self.write = write }
-    func send(_ data: Data) async throws {
+    func send(_ data: Data, grant: BackendMCPCancellation? = nil) async throws {
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) -> Void in
             queue.async { [self] in
                 if let ended { completion.resume(throwing: ended); return }
-                pending.append(.init(id: UUID(), data: data, completion: completion)); advance()
+                pending.append(.init(id: UUID(), data: data, grant: grant, completion: completion)); advance()
             }
         }
     }
@@ -36,7 +36,11 @@ final class BackendRemoteServeHostServiceOutput: @unchecked Sendable {
         }
     }
     private func advance() {
-        guard current == nil, ended == nil, !pending.isEmpty else { return }
+        guard current == nil, ended == nil else { return }
+        while let next = pending.first, next.grant?.isCancelled == true {
+            pending.removeFirst().completion.resume()
+        }
+        guard !pending.isEmpty else { return }
         let entry = pending.removeFirst(); current = entry
         write(entry.data) { [weak self] error in
             guard let self else { return }

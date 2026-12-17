@@ -15,6 +15,39 @@ extension CloudSyncTests {
     Int(String(decoding: try store.rows("SELECT count(*) FROM parked_ops")[0][0], as: UTF8.self)) ?? 0
   }
 
+  func testParkedWakeIgnoresOverdueHeldUnregisteredAndConflictedRows() async throws {
+    let root = try scratch()
+    let server = try CloudSyncFixtureServer(root: scratch(), device: device)
+    let (client, store) = try await round4TwoDomainClient(root, server: server)
+    let now = CloudSyncBytes.now(), overdue = now - 30_000, future = now + 60_000
+    // Legacy conflicts can already have a positive retry time. Zero denotes a row waiting behind another record.
+    try store.execute("""
+      INSERT INTO parked_ops VALUES
+        ('held','memory','held','fixture-source','',x'',x'','refused',0,0,\(overdue),\(now)),
+        ('future','notes','future','fixture-source','',x'',x'','refused',0,0,\(future),\(now)),
+        ('conflict','notes','conflict','fixture-source','',x'',x'','conflict',1,0,\(overdue - 1),\(now)),
+        ('waiting','notes','waiting','fixture-source','',x'',x'','waiting',0,0,0,\(now))
+      """)
+    let registered = try await client.nextParkedRetry()
+    XCTAssertEqual(registered, overdue)
+    await client.hold(domains: ["memory"])
+    let held = try await client.nextParkedRetry()
+    XCTAssertEqual(held, future)
+    await client.takeAgain(domains: ["memory"])
+    let resumed = try await client.nextParkedRetry()
+    XCTAssertEqual(resumed, overdue)
+    await client.withdraw(domains: ["memory"])
+    let withdrawn = try await client.nextParkedRetry()
+    XCTAssertEqual(withdrawn, future)
+    await client.withdraw(domains: ["notes"])
+    let noOwners = try await client.nextParkedRetry()
+    XCTAssertNil(noOwners)
+    let adapter = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("memory"))
+    try await client.register(adapter: adapter)
+    let reregistered = try await client.nextParkedRetry()
+    XCTAssertEqual(reregistered, overdue)
+  }
+
   func testSyncNowRetriesParkedArrivalsAtOnceAndAnArrivalParkedOverADayIsNamedInTheLog() async throws {
     let server = try CloudSyncFixtureServer(root: scratch(), device: device)
     let (mini, miniStore, miniAdapter) = try await feedEngine(root: scratch(), server: server, deviceId: device)

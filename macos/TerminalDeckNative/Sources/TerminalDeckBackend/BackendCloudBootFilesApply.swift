@@ -160,7 +160,7 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         let relative = fields[head...].joined(separator: "/")
         if let refusal = CloudBootFilesRules.refusal(kind: place.kind, relative: relative) { throw refuse(refusal.sentence) }
         guard size <= Int64(CloudBootFilesFormat.maximumFileBytes) else { throw refuse(tooLarge) }
-        guard !body.contains(0) else { throw refuse(notText) }
+        guard !body.contains(0) || CloudBootFilesRules.acceptsContent(kind: place.kind, relative: relative, bytes: body) else { throw refuse(notText) }
         return Incoming(operation: operation, archive: archive, sourceId: sourceId, kind: place.kind, token: place.token, relative: relative, hash: hash,
                         bytes: size, version: version, parents: parents)
     }
@@ -174,7 +174,53 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         }
     }
 
+    // MARK: Left-out records that arrive (14 Dec, REVIEW-DRAIN-HOOT.md, M1)
+
+    /// A record of an AI app's own bin or download cache (`CloudBootFilesRules.appsOwnRecord`, by its record id, which
+    /// the engine requires to be the payload's key), sent by a Mac on an older build. The Cloud holds thousands. Refused,
+    /// each was parked for ever and kept the Mac on "Sending" and "held up". Now it is taken as left out: not read, not
+    /// kept, not written into any folder, not parked, not listed, nothing sent back. An about-record is read as before.
+    static func leftOut(_ operation: CloudOperation) -> Bool {
+        operation.domain == CloudBootFilesFormat.domain && !CloudFileDeleteRecords.isAbout(operation)
+            && CloudBootFilesRules.appsOwnRecord(operation.source.recordId)
+    }
+    static func leftOutPreparation(_ operations: [CloudOperation]) throws -> String {
+        let body = try CloudWire.canonical(operations)
+        return BackendCloudBrainMemoryHash.uuid(BackendCloudBrainMemoryHash.bytes(Data("left-out\n".utf8) + body))
+    }
+    /// The other records of the pack go through the usual steps as one pack of their own; the left-out ones are answered
+    /// "applied" with nothing done. The receipt is saved so `verify` checks it, and the inner one, the usual way.
+    func applyLeftOut(_ prepared: CloudPreparedImport, origin: CloudImportOrigin) async throws -> CloudImportReceipt {
+        guard prepared.files.isEmpty, try prepared.preparationId == Self.leftOutPreparation(prepared.operations) else { throw CloudFailure.idReused }
+        let rest = prepared.operations.filter { !Self.leftOut($0) }
+        var inner: CloudImportReceipt?
+        if !rest.isEmpty {
+            let plan = try await validateIncoming(rest, files: [])
+            inner = try await applyPrepared(plan, origin: origin)
+        }
+        let taken = prepared.operations.filter(Self.leftOut).map { CloudItemResult(entityId: $0.entityId, status: .applied) }
+        if !leftOutSaid {
+            leftOutSaid = true
+            CloudSyncDiagnostics.shared.info("ai files: records of the AI apps' own bin and cache files arrive from a Mac on an older build; "
+                + "they are taken without being written or listed (said once per launch)")
+        }
+        let results = (inner?.results ?? []) + taken
+        let receipt = CloudImportReceipt(preparationId: prepared.preparationId, inventoryRow: CloudBootFilesFormat.inventoryRow, results: results,
+            counts: inner?.counts ?? .init(domains: 1, records: results.count, files: 0, bytes: 0, blocked: 0))
+        try state().run("INSERT OR REPLACE INTO boot_left_out_receipts(id,body,inner) VALUES (?,?,?)",
+            [.text(receipt.preparationId), .blob(try JSONEncoder().encode(receipt)), try inner.map { DeckMemorySQL.blob(try JSONEncoder().encode($0)) } ?? DeckMemorySQL.null])
+        return receipt
+    }
+
     public func validateIncoming(_ operations: [CloudOperation], files: [CloudLocalBlob]) async throws -> CloudPreparedImport {
+        // M1: a pack that holds left-out records: the others are checked as before, the left-out ones are taken as they are.
+        if operations.contains(where: Self.leftOut) {
+            guard files.isEmpty, Set(operations.map(\.opId)).count == operations.count else { throw CloudFailure.invalidRequest }
+            let rest = operations.filter { !Self.leftOut($0) }
+            if !rest.isEmpty { _ = try await validateIncoming(rest, files: []) }
+            return .init(preparationId: try Self.leftOutPreparation(operations), operations: operations, files: [])
+        }
+        try await resolveHomes(operations)
         await enter()
         defer { leave() }
         let engine = try core()
@@ -216,8 +262,11 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
     ///    Mac's private copy only. 3. What waits is listed. 4. Each touched path is settled by the rules; a file is
     ///    written into a folder the person owns only by `write` below.
     public func applyPrepared(_ prepared: CloudPreparedImport, origin: CloudImportOrigin) async throws -> CloudImportReceipt {
+        if prepared.operations.contains(where: Self.leftOut) { return try await applyLeftOut(prepared, origin: origin) }
         await enter()
         defer { leave() }
+        inArrival = true
+        defer { inArrival = false }
         let engine = try core()
         // Review 15 Nov (MUST 4, 5): this pack's about-records are saved first, each against the VERIFIED signer.
         try CloudFileDeleteRecords.takeAbouts(prepared.operations, signer: origin.deviceId, domain: CloudBootFilesFormat.domain, in: state())
@@ -262,6 +311,13 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
     }
 
     public func verify(_ receipt: CloudImportReceipt) async throws -> CloudVerification {
+        if let saved = try state().first("SELECT body,inner FROM boot_left_out_receipts WHERE id=?", [.text(receipt.preparationId)]) {
+            guard let body = saved.data(0), try JSONDecoder().decode(CloudImportReceipt.self, from: body) == receipt else {
+                return .init(verified: false, counts: receipt.counts, reasons: ["The saved import receipt differs."])
+            }
+            guard let inner = saved.data(1) else { return .init(verified: true, counts: receipt.counts, reasons: []) }
+            return try await verify(try JSONDecoder().decode(CloudImportReceipt.self, from: inner))
+        }
         let engine = try core()
         return try await CloudFileDeleteRecords.verify(receipt, db: state(), engine: engine, keeper: keeper(), kind: Self.binKind)
     }
@@ -273,11 +329,30 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         let db = try state(), at = now()
         var kept: Set<String> = []
         for result in receipt.results where result.status == .keptBoth { kept.insert(result.entityId) }
+        // The engine answers in operation order, before the about-record results. Several revisions of one entity
+        // can arrive together, so an unfinished part must not suppress a complete revision with the same entity id.
+        let incomplete = Set(zip(incoming, receipt.results).compactMap { item, result in
+            result.reason == "part_saved" ? item.operation.opId : nil
+        })
+        // B (14 Dec, SYNC-UPLOADER.md): nil = an ordinary arrival; true = this pack waited for its kind and a later one of
+        // this kind still waits; false = it is the last one.
+        let backlog = await backlogWaits?(origin.sequence)
+        // 15 Dec (SYNC-WRITES.md, part 15): the pack's versions and senders in ONE transaction. One synced commit per record
+        // and table was 17-20% of the 2.1 GB the MacBook wrote (0.23.6.12 disk reports), in packs of up to 256 records.
+        try db.transaction {
+            for item in incoming {
+                try db.run("INSERT OR REPLACE INTO boot_versions(source_id,path,version,hash) VALUES (?,?,?,?)",
+                           [.text(item.sourceId), .text(item.relative), .text(item.version), .text(item.hash)])
+                if !item.archive {
+                    try db.run("INSERT OR REPLACE INTO boot_origin(source_id,path,hash,origin) VALUES (?,?,?,?)",
+                               [.text(item.sourceId), .text(item.relative), .text(item.hash), .text(origin.deviceId)])
+                }
+            }
+        }
+        var backlogError: (any Error)?
         for item in incoming {
             let mapped = places[item.sourceId]
             let identity = mapped?.identity ?? item.operation.projectId ?? BackendCloudBrainFilesNames.untoken(item.token)
-            try db.run("INSERT OR REPLACE INTO boot_versions(source_id,path,version,hash) VALUES (?,?,?,?)",
-                       [.text(item.sourceId), .text(item.relative), .text(item.version), .text(item.hash)])
             if item.archive {
                 // A file removed on another device no longer waits for a folder here (13 Nov leftover: count only what waits).
                 try db.run("DELETE FROM boot_items WHERE kind='waiting-folder' AND source_id=? AND path=?", [.text(item.sourceId), .text(item.relative)])
@@ -303,18 +378,32 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
                 try deleteState().clearMark(at: key)
                 try keeper().binTake(itemKey: Self.itemKey(item.sourceId, item.relative), now: now())
             }
-            try db.run("INSERT OR REPLACE INTO boot_origin(source_id,path,hash,origin) VALUES (?,?,?,?)",
-                       [.text(item.sourceId), .text(item.relative), .text(item.hash), .text(origin.deviceId)])
             guard let place = mapped else {
                 try put(.waitingFolder, sourceId: item.sourceId, identity: identity, relative: item.relative, hash: item.hash, bytes: item.bytes,
                         origin: origin.deviceId, reasons: [refusedPlaces[item.sourceId] ?? "no-folder"], at: at)
+                continue
+            }
+            if settingsManaged, CloudBootFilesRules.settingsFile(kind: place.kind, relative: item.relative) { continue }
+            // A split file cannot be held until the engine has assembled its last part.
+            if incomplete.contains(item.operation.opId) { continue }
+            // B: a version from the kind-waiting backlog is never written here on its own; see `holdBacklog`. 15 Dec (part 12):
+            // also one the engine took into this Mac's copy as the next version, not only one it kept beside: those were
+            // written one by one over his file, and the mini's 24 Nov history flipped it back and forth.
+            if backlog != nil {
+                // A read fault in one version must not leave later mirror writes in this pack without a hold.
+                do { try await holdBacklog(place, item, origin: origin.deviceId, engine: engine) }
+                catch { if backlogError == nil { backlogError = error } }
                 continue
             }
             // The engine kept this version beside this Mac's file.
             guard kept.contains(item.operation.entityId) else { continue }
             let bytes = try? await retained(engine, hash: item.hash)
             let runs = bytes.map { CloudBootFilesRules.runReasons(relative: item.relative, bytes: $0) } ?? []
-            if let bytes, try successor(place, item, bytes: bytes, runs: runs, origin: origin.deviceId) { continue }
+            // 26 Nov (cause C): a version older than the one this Mac has is never taken as "the next version" (a feed
+            // replay flipped two skills 24 times); the one rule below decides it, and this Mac's newer file stays.
+            let mine = try await engine.currentVersion(sourceId: item.sourceId, relative: item.relative)
+            let older = Self.arrivedIsOlder(mine: mine, version: item.version, parents: item.parents, createdAt: item.operation.createdAt)
+            if !older, let bytes, try successor(place, item, bytes: bytes, runs: runs, origin: origin.deviceId) { continue }
             // The one rule (owner, 14 Nov): not the next version of this Mac's file, so the newer of the two is used.
             let version = BackendCloudBrainFiles.VersionInfo(version: item.version, parents: item.parents, createdAt: item.operation.createdAt,
                                                              rawHash: item.hash, originDevice: item.operation.originDevice)
@@ -326,6 +415,125 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
             try put(.otherVersion, sourceId: item.sourceId, identity: identity, relative: item.relative, hash: item.hash, bytes: item.bytes,
                     origin: origin.deviceId, reasons: ["local-differs"] + runs, at: at)
         }
+        if let backlogError { throw backlogError }
+        if backlog == false { try await decideBacklog(engine) }
+    }
+
+    // MARK: Versions from the kind-waiting backlog (14 Dec, SYNC-UPLOADER.md, B)
+
+    private func verifiedVersionBytes(_ engine: BackendCloudBrainFiles, hash: String) async throws -> Data {
+        do {
+            let bytes = try await retained(engine, hash: hash)
+            guard BackendCloudBrainMemoryHash.bytes(bytes) == hash else { throw CloudFailure.checksumMismatch }
+            return bytes
+        } catch {
+            if let bytes = keeper().content(kind: BackendCloudVersionKeeper.instructionFiles, sha256: hash),
+               BackendCloudBrainMemoryHash.bytes(bytes) == hash { return bytes }
+            // A retained read failure with no verified history copy still needs a retry.
+            throw error
+        }
+    }
+
+    /// The MacBook replayed the Mac mini's 20-24 Nov history as the kind-waiting catch-up released it, a small batch
+    /// every 20-60 minutes, and wrote each old version over his file in turn (two skills and four agents flipped all
+    /// day; the swap guard counts one hour). Now such a version goes to history (kept 30 days) and only the newest of
+    /// each file is remembered, for ONE decision when nothing of that backlog waits any more (`decideBacklog`).
+    /// `held_at` is when the FIRST version of the file was held (review M2, 15 Dec): a newer one does not renew it, so a file waits
+    /// at most a day before its newest is decided (`refresh`), however slowly the backlog arrives.
+    func holdBacklog(_ place: BackendCloudBootFilesPlace, _ item: Incoming, origin: String, engine: BackendCloudBrainFiles) async throws {
+        let db = try state(), at = now()
+        let held = try db.first("SELECT created_at,origin_device FROM boot_backlog WHERE source_id=? AND path=?",
+                                [.text(place.sourceId), .text(item.relative)])
+        let arrived = CloudBootFilesVersionTime(at: item.operation.createdAt, device: item.operation.originDevice)
+        // The mirror may already hold this version. Persist the hold before reading its history so a retry or look
+        // cannot place it as an ordinary arrival while the retained copy is unreadable.
+        if held.map({ CloudBootFilesRules.newestInstructionFile(local: .init(at: $0.int(0), device: $0.text(1)), arrived: arrived, now: at) }) != .local {
+            try db.run("""
+            INSERT INTO boot_backlog(source_id,path,version,parents,created_at,hash,origin_device,origin,held_at) VALUES (?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(source_id,path) DO UPDATE SET version=excluded.version,parents=excluded.parents,created_at=excluded.created_at,
+            hash=excluded.hash,origin_device=excluded.origin_device,origin=excluded.origin
+            """, [.text(place.sourceId), .text(item.relative), .text(item.version), .text(item.parents.joined(separator: "\n")),
+                  .int(item.operation.createdAt), .text(item.hash), .text(item.operation.originDevice), .text(origin), .int(at)])
+        }
+        let bytes = try await verifiedVersionBytes(engine, hash: item.hash)
+        try keep(bytes, hash: item.hash, sourceId: place.sourceId, relative: item.relative, device: item.operation.originDevice, at: item.operation.createdAt)
+        if !backlogSaid {
+            backlogSaid = true
+            CloudSyncDiagnostics.shared.info("ai files: older versions arrive from packs that waited; they go to history, and the newest of each file "
+                + "is used once they have all arrived (said once per launch)")
+        }
+    }
+    /// The newest held version of each file is decided once by the one rule: written over his file only when it is newer
+    /// than the version there (`useNewest`); otherwise it stays in history. One that cannot be decided now (an edit not
+    /// recorded yet, something in the way) is listed, as any other arrival is.
+    /// `heldBefore`: only files whose newest held version was held before then (a look while some pack still waits).
+    /// Each file on its own (Reviewer, 14 Dec): one that fails stays held for the next look, named in the log once per
+    /// launch, and the others are still decided; one bad row never fails the look or the pack.
+    func decideBacklog(_ engine: BackendCloudBrainFiles, heldBefore: Int64? = nil) async throws {
+        for row in try state().rows("SELECT source_id,path,version,parents,created_at,hash,origin_device,origin FROM boot_backlog WHERE held_at<?",
+                                    [.int(heldBefore ?? Int64.max)]) {
+            let sourceId = row.text(0), relative = row.text(1), hash = row.text(5), origin = row.text(7)
+            do { try await decideBacklogRow(engine, row, sourceId: sourceId, relative: relative, hash: hash, origin: origin) }
+            catch {
+                if backlogFailed.insert(sourceId + "\n" + relative + "\n" + hash).inserted {
+                    CloudSyncDiagnostics.shared.info("ai files: a version that waited in the backlog could not be decided now ("
+                        + CloudSyncDiagnostics.kind(error) + "); it stays held and is tried again at the next look")
+                }
+            }
+        }
+    }
+    func decideBacklogRow(_ engine: BackendCloudBrainFiles, _ row: DeckMemoryRow, sourceId: String, relative: String, hash: String,
+                          origin: String) async throws {
+        let version = BackendCloudBrainFiles.VersionInfo(version: row.text(2), parents: row.text(3).split(separator: "\n").map(String.init),
+                                                         createdAt: row.int(4), rawHash: hash, originDevice: row.text(6))
+        let bytes = try await verifiedVersionBytes(engine, hash: hash)
+        // 15 Dec (part 12): the engine already took it into this Mac's copy as the next version. The look's one rule decides it
+        // now, by the times, once: written only when it is newer than his file.
+        if let place = places[sourceId], case .file(let copied) = BackendCloudBootFilesDisk.read(root: copy(sourceId), relative: relative),
+           BackendCloudBrainMemoryHash.bytes(copied) == hash,
+           try shouldSettleHeldMirror(place, relative, incomingHash: hash) {
+            let before = try agreed(sourceId, relative)
+            try await settlePaths(place, [relative], engine: engine, decidingBacklog: true)
+            let after = try agreed(sourceId, relative)
+            if before == after {
+                let listed = try state().first("""
+                    SELECT 1 FROM boot_items WHERE source_id=? AND path=? AND hash=?
+                    AND kind IN ('blocked','needs-accept','kept-version')
+                    """, [.text(sourceId), .text(relative), .text(hash)])
+                guard listed != nil else { return }
+            }
+        } else if let place = places[sourceId] {
+            let runs = CloudBootFilesRules.runReasons(relative: relative, bytes: bytes)
+            if try await useNewest(place, relative, arrived: version, bytes: bytes, runs: runs, origin: origin, engine: engine) {
+                try await settlePaths(place, [relative], engine: engine)
+            } else {
+                try put(.otherVersion, sourceId: sourceId, identity: place.identity, relative: relative, hash: hash, bytes: Int64(bytes.count),
+                        origin: origin, reasons: ["local-differs"] + runs, at: now())
+            }
+        } else {
+            CloudSyncDiagnostics.shared.info("ai files: a version that waited in the backlog belongs to a folder this Mac no longer has; it stays in history only")
+        }
+        try state().run("DELETE FROM boot_backlog WHERE source_id=? AND path=? AND hash=?", [.text(sourceId), .text(relative), .text(hash)])
+    }
+
+    private func shouldSettleHeldMirror(_ place: BackendCloudBootFilesPlace, _ relative: String, incomingHash: String) throws -> Bool {
+        switch BackendCloudBootFilesDisk.read(root: place.root, relative: relative) {
+        case .file(let local):
+            return BackendCloudBrainMemoryHash.bytes(local) != incomingHash
+        case .absent:
+            // A first arrival can be placed. A known local absence still follows the delete rule.
+            return try agreed(place.sourceId, relative) == nil
+        case .blocked:
+            return false
+        }
+    }
+
+    /// 26 Nov (cause C; review S1): an arriving version is "older" than this Mac's current one, and so never taken as
+    /// the next version, only when its time is earlier AND it was not built on top of this Mac's current version. A
+    /// version whose parents name this Mac's current one is always the next one, whatever the other Mac's clock says.
+    static func arrivedIsOlder(mine: BackendCloudBrainFiles.VersionInfo?, version: String, parents: [String], createdAt: Int64) -> Bool {
+        guard let mine, mine.version != version, !parents.contains(mine.version) else { return false }
+        return mine.createdAt > createdAt
     }
 
     /// Lane A's engine keeps a version beside this Mac's file whenever that version does not name the engine's own
@@ -337,12 +545,15 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
     /// person if it can run); the next look records it as this Mac's newest version, after which both Macs name
     /// the same version again. A parent this Mac never saw, or any local change, leaves it a kept version.
     func successor(_ place: BackendCloudBootFilesPlace, _ item: Incoming, bytes: Data, runs: [String], origin: String) throws -> Bool {
-        guard BackendCloudBrainMemoryHash.bytes(bytes) == item.hash, CloudBootFilesRules.isText(bytes), bytes.count <= CloudBootFilesFormat.maximumFileBytes,
+        if settingsManaged, CloudBootFilesRules.settingsFile(kind: place.kind, relative: item.relative) { return false }
+        guard BackendCloudBrainMemoryHash.bytes(bytes) == item.hash, CloudBootFilesRules.acceptsContent(kind: place.kind, relative: item.relative, bytes: bytes), bytes.count <= CloudBootFilesFormat.maximumFileBytes,
               CloudBootFilesRules.refusal(kind: place.kind, relative: item.relative) == nil,
               case .file(let local) = BackendCloudBootFilesDisk.read(root: place.root, relative: item.relative),
               case .file(let copied) = BackendCloudBootFilesDisk.read(root: copy(place.sourceId), relative: item.relative) else { return false }
         let held = BackendCloudBrainMemoryHash.bytes(local)
         guard try agreed(place.sourceId, item.relative) == held, BackendCloudBrainMemoryHash.bytes(copied) == held else { return false }
+        // 15 Dec (part 12): never over his file when that is newer by its own time (the one rule decides it then).
+        if let at = BackendCloudBootFiles.modifiedTime(root: place.root, relative: item.relative), at > item.operation.createdAt { return false }
         let db = try state()
         var follows = false
         for parent in item.parents {
@@ -351,6 +562,12 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
             if known != nil { follows = true }
         }
         guard follows else { return false }
+        // Swap-loop guard (14 Dec): bytes replaced here within the hour coming back a third time: stop; both stay, listed.
+        if try swapping(place.sourceId, item.relative, returning: item.hash) {
+            try put(.otherVersion, sourceId: place.sourceId, identity: place.identity, relative: item.relative, hash: item.hash, bytes: item.bytes,
+                    origin: origin, reasons: ["local-differs"] + runs, at: now())
+            return true
+        }
         let accepted = try isAccepted(place.sourceId, item.relative, item.hash)
         if !runs.isEmpty && !accepted {
             try put(.otherVersion, sourceId: place.sourceId, identity: place.identity, relative: item.relative, hash: item.hash, bytes: item.bytes,
@@ -360,6 +577,8 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         try keep(local, hash: held, sourceId: place.sourceId, relative: item.relative, device: deviceId, at: now())
         do { try BackendCloudBootFilesDisk.replace(root: place.root, relative: item.relative, bytes: bytes, expecting: held) }
         catch is BackendCloudBootFilesDisk.Stop { return false }
+        // The file carries the version's own time: recorded at the next look, it does not look newer than it is.
+        setModified(root: place.root, relative: item.relative, at: item.operation.createdAt)
         try madeAgain(place.sourceId, item.relative)
         // What both sides agree on stays the copy's bytes, so the next look records the new file as this Mac's version.
         try applied(place.sourceId, item.relative, hash: item.hash, origin: origin, how: "updated", replaced: held)
@@ -380,7 +599,8 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
     /// may no longer list the clash, so it must be told again to decide it).
     func useNewest(_ place: BackendCloudBootFilesPlace, _ relative: String, arrived: BackendCloudBrainFiles.VersionInfo, bytes: Data, runs: [String],
                    origin: String, engine: BackendCloudBrainFiles, resendIfMine: Bool = false) async throws -> Bool {
-        guard BackendCloudBrainMemoryHash.bytes(bytes) == arrived.rawHash, CloudBootFilesRules.isText(bytes), bytes.count <= CloudBootFilesFormat.maximumFileBytes,
+        if settingsManaged, CloudBootFilesRules.settingsFile(kind: place.kind, relative: relative) { return false }
+        guard BackendCloudBrainMemoryHash.bytes(bytes) == arrived.rawHash, CloudBootFilesRules.acceptsContent(kind: place.kind, relative: relative, bytes: bytes), bytes.count <= CloudBootFilesFormat.maximumFileBytes,
               CloudBootFilesRules.refusal(kind: place.kind, relative: relative) == nil,
               case .file(let local) = BackendCloudBootFilesDisk.read(root: place.root, relative: relative),
               case .file(let copied) = BackendCloudBootFilesDisk.read(root: copy(place.sourceId), relative: relative) else { return false }
@@ -389,9 +609,9 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         // The same bytes: nothing to choose.
         if arrived.rawHash == held { try settled(place.sourceId, relative, arrived.rawHash); return true }
         guard let mine = try await engine.currentVersion(sourceId: place.sourceId, relative: relative), mine.rawHash == held else { return false }
-        let pick = CloudBootFilesRules.newest(local: .init(at: mine.createdAt, device: mine.originDevice, firstCopy: mine.parents.isEmpty),
-                                              arrived: .init(at: arrived.createdAt, device: arrived.originDevice, firstCopy: arrived.parents.isEmpty),
-                                              now: now())
+        // 14 Dec: AI instruction files go newest wins; rule J (a first saved copy loses) does not apply to them.
+        let pick = CloudBootFilesRules.newestInstructionFile(local: .init(at: mine.createdAt, device: mine.originDevice),
+                                                             arrived: .init(at: arrived.createdAt, device: arrived.originDevice), now: now())
         if pick == .local {
             try keep(bytes, hash: arrived.rawHash, sourceId: place.sourceId, relative: relative, device: arrived.originDevice, at: arrived.createdAt)
             try settled(place.sourceId, relative, arrived.rawHash)
@@ -430,11 +650,19 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(when) / 1000)],
                                                ofItemAtPath: root.appendingPathComponent(relative).path)
     }
-    /// True when this file was already replaced by a newer version twice within the last hour (two Macs swapping).
-    func swapping(_ sourceId: String, _ relative: String) throws -> Bool {
-        let count = try state().first("SELECT COUNT(*) FROM boot_applied WHERE source_id=? AND path=? AND how='newer' AND at>?",
-                                      [.text(sourceId), .text(relative), .int(now() - 3_600_000)])?.int(0) ?? 0
-        return count >= 2
+    /// Both newer-timestamp writes and next-version updates count toward the two replacements per hour.
+    /// When `returning` is set,
+    /// only one that brings back bytes a write here replaced within that hour is a swap (three real edits made on
+    /// another Mac within an hour still arrive); nil = any third replacement (the one rule, as before).
+    func swapping(_ sourceId: String, _ relative: String, returning hash: String? = nil) throws -> Bool {
+        let since = now() - 3_600_000
+        let count = try state().first("SELECT COUNT(*) FROM boot_applied WHERE source_id=? AND path=? AND how IN ('newer','updated') AND at>?",
+                                      [.text(sourceId), .text(relative), .int(since)])?.int(0) ?? 0
+        guard count >= 2 else { return false }
+        guard let hash else { return true }
+        return try state().first(
+            "SELECT 1 FROM boot_applied a JOIN boot_replaced r ON r.seq=a.seq WHERE a.source_id=? AND a.path=? AND a.at>? AND r.hash=?",
+            [.text(sourceId), .text(relative), .int(since), .text(hash)]) != nil
     }
 
     /// Versions "kept beside" before this build (and any an earlier pass could not settle) follow the same rule, once
@@ -593,7 +821,7 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         }
         guard let place = found else { return .notPossible("not-listed") }
         guard CloudBootFilesRules.refusal(kind: place.kind, relative: change.relative) == nil else { return .notPossible("not-a-boot-file") }
-        guard let earlier = try await held(hash: previous), CloudBootFilesRules.isText(earlier),
+        guard let earlier = try await held(hash: previous), CloudBootFilesRules.acceptsContent(kind: place.kind, relative: change.relative, bytes: earlier),
               earlier.count <= CloudBootFilesFormat.maximumFileBytes else { return .earlierVersionGone }
         let current: Data
         switch BackendCloudBootFilesDisk.read(root: place.root, relative: change.relative) {
@@ -619,10 +847,10 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
     public func review(_ id: String) async throws -> BackendCloudBootFilesReview? {
         await enter()
         defer { leave() }
-        guard let item = try find(id), item.canAccept else { return nil }
+        guard let item = try find(id), item.canAccept, let place = places[item.sourceId] else { return nil }
         let engine = try core()
         let bytes = try await retained(engine, hash: item.hash)
-        guard BackendCloudBrainMemoryHash.bytes(bytes) == item.hash, CloudBootFilesRules.isText(bytes) else { return nil }
+        guard BackendCloudBrainMemoryHash.bytes(bytes) == item.hash, CloudBootFilesRules.acceptsContent(kind: place.kind, relative: item.relative, bytes: bytes) else { return nil }
         let total = String(decoding: bytes, as: UTF8.self).split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }).count
         return BackendCloudBootFilesReview(id: item.id, relative: item.relative, hash: item.hash, bytes: bytes,
                                            reasons: CloudBootFilesRules.runReasons(relative: item.relative, bytes: bytes),
@@ -683,7 +911,15 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
             try put(.keptVersion, sourceId: place.sourceId, identity: place.identity, relative: relative, hash: hash, bytes: Int64(bytes.count),
                     origin: origin, reasons: reasons, at: now())
         case .write:
-            try write(place, relative, bytes: bytes, hash: hash, replacing: local, origin: origin, how: local == nil ? "created" : "updated")
+            // Swap-loop guard (14 Dec): bytes replaced here within the hour coming back a third time: stop; both stay, listed.
+            if local != nil, try swapping(place.sourceId, relative, returning: hash) {
+                try put(.keptVersion, sourceId: place.sourceId, identity: place.identity, relative: relative, hash: hash, bytes: Int64(bytes.count),
+                        origin: origin, reasons: ["local-differs"] + CloudBootFilesRules.runReasons(relative: relative, bytes: bytes), at: now())
+                return
+            }
+            // 15 Dec (part 12, review M1): with the version's own time, so the next one is never taken for an older one.
+            try write(place, relative, bytes: bytes, hash: hash, replacing: local, origin: origin, how: local == nil ? "created" : "updated",
+                      arrivedAt: arrivedAt)
         case .nothing, .captureLocal, .captureRemoval, .useLocal:
             break
         }
@@ -699,9 +935,10 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
             try put(.blocked, sourceId: place.sourceId, identity: place.identity, relative: relative, hash: hash, bytes: Int64(bytes.count),
                     origin: origin, reasons: [reason], at: now())
         }
+        if settingsManaged, CloudBootFilesRules.settingsFile(kind: place.kind, relative: relative) { return }
         // Asked again at the point of writing: what lane A's engine let through is not taken on trust.
         guard CloudBootFilesRules.refusal(kind: place.kind, relative: relative) == nil, bytes.count <= CloudBootFilesFormat.maximumFileBytes,
-              CloudBootFilesRules.isText(bytes), BackendCloudBrainMemoryHash.bytes(bytes) == hash else {
+              CloudBootFilesRules.acceptsContent(kind: place.kind, relative: relative, bytes: bytes), BackendCloudBrainMemoryHash.bytes(bytes) == hash else {
             try stopped("not-a-boot-file")
             return
         }
@@ -773,9 +1010,9 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         var written: [String] = [], touched: [String: BackendCloudBootFilesPlace] = [:]
         for id in ids {
             guard let item = try find(id), item.canAccept, let place = places[item.sourceId] else { continue }
-            let bytes = try await retained(engine, hash: item.hash)
+            let bytes = try await verifiedVersionBytes(engine, hash: item.hash)
             guard BackendCloudBrainMemoryHash.bytes(bytes) == item.hash, CloudBootFilesRules.refusal(kind: place.kind, relative: item.relative) == nil,
-                  bytes.count <= CloudBootFilesFormat.maximumFileBytes, CloudBootFilesRules.isText(bytes),
+                  bytes.count <= CloudBootFilesFormat.maximumFileBytes, CloudBootFilesRules.acceptsContent(kind: place.kind, relative: item.relative, bytes: bytes),
                   !BackendCloudBootFilesDisk.setupHoldsSecret(kind: place.kind, relative: item.relative, bytes: bytes) else { continue }
             let previous: Data?
             var replaced: String?

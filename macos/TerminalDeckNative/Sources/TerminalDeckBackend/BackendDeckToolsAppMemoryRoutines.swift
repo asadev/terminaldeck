@@ -58,6 +58,8 @@ public enum BackendDeckToolsAppMemory {
     }
     /// The time budget for searching the AI app's own memory notes (memory_search's first part).
     static let notesSeconds: Double = 10
+    /// What that first part answers: which memories were searched, and what they held.
+    struct NotesAnswer: Sendable { let scope: Scope; let hits: [NativeRPCValue] }
     public static func definitions(service: (any BackendDeckToolsAppMemoryService)?, access: BackendDeckToolsAppAccess) throws -> [BackendDeckToolsDefinition] {
         try K.definitions(module: "memory-tools", access: access, consent: { id, _, args in
             let path = try K.optStr(args, "path")
@@ -79,13 +81,20 @@ public enum BackendDeckToolsAppMemory {
                 async let deckPart = DeckMemoryTools.search(access: access, context: context, query: query, limit: limit, since: since, until: until)
                 let scope: Scope, hits: [NativeRPCValue]
                 do {
-                    scope = try await self.scope(service: service, access: access, context: context, project: K.optStr(args, "project"))
-                    let memory = try self.service(service), ids = scope.spaces.compactMap { $0["id"].string }
-                    let outcome = await BackendMCPCallBudget.within(notesSeconds) { () async -> Result<[NativeRPCValue], any Error> in
-                        do { return .success(try await memory.searchIn(query, spaces: ids, limit: limit)) } catch { return .failure(error) }
+                    let project = try K.optStr(args, "project")
+                    // Finding which notes to search waits on the same memory
+                    // worker as the search itself, so it is inside the budget too. It was outside, and a busy worker held
+                    // the whole call past the AI app's own limit even though Deck Memory had already answered.
+                    let outcome = await BackendMCPCallBudget.within(notesSeconds) { () async -> Result<NotesAnswer, any Error> in
+                        do {
+                            let found = try await self.scope(service: service, access: access, context: context, project: project)
+                            let memory = try self.service(service), ids = found.spaces.compactMap { $0["id"].string }
+                            return .success(NotesAnswer(scope: found, hits: try await memory.searchIn(query, spaces: ids, limit: limit)))
+                        } catch { return .failure(error) }
                     }
                     guard let outcome else { throw K.refused("Your own memory notes did not answer within \(Int(notesSeconds)) seconds.") }
-                    hits = try outcome.get()
+                    let answered = try outcome.get()
+                    scope = answered.scope; hits = answered.hits
                 } catch {
                     let deck = await deckPart
                     guard let deck else { throw error }

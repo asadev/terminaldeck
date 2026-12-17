@@ -108,7 +108,7 @@ struct PhoneDevicesHostTests {
         .init("canControl", .bool(true)), .init("note", .string(""))])
 
     private func connect(level: BackendINT2PhoneAccessLevel, extra: [BackendRemoteHostFeature] = [], linked: Bool = true,
-                         encodes: Bool = true) async throws -> (BackendRemoteHost, BackendPhoneDevices.Installation, Wire, Engine, UUID, BackendRemoteTrustStore, URL) {
+                         encodes: Bool = true, macPermission: (@Sendable () async throws -> Void)? = nil) async throws -> (BackendRemoteHost, BackendPhoneDevices.Installation, Wire, Engine, UUID, BackendRemoteTrustStore, URL) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("SIMS-" + UUID().uuidString)
         let trust = BackendRemoteTrustStore(directory: dir.appendingPathComponent("remote"))
         try await trust.open()
@@ -126,6 +126,7 @@ struct PhoneDevicesHostTests {
             power: { id, on in await engine.power(id, on); return .object([.init("ok", .bool(true)), .init("id", .string("android:emulator-5560"))]) },
             stream: { id, _ in
                 if id.hasPrefix("mac:") {
+                    try await macPermission?()
                     await engine.captureRequest()
                     await MacScreenAvailability.progress(MacScreenAvailability.waking)
                 }
@@ -296,8 +297,8 @@ struct PhoneDevicesHostTests {
 
     /// 9 Nov (Asad: "streaming simulator from ios app is too slow … but mac screen streaming is good and fast"): a
     /// simulator goes at this Mac's pace (the phones still ask 15 a second, at most 24 before), up to the Mac's 60, and a
-    /// watch opens on the row the phone's list just read instead of reading the whole list again (16 s on 9 Nov).
-    @Test func aSimulatorGoesAtTheMacsPaceAndOpensOnTheListedRow() async throws {
+    /// watch now rechecks the running state, so a stopped device cannot open from a cached row.
+    @Test func aSimulatorGoesAtTheMacsPaceAndRechecksTheListedRow() async throws {
         let (host, installation, wire, engine, id, trust, dir) = try await connect(level: .full)
         defer { Task { await installation.stop(); await host.stop(); await trust.close(); try? FileManager.default.removeItem(at: dir) } }
         await host.receive(id, text: #"{"t":"sims.list","rid":"l1"}"#)
@@ -305,7 +306,7 @@ struct PhoneDevicesHostTests {
         let lists = await engine.lists
         await host.receive(id, text: #"{"t":"sims.watch","rid":"w1","id":"\#(Self.iphone)","maxWidth":1080,"quality":60,"fps":15,"video":["h264"]}"#)
         try await waitFor { await !wire.rows("sims.video").isEmpty }
-        #expect(await engine.lists == lists, "the watch opened on the row the list had just read")
+        #expect(await engine.lists > lists, "the watch rechecked the device instead of trusting the last list")
         #expect(await installation.devices.pace(Self.iphone) == BackendPhoneDevices.devicePace)
         await host.receive(id, text: #"{"t":"sims.watch","rid":"w2","id":"\#(Self.iphone)","maxWidth":1080,"quality":60,"fps":60,"video":["h264"]}"#)
         try await waitFor { await installation.devices.pace(Self.iphone) == 60 }
@@ -389,6 +390,34 @@ struct PhoneDevicesHostTests {
             try await waitFor { await engine.wakePermissions.count == 2 }
             #expect(await engine.wakePermissions == [level == .full, level == .full])
         }
+    }
+
+    /// Review R15 (12 Dec): macOS refusing Screen Recording (now, or remembered from earlier) ends the phone's open as
+    /// off, with the Mac's Settings page named, instead of "Waiting for permission on the Mac" for ever; the next open
+    /// asks again and goes live once allowed.
+    @Test func aRefusedScreenRecordingRequestEndsTheOpenAsOff() async throws {
+        final class Permission: @unchecked Sendable { var granted = false; var requests = 0 }
+        let permission = Permission()
+        let (host, installation, wire, _, id, trust, dir) = try await connect(level: .full, macPermission: {
+            try await MacScreenAvailability.requestRecording(granted: { permission.granted },
+                request: { permission.requests += 1; return permission.granted }, progress: MacScreenAvailability.progress)
+        })
+        defer { Task { await installation.stop(); await host.stop(); await trust.close(); try? FileManager.default.removeItem(at: dir) } }
+        await host.receive(id, text: #"{"t":"sims.watch","rid":"denied","id":"mac:1","maxWidth":1600,"quality":70,"video":["h264"]}"#)
+        try await waitFor { await wire.rows("sims.state").contains { $0["state"].string == "ended" } }
+        let states = await wire.rows("sims.state")
+        #expect(states.contains { $0["state"].string == "opening" && $0["note"].string == "Waiting for permission on the Mac." })
+        #expect(states.last?["state"].string == "ended")
+        #expect(states.last?["note"].string == "Screen Recording is off on the Mac.")
+        #expect(await wire.rows("sims.video").isEmpty)
+        // An earlier refusal: the next open asks macOS again and ends the same way, never left waiting.
+        await host.receive(id, text: #"{"t":"sims.watch","rid":"again","id":"mac:1","maxWidth":1600,"quality":70,"video":["h264"]}"#)
+        try await waitFor { await wire.rows("sims.state").filter { $0["state"].string == "ended" }.count == 2 }
+        #expect(permission.requests == 2)
+        // Allowed in System Settings: the next open goes live.
+        permission.granted = true
+        await host.receive(id, text: #"{"t":"sims.watch","rid":"allowed","id":"mac:1","maxWidth":1600,"quality":70,"video":["h264"]}"#)
+        try await waitFor { await !wire.rows("sims.video").isEmpty }
     }
 
     @Test func aMissingDisplayIdentityCanRecoverThroughTheMainDisplay() async throws {

@@ -18,7 +18,7 @@ extension NativeCompositionProduction {
             guard case .tool(let native) = call else { throw CancellationError() }
             let caller = try await authority.resolve(native).caller
             if id == AGTDirectory.hootID {
-                guard !mutation, caller.kind == .local else { throw NativeRPCError(code: "not-granted", message: "This caller cannot edit Hoot's owner settings.") }; return
+                guard !mutation, caller.reachesLikeHoot else { throw NativeRPCError(code: "not-granted", message: "This caller cannot edit Hoot's owner settings.") }; return
             }
             guard let row = try await config.agent(id) else { throw NativeRPCError(code: "missing-agent", message: "That saved agent no longer exists.") }
             switch caller.kind {
@@ -109,7 +109,7 @@ extension NativeCompositionProduction {
             case .tool(let native):
                 let caller = try await authority.resolve(native).caller
                 guard !["hooks", "environment_variables"].contains(field) else { throw NativeRPCError(code: "not-granted", message: "Private settings belong to the owner's native editor.") }
-                if caller.kind == .key {
+                if caller.kind == .key && !caller.standsInForHoot {
                     guard let key = caller.keyID else { throw NativeRPCError(code: "not-granted", message: "This profile change has no current key.") }
                     // One .alter entry charges the existing per-call/rate budget.
                     // The actor applies only safe narrowing before owner review.
@@ -130,7 +130,7 @@ extension NativeCompositionProduction {
                     let base = try BackendAGSProfileProjection.settings(updated, defaultProvider: updated["provider"].string ?? "claude")
                     return try await ags.store.controlsView(profile: id, base: base)
                 }
-                guard caller.kind == .local else { throw NativeRPCError(code: "not-granted", message: "This worker cannot change agent settings.") }
+                guard caller.reachesLikeHoot else { throw NativeRPCError(code: "not-granted", message: "This worker cannot change agent settings.") }
                 let revision = try await ags.store.currentRevision()
                 try await authorize(call, "agents.settings_set", original, "Save the reviewed setting for \(id).")
                 try await require(call, id, true)

@@ -757,3 +757,13 @@ public actor BackendCodeBackupHolder {
         self.service = service; self.actions = actions
     }
 }
+
+extension BackendCodeBackupProjects {
+    /// Arrival cannot use list(), which intentionally turns a failed UI read into an empty list.
+    public func arrivalB2RegisteredProjects() async throws -> [PROJProject] {
+        try Task.checkCancellation()
+        let result = try await projects()
+        try Task.checkCancellation()
+        return result.filter { $0.id != PROJProjects.independentID }
+    }
+}

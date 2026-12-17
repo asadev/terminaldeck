@@ -190,11 +190,9 @@ final class MacRemoteUITests: XCTestCase {
             XCTAssertEqual(rows.map(\.name), ["Keep this name"])
             let running = NativeRemoteSessionRows.running(state, localIDs: [], links: .empty,
                 liveRefs: [tab: row.ref], moves: [row.ref: move], started: [:])
-            XCTAssertEqual(running.map(\.id), [tab], "The keeper's local-only ids must not filter out a remote viewer")
-            XCTAssertEqual(running.first?.title, "Keep this name")
-            if !move.finished { XCTAssertEqual(running.first?.status, "working") }
-            XCTAssertEqual(NativeCloudLiveChoice.shownOthers(rows, ownIDs: ["machine reach-fixture p1"], links: .empty,
-                liveRefs: ["machine reach-fixture p1": row.ref]).count, 0, "The kept native viewer is still the one row when the host no longer lists it")
+            XCTAssertTrue(running.isEmpty, "An offline viewer gives way to its readable Cloud conversation")
+            XCTAssertEqual(NativeCloudLiveChoice.shownOthers(rows, ownIDs: Set(running.map(\.id)), links: .empty,
+                liveRefs: ["machine reach-fixture p1": row.ref]).map(\.name), ["Keep this name"])
             XCTAssertEqual(NativeCloudLiveChoice.shownOthers(rows, ownIDs: [], links: snapshot).count, 1)
         }
         XCTAssertTrue(NativeRemoteSessionRows.chat("machine reach-fixture c9", links: snapshot))

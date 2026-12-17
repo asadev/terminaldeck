@@ -6,6 +6,69 @@ import TerminalDeckNativeCore
 /// starts authenticated local sockets, and activates the existing Store ledger.
 /// The root calls it once, as this domain's only owner.
 public actor BackendCompositionSessions {
+    private var arrivalOffers: BackendArrivalSiblingOffers.Owner?
+
+    /// Binding only hands over retained owners. It does no IO and starts no session.
+    public func bindArrivalSiblingOffers(_ binding: BackendArrivalSiblingOffers.Binding) throws {
+        guard !stopped, !stopping, !binding.subject.isEmpty else { throw BackendSessionFailure.closed }
+        guard arrivalRows?.id == nil || arrivalRows?.id == binding.id,
+            binding.authority.lifetime === binding.lifetime, binding.authority.subject == binding.subject else {
+            throw BackendArrivalB6Unavailable.siblingOfferOwner
+        }
+        try binding.authority.checkSynchronous()
+        if let kept = arrivalOffers, kept.binding.id == binding.id {
+            guard kept.binding.subject == binding.subject, kept.binding.directory == binding.directory,
+                kept.binding.lifetime === binding.lifetime, kept.binding.code === binding.code else {
+                throw BackendArrivalB6Unavailable.siblingOfferOwner
+            }
+            return
+        }
+        arrivalOffers?.stop()
+        arrivalOffers = BackendArrivalSiblingOffers.Owner(binding: binding)
+    }
+    public func clearArrivalSiblingOffers(id: UUID) {
+        guard arrivalOffers?.binding.id == id else { return }
+        arrivalOffers?.stop()
+        arrivalOffers = nil
+    }
+
+    public func arrivalOfferSibling(_ result: ArrivalGitRestoreResult, lifetime: CloudArrivalWriteLifetime) throws {
+        guard !stopped, !stopping, let owner = arrivalOffers else {
+            throw BackendArrivalB6Unavailable.siblingOfferOwner
+        }
+        try owner.offer(result, lifetime: lifetime)
+    }
+
+    public func arrivalSiblingOffer(snapshot: String, destination: URL, lifetime: CloudArrivalWriteLifetime) throws
+        -> BackendArrivalSiblingOffers.Receipt? {
+        guard !stopped, !stopping, let owner = arrivalOffers else { throw BackendArrivalB6Unavailable.siblingOfferOwner }
+        return try owner.read(snapshot: snapshot, destination: destination, lifetime: lifetime)
+    }
+
+    private var arrivalRows: (id: UUID, project: @Sendable ([NativeRPCValue]) async throws -> [NativeRPCValue])?
+    public func bindArrivalRows(id: UUID, project: @escaping @Sendable ([NativeRPCValue]) async throws -> [NativeRPCValue]) {
+        if let owner = arrivalOffers, owner.binding.id != id {
+            owner.stop(); arrivalOffers = nil
+        }
+        arrivalRows = (id, project)
+    }
+    public func clearArrivalRows(id: UUID) { if arrivalRows?.id == id { arrivalRows = nil } }
+    /// The actual ledger, live manager and durable chat owner supply one projection. This does
+    /// not call restoreJobHistory/openJobHistory or mutate the manager's live list.
+    public func arrivalSessionRows(chats: BackendSessionChats,
+        cloud: [BackendArrivalAppChats.SessionRow], names: [String: String],
+        serviceAliases: [String: String] = [:]) async throws -> BackendArrivalB6SessionRows.Cut {
+        guard !stopped, !stopping else { throw BackendSessionFailure.closed }
+        let live = manager.list()
+        let saved = try await ledger.arrivalSessionSnapshot()
+        let archived = try await chats.arrivalArchivedSessions()
+        let checked = try await ledger.arrivalSessionSnapshot()
+        guard !stopped, !stopping else { throw BackendSessionFailure.closed }
+        guard live == manager.list(), saved == checked else { throw BackendArrivalChats.Failure.changedSource }
+        let cut = try BackendArrivalB6SessionRows.project(saved: saved, live: live, archived: archived,
+            cloud: cloud, names: names, serviceAliases: serviceAliases)
+        return cut
+    }
     public private(set) var chatHost: BackendHOSTClient?
     public func setChatHost(_ client: BackendHOSTClient) { chatHost = client }
 
@@ -432,7 +495,9 @@ public actor BackendCompositionSessions {
             let launchContext = try await dependencies.createContext(input, context)
             let session = try await lifecycle.create(input, context: launchContext)
             return try Self.wire(session)
-        case "session:list": return .array(try manager.list().map(Self.wire))
+        case "session:list":
+            let rows = try manager.list().map(Self.wire)
+            return .array(try await arrivalRows?.project(rows) ?? rows)
         // 27 Oct: this Mac's terminal joining a session gets it drawn as it is now, not its raw tail (`remount`).
         case "session:scrollback": return .string(manager.remount(try context.argument(0, in: args).requireString("session id", nonempty: true)))
         // 28 Oct (Asad: the session follows the device where it was chosen last): [id, cols, rows] the session was
@@ -536,6 +601,7 @@ public actor BackendCompositionSessions {
         guard !stopped else { return .stopped(codexLeases: completedLeases) }
         guard !stopping else { return .blocked("Native session shutdown is already in progress.") }
         stopping = true; defer { stopping = false }
+        arrivalOffers?.stop(); arrivalOffers = nil
         #if TD_HOST_INTEGRATED
         let stopHosted = hostedStopAuthorized
         #else

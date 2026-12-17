@@ -35,6 +35,7 @@ public protocol BackendDeckCoreCatalogueSurface: Sendable {
     func startSession(input: NativeRPCValue, forDevice: String?) async throws -> NativeRPCValue
     func sendChat(_ sessionID: String, text: String) async throws
     func writeToSession(_ sessionID: String, data: String) async throws
+    func bracketedPaste(_ sessionID: String) -> Bool
     func killSession(_ sessionID: String) async throws
     func reportOnSession(session: NativeRPCValue) async throws -> NativeRPCValue
     func reportOnFleet(sessions: [NativeRPCValue], since: Double?, limit: Int, now: Double) async throws -> NativeRPCValue
@@ -67,6 +68,7 @@ public extension BackendDeckCoreCatalogueSurface {
     func startSession(input: NativeRPCValue, forDevice: String?) async throws -> NativeRPCValue { throw BackendSessionFailure.missingCapability("native session start") }
     func sendChat(_ sessionID: String, text: String) async throws { throw BackendSessionFailure.missingCapability("confirmed chat delivery") }
     func writeToSession(_ sessionID: String, data: String) async throws { throw BackendSessionFailure.missingCapability("native session input") }
+    func bracketedPaste(_ sessionID: String) -> Bool { false }
     func killSession(_ sessionID: String) async throws { throw BackendSessionFailure.missingCapability("native session stop") }
     func reportOnSession(session: NativeRPCValue) async throws -> NativeRPCValue { throw BackendSessionFailure.missingCapability("session evidence report") }
     func reportOnFleet(sessions: [NativeRPCValue], since: Double?, limit: Int, now: Double) async throws -> NativeRPCValue { throw BackendSessionFailure.missingCapability("fleet evidence report") }

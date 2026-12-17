@@ -49,11 +49,18 @@ final class NativeCloudAccount {
     /// Review fix 4: one count per window that shows the line; closing one window never stops the others' re-reads.
     @ObservationIgnored private(set) var lineViews = 0
     var lineOpen: Bool { lineViews > 0 }
-    func lineShown(_ shown: Bool) { lineViews = max(0, lineViews + (shown ? 1 : -1)) }
+    func lineShown(_ shown: Bool) {
+        lineViews = max(0, lineViews + (shown ? 1 : -1))
+        updateProgressWatch()
+    }
     /// Review fix 2: the line says "Everything is on your other devices" (its queue is then re-read every 10 seconds).
     @ObservationIgnored private(set) var lineLevel = false
     func lineSays(level: Bool) { lineLevel = level }
-    func networkChanged(_ up: Bool) { if online != up { online = up } }
+    func networkChanged(_ up: Bool) {
+        guard online != up else { return }
+        online = up
+        if up { NativeCloudBrainRegistration.networkReturned() }
+    }
     /// The status line's "Sync now": one full pass (fetch what the Cloud holds, then send what this Mac holds), the
     /// same as Settings → Cloud's. Pressed again while it runs, nothing new starts (here, and in the account's gate).
     func syncNow() {
@@ -471,7 +478,8 @@ final class NativeCloudAccount {
     /// The Cloud page appeared or went away.
     func pageShown(_ open: Bool) {
         let opening = open && !pageOpen
-        pageOpen = open
+        if pageOpen != open { pageOpen = open }
+        updateProgressWatch()
         guard opening else {
             if !open { progressReadTask?.cancel(); progressReadTask = nil; progressRead = true }
             return
@@ -514,9 +522,25 @@ final class NativeCloudAccount {
                 if snapshot.phase == .signedIn || snapshot.phase == .paused { refreshProfile(minimumGap: Self.profileQuietGap) }
             }
         }
+        updateProgressWatch()
+        // Owner, 13 Nov (two-Mac proof): bringing the app to the front also asks, at most once in 30 seconds.
+        becameActive = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in
+                NativeCloudAccount.shared.checkDevices(minimumGap: 30_000_000_000)
+                NativeCloudAccount.shared.refreshProfile(minimumGap: 60_000_000_000)
+            }
+        }
+    }
+    private func updateProgressWatch() {
+        guard pageOpen || lineOpen else {
+            progressWatch?.cancel()
+            progressWatch = nil
+            return
+        }
         // Proof 3 (13 Nov): with the Cloud page open, this Mac's own progress (the first copy, what is still going up,
         // what is still to fetch) is read again every two seconds while something moves, every ten otherwise. Local
         // only: no request to the service.
+        guard progressWatch == nil, service != nil else { return }
         progressWatch = Task { [weak self] in
             var last: UInt64 = 0
             while !Task.isCancelled {
@@ -526,13 +550,6 @@ final class NativeCloudAccount {
                 guard Self.progressCheckDue(snapshot: snapshot, pageOpen: pageOpen, lineShown: lineOpen, lineLevel: lineLevel, sinceLast: now &- last), let service else { continue }
                 last = now
                 await service.refreshLocalProgress()
-            }
-        }
-        // Owner, 13 Nov (two-Mac proof): bringing the app to the front also asks, at most once in 30 seconds.
-        becameActive = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in
-                NativeCloudAccount.shared.checkDevices(minimumGap: 30_000_000_000)
-                NativeCloudAccount.shared.refreshProfile(minimumGap: 60_000_000_000)
             }
         }
     }
@@ -549,7 +566,19 @@ final class NativeCloudAccount {
         let quiet: UInt64 = pageOpen || (lineShown && lineLevel) ? 10 : 30
         return sinceLast >= (moving ? 2 : quiet) * 1_000_000_000 - 100_000_000
     }
+    @ObservationIgnored private var lastSidebarProgressRead: UInt64?
+    /// The sidebar's attention mark and the paired phones' shelf use this same snapshot.
+    /// Give them a coarse update while no view is showing live progress.
+    func refreshSidebarProgressIfDue() async {
+        guard !pageOpen, !lineOpen, let service, snapshot.phase == .signedIn || snapshot.phase == .paused else { return }
+        let now = monotonic()
+        guard lastSidebarProgressRead.map({ now &- $0 >= 60_000_000_000 }) ?? true else { return }
+        lastSidebarProgressRead = now
+        await service.refreshLocalProgress()
+    }
+
     private func stopDeviceWatch() {
+        lastSidebarProgressRead = nil
         progressWatch?.cancel(); progressWatch = nil
         deviceWatch?.cancel(); deviceWatch = nil
         if let becameActive { NotificationCenter.default.removeObserver(becameActive) }; becameActive = nil
@@ -585,7 +614,7 @@ final class NativeCloudAccount {
         observing = Task { [weak self] in
             for await value in await service.events() {
                 guard !Task.isCancelled, let self else { return }
-                snapshot = value
+                if NativeStateChanges.differs(snapshot, value, "cloud.snapshot") { snapshot = value }
                 // Status-line lane: the account's room left, from the same status read.
                 let left = await service.storageLeft()
                 if storageLeft != left { storageLeft = left }

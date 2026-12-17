@@ -126,14 +126,16 @@ struct DeckPromptGlyph: Shape {
 struct DeckWorkingPulse: ViewModifier {
     let on: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var low = false
+    static let pulse = Animation.easeInOut(duration: 1.1).repeatForever(autoreverses: true)
+
+    static func opacity(on: Bool, low: Bool, reduceMotion: Bool) -> Double {
+        on && low && !reduceMotion ? 0.35 : 1
+    }
 
     func body(content: Content) -> some View {
-        content
-            .opacity(on && low && !reduceMotion ? 0.35 : 1)
-            .animation(on && !reduceMotion ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true) : .default, value: low)
-            .onAppear { low = on }
-            .onChange(of: on) { _, now in low = now }
+        NativePresentationRepeat(active: on, animation: on && !reduceMotion ? Self.pulse : .default) { low in
+            content.opacity(Self.opacity(on: on, low: low, reduceMotion: reduceMotion))
+        }
     }
 }
 

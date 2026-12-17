@@ -85,6 +85,11 @@ public struct BackendRemoteServeAccountService: Sendable {
     }
     /// Every login, one row per login (`prefer`: the one a session runs as stays when it has a copy).
     public func everyAccount(prefer: String? = nil) async throws -> [NativeRPCValue] {
+        let (profiles, rows) = try await accountRows()
+        return Self.oneRowPerLogin(rows, profiles: profiles, prefer: prefer)
+    }
+
+    private func accountRows() async throws -> ([BackendAccountProfile], [NativeRPCValue]) {
         let profiles = try await list(), probe = self.probe
         // Preserve listProfiles order even when probes finish in a different
         // order; a failing probe omits signIn instead of inventing unknown.
@@ -96,7 +101,7 @@ public struct BackendRemoteServeAccountService: Sendable {
             for await row in group { rows.append(row) }
             return rows.sorted { $0.0 < $1.0 }.map(\.1)
         }
-        return Self.oneRowPerLogin(rows, profiles: profiles, prefer: prefer)
+        return (profiles, rows)
     }
     /// 28 Oct (phone review: one address listed twice in Switch account): the rule this Mac's own lists use
     /// (`CodingAILogins.oneRowPerEmail`), so a phone and the Mac show the same rows. Two rows of one AI that hold the
@@ -117,7 +122,18 @@ public struct BackendRemoteServeAccountService: Sendable {
     }
     public func read(_ sessionID: String) async throws -> (current: NativeRPCValue, accounts: [NativeRPCValue]) {
         let reading = await attribution(sessionID)
-        let accounts = try await everyAccount(prefer: reading?.reason == nil ? reading?.profileId : nil)
+        let (profiles, rows) = try await accountRows()
+        let signIn = Dictionary(rows.compactMap { row -> (String, CodingAISignIn)? in
+            guard let id = row["id"].string, row["signIn"].fields != nil else { return nil }
+            return (id, CodingAIAccountsParse.signIn(CodingAIJSON(row["signIn"].foundation)))
+        }, uniquingKeysWith: { first, _ in first })
+        let names = AccountChipRules.loginNames(profiles.map {
+            CodingAIAccount(id: $0.id, name: $0.name, provider: $0.provider, system: $0.system)
+        }, signIn: signIn)
+        let accounts = rows.map { row -> NativeRPCValue in
+            guard let id = row["id"].string, let name = names[id], let fields = row.fields else { return row }
+            return .object(fields + [.init("displayName", .string(name))])
+        }
         guard let reading, reading.reason == nil, let id = reading.profileId else { return (.null, accounts) }
         if let known = accounts.first(where: { $0["id"].string == id }) { return (known, accounts) }
         // A deleted profile can remain established on a running process. It

@@ -60,7 +60,7 @@ extension NativeCompositionProduction {
 
 private enum NativeCompositionINT2HootScope {
     static func requireOwner(_ context: BackendDeckCoreSecurityCallContext, runtime: BackendCopilotSessionRuntime) throws {
-        guard context.caller.kind == .local, !context.cancellation.isCancelled else {
+        guard context.caller.reachesLikeHoot, !context.cancellation.isCancelled else {
             throw NativeRPCError(code: "access-denied", message: "The desk Hoot conversation belongs to this Mac's owner. This caller has no explicit desk-chat grant.")
         }
         guard context.native.sessionID.isEmpty || context.native.sessionID != runtime.structuredChat?.conversationID else {

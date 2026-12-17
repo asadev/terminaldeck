@@ -2,6 +2,13 @@ import Foundation
 import TerminalDeckNativeCore
 
 public enum BackendINT2PhoneAccessMCP {
+    static func allows(_ caller: BackendDeckToolsAppCaller, tier: BackendMCPTier) -> Bool {
+        caller.kind == .local || (tier == .read && caller.standsInForHoot)
+    }
+
+    static func allows(_ caller: BackendDeckCoreSecurityCaller, tier: BackendMCPTier) -> Bool {
+        caller.kind == .local || (tier == .read && caller.standsInForHoot)
+    }
     /// remote.device_access_set's arguments: the levels the Devices screen offers, in its order (#153).
     static var setSchema: String {
         #"{"type":"object","properties":{"deviceId":{"type":"string"},"level":{"type":"string","enum":["#
@@ -22,7 +29,7 @@ public enum BackendINT2PhoneAccessMCP {
             let spec = try BackendMCPTool(id: id, wireName: wire, description: title,
                 inputSchema: NativeRPCValue.parseJSON(Data(schema.utf8)), tier: tier)
             return .init(spec: spec, title: title, index: title, audience: "hoot") { context, args in
-                guard try await access.caller(context).kind == .local else {
+                guard Self.allows(try await access.caller(context), tier: tier) else {
                     throw NativeRPCError(code: "access-denied", message: "A device or outside agent cannot grant itself access.")
                 }
                 let device = args["deviceId"].string
@@ -35,7 +42,7 @@ public enum BackendINT2PhoneAccessMCP {
                 try await access.authorize(context, id, args, tier,
                     tier == .read ? title : "Change device \(device ?? "") access to \(args["level"].string ?? "")", tier == .alter)
                 try Task.checkCancellation()
-                guard try await access.caller(context).kind == .local else { throw NativeRPCError(code: "access-denied", message: "The device-access owner changed.") }
+                guard Self.allows(try await access.caller(context), tier: tier) else { throw NativeRPCError(code: "access-denied", message: "The device-access owner changed.") }
                 if tier == .alter, let device {
                     guard await trust.isApproved(device) else { throw NativeRPCError(code: "access-denied", message: "This device was revoked while approval was pending.") }
                     try await trust.setPhoneAccess(device, level: BackendINT2PhoneAccessLevel(rawValue: args["level"].string!))

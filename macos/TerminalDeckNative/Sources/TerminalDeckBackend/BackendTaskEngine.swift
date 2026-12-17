@@ -3,6 +3,25 @@ import TerminalDeckNativeCore
 
 public actor BackendTaskEngine: BackendTaskExecuting {
     public let store: BackendTaskStore
+    private var arrivalRuntime = BackendArrivalTaskRuntimeAccess()
+    private var arrivalRemovals: [String: BackendArrivalTaskRemovalAuthority] = [:]
+    private struct ArrivalRemovalJob: Sendable {
+      let token: UUID
+      let task: Task<Void, any Error>
+    }
+    private var arrivalRemovalJobs: [String: ArrivalRemovalJob] = [:]
+    private struct ArrivalRoutineRun: Sendable {
+      let id: String
+      let lease: BackendArrivalBackgroundLeaseV2
+      let fingerprint: String
+      let cancellation: BackendMCPCancellation
+      let start: Task<BackendArrivalBackgroundStart, any Error>
+      let fence: BackendArrivalTaskRuntimeAccess.Fence
+      var fencing = false
+      var confirmedExit = false
+      var fenceJob: Task<Void, any Error>?
+    }
+    private var arrivalRoutineRuns: [String: ArrivalRoutineRun] = [:]
     private let config: BackendTaskConfiguration, goals: BackendGoalStore, access: BackendTaskSessionAccess
     private let workspace: @Sendable (BackendTaskRecord) async throws -> String
     private let knowledge: (@Sendable (BackendTaskRecord) async throws -> String)?
@@ -66,6 +85,218 @@ public actor BackendTaskEngine: BackendTaskExecuting {
         self.store = store; config = configuration; self.goals = goals; self.access = access
         self.workspace = workspace; self.knowledge = knowledge; self.knowledgeAdapter = knowledgeAdapter; self.outgoing = outgoing; self.notifications = notifications; self.problem = problem; self.settings = settings; self.profileID = profileID; self.usageBaseline = usageBaseline; self.runtimeAccess = runtime; self.runCalendar = calendar
     }
+    public func installArrivalRuntimeAccess(_ runtime: BackendArrivalTaskRuntimeAccess) throws {
+      guard arrivalRemovals.isEmpty, arrivalRemovalJobs.isEmpty, arrivalRoutineRuns.values.allSatisfy(\.confirmedExit) else {
+        throw ArrivalReceiveFailure.ownerBusy
+      }
+      arrivalRuntime = runtime
+    }
+
+    private func arrivalRequireUnreserved(_ id: String) throws {
+      guard arrivalRemovals[id] == nil else { throw ArrivalReceiveFailure.ownerBusy }
+    }
+
+    func arrivalDispatchRemoval(_ entry: ArrivalEntry, actor: CloudDeleteActor,
+      lease: BackendArrivalW8Delete.Lease) async throws {
+      guard let id = BackendCloudKindsTasks.kind.id(of: entry.recordId), arrivalRemovalJobs[id] == nil else {
+        throw ArrivalReceiveFailure.ownerBusy
+      }
+      let token = UUID()
+      let job = Task { try await self.arrivalRemoveOwned(entry, actor: actor, lease: lease) }
+      arrivalRemovalJobs[id] = .init(token: token, task: job)
+      defer { if arrivalRemovalJobs[id]?.token == token { arrivalRemovalJobs[id] = nil } }
+      try await withTaskCancellationHandler {
+        try await job.value
+      } onCancel: { job.cancel() }
+    }
+
+    func arrivalRemoveOwned(_ entry: ArrivalEntry, actor: CloudDeleteActor,
+      lease: BackendArrivalW8Delete.Lease) async throws {
+      try active(); try entry.validate()
+      try lease.withMutation { try lease.require([entry]) }
+      if entry.removed != nil {
+        guard let index = BackendArrivalB9KeeperTransactions.acceptedIndex,
+          let validate = arrivalRuntime.validatePublication else { throw BackendArrivalW8Delete.Failure.invalidHistory }
+        try lease.withMutation { try validate(index) }
+      }
+      guard let id = BackendCloudKindsTasks.kind.id(of: entry.recordId), entry.kind == "tasks" else {
+        throw BackendArrivalW8Delete.Failure.invalidAuthority
+      }
+      try arrivalRequireUnreserved(id)
+      guard let expected = try await store.byID(id), expected.isLocal else { throw CloudFailure.versionChanged }
+      try arrivalRequireUnreserved(id)
+      let originals = entry.removed == nil ? [entry] : try store.recordDeletes.arrivalOriginals().filter {
+        $0.recordId == entry.recordId && entry.parents.contains($0.versionId)
+      }
+      let authority = try BackendArrivalTaskRemovalAuthority(entry: entry, expected: expected,
+        actor: actor, lease: lease, originals: originals, ledger: store.recordDeletes,
+        validatePublication: arrivalRuntime.validatePublication)
+      guard let commitRemoval = arrivalRuntime.commitRemoval else {
+        throw BackendArrivalW8Delete.Failure.missingWriterLease
+      }
+      // G37 is an original-aware read, not an invented empty links list. It also refuses an
+      // archive that has not been activated by the account's existing attach lifecycle.
+      let links = try await store.arrivalReadLinks(taskId: id)
+      guard let current = try await store.byID(id), current == expected else { throw CloudFailure.versionChanged }
+      try arrivalRequireUnreserved(id)
+      if entry.removed == nil {
+        guard entry.payload.raw["comments"] == links.comments.raw,
+          entry.payload.raw["attachments"] == .array(links.attachments.map(NativeRPCValue.string)),
+          entry.payload.raw["runHistory"] == .array(links.runHistory.map(NativeRPCValue.string)) else {
+          throw CloudFailure.versionChanged
+        }
+      }
+      // Resolve effect requirements after all preflight suspension: an engine launch or
+      // verifier can have reserved the task while its original links were being read.
+      let sessionEffect = expected.sessionID != nil || authority.state.seatSessionID != nil
+        || expected.assigneeKind == BackendAGTLeadSeats.kind || starting.contains(id) || setupStarts[id] != nil || checks[id] != nil
+      let hootEffect = expected.assigneeKind == "hoot" || expected.value["hootTurnOpen"].bool == true || (hootWaiting[id] ?? 0) > 0
+      guard !sessionEffect || arrivalRuntime.removeSession != nil,
+        !hootEffect || arrivalRuntime.removeHoot != nil else { throw BackendArrivalW8Delete.Failure.missingWriterLease }
+      try authority.retainOriginal()
+      try authority.withMutation { arrivalRemovals[id] = authority }
+      defer {
+        authority.invalidate()
+        if arrivalRemovals[id] === authority { arrivalRemovals[id] = nil }
+      }
+      let launch = jobs[id], check = checks[id], setup = setupStarts[id]
+      let hoot = hootLive[id].flatMap { hootJobs[$0.token] }
+      try authority.withMutation {
+        // Invalidate pending turns before a native stop suspends. A later queued turn keeps
+        // its task's original epoch and cannot post a completed answer after this removal.
+        hootEpoch[id, default: 0] += 1
+      }
+      if sessionEffect, let remove = arrivalRuntime.removeSession { try await remove(expected, authority) }
+      if hootEffect, let remove = arrivalRuntime.removeHoot { try await remove(expected, authority) }
+      try authority.check()
+      // Task cancellation can execute arbitrary handlers inline. Native owners have now
+      // confirmed absence under their actual reservations; cancel outside ledger/lifetime locks.
+      launch?.cancel(); check?.cancel(); setup?.cancel(); hoot?.cancel()
+      // These exact jobs belong to this task, never another task or the whole Hoot chain.
+      // Their errors need no success interpretation: the typed runtime has independently
+      // confirmed the execution stopped, and the final writer still compares the entire row.
+      if let launch { _ = await launch.result }
+      if let check { _ = await check.result }
+      if let setup { await setup.value }
+      if let hoot { await hoot.value }
+      try authority.effectsCompleted()
+      try await BackendArrivalTaskRemovalAuthority.$current.withValue(authority) {
+        try await commitRemoval(expected, authority)
+      }
+      // A callback completing is not record verification. Reopen the same store and check
+      // its durable deletion attribution before dropping engine bookkeeping.
+      guard try await store.byID(id) == nil,
+        let removed = try await store.byID(id, includeTrash: true),
+        removed.value["deletedGroup"].string == actor.group,
+        removed.value["deletedScope"].string == CloudDeleteScope.everywhere.rawValue else {
+        throw CloudFailure.checksumMismatch
+      }
+      try authority.withBookkeeping {
+        restartTasks[id] = nil; decisionNudges[id] = nil
+        jobs[id] = nil; checks[id] = nil; checkGenerations[id] = nil; setupStarts[id] = nil
+        starting.remove(id); launchFolders[id] = nil
+        if let session = expected.sessionID { quiet[session] = nil; observedStatus[session] = nil; closing.remove(session) }
+      }
+      // Goal links stay in the retained original/Trash. The goals owner computes progress from
+      // the final active task set; deletion never removes its goal or reparents other work.
+    }
+
+    func arrivalRunOwned(_ input: BackendRoutinesLaunchInput, lease: BackendArrivalBackgroundLeaseV2,
+      permit: any BackendArrivalBackgroundLaunchPermit) async throws -> BackendArrivalBackgroundStart {
+      try active(); try Self.arrivalValidate(lease)
+      try Task.checkCancellation()
+      guard !input.cancellation.isCancelled else { throw CancellationError() }
+      guard let start = arrivalRuntime.startRoutine, let fence = arrivalRuntime.fenceRoutine else {
+        throw BackendArrivalW8Delete.Failure.missingWriterLease
+      }
+      let fingerprint = try Self.arrivalFingerprint(input)
+      if let prior = arrivalRoutineRuns.values.first(where: { $0.lease.leaseId == lease.leaseId }) {
+        guard prior.lease == lease, prior.fingerprint == fingerprint,
+          prior.cancellation === input.cancellation, !prior.fencing, !prior.confirmedExit else {
+          throw CloudFailure.versionChanged
+        }
+        try permit.withLaunch {}
+        let answer = try await prior.start.value
+        guard let current = arrivalRoutineRuns[prior.id], !current.fencing, !current.confirmedExit else { throw CancellationError() }
+        if case .started(let runId) = answer {
+          guard runId == prior.id else { throw BackendArrivalW8Delete.Failure.unexpectedAnswer }
+          try permit.withLaunch {}
+        }
+        return answer
+      }
+      guard !arrivalRoutineRuns.values.contains(where: { $0.lease.itemId == lease.itemId && !$0.confirmedExit }) else {
+        throw ArrivalReceiveFailure.ownerBusy
+      }
+      // The prepared run is addressable even if its start reply is lost. The service-issued
+      // lease id names only this engine-owned attempt; all six receipt fields still fence it.
+      let id = lease.leaseId
+      let job: Task<BackendArrivalBackgroundStart, any Error> = try permit.withLaunch {
+        guard !input.cancellation.isCancelled else { throw CancellationError() }
+        // The actual task/session owner receives the SAME permit and six-field receipt, and
+        // must consume it again at its physical launch. This reservation starts no process.
+        let job = Task { try await start(id, input, lease, permit) }
+        arrivalRoutineRuns[id] = .init(id: id, lease: lease, fingerprint: fingerprint,
+          cancellation: input.cancellation, start: job, fence: fence)
+        return job
+      }
+      let answer = try await job.value
+      guard let current = arrivalRoutineRuns[id], current.lease == lease else { throw CloudFailure.versionChanged }
+      switch answer {
+      case .started(let runId):
+        guard runId == id else { throw BackendArrivalW8Delete.Failure.unexpectedAnswer }
+        guard !current.fencing, !current.confirmedExit else { throw CancellationError() }
+        try permit.withLaunch {}
+        return answer
+      case .notStarted:
+        // The execution owner guarantees absence. Keep the exact fenced receipt for a replay;
+        // an old claim must never create another task after a confirmed no-process outcome.
+        arrivalRoutineRuns[id]?.confirmedExit = true
+        return .notStarted
+      }
+    }
+
+    func arrivalFenceOwnedRun(runId: String, lease: BackendArrivalBackgroundLeaseV2) async throws {
+      guard var owned = arrivalRoutineRuns[runId], owned.lease == lease else { throw CloudFailure.versionChanged }
+      if owned.confirmedExit { return }
+      if let fence = owned.fenceJob { try await fence.value; return }
+      owned.fencing = true
+      owned.start.cancel()
+      let stop = owned.fence, start = owned.start
+      let job = Task {
+        try await stop(runId, lease)
+        _ = await start.result
+      }
+      owned.fenceJob = job; arrivalRoutineRuns[runId] = owned
+      do {
+        try await job.value
+        // A late launch cannot escape confirmation: the real owner fences the prepared id,
+        // drains its creation callbacks, and proves no process remains before returning.
+        guard arrivalRoutineRuns[runId]?.lease == lease else { throw CloudFailure.versionChanged }
+        arrivalRoutineRuns[runId]?.confirmedExit = true
+        arrivalRoutineRuns[runId]?.fenceJob = nil
+      } catch {
+        // Failed confirmation keeps ownership and can be retried only for this exact run.
+        arrivalRoutineRuns[runId]?.fenceJob = nil
+        throw error
+      }
+    }
+
+    private static func arrivalValidate(_ lease: BackendArrivalBackgroundLeaseV2) throws {
+      try CloudArrivalWire.uuid(lease.leaseId); try CloudArrivalWire.uuid(lease.deviceId)
+      try CloudArrivalWire.uuid(lease.requestId)
+      guard !lease.itemId.isEmpty, !lease.itemId.contains("\0"), BackendCloudVersionKeeper.isSha(lease.definitionHash),
+        lease.fence.first.map({ ("1"..."9").contains(String($0)) }) == true,
+        lease.fence.allSatisfy({ $0.isASCII && $0.isNumber }) else { throw BackendArrivalW8Delete.Failure.invalidAuthority }
+    }
+    private static func arrivalFingerprint(_ input: BackendRoutinesLaunchInput) throws -> String {
+      guard input.timeoutMs.isFinite, input.timeoutMs > 0 else { throw CloudFailure.invalidRequest }
+      let value = NativeRPCValue.object([.init("command", .string(input.command)),
+        .init("args", .array(input.args.map(NativeRPCValue.string))), .init("cwd", .string(input.cwd)),
+        .init("env", .object(input.env.map { .init($0.key, .string($0.value)) })),
+        .init("stdin", .string(input.stdin)), .init("timeout", .number(input.timeoutMs))])
+      return CloudSyncBytes.hash(try CloudWire.canonical(CloudValue(value)))
+    }
+
     private var hostedTaskChats: @Sendable () async -> Set<String> = { [] }
     private var businessDecision: (@Sendable (BackendTaskRecord) async -> String?)?
     /// Release tokens already used, by task (U140 #362: dropped when the task is deleted or can no longer start).
@@ -265,7 +496,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
           // must never stop the rest of the queue; before, its error escaped and every queued
           // task behind it, for every agent, waited forever.
           do {
-            guard !stopped, !starting.contains(task.id), await decisionAllowed(task.id), BackendGoalStore.blockers(task, all: try await store.all()).isEmpty else { continue }
+            guard !stopped, arrivalRemovals[task.id] == nil, !starting.contains(task.id), await decisionAllowed(task.id), BackendGoalStore.blockers(task, all: try await store.all()).isEmpty else { continue }
             guard let agent = try await config.agent(task.agentID) else { try await block(task.id, text: "The agent this task was assigned to no longer exists in Terminal Deck."); continue }
             guard agent["status"].string == "active" else { continue }
             guard try await canStartMonthly(agent) else { continue }
@@ -319,7 +550,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
     }
     /// Starts the launch on its own task; from here the task counts as starting (and holds `folder`).
     private func claimLaunch(_ id: String, agent: NativeRPCValue, reply: String?, replyBy: String? = nil, folder: String? = nil) async -> Task<Void, any Error>? {
-        guard !starting.contains(id), await decisionAllowed(id), !starting.contains(id) else { return nil }
+        guard arrivalRemovals[id] == nil, !starting.contains(id), await decisionAllowed(id), arrivalRemovals[id] == nil, !starting.contains(id) else { return nil }
         // L8 (10 Oct): a launch is the engine's own action (the task gate authorizes it). It must not inherit
         // the request context of whoever woke the queue: under Hoot's tasks_plan the new worker's project
         // checks ran against HOOT's folder grant and every launch failed "outside this caller's grant".
@@ -331,8 +562,9 @@ public actor BackendTaskEngine: BackendTaskExecuting {
     private func settleLaunch(_ id: String, job: Task<Void, any Error>, agent: NativeRPCValue) async throws {
         let agentID = agent["id"].string ?? id
         defer { jobs[id] = nil; starting.remove(id); launchFolders[id] = nil }
-            do { try await job.value } catch is CancellationError { if !stopped { try await block(id, text: "This task launch was cancelled.") } }
+            do { try await job.value } catch is CancellationError { if !stopped, arrivalRemovals[id] == nil { try await block(id, text: "This task launch was cancelled.") } }
             catch {
+                if arrivalRemovals[id] != nil { return }
                 let message = error.localizedDescription
                 if message.contains("already have a session running in") || message.contains("sessions running, which is the limit") {
                     _ = try await store.update(id, patch: fields([("process", .string("queued"))]))
@@ -759,12 +991,23 @@ public actor BackendTaskEngine: BackendTaskExecuting {
         }; nudge(); await arm()
     }
     public func stop() async throws {
+        stopped = true
+        let removals = Array(arrivalRemovalJobs.values)
+        for authority in arrivalRemovals.values { authority.invalidate() }
+        for removal in removals { removal.task.cancel() }
+        for removal in removals { _ = await removal.task.result }
+        var arrivalFailure: (any Error)?
+        for run in Array(arrivalRoutineRuns.values) where !run.confirmedExit {
+          do { try await arrivalFenceOwnedRun(runId: run.id, lease: run.lease) }
+          catch { if arrivalFailure == nil { arrivalFailure = error } }
+        }
         restartTasks.removeAll()
         stopped = true; hootJobs.values.forEach { $0.cancel() }; hootJobs.removeAll(); hootChain = nil; hootLive.removeAll(); hootWaiting.removeAll(); timer?.cancel(); timer = nil; let running = Array(jobs.values); running.forEach { $0.cancel() }; jobs.removeAll(); quiet.removeAll(); observedStatus.removeAll()
         let runningChecks = Array(checks.values); runningChecks.forEach { $0.cancel() }; checks.removeAll(); checkGenerations.removeAll()
         for job in running { _ = try? await job.value }; for job in runningChecks { _ = try? await job.value }
         for task in try await store.all() { if let session = task.sessionID { await BackendAGOPTCoordinator.shared.releaseSession(sessionID: session) } }
         try await store.stop(); try await config.stop(); try await goals.stop()
+        if let arrivalFailure { throw arrivalFailure }
         // Session shutdown belongs to the one lifecycle owner, not this engine.
     }
     public func setStatus(_ id: String, status: String) async throws { try await applyStatus(try await record(id), status: status, strict: true) }
@@ -789,6 +1032,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
         if task.isLocal { await localStatusObserver?(task.id, BackendTaskActor.current) }
     }
     private func launch(_ id: String, agent given: NativeRPCValue, reply: String?, replyBy: String? = nil) async throws {
+        try arrivalRequireUnreserved(id)
         let task = try await decidePlaybook(try await record(id)); try requireOutgoing(task)
         let agent = Self.playbookAgent(task, given)
         let name = agent["name"].string ?? task.agentID
@@ -914,6 +1158,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
         if let reusedSession { session = reusedSession }
         else {
             try await requireDecision(id, expected: task)
+            try arrivalRequireUnreserved(id)
             session = try await BackendPCDecisionDelivery.$required.withValue(PCDecisions.requires(task.value)) {
                 try await BackendPCDecisionDelivery.$hostedReference.withValue(PCDecisions.requires(task.value) ? BackendPCDecisionMarker.executionReference(task) : nil) {
                     try await BackendPCDecisionDelivery.$validate.withValue(decisionValidation(task)) { try await access.start(task, launchAgent, cwd, launchBrief, resume) }
@@ -922,6 +1167,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
             await noteTyped(session.id, BackendTaskTypedBriefs.firstLine, task: task)
         }
         let current = try await record(id)
+        try arrivalRequireUnreserved(id)
         guard !stopped, current.value["stopped"].bool != true, current.agentID == task.agentID else { try await access.stop(session.id); return }
         var liveIDs = Set(await access.sessions().filter { $0.exitCode == nil }.map(\.id))
         if access.freshJobChats { liveIDs.insert(session.id) }
@@ -1255,7 +1501,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
         if await appClosing() { return }
         do {
             // Given to someone else, stopped or deleted while it waited its turn: there is nothing to hand over.
-            guard (hootEpoch[id] ?? 0) == epoch, let task = try await store.byID(id), task.value["stopped"].bool != true, kind == .notice || task.assigneeKind == "hoot" else { return }
+            guard arrivalRemovals[id] == nil, (hootEpoch[id] ?? 0) == epoch, let task = try await store.byID(id), task.value["stopped"].bool != true, kind == .notice || task.assigneeKind == "hoot" else { return }
             try await requireDecision(id)
             if PCDecisions.requires(task.value) {
                 guard decisionSafeHoot, turn.decisionScope == BackendPCDecisionMarker.fingerprint(task) else {
@@ -1490,6 +1736,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
         return connection?["hootIdentity"].string ?? task.value["assignee"]["identity"].string ?? "hoot"
     }
     private func record(_ id: String) async throws -> BackendTaskRecord {
+        try arrivalRequireUnreserved(id)
         try await store.requireCompletionFence()
         guard let task = try await store.byID(id) else { throw NativeRPCError.invalidArguments("That task no longer exists.") }
         try await store.requireCompletionFence(); return task

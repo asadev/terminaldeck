@@ -6,7 +6,11 @@ public struct BackendDeckToolsAppCaller: Sendable {
     public enum Kind: String, Sendable { case local, session, key, remote, other }
     public let kind: Kind
     public let sessionID: String?, machineID: String?, keyName: String?, keyID: String?
-    public init(kind: Kind, sessionID: String? = nil, machineID: String? = nil, keyName: String? = nil, keyID: String? = nil) {
+    public let fullControlKey: Bool
+    public var standsInForHoot: Bool { kind == .key && fullControlKey }
+    public var reachesLikeHoot: Bool { kind == .local || standsInForHoot }
+    public init(kind: Kind, sessionID: String? = nil, machineID: String? = nil, keyName: String? = nil, keyID: String? = nil, fullControlKey: Bool = false) {
+        self.fullControlKey = kind == .key && keyID?.isEmpty == false && fullControlKey
         self.kind = kind; self.sessionID = sessionID; self.machineID = machineID; self.keyName = keyName; self.keyID = keyID
     }
 }

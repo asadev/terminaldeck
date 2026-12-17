@@ -116,6 +116,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // A queued message or draft still being written on the outbox's queue lands before the app ends (H1);
+        // the write never needs the main thread, so this cannot hang here.
+        NativeChatOutbox.waitForWrites()
         NativeCrashRelaunch.markClean() // an orderly end: the crash watcher does not open the app again
         NativeAppUpdater.shared.stop()
         AppModel.shared.shutdown()

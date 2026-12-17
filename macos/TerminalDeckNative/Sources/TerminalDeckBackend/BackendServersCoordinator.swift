@@ -10,14 +10,16 @@ public struct BackendServersCaller: Sendable {
     public let context: NativeRPCContext
     public let keyID: String?
     public let machineID: String?
+    public let fullControlKey: Bool
     private let serverAccessEnabled: Bool
     public init(kind: Kind, attended: Bool, context: NativeRPCContext, keyID: String? = nil) {
         self.init(kind: kind, attended: attended, context: context, keyID: keyID, machineID: nil)
     }
     public init(kind: Kind, attended: Bool, context: NativeRPCContext, keyID: String? = nil,
-                machineID: String?, serverAccessEnabled: Bool = BackendDockerMCPServerKeyScope.enabled) {
+                machineID: String?, serverAccessEnabled: Bool = BackendDockerMCPServerKeyScope.enabled, fullControlKey: Bool = false) {
         self.kind = kind; self.attended = attended; self.context = context; self.keyID = keyID
         self.machineID = machineID; self.serverAccessEnabled = serverAccessEnabled
+        self.fullControlKey = kind == .key && keyID?.isEmpty == false && fullControlKey
     }
     public var actsAsOwner: Bool {
         kind == .nativeUI || kind == .local || kind == .key ||
@@ -123,7 +125,7 @@ public actor BackendServersCoordinator {
         }
     }
     private func checkKeyScope(_ caller: BackendServersCaller, server: String?) throws {
-        guard enforceKeyScope, caller.kind == .key else { return }
+        guard enforceKeyScope, caller.kind == .key, !caller.fullControlKey else { return }
         guard let key = caller.keyID, !key.isEmpty else {
             throw NativeRPCError(code: "access-denied", message: BackendDockerMCPServerKeyScope.refusal)
         }
@@ -139,7 +141,7 @@ public actor BackendServersCoordinator {
     public func list(_ caller: BackendServersCaller, projectId: String? = nil) async throws -> NativeRPCValue {
         try await check(caller, .init(operation: "servers:list", tier: .read))
         return .array(try store.list(projectId: projectId).filter { record in
-            !enforceKeyScope || caller.kind != .key || (caller.keyID.map { key in record.aiKeyIDs?.contains(key) == true } ?? false)
+            !enforceKeyScope || caller.kind != .key || caller.fullControlKey || (caller.keyID.map { key in record.aiKeyIDs?.contains(key) == true } ?? false)
         }.map { BackendServersSummary($0).wireValue })
     }
     public func cached(_ id: String) -> BackendServersView? { viewRevision[id] == revisions.read(id) ? views[id] : nil }

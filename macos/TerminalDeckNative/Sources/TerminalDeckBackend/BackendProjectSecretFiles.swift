@@ -332,7 +332,7 @@ public enum BackendProjectSecretFilesWords {
 
 /// Lane V's logical store for project secret files. One per identity (built with the other stores), keyed by the
 /// adapter before every capture and every arrival (`CloudSecretsKeyedStore`).
-public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecretsKeyedStore, CloudSecretsDeletingStore, CloudDeleteOwning {
+public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecretsOriginalStore, CloudSecretsKeyedStore, CloudSecretsDeletingStore, CloudDeleteOwning {
     public struct Project: Sendable, Equatable {
         public let id: String
         public let name: String
@@ -349,6 +349,9 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
     private let now: @Sendable () -> Int64
     /// The app's writer check (a read-only copy of the app never writes into his project folders).
     private let requireWriter: @Sendable () throws -> Void
+    private var arrivalDeviceId: String?
+    private var arrivalFileAuthority: BackendArrivalB1FileAuthority?
+    private var arrivalPaths: BackendArrivalPaths?
     /// His home folder: a project whose folder is this or above it never takes part (review 14 Nov, F7).
     private let home: String
     /// Review 14 Nov (F10): one folder scan is reused for this long by every caller (coverage refresh, a conflict, a
@@ -375,14 +378,29 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
     private let witness: CloudDeleteWitnessSlot
     private var gone: [String: Int64] = [:]
     private var lastSeen: [String: Int64] = [:]
+    private let arrivalFileExclusion = BackendArrivalB1FileAuthority.Exclusion()
+    private var deleteExclusionHeld = false
     private var deleteBusy = false
     private var deleteWaiters: [CheckedContinuation<Void, Never>] = []
     /// One look or delete action at a time; a second one waits its turn (never "busy", so nothing stalls or is dropped).
-    private func enterDelete() async {
-        guard deleteBusy else { deleteBusy = true; return }
-        await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in deleteWaiters.append(waiter) }
+    private func enterDelete(reservingArrival: Bool = false) async {
+        if BackendArrivalB3SecretAccess.ownerLease == ObjectIdentifier(self) { return }
+        if deleteBusy {
+            await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in deleteWaiters.append(waiter) }
+        } else { deleteBusy = true }
+        // Arrival acquires G02 after entering this actual actor lease. Ordinary jobs
+        // occupy the very same exclusion across their awaits, including capture.
+        if !reservingArrival {
+            await arrivalFileExclusion.enterOrdinary()
+            deleteExclusionHeld = true
+        }
     }
     private func leaveDelete() {
+        if BackendArrivalB3SecretAccess.ownerLease == ObjectIdentifier(self) { return }
+        if deleteExclusionHeld {
+            arrivalFileExclusion.left()
+            deleteExclusionHeld = false
+        }
         if deleteWaiters.isEmpty { deleteBusy = false } else { deleteWaiters.removeFirst().resume() }
     }
 
@@ -425,10 +443,73 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
         try? Self.writePrivate(data, to: ledgerURL(slot), root: stateRoot)
     }
     /// The app's own small files: folder 0700, file 0600, written whole.
-    static func writePrivate(_ data: Data, to url: URL, root: URL) throws {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try data.write(to: url, options: .atomic)
-        guard chmod(url.path, 0o600) == 0 else { throw CloudFailure.unavailable }
+    static func writePrivate(_ data: Data, to url: URL, root: URL, keepingExisting: ((Data) -> Bool)? = nil) throws {
+        try BackendArrivalW3Keys.withCurrentOwnerMutation { try writePrivateCurrent(data, to: url, root: root, keepingExisting: keepingExisting) }
+    }
+    private static func writePrivateCurrent(_ data: Data, to url: URL, root: URL, keepingExisting: ((Data) -> Bool)?) throws {
+        guard root.isFileURL, root.path.hasPrefix("/"), url.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path,
+            PortablePath.validSegment(url.lastPathComponent) else { throw CloudFailure.unsafeConfiguration }
+        var parent = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { throw CloudFailure.unavailable }
+        defer { Darwin.close(parent) }
+        for part in ArrivalNativeSystemPath.path(root.standardizedFileURL.path).split(separator: "/") {
+            let name = String(part)
+            if mkdirat(parent, name, 0o700) != 0, errno != EEXIST { throw CloudFailure.unavailable }
+            let next = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard next >= 0 else { throw CloudFailure.unsafeConfiguration }
+            Darwin.close(parent); parent = next
+        }
+        var directory = stat()
+        if keepingExisting == nil || fstat(parent, &directory) != 0 || directory.st_mode & 0o777 != 0o700 {
+            guard fchmod(parent, 0o700) == 0 else { throw CloudFailure.unavailable }
+        }
+        let leaf = url.lastPathComponent
+        var existing = stat()
+        if fstatat(parent, leaf, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard existing.st_mode & S_IFMT == S_IFREG else { throw CloudFailure.unsafeConfiguration }
+        } else if errno != ENOENT { throw CloudFailure.unavailable }
+        // Repeated capture must not replace an unchanged encrypted part with a fresh nonce. Keep the same
+        // protected directory walk, and repair permissions, ownership or hard links through the ordinary write.
+        if let keepingExisting, existing.st_size == data.count, existing.st_uid == getuid(),
+            existing.st_mode & 0o777 == 0o600, existing.st_nlink == 1 {
+            let unchanged: Bool = {
+                let fd = openat(parent, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else { return false }
+                defer { Darwin.close(fd) }
+                var before = stat(), after = stat()
+                guard fstat(fd, &before) == 0, before.st_ino == existing.st_ino, before.st_dev == existing.st_dev,
+                    before.st_size == existing.st_size, before.st_mode == existing.st_mode,
+                    before.st_uid == existing.st_uid, before.st_nlink == 1 else { return false }
+                var bytes = Data(count: data.count), offset = 0
+                while offset < bytes.count {
+                    let count = bytes.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress?.advanced(by: offset), $0.count - offset) }
+                    if count < 0, errno == EINTR { continue }
+                    guard count > 0 else { return false }
+                    offset += count
+                }
+                guard fstat(fd, &after) == 0, after.st_size == before.st_size,
+                    after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec, after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
+                    after.st_ctimespec.tv_sec == before.st_ctimespec.tv_sec, after.st_ctimespec.tv_nsec == before.st_ctimespec.tv_nsec else { return false }
+                return keepingExisting(bytes)
+            }()
+            if unchanged { return }
+        }
+        let temporary = ".arrival-private-" + UUID().uuidString.lowercased()
+        let descriptor = openat(parent, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw CloudFailure.unavailable }
+        defer { Darwin.close(descriptor); unlinkat(parent, temporary, 0) }
+        try data.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let count = Darwin.write(descriptor, buffer.baseAddress?.advanced(by: offset), buffer.count - offset)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { throw CloudFailure.unavailable }
+                offset += count
+            }
+        }
+        guard fchmod(descriptor, 0o600) == 0, fsync(descriptor) == 0,
+            renameat(parent, temporary, parent, leaf) == 0, fsync(parent) == 0 else { throw CloudFailure.unavailable }
+
     }
 
     // MARK: The stricter setting (his press only; default off)
@@ -619,6 +700,12 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
     }
 
     public func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {
+        await enterDelete(); defer { leaveDelete() }
+        return try await BackendArrivalB3SecretAccess.$ownerLease.withValue(ObjectIdentifier(self)) {
+            try await mergeUnlocked(record)
+        }
+    }
+    private func mergeUnlocked(_ record: CloudSecretRecord, original: BackendArrivalW3Keys.Logical? = nil) async throws -> CloudApplyStatus {
         let pair = try decoded(record)
         let value = pair.0, bytes = pair.1
         guard let keys else { throw CloudFailure.secretsLocked }
@@ -630,6 +717,16 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
             return .alreadyPresent
         }
         let list = await projects()
+        let destination: URL?
+        let needsLease: Bool
+        if case .ok(let root) = arrivalRoot(projectId: value.projectId, folder: value.folder, projects: list) {
+            destination = root.appendingPathComponent(value.path)
+            if case .file(let current) = CloudFolderDisk.read(root, value.path), current == bytes { needsLease = false }
+            else { needsLease = true }
+        } else { destination = nil; needsLease = false }
+        return try await withArrivalFileMutation(original: original, destination: destination, bytes: bytes, needsLease: needsLease) {
+            try requireWriter()
+            guard self.keys?.epoch == keys.epoch else { throw CloudFailure.secretsLocked }
         if let localMark = try deletion.mark(record.recordId) {
             if localMark.mark == .notOnThisMac, !deletion.isDeleted(record.recordId) {
                 try deletion.remember(record)
@@ -659,6 +756,7 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
             refused[record.recordId] = nil
             saveLedger()
             return outcome == .applied ? .applied : outcome == .keptBoth ? .keptBoth : .alreadyPresent
+        }
         }
     }
 
@@ -880,6 +978,7 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
             }
         }
         guard ok, fsync(fd) == 0 else { throw CloudFailure.unavailable }
+        try BackendArrivalW3Keys.withCurrentOwnerMutation {
         var mode: mode_t = 0o600
         switch CloudFolderDisk.read(root, relative) {
         case .absent:
@@ -903,7 +1002,9 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
         } else {
             guard rename(temporary.path, target.path) == 0 else { throw CloudFailure.unavailable }
         }
-        try? BackendCloudBrainMemoryHash.synchronizeDirectory(folder)
+            try BackendCloudBrainMemoryHash.synchronizeDirectory(folder)
+            guard case .file(let readback) = CloudFolderDisk.read(root, relative), readback == bytes else { throw CloudFailure.checksumMismatch }
+        }
     }
 
     // MARK: Delete rule (the Bin calls below belong to the person's UI only)
@@ -940,7 +1041,8 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
     /// the removal. Every folder on the way is opened from the one above it with O_NOFOLLOW (as the placing code never
     /// writes through a link), the file is opened O_NOFOLLOW and compared by its bytes, its name is checked to still be
     /// that very file, and it is removed with unlinkat inside the folder that was opened.
-    static func unlinkExactly(_ root: URL, _ relative: String, expected: Data) throws -> Unlinked {
+    /// `maximum`: project secret files stay small; a key file may be larger and passes its own exact size.
+    static func unlinkExactly(_ root: URL, _ relative: String, expected: Data, maximum: Int = BackendProjectSecretFilesRules.fileBytes) throws -> Unlinked {
         guard let parts = CloudBootFilesRules.parts(relative), let name = parts.last, !name.isEmpty, name != ".", name != ".." else { return .kept }
         var folder = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard folder >= 0 else { return .kept }
@@ -955,7 +1057,7 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
         if fd < 0 { return errno == ENOENT ? .absent : .kept }
         defer { close(fd) }
         var opened = stat()
-        guard fstat(fd, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG, Int(opened.st_size) <= BackendProjectSecretFilesRules.fileBytes else { return .kept }
+        guard fstat(fd, &opened) == 0, opened.st_mode & S_IFMT == S_IFREG, Int(opened.st_size) <= maximum else { return .kept }
         var held = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
@@ -963,15 +1065,16 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
             if count < 0 { return .kept }
             if count == 0 { break }
             held.append(contentsOf: buffer[0..<count])
-            if held.count > BackendProjectSecretFilesRules.fileBytes { return .kept }
+            if held.count > maximum { return .kept }
         }
         guard held == expected else { return .kept }
-        var named = stat()
-        guard fstatat(folder, name, &named, AT_SYMLINK_NOFOLLOW) == 0, named.st_mode & S_IFMT == S_IFREG,
-              named.st_dev == opened.st_dev, named.st_ino == opened.st_ino else { return .kept }
-        guard unlinkat(folder, name, 0) == 0 else { throw CloudFailure.unavailable }
-        _ = fsync(folder)
-        return .removed
+        return try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            var named = stat()
+            guard fstatat(folder, name, &named, AT_SYMLINK_NOFOLLOW) == 0, named.st_mode & S_IFMT == S_IFREG,
+                named.st_dev == opened.st_dev, named.st_ino == opened.st_ino else { return .kept }
+            guard unlinkat(folder, name, 0) == 0, fsync(folder) == 0 else { throw CloudFailure.unavailable }
+            return .removed
+        }
     }
     private func removeFile(_ record: CloudSecretRecord, projects: [Project]) throws -> Bool {
         let (value, bytes) = try decoded(record)
@@ -1033,6 +1136,138 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
         }
         saveLedger()
     }
+    public func mergeOriginal(_ record: CloudSecretRecord, operation: CloudOperation, origin: CloudImportOrigin,
+        version: String?, removalGroup: String?, epoch: Int) async throws -> CloudApplyStatus {
+        await enterDelete(reservingArrival: BackendArrivalW3Keys.mutationAuthority != nil || BackendArrivalW3Keys.keeperLease != nil); defer { leaveDelete() }
+        return try await BackendArrivalB3SecretAccess.$ownerLease.withValue(ObjectIdentifier(self)) {
+            guard operation.source.sourceId == sourceId, operation.entityId == record.recordId,
+                operation.domain == domain.rawValue else { throw CloudFailure.invalidRequest }
+            let versionId = version ?? operation.revision
+            let original = BackendArrivalW3Keys.Logical(record: record,
+                identity: .init(recordId: sourceId + ":" + record.recordId, versionId: versionId, parents: operation.parents,
+                    originDeviceId: operation.originDevice, modifiedAt: operation.createdAt), keyEpoch: epoch,
+                file: try PortablePath(anchor: .deck, segments: ["keys", "logical", sourceId]))
+            try deletion.arrivalLegacy(operation, origin: origin, version: versionId)
+            try deletion.arrivalAdopt(original)
+            let outcome = try await mergeVersionedUnlocked(record, version: versionId, removalGroup: removalGroup, original: original)
+            if outcome == .applied || outcome == .alreadyPresent {
+                if BackendArrivalW3Keys.mutationAuthority != nil || BackendArrivalW3Keys.keeperLease != nil {
+                    let (value, bytes) = try decoded(original.record)
+                    guard case .ok(let root) = arrivalRoot(projectId: value.projectId, folder: value.folder, projects: await projects()),
+                        case .file(let current) = CloudFolderDisk.read(root, value.path), current == bytes else { throw ArrivalReceiveFailure.ownerVerification }
+                }
+                try deletion.arrivalActivate(original)
+            }
+            return outcome
+        }
+    }
+
+    /// Export the actual ordinary writer's exclusion, never a lock beside that writer.
+    /// Paths are the retained account mapping; G02 additionally reserves the current registry.
+    public func arrivalFileBinding(lifetime: CloudArrivalWriteLifetime) throws -> BackendArrivalB1FileAuthority.Binding {
+        guard let paths = arrivalPaths else { throw CloudFailure.unavailable }
+        let roots = paths.anchors.filter { $0.identity.anchor == .project }.map { URL(fileURLWithPath: $0.localPath) }
+        guard !roots.isEmpty else { throw CloudFailure.unavailable }
+        let requireWriter = requireWriter
+        let stateRoot = stateRoot
+        return .init(roots: roots, exclusion: arrivalFileExclusion, account: lifetime, check: {
+            try requireWriter()
+            guard !Self.keepsOnThisMac(stateRoot: stateRoot) else { throw ArrivalReceiveFailure.ownerBusy }
+        })
+    }
+    private func withArrivalFileMutation<T>(original: BackendArrivalW3Keys.Logical?, destination: URL?,
+        bytes: Data, needsLease: Bool, operation: () throws -> T) async throws -> T {
+        guard BackendArrivalW3Keys.mutationAuthority != nil || BackendArrivalW3Keys.keeperLease != nil else {
+            return try BackendArrivalW3Keys.withCurrentOwnerMutation(operation)
+        }
+        try BackendArrivalW3Keys.mutationAuthority?.account.check()
+        try BackendArrivalW3Keys.mutationAuthority?.attachment.check()
+        try BackendArrivalW3Keys.keeperLease?.check()
+        guard let original, let destination, let authority = arrivalFileAuthority, let paths = arrivalPaths,
+            let lifetime = BackendArrivalW3Keys.mutationAuthority?.account ?? BackendArrivalW3Keys.keeperLease?.account else {
+            // A matching readback is still a file-owner operation: do not acknowledge it
+            // without the same root/mark/choice authority as an actual write.
+            throw CloudFailure.unavailable
+        }
+        let path = try paths.export(destination.path)
+        let entry = ArrivalEntry(kind: "keys", recordId: original.identity.recordId, projectId: path.projectId, rootId: path.rootId,
+            versionId: original.identity.versionId, parents: original.identity.parents, originDeviceId: original.identity.originDeviceId,
+            modifiedAt: original.identity.modifiedAt, storageClass: .secrets, keyEpoch: original.keyEpoch,
+            platforms: [.macos], path: path, payloadType: "td-arrival-key-material-1", payload: .init(.object([])),
+            rawBytes: try ArrivalCounter(Int64(bytes.count)), rawSha256: BackendArrivalKeys.Disk.hash(bytes), slices: [])
+        let expectedHead = try deletion.arrivalHead(original.record.recordId)
+        let expectedMark = try deletion.mark(original.record.recordId)
+        let expectedEpoch = keys?.epoch
+        try authority.registerArrivalOwner(sourceId: sourceId, binding: arrivalFileBinding(lifetime: lifetime))
+        let reservation = try await authority.reserveArrivalOwner(sourceId: sourceId, entry: entry, lifetime: lifetime)
+        do {
+            let result = try reservation.withCommit {
+                try BackendArrivalW3Keys.withCurrentOwnerMutationInsideAccount {
+                    try requireWriter()
+                    guard keys?.epoch == expectedEpoch,
+                        try deletion.arrivalHead(original.record.recordId) == expectedHead,
+                        try deletion.mark(original.record.recordId) == expectedMark,
+                        !keepOnThisMac(), try paths.project(path) == destination.path else { throw CloudFailure.versionChanged }
+                    return try operation()
+                }
+            }
+            await reservation.release()
+            return result
+        } catch {
+            await reservation.release()
+            throw error
+        }
+    }
+
+    public func arrivalConfigure(deviceId: String, fileAuthority: BackendArrivalB1FileAuthority? = nil,
+        paths: BackendArrivalPaths? = nil) throws {
+        try CloudArrivalWire.uuid(deviceId)
+        if let arrivalDeviceId, arrivalDeviceId != deviceId { throw CloudFailure.versionChanged }
+        arrivalDeviceId = deviceId
+        if let fileAuthority { arrivalFileAuthority = fileAuthority }
+        if let paths { arrivalPaths = paths }
+    }
+    public func arrivalRetain(_ original: BackendArrivalW3Keys.Logical) throws { try deletion.arrivalAdopt(original) }
+    public func arrivalWithWriter(_ operation: @Sendable () async throws -> BackendArrivalSigning.Placement) async throws -> BackendArrivalSigning.Placement {
+        await enterDelete(reservingArrival: BackendArrivalW3Keys.mutationAuthority != nil || BackendArrivalW3Keys.keeperLease != nil); defer { leaveDelete() }
+        try requireWriter()
+        return try await BackendArrivalB3SecretAccess.$ownerLease.withValue(ObjectIdentifier(self), operation: operation)
+    }
+    public func arrivalCapture(deviceId: String, epoch: Int, file: PortablePath) async throws -> [BackendArrivalW3Keys.Logical] {
+        await enterDelete(); defer { leaveDelete() }
+        return try await BackendArrivalB3SecretAccess.$ownerLease.withValue(ObjectIdentifier(self)) {
+            guard await gate() == .open else { throw CloudFailure.unavailable }
+            return try await capture().map { try deletion.arrivalOriginal($0, deviceId: deviceId, epoch: epoch, file: file) }
+        }
+    }
+    public func arrivalCatalog(_ index: ArrivalVerifiedIndex) throws { try deletion.arrivalCatalog(index) }
+    public func arrivalPublication(_ version: String) throws -> ArrivalIndexAnswer? { try deletion.arrivalPublication(version) }
+    public func arrivalKnown() throws -> [BackendArrivalW3Keys.Logical] { try deletion.arrivalKnown() }
+    public func arrivalDisposition(_ id: String) throws -> BackendArrivalKeys.LocalState {
+        try deletion.ready()
+        if keepOnThisMac() { return .syncOff }
+        switch try deletion.mark(id)?.mark {
+        case .notOnThisMac: return .notOnThisDevice
+        case .onlyOnThisMac: return .onlyOnThisDevice
+        case nil: return .required
+        }
+    }
+    public func arrivalMerge(_ original: BackendArrivalW3Keys.Logical) async throws -> CloudApplyStatus {
+        await enterDelete(reservingArrival: BackendArrivalW3Keys.mutationAuthority != nil || BackendArrivalW3Keys.keeperLease != nil); defer { leaveDelete() }
+        return try await BackendArrivalB3SecretAccess.$ownerLease.withValue(ObjectIdentifier(self)) {
+            guard try arrivalDisposition(original.record.recordId) == .required else { throw ArrivalReceiveFailure.ownerBusy }
+            try deletion.arrivalAdopt(original)
+            let outcome = try await mergeVersionedUnlocked(original.record, version: original.identity.versionId, removalGroup: nil, original: original)
+            if outcome == .applied || outcome == .alreadyPresent {
+                let (value, bytes) = try decoded(original.record)
+                guard case .ok(let root) = arrivalRoot(projectId: value.projectId, folder: value.folder, projects: await projects()),
+                    case .file(let current) = CloudFolderDisk.read(root, value.path), current == bytes else { throw ArrivalReceiveFailure.ownerVerification }
+                try deletion.arrivalActivate(original)
+            }
+            return outcome
+        }
+    }
+
     /// Decision 6: nil (the old form build 5e1ecbae2 reads) for every ordinary upload, also while the gate is open.
     public func versionForUpload(_ record: CloudSecretRecord) async throws -> String? {
         try deletion.ready()
@@ -1040,13 +1275,19 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
         return try deletion.uploadVersion(record)
     }
     public func mergeVersioned(_ record: CloudSecretRecord, version: String, removalGroup: String?) async throws -> CloudApplyStatus {
+        await enterDelete(); defer { leaveDelete() }
+        return try await BackendArrivalB3SecretAccess.$ownerLease.withValue(ObjectIdentifier(self)) {
+            try await mergeVersionedUnlocked(record, version: version, removalGroup: removalGroup)
+        }
+    }
+    private func mergeVersionedUnlocked(_ record: CloudSecretRecord, version: String, removalGroup: String?, original: BackendArrivalW3Keys.Logical? = nil) async throws -> CloudApplyStatus {
         try deletion.ready()
         guard UUID(uuidString: version) != nil else { throw CloudFailure.invalidRequest }
         if deletion.earlierVersion(record.recordId, version) { return .alreadyPresent }
         if deletion.newVersion(record.recordId, version), let mark = try deletion.mark(record.recordId),
            mark.mark == .onlyOnThisMac || deletion.isDeleted(record.recordId) { try deletion.restored(record.recordId) }
         if let removalGroup, deletion.reintroduces(record.recordId, group: removalGroup) { try deletion.restored(record.recordId) }
-        let outcome = try await merge(record)
+        let outcome = try await mergeUnlocked(record, original: original)
         if outcome != .keptBoth { try deletion.adoptVersion(record, version) }
         return outcome
     }
@@ -1385,5 +1626,210 @@ public final class BackendProjectSecretFilesHolder: @unchecked Sendable {
     public var stateRoot: URL? {
         get { lock.withLock { root } }
         set { lock.withLock { root = newValue } }
+    }
+}
+
+extension BackendProjectSecretFilesStore: BackendArrivalW8DeleteRouting, BackendArrivalW8DeleteWriter {
+    public func arrivalW8Item(_ entry: ArrivalEntry) async throws -> CloudDeleteItem? {
+        guard entry.kind == "keys" else { return nil }
+        return try deletion.arrivalKnown().first(where: { $0.identity.recordId == entry.recordId }).map { try deleteItem($0.record) }
+    }
+    public func arrivalW8Mark(_ entry: ArrivalEntry, lease: BackendArrivalW8Delete.Lease) async throws -> CloudDeleteMark? {
+        try lease.check()
+        guard let original = try deletion.arrivalKnown().first(where: { $0.identity.recordId == entry.recordId }) else { return nil }
+        return try lease.withMutation { try deletion.mark(original.record.recordId) }
+    }
+    private func arrivalOriginalEntry(_ entry: ArrivalEntry) throws -> BackendArrivalW3Keys.Logical {
+        guard let original = try deletion.arrivalFind(recordId: entry.recordId, version: entry.versionId) else { throw CloudFailure.unavailable }
+        try BackendArrivalB3SecretAccess.validate(entry, original: original)
+        return original
+    }
+    private func arrivalRemoveOriginal(_ original: BackendArrivalW3Keys.Logical, intent: CloudDeleteIntent,
+        actor: CloudDeleteActor, acceptedAt: Int64?) async throws {
+        if deletion.arrivalAlreadyRemoved(original.record, group: intent.group) { return }
+        guard await deleteGate() else { throw BackendCloudSecretsWaiting(reason: CloudDeleteWords.cloudNeedsUpdatedMacs) }
+        try requireWriter()
+        let list = await projects()
+        let (value, bytes) = try decoded(original.record)
+        let root = arrivalRoot(projectId: value.projectId, folder: value.folder, projects: list, allowEmpty: true)
+        if case .unusable = root { throw CloudFailure.unavailable }
+        var present = false
+        if case .ok(let folder) = root {
+            switch CloudFolderDisk.read(folder, value.path) {
+            case .blocked: throw CloudFailure.unavailable
+            case .absent: break
+            case .file(let current):
+                guard current == bytes else { throw CloudFailure.versionChanged }
+                present = true
+            }
+        }
+        if try deletion.mark(original.record.recordId)?.mark == .notOnThisMac { try deletion.keepHandMark(original.record.recordId) }
+        try deletion.remember(original.record)
+        try deletion.adoptVersion(original.record, original.identity.versionId)
+        let undo = deletion.undo(for: original.record.recordId, group: intent.group)
+        let removal = try deletion.prepare(original.record, item: deleteItem(original.record), scope: intent.scope,
+            actor: actor, travel: false, binnedAt: acceptedAt)
+        if intent.scope == .everywhere, present {
+            do {
+                guard case .ok(let folder) = root else { throw CloudFailure.unavailable }
+                let removed = try await withArrivalFileMutation(original: original, destination: folder.appendingPathComponent(value.path), bytes: bytes, needsLease: true) {
+                    try removeFile(original.record, projects: list)
+                }
+                guard removed else { throw CloudFailure.versionChanged }
+            }
+            catch { try deletion.cancel(undo); throw error }
+        }
+        try deletion.finish(removal, unplaced: !present && intent.scope == .everywhere)
+        if intent.scope == .everywhere { ledger.files[original.record.recordId] = nil }
+        ledger.waiting[original.record.recordId] = nil
+        saveLedger()
+    }
+    private func arrivalResume(_ transaction: BackendProjectSecretFilesDeleteState.ArrivalTransaction) async throws {
+        if transaction.complete || deletion.arrivalWasPublished(transaction.pending) { return }
+        guard let scope = CloudDeleteScope(rawValue: transaction.pending.intent.scope) else { throw CloudFailure.invalidRequest }
+        for original in transaction.originals {
+            try await arrivalRemoveOriginal(original, intent: transaction.actor.intent(place: original.record.recordId, scope: scope),
+                actor: transaction.actor, acceptedAt: nil)
+        }
+        try deletion.arrivalComplete(transaction.pending.intent.group)
+    }
+    private func arrivalRestoreOriginal(_ original: BackendArrivalW3Keys.Logical, parents: [String]) async throws -> BackendArrivalW3Keys.Logical {
+        guard let deviceId = arrivalDeviceId, let at = await deleteStamp(), at > 0, let keys else { throw CloudFailure.unavailable }
+        let list = await projects()
+        let from = Self.plainName(await deviceName())
+        let (value, bytes) = try decoded(original.record)
+        guard case .ok(let root) = arrivalRoot(projectId: value.projectId, folder: value.folder, projects: list, allowEmpty: true),
+            mayWrite(value, bytes: bytes, id: original.record.recordId, projects: list) else { throw CloudFailure.unavailable }
+        return try await withArrivalFileMutation(original: original, destination: root.appendingPathComponent(value.path), bytes: bytes, needsLease: true) {
+            try requireWriter()
+            guard self.keys?.epoch == keys.epoch else { throw CloudFailure.secretsLocked }
+            let current: Data?
+            switch CloudFolderDisk.read(root, value.path) {
+            case .blocked: throw CloudFailure.unavailable
+            case .absent: current = nil
+            case .file(let local): current = local
+            }
+            if let current, current != bytes {
+                let old = BackendProjectSecretFileValue(v: 1, projectId: value.projectId, folder: value.folder,
+                    path: value.path, mode: Self.modeOnDisk(root, value.path), data: current.base64EncodedString(),
+                    mark: mark(keys, current), base: nil, at: at, from: from)
+                try deletion.keepSafety(BackendCloudSecretsRecords.record(sourceId, original.record.recordId, domain, old), at: at)
+            }
+            try Self.write(root, value.path, bytes: bytes, expecting: current, at: at)
+            guard case .file(let readback) = CloudFolderDisk.read(root, value.path), readback == bytes else { throw CloudFailure.checksumMismatch }
+            let restored = BackendProjectSecretFileValue(v: 1, projectId: value.projectId, folder: value.folder, path: value.path,
+                mode: Self.modeOnDisk(root, value.path), data: bytes.base64EncodedString(), mark: mark(keys, bytes),
+                base: current.map { mark(keys, $0) }, at: at, from: from)
+            let record = try BackendCloudSecretsRecords.record(sourceId, original.record.recordId, domain, restored)
+            let authored = try deletion.arrivalAuthored(original, record: record, deviceId: deviceId, at: at, parents: parents)
+            walks[root.path] = nil
+            _ = place(restored, bytes: bytes, id: record.recordId, keys: keys, projects: list, keep: false)
+            saveLedger()
+            return authored
+        }
+    }
+    public func arrivalW8Perform(_ action: BackendArrivalW8Delete.OwnerAction,
+        lease: BackendArrivalW8Delete.Lease) async throws -> BackendArrivalW8Delete.OwnerAnswer {
+        try lease.check()
+        await enterDelete(reservingArrival: true); defer { leaveDelete() }
+        return try await BackendArrivalB3SecretAccess.$ownerLease.withValue(ObjectIdentifier(self)) {
+            try await BackendArrivalW3Keys.$keeperLease.withValue(lease) {
+                switch action {
+                case .catalog(let entries):
+                    try lease.require(entries)
+                    // Body custody must already exist; catalogue metadata cannot reconstruct
+                    // a secret record or manufacture a missing original.
+                    for entry in entries where entry.removed == nil {
+                        let original = try arrivalOriginalEntry(entry)
+                        try deletion.arrivalAdopt(original)
+                    }
+                    return .done
+                case .recordPublication(let pending, let receipt):
+                    try lease.require(pending.entries)
+                    try deletion.arrivalRecordPublication(pending, receipt: receipt)
+                    return .done
+                case .notHere: return .marks(try await notHere())
+                case .binGroups: return .groups(try await binGroups())
+                case .purge(let items): try await deleteForGood(items); return .done
+                case .bringBack(let items, let destination): return .items(try await bringBack(items, to: destination))
+                case .putBack(let group): return .items(try await putBackGroup(group))
+                case .delete(let items, let entries, let scope, let actor):
+                    let originals = try entries.map { try arrivalOriginalEntry($0) }
+                    guard originals.count == items.count, try originals.allSatisfy({ try items.contains(deleteItem($0.record)) }) else { throw CloudFailure.invalidRequest }
+                    let publication = try BackendArrivalW8Delete.publication(entries, scope: scope, actor: actor)
+                    let pending = try BackendArrivalB9KeeperTransactions.pending(entries: publication.entries,
+                        intent: actor.intent(place: "", scope: scope))
+                    let transaction = BackendProjectSecretFilesDeleteState.ArrivalTransaction(pending: pending,
+                        originals: originals, expected: entries, actor: actor, complete: false)
+                    try deletion.arrivalBegin(transaction)
+                    try await arrivalResume(transaction)
+                    return .group(.init(id: actor.group, by: actor.by, macName: actor.macName,
+                        session: actor.session, agent: actor.agent, at: actor.at, items: items))
+                case .pending:
+                    for transaction in try deletion.arrivalTransactions() { try await arrivalResume(transaction) }
+                    return .pending(try deletion.arrivalTransactions().filter(\.complete).map(\.pending))
+                case .published(let pending, let receipt):
+                    try BackendArrivalB9KeeperTransactions.requireAcceptedIndex(pending, receipt: receipt)
+                    try deletion.arrivalPublished(pending, receipt: receipt)
+                    return .done
+                case .removeVerified(let entry, let intent, let generation, let committedAt):
+                    try deletion.arrivalRequireVerified(entry, intent: intent, generation: generation, at: committedAt)
+                    let original = try arrivalOriginalEntry(entry)
+                    guard committedAt > 0, generation.value > 0 else { throw CloudFailure.unavailable }
+                    let actor = CloudDeleteActor(by: intent.by, mac: intent.mac,
+                        macName: await deleteMacName(intent.mac) ?? "another device", session: intent.session,
+                        agent: intent.agent, at: intent.at, group: intent.group)
+                    try await arrivalRemoveOriginal(original, intent: intent, actor: actor, acceptedAt: committedAt)
+                    try deletion.arrivalReceived(group: intent.group, generation: generation, at: committedAt)
+                    return .receipt(.init(recordId: entry.recordId, versionId: entry.versionId, rawSha256: entry.rawSha256,
+                        normalizedSha256: entry.normalizedSha256))
+                case .remove: throw CloudFailure.unavailable
+                case .useVersion(let recordId, let version):
+                    guard let at = await deleteStamp(), let original = try deletion.arrivalVersion(recordId: recordId, version: version, now: at) else { throw CloudFailure.unavailable }
+                    let parent = try deletion.arrivalHead(original.record.recordId)?.identity.versionId
+                    _ = try await arrivalRestoreOriginal(original, parents: parent.map { [$0] } ?? [])
+                    return .done
+                case .restore(let entries, let current, let group):
+                    var restored: [ArrivalEntry] = []
+                    for entry in entries {
+                        let original = try arrivalOriginalEntry(entry)
+                        guard let tombstone = current.first(where: { $0.recordId == entry.recordId && $0.removed?.group == group }),
+                            deletion.arrivalAlreadyRemoved(original.record, group: group) else { throw CloudFailure.versionChanged }
+                        let authored = try await arrivalRestoreOriginal(original, parents: [tombstone.versionId])
+                        try deletion.putBackDone(group: group, id: original.record.recordId)
+                        restored.append(try BackendArrivalB3SecretAccess.entry(authored))
+                    }
+                    return .entries(restored)
+                }
+            }
+        }
+    }
+}
+
+
+extension BackendProjectSecretFilesStore {
+    /// The added loose-file source fills this owner's gaps. It must not publish a
+    /// second identity for an existing item, including an item deliberately kept here.
+    public func releasedOwnedPaths() async throws -> [String] {
+        let captured = try await capture()
+        let registered = await projects()
+        guard keys != nil else { throw CloudFailure.secretsLocked }
+        if keepOnThisMac() {
+            return registered.flatMap(\.folders).compactMap {
+                if case .ok(let root) = BackendProjectSecretFilesRules.realRoot($0, home: home) { return root.path }
+                return nil
+            }
+        }
+        var places = ledger.files.values.map { (project: $0.projectId, folder: $0.folder, path: $0.path) }
+        for record in captured + deletion.knownIds().compactMap({ deletion.newest($0) }) {
+            let value = try decoded(record).0
+            places.append((project: value.projectId, folder: value.folder, path: value.path))
+        }
+        return places.compactMap { place in
+            guard let project = registered.first(where: { $0.id == place.project }),
+                let folder = project.folders.first(where: { place.folder.isEmpty || URL(fileURLWithPath: $0).lastPathComponent == place.folder }),
+                case .ok(let root) = BackendProjectSecretFilesRules.realRoot(folder, home: home) else { return nil }
+            return root.appendingPathComponent(place.path).path
+        }
     }
 }

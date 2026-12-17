@@ -85,6 +85,9 @@ public actor BackendServersIPC {
         func arg(_ i: Int) -> NativeRPCValue { context.argument(i, in: arguments) }
         func text(_ i: Int, _ name: String) throws -> String { try arg(i).requireString(name, nonempty: true) }
         do {
+            if caller.kind == .key, ["servers:access:set", "servers:drive-windows", "servers:revoke"].contains(channel) {
+                throw NativeRPCError(code: "access-denied", message: "Only the person can change server access policy.")
+            }
             switch channel {
             case "servers:list": return try await room.list(caller, projectId: arg(0)["projectId"].string)
             case "servers:look":

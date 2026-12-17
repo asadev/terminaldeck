@@ -29,6 +29,8 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
     private var taskHTTP: (any BackendDeckCoreSecurityTaskHTTP)?
     private var taskStop: (@Sendable () async -> Void)?
     private var coreEndpoint: BackendDeckCoreSecurityEndpoint?
+    private var arrivalSessionAuthority: BackendDeckCoreSessionEndpoint?
+    private var arrivalKeyAuthority: BackendDeckCoreSecurityAccessKeys?
     private var remoteTrust: BackendRemoteTrustStore?
     private var remoteHost: BackendRemoteHost?
     private var remoteWindows: BackendRemoteServeWindowGrants?
@@ -50,6 +52,15 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
         private let lock = NSLock()
         private var receipt: (tier: BackendMCPTier, owner: Bool)?
         private var noted: NativeRPCValue?
+        private var arrivalActor: CloudDeleteActor?
+        func capturedArrivalActor(_ make: () throws -> CloudDeleteActor) rethrows -> CloudDeleteActor {
+            try lock.withLock {
+                if let arrivalActor { return arrivalActor }
+                let actor = try make()
+                arrivalActor = actor
+                return actor
+            }
+        }
         func note(_ summary: NativeRPCValue) { lock.withLock { noted = summary } }
         var summary: NativeRPCValue? { lock.withLock { noted } }
         init(tool: String, arguments: NativeRPCValue, callID: String) { self.tool = tool; self.arguments = arguments; self.callID = callID }
@@ -99,7 +110,82 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
     private func missing(_ name: String) -> NativeRPCError {
         .init(code: "composition-incomplete", message: "The production graph has not bound its actual " + name + ".")
     }
-    public func bind(core: BackendDeckCoreRuntime) { lock.withLock { coreEndpoint = core.endpoint; coreControl = core.control } }
+    public func bind(core: BackendDeckCoreRuntime) {
+        lock.withLock {
+            coreEndpoint = core.endpoint; coreControl = core.control
+            arrivalSessionAuthority = core.sessionEndpoint; arrivalKeyAuthority = core.keys
+        }
+    }
+
+    /// Re-enter the existing serving owners; catalogue replacement never replaces these grants.
+    public func arrivalB10Grant(_ native: BackendMCPCallContext) async throws -> BackendArrivalB10CallerScope.Grant {
+        let context = try await authority().resolve(native)
+        guard let exchange = Exchange.scope, !exchange.cancellation.isCancelled,
+              !exchange.grant.cancellation.isCancelled else { throw missing("the current serving Arrival grant") }
+        let caller: BackendDeckCoreSecurityCaller
+        switch context.caller.kind {
+        case .session:
+            caller = try await BackendToolUseRestrictions.authenticatedSessionCaller(context,
+                endpoint: lock.withLock({ arrivalSessionAuthority }))
+        case .key:
+            guard let keys = lock.withLock({ arrivalKeyAuthority }), let id = context.caller.keyID,
+                  exchange.grant.keyID == id, let via = exchange.grant.via, ["this-mac", "internet"].contains(via) else {
+                throw missing("the serving key grant")
+            }
+            caller = await keys.caller(id: id, nameAtArrival: context.caller.keyName ?? "", via: via)
+        case .local, .remote:
+            caller = await exchange.grant.caller()
+        }
+        let revision = try BackendArrivalB10CallerScope.revision(identity: exchange.grant.identity,
+            caller: caller, tools: exchange.grant.tools, native: native, limits: context.sessionLimits)
+        let entered = try BackendArrivalB10CallerScope.revision(identity: exchange.grant.identity,
+            caller: context.caller, tools: exchange.grant.tools, native: native, limits: context.sessionLimits)
+        guard revision == entered else {
+            throw NativeRPCError(code: "scope-changed", message: "The serving caller grant changed during this call.")
+        }
+        _ = try await authority().resolve(native)
+        guard !exchange.cancellation.isCancelled, !exchange.grant.cancellation.isCancelled else { throw CancellationError() }
+        return .init(caller: caller, revision: revision)
+    }
+
+    /// Bind the real key/session owner capability to this same invocation and original
+    /// RPC. Missing session/Hoot/remote writer handoffs stay unavailable, not emulated.
+    public func arrivalB10Commit(_ native: BackendMCPCallContext, rpc: NativeRPCContext,
+                                expected: BackendArrivalB10CallerScope.Grant) async throws -> BackendArrivalB10GrantCommit? {
+        let fresh = try await arrivalB10Grant(native)
+        guard fresh.revision == expected.revision else { throw CancellationError() }
+        guard fresh.caller.arrivalCommit != nil else { return nil }
+        let context = try await authority().resolve(native)
+        guard let exchange = Exchange.scope, let invocation = NativeCall.invocation,
+              invocation.callID == context.callID else { throw missing("the original Arrival action") }
+        let commit = try authority().arrivalB10Commit(native, rpc: rpc, caller: fresh.caller)
+        return .init { operation in
+            guard !exchange.cancellation.isCancelled, !exchange.grant.cancellation.isCancelled,
+                  !native.cancellation.isCancelled else { throw CancellationError() }
+            try commit.withCurrentGrant(operation)
+        }
+    }
+
+    /// Keep one captured actor on the existing call, shared by all kind writers in that call.
+    public func arrivalB10DeletionActor(_ native: BackendMCPCallContext,
+        deviceID: String, deviceName: String) async throws -> CloudDeleteActor {
+        let grant = try await arrivalB10Grant(native)
+        let context = try await authority().resolve(native)
+        guard let invocation = NativeCall.invocation, invocation.callID == context.callID else {
+            throw missing("the captured Arrival tool action")
+        }
+        let session = try authority().prepared.manager.list().first { $0.id == grant.caller.sessionID }
+        let stamp = context.now()
+        guard stamp.isFinite, stamp >= 0, stamp < Double(Int64.max) else { throw ArrivalFailure.invalidWire }
+        let actor = try invocation.capturedArrivalActor {
+            try BackendArrivalB10CallerScope.actor(caller: grant.caller, session: session,
+                deviceID: deviceID, deviceName: deviceName, at: Int64(stamp), group: UUID().uuidString.lowercased())
+        }
+        guard actor.mac == deviceID else { throw missing("the same-account captured Arrival action") }
+        let fresh = try await arrivalB10Grant(native)
+        guard fresh.revision == grant.revision else { throw CancellationError() }
+        return actor
+    }
     /// The source result summary of the running native tool call, for its one action-log row.
     public func noteNative(_ native: BackendMCPCallContext, summary: NativeRPCValue) async {
         guard let call = NativeCall.invocation, let context = try? await authority().resolve(native), call.callID == context.callID else { return }
@@ -146,6 +232,7 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
     /// What the one action-log row keeps of a deck-tools call's arguments (TS: asset-tools scrubUrlArgs,
     /// files.upload's content replaced by its size, app-tools' own redaction list).
     public static func redacted(_ id: String, _ args: NativeRPCValue) -> NativeRPCValue {
+        if id == "ai_apps.change", args.has("agentDoor") { return args.removing("id") }
         if id.hasPrefix("assets.") { return BackendDeckToolsAssets.redact(args) }
         if id == "browser.page" { return BackendBrowserFactories.loggedPageArguments(args) }
         if id == "devices.type" || id == "servers.manage" { return BackendDeckToolsMachinesFactory.loggedArguments(toolID: id, arguments: args) }

@@ -2,6 +2,174 @@ import Foundation
 import SystemConfiguration
 import TerminalDeckNativeCore
 
+/// An in-process handoff of the original call, never a wire grant. The final
+/// callback is entered only by the actual account/file actor, after its awaits.
+/// A host transport must retain this capability with its authenticated request;
+/// serializing `context` alone does not transport it.
+public struct BackendArrivalAccountCall: Sendable {
+  public typealias Commit = @Sendable (() throws -> Void) throws -> Void
+  @TaskLocal public static var current: BackendArrivalAccountCall?
+  public let context: NativeRPCContext
+  private let keys: BackendArrivalW3Keys.MutationAuthority?
+  private let ai: BackendArrivalW4AI.Authority?
+  private let keeper: BackendArrivalW8Delete.Lease?
+  private let scope: BackendArrivalB10Scope?
+  private var finalCommit: Commit?
+  #if TD_HOST_ACCOUNT_BRIDGE
+  private var hostAuthority: BackendHOSTAccountControlAuthority?
+  #endif
+
+  /// Local account actors already own their writer lease. This captures only
+  /// the existing Arrival lifetimes; it does not create another reservation.
+  public init(context: NativeRPCContext, scope: BackendArrivalB10Scope? = nil) {
+    self.init(context: context, scope: scope, finalCommit: nil)
+  }
+
+  init(context: NativeRPCContext, scope: BackendArrivalB10Scope? = nil,
+    finalCommit: Commit?) {
+    self.context = context
+    self.scope = scope
+    self.finalCommit = finalCommit
+    keys = BackendArrivalW3Keys.mutationAuthority
+    ai = BackendArrivalW4AI.mutationAuthority
+    keeper = BackendArrivalW3Keys.keeperLease
+    #if TD_HOST_ACCOUNT_BRIDGE
+    hostAuthority = nil
+    #endif
+  }
+
+  #if TD_HOST_ACCOUNT_BRIDGE
+  public init(context: NativeRPCContext, scope: BackendArrivalB10Scope? = nil,
+    hostAuthority: BackendHOSTAccountControlAuthority) {
+    self.init(context: context, scope: scope, finalCommit: { operation in
+      try hostAuthority.arrivalWithCommit(context: BackendHOSTAccountControlContext(context), operation: operation)
+    })
+    self.hostAuthority = hostAuthority
+  }
+
+  func bindingHost(_ authority: BackendHOSTAccountControlAuthority) -> Self {
+    var value = self
+    value.hostAuthority = authority
+    value.finalCommit = { operation in
+      try authority.arrivalWithCommit(context: BackendHOSTAccountControlContext(context), operation: operation)
+    }
+    return value
+  }
+  #endif
+
+  /// Compound profile/vault/folder deletion needs G56's actual expected-state
+  /// owner capability. A local grant or an arbitrary final callback cannot
+  /// attest that cross-owner transaction. Each individual commit still enters
+  /// G56; this availability check is never the final mutation proof.
+  func requireHostedCommit() throws {
+    #if TD_HOST_ACCOUNT_BRIDGE
+    guard hostAuthority != nil else { throw CloudFailure.unavailable }
+    #else
+    throw CloudFailure.unavailable
+    #endif
+  }
+
+  public static var isArrival: Bool {
+    current != nil || BackendArrivalW3Keys.mutationAuthority != nil ||
+      BackendArrivalW3Keys.keeperLease != nil || BackendArrivalW4AI.mutationAuthority != nil
+  }
+
+  static func capture(context: NativeRPCContext) throws -> Self? {
+    if let current { try current.require(context); return current }
+    guard isArrival else { return nil }
+    return .init(context: context)
+  }
+
+  /// The API/key composition used to mint a UI request for every Cloud call.
+  /// Preserve that ordinary path, but an Arrival action keeps its original RPC
+  /// or refuses before asking the host. Never promote it to the local person.
+  public static func callerContext(ordinary: () throws -> NativeRPCContext) throws -> NativeRPCContext {
+    if let current {
+      try current.require(current.context)
+      return current.context
+    }
+    guard !isArrival else { throw CloudFailure.unavailable }
+    return try ordinary()
+  }
+
+  public func require(_ actual: NativeRPCContext) throws {
+    try requireContext(actual)
+    try keys?.account.check()
+    try keys?.attachment.check()
+    try ai?.checkSynchronous()
+    try keeper?.check()
+  }
+
+  private func requireContext(_ actual: NativeRPCContext) throws {
+    guard keys != nil || ai != nil || keeper != nil else { throw CloudFailure.unavailable }
+    guard actual.caller == context.caller, actual.ownerID == context.ownerID,
+      actual.requestID == context.requestID, actual.origin == context.origin,
+      actual.capabilities == context.capabilities else { throw CloudFailure.unavailable }
+    if let scope {
+      guard scope.rpc.caller == context.caller, scope.rpc.ownerID == context.ownerID,
+        scope.rpc.requestID == context.requestID, scope.rpc.origin == context.origin,
+        scope.rpc.capabilities == context.capabilities,
+        ai == nil || ai?.subject == scope.subject else { throw CloudFailure.unavailable }
+    }
+    if let keys, let ai, keys.account !== ai.lifetime { throw CloudFailure.unavailable }
+    if let keeper, let keys, keeper.account !== keys.account { throw CloudFailure.unavailable }
+    if let keeper, let ai, keeper.account !== ai.lifetime { throw CloudFailure.unavailable }
+    if let live = BackendArrivalW3Keys.mutationAuthority {
+      guard let keys, live.account === keys.account, live.attachment === keys.attachment else { throw CloudFailure.unavailable }
+    }
+    if let live = BackendArrivalW4AI.mutationAuthority {
+      guard let ai, live.lifetime === ai.lifetime, live.subject == ai.subject else { throw CloudFailure.unavailable }
+    }
+    try Task.checkCancellation()
+  }
+
+  /// No lifetime lock crosses the suspension. The same captured capability is
+  /// still checked inside withCommit at the destination writer.
+  public func call<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+    try require(context)
+    return try await Self.$current.withValue(self) {
+      try await BackendArrivalW3Keys.$mutationAuthority.withValue(keys) {
+        try await BackendArrivalW3Keys.$keeperLease.withValue(keeper) {
+          try await BackendArrivalW4AI.$mutationAuthority.withValue(ai, operation: operation)
+        }
+      }
+    }
+  }
+
+  public func withCommit<T>(context: NativeRPCContext, operation: () throws -> T) throws -> T {
+    // The combined owner helpers below check the lifetimes while acquiring
+    // only the fences not already held by the actual file/keeper callback.
+    try requireContext(context)
+    guard scope != nil || finalCommit != nil else { throw CloudFailure.unavailable }
+    func granted() throws -> T {
+      func commit() throws -> T {
+        guard let finalCommit else { return try operation() }
+        var result: Result<T, Error>?
+        try finalCommit {
+          guard result == nil else { throw CloudFailure.unavailable }
+          let value = Result { try operation() }
+          result = value
+          _ = try value.get()
+        }
+        guard let result else { throw CloudFailure.unavailable }
+        return try result.get()
+      }
+      if let scope { return try scope.withCurrentGrant(commit) }
+      return try commit()
+    }
+    return try BackendArrivalW3Keys.$mutationAuthority.withValue(keys) {
+      try BackendArrivalW3Keys.$keeperLease.withValue(keeper ?? BackendArrivalW3Keys.keeperLease) {
+        try BackendArrivalW4AI.$mutationAuthority.withValue(ai) {
+          // W4 consumes S15's already-held-account support. Do not acquire W3
+          // separately and then recursively acquire that account in W4.
+          if let ai { return try ai.withMutation(granted) }
+          return try BackendArrivalW3Keys.withCurrentOwnerMutation(granted)
+        }
+      }
+    }
+  }
+}
+
 /// Register only this safe metadata facade. Vault.read, tickets and shim
 /// bodies are deliberately absent from every page/MCP-facing channel.
 public actor BackendAccountRPC {
@@ -27,7 +195,16 @@ public actor BackendAccountRPC {
             find: { id, _ in try await accounts.profiles.find(id) },
             list: { _ in try await accounts.profiles.list() },
             create: { name, provider, directory, _ in try await accounts.createProfile(name: name, provider: provider, configDir: directory) },
-            rename: { id, name, _ in try await accounts.profiles.rename(id: id, name: name) },
+            rename: { id, name, context in
+                let profiles = await accounts.profiles
+                let call = try BackendArrivalAccountCall.capture(context: context)
+                guard call != nil else { return try await profiles.rename(id: id, name: name) }
+                let expected = try await profiles.find(id)
+                return try await profiles.arrivalCommit(call, context: context) { owner in
+                    guard try owner.find(id) == expected else { throw CloudFailure.versionChanged }
+                    return try owner.rename(id: id, name: name)
+                }
+            },
             remove: { id, _ in
                 let result = try await accounts.deleteProfile(id: id, deleteFiles: false)
                 return .object([.init("removed", .bool(result.removed)), .init("credentialsRetained", .bool(result.credentialsRetained))])
@@ -41,6 +218,13 @@ public actor BackendAccountRPC {
         return BackendAccountUse(sessions: names, starting: use.starting)
     }
     public func invoke(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext) async throws -> NativeRPCValue {
+        let call = try BackendArrivalAccountCall.capture(context: context)
+        return try await BackendArrivalAccountCall.$current.withValue(call) {
+            try await self.perform(channel, args: args, context: context, call: call)
+        }
+    }
+    private func perform(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext,
+                         call: BackendArrivalAccountCall?) async throws -> NativeRPCValue {
         guard Self.channels.contains(channel) else { throw BackendAccountFailure("The native account facade does not handle this channel.") }
         if BackendAPIAccountService.channels.contains(channel) { return try await apiAccounts.invoke(channel, args: args, context: context) }
         if channel == "profiles:delete", let id = args.first?.string, BackendAPIAccountRecord.isAPIAccountID(id) {
@@ -57,7 +241,16 @@ public actor BackendAccountRPC {
             let profile = try await accounts.createProfile(name: argument(0).requireString("account name"),
                 provider: argument(1)["provider"].string ?? "claude", configDir: argument(1)["configDir"].string)
             return try encoded(profile)
-        case "profiles:rename": return try encoded(try await store.rename(id: id(0), name: argument(1).requireString("account name")))
+        case "profiles:rename":
+            let wanted = try id(0), name = try argument(1).requireString("account name")
+            guard call != nil else { return try encoded(try await store.rename(id: wanted, name: name)) }
+            let expected = try await store.find(wanted)
+            return try encoded(try await store.arrivalCommit(call, context: context) { owner in
+                guard try owner.find(wanted) == expected else { throw CloudFailure.versionChanged }
+                let renamed = try owner.rename(id: wanted, name: name)
+                guard try owner.find(wanted) == renamed else { throw CloudFailure.checksumMismatch }
+                return renamed
+            })
         case "profiles:delete":
             // 18 Oct (#527): removing a signed-in account would sign its running agents out mid-task, so it is
             // refused while any session runs as it, naming them, as Remove copy and API accounts already were.
@@ -71,19 +264,25 @@ public actor BackendAccountRPC {
             let removed = try await accounts.removeCopy(id: id(0))
             return .object([.init("removed", .bool(removed.removed)), .init("backupPath", removed.backup.map(NativeRPCValue.string) ?? .null)])
         case "profiles:set-default":
-            try await store.setDefault(argument(0).string.flatMap { $0.isEmpty ? nil : $0 }); return try await snapshot()
+            let selected = argument(0).string.flatMap { $0.isEmpty ? nil : $0 }
+            try await store.arrivalCommit(call, context: context) { try $0.setDefault(selected) }; return try await snapshot()
         case "profiles:set-project-default":
-            try await store.setDefault(argument(1).string.flatMap { $0.isEmpty ? nil : $0 }, projectPath: argument(0).requireString("project path", nonempty: true)); return try await snapshot()
+            let selected = argument(1).string.flatMap { $0.isEmpty ? nil : $0 }
+            let project = try argument(0).requireString("project path", nonempty: true)
+            try await store.arrivalCommit(call, context: context) { try $0.setDefault(selected, projectPath: project) }; return try await snapshot()
         case "profiles:resolve":
             let input = argument(0)
-            return try encoded(try await store.resolve(sessionProfileID: input["sessionProfileId"].string, projectPath: input["projectPath"].string,
-                provider: optionalProvider(input["provider"])))
+            return try await BackendDefaultClaudeLogin.$asksForChoice.withValue(input["askClaudeChoice"].bool == true) {
+                try encoded(try await store.resolve(sessionProfileID: input["sessionProfileId"].string, projectPath: input["projectPath"].string,
+                    provider: optionalProvider(input["provider"])))
+            }
         case "profiles:levels": return try await store.snapshot().levels.wire
         case "profiles:set-level":
             // [level {kind: app|project|seat, path?, key?}, provider, account id or null for "Same as above"]
             guard let level = BackendAccountLevel(wire: argument(0)) else { throw BackendAccountFailure("Choose the whole app, a project folder or a role.") }
             let provider = try argument(1).requireString("AI", nonempty: true)
-            try await store.setLevel(level, provider: provider, id: argument(2).string.flatMap { $0.isEmpty ? nil : $0 })
+            let selected = argument(2).string.flatMap { $0.isEmpty ? nil : $0 }
+            try await store.arrivalCommit(call, context: context) { try $0.setLevel(level, provider: provider, id: selected) }
             return try await snapshot()
         case "profiles:effective":
             let input = argument(0)

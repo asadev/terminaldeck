@@ -17,8 +17,7 @@ import UniformTypeIdentifiers
 // second, at the display's own pixel size up to 1920 wide), input goes in as ordinary mouse, scroll and key events.
 //
 // macOS asks for two permissions, once, at the Mac: Screen Recording (to see) and Accessibility (to click and type).
-// Nothing here ever asks macOS for them on its own: the phone is told in words, and the Mac shows the same words with
-// buttons that open the right Settings page — only when a phone tries.
+// A phone opening this screen requests Screen Recording through macOS; a refusal ends that open as off. Accessibility keeps its existing check.
 
 /// This Mac's displays, permissions, pictures and input for the phone.
 @MainActor enum NativeMacScreen {
@@ -62,13 +61,13 @@ import UniformTypeIdentifiers
         return !displays.isEmpty && displays.allSatisfy { CGDisplayIsAsleep($0.number) != 0 } ? .asleep : .awake
     }
 
-    static func captureContent() async throws -> SCShareableContent {
+    static func captureContent(mayWake: Bool = MacScreenAvailability.mayWake, onScreenWindowsOnly: Bool = true) async throws -> SCShareableContent {
         var assertion: IOPMAssertionID?
         defer { if let assertion { IOPMAssertionRelease(assertion) } }
         do {
-            return try await MacScreenAvailability.capture(mayWake: MacScreenAvailability.mayWake,
+            return try await MacScreenAvailability.capture(mayWake: mayWake,
                 state: { screenState }, helperApproved: { NativeMacReach.shared.registration == .enabled },
-                read: { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) },
+                read: { try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenWindowsOnly) },
                 isEmpty: { $0.displays.isEmpty }, wake: {
                     assertion = declareWake()
                     return assertion != nil
@@ -125,14 +124,14 @@ import UniformTypeIdentifiers
                             .init("canStart", .bool(false)), .init("canStop", .bool(false)), .init("canRotate", .bool(false)),
                             .init("buttons", .array([])), .init("main", .bool(CGDisplayIsMain(id) != 0)),
                             .init("canWatch", .bool(record)), .init("canControl", .bool(control)),
-                            .init("note", .string(state == .asleep ? MacScreenAvailability.asleep : missingLine(record: record, control: control)))])
+                            .init("note", .string(state == .asleep ? MacScreenAvailability.asleep : record ? "" : MacScreenAvailability.recordingOff))])
         }
     }
 
     /// Also used off the main thread by input and pointer reporting; all paths choose the same display.
-    nonisolated static func display(_ id: String) throws -> CGDirectDisplayID {
+    nonisolated static func display(_ id: String, fallsBackToMain: Bool = true) throws -> CGDirectDisplayID {
         let displays = try NativeMacDisplayInventory.read()
-        do { return try MacDisplaySelection.resolve(id, displays: displays).number }
+        do { return try MacDisplaySelection.resolve(id, displays: displays, fallsBackToMain: fallsBackToMain).number }
         catch MacDisplaySelection.Failure.invalidID { throw NativeRPCError.invalidArguments("That is not one of this Mac's displays.") }
         catch { throw NativeRPCError(code: "unavailable", message: "No displays are available on this Mac. Connect or wake a display, then try again.") }
     }
@@ -150,29 +149,69 @@ import UniformTypeIdentifiers
         return NativeMacScreenStream(capture: capture)
     }
 
-    /// A full-size still of one display, as PNG.
-    static func shot(_ id: String) async throws -> BackendAppDeviceScreenshot {
-        guard canRecord else {
+    nonisolated static func requireSessionPictureAccess(state: MacScreenAvailability.State = screenState, record: Bool = canRecord) throws {
+        if state == .locked { throw NativeRPCError(code: "unavailable", message: MacScreenAvailability.locked) }
+        if !record { throw NativeRPCError(code: "unavailable", message: recordingLine) }
+        if state == .unknown { throw NativeRPCError(code: "unavailable", message: MacScreenAvailability.unavailable) }
+    }
+
+    static func sessionPictureRows() -> [NativeRPCValue] {
+        let state = screenState, record = canRecord
+        return rows().map { row in
+            let id = row["main"].bool == true ? "mac:main" : row["id"].string ?? ""
+            let note = state == .locked ? MacScreenAvailability.locked : row["note"].string ?? ""
+            return row.setting("id", .string(id))
+                .setting("state", .string(state.rawValue))
+                .setting("usable", .bool(record && state == .awake))
+                .removing("canWatch").removing("canControl")
+                .setting("note", .string(note))
+        }
+    }
+
+    /// A still of one display or the app's front window, as PNG.
+    static func shot(_ id: String, forLocalSession: Bool = false) async throws -> BackendAppDeviceScreenshot {
+        if forLocalSession { try requireSessionPictureAccess() }
+        else if !canRecord {
             NativeMacScreenIndicator.shared.needsPermission(record: false, control: canControl)
             throw NativeRPCError(code: "unavailable", message: recordingLine)
         }
-        let content = try await NativeMacScreen.captureContent()
-        let display = try display(id)
-        guard let screen = content.displays.first(where: { $0.displayID == display }) else {
-            NativeCompositionRoot.note("mac screen: requested display \(display); ScreenCaptureKit returned \(content.displays.map(\.displayID)) (recording preflight \(NativeMacScreen.canRecord))")
-            throw NativeRPCError(code: "unavailable", message: content.displays.isEmpty
-                ? MacScreenAvailability.unavailable
-                : "macOS isn't making this display available for screen sharing. Choose another display or try again.")
-        }
+
+        let ownWindow = forLocalSession && id == BackendDeckToolsMacPictures.appWindowID
         let configuration = SCStreamConfiguration()
-        let mode = CGDisplayCopyDisplayMode(display)
-        configuration.width = mode?.pixelWidth ?? screen.width * 2
-        configuration.height = mode?.pixelHeight ?? screen.height * 2
-        configuration.showsCursor = true
         let image: CGImage
         do {
-            image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(display: screen, excludingWindows: []), configuration: configuration)
-        } catch { throw captureFailure(error) }
+            let content = try await captureContent(mayWake: !forLocalSession && MacScreenAvailability.mayWake,
+                                                   onScreenWindowsOnly: !ownWindow)
+            if forLocalSession { try requireSessionPictureAccess() }
+            let filter: SCContentFilter
+            if ownWindow {
+                filter = try frontWindowFilter(content)
+                configuration.width = max(1, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
+                configuration.height = max(1, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
+                configuration.ignoreShadowsSingleWindow = true
+                configuration.showsCursor = false
+            } else {
+                let display = try display(id, fallsBackToMain: !forLocalSession)
+                guard let screen = content.displays.first(where: { $0.displayID == display }) else {
+                    NativeCompositionRoot.note("mac screen: requested display \(display); ScreenCaptureKit returned \(content.displays.map(\.displayID)) (recording preflight \(NativeMacScreen.canRecord))")
+                    throw NativeRPCError(code: "unavailable", message: content.displays.isEmpty
+                        ? MacScreenAvailability.unavailable
+                        : "macOS isn't making this display available for screen sharing. Choose another display or try again.")
+                }
+                filter = SCContentFilter(display: screen, excludingWindows: [])
+                let mode = CGDisplayCopyDisplayMode(display)
+                configuration.width = mode?.pixelWidth ?? screen.width * 2
+                configuration.height = mode?.pixelHeight ?? screen.height * 2
+                configuration.showsCursor = true
+            }
+            image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            if forLocalSession { try requireSessionPictureAccess() }
+        } catch {
+            if forLocalSession { try requireSessionPictureAccess() }
+            // captureContent already supplies the wake, lock and availability lines.
+            if error is NativeRPCError || error is CancellationError { throw error }
+            throw captureFailure(error)
+        }
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
             throw NativeRPCError(code: "unavailable", message: "The screenshot could not be made.")
@@ -180,6 +219,17 @@ import UniformTypeIdentifiers
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { throw NativeRPCError(code: "unavailable", message: "The screenshot could not be made.") }
         return .init(png: data as Data, width: Double(image.width), height: Double(image.height))
+    }
+
+    private static func frontWindowFilter(_ content: SCShareableContent) throws -> SCContentFilter {
+        guard let front = NSApp?.orderedWindows.first(where: { $0.isVisible && !$0.isMiniaturized && !$0.isSheet && $0.canBecomeMain }),
+              let windowID = CGWindowID(exactly: front.windowNumber),
+              let window = content.windows.first(where: { $0.windowID == windowID &&
+                  $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier }) else {
+            throw NativeRPCError(code: "unavailable", message: "Open a \(BackendSharedBrand.name) window, then try again.")
+        }
+        // Capturing the window itself keeps out windows in front of it, even when this app is in the background.
+        return SCContentFilter(desktopIndependentWindow: window)
     }
 
     // MARK: Input

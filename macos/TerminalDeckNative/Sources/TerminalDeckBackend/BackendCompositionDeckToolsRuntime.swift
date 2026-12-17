@@ -59,7 +59,7 @@ public struct BackendCompositionDeckToolsScope: Sendable {
         case .session: kind = .session
         case .remote: kind = .remote
         }
-        return .init(kind: kind, sessionID: core.caller.sessionID, machineID: core.caller.machineID, keyName: core.caller.keyName, keyID: core.caller.keyID)
+        return .init(kind: kind, sessionID: core.caller.sessionID, machineID: core.caller.machineID, keyName: core.caller.keyName, keyID: core.caller.keyID, fullControlKey: core.caller.standsInForHoot)
     }
 
     /// A grant check that refuses is "not this caller's"; cancellation is not.

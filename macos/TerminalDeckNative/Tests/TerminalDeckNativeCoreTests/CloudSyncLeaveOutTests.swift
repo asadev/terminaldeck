@@ -1,0 +1,93 @@
+import XCTest
+import Foundation
+@testable import TerminalDeckNativeCore
+
+/// AI apps' own bin and cache files leave the queue as 'left-out': never sent, not counted as waiting, nothing deleted (the
+/// rows stay), no removal made. His own instruction files stay queued, in order, and a record already sealed into a
+/// pack that waits for its receipt is not touched.
+final class CloudSyncLeaveOutTests: XCTestCase, @unchecked Sendable {
+  let device = "33333333-3333-4333-8333-333333333333"
+  let subject = "11111111-1111-4111-8111-111111111111"
+  var roots: [URL] = []
+  override func tearDown() {
+    for root in roots { try? FileManager.default.removeItem(at: root) }
+    roots = []
+    super.tearDown()
+  }
+  func scratch() throws -> URL {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("CloudSync-LeaveOut-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    roots.append(root)
+    return root
+  }
+  func op(_ recordId: String, domain: String = CloudBootFilesFormat.domain) throws -> CloudOperation {
+    let id = UUID().uuidString.lowercased()
+    let payload = CloudValue(.object([.init("data", .string(Data(recordId.utf8).base64EncodedString()))]))
+    return .init(v: 1, opId: id, originDevice: device, domain: domain, entityId: id, revision: id, parents: [], kind: .put, projectId: nil,
+      source: .init(sourceId: "files/I09/home", recordId: recordId), createdAt: 1000, payload: payload,
+      payloadHash: CloudSyncBytes.hash(try CloudSyncCanonical.encode(payload)))
+  }
+  func count(_ store: CloudSyncStore, _ sql: String) throws -> Int {
+    Int(String(decoding: try store.rows(sql)[0][0], as: UTF8.self)) ?? -1
+  }
+
+  func testTheAppsOwnBinAndCacheCopiesLeaveTheQueueAndNothingIsDeleted() async throws {
+    let root = try scratch()
+    let server = try CloudSyncFixtureServer(root: try scratch(), device: device)
+    let store = try CloudSyncStore(root: root, subject: .init(issuer: "https://identity.test", sub: subject))
+    try store.set("baseline", "feed")
+    let key = Data(0..<32)
+    let engine = try CloudSyncEngine(store: store, transport: server, objects: server, content: try CloudSyncContent(subject: subject, epoch: 1, keyProvider: { _ in key }),
+      budget: CloudSyncBudget(store: store), subject: subject, deviceId: device, epoch: 1, brainDomains: ["memory", CloudBootFilesFormat.domain],
+      signer: { _ in CloudSyncBytes.base64(Data(repeating: 7, count: 64)) }, verifySignature: { descriptor, _ in
+        guard descriptor.signature == CloudSyncBytes.base64(Data(repeating: 7, count: 64)) else { throw CloudFailure.checksumMismatch }
+      }, staging: CloudSyncStaging(freeBytes: { _ in 100 << 30 }))
+    try await engine.register(adapter: try CloudSyncFixtureAdapter(root: root.appendingPathComponent("domain")))
+
+    let claude = "file/home/claude/726f77616e6578616d706c6569642d6578616d706c652d636f6d/", codex = "file/home/codex/73797374656d3a636f646578/"
+    let his = [claude + "skills/synced/x/SKILL.md", "file/project/1a2b3c/.claude/skills/check-drafts/SKILL.md", claude + "plugins/marketplaces/m/SKILL.md"]
+    let apps = [claude + "skills/.trash/1796139583307-1492-a/SKILL.md", claude + "plugins/plugin-directory-cache-v2.json",
+                codex + "plugins/cache/openai-bundled/browser/1/docs/a.md", claude + "plugins/.trash/p/1.0/SKILL.md"]
+    var queued: [CloudOperation] = []
+    for (index, id) in (apps + his).enumerated() {
+      let made = try op(id)
+      queued.append(made)
+      _ = try await engine.enqueue([made])
+      if index == 1 { _ = try await engine.enqueue([try op("note-1", domain: "memory")]) }
+    }
+    // One bin copy is already sealed into a pack that waits for its receipt: that pack goes as sealed.
+    let sealed = queued[0]
+    try store.execute("INSERT INTO segments(segmentId,bytes,operationIds) VALUES (?,?,?)", [Data("seg-waiting".utf8), Data("{}".utf8), Data("[]".utf8)])
+    try store.execute("INSERT INTO segment_ops(segmentId,opId) VALUES (?,?)", [Data("seg-waiting".utf8), Data(sealed.opId.utf8)])
+    let rowsBefore = try count(store, "SELECT count(*) FROM outbox"), recordsBefore = try count(store, "SELECT count(*) FROM records")
+
+    let left = try await engine.leaveOutQueued(domain: CloudBootFilesFormat.domain) { CloudBootFilesRules.appsOwnRecord($0) }
+    XCTAssertEqual(left, apps.count - 1, "every unsealed bin and cache copy, and nothing else")
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM outbox WHERE state='left-out'"), apps.count - 1)
+    // Nothing deleted: every row and every record is still there.
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM outbox"), rowsBefore)
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM records"), recordsBefore)
+    // His files, his note and the sealed copy still wait; the queue count no longer holds the left-out copies.
+    XCTAssertEqual(try store.queuedCount(), his.count + 1 + 1)
+    let stillQueued = Set(try store.rows("SELECT opId FROM outbox WHERE state='queued'").map { String(decoding: $0[0], as: UTF8.self) })
+    XCTAssertTrue(stillQueued.isSuperset(of: queued.suffix(his.count).map(\.opId)))
+    XCTAssertTrue(stillQueued.contains(sealed.opId), "a sealed pack is never broken up")
+    // The send read never returns a left-out copy.
+    let next = try await engine.nextPending(["memory", CloudBootFilesFormat.domain])
+    let sendable = Set(next.map(\.source.recordId))
+    XCTAssertTrue(sendable.isDisjoint(with: apps.dropFirst()), "\(sendable)")
+    XCTAssertTrue(sendable.isSuperset(of: his))
+    // A second run (every start) finds nothing more and changes nothing.
+    let again = try await engine.leaveOutQueued(domain: CloudBootFilesFormat.domain) { CloudBootFilesRules.appsOwnRecord($0) }
+    XCTAssertEqual(again, 0)
+    // Nothing went to the Cloud: no pack was committed, no removal was made.
+    let log = await server.requestLog
+    XCTAssertFalse(log.contains { $0.hasPrefix("commit") })
+    // M2 (REVIEW-DRAIN-HOOT.md): a left-out copy was never sent, so the Cloud contents list does not show it at all; his
+    // own files and the sealed copy are still listed (waiting to be sent).
+    let listed = try store.contents(thisDevice: device, held: [])
+    let ids = Set(listed.items.map(\.key.recordId))
+    XCTAssertTrue(ids.isDisjoint(with: apps.dropFirst()), "\(ids)")
+    XCTAssertTrue(ids.isSuperset(of: his + [apps[0]]), "\(ids)")
+  }
+}

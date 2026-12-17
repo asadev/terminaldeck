@@ -26,6 +26,20 @@ public struct BackendAccountUse: Sendable, Equatable {
 }
 
 public actor BackendAPIAccountService {
+    public struct Credentials: Sendable {
+        public let read: @Sendable (BackendAPIAccountRecord) throws -> String?
+        public let write: @Sendable (String, BackendAPIAccountRecord, [URL], Bool) throws -> Void
+        public let remove: @Sendable (BackendAPIAccountRecord) throws -> Void
+        public init(read: @escaping @Sendable (BackendAPIAccountRecord) throws -> String?,
+                    write: @escaping @Sendable (String, BackendAPIAccountRecord, [URL], Bool) throws -> Void,
+                    remove: @escaping @Sendable (BackendAPIAccountRecord) throws -> Void) {
+            self.read = read; self.write = write; self.remove = remove
+        }
+        public static let native = Self(read: { try BackendAPIAccountKeychain.cloudRead($0) },
+            write: { try BackendAPIAccountKeychain.write($0, record: $1, trustedExecutables: $2, onlyIfAbsent: $3) },
+            remove: { try BackendAPIAccountKeychain.remove($0) })
+    }
+    private let credentials: Credentials
     public static let channels: Set<String> = ["profiles:api:list", "profiles:api:add", "profiles:api:update", "profiles:api:check", "profiles:api:remove"]
     private let configuration: BackendAccountConfiguration
     private let access: BackendAPIAccountAccess
@@ -37,8 +51,37 @@ public actor BackendAPIAccountService {
     public func useCloudCaller(_ caller: @escaping @Sendable () throws -> NativeRPCContext) { cloudCaller = caller }
     public init(configuration: BackendAccountConfiguration, access: BackendAPIAccountAccess,
                 authorizeMutation: @escaping @Sendable (NativeRPCContext) throws -> Void,
-                inUse: @escaping @Sendable (String) async -> BackendAccountUse = { _ in BackendAccountUse(sessions: [], starting: true) }) {
+                inUse: @escaping @Sendable (String) async -> BackendAccountUse = { _ in BackendAccountUse(sessions: [], starting: true) },
+                credentials: Credentials = .native) {
         self.configuration = configuration; self.access = access; authorize = authorizeMutation; self.inUse = inUse
+        self.credentials = credentials
+    }
+    /// This actor owns API metadata and key changes; profile metadata belongs
+    /// to access's owner. Call only in a synchronous actor turn, after staging.
+    private func commit<T>(context: NativeRPCContext, operation: () throws -> T) throws -> T {
+        try BackendHOSTAccountControlAuthority.withCurrentArrivalCommit(context: context) {
+            try authorize(context)
+            try Task.checkCancellation()
+            return try operation()
+        }
+    }
+    private func requireFinalProfileWriter() throws {
+        if BackendHOSTAccountArrivalMutation.current != nil {
+            throw BackendHOSTAccountArrivalFailure.finalProfileWriterUnavailable
+        }
+        if let local = BackendHOSTAccountControlAuthority.localCommit,
+           try local.authority.requiresArrivalCommit(local.request) {
+            throw BackendHOSTAccountArrivalFailure.finalProfileWriterUnavailable
+        }
+    }
+    private func requireCredentialCommand() throws {
+        if BackendHOSTAccountArrivalMutation.current != nil {
+            throw BackendHOSTAccountArrivalFailure.externalCredentialWriterUnavailable
+        }
+        if let local = BackendHOSTAccountControlAuthority.localCommit,
+           try local.authority.requiresArrivalCommit(local.request) {
+            throw BackendHOSTAccountArrivalFailure.externalCredentialWriterUnavailable
+        }
     }
     public func invoke(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext) async throws -> NativeRPCValue {
         if channel != "profiles:api:list" { try authorize(context) }
@@ -69,9 +112,15 @@ public actor BackendAPIAccountService {
                 baseURL: input.has("baseURL") ? input["baseURL"].string : current.baseURL, model: input.has("model") ? input["model"].string : current.model,
                 workspaceID: input.has("workspaceID") ? input["workspaceID"].string : current.workspaceID)
             record.credentialRevision = current.credentialRevision
-            if record.credentialScope != current.credentialScope { try await BackendAPIAccountCLI.removeLogin(current, inherited: configuration.inheritedEnvironment) }
-            try authorize(context)
-            try record.save(); try BackendAPIAccountCLI.configure(record)
+            if record.credentialScope != current.credentialScope {
+                try requireCredentialCommand()
+                try await BackendAPIAccountCLI.removeLogin(current, inherited: configuration.inheritedEnvironment)
+            }
+            try commit(context: context) {
+                guard try BackendAPIAccountRecord.read(profile) == current else { throw CloudFailure.versionChanged }
+                try record.save(); try BackendAPIAccountCLI.configure(record)
+                guard try BackendAPIAccountRecord.read(profile) == record else { throw CloudFailure.checksumMismatch }
+            }
             return record.wire.setting("id", .string(id))
         case "profiles:api:check":
             let id = try input["id"].requireString("account id", nonempty: true)
@@ -80,9 +129,15 @@ public actor BackendAPIAccountService {
             var current = try await owned(id, context: context)
             guard current == before else { return current.wire.setting("id", .string(id)) }
             current.checkState = outcome.state; current.checkDetail = outcome.detail; current.checkedAt = Date().timeIntervalSince1970 * 1000
-            try current.save()
+            guard let profile = try await access.find(id, context) else { throw CloudFailure.versionChanged }
+            try commit(context: context) {
+                guard try BackendAPIAccountRecord.read(profile) == before else { throw CloudFailure.versionChanged }
+                try current.save()
+                guard try BackendAPIAccountRecord.read(profile) == current else { throw CloudFailure.checksumMismatch }
+            }
             return current.wire.setting("id", .string(id))
         case "profiles:api:remove":
+            try requireFinalProfileWriter()
             let id = try input["id"].requireString("account id", nonempty: true)
             let record = try await removable(id, context: context)
             // 18 Oct (#89): the refusal names the sessions; a tab whose agent has ended is not counted.
@@ -100,7 +155,7 @@ public actor BackendAPIAccountService {
             try await BackendAPIAccountCLI.removeLogin(record, inherited: configuration.inheritedEnvironment)
             let result = try await access.remove(id, context)
             guard result["removed"].bool == true else { throw BackendAccountFailure("The account entry was not removed; its API key was kept.") }
-            do { try BackendAPIAccountKeychain.remove(record) }
+            do { try commit(context: context) { try credentials.remove(record) } }
             catch { return result.setting("credentialsRetained", .bool(true)).setting("warning", .string("The account was removed, but Keychain could not remove its API key.")) }
             return result.setting("credentialsRetained", .bool(false))
         default: throw BackendAccountFailure("Choose a supported API-account action.")
@@ -128,6 +183,7 @@ public actor BackendAPIAccountService {
         return try BackendAPIAccountRecord(profile: profile, appName: configuration.appName, kind: kind, baseURL: nil, model: nil)
     }
     private func add(_ input: NativeRPCValue, context: NativeRPCContext) async throws -> NativeRPCValue {
+        try requireFinalProfileWriter()
         guard Set(input.fields?.map(\.key) ?? []).isSubset(of: ["name", "kind", "baseURL", "model", "workspaceID", "invalidCheckCredential"]),
               let kind = input["kind"].string.flatMap(BackendAPIAccountRecord.Kind.init(rawValue:)) else {
             throw BackendAccountFailure("Choose an API account kind. Enter real keys only in the app's secure field.")
@@ -142,18 +198,31 @@ public actor BackendAPIAccountService {
             system: false, color: "--accent", createdAt: 0)
         _ = try BackendAPIAccountRecord(profile: provisional, appName: configuration.appName, kind: kind,
             baseURL: input["baseURL"].string, model: input["model"].string, workspaceID: input["workspaceID"].string)
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try commit(context: context) {
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
         let internalName = "api-key-" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(24))
         // 18 Oct (#219): an account that was not made leaves no empty folder behind (the start-up tidy skips api- names).
         let created: BackendAccountProfile
         do { created = try await access.create(internalName, kind.provider, home.path, context) }
-        catch { try? FileManager.default.removeItem(at: home); throw error }
+        catch {
+            try commit(context: context) { try FileManager.default.removeItem(at: home) }
+            throw error
+        }
         let profile: BackendAccountProfile
         do { profile = try await access.rename(created.id, name, context) }
-        catch { _ = try? await access.remove(created.id, context); try? FileManager.default.removeItem(at: home); throw error }
+        catch {
+            let removed = try await access.remove(created.id, context)
+            guard removed["removed"].bool == true else { throw CloudFailure.unavailable }
+            try commit(context: context) { try FileManager.default.removeItem(at: home) }
+            throw error
+        }
         let record = try BackendAPIAccountRecord(profile: profile, appName: configuration.appName, kind: kind,
             baseURL: input["baseURL"].string, model: input["model"].string, workspaceID: input["workspaceID"].string)
-        try record.save(); try BackendAPIAccountCLI.configure(record)
+        try commit(context: context) {
+            try record.save(); try BackendAPIAccountCLI.configure(record)
+            guard try BackendAPIAccountRecord.read(profile) == record else { throw CloudFailure.checksumMismatch }
+        }
         if check {
             let invalid = "sk-terminaldeck-invalid-check-" + UUID().uuidString.lowercased()
             try await storeNativeKey(id: profile.id, key: invalid, context: context)
@@ -174,9 +243,16 @@ public actor BackendAPIAccountService {
         let executables = [Bundle.main.executableURL, configuration.helperExecutable,
             configuration.helperExecutable.deletingLastPathComponent().appendingPathComponent("TerminalDeckSessionHostHelper")].compactMap { $0 }
             .filter { FileManager.default.isExecutableFile(atPath: $0.path) }
-        try authorize(context)
-        try BackendAPIAccountKeychain.write(key, record: record, trustedExecutables: executables)
-        record.credentialRevision += 1; record.checkState = nil; record.checkedAt = nil; try record.save()
+        let before = record
+        try commit(context: context) {
+            guard try BackendAPIAccountRecord.fromReference(record.reference) == before else {
+                throw CloudFailure.versionChanged
+            }
+            try credentials.write(key, record, executables, false)
+            record.credentialRevision += 1; record.checkState = nil; record.checkedAt = nil; try record.save()
+            guard try BackendAPIAccountRecord.fromReference(record.reference) == record,
+                  try credentials.read(record) == key else { throw CloudFailure.checksumMismatch }
+        }
     }
 }
 
@@ -199,13 +275,13 @@ extension BackendAPIAccountService: BackendCloudKeysAPIOwner {
     func cloudContextNow() throws -> NativeRPCContext { try cloudCaller?() ?? Self.cloudContext }
     public func cloudAccounts() async throws -> [BackendCloudKeysAPIAccount] {
         try await access.list(try cloudContextNow()).compactMap { profile in
-            guard BackendAPIAccountRecord.isAPIAccountID(profile.id), BackendAccountSignInStorage.ownsFolder(profile, configuration: configuration),
-                  let record = try? BackendAPIAccountRecord.read(profile), record.appName == configuration.appName else { return nil }
+            guard BackendAPIAccountRecord.isAPIAccountID(profile.id), BackendAccountSignInStorage.ownsFolder(profile, configuration: configuration) else { return nil }
+            guard let record = try BackendAPIAccountRecord.read(profile), record.appName == configuration.appName else { throw CloudFailure.unavailable }
             return BackendCloudKeysAPIAccount(record: record, name: profile.name)
         }
     }
     public func cloudKey(_ record: BackendAPIAccountRecord) async throws -> String? {
-        do { return try BackendAPIAccountKeychain.cloudRead(record) }
+        do { return try credentials.read(record) }
         catch let availability as BackendAPIAccountKeychain.Availability {
             // These reasons are fixed words; a key, endpoint, account name or system error never enters the log.
             throw CloudSecretsPlainFailure(availability.detail)
@@ -218,38 +294,63 @@ extension BackendAPIAccountService: BackendCloudKeysAPIOwner {
             .filter { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
     public func cloudCreate(accountID: String, name: String, value: BackendCloudKeysAPIValue) async throws {
+        // access.create/rename/remove await another owner and expose no final
+        // callback. Refuse before any folder/profile/key change, in both builds.
+        try requireFinalProfileWriter()
         guard BackendAPIAccountRecord.isAPIAccountID(accountID), let kind = BackendAPIAccountRecord.Kind(rawValue: value.kind), kind.provider == value.provider,
               kind != .compatibleLocal, mutating.insert(accountID).inserted else { throw CloudFailure.invalidRequest }
         defer { mutating.remove(accountID) }
         let context = try cloudContextNow()
         guard try await access.find(accountID, context) == nil else { throw CloudFailure.versionChanged }
         let home = configuration.accountLoginsRoot.appendingPathComponent("api-" + UUID().uuidString.lowercased())
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try commit(context: context) {
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
         let created: BackendAccountProfile
         do { created = try await access.create(accountID, kind.provider, home.path, context) }
-        catch { try? FileManager.default.removeItem(at: home); throw CloudFailure.unavailable }
-        func undo() async { _ = try? await access.remove(created.id, context); try? FileManager.default.removeItem(at: home) }
-        guard created.id == accountID else { await undo(); throw CloudFailure.versionChanged }
+        catch {
+            try commit(context: context) { try FileManager.default.removeItem(at: home) }
+            throw CloudFailure.unavailable
+        }
+        func undo() async throws {
+            let removed = try await access.remove(created.id, context)
+            guard removed["removed"].bool == true else { throw CloudFailure.unavailable }
+            try commit(context: context) { try FileManager.default.removeItem(at: home) }
+        }
+        guard created.id == accountID else { try await undo(); throw CloudFailure.versionChanged }
         // His name if free here; otherwise named apart by the sending Mac (a name clash is never an overwrite).
         var profile: BackendAccountProfile
         do { profile = try await access.rename(created.id, name, context) }
         catch {
             do { profile = try await access.rename(created.id, BackendCloudKeysTravel.apart(name, mac: value.from), context) }
-            catch { await undo(); throw CloudFailure.unavailable }
+            catch { try await undo(); throw CloudFailure.unavailable }
         }
         do {
             var record = try BackendAPIAccountRecord(profile: profile, appName: configuration.appName, kind: kind,
                 baseURL: value.baseURL, model: value.model, workspaceID: value.workspaceID)
-            try record.save(); try BackendAPIAccountCLI.configure(record)
-            try BackendAPIAccountKeychain.write(value.key, record: record, trustedExecutables: cloudExecutables(), onlyIfAbsent: true)
-            record.credentialRevision += 1; try record.save()
-            guard try BackendAPIAccountKeychain.cloudRead(record) == value.key else { throw CloudFailure.checksumMismatch }
+            try commit(context: context) {
+                try record.save(); try BackendAPIAccountCLI.configure(record)
+                try credentials.write(value.key, record, cloudExecutables(), true)
+                record.credentialRevision += 1; try record.save()
+                guard try BackendAPIAccountRecord.read(profile) == record,
+                      try credentials.read(record) == value.key else { throw CloudFailure.checksumMismatch }
+            }
         } catch {
-            if let record = try? BackendAPIAccountRecord.read(profile) { try? BackendAPIAccountKeychain.remove(record) }
-            await undo(); throw CloudFailure.unavailable
+            if let record = try BackendAPIAccountRecord.read(profile) {
+                try commit(context: context) {
+                    guard try BackendAPIAccountRecord.read(profile) == record else { throw CloudFailure.versionChanged }
+                    if let key = try credentials.read(record) {
+                        guard key == value.key else { throw CloudFailure.versionChanged }
+                        try credentials.remove(record)
+                    }
+                }
+            }
+            try await undo()
+            throw CloudFailure.unavailable
         }
     }
     public func cloudRemove(accountID: String, expectingKey: String) async throws -> Bool {
+        try requireFinalProfileWriter()
         // A Remove pressed in the app already holds this account's turn (review fix 1); it runs on inside it.
         let insideAppRemove = BackendAPIAccountDeletion.appRemoving == accountID
         if !insideAppRemove { guard mutating.insert(accountID).inserted else { return false } }
@@ -258,14 +359,19 @@ extension BackendAPIAccountService: BackendCloudKeysAPIOwner {
         guard let profile = try await access.find(accountID, context) else { return true }
         guard BackendAccountSignInStorage.ownsFolder(profile, configuration: configuration),
               let record = try BackendAPIAccountRecord.read(profile), record.appName == configuration.appName else { return false }
-        guard try BackendAPIAccountKeychain.cloudRead(record) == expectingKey else { return false }
+        guard try credentials.read(record) == expectingKey else { return false }
         // A session running as it keeps it (the removal is closed as not applied; he sees it in the Bin's line).
         guard (await inUse(accountID)).isEmpty else { return false }
         // Review fix 10: the account first. Refused: nothing else was touched, so it keeps its sign-in.
         let result = try await access.remove(accountID, context)
         guard result["removed"].bool == true else { return false }
-        try? await BackendAPIAccountCLI.removeLogin(record, inherited: configuration.inheritedEnvironment)
-        try? BackendAPIAccountKeychain.remove(record)
+        try await BackendAPIAccountCLI.removeLogin(record, inherited: configuration.inheritedEnvironment)
+        try commit(context: context) {
+            guard try BackendAPIAccountRecord.read(profile) == record,
+                  try credentials.read(record) == expectingKey else { throw CloudFailure.versionChanged }
+            try credentials.remove(record)
+            guard try credentials.read(record) == nil else { throw CloudFailure.checksumMismatch }
+        }
         return true
     }
     /// Review fix 3: the key replaced in place while it is still `expectingKey` (a newer key from his other device).
@@ -275,11 +381,17 @@ extension BackendAPIAccountService: BackendCloudKeysAPIOwner {
         let context = try cloudContextNow()
         guard let profile = try await access.find(accountID, context), BackendAccountSignInStorage.ownsFolder(profile, configuration: configuration),
               var record = try BackendAPIAccountRecord.read(profile), record.appName == configuration.appName, record.requiresKey else { return false }
-        guard try BackendAPIAccountKeychain.cloudRead(record) == expectingKey else { return false }
+        guard try credentials.read(record) == expectingKey else { return false }
         // A session running as it keeps the old key until it ends; the next look takes the new one.
         guard (await inUse(accountID)).isEmpty else { return false }
-        try BackendAPIAccountKeychain.write(key, record: record, trustedExecutables: cloudExecutables())
-        record.credentialRevision += 1; record.checkState = nil; record.checkedAt = nil; try record.save()
-        return try BackendAPIAccountKeychain.cloudRead(record) == key
+        try commit(context: context) {
+            guard try BackendAPIAccountRecord.read(profile) == record,
+                try credentials.read(record) == expectingKey else { throw CloudFailure.versionChanged }
+            try credentials.write(key, record, cloudExecutables(), false)
+            record.credentialRevision += 1; record.checkState = nil; record.checkedAt = nil; try record.save()
+            guard try BackendAPIAccountRecord.read(profile) == record,
+                  try credentials.read(record) == key else { throw CloudFailure.checksumMismatch }
+        }
+        return true
     }
 }

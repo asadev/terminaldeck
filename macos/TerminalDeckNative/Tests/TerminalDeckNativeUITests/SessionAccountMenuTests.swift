@@ -57,6 +57,9 @@ import TerminalDeckNativeCore
         let source = Self.source
         XCTAssertTrue(source.contains("NativeAccountSwitcher.shared.ask(sessionId: id, accountId: account.id"))
         XCTAssertTrue(source.contains("SessionAccountMenu.groups(lists.menuGroups, sessionAgent: sessionAgent)"))
+        XCTAssertTrue(source.contains("let chipName = selected?.name"))
+        XCTAssertTrue(source.contains("Text(names ? chipName : unnamed.label)"))
+        XCTAssertTrue(source.contains("DeckMenuRow(account.name,"))
     }
 
     func testNoOldRowsAreLeft() {
@@ -78,14 +81,67 @@ import TerminalDeckNativeCore
         XCTAssertEqual(groups.flatMap(\.accounts).map(\.name), ["Office", "Spare"])
     }
 
-    func testTheHeadingMenuPictures() throws {
+    private func savedLoginGroups() async -> [NewSessionAccountGroup] {
+        let saved = [
+            ("first-studio", "studio@example.com (second copy)", "studio@example.com"),
+            ("original", "original@example.com", "original@example.com"),
+            ("first-work", "original@example.com (second copy)", "client.work@example.com"),
+            ("later-studio", "studio@example.com", "studio@example.com"),
+            ("later-work", "client.work@example.com", "client.work@example.com"),
+            ("unused", "Personal", nil)
+        ]
+        let lists = await NativePhoneStart.choices(folder: nil) { channel, arguments in
+            switch channel {
+            case "providers:detect": return .object([.init("claude", .bool(true))])
+            case "profiles:list":
+                return .object([.init("profiles", .array(saved.map { id, name, _ in
+                    .object([.init("id", .string(id)), .init("name", .string(name)), .init("provider", .string("claude"))])
+                }))])
+            case "profiles:signin":
+                let login = saved.first { $0.0 == arguments.first?.string }?.2
+                return .object([.init("state", .string(login == nil ? "signed-out" : "signed-in")),
+                                .init("account", login.map(NativeRPCValue.string) ?? .null)])
+            case "usage:read":
+                return .object([.init("readings", .array([.object([
+                    .init("used", .object([.init("kind", .string("reported")), .init("fraction", .number(1))])),
+                    .init("account", .object([.init("provider", .string("claude")), .init("id", .string("later-work"))]))
+                ])]))])
+            default: return .null
+            }
+        }
+        return SessionAccountMenu.groups(HootSharedLists(fixture: lists).menuGroups, sessionAgent: "claude")
+    }
+
+    func testHeaderUsesTheCheckedRowsLiveNameAndStatus() async {
+        let groups = await savedLoginGroups()
+        let rows = groups.flatMap(\.accounts)
+        XCTAssertEqual(rows.map(\.name), [
+            "studio", "original", "client.work",
+            "studio · copy 2", "client.work · copy 2", "Personal"
+        ])
+        for row in rows {
+            let selected = SessionAccountMenu.selected(in: groups, id: row.id)
+            XCTAssertEqual(selected?.name, row.name)
+            let status = ["unused": "Needs sign-in", "later-work": "Limit reached"]
+            XCTAssertEqual(selected?.stateWords, status[row.id])
+        }
+    }
+
+    func testTheHeadingMenuPictures() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
-        let groups = SessionAccountMenu.groups(HootSharedLists(fixture: Self.lists).menuGroups, sessionAgent: "claude")
+        let groups = await savedLoginGroups()
+        let selected = try XCTUnwrap(SessionAccountMenu.selected(in: groups, id: "first-work"))
         try FileManager.default.createDirectory(at: Self.evidence, withIntermediateDirectories: true)
         for dark in [false, true] {
-            let size = CGSize(width: 300, height: 300)
-            let view = NewSessionAccountMenu(groups: groups, chosenProvider: "claude", chosenAccount: "p-work",
-                                             pick: { _, _ in }, addAccount: {})
+            let size = CGSize(width: 300, height: 340)
+            let view = VStack(alignment: .leading, spacing: 8) {
+                AccountChipLabel {
+                    NativeCodingAIProviderMark(provider: selected.provider, size: 13)
+                    Text(selected.name)
+                }
+                SessionAccountDeckMenu(groups: groups, chosenProvider: "claude", chosenAccount: selected.id,
+                                       pick: { _, _ in }, addAccount: {})
+            }
                 .environment(\.colorScheme, dark ? .dark : .light)
                 .frame(width: size.width, height: size.height, alignment: .topLeading)
                 .background(Color(nsColor: .windowBackgroundColor))
@@ -96,7 +152,10 @@ import TerminalDeckNativeCore
             window.isReleasedWhenClosed = false
             window.contentView = host
             defer { window.contentView = nil; window.close() }
-            for _ in 0..<6 { host.layoutSubtreeIfNeeded(); RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            for _ in 0..<6 {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(100))
+            }
             XCTAssertFalse(window.isVisible)
             let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)

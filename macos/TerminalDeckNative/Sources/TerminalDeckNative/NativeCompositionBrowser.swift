@@ -40,6 +40,142 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
     private(set) var registeredMCPToolIDs: [String] = []
     private var ruleStore: WKContentRuleListStore?
     private var installedProfiles: Set<String> = []
+    let arrivalProfileGate = NativeArrivalBrowserProfileGate()
+    private var cloudReservedProfiles: Set<String> = []
+    private var cloudUnsettledProfiles: Set<String> = []
+    private var cloudProfileDrains: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func cloudProfilesChanged() async throws { try await profilesChanged(profiles.state()) }
+
+    /// A released restore reserves only an unloaded profile. It never stops a person's page.
+    /// Creation checks this set synchronously before any WebKit callback can yield.
+    func cloudWithUnloadedProfile<T: Sendable>(_ profile: String, cookiesOnly: Bool = false,
+        operation: @escaping @MainActor @Sendable () async throws -> T) async throws -> T {
+        guard started, !stopping, !cloudReservedProfiles.contains(profile),
+            !tabs.tabs.contains(where: { !$0.isolated && BackendBrowserProfiles.normalizedID($0.profile) == profile && $0.webView != nil }) else {
+            throw CloudRecordRefusal(reason: "Browser cookies wait until this profile's pages close.")
+        }
+        cloudReservedProfiles.insert(profile)
+        defer {
+            cloudReservedProfiles.remove(profile)
+            for waiter in cloudProfileDrains.removeValue(forKey: profile) ?? [] { waiter.resume() }
+            // Review P2-S5: a tab that asked for its page during the placement gets it now.
+            for tab in tabs.tabs where BackendBrowserProfiles.normalizedID(tab.profile) == profile { tab.pageMayOpen() }
+        }
+        guard let lifetime = CloudArrivalWriteLifetime.current else { throw CloudFailure.unsafeConfiguration }
+        try await profiles.requireProfile(profile)
+        let migration = NativeBrowserCookieMigration.shared
+        let token = try await migration.arrivalReserve(dataRoot: dataRoot)
+        defer { migration.arrivalRelease(dataRoot: dataRoot, token: token) }
+        let partition = try await dataBridge.arrivalAcquireDataReservation(profileID: profile, lifetime: lifetime)
+        defer { dataBridge.arrivalReleaseDataReservation(partition) }
+        try await liftAdapter.arrivalReserve(profileID: profile)
+        defer { liftAdapter.arrivalRelease(profileID: profile) }
+        // Review P2-S4: a registration stays on disk for good once an ordinary site was visited; it
+        // does not mean a worker runs. The cookie store is written safely; site storage still waits.
+        if !cookiesOnly {
+            let workers = await tabs.store(for: profile).dataRecords(ofTypes: [WKWebsiteDataTypeServiceWorkerRegistrations])
+            guard workers.isEmpty else { throw CloudRecordRefusal(reason: "Browser data waits until its service worker is idle.") }
+        }
+        try lifetime.check()
+        do {
+            let result = try await operation()
+            cloudUnsettledProfiles.remove(profile)
+            return result
+        } catch let error as NativeCloudBrowserStorageFailure {
+            cloudUnsettledProfiles.insert(profile)
+            throw error
+        }
+    }
+
+    /// The native owner can reserve an unloaded profile without disturbing a person's page.
+    /// WebKit exposes no script-suspension primitive: a live page or service worker is busy,
+    /// including a minimized/offscreen page. The gate blocks creation before the first await.
+    func arrivalInstallProfileSupplier(subject: String, authority: BackendArrivalW5Browser.Authority,
+        policy: @escaping NativeArrivalBrowserProfileGate.Policy) throws {
+        try arrivalProfileGate.install(subject: subject, authority: authority, policy: policy,
+            acquire: { [weak self] profile, lifetime in
+                guard let self, self.started, !self.stopping else { throw BackendArrivalB7Failure.retired }
+                try await self.profiles.requireProfile(profile)
+                let unloaded: @MainActor @Sendable () throws -> Void = {
+                    guard !self.tabs.tabs.contains(where: {
+                        !$0.isolated && BackendBrowserProfiles.normalizedID($0.profile) == profile && $0.webView != nil
+                    }) else { throw ArrivalReceiveFailure.ownerBusy }
+                }
+                try unloaded()
+                let migration = NativeBrowserCookieMigration.shared
+                let migrationToken = try await migration.arrivalReserve(dataRoot: self.dataRoot)
+                let partition: String
+                do { partition = try await self.dataBridge.arrivalAcquireDataReservation(profileID: profile, lifetime: lifetime) }
+                catch { migration.arrivalRelease(dataRoot: self.dataRoot, token: migrationToken); throw error }
+                var liftHeld = false
+                do {
+                    try await self.liftAdapter.arrivalReserve(profileID: profile)
+                    liftHeld = true
+                    let operations = self.assetOperations.values.filter { $0.profile == profile }
+                    for operation in operations { operation.cancel() }
+                    for operation in operations { await operation.drain() }
+                    guard let downloads = self.downloadsService else { throw BackendArrivalB7Failure.retired }
+                    try await downloads.arrivalRequireQuiescent()
+                    let workers = await self.tabs.store(for: profile).dataRecords(ofTypes: [WKWebsiteDataTypeServiceWorkerRegistrations])
+                    guard workers.isEmpty else {
+                        throw BackendArrivalB7Failure.unavailable("WebKit.serviceWorkerWriterReservation")
+                    }
+                    try unloaded()
+                    try lifetime.check()
+                    return .init(check: { expected in
+                        try unloaded()
+                        try policy(profile, expected)
+                    }, cancel: {}, release: {
+                        self.liftAdapter.arrivalRelease(profileID: profile)
+                        self.dataBridge.arrivalReleaseDataReservation(partition)
+                        migration.arrivalRelease(dataRoot: self.dataRoot, token: migrationToken)
+                    })
+                } catch {
+                    if liftHeld { self.liftAdapter.arrivalRelease(profileID: profile) }
+                    self.dataBridge.arrivalReleaseDataReservation(partition)
+                    migration.arrivalRelease(dataRoot: self.dataRoot, token: migrationToken)
+                    throw error
+                }
+            })
+    }
+
+    func arrivalMergeProfile(_ value: BackendArrivalBrowser.Restoration) async throws -> ArrivalPlacementReceipt {
+        let receipt = try await profiles.arrivalB7Merge(value)
+        try await profilesChanged(profiles.state())
+        return receipt
+    }
+
+    /// Review P2-S5: after a failed undo of a placement no page opens in that profile; the tab says so in one line.
+    static let cloudUnsettledWords = "Browser data from your other Mac did not finish placing in this profile. Try again to open the page."
+    func cloudProfileUnsettled(_ profileID: String) -> Bool { cloudUnsettledProfiles.contains(BackendBrowserProfiles.normalizedID(profileID)) }
+    /// His own "Try again" or Reload on that line.
+    func cloudRetryUnsettled(_ profileID: String) { cloudUnsettledProfiles.remove(BackendBrowserProfiles.normalizedID(profileID)) }
+
+    /// Called at the only WKWebView construction boundary, including restored tabs/popups.
+    func arrivalMayCreatePage(profileID: String, isolated: Bool) -> Bool {
+        guard !isolated else { return true }
+        guard !cloudReservedProfiles.contains(profileID), !cloudUnsettledProfiles.contains(profileID) else { return false }
+        do { try arrivalProfileGate.requireOrdinaryAccess(profileID); return true }
+        catch { return false }
+    }
+
+    /// G28. The admission is the real profile owner's retirement barrier; the native
+    /// reservation must additionally exclude its pages/scripts and ordinary metadata writes.
+    func arrivalWithProfileTransaction<T: Sendable>(profileID: String,
+        lifetime: CloudArrivalWriteLifetime,
+        operation: @escaping @MainActor @Sendable () async throws -> T) async throws -> T {
+        guard started, !stopping, BackendBrowserProfiles.validID(profileID),
+              !retiringProfiles.contains(profileID) else { throw BackendArrivalB7Failure.retired }
+        try arrivalProfileGate.requireBinding(lifetime)
+        return try await arrivalProfileGate.withTransaction(profileID: profileID, lifetime: lifetime) { [profiles] in
+            // G26's actual actor reservation is shared with its ordinary profile/history/cookie
+            // writers. A second native-only lock would leave those writers free to race.
+            try await profiles.arrivalWithProfileReservation(profileID: profileID, lifetime: lifetime) {
+                try await operation()
+            }
+        }
+    }
 
     func pickDocumentPoint(tabID: String, x: Double, y: Double, up: Int,
                            context: NativeRPCContext) async throws -> BackendRemoteServeBrowserPicked {
@@ -69,6 +205,9 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
             deleteWebsiteData: { [link] id in
                 guard let owner = await link.owner else { throw NativeCompositionBrowserDependencies.unavailable("the native profile owner") }
                 try await owner.clearProfile(id)
+            }, completeDeletion: { [link] id, deleted in
+                guard let owner = await link.owner else { throw NativeCompositionBrowserDependencies.unavailable("the native profile owner") }
+                try await owner.completeProfileDeletion(id, deleted: deleted)
             })
         link.owner = self
         passwords = try BackendBrowserPasswords(dataRoot: dataRoot,
@@ -182,6 +321,7 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
         guard let self, self.started, !self.retiringProfiles.contains(id), self.installedProfiles.contains(id) else {
             throw NativeRPCError(code: "profile-retiring", message: "This browser profile is unavailable or being retired.")
         }
+        try self.arrivalProfileGate.requireOrdinaryAccess(id)
         return self.tabs.store(for: id)
     }, authorize: dependencies.authorizeScraping)
     private(set) lazy var assets = BackendBrowserScrapingAssets(store: scrapingStore, hooks: assetHooks)
@@ -261,6 +401,23 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
             return try await self.safeText(caller, target: target, maximum: maximum)
         }, changed: { [weak self] id, state in await self?.publishUI("browser-profile:arming", state.setting("tabId", .string(id))) }))
     private var downloadsService: BackendBrowserDownloads?
+    var arrivalB7Downloads: BackendBrowserDownloads? { downloadsService }
+    func arrivalB7RequireDispositionLease() throws {
+        // A TaskLocal alone is not acquisition. This succeeds only inside the exact
+        // reservation returned by the real owner and with its current synchronous policy.
+        try arrivalProfileGate.requireHeldTransaction()
+    }
+    private var arrivalB7Listeners: [UUID: AsyncStream<String>.Continuation] = [:]
+    func arrivalB7Changes() -> AsyncStream<String> {
+        let id = UUID()
+        let pair = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(2))
+        arrivalB7Listeners[id] = pair.continuation
+        pair.continuation.onTermination = { [weak self] _ in Task { @MainActor in self?.arrivalB7Listeners[id] = nil } }
+        return pair.stream
+    }
+    func arrivalB7ReportFailure() {
+        report(.init(code: "browser-arrival-unavailable", message: "Browser arrival could not finish its owned cleanup."))
+    }
     private var nativeDownloads: NativeSafariDownloads?
     private var downloadsRPC: BackendBrowserDownloadsRPC?
 
@@ -319,6 +476,8 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
             eventTasks[dependencies.uiContext.ownerID] = try await downloadsRPC.forwardEvents(to: registry, context: dependencies.uiContext)
             started = true
             tabs.installNativeBrowser(self, downloads: facade)
+            try NativeBrowserBookmarksStore.shared.arrivalB7UseProfileGate(arrivalProfileGate,
+                report: { [weak self] error in self?.report(.wrapping(error)) })
             for tab in tabs.tabs { tab.reopenForNativeComposition() }
         } catch {
             dependencies.report(.wrapping(error))
@@ -377,7 +536,10 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
         stopping = true
         guard started || ownsLegacyCutover else { stopFinished = true; return }
         service.shutdown()
+        for listener in arrivalB7Listeners.values { listener.finish() }
+        arrivalB7Listeners.removeAll()
         var failures: [String] = []
+        do { try await arrivalProfileGate.stop() } catch { failures.append(error.localizedDescription) }
         for task in eventTasks.values { task.cancel() }
         for task in eventTasks.values { _ = try? await task.value }; eventTasks.removeAll()
         for operation in assetOperations.values { operation.cancel() }
@@ -401,6 +563,7 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
         await mcp.removeTools(ownerID: Self.ownerID)
         registeredMCPToolIDs = []
         tabs.uninstallNativeBrowser(self)
+        NativeBrowserBookmarksStore.shared.arrivalB7RemoveProfileGate(arrivalProfileGate)
         nativeDownloads = nil; downloadsRPC = nil; ruleStore = nil; started = false
         stopFinished = true
         if !failures.isEmpty {
@@ -426,6 +589,7 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
     }
     private func publishUI(_ channel: String, _ value: NativeRPCValue) {
         guard !stopping else { return }
+        for listener in arrivalB7Listeners.values { listener.yield("browser") }
         retainLifecycle { [dependencies, registry] in
             guard await dependencies.isCurrentUI(dependencies.uiContext) else { return }
             try await registry.publish(channel, arguments: [value], ownerID: dependencies.uiContext.ownerID)
@@ -608,8 +772,10 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
     func navigationStarted(_ tab: NativeBrowserTab) { runtime.navigationStarted(tab.id); responseStatus[tab.id] = nil }
     func prepareNavigation(_ tab: NativeBrowserTab, url: URL) async throws {
         guard started, !stopping, !runtime.isTransientPopup(tab.id) else { return }
+        try arrivalProfileGate.requireOrdinaryAccess(profileID(tab))
         if let retirement = retirements[tab.id] { try await retirement.value; retirements[tab.id] = nil }
         if !tab.isolated { try await profiles.requireProfile(profileID(tab)) }
+        try arrivalProfileGate.requireOrdinaryAccess(profileID(tab))
         requestedURLs[tab.id] = url
         if let lifecycle = lifecycles[tab.id] { try await lifecycle.start(); try await lifecycle.prepareNavigation(url, canvasHex: nil) }
     }
@@ -720,6 +886,10 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
             throw NativeCompositionBrowserDependencies.unavailable("scoped WKDownload retirement before clearing this profile")
         }
         retiringProfiles.insert(id); defer { retiringProfiles.remove(id) }
+        if cloudReservedProfiles.contains(id) {
+            await withCheckedContinuation { cloudProfileDrains[id, default: []].append($0) }
+        }
+        try await arrivalProfileGate.retire(profileID: id)
         let operations = assetOperations.values.filter { $0.profile == id }
         for operation in operations { operation.cancel() }
         try await liftAdapter.stop(profileID: id)
@@ -730,10 +900,21 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
         liftAdapter.unbindProfile(id); installedProfiles.remove(id)
         // Close every currently known page before the final download barrier,
         // including children created while earlier callbacks were draining.
-        for tab in tabs.tabs where !tab.isolated && profileID(tab) == id { tabs.close(tab.id) }
+        try arrivalProfileGate.withRetirementCleanup(profileID: id) {
+            for tab in tabs.tabs where !tab.isolated && profileID(tab) == id { tabs.close(tab.id) }
+        }
         try await stopDownloads(nativeDownloads, id)
     }
+    private func completeProfileDeletion(_ id: String, deleted: Bool) throws {
+        defer { arrivalProfileGate.endRetirement(profileID: id) }
+        guard deleted else { return }
+        try arrivalProfileGate.withRetirementCleanup(profileID: id) {
+            try NativeBrowserBookmarksStore.shared.dropProfile(id)
+            try NativeBrowserBookmarksStore.shared.flush()
+        }
+    }
     private func validateDownloadStart(_ binding: BackendBrowserDownloadBinding) async throws {
+        try arrivalProfileGate.requireOrdinaryAccess(binding.profileID)
         guard let tab = tabs.tab(binding.tabID), profileID(tab) == binding.profileID,
               !retiringProfiles.contains(binding.profileID), !stopping else {
             throw NativeRPCError(code: "download-retiring", message: "This download's actual page or profile is being retired.")
@@ -769,11 +950,48 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
         return .init(image: image, cgImage: cg, url: tab.url, title: tab.title)
     }
     func saveShot(_ shot: NativeBrowserShot, tabID: String) async throws -> NativeBrowserShot {
+        guard let tab = tabs.tab(tabID), let downloadsService, started, !stopping else {
+            throw BackendArrivalB7Failure.retired
+        }
+        let profile = BackendBrowserProfiles.normalizedID(tab.profile), epoch = tab.documentEpoch
+        try arrivalProfileGate.requireOrdinaryAccess(profile)
         let rep = NSBitmapImageRep(cgImage: shot.cgImage)
         guard let bytes = rep.representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
         let result = try await service.nativePage(dependencies.uiContext, id: tabID,
             operation: "screenshot-marked", arguments: .object([.init("png", .bytes(bytes))]))
-        var saved = shot; saved.path = try result["path"].requireString("path", nonempty: true); return saved
+        let path = try result["path"].requireString("path", nonempty: true)
+        let source = URL(fileURLWithPath: path)
+        // Reopen the actual saved file before handing it to the original file owner. G67 pins
+        // through G27/G05; later upload reads use that locked copy, never this live path.
+        try Self.arrivalVerifySavedShot(source: source, bytes: bytes)
+        guard tabs.tab(tabID) === tab, tab.documentEpoch == epoch,
+              BackendBrowserProfiles.normalizedID(tab.profile) == profile else { throw BackendArrivalB7Failure.staleRevision }
+        try arrivalProfileGate.requireOrdinaryAccess(profile)
+        let holder = bindings.owner(of: tabID)
+        _ = try await downloadsService.arrivalSavedScreenshot(source: source,
+            binding: .init(tabID: tabID, profileID: profile, sessionID: holder?.sessionId,
+                machineID: holder?.machineId ?? "", origin: shot.url), route: .markedScreenshot,
+            fields: CloudValue(.object([.init("title", .string(shot.title)),
+                .init("url", .string(shot.url?.absoluteString ?? "")),
+                .init("width", .number(Double(shot.cgImage.width))), .init("height", .number(Double(shot.cgImage.height)))])),
+            modifiedAt: Int64(Date().timeIntervalSince1970 * 1000), context: dependencies.uiContext)
+        var saved = shot; saved.path = path; return saved
+    }
+
+    static func arrivalVerifySavedShot(source: URL, bytes: Data) throws {
+        guard let actual = try NativeArrivalB7OwnerFile.read(source), actual.count == bytes.count,
+              CloudSyncBytes.hash(actual) == CloudSyncBytes.hash(bytes) else {
+            throw ArrivalBrowserHistoryFailure.verificationFailed
+        }
+    }
+
+    /// The native assembly consumes the real exhaustive G26 inventory. A failed original
+    /// capture is propagated; it cannot be substituted with the capped downloads presentation.
+    func arrivalB7FileOriginalEntries(content: BackendArrivalOriginalContent,
+        lifetime: CloudArrivalWriteLifetime) async throws -> AsyncThrowingStream<ArrivalEntry, Error> {
+        guard let downloadsService, started, !stopping else { throw BackendArrivalB7Failure.retired }
+        return try await BackendArrivalBrowserDownloadOriginals.entries(owner: downloadsService,
+            content: content, lifetime: lifetime)
     }
     func pick(_ tab: NativeBrowserTab, x: Double, y: Double) async throws -> (rect: CGRect, element: BrowserAnnotatedElement?)? {
         let result = try await service.nativePage(dependencies.uiContext, id: tab.id, operation: "pick",
@@ -818,4 +1036,232 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
 @MainActor
 private final class NativeCompositionBrowserLink {
     weak var owner: NativeCompositionBrowser?
+}
+
+/// Shared by the actual native tab and bookmark writers. This is an async reservation,
+/// never a blocking lock around WebKit. The supplied reservation belongs to the existing
+/// profile/page owner; this adapter cannot manufacture a WebKit quiescence capability.
+@MainActor
+final class NativeArrivalBrowserProfileGate {
+    struct Reservation: Sendable {
+        /// Recheck the real owner acquisition, expected original, current marks and choices.
+        let check: @MainActor @Sendable (ArrivalEntry?) throws -> Void
+        let cancel: @MainActor @Sendable () -> Void
+        /// Release only after staged import/readback/rollback and owned callbacks have drained.
+        let release: @MainActor @Sendable () async throws -> Void
+    }
+    typealias Policy = @MainActor @Sendable (String, ArrivalEntry?) throws -> Void
+    typealias Acquire = @MainActor @Sendable (String, CloudArrivalWriteLifetime) async throws -> Reservation
+
+    private final class Binding: Sendable {
+        let subject: String
+        let authority: BackendArrivalW5Browser.Authority
+        let policy: Policy
+        let acquire: Acquire
+        init(subject: String, authority: BackendArrivalW5Browser.Authority, policy: @escaping Policy, acquire: @escaping Acquire) {
+            self.subject = subject; self.authority = authority; self.policy = policy; self.acquire = acquire
+        }
+    }
+    @MainActor private final class Held {
+        let binding: Binding
+        let profile: String
+        let checkProfile: @MainActor @Sendable () throws -> Void
+        var reservation: Reservation?
+        var active = true
+        init(binding: Binding, profile: String, check: @escaping @MainActor @Sendable () throws -> Void) {
+            self.binding = binding; self.profile = profile; checkProfile = check
+        }
+    }
+    @TaskLocal private static var current: Held?
+    private var binding: Binding?
+    private var held: [String: Held] = [:]
+    private var operations: [String: (cancel: () -> Void, drain: () async -> Void)] = [:]
+    private var retiring: Set<String> = []
+    private var retirementCleanup: Set<String> = []
+    private var cleanupFailed = false
+    private var retired = false
+    var isBound: Bool { binding != nil }
+
+    /// Installation only stores capabilities. The enabled, entitled attachment supplies the
+    /// real owner policy and acquisition; absence refuses before source or website-data IO.
+    func install(subject: String, authority: BackendArrivalW5Browser.Authority,
+        policy: @escaping Policy, acquire: @escaping Acquire) throws {
+        guard binding == nil, held.isEmpty, operations.isEmpty, !cleanupFailed else {
+            throw ArrivalReceiveFailure.ownerBusy
+        }
+        guard !subject.isEmpty else { throw BackendArrivalB7Failure.invalidContent }
+        binding = Binding(subject: subject, authority: authority, policy: policy, acquire: acquire)
+        retired = false
+        retiring.removeAll()
+    }
+
+    func requireBinding(_ lifetime: CloudArrivalWriteLifetime) throws {
+        try lifetime.check()
+        guard let binding else {
+            throw BackendArrivalB7Failure.unavailable("browser.profilePageScriptOrdinaryWriterReservation")
+        }
+        guard binding.authority.lifetime === lifetime else { throw CancellationError() }
+        if let caller = BackendArrivalW5Browser.mutationAuthority, caller !== binding.authority {
+            throw CancellationError()
+        }
+        try binding.authority.withMutation {}
+    }
+
+    func requireAuthority(_ authority: BackendArrivalW5Browser.Authority) throws {
+        try requireBinding(authority.lifetime)
+        guard binding?.authority === authority else { throw CancellationError() }
+    }
+
+    func requireOrdinaryAccess(_ profileID: String) throws {
+        let profile = BackendBrowserProfiles.normalizedID(profileID)
+        guard !retiring.contains(profile), held[profile] == nil else { throw ArrivalReceiveFailure.ownerBusy }
+        try withMutation(profileID: profile) {}
+    }
+
+    func requireHeldTransaction() throws {
+        guard let value = Self.current, let binding, value.binding === binding,
+              held[value.profile] === value, value.active, value.reservation != nil else {
+            throw BackendArrivalB7Failure.unavailable("browser.finalSynchronousOwnerDispositionLease")
+        }
+        try withMutation(profileID: value.profile) {}
+    }
+
+    /// The caller's expected rows/file digest are checked INSIDE the same synchronous cut as
+    /// the policy and final mutation. UI writers and Arrival use this identical path.
+    func withMutation<T>(profileID: String, expected: ArrivalEntry? = nil,
+        verify: () throws -> Void = {}, operation: () throws -> T) throws -> T {
+        try withMutations(profileIDs: [profileID], expected: expected, verify: verify, operation: operation)
+    }
+
+    func withMutations<T>(profileIDs: [String], expected: ArrivalEntry? = nil,
+        verify: () throws -> Void = {}, operation: () throws -> T) throws -> T {
+        let profiles = Set(profileIDs.map(BackendBrowserProfiles.normalizedID)).sorted()
+        guard retiring.subtracting(retirementCleanup).isDisjoint(with: profiles) else { throw BackendArrivalB7Failure.retired }
+        guard let binding else {
+            guard !retired else { throw BackendArrivalB7Failure.retired }
+            if Self.current != nil { throw CancellationError() }
+            if BackendArrivalW5Browser.mutationAuthority != nil {
+                throw BackendArrivalB7Failure.unavailable("browser.synchronousCurrentOwnerPolicy")
+            }
+            try verify()
+            return try BackendArrivalW5Browser.withCurrentOwnerMutation(operation)
+        }
+        if let caller = BackendArrivalW5Browser.mutationAuthority, caller !== binding.authority {
+            throw CancellationError()
+        }
+        func commit() throws -> T {
+            if let inherited = Self.current {
+                guard inherited.binding === binding, inherited.active,
+                      self.held[inherited.profile] === inherited else { throw CancellationError() }
+            }
+            for profile in profiles {
+                if let value = self.held[profile] {
+                    guard Self.current === value, value.active, let reservation = value.reservation else {
+                        throw ArrivalReceiveFailure.ownerBusy
+                    }
+                    try value.checkProfile()
+                    try reservation.check(expected)
+                }
+                try binding.policy(profile, expected)
+            }
+            try verify()
+            return try operation()
+        }
+        return try binding.authority.withMutation {
+            if let scope = BackendBrowserArrivalCaller.scope {
+                guard scope.subject == binding.subject else { throw CancellationError() }
+                return try scope.withCurrentGrant(commit)
+            }
+            return try commit()
+        }
+    }
+
+    func withTransaction<T: Sendable>(profileID: String, lifetime: CloudArrivalWriteLifetime,
+        check: @escaping @MainActor @Sendable () throws -> Void = {},
+        operation: @escaping @MainActor @Sendable () async throws -> T) async throws -> T {
+        guard BackendBrowserProfiles.validID(profileID) else { throw ArrivalBrowserHistoryFailure.invalidRecord }
+        try requireBinding(lifetime)
+        guard let binding, held[profileID] == nil, !retiring.contains(profileID), Self.current == nil else {
+            throw ArrivalReceiveFailure.ownerBusy
+        }
+        let value = Held(binding: binding, profile: profileID, check: check)
+        held[profileID] = value
+        let task = Task { @MainActor [self] in
+            defer {
+                value.active = false
+                if held[profileID] === value { held[profileID] = nil; operations[profileID] = nil }
+            }
+            do {
+                try await binding.authority.check()
+                guard self.binding === binding else { throw CancellationError() }
+                value.reservation = try await binding.acquire(profileID, lifetime)
+                try await binding.authority.check()
+                try Task.checkCancellation()
+                guard self.binding === binding else { throw CancellationError() }
+                let result = try await Self.$current.withValue(value) {
+                    try withMutation(profileID: profileID) {}
+                    let result = try await operation()
+                    try withMutation(profileID: profileID) {}
+                    return result
+                }
+                try await release(value)
+                return result
+            } catch {
+                try await release(value)
+                throw error
+            }
+        }
+        operations[profileID] = ({ task.cancel(); value.reservation?.cancel() }, { _ = await task.result })
+        return try await withTaskCancellationHandler { try await task.value } onCancel: {
+            task.cancel()
+            Task { @MainActor in value.reservation?.cancel() }
+        }
+    }
+
+    private func release(_ value: Held) async throws {
+        guard let reservation = value.reservation else { return }
+        value.reservation = nil
+        do { try await reservation.release() }
+        catch { cleanupFailed = true; throw BackendArrivalB7Failure.unavailable("browser.profileReservationCleanup") }
+    }
+
+    /// Only the trusted deleter's synchronous tab/bookmark cleanup may pass retirement.
+    /// Ordinary access remains refused, including while deletion awaits WebKit or disk.
+    func withRetirementCleanup<T>(profileID: String, operation: () throws -> T) throws -> T {
+        guard retiring.contains(profileID) else { throw ArrivalReceiveFailure.ownerBusy }
+        retirementCleanup.insert(profileID)
+        defer { retirementCleanup.remove(profileID) }
+        return try operation()
+    }
+
+    func endRetirement(profileID: String) { retiring.remove(profileID) }
+
+    func retire(profileID: String) async throws {
+        guard Self.current?.profile != profileID else { throw ArrivalReceiveFailure.ownerBusy }
+        retiring.insert(profileID)
+        if let operation = operations[profileID] { operation.cancel(); await operation.drain() }
+        if cleanupFailed { throw BackendArrivalB7Failure.unavailable("browser.profileReservationCleanup") }
+    }
+
+    func detach(authority: BackendArrivalW5Browser.Authority) async throws {
+        guard binding?.authority === authority else { return }
+        authority.invalidate()
+        try await stop()
+        // Detaching Cloud does not retire the browser. Old tasks still carry their revoked
+        // authority/expired Held token; fresh ordinary UI calls return to the unbound writer.
+        if binding == nil { retiring.removeAll(); retired = false }
+    }
+
+    func stop() async throws {
+        guard Self.current == nil else { throw ArrivalReceiveFailure.ownerBusy }
+        let pending = Array(operations.values)
+        // No new operation may enter while release is suspended. An old detach can never
+        // clear a newly installed binding because installation refuses until this drain ends.
+        for key in held.keys { retiring.insert(key) }
+        retired = true
+        binding = nil
+        for operation in pending { operation.cancel() }
+        for operation in pending { await operation.drain() }
+        if cleanupFailed { throw BackendArrivalB7Failure.unavailable("browser.profileReservationCleanup") }
+    }
 }

@@ -71,7 +71,7 @@ final class CloudRestoreTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(try String(contentsOf: f.source.appendingPathComponent("work.txt"), encoding: .utf8), "unfinished work")
   }
 
-  func testUnsafePathsSymlinkEscapeAndOversizedArchiveAreRefused() async throws {
+  func testUnsafePathsAndOversizedArchiveAreRefusedAndLinksKeepTheirWrittenTarget() async throws {
     let f = try CloudBackupFixture(); defer { f.clean() }
     try f.write("file", "fixture")
     let snapshot = try await f.engine().snapshot(f.root(), eventCursor: "1", at: 1)
@@ -83,13 +83,26 @@ final class CloudRestoreTests: XCTestCase, @unchecked Sendable {
         XCTFail("An unsafe entry was accepted")
       } catch { XCTAssertEqual(error as? CloudBackupError, .unsafePath) }
     }
+    // A crafted pack: a '../' link, a link to a folder outside, and a file written through that link.
+    // Each link is placed as written; only the file under the link is refused, with its reason; nothing outside is touched.
+    let outside = f.base.appendingPathComponent("outside")
+    try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+    let crafted = try await planner.plan(manifest: changed(snapshot.manifest, entries: [old, entry(old, path: "up", kind: .symlink, link: "../outside"),
+      entry(old, path: "link", kind: .symlink, link: outside.path), entry(old, path: "link/file")]),
+      sourceManifestHash: snapshot.root.sha256, destination: f.base.appendingPathComponent("crafted"))
+    XCTAssertEqual(crafted.refused.map(\.relativePath), ["link/file"])
+    XCTAssertTrue(crafted.refused.allSatisfy { $0.reason.contains("is a link") })
+    let receipt = try await planner.restore(restoreId: crafted.restoreId, planDigest: crafted.digest)
+    XCTAssertTrue(receipt.ready)
+    let placed = URL(fileURLWithPath: receipt.destination)
+    XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: placed.appendingPathComponent("up").path), "../outside")
+    XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: placed.appendingPathComponent("link").path), outside.path)
+    XCTAssertEqual(try Data(contentsOf: placed.appendingPathComponent(old.relativePath)), Data("fixture".utf8))
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), [])
+    // A file under a path that is not in the pack at all still refuses the whole pack, as before.
     do {
-      _ = try await planner.plan(manifest: changed(snapshot.manifest, entries: [entry(old, path: "link", kind: .symlink, link: "../outside")]), sourceManifestHash: snapshot.root.sha256, destination: f.base.appendingPathComponent("unsafe"))
-      XCTFail("An escaping link was accepted")
-    } catch { XCTAssertEqual(error as? CloudBackupError, .unsafePath) }
-    do {
-      _ = try await planner.plan(manifest: changed(snapshot.manifest, entries: [entry(old, path: "link", kind: .symlink, link: "inside"), entry(old, path: "link/file")]), sourceManifestHash: snapshot.root.sha256, destination: f.base.appendingPathComponent("unsafe"))
-      XCTFail("A link was accepted as a write parent")
+      _ = try await planner.plan(manifest: changed(snapshot.manifest, entries: [entry(old, path: "missing/file")]), sourceManifestHash: snapshot.root.sha256, destination: f.base.appendingPathComponent("unsafe"))
+      XCTFail("A file without its folder was accepted")
     } catch { XCTAssertEqual(error as? CloudBackupError, .unsafePath) }
     let blob = try XCTUnwrap(old.chunks.first?.blob)
     let hugeChunks = Array(repeating: CloudBackupChunk(blob: blob, offset: 0, length: CloudWire.maximumPlainChunkBytes, plainHash: old.plainHash), count: 1152)
@@ -98,6 +111,31 @@ final class CloudRestoreTests: XCTestCase, @unchecked Sendable {
       XCTFail("An oversized declared archive was accepted")
     } catch { XCTAssertEqual(error as? CloudBackupError, .limitExceeded) }
     XCTAssertFalse(FileManager.default.fileExists(atPath: f.base.appendingPathComponent("unsafe").path))
+  }
+
+  func testACodePackWhoseWorkIsALinkIsRefusedAndNothingIsMoved() async throws {
+    let f = try CloudBackupFixture(); defer { f.clean() }
+    try f.write("code.json", #"{"excluded":[],"repositories":[],"sourceDigest":"fixture"}"#)
+    let snapshot = try await f.engine().snapshot(f.root(), eventCursor: "1", at: 1)
+    let old = try XCTUnwrap(snapshot.manifest.entries.first { $0.relativePath == "code.json" })
+    // A made-up pack: its top entry `work` is a link to another folder on this Mac.
+    let outside = f.base.appendingPathComponent("other-folder")
+    try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+    try Data("not his project".utf8).write(to: outside.appendingPathComponent("private.txt"))
+    let planner = CloudRestorePlanner(reader: reader(f))
+    let plan = try await planner.plan(manifest: changed(snapshot.manifest, entries: [old, entry(old, path: "work", kind: .symlink, link: outside.path)]),
+      sourceManifestHash: snapshot.root.sha256, destination: f.base.appendingPathComponent("code-pack"))
+    let receipt = try await planner.restore(restoreId: plan.restoreId, planDigest: plan.digest)
+    let package = URL(fileURLWithPath: receipt.destination)
+    XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: package.appendingPathComponent("work").path), outside.path)
+    let scratch = f.base.appendingPathComponent("code-scratch")
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    do {
+      _ = try await CloudCodeBackupPackage.restore(package: package, scratch: scratch)
+      XCTFail("A pack whose work is a link was accepted")
+    } catch { XCTAssertEqual(error as? CloudBackupError, .unsafePath) }
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), ["private.txt"])
+    XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("private.txt"), encoding: .utf8), "not his project")
   }
 
   func testStalePlanWrongDigestAndTamperedBlobNeverPublish() async throws {

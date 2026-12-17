@@ -45,6 +45,8 @@ extension NativeCompositionProduction {
             try await retainChannels("ai-tool-install", owner: owner, try await BackendAIToolInstaller.register(
                 registry: registry, ownerID: owner, installer: installer, policy: { context in try authority.requireLocalUI(context) }))
         } catch { await registry.removeOwner(owner); throw error }
+        arrivalB5InstallerOwner = installer
+        NativeCloudPrograms.bind(installer: installer, root: root)
 
         let tools = NativeRPCValue.object([.init("type", .string("string")), .init("enum", .array(BackendAIToolInstallPlan.tools.map(NativeRPCValue.string)))])
         func schema(_ properties: [(String, NativeRPCValue)], required: [String] = []) -> NativeRPCValue {
@@ -97,4 +99,14 @@ extension NativeCompositionProduction {
         let policies = zip(metadata, registered).map { joins.mcpPolicy($0.0, handler: $0.1.1) }
         try joins.replaceContributions(owner: owner, [try .init(metadata: metadata, policies: policies)], policiesWrapped: true)
     }
+}
+
+
+extension NativeCompositionProduction {
+  func arrivalB5Installer() throws -> BackendAIToolInstaller {
+    guard let owner = arrivalB5InstallerOwner else {
+      throw BackendArrivalW4AI.Failure.ownerBindingUnavailable
+    }
+    return owner
+  }
 }

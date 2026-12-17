@@ -20,6 +20,7 @@ public actor BackendHOSTResources {
     private var claimsAdopted = false
     private var claimAttachment: UUID?
     private var hookObservation: UUID?
+    private var arrivalReservations: [String: BackendArrivalB1FileAuthority.Reservation] = [:]
     private var unconfirmedExits: Set<String> = []
     private var exitRetry: Task<Void, Never>?
     private let verifyClaims: @Sendable ([BackendSessionMeta]) async throws -> Bool
@@ -134,6 +135,7 @@ public actor BackendHOSTResources {
             if !stopped { unconfirmedExits.insert(id); scheduleExitRetry() }
             return
         }
+        arrivalReservations[id] = nil
         await switches.processExited(sessionID: id)
         await accounts.exited(sessionID: id); await mcp.releasePrepared(sessionID: id); await hooks.processExited(id)
     }
@@ -163,6 +165,7 @@ public actor BackendHOSTResources {
         for id in await accounts.liveSessionIDs() {
             guard try await confirmDescendants(id) else { throw BackendHOSTFailure.unavailable }
             unconfirmedExits.remove(id)
+            arrivalReservations[id] = nil
             await switches.processExited(sessionID: id)
             await accounts.exited(sessionID: id); await mcp.releasePrepared(sessionID: id); await hooks.processExited(id)
         }
@@ -172,6 +175,10 @@ public actor BackendHOSTResources {
         claimsAdopted = false; claimAttachment = nil
         do {
             try Task.checkCancellation()
+            let reservation = try BackendArrivalB1FileAuthority.Locks().reserve(
+                [URL(fileURLWithPath: launch.metadata.cwd, isDirectory: true)], arrival: false)
+            guard arrivalReservations[launch.id] == nil else { throw ArrivalReceiveFailure.ownerBusy }
+            arrivalReservations[launch.id] = reservation
             if let handle = launch.accountHandle {
                 try await accounts.bind(handle: handle, session: launch.metadata, pid: pid)
             } else if launch.metadata.profileId != nil {
@@ -187,6 +194,7 @@ public actor BackendHOSTResources {
         }
     }
     public func launchAbandoned(_ launch: BackendHOSTProtocol.Launch) async {
+        // Abandon is not process-drain proof; confirmed exit owns reservation release.
         if let handle = launch.accountHandle { await accounts.abandon(handle) }
         for lease in launch.mcpLeaseIDs ?? [] { await mcp.abandonPrepared(lease) }
     }
@@ -317,7 +325,9 @@ public actor BackendHOSTResources {
         case "hooks.endpoint":
             let endpoint = try await hooks.endpoint()
             reply = endpoint.metadata.setting("sessionEnvironment", .string(endpoint.sessionEnvironment)).setting("appID", .string(endpoint.appID))
-        case "mcp.projection": reply = try NativeRPCValue.parseJSON(JSONEncoder().encode(await mcp.projection()))
+        case "mcp.projection":
+            reply = try NativeRPCValue.parseJSON(JSONEncoder().encode(await mcp.projection()))
+                .setting("arrivalFileWriterLocks", .bool(true))
         case "mcp.caller.current":
             reply = try await mcp.sessionCallerResource(args)
         case "mcp.catalogue.replace":

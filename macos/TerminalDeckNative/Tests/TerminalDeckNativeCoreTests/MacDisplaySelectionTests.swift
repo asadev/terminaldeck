@@ -22,6 +22,15 @@ struct MacDisplaySelectionTests {
         #expect(try MacDisplaySelection.resolve("mac:main", displays: [other, main]) == main)
         #expect(try MacDisplaySelection.resolve("mac:99", displays: [other]) == other)
     }
+    @Test func exactSelectionNeverSubstitutesTheMainDisplay() throws {
+        for id in ["mac:1", "mac:9B20D968-C375-4C3E-8A44-39359C44254A"] {
+            #expect(throws: MacDisplaySelection.Failure.invalidID) {
+                try MacDisplaySelection.resolve(id, displays: [main, other], fallsBackToMain: false)
+            }
+        }
+        #expect(try MacDisplaySelection.resolve("mac:main", displays: [other, main], fallsBackToMain: false) == main)
+        #expect(try MacDisplaySelection.resolve(other.wireID, displays: [main, other], fallsBackToMain: false) == other)
+    }
     @Test func malformedIdentityIsRefused() {
         for id in ["ios:1", "mac:", "mac:random", "mac:-1", "mac:4294967296"] {
             #expect(throws: MacDisplaySelection.Failure.invalidID) { try MacDisplaySelection.resolve(id, displays: [main]) }

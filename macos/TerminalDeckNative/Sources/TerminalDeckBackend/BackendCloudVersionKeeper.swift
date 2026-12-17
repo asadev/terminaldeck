@@ -32,6 +32,10 @@ final class BackendCloudVersionKeeper {
         CREATE TABLE IF NOT EXISTS bin(item_key TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, place TEXT, path TEXT NOT NULL,
             removed_at INTEGER NOT NULL, device TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, kept_until INTEGER NOT NULL, shown INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS bin_until ON bin(kept_until);
+        CREATE TABLE IF NOT EXISTS arrival_originals(item_key TEXT NOT NULL, sha256 TEXT NOT NULL, body BLOB NOT NULL,
+            PRIMARY KEY(item_key,sha256));
+        CREATE TABLE IF NOT EXISTS arrival_retained(action TEXT NOT NULL, item_key TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL,
+            kept_until INTEGER, receipt BLOB, PRIMARY KEY(action,item_key,sha256));
         CREATE TABLE IF NOT EXISTS revisions(item_key TEXT NOT NULL, sha256 TEXT NOT NULL, store_id TEXT NOT NULL, resource_key TEXT NOT NULL,
             revision TEXT NOT NULL, PRIMARY KEY(item_key, sha256));
         """
@@ -117,9 +121,9 @@ final class BackendCloudVersionKeeper {
     func sweepVersions(kind: String?, keptUntilBefore before: Int64) throws -> Int {
         let db = try database()
         let filter = kind == nil ? "" : " AND kind=?"
-        let args: [DeckMemorySQL] = [.int(before)] + (kind.map { [DeckMemorySQL.text($0)] } ?? [])
-        let gone = try db.rows("SELECT item_key, kind, sha256 FROM versions WHERE kept_until<=?" + filter, args)
-        try db.run("DELETE FROM versions WHERE kept_until<=?" + filter, args)
+        let args: [DeckMemorySQL] = [.int(before), .int(before)] + (kind.map { [DeckMemorySQL.text($0)] } ?? [])
+        let gone = try db.rows("SELECT item_key, kind, sha256 FROM versions WHERE kept_until<=? AND NOT EXISTS (SELECT 1 FROM arrival_retained a WHERE a.item_key=versions.item_key AND a.sha256=versions.sha256 AND (a.kept_until IS NULL OR a.kept_until>?))" + filter, args)
+        try db.run("DELETE FROM versions WHERE kept_until<=? AND NOT EXISTS (SELECT 1 FROM arrival_retained a WHERE a.item_key=versions.item_key AND a.sha256=versions.sha256 AND (a.kept_until IS NULL OR a.kept_until>?))" + filter, args)
         for row in gone { try db.run("DELETE FROM revisions WHERE item_key=? AND sha256=?", [.text(row.text(0)), .text(row.text(2))]) }
         try dropUnnamedContent(gone.map { ($0.text(1), $0.text(2)) })
         return gone.count
@@ -128,11 +132,15 @@ final class BackendCloudVersionKeeper {
     @discardableResult
     func sweepBin(kind: String?, keptUntilBefore before: Int64) throws -> Int {
         let db = try database()
+        let expired = try db.rows("SELECT kind,sha256 FROM arrival_retained WHERE kept_until<=?" + (kind == nil ? "" : " AND kind=?"),
+          [.int(before)] + (kind.map { [.text($0)] } ?? []))
+        try db.run("DELETE FROM arrival_retained WHERE kept_until<=?" + (kind == nil ? "" : " AND kind=?"),
+          [.int(before)] + (kind.map { [.text($0)] } ?? []))
         let filter = kind == nil ? "" : " AND kind=?"
-        let args: [DeckMemorySQL] = [.int(before)] + (kind.map { [DeckMemorySQL.text($0)] } ?? [])
-        let gone = try db.rows("SELECT item_key, kind, sha256 FROM bin WHERE kept_until<=?" + filter, args)
-        try db.run("DELETE FROM bin WHERE kept_until<=?" + filter, args)
-        try dropUnnamedContent(gone.map { ($0.text(1), $0.text(2)) })
+        let args: [DeckMemorySQL] = [.int(before), .int(before)] + (kind.map { [DeckMemorySQL.text($0)] } ?? [])
+        let gone = try db.rows("SELECT item_key, kind, sha256 FROM bin WHERE kept_until<=? AND NOT EXISTS (SELECT 1 FROM arrival_retained a WHERE a.item_key=bin.item_key AND a.sha256=bin.sha256 AND (a.kept_until IS NULL OR a.kept_until>?))" + filter, args)
+        try db.run("DELETE FROM bin WHERE kept_until<=? AND NOT EXISTS (SELECT 1 FROM arrival_retained a WHERE a.item_key=bin.item_key AND a.sha256=bin.sha256 AND (a.kept_until IS NULL OR a.kept_until>?))" + filter, args)
+        try dropUnnamedContent(gone.map { ($0.text(1), $0.text(2)) } + expired.map { ($0.text(0), $0.text(1)) })
         return gone.count
     }
     /// Lane L3 review (Cloud folder, cost): only the newest kept version of one item stays (the ONE 30-day version he
@@ -143,7 +151,8 @@ final class BackendCloudVersionKeeper {
         guard all.count > 1 else { return }
         let gone = all.dropFirst().map { ($0.text(0), $0.text(1)) }
         for (_, sha) in gone {
-            try db.run("DELETE FROM versions WHERE item_key=? AND sha256=?", [.text(itemKey), .text(sha)])
+            guard try db.first("SELECT 1 FROM arrival_retained WHERE item_key=? AND sha256=?", [.text(itemKey), .text(sha)]) == nil else { continue }
+            try db.run("DELETE FROM versions WHERE item_key=? AND sha256=? AND NOT EXISTS (SELECT 1 FROM arrival_retained a WHERE a.item_key=versions.item_key AND a.sha256=versions.sha256)", [.text(itemKey), .text(sha)])
             try db.run("DELETE FROM revisions WHERE item_key=? AND sha256=?", [.text(itemKey), .text(sha)])
         }
         try dropUnnamedContent(Array(gone))
@@ -153,10 +162,125 @@ final class BackendCloudVersionKeeper {
         let db = try database()
         var seen = Set<String>()
         for (kind, sha) in pairs where seen.insert(kind + "/" + sha).inserted {
-            guard try db.first("SELECT 1 FROM versions WHERE kind=? AND sha256=?", [.text(kind), .text(sha)]) == nil,
+            guard try db.first("SELECT 1 FROM arrival_retained WHERE kind=? AND sha256=?", [.text(kind), .text(sha)]) == nil,
+                  try db.first("SELECT 1 FROM versions WHERE kind=? AND sha256=?", [.text(kind), .text(sha)]) == nil,
                   try db.first("SELECT 1 FROM bin WHERE kind=? AND sha256=?", [.text(kind), .text(sha)]) == nil else { continue }
-            try? FileManager.default.removeItem(at: contentURL(kind: kind, sha256: sha))
+            let file = contentURL(kind: kind, sha256: sha)
+            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
         }
+    }
+
+    private struct ArrivalOriginal: Codable, Equatable {
+      let id: String
+      let parents: [String]
+      let deviceId: String
+      let modifiedAt: Int64
+      let published: ArrivalEntry?
+      init(_ version: BackendArrivalProjects.Version) {
+        id = version.id; parents = version.parents; deviceId = version.deviceId; modifiedAt = version.modifiedAt; published = version.published
+      }
+      var version: BackendArrivalProjects.Version {
+        .init(id: id, parents: parents, deviceId: deviceId, modifiedAt: modifiedAt, published: published)
+      }
+    }
+    func arrivalOriginalVersion(itemKey: String, sha256: String) throws -> BackendArrivalProjects.Version? {
+      guard Self.isSha(sha256) else { throw CloudFailure.invalidRequest }
+      guard let row = try database().first("SELECT body FROM arrival_originals WHERE item_key=? AND sha256=?",
+        [.text(itemKey), .text(sha256)]) else { return nil }
+      return try JSONDecoder().decode(ArrivalOriginal.self, from: row.data(0) ?? Data()).version
+    }
+    func arrivalRememberOriginal(_ version: BackendArrivalProjects.Version, itemKey: String, sha256: String) throws {
+      guard Self.isSha(sha256) else { throw CloudFailure.invalidRequest }
+      if let published = version.published {
+        if published.kind == BackendArrivalHistory.kind { _ = try BackendArrivalHistory.record(published) }
+        else {
+          guard published.storageClass == .brain,
+            !["keys", "browser-logins", "provider-chat", "app-chats", "app-chat", "chats"].contains(published.kind) else {
+            throw CloudFailure.invalidRequest
+          }
+        }
+      }
+      try CloudArrivalWire.uuid(version.id)
+      try CloudArrivalWire.uuid(version.deviceId)
+      for parent in version.parents { try CloudArrivalWire.uuid(parent) }
+      let value = ArrivalOriginal(version), bytes = try JSONEncoder().encode(value)
+      if let old = try arrivalOriginalVersion(itemKey: itemKey, sha256: sha256) {
+        guard ArrivalOriginal(old) == value else { throw CloudFailure.versionChanged }
+        return
+      }
+      try database().run("INSERT INTO arrival_originals(item_key,sha256,body) VALUES (?,?,?)",
+        [.text(itemKey), .text(sha256), .blob(bytes)])
+      guard let back = try arrivalOriginalVersion(itemKey: itemKey, sha256: sha256), ArrivalOriginal(back) == value else {
+        throw CloudFailure.checksumMismatch
+      }
+    }
+    /// No deadline exists until the service accepts this action. Pending/crashed actions pin bytes.
+    /// Encrypted/raw owners retain their own material; this ordinary keeper never admits their bytes.
+    func arrivalRetain(action: String, itemKey: String, kind: String, content: Data) throws {
+      guard ["memory", "agent", "task", "project", "taskRun", Self.instructionFiles, "code",
+        "arrival-b8-projects", "arrival-b8-servers", "arrival-b8-devices", "arrival-b8-background", "arrival-b8-app-history"].contains(kind) else {
+        throw CloudFailure.invalidRequest
+      }
+      let sha = BackendCloudBrainMemoryHash.bytes(content)
+      try store(kind: kind, sha256: sha, content: content)
+      try database().run("INSERT OR IGNORE INTO arrival_retained(action,item_key,kind,sha256) VALUES (?,?,?,?)",
+        [.text(action), .text(itemKey), .text(kind), .text(sha)])
+      guard self.content(kind: kind, sha256: sha) == content else { throw CloudFailure.checksumMismatch }
+    }
+    func arrivalRetained(action: String, itemKey: String, kind: String) throws -> Data? {
+      let rows = try database().rows("SELECT sha256 FROM arrival_retained WHERE action=? AND item_key=? AND kind=? ORDER BY sha256",
+        [.text(action), .text(itemKey), .text(kind)])
+      guard rows.count <= 1 else { throw CloudFailure.versionChanged }
+      guard let row = rows.first else { return nil }
+      guard let bytes = content(kind: kind, sha256: row.text(0)) else { throw CloudFailure.checksumMismatch }
+      return bytes
+    }
+    func arrivalAccept(_ pending: BackendArrivalW8Delete.PendingPublication, receipt: ArrivalIndexPublished) throws {
+      let accepted = try BackendArrivalB9KeeperTransactions.acceptedAt(pending, receipt: receipt)
+      let until = try BackendArrivalW8Delete.retentionEnd(accepted), db = try database()
+      let action = try BackendArrivalB9KeeperTransactions.actionIdentity(pending)
+      try db.transaction {
+        let rows = try db.rows("SELECT item_key,kind,sha256,receipt FROM arrival_retained WHERE action=?", [.text(action)])
+        guard !rows.isEmpty else { throw CloudFailure.versionChanged }
+        for row in rows {
+          if let old = row.data(3) {
+            guard try JSONDecoder().decode(ArrivalIndexPublished.self, from: old) == receipt else { throw CloudFailure.versionChanged }
+          }
+          guard content(kind: row.text(1), sha256: row.text(2)) != nil else { throw CloudFailure.checksumMismatch }
+          for table in ["bin", "versions"] {
+            try db.run("UPDATE \(table) SET kept_until=? WHERE item_key=? AND sha256=?",
+              [.int(until), .text(row.text(0)), .text(row.text(2))])
+          }
+        }
+        try db.run("UPDATE arrival_retained SET kept_until=?,receipt=? WHERE action=?",
+          [.int(until), .blob(try JSONEncoder().encode(receipt)), .text(action)])
+      }
+    }
+    func arrivalAcceptVerified(action: String, generation: ArrivalCounter, committedAt: Int64) throws {
+      guard generation.value > 0 else { throw CloudFailure.invalidRequest }
+      let until = try BackendArrivalW8Delete.retentionEnd(committedAt), db = try database()
+      try db.transaction {
+        for row in try db.rows("SELECT item_key,sha256 FROM arrival_retained WHERE action=?", [.text(action)]) {
+          for table in ["bin", "versions"] {
+            try db.run("UPDATE \(table) SET kept_until=? WHERE item_key=? AND sha256=?", [.int(until), .text(row.text(0)), .text(row.text(1))])
+          }
+        }
+        // Verified receive authority is persisted by the real owner's CloudDeleteState, not a fake
+        // publication receipt. Its retained references use the same authenticated deadline.
+        try db.run("UPDATE arrival_retained SET kept_until=? WHERE action=?", [.int(until), .text(action)])
+      }
+    }
+    func arrivalPurge(itemKey: String) throws {
+      let db = try database()
+      // Empty Bin/permanent Bin deletion keeps ordinary earlier versions and pending publication
+      // recovery references. Those are distinct from the visible Bin membership being removed.
+      let held = try db.rows("SELECT kind,sha256 FROM bin WHERE item_key=? UNION SELECT kind,sha256 FROM arrival_retained WHERE item_key=? AND kept_until IS NOT NULL",
+        [.text(itemKey), .text(itemKey)]).map { ($0.text(0), $0.text(1)) }
+      try db.transaction {
+        try db.run("DELETE FROM bin WHERE item_key=?", [.text(itemKey)])
+        try db.run("DELETE FROM arrival_retained WHERE item_key=? AND kept_until IS NOT NULL", [.text(itemKey)])
+      }
+      try dropUnnamedContent(held)
     }
 
     // MARK: Memory (slice 2 of the one rule): the Bin and the Cloud revision a kept text was

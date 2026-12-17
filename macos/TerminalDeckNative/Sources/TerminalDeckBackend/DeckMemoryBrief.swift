@@ -50,12 +50,14 @@ public enum DeckMemoryBrief {
         return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
     }
 
-    /// The top of a clean desk: the full card (the category template + the seat's own additions), the open topics, and the board.
+    /// The top of a clean desk: the full card (the category template + the seat's own additions), the open topics, the
+    /// person's own corrections and rules (13 Dec, G2), and the board.
     /// `job`: the piece of work this hand holds. With it, only that job's topic and the seat-wide topics are laid down
     /// (another hand's topic is that hand's; the board shows who holds what).
     /// `limit`: fit the text to this many characters by leaving out WHOLE items, least loss first: the oldest board rows,
-    /// then the oldest topics, then the project's card, then the seat's own card additions. Never the top rules, never
-    /// a cut in the middle. The last line says what was left out and how to get it.
+    /// the topics of the whole seat, the project's card, the person's older corrections (the newest few stay), the job's own
+    /// topic, the rest of the person's corrections, then the seat's own card additions. Never the top rules, never a cut in
+    /// the middle. The last line says what was left out and how to get it.
     public static func opening(_ memory: any DeckMemoryStoring, owner: DeckMemoryOwner, session: String? = nil, job: String? = nil,
                                limit: Int? = nil) async throws -> DeckMemoryBriefText {
         let card = try await memory.assembledCard(owner)
@@ -64,28 +66,72 @@ public enum DeckMemoryBrief {
         if owner.isSeat, let project = owner.projectID, let found = try? await memory.card(.project(project)) { projectCard = found.text }
         let topics = (template?.has(.topics) ?? true) ? try await memory.topics(owner, job: job, includeClosed: false) : []
         let rows = (template?.has(.board) ?? true) ? try await memory.board(.init(owner: owner, limit: boardRowsInOpening)) : []
-        return opening(card: card, template: template, projectCard: projectCard, topics: topics, rows: rows,
+        let said = (template?.has(.notes) ?? true) ? ((try? await personNotes(memory, owner: owner)) ?? []) : []
+        return opening(card: card, template: template, projectCard: projectCard, topics: topics, rows: rows, said: said, job: job,
                        root: await memory.location().root, owner: owner, limit: limit)
     }
 
+    /// How many of the person's own corrections and rules a clean desk gets (newest first); older ones are searched.
+    public static let personNotesInOpening = 12
+    /// When the opening must be shortened, this many of the newest stay until the job's own topic has gone.
+    static let personNotesKept = 3
+    /// The person's own corrections and rules for this seat: notes the app recorded as the person's words, current only,
+    /// newest first by when they became true.
+    static func personNotes(_ memory: any DeckMemoryStoring, owner: DeckMemoryOwner) async throws -> [DeckMemoryNote] {
+        var found: [DeckMemoryNote] = []
+        for type in [DeckMemoryNoteType.correction, .preference] {
+            found += try await memory.notes(.init(owner: owner, type: type, limit: 60)).filter { $0.isFromThePerson && !$0.isArchived }
+        }
+        return Array(newestFirst(found).prefix(personNotesInOpening))
+    }
+    static func newestFirst(_ notes: [DeckMemoryNote]) -> [DeckMemoryNote] {
+        notes.sorted { ($0.validFrom, $0.id) > ($1.validFrom, $1.id) }
+    }
+    /// Older helper notes stored the quote and interpretation in one body.
+    static func personWords(_ note: DeckMemoryNote) -> String {
+        if note.source == "helper", note.body.hasPrefix("The person, "),
+           let open = note.body.range(of: ": “"),
+           let close = note.body.range(of: "”\n\n", range: open.upperBound..<note.body.endIndex) {
+            return String(note.body[open.upperBound..<close.lowerBound])
+        }
+        // The store appends a Markdown link when a verified quote replaces an older note.
+        if note.source == "helper", note.supersedes != nil, note.body.hasSuffix("]]."),
+           let link = note.body.range(of: "\n\nReplaces [[", options: .backwards) {
+            return String(note.body[..<link.lowerBound])
+        }
+        return note.body
+    }
+    static func personTitle(_ note: DeckMemoryNote) -> String {
+        guard note.source == "helper" else { return note.title }
+        return DeckMemoryFlowRules.excerpt(DeckMemoryFlowRules.squeezed(personWords(note)), limit: 160)
+    }
+    /// One of the person's corrections or rules as one item of the opening (whole, never cut).
+    static func saidLine(_ note: DeckMemoryNote) -> String {
+        let day = DateFormatter(); day.locale = Locale(identifier: "en_GB_POSIX"); day.dateFormat = "d MMM yyyy"
+        let body = personWords(note).split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+        return "- " + personTitle(note) + " (" + day.string(from: note.validFrom) + "): " + body
+    }
+    static let searchFirst = "Asked about an earlier decision or correction, search with memory_search first and answer from what it finds, never from recollection alone."
+
     /// Both the store and startup's files-only source use this whole-item fitting rule.
     static func opening(card: DeckMemoryAssembledCard, template: DeckMemoryTemplate?, projectCard: String,
-                        topics: [DeckMemoryTopic], rows: [DeckMemoryBoardRow], root: URL, owner: DeckMemoryOwner,
-                        limit: Int?) -> DeckMemoryBriefText {
+                        topics: [DeckMemoryTopic], rows: [DeckMemoryBoardRow], said: [DeckMemoryNote] = [], job: String? = nil,
+                        root: URL, owner: DeckMemoryOwner, limit: Int?) -> DeckMemoryBriefText {
         func has(_ part: DeckMemoryPart) -> Bool { template?.has(part) ?? true }
         let head = "# Your memory (kept by Terminal Deck, not by this chat)\nThe app keeps your card, your open topics, your notes and a diary of every message in plain files and a database, and hands them to you at the top of every clean desk. This memory belongs to your seat, not to you alone: whoever held this seat before you built it, and it stays for whoever comes next. Trust it over your own recollection. Exact facts (which build is installed, did it ship) are checked at the source, never from memory."
         let shared = card.shared.trimmingCharacters(in: .whitespacesAndNewlines)
         var own = card.own.trimmingCharacters(in: .whitespacesAndNewlines)
         var projectCard = projectCard.trimmingCharacters(in: .whitespacesAndNewlines)
-        var topics = topics, rows = rows
-        let tail = "Your notes are files under \(root.path)/\(owner.notesFolder). Search them and the diary with the memory.search tool; memory.diary.read opens the moment around a hit."
-        let topicCount = topics.count, rowCount = rows.count
+        var topics = topics, rows = rows, said = newestFirst(said)
+        let tail = "Your notes are files under \(root.path)/\(owner.notesFolder). Search them and the diary with the memory.search tool; memory.diary.read opens the moment around a hit. " + searchFirst
+        let topicCount = topics.count, rowCount = rows.count, saidCount = said.count
         var droppedProject = false, droppedOwn = false
         func leftOut() -> [String] {
             var out: [String] = []
             if rowCount > rows.count { out.append("\(rowCount - rows.count) board row\(rowCount - rows.count == 1 ? "" : "s")") }
             if topicCount > topics.count { out.append("\(topicCount - topics.count) topic\(topicCount - topics.count == 1 ? "" : "s")") }
             if droppedProject { out.append("the project's card") }
+            if saidCount > said.count { out.append("\(saidCount - said.count) older correction\(saidCount - said.count == 1 ? "" : "s") or rule\(saidCount - said.count == 1 ? "" : "s") of the person") }
             if droppedOwn { out.append("this seat's own card additions") }
             return out
         }
@@ -98,6 +144,9 @@ public enum DeckMemoryBrief {
                 parts.append("## Your card (\(card.characters) of \(card.limit) characters" + (card.overBy > 0 ? ", over by \(card.overBy)" : "") + ")\n" + cardText)
             }
             if !projectCard.isEmpty { parts.append("## The project's card\n" + projectCard) }
+            if !said.isEmpty {
+                parts.append("## The person's corrections and rules, in their own words (newest first)\n" + said.map(saidLine).joined(separator: "\n"))
+            }
             if !topics.isEmpty {
                 parts.append("## Where we are (open topics)\n" + topics.map { "### " + $0.title + "\n" + $0.body.trimmingCharacters(in: .whitespacesAndNewlines) }.joined(separator: "\n\n"))
             }
@@ -109,11 +158,19 @@ public enum DeckMemoryBrief {
             }
             return parts.joined(separator: "\n\n")
         }
+        // The job's own topic is the one a hand needs most to carry on; the seat-wide topics go before it.
+        func isJobTopic(_ topic: DeckMemoryTopic) -> Bool {
+            guard let job, !job.isEmpty else { return false }
+            return topic.job == job
+        }
         var text = render()
         if let limit {
             while text.count > limit, !rows.isEmpty { rows.removeLast(); text = render() }
-            while text.count > limit, !topics.isEmpty { topics.removeLast(); text = render() }
+            while text.count > limit, let index = topics.lastIndex(where: { !isJobTopic($0) }) { topics.remove(at: index); text = render() }
             if text.count > limit, !projectCard.isEmpty { projectCard = ""; droppedProject = true; text = render() }
+            while text.count > limit, said.count > personNotesKept { said.removeLast(); text = render() }
+            while text.count > limit, !topics.isEmpty { topics.removeLast(); text = render() }
+            while text.count > limit, !said.isEmpty { said.removeLast(); text = render() }
             if text.count > limit, !own.isEmpty {
                 // The seat's top rules are never left out, even when the rest of its own card is.
                 let rules = DeckMemoryCard.topRules(in: own)

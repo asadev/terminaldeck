@@ -247,7 +247,7 @@ extension DeckMemoryStore {
         let scan = try cloudScanSourceFiles(prefixes: paths)
         // Captured first, then the removals: a renamed file's new place is known when its old place's removal is
         // written, so the removal says where it moved (lane memory-one-rule).
-        for path in scan.paths { try cloudCaptureFile(path, force: force) }
+        try cloudLookAtFiles(scan.paths, force: force)
         try cloudForgetRemovedFiles(prefixes: paths)
         // M5: a link met by a save is skipped, never followed; a full pass then names it in coverage.
         if scan.links > 0 {
@@ -290,7 +290,7 @@ extension DeckMemoryStore {
         while low < high { let mid = (low + high) / 2; if all[mid] > after { high = mid } else { low = mid + 1 } }
         let batch = Array(all[low..<min(all.count, low + max(1, limit))])
         cloudFilesExamined = 0
-        for path in batch where FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path) { try cloudCaptureFile(path, force: false) }
+        try cloudLookAtFiles(batch, force: false, onlyPresent: true)
         if low + batch.count >= all.count {
             // Missing files become local marks unless a move, intent or affirmative witness says otherwise.
             try cloudForgetRemovedFiles(prefixes: nil)
@@ -306,6 +306,8 @@ extension DeckMemoryStore {
     /// Decision 3: one file at a time; a file whose delete cannot be finished never stops the pass for the others.
     func cloudForgetRemovedFiles(prefixes: [String]?) throws {
         guard cloudMemoryEnabled, try cloudAttached(), cloudMemoryRootAvailable(), try cloudMigrateDeleteRule() else { return }
+        // What a look still holds is written first: the rule below reads the moments files were last seen.
+        try cloudWriteSeen()
         let fm = FileManager.default, at = cloudNowMs()
         let allSeenKey = "deleteRule:allSeenAt"
         // Decision 9: the last full look (every captured file that was there then was positively seen at that time).
@@ -476,6 +478,39 @@ extension DeckMemoryStore {
             try cloudRecordMemoryMove(from: archived, to: now)
         }
     }
+    /// Looks at these files. 15 Dec 2026 (MacBook; SYNC-WRITES.md): each unchanged file wrote its "last seen" moment in a
+    /// commit of its own, 110 KiB on the disk, and one saved note looks at its owner's whole folder (963 files = 103 MiB a
+    /// note; the nightly tidy-up wrote 1.3 GiB for 13 notes). The moments of the unchanged files are now one commit a look.
+    /// A changed file is captured exactly as before, in its own steps. If a file stops the look, what was seen until then is
+    /// still written. Power lost before that commit leaves the moments of the look before, as after a kill between two files.
+    /// `onlyPresent`: a file gone since the list was made is passed over (the reconcile's saved list).
+    func cloudLookAtFiles(_ paths: [String], force: Bool, onlyPresent: Bool = false) throws {
+        cloudLooksRunning += 1
+        defer { cloudLooksRunning -= 1 }
+        do {
+            for path in paths where !onlyPresent || FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path) {
+                try cloudCaptureFile(path, force: force)
+            }
+        } catch {
+            do { try cloudWriteSeen() } catch { _ = CloudSyncDiagnostics.shared.report("memory: the last seen moments of a stopped look", error) }
+            throw error
+        }
+        try cloudWriteSeen()
+    }
+    /// Writes what the running look holds, all or nothing; on a failure it is held no longer (the next look sees them again).
+    func cloudWriteSeen() throws {
+        guard !cloudSeenWaiting.isEmpty else { return }
+        let seen = cloudSeenWaiting
+        cloudSeenWaiting = []
+        try db.transaction { for item in seen { try cloudMarkSeen(item.path, at: item.at) } }
+    }
+    private func cloudMarkSeen(_ path: String, at: Int64) throws {
+        try db.run("INSERT OR REPLACE INTO cloud_memory_control(key,value) VALUES (?,?)", [.text("deleteRule:seen:" + path), .text(String(at))])
+        try db.run("DELETE FROM cloud_memory_control WHERE key=?", [.text("deleteRule:gone:" + path)])
+        // The place is here again: an earlier recorded move away from it no longer applies.
+        try cloudForgetRecordedMove(path)
+    }
+
     /// An immutable byte copy is retained (in the account folder) before the change is journaled. Nothing is removed after upload
     /// except by the journal prune once the operation is durably queued.
     func cloudCaptureFile(_ path: String, force: Bool) throws {
@@ -503,11 +538,10 @@ extension DeckMemoryStore {
         if try state.mark(at: path)?.mark == .onlyOnThisMac { return }
         let marked = try state.mark(at: path) != nil
         let previous = try db.first("SELECT hash,bytes,mtime FROM cloud_memory_files WHERE path=?", [.text(path)])
-        try db.run("INSERT OR REPLACE INTO cloud_memory_control(key,value) VALUES (?,?)", [.text("deleteRule:seen:" + path), .text(String(cloudNowMs()))])
-        try db.run("DELETE FROM cloud_memory_control WHERE key=?", [.text("deleteRule:gone:" + path)])
-        // The place is here again: an earlier recorded move away from it no longer applies.
-        try cloudForgetRecordedMove(path)
-        if !marked, !force, let previous, previous.int(1) == size, previous.double(2) == mtime { return }
+        let unchanged = !marked && !force && previous.map { $0.int(1) == size && $0.double(2) == mtime } == true
+        if unchanged, cloudLooksRunning > 0 { cloudSeenWaiting.append((path, cloudNowMs())); return }
+        try cloudMarkSeen(path, at: cloudNowMs())
+        if unchanged { return }
         let hash = try cloudHashFile(source)
         // Never forge a removal by uploading marker-shaped file bytes, whatever labels they contain.
         if size < 16_384, let data = try? Data(contentsOf: source), DeckMemoryRemoval.parse(data) != nil {

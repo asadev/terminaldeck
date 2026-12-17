@@ -10,9 +10,22 @@ public enum MacScreenAvailability {
     public static let asleep = "Your Mac's screen is asleep. Try again to wake it."
     public static let wakeRefused = "Your Mac's screen is asleep. Waking it needs your own device or Full access."
     public static let unavailable = "Your Mac isn't making its screen available right now. Try again."
+    /// Shown only while this open's Screen Recording request is with macOS (the phones match these words).
+    public static let recordingWaiting = "Waiting for permission on the Mac."
+    /// 12 Dec: macOS answered no (now or earlier). A finished state in one short line; the Mac's Settings page keeps its button.
+    public static let recordingOff = "Screen Recording is off on the Mac."
     public struct Failure: Error, Sendable, Equatable {
         public let message: String
         public init(_ message: String) { self.message = message }
+    }
+
+    /// One request per open: granted goes on; a refusal (now, or remembered by macOS) ends the open as off.
+    @MainActor public static func requestRecording(granted: @Sendable () -> Bool, request: @Sendable () -> Bool,
+                                                   progress: @Sendable (String) async -> Void) async throws {
+        guard !granted() else { return }
+        try Task.checkCancellation()
+        await progress(recordingWaiting)
+        guard request() || granted() else { throw Failure(recordingOff) }
     }
 
     /// One bounded retry. An empty capture list alone never proves a monitor was unplugged.

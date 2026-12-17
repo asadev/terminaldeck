@@ -30,6 +30,8 @@ extension CloudSyncTests {
     let (macA, storeA, adapterA) = try await feedEngine(root: scratch(), server: server, deviceId: device)
     let (macB, storeB, adapterB) = try await feedEngine(root: scratch(), server: server, deviceId: secondMac)
     let noteA = try op(entity: "note-a", text: "written on A"), noteB = try op(entity: "note-b", text: "written on B", origin: secondMac)
+    // Each Mac's own baseline is in its local store already; the other Mac's arrives through the feed (26 Nov, cause D).
+    await adapterA.holdLocally([noteA]); await adapterB.holdLocally([noteB])
 
     let receiptA = try await macA.bootstrap([feedSetup([noteA])])
     XCTAssertFalse(receiptA.published)
@@ -69,6 +71,7 @@ extension CloudSyncTests {
 
     // A live edit after setup travels the same way.
     let later = try op(entity: "note-b", parents: [noteB.opId], text: "edited on B", origin: secondMac)
+    await adapterB.holdLocally([later])
     _ = try await macB.enqueue([later])
     _ = try await macB.flush()
     await server.switchDevice(device)

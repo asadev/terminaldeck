@@ -50,6 +50,7 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
     private var saved: BackendCloudStoredIdentity?
     private var pendingLeave: [BackendCloudLeaveNote] = []
     private var generation = 0
+    private var arrivalLifetime: CloudArrivalWriteLifetime?
     private var loaded = false
     private var refreshing: Task<CloudAuthSession, Error>?
     public init(configuration: CloudAccountConfiguration, store: BackendCloudAccountProtectedStore,
@@ -80,12 +81,27 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
         let next = BackendCloudStoredIdentity(session: session, keys: saved?.keys ?? makeKeys(), leaveNotes: pendingLeave.isEmpty ? nil : pendingLeave)
         _ = try P256.Signing.PrivateKey(rawRepresentation: next.keys.signing)
         _ = try P256.KeyAgreement.PrivateKey(rawRepresentation: next.keys.wrapping)
+        if let previous = saved?.session,
+           previous.user.id != session.user.id || (try? BackendArrivalComposition.sessionId(previous)) != (try? BackendArrivalComposition.sessionId(session)) {
+            arrivalLifetime?.invalidate()
+            arrivalLifetime = nil
+        }
         try store.write(String(decoding: CloudWire.canonical(next), as: UTF8.self))
         saved = next
         generation += 1
     }
+    public func arrivalWriteLifetime(subject: String, sessionId: String) throws -> CloudArrivalWriteLifetime {
+        try load()
+        guard let session = saved?.session, session.user.id == subject,
+              try BackendArrivalComposition.sessionId(session) == sessionId else { throw CloudFailure.gateClosed }
+        if let arrivalLifetime, arrivalLifetime.isActive { return arrivalLifetime }
+        let made = CloudArrivalWriteLifetime()
+        arrivalLifetime = made
+        return made
+    }
     public func existing() throws -> CloudAuthSession? { try load(); return saved?.session }
     public func clear(leaving note: BackendCloudLeaveNote? = nil) throws {
+        arrivalLifetime?.invalidate(); arrivalLifetime = nil
         refreshing?.cancel(); refreshing = nil
         try? load()
         if let note { pendingLeave = Array((pendingLeave.filter { $0.deviceId != note.deviceId } + [note]).suffix(8)) }
@@ -205,7 +221,8 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
         return shared.withUnsafeBytes { Data($0) }
     }
     public func signRequest(method: String, pathAndQuery: String, body: Data, timestamp: Int64, requestId: String) async throws -> CloudRequestProof {
-        guard ["GET", "POST"].contains(method), pathAndQuery.hasPrefix("/v1/"),
+        // A file upload is a PUT to /v1/transfers/… (13 Dec 2026: refusing it held every record of this Mac); no other PUT.
+        guard ["GET", "POST"].contains(method) || (method == "PUT" && pathAndQuery.hasPrefix("/v1/transfers/")), pathAndQuery.hasPrefix("/v1/"),
               !pathAndQuery.contains("\n"), !pathAndQuery.contains("\r"), UUID(uuidString: requestId) != nil,
               abs(timestamp - clock()) <= 7 * 86_400_000 else { throw CloudFailure.invalidRequest }
         // The sync transport may sign with a service-corrected time after a 400 clock_skew answer (round 5), so this Mac's

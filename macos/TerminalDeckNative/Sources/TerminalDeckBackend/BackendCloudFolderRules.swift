@@ -162,7 +162,7 @@ struct CloudFolderWalk: Sendable {
     /// `kind` gives the rules (path rule, size, count); `prefix` is put before every path (a project folder's key/name/).
     /// `tracked`: paths (from the project folder, with `trackedPrefix` before this root's own paths) that git tracks;
     /// they are left out (they come from GitHub).
-    static func run(_ root: URL, kind: CloudFileKind, prefix: String = "", tracked: Set<String>? = nil, trackedPrefix: String = "") -> CloudFolderWalk {
+    static func run(_ root: URL, kind: CloudFileKind, prefix: String = "", tracked: Set<String>? = nil, trackedPrefix: String = "", projectRoots: CloudFolderRoots? = nil) -> CloudFolderWalk {
         var walk = CloudFolderWalk()
         let projects = kind.pathRule != nil
         var info = stat()
@@ -175,12 +175,30 @@ struct CloudFolderWalk: Sendable {
             walk.reliable = false; return walk
         }
         let base = root.standardizedFileURL.path
+        let chosen: Set<String>? = projects ? fm.contents(atPath: root.appendingPathComponent(CloudProjectFoldersRules.listFile).path)
+            .flatMap { String(data: $0, encoding: .utf8) }
+            .map { Set($0.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }) } : nil
         for case let url as URL in e {
             let path = url.standardizedFileURL.path
             guard path.hasPrefix(base + "/") else { problems.count += 1; continue }
             let inside = String(path.dropFirst(base.count + 1))
             let relative = prefix + inside
+            if let chosen, !chosen.contains(String(inside.split(separator: "/")[0])) { e.skipDescendants(); continue }
             guard let values = try? url.resourceValues(forKeys: Set(keys)) else { problems.count += 1; continue }
+            if projects, projectRoots != nil, let why = kind.refusal(relative) {
+                if values.isDirectory == true { e.skipDescendants() }
+                walk.skipped[why, default: 0] += 1; walk.excludedPaths.insert(relative); continue
+            }
+            if tracked?.contains(trackedPrefix + inside) == true {
+                walk.skipped[.rebuildable, default: 0] += 1; walk.excludedPaths.insert(relative); continue
+            }
+            if values.isSymbolicLink == true, projects, let projectRoots,
+                let stamp = BackendCloudProjectNodes.stamp(projectRoots, path: CloudProjectFoldersRules.linkPath(key: String(prefix.dropLast()), relative: inside), root: root, relative: inside) {
+                let linkPath = CloudProjectFoldersRules.linkPath(key: String(prefix.dropLast()), relative: inside)
+                walk.files[linkPath] = .init(bytes: stamp.bytes, modified: stamp.modified)
+                walk.bytes += stamp.bytes
+                continue
+            }
             if values.isSymbolicLink == true {
                 walk.skipped[.link, default: 0] += 1; walk.excludedPaths.insert(relative); continue
             }
@@ -418,6 +436,9 @@ enum CloudFileDeleteRecords {
     static func forgetCleared(_ place: String, in db: BackendCloudBrainFilesDatabase) throws {
         try db.run("DELETE FROM file_delete_cleared WHERE place=?", [.text(place)])
     }
+    static func cleared(in db: BackendCloudBrainFilesDatabase) throws -> [String] {
+        try db.rows("SELECT place FROM file_delete_cleared").map { $0.text(0) }
+    }
     static func wasCleared(_ place: String, in db: BackendCloudBrainFilesDatabase) throws -> Bool {
         try db.first("SELECT 1 FROM file_delete_cleared WHERE place=?", [.text(place)]) != nil
     }
@@ -617,6 +638,10 @@ struct CloudFileDeleteOutbox: CloudOutboxPort {
     func bootstrap(_ snapshots: [CloudDomainSnapshot]) async throws -> CloudCheckpointReceipt { try await base.bootstrap(snapshots) }
     func bootstrap(sources: [any CloudDomainAdapter], cut: CloudSnapshotCut) async throws -> CloudCheckpointReceipt { try await base.bootstrap(sources: sources, cut: cut) }
     func pull() async throws -> [CloudImportReceipt] { try await base.pull() }
+    func firstRead(owner: String, domains: Set<String>) async throws { try await base.firstRead(owner: owner, domains: domains) }
+    func withdraw(domains: Set<String>) async { await base.withdraw(domains: domains) }
+    func hold(domains: Set<String>) async { await base.hold(domains: domains) }
+    func takeAgain(domains: Set<String>) async { await base.takeAgain(domains: domains) }
     func setPaused(_ paused: Bool) async throws { try await base.setPaused(paused) }
     // Without these the protocol's defaults would answer for the real sync core (no service clock, no retry).
     func serviceTime() -> Int64? { base.serviceTime() }

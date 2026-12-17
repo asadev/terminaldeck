@@ -2,13 +2,11 @@ import AppKit
 import WebKit
 import TerminalDeckNativeCore
 
-/// Each loaded page keeps one real, finite rendering surface until it closes.
-/// It is never a child of the main window: minimising that window must not hide this one.
+/// Detached background pages keep a real, finite rendering surface until they close.
+/// A page in a person's window stays there when that window minimises or the app hides.
 @MainActor
 final class NativeBrowserBackgroundHost {
     private weak var tab: NativeBrowserTab?
-    private weak var previousSuperview: NSView?
-    private weak var previousWindow: NSWindow?
     private var previousFrame = NSRect.zero
     private var observers: [NSObjectProtocol] = []
     private var stopped = false
@@ -36,26 +34,13 @@ final class NativeBrowserBackgroundHost {
 
     func refresh() {
         guard !stopped, let tab, let view = tab.webView else { return }
-        if let previousWindow, !previousWindow.isMiniaturized, !NSApp.isHidden,
-           let previousSuperview, view.window === tab.automation.parkingWindow {
-            self.previousWindow = nil
-            self.previousSuperview = nil
-            previousSuperview.addSubview(view)
-            view.frame = previousFrame
-            return
-        }
-        if let window = view.window, !(window is NativeBrowserCaptureWindow) {
-            guard window.isMiniaturized || NSApp.isHidden else { return }
-            previousWindow = window
-            previousSuperview = view.superview
-            previousFrame = view.frame
-        } else if view.window != nil { return }
+        guard view.window == nil else { return }
         park()
     }
 
     func park() {
         guard !stopped, let tab, let view = tab.webView else { return }
-        if view.window is NativeBrowserCaptureWindow { return }
+        guard view.window == nil else { return }
         if view.frame.width > 0, view.frame.height > 0 { previousFrame = view.frame }
         let window = NativeBrowserCaptureWindow(contentRect: NSRect(origin: CGPoint(x: -32_000, y: -32_000), size: size),
             styleMask: [.borderless], backing: .buffered, defer: false)
@@ -78,8 +63,6 @@ final class NativeBrowserBackgroundHost {
         if let parking = tab.automation.parkingWindow, let window = view.window, window !== parking {
             tab.automation.parkingWindow = nil
             parking.close()
-            previousSuperview = nil
-            previousWindow = nil
         }
         // Hosts exchange the view synchronously. Wait until that exchange finishes before parking it.
         Task { @MainActor [weak self] in self?.refresh() }
@@ -89,8 +72,6 @@ final class NativeBrowserBackgroundHost {
         stopped = true
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers = []
-        previousSuperview = nil
-        previousWindow = nil
         if let window = tab?.automation.parkingWindow {
             tab?.automation.parkingWindow = nil
             window.contentView = nil

@@ -35,8 +35,10 @@ final class BackendDeckCoreCatalogueViewsTests: XCTestCase {
         XCTAssertEqual(try Describe.answer(args, catalogue: [tool], granted: nil, caller: .local).value["tools"], .array([tool.advertisedValue]))
         XCTAssertThrowsError(try BackendDeckCoreCatalogueSchema.check(tool: meta().tool, arguments: args))
     }
-    func testDescribeRejectsEmptyAndOverTwentyNames() throws {
-        XCTAssertThrowsError(try Describe.answer(.object([]), catalogue: [], granted: nil, caller: .local))
+    func testDescribeReturnsThePublicOverviewForEmptyRequestsAndRejectsOverTwentyNames() throws {
+        let overview = try Describe.answer(.object([]), catalogue: [], granted: nil, caller: .local).value["areas"].elements ?? []
+        XCTAssertEqual(overview.count, Describe.areas.count)
+        XCTAssertTrue(overview.allSatisfy { $0["tools"].number == 0 })
         XCTAssertThrowsError(try Describe.answer(Rules.object([("tools", Rules.strings(Array(repeating: "x", count: 21)))]), catalogue: [], granted: nil, caller: .local))
     }
     func testAreaDisclosureCountsOnlyGrantedToolsAndUnknownAreaIsIndistinguishable() throws {

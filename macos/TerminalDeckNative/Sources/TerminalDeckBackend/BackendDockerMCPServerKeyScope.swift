@@ -1,8 +1,8 @@
 import Foundation
 import TerminalDeckNativeCore
 
-/// The caller is credential-resolved by the shared authority. Full tool tier
-/// never substitutes for the owner's grant on this particular saved server.
+/// The caller is credential-resolved by the shared authority. Full-control keys
+/// reach all servers; other keys retain their per-server grants.
 public enum BackendDockerMCPServerKeyScope {
     /// On since DKA2 (2026-10-09): per-server AI app access, SSH settings
     /// servers and Look only are wired and tested.
@@ -11,11 +11,13 @@ public enum BackendDockerMCPServerKeyScope {
     public static func allows(_ caller: BackendDeckCoreSecurityCaller, server: BackendServersStoredServer?) -> Bool {
         guard caller.kind != .remote, caller.machineID?.isEmpty != false else { return false }
         if caller.kind != .key { return true }
-        guard caller.folders == nil, let id = caller.keyID, !id.isEmpty else { return false }
+        guard let id = caller.keyID, !id.isEmpty else { return false }
+        if caller.standsInForHoot { return true }
+        guard caller.folders == nil else { return false }
         return server?.aiKeyIDs?.contains(id) == true
     }
     /// docker.targets for one caller: the window (nil) and this Mac's own
-    /// sessions see every saved server; a key sees only servers it was given;
+    /// sessions and Full keys see every saved server; other keys see their grants;
     /// a remote caller sees none. Never an error for the servers left out.
     public static func visible(_ rows: [BackendServersStoredServer], caller: BackendDeckCoreSecurityCaller?) -> [BackendServersStoredServer] {
         guard let caller else { return rows }

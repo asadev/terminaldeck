@@ -60,6 +60,15 @@ struct DeckMemoryFile {
     }
 }
 
+/// R12 CPU (15 Dec 2026): what a file looked like when it was read. The same stamp means the same file: an edit in place
+/// changes its size or its times (the change time cannot be set back), a save by replacing gives it a new file number.
+struct DeckMemoryFileStamp: Hashable, Sendable {
+    let size: Int64
+    let modified: Int, modifiedNanoseconds: Int
+    let changed: Int, changedNanoseconds: Int
+    let inode: UInt64
+}
+
 enum DeckMemoryFiles {
     static let maxFileBytes = 1024 * 1024
     static func stamp(_ date: Date) -> String { ISO8601DateFormatter.string(from: date, timeZone: TimeZone(identifier: "UTC")!, formatOptions: [.withInternetDateTime]) }
@@ -95,6 +104,13 @@ enum DeckMemoryFiles {
     static func info(_ file: URL) -> (mtime: Double, bytes: Int)? {
         guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path), attributes[.type] as? FileAttributeType == .typeRegular else { return nil }
         return ((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0, (attributes[.size] as? NSNumber)?.intValue ?? 0)
+    }
+    /// One `stat` of a regular file (nil when there is none): what the store compares before it uses a text it read before.
+    static func fingerprint(_ file: URL) -> DeckMemoryFileStamp? {
+        var info = stat()
+        guard stat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return .init(size: Int64(info.st_size), modified: Int(info.st_mtimespec.tv_sec), modifiedNanoseconds: Int(info.st_mtimespec.tv_nsec),
+                     changed: Int(info.st_ctimespec.tv_sec), changedNanoseconds: Int(info.st_ctimespec.tv_nsec), inode: UInt64(info.st_ino))
     }
     static func write(_ text: String, to file: URL) throws {
         do {

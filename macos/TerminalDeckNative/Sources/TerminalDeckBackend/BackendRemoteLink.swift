@@ -166,12 +166,13 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
     static let mostWaitingBytes = 4 * 1024 * 1024
     private let lock = NSLock()
     private let relay: @Sendable (String) async throws -> Void
+    private let authorizedRelay: (@Sendable (String, BackendMCPCancellation?) async throws -> Void)?
     private var link: (any BackendLinkConnection)?
     private var moved = false
     /// A TURN phone takes video lanes immediately while control stays on the relay socket.
     private var videoFlag = false
     private var mode = Mode.wire
-    private var waiting: [String] = []
+    private var waiting: [BackendRemoteLinkFrame] = []
     private var waitingBytes = 0
     private var relayGone = false
     private var failure: (@Sendable (String) -> Void)?
@@ -179,14 +180,14 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
     /// Both sides claimed `link.keep`: a link that ends hands its connection back to the relay.
     private var keep = false
     /// The td.ctl messages handed to the current link's channel, in the order handed (the newest `mostSentBytes`).
-    private var sent: [String] = []
+    private var sent: [BackendRemoteLinkFrame] = []
     private var sentBytes = 0
     /// How many handed messages were trimmed from the front of `sent` (message number = sentBase + index + 1).
     private var sentBase = 0
     /// Between this side's `link.back` and the other side's: app messages wait in `waiting`, in order.
     private var returning = false
     /// What the ended link never took: its outbox's contents, then messages refused by the channel or the stopped outbox.
-    private var leftover: [String] = []
+    private var leftover: [BackendRemoteLinkFrame] = []
     /// Something meant for the link was thrown away: the move back cannot be made safely (the connection closes).
     private var backBroken = false
     static let mostSentBytes = 8 * 1024 * 1024
@@ -212,8 +213,9 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
     }
     private let outboxOff: @Sendable () -> Bool
     init(relay: @escaping @Sendable (String) async throws -> Void,
+         authorizedRelay: (@Sendable (String, BackendMCPCancellation?) async throws -> Void)? = nil,
          outboxOff: @escaping @Sendable () -> Bool = BackendRemoteLinkPath.outboxSwitchedOff) {
-        self.relay = relay; self.outboxOff = outboxOff
+        self.relay = relay; self.authorizedRelay = authorizedRelay; self.outboxOff = outboxOff
     }
 
     /// 14 Nov phone link: what goes on the link waits here, answers first, never more than the channel takes at once.
@@ -242,11 +244,7 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
             return keep
         }
         let made = outboxOff() ? nil : link.map { link in
-            BackendRemoteLinkOutbox(send: { [weak self] data in
-                    let ok = link.send(data, lane: .control)
-                    if ok, keeping { self?.handed(data) }
-                    return ok
-                }, queued: { link.queued(.control) },
+            BackendRemoteLinkOutbox(send: { link.send($0, lane: .control) }, queued: { link.queued(.control) },
                 failed: { why in failure?(why) },
                 resync: { [weak self] session in
                     guard let self else { return }
@@ -259,7 +257,8 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
                     body?()
                 },
                 log: { BackendRemoteRelayClient.note($0) },
-                label: { [weak self] in self?.deviceName ?? "a device" })
+                label: { [weak self] in self?.deviceName ?? "a device" },
+                handed: { [weak self] frame in if keeping { self?.handed(frame) } })
         }
         made?.keepOnFailure = keeping
         if let link, let made {
@@ -292,7 +291,16 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
         return rest[..<end]
     }
 
-    func write(_ text: String) async throws {
+    private func sendOnRelay(_ frame: BackendRemoteLinkFrame) async throws {
+        guard frame.allowed else { return }
+        let text = frame.text
+        if let authorizedRelay, frame.grant != nil { try await authorizedRelay(text, frame.grant) }
+        else { try await relay(text) }
+    }
+
+    func write(_ text: String, grant: BackendMCPCancellation? = nil) async throws {
+        let frame = BackendRemoteLinkFrame(text: text, grant: grant)
+        guard frame.allowed else { return }
         if text.hasPrefix(Self.backDonePrefix) {
             try await finishBack(peerGot: Int(text.dropFirst(Self.backDonePrefix.count)) ?? -1)
             return
@@ -303,7 +311,7 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
             guard returning else { return false }
             let type = Self.type(of: text) ?? ""
             if ["link.peer", "ping", "pong"].contains(type) { return false }
-            waiting.append(text); waitingBytes += text.utf8.count
+            waiting.append(frame); waitingBytes += frame.text.utf8.count
             if waitingBytes > Self.mostWaitingBytes { backBroken = true }
             return true
         }
@@ -311,7 +319,7 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
         if text == Self.movedText {
             if !relayIsGone { try? await relay(text) }
             // Everything that waited for the move goes first, in order (§11.2).
-            let (queued, link, failure) = lock.withLock { () -> ([String], (any BackendLinkConnection)?, (@Sendable (String) -> Void)?) in
+            let (queued, link, failure) = lock.withLock { () -> ([BackendRemoteLinkFrame], (any BackendLinkConnection)?, (@Sendable (String) -> Void)?) in
                 moved = link != nil
                 defer { waiting = []; waitingBytes = 0 }
                 return (moved ? waiting : [], link, self.failure)
@@ -329,29 +337,29 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
                 if !route.relayGone { try await relay(text) }
                 return
             }
-            guard route.moved else { try await relay(text); return }
-            try sendOnLink(text, route.link, route.failure)
+            guard route.moved else { try await sendOnRelay(frame); return }
+            try sendOnLink(frame, route.link, route.failure)
         case .noLink:
             guard let type = Self.type(of: text), Self.relayTypes.contains(String(type)) || type == "pong" else { return }
-            try await relay(text)
+            try await sendOnRelay(frame)
         case .link(let clientOnly):
             let type = Self.type(of: text).map(String.init) ?? ""
             if Self.relayTypes.contains(type) {
                 // Late candidates after the move also go on the link to a link-only client: the relay may be gone (§11.4).
                 if type == "link.peer", route.moved, clientOnly {
                     if !route.relayGone { try? await relay(text) }
-                    try sendOnLink(text, route.link, route.failure)
+                    try sendOnLink(frame, route.link, route.failure)
                     return
                 }
                 guard !route.relayGone else { return }
-                try await relay(text)
+                try await sendOnRelay(frame)
                 return
             }
-            if route.moved { try sendOnLink(text, route.link, route.failure); return }
+            if route.moved { try sendOnLink(frame, route.link, route.failure); return }
             // Not moved yet: wait for the link, in order (§11.2).
             let full = lock.withLock { () -> Bool in
                 if moved { return false }
-                waiting.append(text); waitingBytes += text.utf8.count
+                waiting.append(frame); waitingBytes += frame.text.utf8.count
                 return waitingBytes > Self.mostWaitingBytes
             }
             // (The writer sends one message at a time, so the move cannot happen between the check above and here.)
@@ -362,21 +370,22 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
         }
     }
 
-    private func sendOnLink(_ text: String, _ link: (any BackendLinkConnection)?, _ failure: (@Sendable (String) -> Void)?) throws {
+    private func sendOnLink(_ frame: BackendRemoteLinkFrame, _ link: (any BackendLinkConnection)?, _ failure: (@Sendable (String) -> Void)?) throws {
         // Through this link's outbox (answers first, the channel never handed more than it takes; 14 Nov phone link).
+        guard frame.allowed else { return }
         let keeping = keeps
         if let link, let outbox = lock.withLock({ (self.link as AnyObject?) === (link as AnyObject) ? outbox : nil }) {
-            if outbox.put(text) { return }
-            if keeping { lock.withLock { leftover.append(text) }; return }
+            if outbox.put(frame) { return }
+            if keeping { lock.withLock { leftover.append(frame) }; return }
             throw NativeRPCError(code: "unavailable", message: "The direct link ended.")
         }
-        if let link, link.send(Data(text.utf8), lane: .control) {
-            if keeping { handed(Data(text.utf8)) }
+        if let link, link.send(Data(frame.text.utf8), lane: .control) {
+            if keeping { handed(frame) }
             return
         }
         if keeping, link != nil || lock.withLock({ returning }) {
             // The link refused it (or is already gone): it goes over the relay with the move back.
-            lock.withLock { leftover.append(text) }
+            lock.withLock { leftover.append(frame) }
             failure?("A message could not go on the direct link.")
             return
         }
@@ -399,11 +408,10 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
     }
 
     /// One td.ctl message handed to the channel (link.keep).
-    private func handed(_ data: Data) {
-        let text = String(decoding: data, as: UTF8.self)
+    private func handed(_ frame: BackendRemoteLinkFrame) {
         lock.withLock {
-            sent.append(text); sentBytes += text.utf8.count
-            while sentBytes > Self.mostSentBytes, !sent.isEmpty { sentBytes -= sent.removeFirst().utf8.count; sentBase += 1 }
+            sent.append(frame); sentBytes += frame.text.utf8.count
+            while sentBytes > Self.mostSentBytes, !sent.isEmpty { sentBytes -= sent.removeFirst().text.utf8.count; sentBase += 1 }
         }
     }
     /// Tests: how many td.ctl messages went to the current link's channel.
@@ -420,7 +428,7 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
         if let box {
             let left = box.takeAll()
             lock.withLock {
-                if let left { leftover.insert(contentsOf: left.map { String(decoding: $0, as: UTF8.self) }, at: 0) } else { backBroken = true }
+                if let left { leftover.insert(contentsOf: left, at: 0) } else { backBroken = true }
             }
         }
         return link
@@ -430,13 +438,13 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
     /// what the link never took, then what waited, all over the relay, in that order. Throws when that cannot be done
     /// exactly (the connection then closes, as without link.keep).
     private func finishBack(peerGot: Int) async throws {
-        let out = lock.withLock { () -> [String]? in
+        let out = lock.withLock { () -> [BackendRemoteLinkFrame]? in
             defer { sent = []; sentBytes = 0; sentBase = 0; leftover = []; waiting = []; waitingBytes = 0; returning = false }
             guard returning, !backBroken, peerGot >= sentBase, peerGot <= sentBase + sent.count else { return nil }
             return Array(sent[(peerGot - sentBase)...]) + leftover + waiting
         }
         guard let out, !relayIsGone else { throw NativeRPCError(code: "unavailable", message: "The direct link ended.") }
-        for text in out { try await relay(text) }
+        for frame in out { try await sendOnRelay(frame) }
     }
 
     func detach() -> (any BackendLinkConnection)? {

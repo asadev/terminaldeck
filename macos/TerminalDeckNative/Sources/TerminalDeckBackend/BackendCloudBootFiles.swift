@@ -17,8 +17,12 @@ public struct BackendCloudBootFilesPlace: Sendable, Equatable {
     /// one could silently move where boot files land (security review S2). A project place without it is not used:
     /// its files wait, with the reason `no-chosen-folder`. Ignored for an AI account home.
     public let chosen: Bool
-    public init(kind: CloudBootFilesPlaceKind, identity: String, root: URL, chosen: Bool = false) {
+    public let projectID: String?
+    public let rootID: String?
+    public let optional: Bool
+    public init(kind: CloudBootFilesPlaceKind, identity: String, root: URL, chosen: Bool = false, projectID: String? = nil, rootID: String? = nil, optional: Bool = false) {
         self.kind = kind; self.identity = identity; self.root = root; self.chosen = chosen
+        self.projectID = projectID; self.rootID = rootID; self.optional = optional
     }
     public var sourceId: String { BackendCloudBootFiles.sourceId(kind: kind, identity: identity) }
 }
@@ -48,9 +52,51 @@ public actor BackendCloudBootFiles {
     var subjectHash: String?
     private var built: BackendCloudBrainFiles?
     private var opened: BackendCloudBrainFilesDatabase?
+    /// 15 Dec (SYNC-CPU.md): what earlier looks found out about each file (in boot.db); see `BackendCloudBootFilesLooks`.
+    private var looksMade: BackendCloudBootFilesLooks?
     private var keeperMade: BackendCloudVersionKeeper?
+    /// 13 Dec: this owner already set a damaged state folder aside once (`openStartingFreshIfDamaged`).
+    private var startedFresh = false
     /// Where older versions are kept 30 days (the one rule). Beside this identity's other Cloud folders by default.
     let versionsRoot: URL
+    public nonisolated let arrivalLocks: BackendArrivalB1FileAuthority.Locks
+    public nonisolated let arrivalExclusion = BackendArrivalB1FileAuthority.Exclusion()
+    private var arrivalFileAccess: BackendArrivalB1FileAuthority.OwnerAccess?
+    private var arrivalWriter = BackendCloudOrdinaryFileBinding()
+    private var arrivalJob: BackendCloudOrdinaryFileBinding?
+    private var arrivalJobPlaces: [String: BackendCloudBootFilesPlace]?
+    public func arrivalBindFiles(_ access: BackendArrivalB1FileAuthority.OwnerAccess) throws {
+        try installArrivalWriter(.init(access: access))
+    }
+    /// The G02 supplier hands over its real current registry/session/root bindings.
+    /// The compatible access-only overload remains available to old compositions.
+    public func arrivalBindFiles(_ access: BackendArrivalB1FileAuthority.OwnerAccess,
+        files: BackendArrivalB1FileAuthority, sources: [String: BackendArrivalB1FileAuthority.Binding]) throws {
+        let expected = places.values.map(\.root), registered = sources.values.flatMap(\.roots)
+        guard !expected.isEmpty, Set(expected.map { $0.standardizedFileURL }) == Set(registered.map { $0.standardizedFileURL }) else {
+            throw ArrivalReceiveFailure.unsafePath
+        }
+        let next = BackendCloudOrdinaryFileBinding(access: access, files: files, sources: sources)
+        try next.register(exclusion: arrivalExclusion)
+        try installArrivalWriter(next)
+    }
+    private func installArrivalWriter(_ next: BackendCloudOrdinaryFileBinding) throws {
+        try next.withCommit {}
+        arrivalWriter.fence.invalidate()
+        arrivalWriter = next; arrivalFileAccess = next.access
+    }
+    public func arrivalUnbindFiles(_ id: UUID) {
+        guard arrivalFileAccess?.id == id else { return }
+        arrivalWriter.fence.invalidate()
+        arrivalWriter = .init(); arrivalFileAccess = nil
+    }
+    private var arrivalObservers: [UUID: @Sendable () -> Void] = [:]
+    public func arrivalObserve(_ changed: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID(); arrivalObservers[id] = changed; return id
+    }
+    public func arrivalUnobserve(_ id: UUID) { arrivalObservers[id] = nil }
+    private func arrivalChanged() { for changed in arrivalObservers.values { changed() } }
+
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
     /// Paths seen absent once. A removal is recorded only when the file is still absent at the next look, so an
@@ -68,6 +114,18 @@ public actor BackendCloudBootFiles {
     func setCrashPointForTests(_ hook: (@Sendable (String) throws -> Void)?) { crashPointForTests = hook }
     public func setDeleteRuleGate(_ gate: @escaping @Sendable () async -> Bool) { deleteRuleOpen = gate }
     public func setDeleteRuleAnnounced(_ read: @escaping @Sendable (String) async -> Bool) { deleteRuleAnnounced = read }
+    /// 14 Dec (SYNC-UPLOADER.md, B): the sync core's answer for an arriving pack (`CloudSyncEngine.backlogWaits`): nil =
+    /// an ordinary arrival; true = it waited for its kind and a later one of this kind still waits; false = the last one.
+    /// Asked with nil at a look: whether anything of that backlog still waits. Unset (tests, other queues): nil.
+    var backlogWaits: (@Sendable (CloudSequence?) async -> Bool?)?
+    public func setBacklogWaits(_ read: @escaping @Sendable (CloudSequence?) async -> Bool?) { backlogWaits = read }
+    /// One log line per launch each: versions held from the backlog (B), and left-out records that arrived (M1).
+    var backlogSaid = false, leftOutSaid = false
+    /// Inside a pack's own apply (`applyPrepared`): its receipt is verified against this Mac's copy right after, so nothing here
+    /// may write that copy for a decision of its own; the next look makes it.
+    var inArrival = false
+    /// Held backlog versions whose decision failed, each named in the log once per launch (it is tried at every look).
+    var backlogFailed: Set<String> = []
     public func setMacName(_ read: @escaping @Sendable (String) async -> String?) { macName = read }
     func setDeleteWitness(_ slot: CloudDeleteWitnessSlot) { witness = slot }
     /// Places given to `setPlaces` and not used, with why (`no-chosen-folder`, `home-folder`). Their files wait.
@@ -94,10 +152,11 @@ public actor BackendCloudBootFiles {
 
     /// `now`: the sync core's service clock (`outbox.serviceTime()`), falling back to this Mac's clock.
     public init(deviceId: String, stateRoot: URL, versionsRoot: URL? = nil,
-                now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) throws {
+                now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+                arrivalLocks: BackendArrivalB1FileAuthority.Locks = .init()) throws {
         guard UUID(uuidString: deviceId) != nil, stateRoot.isFileURL else { throw CloudFailure.invalidRequest }
         inventoryRows = [CloudBootFilesFormat.inventoryRow]
-        self.deviceId = deviceId.lowercased(); self.stateRoot = stateRoot; self.now = now
+        self.deviceId = deviceId.lowercased(); self.stateRoot = stateRoot; self.now = now; self.arrivalLocks = arrivalLocks
         self.versionsRoot = versionsRoot ?? BackendCloudVersionKeeper.root(besideStateRoot: stateRoot)
     }
 
@@ -107,6 +166,43 @@ public actor BackendCloudBootFiles {
         let made = BackendCloudVersionKeeper(root: versionsRoot)
         keeperMade = made
         return made
+    }
+
+    var settingsManaged = false
+    /// Production gives settings to the existing sealed graph; old I09 records remain readable but cannot race its writer.
+    public func setSettingsManaged(_ managed: Bool) { settingsManaged = managed }
+    private var projectResolver: (@Sendable (String, String) async throws -> BackendCloudBootFilesPlace?)?
+    public func setProjectResolver(_ resolve: @escaping @Sendable (String, String) async throws -> BackendCloudBootFilesPlace?) {
+        projectResolver = resolve
+    }
+    private var homeResolver: (@Sendable (CloudBootFilesPlaceKind, String) async throws -> BackendCloudBootFilesPlace?)?
+    public func setHomeResolver(_ resolve: @escaping @Sendable (CloudBootFilesPlaceKind, String) async throws -> BackendCloudBootFilesPlace?) {
+        homeResolver = resolve
+    }
+    /// A provider home first seen in Cloud is admitted by the local profile owner before I09's normal apply.
+    func resolveHomes(_ operations: [CloudOperation]) async throws {
+        guard homeResolver != nil || projectResolver != nil else { return }
+        var next = Array(places.values), seen = Set<String>(), changed = false
+        for operation in operations where !CloudFileDeleteRecords.isAbout(operation) {
+            let item = try Self.describe(operation)
+            _ = try await core().check(operation)
+            guard seen.insert(item.sourceId).inserted else { continue }
+            if let current = places[item.sourceId], rootAvailable(current) { continue }
+            let resolved: BackendCloudBootFilesPlace?
+            if item.kind == .project {
+                guard let projectResolver, let project = item.operation.projectId, let root = item.operation.rootId,
+                    UUID(uuidString: root) != nil, BackendCloudBrainFilesNames.untoken(item.token) == root else { continue }
+                resolved = try await projectResolver(project, root)
+            } else {
+                guard let homeResolver, let identity = BackendCloudBrainFilesNames.untoken(item.token) else { continue }
+                resolved = try await homeResolver(item.kind, identity)
+            }
+            guard let place = resolved, place.sourceId == item.sourceId else { continue }
+            if let index = next.firstIndex(where: { $0.sourceId == place.sourceId }) {
+                if next[index] != place { next[index] = place; changed = true }
+            } else { next.append(place); changed = true }
+        }
+        if changed { try await setPlaces(next) }
     }
 
     // MARK: Identity of a place (what the key is made of)
@@ -133,11 +229,90 @@ public actor BackendCloudBootFiles {
     // MARK: One job at a time
 
     func enter() async {
-        guard busy else { busy = true; return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in waiters.append(continuation) }
+        if busy {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in waiters.append(continuation) }
+        } else { busy = true }
+        arrivalJob = arrivalWriter
+        arrivalJobPlaces = places
+        await arrivalExclusion.enterOrdinary()
     }
     func leave() {
+        arrivalJob = nil; arrivalJobPlaces = nil
+        arrivalExclusion.left()
         if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
+    }
+
+    /// Compound edits share the same owner job as normal refresh/apply/storeWrite paths.
+    public func withArrivalFileEdit<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        await enter(); defer { leave() }
+        return try await operation()
+    }
+
+    public func withArrivalFileEdit<T: Sendable>(_ operation: @Sendable (isolated BackendCloudBootFiles) async throws -> T) async throws -> T {
+        await enter(); defer { leave() }
+        return try await operation(self)
+    }
+
+    func withOrdinaryFileCommit<T>(place: BackendCloudBootFilesPlace, operation: () throws -> T) throws -> T {
+        let binding = arrivalJob ?? arrivalWriter
+        let source = try binding.files.map { _ in try binding.source(for: place.root) }
+        let registered = source.flatMap { binding.sources[$0] }
+        // Writer class: a G02 arrival reservation on this root excludes it; owners never exclude each other.
+        let reservation = try arrivalLocks.reserve([place.root], arrival: false)
+        return try withExtendedLifetime(reservation) {
+            try binding.withCommit {
+                guard places[place.sourceId] == place else { throw CloudFailure.versionChanged }
+                if let expected = arrivalJobPlaces, expected != places { throw CloudFailure.versionChanged }
+                try registered?.check()
+                return try operation()
+            }
+        }
+    }
+
+    public func arrivalRestore(entry: ArrivalEntry, original: ArrivalPinnedRangeStage.Original,
+        destination: URL, stage: ArrivalPinnedRangeStage,
+        lifetime: CloudArrivalWriteLifetime) async throws -> ArrivalPlacementReceipt {
+        let binding = arrivalWriter
+        guard let access = binding.access, let files = binding.files,
+            access.account === lifetime, access.kinds.contains(entry.kind) else { throw ArrivalFailure.unavailable }
+        try binding.withCommit {}
+        _ = try binding.source(for: destination)
+        let receipt = try await BackendArrivalOrdinaryFileRestore.restore(entry: entry, original: original,
+            destination: destination, files: files, stage: stage, lifetime: lifetime)
+        try binding.withCommit {
+            guard receipt.recordId == entry.recordId, receipt.versionId == entry.versionId,
+                receipt.rawSha256 == entry.rawSha256, receipt.normalizedSha256 == entry.normalizedSha256 else {
+                throw ArrivalReceiveFailure.ownerVerification
+            }
+            arrivalChanged()
+        }
+        return receipt
+    }
+
+    private func ordinaryWrite(place: BackendCloudBootFilesPlace, relative: String, mirror: Bool,
+        bytes: Data, expecting: String?, expectedMark: CloudDeleteMark?) throws {
+        try withOrdinaryFileCommit(place: place) {
+            let key = place.sourceId + "\n" + relative
+            guard try deleteState().mark(at: key) == expectedMark else { throw CloudFailure.versionChanged }
+            let root = mirror ? copy(place.sourceId) : place.root
+            if !mirror, let expecting {
+                guard case .file(let old) = BackendCloudBootFilesDisk.read(root: root, relative: relative),
+                    BackendCloudBrainMemoryHash.bytes(old) == expecting else { throw CloudFailure.versionChanged }
+                try keep(old, hash: expecting, sourceId: place.sourceId, relative: relative, device: deviceId,
+                    at: Self.modifiedTime(root: root, relative: relative) ?? now())
+            }
+            if (arrivalJob ?? arrivalWriter).files != nil {
+                try BackendCloudOrdinaryFileDisk.write(root: root, relative: relative, bytes: bytes,
+                    expecting: expecting, modified: nil, mode: BackendCloudBootFilesDisk.isScript(bytes) ? 0o755 : 0o644)
+            } else if let expecting {
+                try BackendCloudBootFilesDisk.replace(root: root, relative: relative, bytes: bytes, expecting: expecting)
+            } else { try BackendCloudBootFilesDisk.create(root: root, relative: relative, bytes: bytes) }
+        }
+    }
+
+    public func arrivalFileCustody() throws -> BackendArrivalB1FileAuthority.Custody {
+        try BackendArrivalB1FileAuthority.Custody(keeper: keeper(), database: state(), marks: deleteState(),
+            kind: BackendCloudVersionKeeper.instructionFiles, device: deviceId, now: now, locks: arrivalLocks, routeKind: Self.binKind)
     }
 
     // MARK: State
@@ -157,6 +332,10 @@ public actor BackendCloudBootFiles {
             PRIMARY KEY(source_id, path, version));
         CREATE TABLE IF NOT EXISTS boot_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS boot_replaced(seq INTEGER PRIMARY KEY, hash TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS boot_backlog(source_id TEXT NOT NULL, path TEXT NOT NULL, version TEXT NOT NULL, parents TEXT NOT NULL,
+            created_at INTEGER NOT NULL, hash TEXT NOT NULL, origin_device TEXT NOT NULL, origin TEXT NOT NULL, held_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(source_id, path));
+        CREATE TABLE IF NOT EXISTS boot_left_out_receipts(id TEXT PRIMARY KEY, body BLOB NOT NULL, inner BLOB);
         CREATE INDEX IF NOT EXISTS boot_replaced_hash ON boot_replaced(hash);
         """
 
@@ -171,6 +350,54 @@ public actor BackendCloudBootFiles {
         try db.exec("CREATE TABLE IF NOT EXISTS boot_seen(place TEXT PRIMARY KEY, at INTEGER NOT NULL);")
         opened = db
         return db
+    }
+
+    /// nil when the table cannot be made: every file is then read and checked at every look, as before. Said in the log.
+    func looks() -> BackendCloudBootFilesLooks? {
+        if let looksMade { return looksMade }
+        do { looksMade = try BackendCloudBootFilesLooks(database: state()) }
+        catch {
+            if !looksFailed { CloudSyncDiagnostics.shared.info("ai files: earlier looks could not be read (" + CloudSyncDiagnostics.kind(error) + "); every file is read at every look") }
+            looksFailed = true
+        }
+        return looksMade
+    }
+    private var looksFailed = false
+    /// One folder as it is now: only new and changed files are read and checked for passwords.
+    func look(_ root: URL, _ kind: CloudBootFilesPlaceKind, skipSetup: Bool = false) -> BackendCloudBootFilesDisk.Walk {
+        BackendCloudBootFilesDisk.walk(root: root, kind: kind, skipSetup: skipSetup, looks: looks())
+    }
+    /// Tests: how long a file must have stood still before a look remembers it.
+    func setLookSettling(_ nanoseconds: Int64) { looks()?.settleNanoseconds = nanoseconds }
+    /// How many files were settled one by one since the start (tests: an unchanged folder settles none).
+    private(set) var settledFiles = 0
+
+    /// 13 Dec (MacBook): both databases are opened before this owner joins the sync core. One that is damaged
+    /// (`CloudStateDamaged`, most often cut short when the Mac went off while it was written) sets the whole state
+    /// folder aside, beside itself and never deleted, and this owner starts fresh. Only the owner starts fresh: the
+    /// sync core keeps its place in the Cloud's feed, so nothing from before the damage is read again. This Mac's files
+    /// go up as first copies; on the other Macs a first copy never replaces the account's version (rule J) and is kept
+    /// there as the other version. No delete is sent (nothing was agreed yet). Once per owner; a second damaged open
+    /// is thrown as it is.
+    func openStartingFreshIfDamaged() async throws {
+        // The engine opens its own database lazily: its store id is read here so a damaged one is found now too.
+        do { _ = try state(); _ = try await core().storeId() }
+        catch let damaged as CloudStateDamaged {
+            guard !startedFresh else { throw damaged }
+            startedFresh = true
+            opened?.close(); opened = nil; built = nil; deleteStateMade = nil; looksMade = nil
+            let aside: URL
+            do { aside = try BackendCloudStateAside.setAside(stateRoot, keeping: places.values.map(\.root)) }
+            catch {
+                // Not moved (already once this run, or a folder of his would move with it): the damaged file stays named.
+                CloudSyncDiagnostics.shared.info("AI instruction files: " + damaged.description + "; its folder was not set aside ("
+                    + CloudSyncDiagnostics.kind(error) + ")")
+                throw damaged
+            }
+            CloudSyncDiagnostics.shared.setAside("AI instruction files: " + damaged.description + "; its folder was set aside as "
+                + aside.lastPathComponent + " (nothing deleted) and starts fresh")
+            _ = try state(); _ = try await core().storeId()
+        }
     }
 
     var copyRoot: URL { stateRoot.appendingPathComponent("copy", isDirectory: true) }
@@ -200,11 +427,11 @@ public actor BackendCloudBootFiles {
     }
 
     static func source(_ place: BackendCloudBootFilesPlace, copy: URL) -> BackendCloudBrainFilesSource {
-        let project: String? = place.kind == .project ? place.identity : nil
+        let project: String? = place.kind == .project ? place.projectID ?? place.identity : nil
         return BackendCloudBrainFilesSource(
             sourceId: place.sourceId, root: copy, include: CloudBootFilesRules.patterns(place.kind), exclude: BackendCloudBrainFilesNames.locks,
             projection: .custom({ incoming in .write(copy.appendingPathComponent(incoming.relative), incoming.bytes) }),
-            project: { _ in project.map { (projectId: $0, rootId: CloudBootFilesFormat.projectRoot) } },
+            project: { _ in project.map { (projectId: $0, rootId: place.rootID ?? CloudBootFilesFormat.projectRoot) } },
             // The one rule: a version's time is when the person's file was changed, not when this Mac recorded it.
             modifiedAt: { [root = place.root] relative in BackendCloudBootFiles.modifiedTime(root: root, relative: relative) })
     }
@@ -260,6 +487,7 @@ public actor BackendCloudBootFiles {
     public func setPlaces(_ next: [BackendCloudBootFilesPlace], accountHomes: [URL] = []) async throws {
         try await setPlacesHeld(next, accountHomes: accountHomes)
         await coverageChanged()
+        arrivalChanged()
     }
     private func setPlacesHeld(_ next: [BackendCloudBootFilesPlace], accountHomes: [URL]) async throws {
         await enter()
@@ -287,6 +515,7 @@ public actor BackendCloudBootFiles {
         }
         let rebuild = built == nil || Set(ids) != Set(order)
         places = byId
+        arrivalJobPlaces = byId
         order = ids
         refusedPlaces = refused
         // What already waits says why: no folder on this Mac, or a folder that is refused.
@@ -316,6 +545,7 @@ public actor BackendCloudBootFiles {
     /// Cloud page opens. Reads only the listed files; writes only what `CloudBootFilesRules.step` allows.
     public func refresh() async throws {
         try await refreshHeld()
+        arrivalChanged()
         await coverageChanged()
     }
     func refreshHeld() async throws {
@@ -343,6 +573,13 @@ public actor BackendCloudBootFiles {
             guard let place = places[id] else { continue }
             try await settlePlace(place, engine: engine)
         }
+        // 14 Dec (SYNC-UPLOADER.md, B): versions held from the kind-waiting backlog are decided once nothing of it waits.
+        // A waiting pack that can never be applied (gone from the service, a checksum fault) would hold them for ever:
+        // a file whose newest held version is a day old is decided anyway (at most one more write if a newer one comes).
+        if try state().first("SELECT 1 FROM boot_backlog LIMIT 1") != nil {
+            let done = await backlogWaits?(nil) == false
+            try await decideBacklog(engine, heldBefore: done ? nil : now() - 86_400_000)
+        }
         // Versions "kept beside" before this build, and any an earlier pass could not settle, follow the one rule.
         try await resolveKeptBeside(engine)
         try sweepDaily()
@@ -352,7 +589,9 @@ public actor BackendCloudBootFiles {
         // One setup for every AI (19 Nov): what arrived and what changed here is made the same for every AI first, so
         // the made files travel in this same look. Set by the composition (`BackendAISetupKeeper`); nil in tests.
         if place.kind == .project, let keeper = setupKeeper { keeper(place.root) }
-        let walk = BackendCloudBootFilesDisk.walk(root: place.root, kind: place.kind)
+        // Taken before the walk: a file was certainly still there then.
+        let seenAt = now()
+        let walk = look(place.root, place.kind, skipSetup: settingsManaged)
         // A missing/unreadable/empty project or AI home is never evidence of a deletion.
         guard rootAvailable(place) else {
             missing = missing.filter { !$0.key.hasPrefix(place.sourceId + "\n") }
@@ -363,10 +602,9 @@ public actor BackendCloudBootFiles {
         // "Only on this Mac" clean-up, no look for missing paths). The unreadable item stays a "could not be read" gap.
         guard walk.reliable else {
             missing = missing.filter { !$0.key.hasPrefix(place.sourceId + "\n") }
-            for entry in walk.files {
-                try state().run("INSERT OR REPLACE INTO boot_seen(place,at) VALUES (?,?)", [.text(place.sourceId + "\n" + entry.relative), .int(now())])
-                _ = try await settle(place, entry.relative, engine: engine)
-            }
+            let quiet = try quietFiles(place, walk, copied: look(copy(place.sourceId), place.kind))
+            try rememberSeen(place, walk.files, at: seenAt)
+            for entry in walk.files where !quiet.contains(entry.relative) { _ = try await settle(place, entry.relative, engine: engine) }
             while try await engine.reconcile(sourceId: place.sourceId, limit: 4096).remaining {}
             try await recordJournal(engine)
             return
@@ -382,20 +620,73 @@ public actor BackendCloudBootFiles {
                 try CloudFileDeleteRecords.rememberCleared(mark.place, in: state())
             }
         }
-        var seen: Set<String> = []
-        for entry in walk.files {
-            seen.insert(entry.relative)
-            try state().run("INSERT OR REPLACE INTO boot_seen(place,at) VALUES (?,?)", [.text(place.sourceId + "\n" + entry.relative), .int(now())])
-            _ = try await settle(place, entry.relative, engine: engine)
-        }
+        // 15 Dec (SYNC-CPU.md): a file that is in step has nothing to settle, and the times of all files seen are written
+        // together (one by one, each was its own write to the disk: 26,860 per look, 23 GB in 5 hours on the MacBook).
+        let copied = look(copy(place.sourceId), place.kind)
+        let quiet = try quietFiles(place, walk, copied: copied)
+        try rememberSeen(place, walk.files, at: seenAt)
+        for entry in walk.files where !quiet.contains(entry.relative) { _ = try await settle(place, entry.relative, engine: engine) }
         // Paths this Mac knows that the walk did not return: removed here, or arrived and not written yet.
         // A path that is still there but no longer a boot file (a link, too large, not text) is left alone.
-        for relative in try known(place) where !seen.contains(relative) && !walk.present.contains(relative) {
+        for relative in try known(place, copied: copied) where !present.contains(relative) && !walk.present.contains(relative) {
             _ = try await settle(place, relative, engine: engine)
         }
         // The engine journals whatever changed in the copy (also what an interrupted earlier pass left).
         while try await engine.reconcile(sourceId: place.sourceId, limit: 4096).remaining {}
         try await recordJournal(engine)
+    }
+
+    /// The files with nothing to do: the folder, this Mac's copy and what both last agreed on are the same bytes, and nothing
+    /// is marked, listed or remembered for the path. For these `settle` would read both files again and answer `.nothing`.
+    private func quietFiles(_ place: BackendCloudBootFilesPlace, _ walk: BackendCloudBootFilesDisk.Walk,
+                            copied: BackendCloudBootFilesDisk.Walk) throws -> Set<String> {
+        let db = try state(), id = place.sourceId, prefix = id + "\n"
+        guard rootAvailable(place) else { return [] }
+        var base: [String: String] = [:]
+        for row in try db.rows("SELECT path,hash FROM boot_base WHERE source_id=?", [.text(id)]) { base[row.text(0)] = row.text(1) }
+        var held: [String: String] = [:]
+        for entry in copied.files { held[entry.relative] = entry.hash }
+        var noted = Set(try db.rows("SELECT path FROM boot_items WHERE source_id=?", [.text(id)]).map { $0.text(0) })
+        for mark in try deleteState().marks() where mark.place.hasPrefix(prefix) { noted.insert(String(mark.place.dropFirst(prefix.count))) }
+        for key in try CloudFileDeleteRecords.cleared(in: db) where key.hasPrefix(prefix) { noted.insert(String(key.dropFirst(prefix.count))) }
+        var quiet: Set<String> = []
+        for entry in walk.files where base[entry.relative] == entry.hash && held[entry.relative] == entry.hash && !noted.contains(entry.relative) {
+            quiet.insert(entry.relative)
+            if !missing.isEmpty { missing.removeValue(forKey: prefix + entry.relative) }
+        }
+        return quiet
+    }
+    /// When each file was last seen in its folder (the delete rule's witness asks), one write for the whole look.
+    private func rememberSeen(_ place: BackendCloudBootFilesPlace, _ files: [BackendCloudBootFilesDisk.Walk.Entry], at: Int64) throws {
+        guard !files.isEmpty else { return }
+        let db = try state()
+        try db.transaction {
+            for entry in files {
+                try db.run("INSERT INTO boot_seen(place,at) VALUES (?,?) ON CONFLICT(place) DO UPDATE SET at=excluded.at",
+                           [.text(place.sourceId + "\n" + entry.relative), .int(at)])
+            }
+        }
+    }
+    /// 15 Dec (SYNC-CPU.md): the second look at folders where a look just saw a file absent (`missing`: a removal needs two
+    /// looks three seconds apart); nothing when no file is missing. Before, every folder was looked at a second time.
+    public func lookAgainAtMissing() async throws {
+        guard !missing.isEmpty else { return }
+        let newest = missing.values.max() ?? 0
+        let wait = min(CloudFolderFormat.quiet, max(0, newest + CloudFolderFormat.quiet - now())) + 50
+        try await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000)
+        try await lookAgainHeld()
+        arrivalChanged()
+        await coverageChanged()
+    }
+    private func lookAgainHeld() async throws {
+        await enter()
+        defer { leave() }
+        let engine = try core()
+        // The folder that misses a file is walked again whole, so an unreadable or unmounted folder is still no removal.
+        let folders = Set(missing.keys.map { String($0.prefix { $0 != "\n" }) })
+        for id in order where folders.contains(id) {
+            if let place = places[id] { try await settlePlace(place, engine: engine) }
+        }
     }
 
     /// Which bytes each of this Mac's own versions had: the engine's journal, each entry read once. Lane F needs
@@ -415,10 +706,10 @@ public actor BackendCloudBootFiles {
         }
     }
 
-    func settlePaths(_ place: BackendCloudBootFilesPlace, _ paths: [String], engine: BackendCloudBrainFiles) async throws {
+    func settlePaths(_ place: BackendCloudBootFilesPlace, _ paths: [String], engine: BackendCloudBrainFiles, decidingBacklog: Bool = false) async throws {
         var changed = false
         for relative in paths {
-            if try await settle(place, relative, engine: engine) { changed = true }
+            if try await settle(place, relative, engine: engine, decidingBacklog: decidingBacklog) { changed = true }
         }
         if changed {
             while try await engine.reconcile(sourceId: place.sourceId, paths: paths, limit: 4096).remaining {}
@@ -427,32 +718,41 @@ public actor BackendCloudBootFiles {
     }
 
     /// Every path this Mac holds for a place: what both sides agreed on, and what sits in the copy.
-    func known(_ place: BackendCloudBootFilesPlace) throws -> [String] {
+    func known(_ place: BackendCloudBootFilesPlace, copied: BackendCloudBootFilesDisk.Walk) throws -> [String] {
         var paths = try Set(state().rows("SELECT path FROM boot_base WHERE source_id=?", [.text(place.sourceId)]).map { $0.text(0) })
-        for entry in BackendCloudBootFilesDisk.walk(root: copy(place.sourceId), kind: place.kind).files { paths.insert(entry.relative) }
+        for entry in copied.files { paths.insert(entry.relative) }
         return paths.sorted()
     }
 
+    /// A version of this file waits in the kind-waiting backlog (`holdBacklog`).
+    func backlogHolds(_ sourceId: String, _ relative: String) throws -> Bool {
+        try state().first("SELECT 1 FROM boot_backlog WHERE source_id=? AND path=? LIMIT 1", [.text(sourceId), .text(relative)]) != nil
+    }
     /// The fingerprint the folder and the copy last agreed on for this path.
     func agreed(_ sourceId: String, _ relative: String) throws -> String? {
         try state().first("SELECT hash FROM boot_base WHERE source_id=? AND path=?", [.text(sourceId), .text(relative)])?.string(0)
     }
     func setBase(_ sourceId: String, _ relative: String, _ hash: String?) throws {
-        let db = try state()
-        if let hash {
-            try db.run("INSERT OR REPLACE INTO boot_seen(place,at) VALUES (?,?)", [.text(sourceId + "\n" + relative), .int(now())])
-            try db.run("INSERT INTO boot_base(source_id,path,hash) VALUES (?,?,?) ON CONFLICT(source_id,path) DO UPDATE SET hash=excluded.hash",
-                       [.text(sourceId), .text(relative), .text(hash)])
-        } else {
-            try db.run("DELETE FROM boot_base WHERE source_id=? AND path=?", [.text(sourceId), .text(relative)])
+        try (arrivalJob ?? arrivalWriter).withCommit {
+            let db = try state()
+            if let hash {
+                try db.run("INSERT OR REPLACE INTO boot_seen(place,at) VALUES (?,?)", [.text(sourceId + "\n" + relative), .int(now())])
+                try db.run("INSERT INTO boot_base(source_id,path,hash) VALUES (?,?,?) ON CONFLICT(source_id,path) DO UPDATE SET hash=excluded.hash",
+                           [.text(sourceId), .text(relative), .text(hash)])
+            } else {
+                try db.run("DELETE FROM boot_base WHERE source_id=? AND path=?", [.text(sourceId), .text(relative)])
+            }
         }
     }
 
     /// One path, both directions. True when this Mac's copy changed (the engine is then told).
-    func settle(_ place: BackendCloudBootFilesPlace, _ relative: String, engine: BackendCloudBrainFiles) async throws -> Bool {
+    func settle(_ place: BackendCloudBootFilesPlace, _ relative: String, engine: BackendCloudBrainFiles, decidingBacklog: Bool = false) async throws -> Bool {
         // The rules are asked again for every path, whoever supplied it.
         guard CloudBootFilesRules.refusal(kind: place.kind, relative: relative) == nil else { return false }
+        if settingsManaged, CloudBootFilesRules.settingsFile(kind: place.kind, relative: relative) { return false }
+        settledFiles += 1
         let id = place.sourceId, mirror = copy(id), key = id + "\n" + relative
+        var expectedMark = try deleteState().mark(at: key)
         guard rootAvailable(place) else { missing.removeValue(forKey: key); return false }
         let copyBytes: Data?
         switch BackendCloudBootFilesDisk.read(root: mirror, relative: relative) {
@@ -467,7 +767,7 @@ public actor BackendCloudBootFiles {
         case .absent: localBytes = nil
         case .file(let bytes):
             // Not text: not a boot file. Neither captured nor read as removed.
-            guard CloudBootFilesRules.isText(bytes) else { return false }
+            guard CloudBootFilesRules.acceptsContent(kind: place.kind, relative: relative, bytes: bytes) else { return false }
             // A setup file holding a password or key: stays on this Mac (counted by the walk), never captured.
             guard !BackendCloudBootFilesDisk.setupHoldsSecret(kind: place.kind, relative: relative, bytes: bytes) else { return false }
             localBytes = bytes
@@ -502,44 +802,60 @@ public actor BackendCloudBootFiles {
                         guard try ensureBootSafety(place) else { return false }
                         try keep(localBytes, hash: localHash, sourceId: id, relative: relative, device: deviceId, at: now())
                         try crashPointForTests?("j7:beforeWrite")
-                        try BackendCloudBootFilesDisk.replace(root: place.root, relative: relative, bytes: copyBytes, expecting: localHash)
+                        try ordinaryWrite(place: place, relative: relative, mirror: false, bytes: copyBytes, expecting: localHash, expectedMark: expectedMark)
                     }
                     try setBase(id, relative, copyHash)
                     try deleteState().clearMark(at: key)
                     return false
                 }
                 try keep(copyBytes, hash: copyHash, sourceId: id, relative: relative, device: deviceId, at: now())
-                try BackendCloudBootFilesDisk.replace(root: mirror, relative: relative, bytes: localBytes, expecting: copyHash)
+                try ordinaryWrite(place: place, relative: relative, mirror: true, bytes: localBytes, expecting: copyHash, expectedMark: expectedMark)
                 try setBase(id, relative, localHash)
                 try deleteState().clearMark(at: key)
                 return true
             }
             // A file at a marked place with nothing in the Cloud to compare: his new file, recorded by the steps below.
-            try deleteState().clearMark(at: key)
+            try withOrdinaryFileCommit(place: place) {
+                guard try deleteState().mark(at: key) == expectedMark else { throw CloudFailure.versionChanged }
+                try deleteState().clearMark(at: key)
+            }
+            expectedMark = nil
         }
         // The one rule: both changed (the copy holds an arrived version, the folder an edit not recorded yet). The
-        // newer one is used; which is decided from the two versions' times.
+        // newer one is used; which is decided from the two versions' times. 15 Dec (SYNC-WRITES.md, part 12): the times are
+        // read for a next version over his unchanged file too (below).
         var newest: CloudBootFilesNewest?, arrived: BackendCloudBrainFiles.VersionInfo?, localAt: Int64 = 0
-        if localBytes != nil, let localHash, let copyHash, copyHash != base, localHash != base, localHash != copyHash,
+        if localBytes != nil, let localHash, let copyHash, copyHash != base, localHash != copyHash,
            let info = try await engine.currentVersion(sourceId: id, relative: relative), info.rawHash == copyHash {
             let agreedAt = try await engine.latestTime(sourceId: id, relative: relative, versions: info.parents)
             let clock = now()
             let modified = Self.modifiedTime(root: place.root, relative: relative) ?? clock
             // The time this edit's version will carry when recorded (the same bounds the engine applies).
             localAt = CloudBootFilesRules.clamp(modified, agreedAt: agreedAt, now: clock)
-            // Rule J: a file this Mac never agreed on with the Cloud is its first saved copy.
-            newest = CloudBootFilesRules.newest(local: .init(at: localAt, device: deviceId, firstCopy: base == nil),
-                                                arrived: .init(at: info.createdAt, device: info.originDevice, firstCopy: info.parents.isEmpty),
-                                                now: clock)
+            // 14 Dec: AI instruction files go newest wins; rule J (a first saved copy loses) does not apply to them.
+            newest = CloudBootFilesRules.newestInstructionFile(local: .init(at: localAt, device: deviceId),
+                                                               arrived: .init(at: info.createdAt, device: info.originDevice), now: clock)
             arrived = info
         }
+        // A new file here carries the version's own time too, so a later version is never taken for an older one.
+        if arrived == nil, localBytes == nil, let copyHash, copyHash != base,
+           let info = try await engine.currentVersion(sourceId: id, relative: relative), info.rawHash == copyHash { arrived = info }
         var runs: [String] = [], accepted = false
         if let copyBytes, let copyHash, copyHash != base, localHash == base || newest == .arrived {
             runs = CloudBootFilesRules.runReasons(relative: relative, bytes: copyBytes)
             if !runs.isEmpty { accepted = try isAccepted(id, relative, copyHash) }
         }
-        let step: CloudBootFilesStep = localHash == nil && base != nil && copyHash != nil ? .captureRemoval
+        var step: CloudBootFilesStep = localHash == nil && base != nil && copyHash != nil ? .captureRemoval
             : CloudBootFilesRules.step(local: localHash, copy: copyHash, base: base, runs: !runs.isEmpty, accepted: accepted, newest: newest)
+        // Replay can contain alternating versions. Keep the newer local instruction file and retain
+        // the older arrival for 30 days. Equal timestamps still follow the normal apply rules.
+        if step == .write || step == .needsAccept, localHash == base, let arrived, localAt > arrived.createdAt {
+            // Not inside a pack's apply: recording his file writes this Mac's copy, which that pack's receipt is checked against.
+            if inArrival { return false }
+            step = .useLocal
+        }
+        // While versions of this file wait in the backlog, nothing that arrived is written: the newest is decided once.
+        if !decidingBacklog, [.write, .needsAccept, .useArrived, .useLocal, .keepBoth].contains(step), try backlogHolds(id, relative) { return false }
         if step != .captureRemoval { missing.removeValue(forKey: key) }
         switch step {
         case .nothing:
@@ -548,8 +864,8 @@ public actor BackendCloudBootFiles {
             return false
         case .captureLocal:
             guard let localBytes, let localHash else { return false }
-            if let copyHash { try BackendCloudBootFilesDisk.replace(root: mirror, relative: relative, bytes: localBytes, expecting: copyHash) }
-            else { try BackendCloudBootFilesDisk.create(root: mirror, relative: relative, bytes: localBytes) }
+            if let copyHash { try ordinaryWrite(place: place, relative: relative, mirror: true, bytes: localBytes, expecting: copyHash, expectedMark: expectedMark) }
+            else { try ordinaryWrite(place: place, relative: relative, mirror: true, bytes: localBytes, expecting: nil, expectedMark: expectedMark) }
             try setBase(id, relative, localHash)
             try inStep(place, relative, hash: localHash)
             return true
@@ -578,14 +894,17 @@ public actor BackendCloudBootFiles {
             // Recorded BESIDE the arrived version (same parents), not on top of it: the other Mac then sees two versions
             // made apart, uses this newer one by the same rule, keeps its own and gets the one line.
             await engine.setNextParents(sourceId: id, relative: relative, parents: arrived.parents)
-            try BackendCloudBootFilesDisk.replace(root: mirror, relative: relative, bytes: localBytes, expecting: copyHash)
+            try ordinaryWrite(place: place, relative: relative, mirror: true, bytes: localBytes, expecting: copyHash, expectedMark: expectedMark)
             try setBase(id, relative, localHash)
             try inStep(place, relative, hash: localHash)
             return true
         case .write, .needsAccept, .keepBoth, .useArrived:
             guard let copyBytes, let copyHash else { return false }
-            try arrive(place, relative, step: step, bytes: copyBytes, hash: copyHash, local: localHash, runs: runs, localAt: localAt,
-                       arrivedAt: arrived?.createdAt)
+            try withOrdinaryFileCommit(place: place) {
+                guard try deleteState().mark(at: key) == expectedMark else { throw CloudFailure.versionChanged }
+                try arrive(place, relative, step: step, bytes: copyBytes, hash: copyHash, local: localHash, runs: runs, localAt: localAt,
+                    arrivedAt: arrived?.createdAt)
+            }
             return false
         }
     }
@@ -682,7 +1001,14 @@ public actor BackendCloudBootFiles {
         var out: [CloudCoverage] = []
         for id in order {
             guard let place = places[id] else { continue }
-            let walk = BackendCloudBootFilesDisk.walk(root: place.root, kind: place.kind)
+            var walk = look(place.root, place.kind, skipSetup: settingsManaged)
+            var info = stat()
+            if place.optional, lstat(place.root.path, &info) != 0, errno == ENOENT,
+                CloudProjectFoldersRules.realFolder(place.root.deletingLastPathComponent()),
+                FileManager.default.isReadableFile(atPath: place.root.deletingLastPathComponent().path),
+                look(copy(id), place.kind).files.isEmpty {
+                walk = .init()
+            }
             let gaps = try Self.gapLines(walk) + waitLines(id)
             out.append(CloudCoverage(sourceId: Self.coverageId(id), inventoryRow: CloudBootFilesFormat.inventoryRow, complete: gaps.isEmpty,
                                      items: walk.files.count, bytes: walk.bytes, blockedReasons: gaps, exclusions: Self.exclusionLines(walk)))
@@ -729,5 +1055,35 @@ private actor BackendCloudBootFilesPages {
         index += 1
         if index >= count { resource = nil }
         return CloudDomainSnapshot(cut: cut, operations: [operation], files: [], coverage: [])
+    }
+}
+
+// W8 reaches the retained kind's real writer, keeper and mark connection.
+extension BackendCloudBootFiles: BackendArrivalW8DeleteWriter, BackendArrivalW8DeleteRouting {
+    public func arrivalW8Item(_ entry: ArrivalEntry) async throws -> CloudDeleteItem? {
+        let binding = arrivalWriter
+        guard let access = binding.access else { throw ArrivalFailure.unavailable }
+        guard access.kinds.contains(entry.kind) else { return nil }
+        return try arrivalExclusion.withExclusive {
+            try binding.withCommit { try arrivalFileCustody().item(entry, kind: Self.binKind) }
+        }
+    }
+    public func arrivalW8Mark(_ entry: ArrivalEntry, lease: BackendArrivalW8Delete.Lease) async throws -> CloudDeleteMark? {
+        await enter(); defer { leave() }
+        guard let binding = arrivalJob, let access = binding.access else { throw ArrivalFailure.unavailable }
+        try binding.withCommit {}
+        return try BackendArrivalB1FileAuthority.withKeeperMutation(lease: lease, access: access) {
+            try access.check()
+            return try arrivalFileCustody().mark(entry)
+        }
+    }
+    public func arrivalW8Perform(_ action: BackendArrivalW8Delete.OwnerAction, lease: BackendArrivalW8Delete.Lease) async throws -> BackendArrivalW8Delete.OwnerAnswer {
+        await enter(); defer { leave() }
+        guard let binding = arrivalJob, let access = binding.access else { throw ArrivalFailure.unavailable }
+        try binding.withCommit {}
+        guard lease.account === access.account else { throw ArrivalFailure.identityMismatch }
+        let answer = try arrivalFileCustody().perform(action, lease: lease, access: access)
+        arrivalChanged()
+        return answer
     }
 }

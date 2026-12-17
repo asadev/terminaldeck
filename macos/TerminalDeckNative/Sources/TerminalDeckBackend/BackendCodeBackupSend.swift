@@ -32,12 +32,15 @@ public struct BackendCodeBackupGitWriter: BackendCodeBackupGitRunning {
             return BackendGitOutcome(ok: false, stdout: "", stderr: "git is not installed", missing: true, exitCode: 127, timedOut: false)
         }
         var environment = BackendSessionEnvironment.stripInherited(inherited)
+        if extra["TD_ARRIVAL_GIT_ISOLATED"] == "1" {
+            for key in Array(environment.keys) where key.hasPrefix("GIT_") { environment[key] = nil }
+        }
         for name in BackendGitRunner.repositoryVariables { environment[name] = nil }
         for key in environment.keys where key.hasPrefix("GIT_CONFIG_KEY_") || key.hasPrefix("GIT_CONFIG_VALUE_") || key == "GIT_CONFIG_COUNT" { environment[key] = nil }
         environment["PATH"] = path; environment["LC_ALL"] = "C"; environment["GIT_TERMINAL_PROMPT"] = "0"
         environment["GIT_PAGER"] = "cat"; environment["PAGER"] = "cat"; environment["GIT_OPTIONAL_LOCKS"] = "0"
         environment["GIT_CEILING_DIRECTORIES"] = home
-        for (key, value) in extra { environment[key] = value }
+        for (key, value) in extra where key != "TD_ARRIVAL_GIT_ISOLATED" { environment[key] = value }
         let plan = BackendGitExecutionPlan(command: executable, arguments: ["--no-pager"] + Self.flags + arguments, environment: environment, cwd: cwd)
         return try await executor.run(plan, timeout: min(max(timeoutMilliseconds, 1), 600_000), maximum: min(max(maximumBytes, 1), 32 * 1024 * 1024))
     }
@@ -607,5 +610,37 @@ struct BackendCodeBackupSend: Sendable {
         let mail = email.ok && !trimmed(email).isEmpty ? trimmed(email) : "backup@terminaldeck.invalid"
         let who = name.ok && !trimmed(name).isEmpty ? trimmed(name) : "Terminal Deck"
         return ["GIT_AUTHOR_EMAIL": mail, "GIT_COMMITTER_EMAIL": mail, "GIT_AUTHOR_NAME": who, "GIT_COMMITTER_NAME": who]
+    }
+}
+
+extension BackendCodeBackupGitWriter {
+    /// Retain the existing sign-in header, but isolate all ambient config and helpers. These
+    /// settings are carried only in the child environment; no token enters argv or diagnostics.
+    public static func arrivalEnvironment(_ transport: BackendCodeBackupTransport, scratch: URL) -> [String: String] {
+        var result = transport.environment
+        result["TD_ARRIVAL_GIT_ISOLATED"] = "1"
+        result["GIT_CEILING_DIRECTORIES"] = scratch.deletingLastPathComponent().path
+        result["HOME"] = scratch.path
+        result["XDG_CONFIG_HOME"] = scratch.path
+        result["GIT_CONFIG_NOSYSTEM"] = "1"
+        result["GIT_CONFIG_SYSTEM"] = "/dev/null"
+        result["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        result["GIT_NO_REPLACE_OBJECTS"] = "1"
+        result["GIT_NO_LAZY_FETCH"] = "1"
+        result["GIT_ALLOW_PROTOCOL"] = "https"
+        result["GIT_TERMINAL_PROMPT"] = "0"
+        result["GIT_ASKPASS"] = "/usr/bin/false"
+        result["SSH_ASKPASS"] = "/usr/bin/false"
+        let count = Int(result["GIT_CONFIG_COUNT"] ?? "0") ?? 0
+        let isolation = [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"),
+            ("credential.helper", ""), ("core.askPass", "/usr/bin/false"),
+            ("http.followRedirects", "false"), ("http.sslVerify", "true"), ("fetch.recurseSubmodules", "false"),
+            ("submodule.recurse", "false"), ("protocol.allow", "never"), ("protocol.https.allow", "always")]
+        for (index, pair) in isolation.enumerated() {
+            result["GIT_CONFIG_KEY_\(count + index)"] = pair.0
+            result["GIT_CONFIG_VALUE_\(count + index)"] = pair.1
+        }
+        result["GIT_CONFIG_COUNT"] = String(count + isolation.count)
+        return result
     }
 }

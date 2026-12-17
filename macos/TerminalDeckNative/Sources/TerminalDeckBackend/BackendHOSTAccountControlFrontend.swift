@@ -19,14 +19,15 @@ public protocol BackendHOSTProfileReading: Sendable {
 }
 public actor BackendHOSTAccountControlFrontend: BackendHOSTAccountChannelInvoking, BackendHOSTProfileReading {
     private let client: BackendHOSTClient
+    private let configuration: BackendAccountConfiguration?
     public nonisolated let authority: BackendHOSTAccountControlAuthority
     private var closed = false
     public typealias LocalHandler = @Sendable (String, [NativeRPCValue], NativeRPCContext, Bool) async throws -> NativeRPCValue?
     private var localHandler: LocalHandler?
     public static let appAccountChannels: Set<String> = Set(["profiles:add-signin", "profiles:signin-prepare", "profiles:signin-discard", "profiles:vault-status", "profiles:vault-recover"]).union(BackendAPIAccountService.channels)
     public func installLocalAccountHandler(_ handler: @escaping LocalHandler) { localHandler = handler }
-    public init(client: BackendHOSTClient, authority: BackendHOSTAccountControlAuthority) {
-        self.client = client; self.authority = authority
+    public init(client: BackendHOSTClient, authority: BackendHOSTAccountControlAuthority, configuration: BackendAccountConfiguration? = nil) {
+        self.client = client; self.authority = authority; self.configuration = configuration
     }
     /// Account questions added after the first hosted builds. A session host is never replaced while it holds
     /// sessions, so after an app update the RUNNING host can be older than the app and not know these; it
@@ -74,6 +75,13 @@ public actor BackendHOSTAccountControlFrontend: BackendHOSTAccountChannelInvokin
             if let value = try await local(channel, args: args, context: context, olderHost: false) { return value }
             if Self.appAccountChannels.contains(channel) { throw BackendHOSTFailure.remote("Open Settings › Coding AIs in the desktop app to add or repair this login.") }
         }
+        if ["host.profiles.resolve", "profiles:resolve"].contains(channel), let input = args.first,
+           input["askClaudeChoice"].bool != true, let configuration {
+            do { return try await ask(channel, args: args, context: context) }
+            catch where error.localizedDescription.contains(BackendDefaultClaudeLogin.chooseMarker) {
+                return try await resolveAfterOlderHostChoice(channel, input: input, configuration: configuration, context: context)
+            }
+        }
         guard Self.newerChannels.contains(channel) else { return try await ask(channel, args: args, context: context) }
         do { return try await ask(channel, args: args, context: context) }
         catch is CancellationError { throw CancellationError() }
@@ -113,17 +121,58 @@ public actor BackendHOSTAccountControlFrontend: BackendHOSTAccountChannelInvokin
             }
         }
     }
+    /// A live session host can predate unattended resolution. Retry its own authorized read with a matching,
+    /// currently signed-in account ID so the existing host and all its sessions can stay up.
+    private func resolveAfterOlderHostChoice(_ channel: String, input: NativeRPCValue,
+        configuration: BackendAccountConfiguration, context: NativeRPCContext) async throws -> NativeRPCValue {
+        let profiles = try await list(provider: "claude", context: context)
+        guard let system = profiles.first(where: \.system),
+              let email = BackendDefaultClaudeLogin.email(system, home: configuration.homeDirectory) else {
+            throw BackendAccountFailure("The signed-out Claude login’s remembered account could not be verified.")
+        }
+        var matches: [BackendAccountProfile] = []
+        for profile in profiles where !profile.system && !BackendAPIAccountRecord.isAPIAccountID(profile.id) {
+            let state = try await invoke("profiles:signin", args: [.string(profile.id),
+                .object([.init("refresh", .bool(true))])], context: context)
+            if state["state"].string == "signed-in", CodingAILogins.normalizedEmail(state["account"].string) == email {
+                matches.append(profile)
+            }
+        }
+        let app = try await snapshot(context: context).defaultProfileID
+        let data = try? BackendAccountFiles.boundedRead(configuration.dataDirectory.appendingPathComponent("profiles.json"),
+            maximum: 4 * 1024 * 1024)
+        let saved = data.flatMap { try? NativeRPCValue.parseJSON($0) } ?? .missing
+        let preferred = [app].compactMap { $0 } + BackendDefaultClaudeLogin.recentIDs(saved["lastClaudeAccounts"], profiles: matches)
+        guard let picked = BackendDefaultClaudeLogin.unattendedChoice(matches, preferred: preferred) else {
+            throw BackendAccountFailure("No saved Claude login is still signed in to the remembered account.")
+        }
+        let reply = try await ask(channel, args: [input.setting("sessionProfileId", .string(picked.id))], context: context)
+        guard reply["id"].string == picked.id else { throw CloudFailure.versionChanged }
+        _ = BackendDefaultClaudeLogin.fallbackNotice
+        return reply
+    }
+
     private func local(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext, olderHost: Bool) async throws -> NativeRPCValue? {
         guard Self.appAccountChannels.contains(channel) || channel.hasPrefix("profiles:signin-") || channel == "profiles:remove-copy",
               !closed, let localHandler else { return nil }
-        let mutation = !["profiles:signin-prepare", "profiles:signin-state", "profiles:vault-status", "profiles:api:list"].contains(channel)
-        try await authority.recheckExternal(channel: channel, args: args, context: context, mutation: mutation)
-        return try await BackendHOSTProfileScope.withContext(context) { try await localHandler(channel, args, context, olderHost) }
+        let request = try authority.begin(channel: channel, arguments: args, context: context)
+        defer { authority.complete(request.nonce) }
+        if request.mutation, !BackendAPIAccountService.channels.contains(channel) {
+            try authority.requireHostFinalWriter(request)
+        }
+        let cancellation = BackendMCPCancellation()
+        return try await withTaskCancellationHandler {
+            _ = try await authority.authorize(request: request, cancellation: cancellation)
+            return try await authority.withLocalCommit(request) {
+                try await BackendHOSTProfileScope.withContext(context) { try await localHandler(channel, args, context, olderHost) }
+            }
+        } onCancel: { cancellation.cancel(); self.authority.complete(request.nonce) }
     }
     private func ask(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext) async throws -> NativeRPCValue {
         guard !closed else { throw BackendHOSTFailure.unavailable }
         let request = try authority.begin(channel: channel, arguments: args, context: context)
         defer { authority.complete(request.nonce) }
+        try authority.requireHostFinalWriter(request)
         let scope = BackendMCPCancellation()
         return try await withTaskCancellationHandler {
             _ = try await authority.authorize(request: request, cancellation: scope)
@@ -152,6 +201,7 @@ public actor BackendHOSTAccountControlFrontend: BackendHOSTAccountChannelInvokin
     public func resolve(sessionProfileID: String?, projectPath: String?, provider: String?, context: NativeRPCContext) async throws -> BackendAccountProfile {
         let args: NativeRPCValue = .object([.init("sessionProfileId", sessionProfileID.map(NativeRPCValue.string) ?? .null),
             .init("projectPath", projectPath.map(NativeRPCValue.string) ?? .null), .init("provider", provider.map(NativeRPCValue.string) ?? .null),
+            .init("askClaudeChoice", .bool(BackendDefaultClaudeLogin.asksForChoice)),
             .init("environmentOverrides", .object(BackendDefaultClaudeLogin.environmentOverrides.map { .init($0.key, .string($0.value)) }))])
         let value = try await invoke("host.profiles.resolve", args: [args], context: context)
         return try JSONDecoder().decode(BackendAccountProfile.self, from: value.encodedJSON())
@@ -170,10 +220,10 @@ public struct BackendHOSTAccountControlApp: Sendable {
                 authorizeRPC: @escaping BackendHOSTAccountControlAuthority.AuthorizeRPC,
                 authorizeMetadata: @escaping @Sendable (NativeRPCContext) throws -> Void,
                 authorizeMutation: @escaping @Sendable (NativeRPCContext) throws -> Void,
-                originalProviders: BackendNativeProviders? = nil) {
+                originalProviders: BackendNativeProviders? = nil, configuration: BackendAccountConfiguration? = nil) {
         let authority = BackendHOSTAccountControlAuthority(hostInstance: { client.hello.instance }, currentAttachment: currentAttachment,
             authorizeRPC: authorizeRPC, authorizeMetadata: authorizeMetadata, authorizeMutation: authorizeMutation, providers: originalProviders)
-        self.authority = authority; facade = BackendHOSTAccountControlFrontend(client: client, authority: authority)
+        self.authority = authority; facade = BackendHOSTAccountControlFrontend(client: client, authority: authority, configuration: configuration)
     }
 }
 

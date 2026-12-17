@@ -22,6 +22,20 @@ final class DeckMemoryChangeHub: @unchecked Sendable {
     func finish() { lock.withLock { let all = streams.values; streams = [:]; return Array(all) }.forEach { $0.finish() } }
 }
 
+/// A seat's card as last built and the stamps of the files it was built from (R12 CPU, 15 Dec 2026).
+struct DeckMemoryKeptCard: Sendable {
+    let root: URL
+    /// The seat's own card file; nil = there was none.
+    let own: DeckMemoryFileStamp?
+    /// The category template's three files; nil for a project (no template).
+    let shared: [DeckMemoryFileStamp?]?
+    let limit: Int
+    /// The own card's text as read (nil = no card file).
+    let text: String?
+    let assembled: DeckMemoryAssembledCard
+    let card: DeckMemoryCard
+}
+
 /// The real Deck Memory store: Markdown files in one visible folder, indexed by `memory.db`.
 public actor DeckMemoryStore: DeckMemoryStoring {
     var root: URL
@@ -40,10 +54,24 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     /// Texts without a vector from the current model have been queued since this opening (`queueMissingVectors`).
     var missingQueued = false
     var onRootChanged: (@Sendable (URL) -> Void)?
-    var noteFiles: [String: (hash: String, file: DeckMemoryFile)] = [:]
+    /// A note file as last read (by its indexed content hash) and, once a list asked for it, what the list shows of it.
+    var noteFiles: [String: (hash: String, file: DeckMemoryFile, parts: DeckMemoryNoteParts?)] = [:]
+    /// R12 CPU (15 Dec): how many times a note's parts were worked out (tests: once per version of a note file).
+    var notePartsBuilt = 0
+    /// R12 CPU (15 Dec): each category template and each seat's card as last built, with the stamps of the files they were
+    /// built from; built again only when one of those files (or a card's size cap) changed. Tests read the two counters.
+    var templatesKept: [DeckMemoryCategory: (root: URL, stamps: [DeckMemoryFileStamp?], template: DeckMemoryTemplate)] = [:]
+    var cardsKept: [DeckMemoryOwner: DeckMemoryKeptCard] = [:]
+    var templateBuilds = 0, cardBuilds = 0
     /// H (13 Nov): kept versions visited again by the Cloud import's follow-up passes (label reconcile, waiting
     /// projects). Tests read it to prove the work per arrived pack stays flat as the waiting list grows.
     var cloudRevisits = 0
+    var cloudCheckedProjects: Set<DeckMemoryCloudProjectCheck> = []
+    var cloudReadinessFiles: Set<String> = []
+    var cloudResolverGeneration = 0
+    var cloudReadinessKept: (stamp: DeckMemoryCloudCheckStamp, value: CloudVerification)?
+    var cloudReleaseKept: (stamp: DeckMemoryCloudCheckStamp, value: DeckMemoryCloudRelease)?
+    var cloudReadinessPasses = 0, cloudPlacementPasses = 0
     /// Y1 (13 Nov): one release of waiting project memory at a time; a call that lands while one runs makes it go
     /// round once more instead of starting a second one. Parked rows are tried again once per opening.
     var cloudReleaseRunning = false
@@ -67,6 +95,10 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     var cloudSnapshotReaders: [String: DeckMemoryDatabase] = [:]
     /// How many files the last capture pass looked at (tests prove a save looks at its own folder only).
     var cloudFilesExamined = 0
+    /// Files a running look found unchanged, with the moment each was seen; written together when the look ends
+    /// (`cloudLookAtFiles`). `cloudLooksRunning` = 0: no look runs and a mark is written at once.
+    var cloudSeenWaiting: [(path: String, at: Int64)] = []
+    var cloudLooksRunning = 0
     /// The connection's capture guard dropped the triggers after a failed memory write (M1); healed by the maintenance step.
     var cloudCaptureLost = false
     /// Inventory rows whose tables are captured (nil = every row, the fixture default). Set by the activation step.
@@ -280,7 +312,7 @@ public actor DeckMemoryStore: DeckMemoryStoring {
         return try found.map(info)
     }
     func info(_ owner: DeckMemoryOwner) throws -> DeckMemoryOwnerInfo {
-        let cardText = DeckMemoryFiles.read(url(owner.cardPath))
+        let cardText = try keptCard(owner).text
         let heading = cardText.flatMap { DeckMemoryFile(text: $0).headingAndRest.title }
         let fallback: String
         switch owner {
@@ -452,7 +484,19 @@ public actor DeckMemoryStore: DeckMemoryStoring {
         return false
     }
     public func template(_ category: DeckMemoryCategory) async throws -> DeckMemoryTemplate { templateNow(category) }
-    func templateNow(_ category: DeckMemoryCategory) -> DeckMemoryTemplate { Self.readTemplate(category, root: root) }
+    func templateNow(_ category: DeckMemoryCategory) -> DeckMemoryTemplate { keptTemplate(category).template }
+    static let templateFiles = ["card.md", "checklist.md", "settings.md"]
+    /// R12 CPU (15 Dec): the template as last read while none of its three files changed (three `stat` calls instead of
+    /// three reads and three attribute lookups). The stamps are taken before the read, so a file that changes during the
+    /// read is read again at the next ask.
+    func keptTemplate(_ category: DeckMemoryCategory) -> (stamps: [DeckMemoryFileStamp?], template: DeckMemoryTemplate) {
+        let folder = root.appendingPathComponent(category.templateFolder)
+        let stamps = Self.templateFiles.map { DeckMemoryFiles.fingerprint(folder.appendingPathComponent($0)) }
+        if let kept = templatesKept[category], kept.root == root, kept.stamps == stamps { return (kept.stamps, kept.template) }
+        let template = Self.readTemplate(category, root: root)
+        templatesKept[category] = (root, stamps, template); templateBuilds += 1
+        return (stamps, template)
+    }
     static func readTemplate(_ category: DeckMemoryCategory, root: URL) -> DeckMemoryTemplate {
         var template = Self.defaultTemplate(category)
         let folder = category.templateFolder
@@ -509,17 +553,26 @@ public actor DeckMemoryStore: DeckMemoryStoring {
         }
     }
     public func assembledCard(_ owner: DeckMemoryOwner) async throws -> DeckMemoryAssembledCard { try assembledNow(owner) }
-    func assembledNow(_ owner: DeckMemoryOwner) throws -> DeckMemoryAssembledCard {
-        let shared = owner.category.map { templateNow($0).card } ?? ""
-        return DeckMemoryAssembledCard(owner: owner, shared: shared, own: DeckMemoryFiles.read(url(owner.cardPath)) ?? "", limit: try limit(owner))
-    }
+    func assembledNow(_ owner: DeckMemoryOwner) throws -> DeckMemoryAssembledCard { try keptCard(owner).assembled }
     public func card(_ owner: DeckMemoryOwner) async throws -> DeckMemoryCard { try cardNow(owner) }
-    func cardNow(_ owner: DeckMemoryOwner) throws -> DeckMemoryCard {
-        let file = url(owner.cardPath), text = DeckMemoryFiles.read(file)
+    func cardNow(_ owner: DeckMemoryOwner) throws -> DeckMemoryCard { try keptCard(owner).card }
+    /// R12 CPU (15 Dec, CPU snapshot of 0.23.6.15): every card asked for was built again from its file and its template's
+    /// three files, each read twice (the short-titles pass asks for every seat's card after each memory change). The card
+    /// is now built once and kept while its own file, its template's files and its size cap stay the same; a change made
+    /// in the app or outside it gives a new stamp and the card is built again at the next ask.
+    func keptCard(_ owner: DeckMemoryOwner) throws -> DeckMemoryKeptCard {
+        let file = url(owner.cardPath), own = DeckMemoryFiles.fingerprint(file)
+        let shared = owner.category.map { keptTemplate($0) }
+        let cap = try shared?.template.cardLimit ?? limit(owner)
+        if let kept = cardsKept[owner], kept.root == root, kept.own == own, kept.shared == shared?.stamps, kept.limit == cap { return kept }
+        let text = DeckMemoryFiles.read(file)
         let modified = text == nil ? nil : DeckMemoryFiles.info(file).map { Date(timeIntervalSince1970: $0.mtime) }
-        let assembled = try assembledNow(owner)
-        return DeckMemoryCard(owner: owner, text: text ?? "", path: owner.cardPath, limit: assembled.limit, updatedAt: modified,
-                              sharedCharacters: max(0, assembled.characters - (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).count))
+        let assembled = DeckMemoryAssembledCard(owner: owner, shared: shared?.template.card ?? "", own: text ?? "", limit: cap)
+        let card = DeckMemoryCard(owner: owner, text: text ?? "", path: owner.cardPath, limit: assembled.limit, updatedAt: modified,
+                                  sharedCharacters: max(0, assembled.characters - (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).count))
+        let kept = DeckMemoryKeptCard(root: root, own: own, shared: shared?.stamps, limit: cap, text: text, assembled: assembled, card: card)
+        cardsKept[owner] = kept; cardBuilds += 1
+        return kept
     }
     public func saveCard(_ owner: DeckMemoryOwner, text: String) async throws -> DeckMemoryCard {
         if DeckMemoryFiles.read(url(owner.cardPath)) != DeckMemoryRedaction.redacted(text) {

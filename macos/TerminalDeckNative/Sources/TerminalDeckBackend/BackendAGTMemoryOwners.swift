@@ -48,7 +48,7 @@ public struct BackendAGTMemoryOwners: Sendable {
         let opened = Self.openedByThePerson(input, provider: provider ?? input.provider ?? "", origin: origin ?? input.origin,
                                             routine: routine ?? input.originRoutineId)
         return Self.resolve(profileID: assigned ?? input.agentProfileID ?? input.agentInstructions, claudeAgent: input.claudeAgent, seatOverride: helperRole,
-                            projectID: input.projectId, folder: input.taskProject ?? input.cwd,
+                            projectID: nil, folder: input.cwd,
                             sessionID: sessionID, sessionTitle: sessionTitle,
                             projects: await projects(), agents: await agents(), worksAsTheLead: opened)
     }
@@ -82,10 +82,11 @@ public struct BackendAGTMemoryOwners: Sendable {
     ///   the folder of a project whose lead is a saved agent → that lead's seat (`AGTSeats.folderLead`).
     /// - Everything else → `.plain` (diary and board only).
     /// - `seatOverride`: the helper seat's role when the job runs on a short-lived helper seat under the agent's own.
-    public static func resolve(profileID: String?, claudeAgent: String?, seatOverride: String? = nil, projectID: String?, folder: String?,
+    public static func resolve(profileID: String?, claudeAgent: String?, seatOverride: String? = nil, projectID _: String?, folder: String?,
                                sessionID: String?, sessionTitle: String?,
                                projects: [PROJProject], agents: [NativeRPCValue], worksAsTheLead: Bool = false) -> DeckMemorySessionOwner {
-        let sessionProject = PROJProjects.resolve(projectID: projectID, folder: folder, projects: projects)
+        // A launch label can file the session anywhere. Only its working folder can imply a memory seat.
+        let sessionProject = projectForSessionFolder(folder, projects: projects) ?? PROJProjects.independentID
         let row: NativeRPCValue? = {
             if let profileID, let exact = agents.first(where: { $0["id"].string == profileID }) { return exact }
             guard let claudeAgent, !claudeAgent.isEmpty else { return nil }
@@ -125,6 +126,11 @@ public struct BackendAGTMemoryOwners: Sendable {
         guard input.taskID == nil, input.agentProfileID == nil, (input.agentInstructions ?? "").isEmpty, (input.claudeAgent ?? "").isEmpty else { return false }
         guard origin == nil || origin == .user, (routine ?? "").isEmpty else { return false }
         return true
+    }
+
+    static func projectForSessionFolder(_ folder: String?, projects: [PROJProject] = PROJProjects.defaults) -> String? {
+        guard let folder, folder.hasPrefix("/") else { return nil }
+        return BackendAgentProjectAccess.project(cwd: folder, projects: projects)?.id
     }
 
     private static func project(of row: NativeRPCValue, projects: [PROJProject]) -> String {

@@ -7,7 +7,10 @@ extension CloudSyncStore {
   /// Kinds whose records are pieces of files kept on this Mac by their own engine (his project folders: the file and
   /// the engine's retained copy). Once the Cloud holds such a piece, read back and compared byte for byte before it is
   /// acknowledged, this Mac needs only its skeleton (id, parents, hashes).
-  public static let releasedOnAcknowledge: Set<String> = [CloudBrainFilesFormat.domain("I26")]
+  /// 15 Dec (SYNC-WRITES.md, part 15): his AI files too (I09, kept the same way by their own engine). Released in the
+  /// acknowledgement itself, a record is no longer rewritten later by the settled-records pass, nor its pack's sealed
+  /// copy by the settled-packs pass: 28-42% of what 0.23.6.12 wrote went to sending, most of it AI files.
+  public static let releasedOnAcknowledge: Set<String> = [CloudBrainFilesFormat.domain("I26"), CloudBrainFilesFormat.domain("I09")]
 
   /// The same rule as `stubSettledRecords`: nothing is released while an inventory could still be built from these rows.
   func releaseAllowed() throws -> Bool {
@@ -80,6 +83,76 @@ extension CloudSyncStore {
       }
     }
     return true
+  }
+  /// 26 Nov (cause D): ANY pack this Mac sent itself, read back from the feed, is settled from what this Mac kept when
+  /// the Cloud acknowledged it (the pack, its receipt at this very position, every record acknowledged): nothing is
+  /// downloaded or handed to an adapter again, so an old version of this Mac's own can never be applied over a newer
+  /// one (two skills flipped 24 times on the Mac mini). false when anything does not match: the ordinary path runs.
+  func settleOwnSentPack(seq: CloudSequence, segmentId: String, sha256: String?, committedAt: Int64?, cursorKey: String) throws -> Bool {
+    guard let row = try rows("SELECT bytes,receipt,operationIds FROM segments WHERE segmentId=?", [Data(segmentId.utf8)]).first, !row[1].isEmpty else { return false }
+    let segment = try JSONDecoder().decode(CloudSegment.self, from: row[0])
+    let receipt = try JSONDecoder().decode(CloudReceipt.self, from: row[1])
+    guard receipt.seq == seq, receipt.segmentId == segmentId, sha256 == nil || segment.descriptor.sha256 == sha256 else { return false }
+    let ids = try JSONDecoder().decode([String].self, from: row[2])
+    guard !ids.isEmpty else { return false }
+    for id in ids {
+      if try rows("SELECT 1 FROM outbox WHERE opId=? AND state='acknowledged'", [Data(id.utf8)]).isEmpty { return false }
+    }
+    try transaction {
+      for id in ids {
+        try execute("INSERT OR IGNORE INTO verified_ops(opId) VALUES (?)", [Data(id.utf8)])
+        try recordReceipt(id, seq: seq, committedAt: committedAt)
+      }
+      try execute("INSERT OR IGNORE INTO applied(segmentId,seq,digest) VALUES (?,?,?)",
+        [Data(segmentId.utf8), Data(seq.rawValue.utf8), Data(segment.descriptor.sha256.utf8)])
+      try noteArrival(seq)
+      if cursorKey != "none" {
+        guard ["brainSeq", "secretsSeq"].contains(cursorKey) else { throw CloudFailure.invalidRequest }
+        try set(cursorKey, seq)
+      }
+    }
+    return true
+  }
+  /// 26 Nov (cause D): listed refused packs and set-aside packs that are this Mac's own sent packs are settled locally
+  /// (no download, no network) and leave their lists, a bounded number per call. Returns how many left the lists.
+  /// Review S2: `unsettled` holds the positions that could not be settled earlier in this run (no kept copy, no
+  /// receipt); they are left out, so they neither repeat the receipts scan nor block the settleable ones behind them.
+  /// Positions that cannot be settled now are added to it.
+  func settleOwnListedPacks(deviceId: String, limit: Int, unsettled: inout Set<String>) throws -> Int {
+    let own = Data(deviceId.lowercased().utf8)
+    let skip = unsettled
+    func listed(_ table: String, _ count: Int) throws -> [Data] {
+      guard count > 0 else { return [] }
+      return try rows("SELECT seq FROM " + table + " WHERE lower(CAST(deviceId AS TEXT))=CAST(? AS TEXT) ORDER BY CAST(seq AS INTEGER) LIMIT \(count + skip.count)", [own])
+        .map { $0[0] }.filter { !skip.contains(String(decoding: $0, as: UTF8.self)) }.prefix(count).map { $0 }
+    }
+    var seqs = try listed("refused_packs", max(0, limit))
+    seqs += try listed("kind_waiting_packs", limit - seqs.count)
+    guard !seqs.isEmpty else { return 0 }
+    // One pass over the receipts for the whole batch: position -> the kept pack that holds a record received there.
+    let marks = seqs.map { _ in "CAST(? AS TEXT)" }.joined(separator: ",")
+    var packAt: [String: String] = [:]
+    for row in try rows("SELECT CAST(r.seq AS TEXT),so.segmentId FROM op_receipts r JOIN segment_ops so ON so.opId=r.opId WHERE CAST(r.seq AS TEXT) IN (" + marks + ")",
+                        seqs.map { Data(String(decoding: $0, as: UTF8.self).utf8) }) {
+      packAt[String(decoding: row[0], as: UTF8.self)] = String(decoding: row[1], as: UTF8.self)
+    }
+    var settled = 0, reported = false
+    for raw in seqs {
+      let text = String(decoding: raw, as: UTF8.self)
+      guard let segmentId = packAt[text], let seq = try? CloudSequence(rawValue: text) else { unsettled.insert(text); continue }
+      // Review M1: one own pack whose kept copy cannot be read is said once and passed over; it never stops the fetch.
+      let done: Bool
+      do { done = try settleOwnSentPack(seq: seq, segmentId: segmentId, sha256: nil, committedAt: nil, cursorKey: "none") }
+      catch {
+        if !reported { reported = true; _ = CloudSyncDiagnostics.shared.report("fetch: settling this Mac's own listed pack", error) }
+        done = false
+      }
+      guard done else { unsettled.insert(text); continue }
+      try execute("DELETE FROM refused_packs WHERE seq=?", [raw])
+      try execute("DELETE FROM kind_waiting_packs WHERE seq=?", [raw])
+      settled += 1
+    }
+    return settled
   }
   /// Once per store: the pieces an earlier build left with their content after the Cloud acknowledged them (10,407 on
   /// the Mac mini at 23:30 on 20 Nov). From 0.23.4 on, every acknowledgement releases at once, so this runs only once.

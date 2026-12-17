@@ -13,11 +13,13 @@ struct CloudBootFilesRulesTests {
             (.project, ".claude/commands/ship.md"), (.project, ".claude/commands/team/ship.md"), (.project, ".agents/skills/x/SKILL.md"),
             (.project, ".codex/skills/y/SKILL.md"), (.project, ".gemini/skills/z/SKILL.md"), (.project, ".claude/skills/caf\u{e9}/SKILL.md"),
             // Setup travels (19 Nov): settings, guards, rules and every AI's agents.
-            (.project, ".claude/settings.json"), (.project, ".claude/hooks/never-commands.py"), (.project, ".claude/rules/style.md"),
+            (.project, ".claude/settings.json"), (.project, ".claude/skills/x/settings.json"), (.project, ".claude/skills/x/Settings.JSON"),
+            (.project, ".claude/skills/x/hooks/pre.sh"), (.project, ".claude/skills/x/mcp.json"), (.project, ".claude/skills/x/config.toml"),
+            (.claude, "plugins/guard/hooks/hooks.json"), (.project, ".claude/skills/x/.hidden.md"), (.project, ".claude/skills/x/.mcp.json"), (.project, ".claude/hooks/never-commands.py"), (.project, ".claude/rules/style.md"),
             (.project, ".codex/hooks.json"), (.project, ".codex/config.toml"), (.project, ".codex/agents/decker.toml"),
             (.project, ".gemini/settings.json"), (.project, ".gemini/agents/decker.md"), (.project, ".gemini/commands/ship.toml"),
             (.project, ".agents/notes.md"),
-            (.claude, "CLAUDE.md"), (.claude, "agents/a.md"), (.claude, "skills/s/SKILL.md"), (.claude, "commands/c.md"),
+            (.claude, "CLAUDE.md"), (.claude, "settings.json"), (.codex, "config.toml"), (.codex, "hooks.json"), (.gemini, "settings.json"), (.claude, "agents/a.md"), (.claude, "skills/s/SKILL.md"), (.claude, "commands/c.md"), (.claude, "hooks/pre.sh"), (.codex, "skills/.system/own/SKILL.md"),
             (.codex, "AGENTS.md"), (.codex, "skills/s/SKILL.md"), (.gemini, "GEMINI.md"), (.gemini, "skills/s/SKILL.md"), (.agents, "skills/s/SKILL.md")
         ]
         for (kind, path) in allowed {
@@ -31,21 +33,21 @@ struct CloudBootFilesRulesTests {
             // Not on the list (letter case counts for the listed names).
             (.project, "claude.md", .notListed), (.project, "src/CLAUDE.md", .notListed), (.project, "README.md", .notListed),
             (.project, ".claude/settings.local.json", .never), (.project, ".mcp.json", .notListed), (.project, "CLAUDE.local.md", .never),
-            (.project, ".claude/hooks/x.local", .never), (.project, ".codex/other.json", .notListed), (.claude, "hooks/pre.sh", .notListed),
+            (.project, ".claude/hooks/x.local", .never), (.project, ".codex/other.json", .notListed),
             (.project, ".Claude/skills/x/SKILL.md", .notListed), (.project, ".claude/skills", .notListed), (.project, ".claude/agent-memory/r/MEMORY.md", .notListed),
             (.codex, "CLAUDE.md", .notListed),
             // A provider's own memory, conversations, settings and sign-in.
             (.claude, "projects/-Users-x-app/memory/MEMORY.md", .notListed), (.claude, "projects/-Users-x-app/chat.jsonl", .notListed),
-            (.claude, "settings.json", .notListed), (.claude, ".credentials.json", .notListed), (.claude, "history.jsonl", .notListed),
-            (.codex, "memories/m.md", .notListed), (.codex, "sessions/2026/s.jsonl", .notListed), (.codex, "auth.json", .notListed), (.codex, "config.toml", .notListed),
-            (.gemini, "tmp/abc/chats/session-1.json", .notListed), (.gemini, "settings.json", .notListed), (.gemini, "oauth_creds.json", .notListed),
+            (.claude, ".credentials.json", .notListed), (.claude, "history.jsonl", .notListed),
+            (.codex, "memories/m.md", .notListed), (.codex, "sessions/2026/s.jsonl", .notListed), (.codex, "auth.json", .notListed),
+            (.gemini, "tmp/abc/chats/session-1.json", .notListed), (.gemini, "oauth_creds.json", .notListed),
             // Settings, hooks, MCP and sign-in files inside a listed folder.
-            (.project, ".claude/skills/x/settings.json", .never), (.project, ".claude/skills/x/Settings.JSON", .never), (.project, ".claude/skills/x/settings.local.json", .never),
-            (.project, ".claude/skills/x/hooks/pre.sh", .never), (.project, ".claude/agents/hooks.json", .never), (.project, ".claude/skills/x/mcp.json", .never),
-            (.project, ".claude/skills/x/config.toml", .never), (.project, ".claude/skills/x/server.pem", .never), (.project, ".claude/skills/x/aws-credentials.md", .never),
+            (.project, ".claude/skills/x/settings.local.json", .never),
+            (.project, ".claude/agents/hooks.json", .never),
+            (.project, ".claude/skills/x/server.pem", .never), (.project, ".claude/skills/x/aws-credentials.md", .never),
             (.project, ".claude/skills/x/id_rsa", .never), (.project, ".claude/skills/x/run.lock", .never),
             // Hidden names and installed packages.
-            (.project, ".claude/skills/x/.env", .hidden), (.project, ".claude/skills/x/.mcp.json", .hidden), (.codex, "skills/.system/own/SKILL.md", .hidden),
+            (.project, ".claude/skills/x/.env", .hidden),
             (.project, ".claude/skills/x/.terminaldeck-copy", .hidden), (.project, ".claude/skills/x/node_modules/p/readme.md", .rebuildable),
             // Not one plain path inside the folder.
             (.project, ".claude/skills/../../outside.md", .path), (.project, "../outside.md", .path), (.project, "/etc/passwd", .path),

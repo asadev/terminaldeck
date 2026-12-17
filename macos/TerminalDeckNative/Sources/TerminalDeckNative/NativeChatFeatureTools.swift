@@ -9,7 +9,7 @@ extension NativeCompositionProduction {
         return [BackendDeckToolsDefinition(spec: spec, title: "Chat feature controls") { caller, args in
             await BackendDeckToolsSupport.reply {
                 let resolved = try await gate.authority.resolve(caller)
-                guard resolved.caller.kind == .local else { throw NativeRPCError(code: "not-granted", message: "These native controls belong to the Mac owner; existing scoped session tools remain available.") }
+                guard resolved.caller.reachesLikeHoot else { throw NativeRPCError(code: "not-granted", message: "These native controls belong to the Mac owner; existing scoped session tools remain available.") }
                 let id = try args["sessionId"].requireString("session ID", nonempty: true), action = try args["do"].requireString("action"), feature = try args["feature"].requireString("feature")
                 let name: String
                 if id == "hoot" {
@@ -38,7 +38,7 @@ extension NativeHootChatModel {
                 guard rows.contains(where: { $0.id == rowID }) else {
                     throw NativeRPCError.invalidArguments("Choose a message or tool in this chat.")
                 }
-                if fixtureMode {
+                if fixtureMode || (source.isHoot && rows.first(where: { $0.id == rowID })?.sequence == 0) {
                     return rows.first(where: { $0.id == rowID })?.value ?? .null
                 }
                 return try NativeRPCValue.fromFoundation(await EngineBridge.shared.invoke("chat:mcp-app:read", [source.sessionID ?? "hoot", rowID]))

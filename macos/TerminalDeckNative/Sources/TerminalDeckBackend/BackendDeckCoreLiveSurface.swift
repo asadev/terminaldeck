@@ -152,6 +152,7 @@ public struct BackendDeckCoreLiveSurface: BackendDeckCoreCatalogueSurface, Backe
         guard let chatSend else { throw BackendSessionFailure.missingCapability("confirmed chat delivery") }
         try await chatSend(sessionID, text)
     }
+    public func bracketedPaste(_ sessionID: String) -> Bool { manager.bracketedPaste(sessionID) == true }
     public func writeToSession(_ sessionID: String, data: String) async throws { try await input(sessionID, data) }
     public func writeToSession(id: String, data: String) async throws { try await input(id, data) }
     public func killSession(_ sessionID: String) async throws { try await close(sessionID) }

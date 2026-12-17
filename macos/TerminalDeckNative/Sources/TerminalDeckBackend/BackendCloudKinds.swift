@@ -27,6 +27,31 @@ public struct BackendCloudKinds: Sendable {
     public let activation: CloudBrainRecordActivation
     public let store: CloudBrainAgentsStore
     public let kept: BackendCloudKindsKept
+    private let arrivalAccount: CloudBrainAgentsAccount
+    private let arrivalOrigins: CloudBrainRecordOrigins
+
+    public func arrivalSettings(keyEpoch: Int) throws -> BackendArrivalRecords.Source? {
+        guard let settings else { return nil }
+        return try BackendArrivalRecords.settings(owner: settings, store: store, account: arrivalAccount,
+            origins: arrivalOrigins, keyEpoch: keyEpoch)
+    }
+
+    /// Links are required from the task-file/history owner. A missing binding is unavailable,
+    /// never an invented empty attachment/run-history set.
+    public func arrivalTasks(keyEpoch: Int,
+        links: @escaping @Sendable (CloudOperation) throws -> BackendArrivalRecords.TaskLinks,
+        place: @escaping @Sendable (String, BackendArrivalRecords.TaskLinks) async throws -> Bool) throws -> BackendArrivalRecords.Source? {
+        guard let tasks else { return nil }
+        return try BackendArrivalRecords.tasks(owner: tasks, store: store, account: arrivalAccount,
+            origins: arrivalOrigins, keyEpoch: keyEpoch, links: links, place: place)
+    }
+
+    public func arrivalTasks(keyEpoch: Int, links: BackendArrivalE2Tasks.Links,
+        lifetime: CloudArrivalWriteLifetime) throws -> BackendArrivalRecords.Source? {
+        guard let tasks else { return nil }
+        return try BackendArrivalRecords.tasks(owner: tasks, store: store, account: arrivalAccount,
+            origins: arrivalOrigins, keyEpoch: keyEpoch, links: links, lifetime: lifetime)
+    }
 
     /// - `cloudFolder`: the app's Cloud folder (`NativeCloudLaunch.folder(dataRoot)`).
     /// - `taskStore`, `projects`: the app's one task list and this Mac's projects (id and folders), read only.
@@ -71,7 +96,8 @@ public struct BackendCloudKinds: Sendable {
             adapters.append(try owner.adapter(store: store, account: account, origins: origins)); settings = owner
         }
         return .init(tasks: tasks, settings: settings, adapters: adapters,
-            activation: try CloudBrainRecordActivation(adapters: adapters, store: store, every: interval), store: store, kept: kept)
+            activation: try CloudBrainRecordActivation(adapters: adapters, store: store, every: interval), store: store, kept: kept,
+            arrivalAccount: account, arrivalOrigins: origins)
     }
 
     /// The plain counts the Cloud pages show: tasks in this Mac's task list that travel, settings of his that travel.
@@ -119,6 +145,8 @@ public final class BackendCloudKindsSettle: @unchecked Sendable {
             return result
         }
     }
+    /// The value last handed on for `entity` (or written here from the Cloud); nil = none yet in this run.
+    public func handedOn(_ entity: String) -> NativeRPCValue? { lock.withLock { shown[entity] } }
     /// A value written here from the Cloud is this Mac's value at once (never handed back as a change of its own).
     public func wrote(_ entity: String, _ value: NativeRPCValue?) {
         lock.withLock { shown[entity] = value; seen[entity] = nil }

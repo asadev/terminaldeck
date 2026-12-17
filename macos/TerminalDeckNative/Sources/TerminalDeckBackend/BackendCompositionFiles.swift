@@ -71,6 +71,8 @@ public actor BackendCompositionFiles {
         public let unresolved: [String]
     }
 
+    public nonisolated let arrivalBindings: BackendArrivalB1FileBindings
+    public nonisolated let arrivalFileAuthority: BackendArrivalB1FileAuthority
     public nonisolated let authority: BackendFilesystemAuthority
     public nonisolated let files: BackendFilesystemService
     public nonisolated let git: BackendGitService
@@ -107,6 +109,10 @@ public actor BackendCompositionFiles {
         guard dataRoot.isFileURL, dataRoot.path.hasPrefix("/"), dataRoot.path != "/" else {
             throw NativeRPCError.invalidArguments("The native file graph needs the app's actual data folder")
         }
+        let bindings = BackendArrivalB1FileBindings()
+        arrivalBindings = bindings
+        arrivalFileAuthority = BackendArrivalB1FileAuthority(source: { try bindings.source($0) },
+            destination: { try bindings.destination($0, $1) }, repository: { try bindings.repository($0, $1) })
         self.registry = registry; self.dependencies = dependencies
         authority = dependencies.authority; home = dependencies.home
         inheritedEnvironment = dependencies.inheritedEnvironment; guestGitPlan = dependencies.guestGitPlan
@@ -228,6 +234,7 @@ public actor BackendCompositionFiles {
 
     public func shutdown() async {
         guard !stopped else { return }; stopped = true
+        await arrivalFileAuthority.stopArrivalOwners()
         if let lifecycle, let lifecycleObserver { await lifecycle.removeObserver(lifecycleObserver) }
         lifecycle = nil; lifecycleObserver = nil
         if let dev, let devHandle { await BackendDevServiceChannels.unregister(devHandle, servers: dev) }

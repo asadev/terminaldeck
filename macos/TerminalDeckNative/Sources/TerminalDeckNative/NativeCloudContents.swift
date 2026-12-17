@@ -23,11 +23,14 @@ final class NativeCloudContentsModel {
     @ObservationIgnored var read: @MainActor () async -> CloudSyncContents?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private(set) var reads = 0
+    /// Each refresh's turn: only the newest one shows what it built.
+    @ObservationIgnored private var builds = 0
 
     /// Status-line lane: space used per kind, from the one source (`NativeCloudPageCounts`).
     var space: BackendCloudSpace?
     /// Lane L4: the Bin is chosen in the list of kinds (instead of a kind).
     var showingBin = false
+    var arrivalAllowsBinRead = true
     /// Mac tidy (Owner, 15 Nov: code backup is managed from the Cloud page): "Code" is chosen in the list of kinds.
     /// It shows the Code page's own content (`NativeCodeBackupContent`) over the Code page's own model.
     var showingCode = false
@@ -93,6 +96,8 @@ final class NativeCloudContentsModel {
         self.files = files
         self.deletions = deletions
     }
+    /// Whether the last refresh really read what is in the Cloud (false: no sync core yet, or the read failed).
+    @ObservationIgnored private(set) var contentsRead = false
     var signedIn: Bool { account.snapshot.visible(at: Int64(Date().timeIntervalSince1970 * 1000)) }
 
     /// Names this Mac already knows: its projects and agents. Saved passwords stay by kind (no value is ever read).
@@ -134,8 +139,13 @@ final class NativeCloudContentsModel {
         return moved
     }
     func refresh(includeBin: Bool = true) async {
+        // Taken before anything is read, so a change that lands during this refresh still moves the next look.
+        lastLook = (signal: lookSignal, at: Date())
+        arrivalAllowsBinRead = includeBin
         guard signedIn else { model = nil; handles = [:]; binGroups = []; deleteGateOpen = false; return }
         reads += 1
+        builds += 1
+        let mine = builds
         // Proof 2 (13 Nov): "On 1 of 2 devices" stayed stale because the device list (who has read how far) was read
         // only by the Cloud page. While this window refreshes its lists it asks for the device list too, at most every
         // 30 seconds; the counts follow on the next refresh.
@@ -144,6 +154,8 @@ final class NativeCloudContentsModel {
             account.refreshDevices()
         }
         let contents = await read() ?? .empty
+        // A failed read shows an empty page here; the phones' copy must never be made from it (`NativeCloudShelf.round`).
+        contentsRead = contents.wasRead
         // Page-names lane: every number from the one source Settings → Cloud reads too; notes by their titles.
         let counts = NativeCloudPageCounts.shared
         await counts.refresh(snapshot: account.snapshot, includeBin: includeBin)
@@ -174,14 +186,23 @@ final class NativeCloudContentsModel {
         names.artifactsLines = counts.artifactsLines
         if space != counts.counts?.space { space = counts.counts?.space }
         let moved = notePositions(account.snapshot.devices, now: Int64(Date().timeIntervalSince1970 * 1000))
-        guard signedIn, var built = BackendCloudContentsBuilder.build(contents: contents, snapshot: account.snapshot, names: names,
-                                                                      counts: counts.counts, positionMovedAt: moved, memoryChanges: memoryChanges) else {
+        // 15 Dec (SYNC-WRITES.md, part 15): built off the main thread. On the main thread it held the app for 6.4 s after a cold
+        // boot (a 0.23.6.12 hang report), and the page, the phones' copy and the Cloud tools all build it.
+        let snapshot = account.snapshot, pageCounts = counts.counts, changes = memoryChanges, named = names
+        let made = await Task.detached(priority: .userInitiated) {
+            BackendCloudContentsBuilder.build(contents: contents, snapshot: snapshot, names: named, counts: pageCounts, positionMovedAt: moved,
+                                              memoryChanges: changes)
+        }.value
+        // A newer refresh began meanwhile: it shows its own, never this older one over it.
+        guard mine == builds else { return }
+        guard signedIn, var built = made else {
             model = nil; handles = [:]; return
         }
         // Sessions in the Cloud: "Sessions and chats", every session's and earlier chat's copy, with the bin buttons.
         let chats = NativeCloudChats.shared.all
-        if !chats.isEmpty { built.model = BackendCloudChatsContents.adding(chats, to: built.model) }
+        built.model = BackendCloudChatsContents.adding(chats, to: built.model)
         do {
+            built = try await NativeArrivalWavePresentation.shared.contents(built.model, built.handles, includeBin)
             let state = try await deletions.read(includeBin)
             guard signedIn else { return }
             deleteGateOpen = state.gateOpen
@@ -209,12 +230,31 @@ final class NativeCloudContentsModel {
         if let selected, !model.items.contains(where: { $0.id == selected }) { self.selected = nil; versionChosen = nil }
         if let chosen = versionChosen, !(selectedItem.map { versions($0).contains { $0.id == chosen } } ?? false) { versionChosen = nil }
     }
+    /// What the page's own timer watches between two looks: the account's sync state (its position in the Cloud's feed,
+    /// records waiting to go up, the devices and how far each has read, coverage) and the session list's revision.
+    struct LookSignal: Equatable {
+        let snapshot: CloudAccountSnapshot
+        let sessions: Int
+    }
+    var lookSignal: LookSignal { .init(snapshot: account.snapshot, sessions: NativeCloudChats.shared.listRevision) }
+    /// When nothing it watches moves, the page still rebuilds this often (names, settings and times that change without
+    /// a signal; the 30-second device ask in `refresh`).
+    static let quietRebuildSeconds: TimeInterval = 30
+    @ObservationIgnored private(set) var lastLook: (signal: LookSignal, at: Date)?
+    /// 15 Dec (idle CPU): the open page re-read up to 20,000 records and rebuilt its whole model every 3 s even when
+    /// nothing had changed. A look every 3 s now rebuilds only when what it watches moved, or the last build is
+    /// `quietRebuildSeconds` old. The page's own presses refresh at once, as before.
+    func refreshDue(at now: Date = Date()) -> Bool {
+        guard let lastLook else { return true }
+        return lastLook.signal != lookSignal || now.timeIntervalSince(lastLook.at) >= Self.quietRebuildSeconds
+    }
     /// Updates by itself while the window is open.
     func start() {
         guard loop == nil else { return }
+        lastLook = nil   // opening the page always builds once
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
+                if let self, self.refreshDue() { await self.refresh() }
                 try? await Task.sleep(for: .seconds(3))
             }
         }

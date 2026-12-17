@@ -142,6 +142,9 @@ enum SHELLRoutes {
             return AnyView(NativeCloudContentsPage())
         case _ where id.hasPrefix(SIDEBARCloudRows.sessionPrefix):
             let ref = String(id.dropFirst(SIDEBARCloudRows.sessionPrefix.count))
+            if NativeCloudChats.shared.row(ref: ref)?.isHootConversation == true {
+                return AnyView(NativeHootScreen().onAppear { AppModel.shared.select("hoot") })
+            }
             return AnyView(NativeCloudChatPage(ref: ref).id(id))
         case _ where id.hasPrefix(SIDEBARCloudRows.earlierPrefix):
             return AnyView(NativeCloudEarlierChatsPage(project: String(id.dropFirst(SIDEBARCloudRows.earlierPrefix.count))).id(id))

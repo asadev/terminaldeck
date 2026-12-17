@@ -213,17 +213,23 @@ public actor BackendCloudKindsSettings: CloudBrainRecordOwner {
         let patch = NativeRPCValue.object([.init(key, value["value"])])
         do {
             switch source {
-            case .app: _ = try await appSettings.patch(patch)
+            case .app:
+                if let lifetime = CloudArrivalWriteLifetime.current { _ = try await appSettings.arrivalPatch(patch, lifetime: lifetime) }
+                else { _ = try await appSettings.patch(patch) }
             case .preference:
                 guard let state else { throw CloudRecordRefusal(reason: Self.notUsable) }
-                _ = try await state.setPreferences(patch)
+                if let lifetime = CloudArrivalWriteLifetime.current { _ = try await state.arrivalPreferences(patch, lifetime: lifetime) }
+                else { _ = try await state.setPreferences(patch) }
             case .choice:
                 guard let choices else { throw CloudRecordRefusal(reason: Self.notUsable) }
-                do { try choices.write(key, value["value"]) } catch { throw CloudRecordRefusal(reason: Self.notUsable) }
+                do { try CloudArrivalWriteLifetime.withCurrentMutation { try choices.write(key, value["value"]) } } catch { throw CloudRecordRefusal(reason: Self.notUsable) }
             case .project:
                 // A project not on this device yet keeps its settings under its id: they show as soon as it is here.
                 guard let parts = CloudBrainSettings.projectParts(key) else { throw CloudRecordRefusal(reason: Self.notUsable) }
-                _ = try await appSettings.patchProject(parts.project, values: .object([.init(parts.key, value["value"])]))
+                let values = NativeRPCValue.object([.init(parts.key, value["value"])])
+                if let lifetime = CloudArrivalWriteLifetime.current {
+                    _ = try await appSettings.arrivalPatchProject(parts.project, values: values, lifetime: lifetime)
+                } else { _ = try await appSettings.patchProject(parts.project, values: values) }
             }
         } catch let error as NativeRPCError { throw CloudRecordRefusal(reason: "Not applied on this Mac: " + error.message) }
         if let before, !CloudBrainRecordAdapter.equal(before, value) { kept?.keep(record: entity, value: before) }

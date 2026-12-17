@@ -14,6 +14,7 @@ struct SessionStatusDot: View {
     var onAccent = false
     var size: CGFloat = 8
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.nativePresentationRunning) private var running
 
     static func colour(_ meaning: StatusMeaning, onAccent: Bool) -> NSColor {
         if onAccent { return .white }
@@ -25,11 +26,13 @@ struct SessionStatusDot: View {
         }
     }
     /// Pulses only while working, and never with Reduce Motion.
-    static func pulses(_ meaning: StatusMeaning, reduceMotion: Bool) -> Bool { meaning == .working && !reduceMotion }
+    static func pulses(_ meaning: StatusMeaning, reduceMotion: Bool, running: Bool = true) -> Bool {
+        meaning == .working && !reduceMotion && running
+    }
 
     var body: some View {
         let meaning = StatusMeaning(status)
-        SessionStatusDotLayer(colour: Self.colour(meaning, onAccent: onAccent), pulsing: Self.pulses(meaning, reduceMotion: reduceMotion))
+        SessionStatusDotLayer(colour: Self.colour(meaning, onAccent: onAccent), pulsing: Self.pulses(meaning, reduceMotion: reduceMotion, running: running))
             .frame(width: size, height: size)
             .accessibilityElement()
             .accessibilityLabel(meaning.label)

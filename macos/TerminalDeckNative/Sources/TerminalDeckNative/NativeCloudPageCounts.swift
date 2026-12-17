@@ -10,6 +10,10 @@ import TerminalDeckNativeCore
 @MainActor @Observable
 final class NativeCloudPageCounts {
     static let shared = NativeCloudPageCounts()
+    /// Arrival is the service answer, also used by the view and MCP, never this legacy local recount.
+    let arrivalStore: NativeArrivalStore
+    var arrival: CloudArrivalProgress.Model? { arrivalStore.model }
+    init(arrivalStore: NativeArrivalStore = .shared) { self.arrivalStore = arrivalStore }
     /// nil until the first read; the pages then say "All saved" with no number.
     private(set) var counts: BackendCloudPageCounts?
     /// Note titles by their place in the memory folder, so a note is named by its title, never its file name.
@@ -43,6 +47,8 @@ final class NativeCloudPageCounts {
     @ObservationIgnored private var fixed = false
     func fixture(_ counts: BackendCloudPageCounts?) { self.counts = counts; fixed = counts != nil }
     func refresh(snapshot: CloudAccountSnapshot, includeBin: Bool = true) async {
+        // Do not fetch arrival here: this method has an existing ten-second local read cadence.
+        // L2g refreshes arrivalStore on account events; NativeArrivalView refreshes on page open.
         guard !reading, !fixed else { return }
         reading = true
         defer { reading = false }

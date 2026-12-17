@@ -63,6 +63,23 @@ public enum BackendHOSTService {
         }
     }
 
+    /// macOS can call the item `.enabled` while launchd holds no job under its label (an older
+    /// version's launch file of the same label was just booted out and deleted; macOS forgets that file only at the
+    /// app's next launch). Called only after `launchctl print` found no job, so no running keeper can be stopped:
+    /// register anyway; if launchd still holds no job, take the item out and register it once more.
+    static func registerAgain(namespace: String?, loaded: @Sendable () async throws -> Bool) async throws {
+        let service = SMAppService.agent(plistName: plistName(namespace: namespace))
+        guard service.status != .requiresApproval else {
+            throw BackendHOSTFailure.remote("Terminal Deck is switched off in System Settings › General › Login Items & Extensions. Switch it on so sessions survive updates.")
+        }
+        _ = try? service.register()
+        if try await loaded() { return }
+        try? await service.unregister()
+        do { try service.register() } catch {
+            throw BackendHOSTFailure.remote("Terminal Deck could not add its session keeper to Login Items (\(error.localizedDescription)).")
+        }
+    }
+
     public enum Launch: Equatable, Sendable {
         /// `environment`: settings added for the keeper. A test copy's keeper refuses global agent-config writes and
         /// names its data folder, as the old scratch launch files did; the release keeper gets nothing extra.

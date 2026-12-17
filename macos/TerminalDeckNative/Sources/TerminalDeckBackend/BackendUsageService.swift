@@ -25,6 +25,8 @@ public actor BackendUsageService {
     /// The TS plan-limit tracker (plan-limit.ts): answers wherever the TS tracker answered. `plans`/`billing` above stay the account-based state.
     public let planLimits = BackendPlanLimits()
     private var switchedScreens: [String: String] = [:]
+    /// The last screen parsed per session, with what it said (see captureScreen).
+    private var parsedScreens: [String: (screen: String, billing: String?, parsed: BackendUsagePlanParser.Parsed?)] = [:]
     private var inFlight: [String: Task<BackendUsageProbe.Outcome, Never>] = [:]
     private var watchers: [String: BackendUsageFileWatch] = [:]
     private var seededAt: [String: Double] = [:]
@@ -161,8 +163,15 @@ public actor BackendUsageService {
         guard let account = try? await account(sessionID: sessionID, provider: "claude"), !Self.isAPIAccount(account), account.configDirectory != nil,
               let screen = await sessionScreen(sessionID) else { return }
         if switchedScreens[sessionID] == screen { return }; switchedScreens[sessionID] = nil
-        if let observedBilling = BackendUsagePlanParser.billing(screen: screen) { billing[account.key] = observedBilling }
-        guard let parsed = BackendUsagePlanParser.parse(screen: screen) else { return }
+        // PERF (15 Dec): a broadcast re-reads the screen the scheduled capture just parsed; the same screen is not parsed twice.
+        let observedBilling: String?, parsedScreen: BackendUsagePlanParser.Parsed?
+        if let kept = parsedScreens[sessionID], kept.screen == screen { observedBilling = kept.billing; parsedScreen = kept.parsed }
+        else {
+            observedBilling = BackendUsagePlanParser.billing(screen: screen); parsedScreen = BackendUsagePlanParser.parse(screen: screen)
+            parsedScreens[sessionID] = (screen, observedBilling, parsedScreen)
+        }
+        if let observedBilling { billing[account.key] = observedBilling }
+        guard let parsed = parsedScreen else { return }
         let now = BackendUsageIO.now(), previous = plans[sessionID]
         let identical = previous?.parsed.limits == parsed.limits && previous?.parsed.source == parsed.source && previous?.parsed.message == parsed.message
         let plan = Plan(parsed: parsed, firstSeen: identical ? previous!.firstSeen : now, captured: now); plans[sessionID] = plan
@@ -247,7 +256,7 @@ public actor BackendUsageService {
             await planLimits.noteOutput(id, text)
             if subscriptions[id] != nil || planSubscriptions[id] != nil { scheduleCapture(id) }
         case .status(let id, _): if subscriptions[id] != nil { scheduleBroadcast() }
-        case .removed(let id, _): plans[id] = nil; await planLimits.drop(id); forgetWatches(id); scheduleBroadcast()
+        case .removed(let id, _): plans[id] = nil; parsedScreens[id] = nil; await planLimits.drop(id); forgetWatches(id); scheduleBroadcast()
         case .exit: scheduleBroadcast()
         }
     }
@@ -322,7 +331,7 @@ public actor BackendUsageService {
             let key = account.key, watch = BackendUsageFileWatch { [weak self] in Task { await self?.dataChanged(key) } }
             let paths = try await usageWatchPaths(account)
             do { guard try watch.install(paths: paths) > 0 else { throw NativeRPCError(code: "missing-capability", message: "No existing account usage directory can be monitored.") }; watchers[account.key] = watch }
-            catch { unwatch(sessionID: sessionID, ownerID: ownerID); throw error }
+            catch { watchers[account.key] = nil }
         }
         return try await read(sessionID: sessionID).wireValue
     }
@@ -350,24 +359,28 @@ public actor BackendUsageService {
     public func contextWindow(sessionID: String, context: NativeRPCContext) async throws -> NativeRPCValue {
         let observed = BackendUsageIO.now()
         func blank(_ provider: String?, _ state: String, _ detail: String) -> NativeRPCValue { BackendUsageIO.object([("provider", BackendUsageIO.string(provider)), ("state", .string(state)), ("tokens", .null), ("window", .null), ("percent", .null), ("windowBasis", .null), ("model", .null), ("modelLabel", .null), ("source", .null), ("reportedAt", .number(0)), ("observedAt", .number(observed)), ("detail", .string(detail))]) }
-        guard let metadata = await lifecycle.metadata(sessionID: sessionID) else { return blank(nil, "not-reported", "That session is not running here, so its folder and transcript are unknown.") }
-        let provider = metadata.observedAgentProvider ?? metadata.session.provider, cwd = metadata.session.cwd
-        guard ["claude", "codex"].contains(provider) else {
-            return blank(provider, "not-reported", provider == "gemini"
-                ? "Gemini does not record how full its context window is. Its session files hold the conversation and no token counts at all, so there is nothing here to read — this is not a reading that is late, it is one Gemini never writes."
-                : provider == "shell" ? "This tab is a plain shell, so there is no model and no context window to measure."
-                : "This agent does not write down how full its context window is, so there is nothing to read.")
+        guard let metadata = await sessionMeta(sessionID) else { return blank(nil, "not-reported", "No session reading yet.") }
+        let provider = metadata.observed ?? metadata.session.provider, cwd = metadata.session.cwd
+        guard ["claude", "codex", "gemini"].contains(provider) else { return blank(provider, "not-reported", "No context reading.") }
+        let live = await lifecycle.metadata(sessionID: sessionID)
+        let namedID = live?.observedCLIConversationID ?? metadata.session.agentSessionId
+        guard let account = try await account(sessionID: sessionID, provider: provider), let home = account.configDirectory else {
+            return blank(provider, "nothing-yet", "No account reading yet.")
         }
-        let namedID = metadata.observedCLIConversationID ?? metadata.session.agentSessionId
+        try await cost.authorizeDataDirectory(home, context: context)
+        if provider == "gemini" {
+            guard let target = try BackendTaskAgentTranscripts.target(provider: provider, configDirectory: home, cwd: cwd,
+                createdAt: metadata.session.createdAt, knownID: namedID) else { return blank(provider, "nothing-yet", "No context reading yet.") }
+            return try Self.geminiContext(target: target, now: observed)
+        }
         var candidates: [(path: String, id: String, modified: Double)] = [], roots: [String] = []
         if provider == "claude" {
             // The session's own folder, open project or not (27 Oct walk, i).
             // 28 Oct (CPU): a session that knows its conversation looks up only that transcript.
-            let own = try await cost.sessionTranscripts(folder: cwd, context: context, named: namedID); roots = try NativeTranscriptPaths.approvedRoots(own.scope)
+            let own = try await cost.sessionTranscripts(folder: cwd, context: context, named: namedID, configDirectory: home); roots = try NativeTranscriptPaths.approvedRoots(own.scope)
             let files = own.files
             candidates = files.filter { namedID == nil || $0.sessionID == namedID }.map { ($0.path, $0.sessionID, $0.modifiedAt) }
         } else {
-            guard let account = try await account(sessionID: sessionID, provider: provider), let home = account.configDirectory else { return blank(provider, "nothing-yet", "This app does not know which Codex account this session runs as, so it cannot find the rollout that would carry the figure.") }
             // Account attribution is necessary but filesystem grants are still
             // checked by the same caller-bound transcript scope.
             try await cost.authorizeDataDirectory(home, context: context)
@@ -398,6 +411,10 @@ public actor BackendUsageService {
         if provider == "codex" {
             for candidate in candidates {
                 guard let size = sizeOf(candidate.path), size > 0 else { continue }
+                let latestModel = try tailOf(candidate.path, 1024 * 1024)?.0.components(separatedBy: "\n").reversed().compactMap { line -> String? in
+                    guard let raw = try? NativeRPCValue.parseJSON(Data(line.utf8)), raw["type"].string == "turn_context" else { return nil }
+                    return raw["payload"]["model"].string
+                }.first
                 var found: (tokens: Double, window: Double?, at: Double)?
                 scan: for amount in steps {
                     guard let tail = try tailOf(candidate.path, amount) else { break }
@@ -406,7 +423,13 @@ public actor BackendUsageService {
                     }
                     if min(amount, size) >= size { break }
                 }
-                guard let found else { continue }
+                guard let found else {
+                    if namedID != nil, let latestModel {
+                        return blank("nothing-yet", "No context reading yet.")
+                            .setting("model", .string(latestModel)).setting("modelLabel", .string(modelLabel(latestModel)))
+                    }
+                    continue
+                }
                 let rivals = candidates.filter { $0.path != candidate.path && abs($0.modified - candidate.modified) <= rival }.count
                 let percent = found.window.flatMap { $0 > 0 ? found.tokens / $0 * 100 : nil }
                 var detail: String
@@ -416,7 +439,7 @@ public actor BackendUsageService {
                     detail += " Read from the most recent rollout Codex filed for this folder, and \(rivals == 1 ? "one other Codex conversation" : "\(rivals) other Codex conversations") here \(rivals == 1 ? "was" : "were") active at the same time — Codex cannot be told which conversation to open, so if you have more than one session here this may be the other one's."
                 }
                 return BackendUsageIO.object([("provider", .string("codex")), ("state", .string("ok")), ("tokens", .number(found.tokens)), ("window", BackendUsageIO.number(found.window)), ("percent", BackendUsageIO.number(percent)),
-                    ("windowBasis", found.window == nil ? .null : .string("reported")), ("model", .null), ("modelLabel", .null),
+                    ("windowBasis", found.window == nil ? .null : .string("reported")), ("model", BackendUsageIO.string(latestModel)), ("modelLabel", BackendUsageIO.string(latestModel.map(modelLabel))),
                     ("source", BackendUsageIO.object([("path", .string(candidate.path)), ("sessionId", .string(candidate.id)), ("chosen", .string(rivals > 0 ? "inferred" : "named")), ("rivals", .number(Double(rivals)))])),
                     ("reportedAt", .number(found.at)), ("observedAt", .number(observed)), ("detail", .string(detail))])
             }

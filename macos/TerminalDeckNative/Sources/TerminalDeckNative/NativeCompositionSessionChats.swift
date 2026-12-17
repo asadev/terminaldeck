@@ -99,7 +99,7 @@ extension NativeCompositionProduction {
                         let direction = try operation.direction(args)
                         let name: String
                         if id == "hoot" {
-                            guard resolved.caller.kind == .local, caller.sessionID.isEmpty || caller.sessionID != hootRuntime?.structuredChat?.conversationID else {
+                            guard resolved.caller.reachesLikeHoot, caller.sessionID.isEmpty || caller.sessionID != hootRuntime?.structuredChat?.conversationID else {
                                 throw NativeRPCError(code: "access-denied", message: "This draft belongs to the Mac's owner.")
                             }
                             name = "Hoot"
@@ -109,7 +109,7 @@ extension NativeCompositionProduction {
                             name = TerminalAgent.name(meta.provider)
                         }
                         let change = try operation.changes(args)
-                        if let refusal = try operation.refusal(args, local: resolved.caller.kind == .local) {
+                        if let refusal = try operation.refusal(args, local: resolved.caller.reachesLikeHoot) {
                             throw NativeRPCError(code: "not-granted", message: refusal)
                         }
                         // U11 (#22): a file an AI attaches must sit inside that caller's own file grants (the same
@@ -131,8 +131,9 @@ extension NativeCompositionProduction {
                             let receipt = try await Task { @MainActor in
                                 let model = NativeHootChatModel.queueOwner(id) ?? NativeHootChatModel.forSession(id, name: name)
                                 await model.start()
-                                let queued = try await model.queueCapture(text: text, paths: attachPaths,
-                                    source: .object([.init("kind", .string("capture")), .init("senderName", .string(sender.name))]))
+                                let queued = try await model.queueCapture(text: BackendConnectedAgentDelivery.message(text, caller: resolved.caller), paths: attachPaths,
+                                    source: .object([.init("kind", .string("capture")), .init("senderName", .string(sender.name))]),
+                                    authenticatedContext: resolved.caller.kind == .key ? BackendConnectedAgentDelivery.context(.object([]), caller: resolved.caller) : nil)
                                 return model.attachmentLimits.wire.setting("queuedId", .string(queued)).setting("accepted", .bool(true))
                             }.value
                             return .value(receipt)
@@ -171,7 +172,17 @@ extension NativeCompositionProduction {
                                 if let text = args["text"].string { try model.setDraftText(text) }
                                 return model.composerDraft.wire
                             }
-                            if verb == "attachments" { return try model.attachmentTool(direction, paths: attachPaths) }
+                            if verb == "attachments" {
+                                if direction == "send", resolved.caller.kind == .key {
+                                    var draft = model.composerDraft
+                                    draft.text = BackendConnectedAgentDelivery.message(draft.text, caller: resolved.caller)
+                                    _ = try await NativeGrantedFiles.paths(draft.attachments.map { $0.url.path }, authority: fileAuthority, context: gate.authority.rpc(caller))
+                                    try model.attachmentLimits.validateFiles(draft.attachments.map(\.url))
+                                    model.send(draft, context: BackendConnectedAgentDelivery.context(.object([]), caller: resolved.caller))
+                                    return model.attachmentLimits.wire
+                                }
+                                return try model.attachmentTool(direction, paths: attachPaths)
+                            }
                             if verb == "recovery" { return try model.recover(direction) }
                             if verb == "children" {
                                 return direction == "read" ? .array(model.childTasks) : try await model.stopChild(args["request"].requireString("task ID", nonempty: true))
@@ -216,7 +227,7 @@ extension NativeCompositionProduction {
                         let messageID = BackendChatRetryIdentity.messageID(args["clientMessageId"].string,
                             caller: callerID, conversation: id, text: text, frame: args)
                         let wanted = args["references"].elements ?? []
-                        if wanted.isEmpty { value = try await BackendSessionDirectory.say(id, text: text, chats: chats, rows: gate.authority.sessionViews(), clientMessageID: messageID,
+                        if wanted.isEmpty { value = try await BackendSessionDirectory.say(id, text: text, chats: chats, rows: gate.authority.sessionViews(), clientMessageID: messageID, caller: resolved.caller,
                             readTarget: { _ = try await gate.authority.requireSession(id, native: caller) }) }
                         else {
                             guard let referenceFiles else { throw NativeRPCError(code: "unavailable", message: "Project file context is not ready.") }
@@ -224,7 +235,7 @@ extension NativeCompositionProduction {
                             let references = try await BackendChatReferences.read(wanted, root: meta.cwd, service: referenceFiles, context: rpc)
                             let sender = await lifecycle.conversationSender(resolved.caller)
                             let context = NativeRPCValue.object([.init("files", .array(references)), .init("source", .object([.init("kind", .string("agent")), .init("title", .string("Message from " + sender.name)), .init("sessionId", .string(caller.sessionID))]))])
-                            value = try await BackendSessionDirectory.say(id, text: text, chats: chats, rows: gate.authority.sessionViews(), context: context, clientMessageID: messageID,
+                            value = try await BackendSessionDirectory.say(id, text: text, chats: chats, rows: gate.authority.sessionViews(), context: context, clientMessageID: messageID, caller: resolved.caller,
                             readTarget: { _ = try await gate.authority.requireSession(id, native: caller) })
                         }
                     case "files":
@@ -279,7 +290,7 @@ extension NativeCompositionProduction {
                 let action = try args["do"].requireString("do", nonempty: true)
                 let name: String
                 if target == "hoot" {
-                    guard resolved.caller.kind == .local, caller.sessionID.isEmpty || caller.sessionID != hootRuntime?.structuredChat?.conversationID else {
+                    guard resolved.caller.reachesLikeHoot, caller.sessionID.isEmpty || caller.sessionID != hootRuntime?.structuredChat?.conversationID else {
                         throw NativeRPCError(code: "access-denied", message: "This Hoot conversation belongs to the Mac's owner; Hoot cannot queue messages to itself.")
                     }
                     name = "Hoot"
@@ -298,7 +309,9 @@ extension NativeCompositionProduction {
                     let found = NativeHootChatModel.queueOwner(target)
                     let model = found ?? NativeHootChatModel.forSession(target, name: name)
                     if action == "queue" { await model.start() }
-                    return try await model.queueTool(action, id: args["id"].string, text: args["text"].string, before: args["beforeId"].string, context: context)
+                    return try await model.queueTool(action, id: args["id"].string,
+                        text: args["text"].string.map { BackendConnectedAgentDelivery.message($0, caller: resolved.caller) },
+                        before: args["beforeId"].string, context: BackendConnectedAgentDelivery.context(context, caller: resolved.caller), caller: resolved.caller)
                 }.value
                 await gate.noteResult(caller, .object([.init("sessionId", .string(target)), .init("action", .string(action))]))
                 return .value(value)

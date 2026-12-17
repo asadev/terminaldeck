@@ -2,6 +2,153 @@ import Foundation
 import Darwin
 import TerminalDeckNativeCore
 
+
+/// Admission state only. Bytes, originals, marks and receipts remain in the retained owner.
+/// An ordinary actor job and G02 reserve the owner's SAME exclusion; they never nest it.
+struct BackendCloudOrdinaryFileBinding: Sendable {
+  let access: BackendArrivalB1FileAuthority.OwnerAccess?
+  let fence: CloudArrivalWriteLifetime
+  let files: BackendArrivalB1FileAuthority?
+  let sources: [String: BackendArrivalB1FileAuthority.Binding]
+
+  init(access: BackendArrivalB1FileAuthority.OwnerAccess? = nil,
+    fence: CloudArrivalWriteLifetime = .init(), files: BackendArrivalB1FileAuthority? = nil,
+    sources: [String: BackendArrivalB1FileAuthority.Binding] = [:]) {
+    self.access = access; self.fence = fence; self.files = files; self.sources = sources
+  }
+
+  func withCommit<T>(_ operation: () throws -> T) throws -> T {
+    if let access {
+      if let secret = BackendArrivalW3Keys.mutationAuthority, secret.account !== access.account {
+        throw ArrivalFailure.identityMismatch
+      }
+      return try BackendArrivalB1FileAuthority.withMutation(account: access.account, attachment: access.generation) {
+        func commit() throws -> T {
+          try BackendArrivalB1FileAuthority.withMutation(account: fence) {
+            try access.check()
+            return try BackendArrivalW3Keys.withCurrentOwnerMutationInsideAccount(operation)
+          }
+        }
+        if let attachment = access.attachment {
+          return try BackendArrivalB1FileAuthority.withMutation(account: attachment, operation: commit)
+        }
+        return try commit()
+      }
+    }
+    return try BackendArrivalW3Keys.withCurrentOwnerMutation {
+      try BackendArrivalB1FileAuthority.withMutation(account: fence, operation: operation)
+    }
+  }
+
+  func source(for destination: URL) throws -> String {
+    let path = destination.standardizedFileURL.path
+    let matches = sources.flatMap { id, binding in
+      binding.roots.compactMap { root -> (String, Int)? in
+        let registered = root.standardizedFileURL.path
+        return path == registered || path.hasPrefix(registered + "/") ? (id, registered.utf8.count) : nil
+      }
+    }
+    guard let depth = matches.map(\.1).max() else { throw ArrivalFailure.unavailable }
+    let ids = Set(matches.filter { $0.1 == depth }.map(\.0))
+    guard ids.count == 1, let id = ids.first else { throw ArrivalFailure.unavailable }
+    return id
+  }
+
+  func register(exclusion: BackendArrivalB1FileAuthority.Exclusion) throws {
+    guard let access, let files, !sources.isEmpty else { throw ArrivalFailure.unavailable }
+    try withCommit {
+      // Validate the entire handover before registering any source. IDs come from the real
+      // registry/format owner; a path is used only to select an already registered binding.
+      for binding in sources.values {
+        guard binding.exclusion === exclusion, binding.account === access.account,
+          !binding.roots.isEmpty else { throw ArrivalFailure.identityMismatch }
+        try binding.check()
+      }
+      do {
+        for id in sources.keys.sorted() {
+          guard let binding = sources[id] else { throw ArrivalFailure.unavailable }
+          let live = BackendArrivalB1FileAuthority.Binding(roots: binding.roots, exclusion: binding.exclusion,
+            additionalExclusions: binding.additionalExclusions, account: binding.account, attachment: binding.attachment,
+            check: {
+              try fence.check()
+              try access.generation.check()
+              try access.attachment?.check()
+              try binding.check()
+            })
+          try files.registerArrivalOwner(sourceId: id, binding: live)
+        }
+      } catch {
+        // G02 exposes no batch/unregister API. A failed partial handover is inert even
+        // if the registry has already accepted an earlier source from this handover.
+        fence.invalidate()
+        throw error
+      }
+    }
+  }
+}
+
+/// The ordinary Data writer reuses W1's descriptor-relative filesystem primitives.
+/// It accepts no archive, portable identity or keeper state; the caller retains losers first.
+enum BackendCloudOrdinaryFileDisk {
+  typealias Directory = BackendArrivalW1Projects.Files.Directory
+
+  static func write(root: URL, relative: String, bytes: Data, expecting: String?, modified: Int64?, mode requestedMode: UInt16? = nil) throws {
+    let parts = relative.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+    guard !parts.isEmpty, parts.allSatisfy(PortablePath.validSegment), let name = parts.last else {
+      throw ArrivalReceiveFailure.unsafePath
+    }
+    let top = try Directory(root, create: false)
+    let parent = try top.child(Array(parts.dropLast()), create: true)
+    guard try parent.existingHash(name) == expecting else { throw CloudFailure.versionChanged }
+    var mode: UInt16 = 0o644
+    if expecting != nil {
+      let old = try parent.file(name, flags: O_RDONLY)
+      defer { Darwin.close(old) }
+      var info = stat()
+      guard fstat(old, &info) == 0 else { throw ArrivalReceiveFailure.diskIO }
+      mode = UInt16(info.st_mode & 0o777)
+    }
+    if let requestedMode { mode = requestedMode }
+    let temporary = ".td-ordinary-" + UUID().uuidString.lowercased()
+    let staged = try parent.file(temporary, flags: O_CREAT | O_EXCL | O_RDWR)
+    var canUnlink = true
+    defer {
+      Darwin.close(staged)
+      if canUnlink { unlinkat(parent.fd, temporary, 0) }
+    }
+    try Directory.write(staged, offset: 0, bytes: bytes)
+    if let modified { try Directory.metadata(staged, mode: mode, modified: modified) }
+    else if fchmod(staged, mode_t(mode)) != 0 { throw ArrivalReceiveFailure.diskIO }
+    try Directory.sync(staged)
+    let expected = CloudSyncBytes.hash(bytes)
+    let prepared = try Directory.digest(staged)
+    guard prepared.hash == expected, prepared.bytes == Int64(bytes.count) else { throw CloudFailure.checksumMismatch }
+    if let expecting {
+      guard renameatx_np(parent.fd, temporary, parent.fd, name, UInt32(RENAME_SWAP)) == 0 else {
+        throw ArrivalReceiveFailure.diskIO
+      }
+      canUnlink = false
+      if (try? parent.hash(temporary)) != expecting {
+        // Keep both names if rollback itself fails; unknown displaced bytes must never be
+        // removed by cleanup. A receipt is withheld in either failure case.
+        if renameatx_np(parent.fd, temporary, parent.fd, name, UInt32(RENAME_SWAP)) == 0 { canUnlink = true }
+        try Directory.sync(parent.fd)
+        throw CloudFailure.versionChanged
+      }
+      canUnlink = true
+    } else {
+      guard linkat(parent.fd, temporary, parent.fd, name, 0) == 0 else { throw CloudFailure.versionChanged }
+      // The temporary hard name must go before independent readback rejects multiply linked files.
+      guard unlinkat(parent.fd, temporary, 0) == 0 else { throw ArrivalReceiveFailure.diskIO }
+    }
+    if canUnlink, expecting != nil {
+      guard unlinkat(parent.fd, temporary, 0) == 0 else { throw ArrivalReceiveFailure.diskIO }
+    }
+    try Directory.sync(parent.fd)
+    guard try parent.hash(name) == expected else { throw CloudFailure.checksumMismatch }
+  }
+}
+
 /// Only the root's absence is reported. Individual missing files are persistent local marks, never questions.
 public struct CloudFolderAnswer: Sendable, Equatable {
     public let folderMissing: Bool
@@ -96,6 +243,154 @@ public actor BackendCloudFolder {
     private var built: BackendCloudBrainFiles?
     private var opened: BackendCloudBrainFilesDatabase?
     private var keeperMade: BackendCloudVersionKeeper?
+    /// 13 Dec: this owner already set a damaged state folder aside once (`openStartingFreshIfDamaged`).
+    private var startedFresh = false
+    private var knownRecoveryBoundary: BackendCloudStateAside.Boundary?
+    private func recoveryBoundary() -> BackendCloudStateAside.Boundary {
+        if let knownRecoveryBoundary { return knownRecoveryBoundary }
+        let boundary = BackendCloudStateAside.boundary(stateRoot)
+        if boundary != .unreadable { knownRecoveryBoundary = boundary }
+        return boundary
+    }
+    /// Until the boundary is readable, use the recovery rules and leave placement waiting.
+    func startedFreshHere() -> Bool { recoveryBoundary() != .ordinary }
+    // MARK: After a fresh start (15 Dec 2026; notes/review-20261212/final2/SYNC-WRITES.md, part 11)
+    //
+    // This kind's state was set aside on this Mac, so this owner no longer knows which files he deleted or moved here. The
+    // Cloud still holds what the other Macs sent before that day (MacBook: 26,000 packs of the Mac mini, up to 25 Nov).
+    // 1. Until every Mac of the account understands this kind (what its own sends wait for), and while the disk is low, those
+    //    packs stay in the Cloud: not fetched, not written, not lost.
+    // 2. Later they never write by themselves either. A file that is not here is listed as "Not on this Mac" with Bring back,
+    //    a newer file of his is never replaced, and a removal never takes a file from his folder.
+    // What the other Macs send after that day is not touched by rule 2.
+
+    /// Below this, a Mac that started fresh takes no more of this kind: the old packs alone could fill a small disk.
+    static let freshStartFreeBytes: Int64 = 15_000_000_000
+    enum ArrivalHold: Equatable { case macs([String]), disk }
+    private(set) var arrivalHold: ArrivalHold?
+    private var arrivalHoldSaid: String?
+    private var arrivalsCheckedAt: Int64?
+    /// True while nothing of this kind may come in. Asks again at most once a minute, or at once (`now`).
+    @discardableResult public func arrivalsWait(now asked: Bool = false) async -> Bool {
+        guard startedFreshHere(), let outbox else { return false }
+        let t = now()
+        if !asked, let last = arrivalsCheckedAt, t >= last, t - last < 60_000 { return arrivalHold != nil }
+        arrivalsCheckedAt = t
+        var next: ArrivalHold?
+        if !(await everyMacUnderstands()) { next = .macs(await whoWaits()) }
+        else if let free = freeDisk(), free < Self.freshStartFreeBytes { next = .disk }
+        // Told every time it is asked: a sync core made anew does not know it.
+        if next != nil { await outbox.hold(domains: [profile.domain]) } else { await outbox.takeAgain(domains: [profile.domain]) }
+        let said: String?
+        switch next {
+        case .macs?: said = "every Mac has updated"
+        case .disk?: said = "this Mac has 15 GB free"
+        case nil: said = nil
+        }
+        if said != arrivalHoldSaid {
+            CloudSyncDiagnostics.shared.info(profile.label + (said.map { ": its state started fresh on this Mac, so what the other Macs sent stays in the Cloud until " + $0 }
+                ?? ": files from the other Macs come in again"))
+        }
+        arrivalHold = next; arrivalHoldSaid = said
+        return next != nil
+    }
+    /// One such record (a file comes in many; asked once per pack). True when it is only listed: this Mac has no file there, and
+    /// cannot know whether he deleted it. Only a file that may be replaced is read.
+    private func onlyListed(_ path: String, hash: String, createdAt: Int64) throws -> Bool {
+        // A place that is marked is never written by an arrival; as a waiting one it would only take the others' turn.
+        if let mark = try deleteState().mark(at: path) { return mark.mark == .notOnThisMac }
+        guard roots.locate(path) != nil else { return false }
+        let known = try base(path), stamp = CloudFolderDisk.stamp(roots, path)
+        if CloudFolderDisk.caseClash(roots, path) || (known == nil && stamp == nil && CloudFolderDisk.read(roots, path) == .absent) {
+            try deleteState().putMark(.init(place: path, mark: .notOnThisMac, at: now()))
+            return true
+        }
+        // His file equals a version this owner read only now; that says nothing about which is newer. Let the times decide.
+        if let known, known.hash != hash, let stamp, stamp.modified > createdAt,
+           case .file(let bytes) = CloudFolderDisk.read(roots, path), BackendCloudBrainMemoryHash.bytes(bytes) == known.hash { try setBase(path, nil) }
+        return false
+    }
+    /// Places that still wait to be written (`folder_arrived`) and came from before the fresh start (`folder_arrived_old`): the
+    /// pack's time is known only when it arrives, and the file may go meanwhile. Rows an earlier build left half-way did not say
+    /// which they are, or used a rounded boundary: on the first use by this build they all count as old.
+    private var leftRowsNoted = false
+    private func noteRowsLeftByAnEarlierBuild() throws {
+        guard !leftRowsNoted, startedFreshHere() else { return }
+        if try control("recoveryBoundaryApplied") == nil {
+            let db = try state()
+            try db.transaction {
+                try db.run("INSERT OR IGNORE INTO folder_arrived_old(path) SELECT path FROM folder_arrived", [])
+                try setControl("recoveryBoundaryApplied", "1")
+            }
+        }
+        leftRowsNoted = true
+    }
+    private func noteArrived(_ path: String, old: Bool) throws {
+        if try deleteState().mark(at: path)?.mark == .notOnThisMac {
+            try dropArrived(path)
+            return
+        }
+        let db = try state()
+        try db.transaction {
+            try db.run("INSERT OR IGNORE INTO folder_arrived(path) VALUES (?)", [.text(path)])
+            // Keep an older arrival's protection if we could not yet check for a local absence.
+            if old { try db.run("INSERT OR IGNORE INTO folder_arrived_old(path) VALUES (?)", [.text(path)]) }
+        }
+    }
+    private func dropArrived(_ path: String) throws {
+        let db = try state()
+        try db.transaction {
+            try db.run("DELETE FROM folder_arrived WHERE path=?", [.text(path)])
+            try db.run("DELETE FROM folder_arrived_old WHERE path=?", [.text(path)])
+            try db.run("DELETE FROM folder_arrived_versions WHERE path=?", [.text(path)])
+        }
+    }
+    private func arrivedOld(_ path: String) throws -> Bool {
+        guard startedFreshHere() else { return false }
+        return try state().first("SELECT 1 FROM folder_arrived_old WHERE path=?", [.text(path)]) != nil
+    }
+    public nonisolated let arrivalLocks: BackendArrivalB1FileAuthority.Locks
+    public nonisolated let arrivalExclusion = BackendArrivalB1FileAuthority.Exclusion()
+    private var arrivalFileAccess: BackendArrivalB1FileAuthority.OwnerAccess?
+    private var arrivalWriter = BackendCloudOrdinaryFileBinding()
+    private var arrivalJob: BackendCloudOrdinaryFileBinding?
+    private var arrivalJobRoots: [String: URL]?
+    public func arrivalBindFiles(_ access: BackendArrivalB1FileAuthority.OwnerAccess) throws {
+        try installArrivalWriter(.init(access: access))
+    }
+    /// The G02 supplier hands over its real current registry/session/root bindings.
+    /// The compatible access-only overload remains available to old compositions.
+    public func arrivalBindFiles(_ access: BackendArrivalB1FileAuthority.OwnerAccess,
+        files: BackendArrivalB1FileAuthority, sources: [String: BackendArrivalB1FileAuthority.Binding]) throws {
+        let expected = roots.single.map { [$0] } ?? Array(roots.all.values)
+        let registered = sources.values.flatMap(\.roots)
+        guard !expected.isEmpty, Set(expected.map { $0.standardizedFileURL }) == Set(registered.map { $0.standardizedFileURL }) else {
+            throw ArrivalReceiveFailure.unsafePath
+        }
+        let next = BackendCloudOrdinaryFileBinding(access: access, files: files, sources: sources)
+        try next.register(exclusion: arrivalExclusion)
+        try installArrivalWriter(next)
+    }
+    func arrivalOrdinaryBinding() -> BackendCloudOrdinaryFileBinding { arrivalWriter }
+    private func installArrivalWriter(_ next: BackendCloudOrdinaryFileBinding) throws {
+        try next.withCommit {}
+        arrivalWriter.fence.invalidate()
+        arrivalWriter = next; arrivalFileAccess = next.access
+    }
+    func ordinaryBindingSnapshot() -> BackendCloudOrdinaryFileBinding { arrivalWriter }
+
+    public func arrivalUnbindFiles(_ id: UUID) {
+        guard arrivalFileAccess?.id == id else { return }
+        arrivalWriter.fence.invalidate()
+        arrivalWriter = .init(); arrivalFileAccess = nil
+    }
+    private var arrivalObservers: [UUID: @Sendable () -> Void] = [:]
+    public func arrivalObserve(_ changed: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID(); arrivalObservers[id] = changed; return id
+    }
+    public func arrivalUnobserve(_ id: UUID) { arrivalObservers[id] = nil }
+    private func arrivalChanged() { for changed in arrivalObservers.values { changed() } }
+
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var watcher: DeckMemoryWatcher?
@@ -123,14 +418,15 @@ public actor BackendCloudFolder {
     public init(deviceId: String, folder: URL, stateRoot: URL, versionsRoot: URL? = nil, kind: CloudFileKind = .cloudFolder, roots: CloudFolderRoots? = nil,
                 everyMacUnderstands: @escaping @Sendable () async -> Bool,
                 freeDisk: (@Sendable () -> Int64?)? = nil,
-                now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) throws {
+                now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+                arrivalLocks: BackendArrivalB1FileAuthority.Locks = .init()) throws {
         guard UUID(uuidString: deviceId) != nil, folder.isFileURL, stateRoot.isFileURL else { throw CloudFailure.invalidRequest }
         let state = stateRoot.standardizedFileURL.path, mine = folder.standardizedFileURL.path
         guard state != mine, !state.hasPrefix(mine + "/"), !mine.hasPrefix(state + "/") else { throw CloudFailure.unsafeConfiguration }
         self.deviceId = deviceId.lowercased(); self.folder = folder.standardizedFileURL; self.stateRoot = stateRoot.standardizedFileURL
         self.roots = roots ?? CloudFolderRoots(single: folder.standardizedFileURL)
         self.versionsRoot = versionsRoot ?? BackendCloudVersionKeeper.root(besideStateRoot: stateRoot)
-        self.everyMacUnderstands = everyMacUnderstands; self.now = now
+        self.everyMacUnderstands = everyMacUnderstands; self.now = now; self.arrivalLocks = arrivalLocks
         self.profile = kind; self.inventoryRows = [kind.inventoryRow]
         let near = stateRoot
         self.freeDisk = freeDisk ?? { Self.freeBytes(near: near) }
@@ -149,11 +445,115 @@ public actor BackendCloudFolder {
 
     // MARK: One job at a time
 
-    func enter() async {
-        guard busy else { busy = true; return }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in waiters.append(continuation) }
+    private func enterQueue() async {
+        if busy {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in waiters.append(continuation) }
+        } else { busy = true }
     }
-    func leave() { if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() } }
+    private func leaveQueue() {
+        if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
+    }
+    func enter() async {
+        await enterQueue()
+        arrivalJob = arrivalWriter
+        arrivalJobRoots = roots.all
+        await arrivalExclusion.enterOrdinary()
+    }
+    func leave() {
+        arrivalJob = nil; arrivalJobRoots = nil
+        arrivalExclusion.left()
+        leaveQueue()
+    }
+
+    /// Compound edits share the same owner job as normal refresh/apply/storeWrite paths.
+    public func withArrivalFileEdit<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        await enter(); defer { leave() }
+        return try await operation()
+    }
+
+    public func withArrivalFileEdit<T: Sendable>(_ operation: @Sendable (isolated BackendCloudFolder) async throws -> T) async throws -> T {
+        await enter(); defer { leave() }
+        return try await operation(self)
+    }
+
+    /// Called only while this actor's ordinary exclusion is held, or by a synchronous
+    /// withExclusive caller. A mapping/account change during an await cannot bless old bytes.
+    func withOrdinaryFileCommit<T>(at destination: URL, privateCopy: Bool = false, operation: () throws -> T) throws -> T {
+        let binding = arrivalJob ?? arrivalWriter
+        // The private copy is this owner's own store, never a registered G02 destination.
+        let source: String? = try privateCopy ? nil : binding.files.map { _ in try binding.source(for: destination) }
+        let registered = source.flatMap { binding.sources[$0] }
+        // Writer class, not arrival class: a G02 arrival reservation on this root excludes it,
+        // while two ordinary owners never shut each other out machine-wide.
+        let reservation = try arrivalLocks.reserve([destination], arrival: false)
+        return try withExtendedLifetime(reservation) {
+            try binding.withCommit {
+                if let expected = arrivalJobRoots, expected != roots.all { throw CloudFailure.versionChanged }
+                try registered?.check()
+                return try operation()
+            }
+        }
+    }
+
+    /// G61 owns the historical body and replay journal. This caller never opens the Bin or
+    /// writes that keeper's private tables, and acquires no ordinary gate around its await.
+    public func arrivalRestore(entry: ArrivalEntry, original: ArrivalPinnedRangeStage.Original,
+        destination: URL, stage: ArrivalPinnedRangeStage,
+        lifetime: CloudArrivalWriteLifetime) async throws -> ArrivalPlacementReceipt {
+        let binding = arrivalWriter
+        guard let access = binding.access, let files = binding.files,
+            access.account === lifetime, access.kinds.contains(entry.kind) else { throw ArrivalFailure.unavailable }
+        try binding.withCommit {}
+        _ = try binding.source(for: destination)
+        let receipt = try await BackendArrivalOrdinaryFileRestore.restore(entry: entry, original: original,
+            destination: destination, files: files, stage: stage, lifetime: lifetime)
+        try binding.withCommit {
+            guard receipt.recordId == entry.recordId, receipt.versionId == entry.versionId,
+                receipt.rawSha256 == entry.rawSha256, receipt.normalizedSha256 == entry.normalizedSha256 else {
+                throw ArrivalReceiveFailure.ownerVerification
+            }
+            dirty = true; arrivalChanged()
+        }
+        return receipt
+    }
+
+    private func ordinaryWrite(_ path: String, bytes: Data, expecting: String?, cloneFrom: URL? = nil,
+        mirror: Bool = false, expectedMark: CloudDeleteMark? = nil, permission: CloudProjectFoldersRules.LocalPathPermission? = nil) throws {
+        guard let destination = CloudFolderDisk.url(roots, path), let place = roots.locate(path) else {
+            throw CloudFailure.unavailable
+        }
+        try withOrdinaryFileCommit(at: destination) {
+            guard permission?.isCurrent(path, in: roots) != false else { throw CloudFailure.versionChanged }
+            if arrivalFileAccess != nil, try deleteState().mark(at: path) != expectedMark { throw CloudFailure.versionChanged }
+            if (arrivalJob ?? arrivalWriter).files != nil {
+                try BackendCloudOrdinaryFileDisk.write(root: mirror ? copyRoot : place.root,
+                    relative: mirror ? path : place.relative, bytes: bytes, expecting: expecting, modified: nil)
+            } else if mirror { try CloudFolderDisk.write(copyRoot, path, bytes: bytes, expecting: expecting, cloneFrom: cloneFrom) }
+            else { try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: expecting, cloneFrom: cloneFrom) }
+        }
+    }
+
+    /// Bin, removal, restore and migration writes of this owner: the same G02 admission and final
+    /// fence as ordinaryWrite. The delete flow owns its marks; `unmarked` re-checks only a
+    /// caller that required no mark before its await.
+    private func ordinaryDisk(_ path: String, mirror: Bool, unmarked: Bool = false, _ body: () throws -> Void) throws {
+        if let destination = CloudFolderDisk.url(roots, path) {
+            try withOrdinaryFileCommit(at: destination) {
+                if unmarked, try deleteState().mark(at: path) != nil { throw CloudFailure.versionChanged }
+                try body()
+            }
+        } else if mirror {
+            try withOrdinaryFileCommit(at: copyRoot.appendingPathComponent(path), privateCopy: true) {
+                if unmarked, try deleteState().mark(at: path) != nil { throw CloudFailure.versionChanged }
+                try body()
+            }
+        } else { throw CloudFailure.unavailable }
+    }
+
+    public func arrivalFileCustody() throws -> BackendArrivalB1FileAuthority.Custody {
+        try BackendArrivalB1FileAuthority.Custody(keeper: keeper(), database: state(), marks: deleteState(),
+            kind: profile.keeperKind, device: deviceId, now: now, locks: arrivalLocks, routeKind: profile.keeperKind)
+    }
 
     // MARK: State
 
@@ -165,6 +565,9 @@ public actor BackendCloudFolder {
         CREATE TABLE IF NOT EXISTS folder_lines(path TEXT PRIMARY KEY, device TEXT NOT NULL, kept_until INTEGER NOT NULL, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS folder_control(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS folder_arrived(path TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS folder_arrived_old(path TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS folder_arrived_versions(path TEXT NOT NULL, version TEXT NOT NULL, hash TEXT NOT NULL,
+            origin TEXT NOT NULL, at INTEGER NOT NULL, case_clash INTEGER NOT NULL, PRIMARY KEY(path,version));
         CREATE TABLE IF NOT EXISTS folder_presence(path TEXT PRIMARY KEY, at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS folder_day(path TEXT PRIMARY KEY, day INTEGER NOT NULL, count INTEGER NOT NULL);
         """
@@ -189,17 +592,53 @@ public actor BackendCloudFolder {
         return made
     }
     var copyRoot: URL { stateRoot.appendingPathComponent("copy", isDirectory: true) }
+    /// 13 Dec (MacBook: `project-folders/folder.db` cut short when the Mac went off): both databases are opened before
+    /// this owner joins the sync core. One that is damaged sets the whole state folder aside, beside itself and never
+    /// deleted, and this owner starts fresh. Only the owner starts fresh: the sync core keeps its place in the Cloud's
+    /// feed, so nothing from before the damage is read again; this Mac's files are recorded and sent again as first
+    /// copies, which never replace the account's version on the other Macs (rule J). Nothing is recorded before the
+    /// "Cloud read" mark, and no delete is sent. Once per owner; a second damaged open is thrown as it is. His folder
+    /// and roots never move.
+    func openStartingFreshIfDamaged() async throws {
+        // The engine opens its own database lazily: its store id is read here so a damaged one is found now too.
+        do { _ = try state(); _ = try await core().storeId() }
+        catch let damaged as CloudStateDamaged {
+            guard !startedFresh else { throw damaged }
+            startedFresh = true
+            knownRecoveryBoundary = nil; leftRowsNoted = false
+            opened?.close(); opened = nil; built = nil; deleteStateMade = nil
+            let mine = [folder] + Array(roots.all.values) + (roots.single.map { [$0] } ?? [])
+            let aside: URL
+            do { aside = try BackendCloudStateAside.setAside(stateRoot, keeping: mine) }
+            catch {
+                // A failure after the move leaves its dated sibling available for the next recovery check.
+                CloudSyncDiagnostics.shared.info(stateRoot.lastPathComponent + ": " + damaged.description + "; could not finish setting its folder aside ("
+                    + CloudSyncDiagnostics.kind(error) + ")")
+                throw damaged
+            }
+            CloudSyncDiagnostics.shared.setAside(stateRoot.lastPathComponent + ": " + damaged.description + "; its folder was set aside as "
+                + aside.lastPathComponent + " (nothing deleted) and starts fresh")
+            _ = try state(); _ = try await core().storeId()
+        }
+    }
+    private func openBeforeJoining() async throws {
+        await enter()
+        defer { leave() }
+        try await openStartingFreshIfDamaged()
+    }
 
     struct Base: Equatable { let hash: String; let bytes: Int64; let modified: Int64 }
     func base(_ path: String) throws -> Base? {
         try state().first("SELECT hash,bytes,modified FROM folder_base WHERE path=?", [.text(path)]).map { Base(hash: $0.text(0), bytes: $0.int(1), modified: $0.int(2)) }
     }
     func setBase(_ path: String, _ value: Base?) throws {
-        if let value {
-            try state().run("INSERT OR REPLACE INTO folder_presence(path,at) VALUES (?,?)", [.text(path), .int(now())])
-            try state().run("INSERT OR REPLACE INTO folder_base(path,hash,bytes,modified) VALUES (?,?,?,?)", [.text(path), .text(value.hash), .int(value.bytes), .int(value.modified)])
-        } else {
-            try state().run("DELETE FROM folder_base WHERE path=?", [.text(path)])
+        try (arrivalJob ?? arrivalWriter).withCommit {
+            if let value {
+                try state().run("INSERT OR REPLACE INTO folder_presence(path,at) VALUES (?,?)", [.text(path), .int(now())])
+                try state().run("INSERT OR REPLACE INTO folder_base(path,hash,bytes,modified) VALUES (?,?,?,?)", [.text(path), .text(value.hash), .int(value.bytes), .int(value.modified)])
+            } else {
+                try state().run("DELETE FROM folder_base WHERE path=?", [.text(path)])
+            }
         }
     }
 
@@ -233,10 +672,10 @@ public actor BackendCloudFolder {
     static func itemKey(_ path: String) -> String { kind + ":" + path }
     /// This owner's keeper key for one path (the Cloud folder's is `itemKey` above).
     func itemKey(_ path: String) -> String { profile.keeperKind + ":" + path }
-    static func name(_ path: String) -> String { path.split(separator: "/").last.map(String.init) ?? path }
+    static func name(_ path: String) -> String { CloudProjectFoldersRules.originalPath(path).split(separator: "/").last.map(String.init) ?? path }
     /// The folder inside the Cloud folder, said as names ("Plans › 2026"); nil at the top.
     static func place(_ path: String) -> String? {
-        let parts = path.split(separator: "/").map(String.init)
+        let parts = CloudProjectFoldersRules.originalPath(path).split(separator: "/").map(String.init)
         return parts.count > 1 ? parts.dropLast().joined(separator: " › ") : nil
     }
     func folderPresent() -> Bool {
@@ -254,6 +693,10 @@ public actor BackendCloudFolder {
         self.outbox = outbox
         self.subjectHash = subjectHash
         do {
+            // 13 Dec: a damaged database is found here, before joining, and set aside once.
+            try await openBeforeJoining()
+            // Before it joins: no pack may come in first.
+            await arrivalsWait(now: true)
             try await outbox.register(adapter: self)
             let made = try BackendCloudBrainFilesPump(engine: try core(), outbox: CloudFileDeleteOutbox(base: outbox, expand: { [weak self] operations in
                 guard let self else { throw CloudFailure.unavailable }; return try await self.travelOperations(operations)
@@ -291,7 +734,7 @@ public actor BackendCloudFolder {
         pump = nil; outbox = nil; subjectHash = nil
         await running?.stop()
     }
-    func nudge() { dirty = true }
+    func nudge() { dirty = true; arrivalChanged() }
     /// 0.23.4 (faults 1 and 3): project folders hand pieces to the upload queue only while that queue holds less than
     /// 256 MB of them, the disk has 5 GB free, and every Mac of the account said it understands them. The rest waits
     /// here (clones of his files) and goes at the owner's next look. Other kinds keep their own caps, as before.
@@ -302,7 +745,11 @@ public actor BackendCloudFolder {
     }
     func gateOpen() async -> Bool { await everyMacUnderstands() }
     /// Kinds that clone (project folders): the file to clone a new copy from, so the private copy takes no extra disk space.
-    func cloneSource(folderFile path: String) -> URL? { profile.clonesCopies ? CloudFolderDisk.url(roots, path) : nil }
+    func cloneSource(folderFile path: String) -> URL? {
+        guard profile.clonesCopies, let url = CloudFolderDisk.url(roots, path),
+            (try? BackendArrivalProjects.Disk.local.node(url).type) == .file else { return nil }
+        return url
+    }
     func cloneSource(copyFile path: String) -> URL? { profile.clonesCopies ? copyRoot.appendingPathComponent(path) : nil }
     /// Project folders: one watcher per project folder on this Mac (file events only nudge the next look).
     private var rootWatchers: [DeckMemoryWatcher] = []
@@ -319,11 +766,22 @@ public actor BackendCloudFolder {
         }
     }
     /// Project folders: the projects on this Mac changed (added, moved, mapped). Their files are looked at next.
+    private var rootsResolver: (@Sendable ([String]) async throws -> [String: URL])?
+    public func setRootsResolver(_ resolve: @escaping @Sendable ([String]) async throws -> [String: URL]) {
+        rootsResolver = resolve
+    }
     public func setRoots(_ next: [String: URL]) {
         guard roots.isMany, next != roots.all else { return }
+        // A suspended writer captured under the old mapping can never commit.
+        let previous = arrivalWriter
+        previous.fence.invalidate()
         roots.set(next)
+        // Access-only (legacy) cuts continue under a fresh fence. A registered G02 cut stays refused
+        // until its supplier hands over the new roots; old registered roots are never reused.
+        if previous.files == nil { arrivalWriter = .init(access: previous.access) }
         if outbox != nil { watchRoots() }
         dirty = true
+        arrivalChanged()
     }
     /// The first pull after start has returned: this Mac has read the Cloud, so its own files may be recorded now.
     /// Kept: a Mac reads the Cloud first only once.
@@ -338,6 +796,7 @@ public actor BackendCloudFolder {
     }
 
     func lookIfDue() async {
+        await arrivalsWait()
         // 0.23.4: a pump held back (queue full, disk low, gate closed) tries again at each look.
         if let pump { await pump.resumeIfHolding() }
         let t = now()
@@ -368,10 +827,11 @@ public actor BackendCloudFolder {
     }
     /// One look inside the owner's serialized job.
     func lookBody() async throws {
-        guard try hasReadCloud() else { return }
+        guard try hasReadCloud(), recoveryBoundary() != .unreadable else { return }
         guard await everyMacUnderstands() else {
             let waiting = await whoWaits()
-            try setControl("gateWaiting", waiting.isEmpty ? nil : waiting.joined(separator: "\n"))
+            // 15 Dec: never nothing. Without a name the page called this kind complete while it sent nothing.
+            try setControl("gateWaiting", waiting.isEmpty ? "One of your devices" : waiting.joined(separator: "\n"))
             return
         }
         try setControl("gateWaiting", nil)
@@ -421,6 +881,7 @@ public actor BackendCloudFolder {
             catch { _ = CloudSyncDiagnostics.shared.report(profile.label + ": noting the files seen", error) }
         }
         defer { notePresence() }
+        var localPaths = CloudProjectFoldersRules.LocalPaths()
         for path in walk.files.keys.sorted() {
             if let pace = profile.bytesPerLook, recordedBytes >= pace { dirty = true; break }
             guard let entry = walk.files[path] else { continue }
@@ -429,7 +890,9 @@ public actor BackendCloudFolder {
             if mark?.mark == .onlyOnThisMac { continue }
             if mark != nil {
                 // A file back at a marked place: one path's error never stops the look (the mark stays; tried again).
-                do { _ = try await settle(path, engine: engine) } catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
+                guard let permission = localPaths.permission(path, in: roots) else { continue }
+                do { _ = try await settle(path, engine: engine, permission: permission) } catch CloudFailure.versionChanged {}
+                catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
                 continue
             }
             let known = try base(path)
@@ -457,7 +920,10 @@ public actor BackendCloudFolder {
             if versionsToday >= Int64(CloudFolderFormat.versionsPerDay), t - (seen?.int(2) ?? t) < CloudFolderFormat.stillAfterLimit { busy += 1; continue }
             let recorded: Bool
             // A path that is a file on one side and a folder on the other is skipped here (named on the page), never the look.
-            do { recorded = try await settle(path, engine: engine) } catch CloudFailure.unsafeConfiguration { continue }
+            guard let permission = localPaths.permission(path, in: roots) else { continue }
+            do { recorded = try await settle(path, engine: engine, permission: permission) }
+            catch CloudFailure.unsafeConfiguration { continue }
+            catch CloudFailure.versionChanged { continue }
             if recorded {
                 recordedBytes += entry.bytes
                 try db.run("""
@@ -544,18 +1010,20 @@ public actor BackendCloudFolder {
         return false
     }
     /// One path, folder to copy. True when the copy changed (the engine is told by the reconcile that follows).
-    func settle(_ path: String, engine: BackendCloudBrainFiles) async throws -> Bool {
+    func settle(_ path: String, engine: BackendCloudBrainFiles, permission: CloudProjectFoldersRules.LocalPathPermission? = nil) async throws -> Bool {
         // Review 14 Nov (point 7): its size and time are read before AND after its bytes; a file still being written waits.
         // A name that differs only by capitals from the file on disk is not that file (point 9).
-        guard profile.refusal(path) == nil, !CloudFolderDisk.caseClash(roots, path), let before = CloudFolderDisk.stamp(roots, path),
+        guard permission?.isCurrent(path, in: roots) != false, profile.refusal(path) == nil,
+              !CloudFolderDisk.caseClash(roots, path), let before = CloudFolderDisk.stamp(roots, path),
               case .file(let local) = CloudFolderDisk.read(roots, path) else { return false }
         afterReadForTests?(path)
-        guard CloudFolderDisk.stamp(roots, path) == before, Int64(local.count) == before.bytes,
+        guard permission?.isCurrent(path, in: roots) != false, CloudFolderDisk.stamp(roots, path) == before, Int64(local.count) == before.bytes,
               Int64(local.count) <= profile.maximumFileBytes else { return false }
         let localHash = BackendCloudBrainMemoryHash.bytes(local)
         // Final look 15 Nov (MUST 1): his "Cloud" choice survives a branch switch. Bytes this place held before come back
         // as "Only on this Mac" and are never uploaded; bytes never seen here are his new file.
         if try await cloudChoiceStands(path, localHash: localHash, engine: engine) { return false }
+        guard permission?.isCurrent(path, in: roots) != false else { return false }
         if let mark = try deleteState().mark(at: path) {
             if mark.mark == .onlyOnThisMac { return false }
             // J-7: an old checkout must never publish a rollback over a newer Cloud version. Review 15 Nov (point 10): the
@@ -563,25 +1031,26 @@ public actor BackendCloudFolder {
             // decides again and can never send the old checkout as a new version.
             if try await wasCloudVersion(path, hash: localHash, engine: engine),
                case .file(let newest) = CloudFolderDisk.read(copyRoot, path) {
+                guard permission?.isCurrent(path, in: roots) != false else { return false }
                 let hash = BackendCloudBrainMemoryHash.bytes(newest)
                 if hash != localHash {
                     guard try ensureSafetyCopy() else { return false }
                     try keepMine(path, at: now(), content: local, now: now())
                     try crashPointForTests?("j7:beforeWrite")
-                    try CloudFolderDisk.write(roots, path, bytes: newest, expecting: localHash)
+                    try ordinaryWrite(path, bytes: newest, expecting: localHash, expectedMark: mark, permission: permission)
                 }
                 try setBase(path, Base(hash: hash, bytes: Int64(newest.count), modified: CloudFolderDisk.modified(roots, path) ?? now()))
                 try deleteState().clearMark(at: path)
                 return false
             }
             // Unknown bytes are the person's new version ON TOP of the latest Cloud head, regardless of file dates.
-            guard try mayRecord(Int64(local.count)) else { return false }
+            guard permission?.isCurrent(path, in: roots) != false, try mayRecord(Int64(local.count)) else { return false }
             var expecting: String?
             if case .file(let bytes) = CloudFolderDisk.read(copyRoot, path) {
                 expecting = BackendCloudBrainMemoryHash.bytes(bytes)
                 try keepVersion(itemKey: itemKey(path), name: Self.name(path), place: Self.place(path), at: now(), device: deviceId, content: bytes, now: now())
             }
-            try CloudFolderDisk.write(copyRoot, path, bytes: local, expecting: expecting, cloneFrom: cloneSource(folderFile: path))
+            try ordinaryWrite(path, bytes: local, expecting: expecting, cloneFrom: cloneSource(folderFile: path), mirror: true, expectedMark: mark, permission: permission)
             try spent(Int64(local.count))
             try setBase(path, Base(hash: localHash, bytes: Int64(local.count), modified: CloudFolderDisk.modified(roots, path) ?? now()))
             try deleteState().clearMark(at: path)
@@ -601,7 +1070,7 @@ public actor BackendCloudFolder {
         }
         if copyHash == nil || copyHash == known?.hash {
             guard try mayRecord(Int64(local.count)) else { return false }
-            try CloudFolderDisk.write(copyRoot, path, bytes: local, expecting: copyHash, cloneFrom: cloneSource(folderFile: path))
+            try ordinaryWrite(path, bytes: local, expecting: copyHash, cloneFrom: cloneSource(folderFile: path), mirror: true, permission: permission)
             try spent(Int64(local.count))
             CloudFolderDisk.setModified(copyRoot, path, modified)
             try setBase(path, mine)
@@ -611,19 +1080,25 @@ public actor BackendCloudFolder {
             return true
         }
         // Both changed: the copy holds a version from another device not written here yet, the folder an edit not sent yet.
-        return try await bothChanged(path, local: local, localHash: localHash, modified: modified, engine: engine)
+        return try await bothChanged(path, local: local, localHash: localHash, modified: modified, engine: engine, permission: permission)
     }
 
     /// The one rule for one path whose folder file and copy both changed since they last agreed. True when the copy changed.
-    func bothChanged(_ path: String, local: Data, localHash: String, modified: Int64, engine: BackendCloudBrainFiles) async throws -> Bool {
+    func bothChanged(_ path: String, local: Data, localHash: String, modified: Int64, engine: BackendCloudBrainFiles,
+                     permission: CloudProjectFoldersRules.LocalPathPermission? = nil) async throws -> Bool {
         guard case .file(let copyBytes) = CloudFolderDisk.read(copyRoot, path) else { return false }
         let copyHash = BackendCloudBrainMemoryHash.bytes(copyBytes)
         guard let arrived = try await engine.currentVersion(sourceId: profile.sourceId, relative: path), arrived.rawHash == copyHash else { return false }
         let agreedAt = try await engine.latestTime(sourceId: profile.sourceId, relative: path, versions: arrived.parents)
+        guard permission?.isCurrent(path, in: roots) != false else { return false }
         let t = now()
         let localAt = CloudBootFilesRules.clamp(modified, agreedAt: agreedAt, now: t)
-        let pick = CloudBootFilesRules.newest(local: .init(at: localAt, device: deviceId, firstCopy: try base(path) == nil),
-                                              arrived: .init(at: arrived.createdAt, device: arrived.originDevice, firstCopy: arrived.parents.isEmpty), now: t)
+        // 14 Dec: after a fresh start neither side counts as a first copy: only the time decides (rule J off; review M1).
+        let fresh = startedFreshHere()
+        let localFirst = CloudBootFilesRules.firstCopy(parentless: try base(path) == nil, startedFresh: fresh)
+        let arrivedFirst = CloudBootFilesRules.firstCopy(parentless: arrived.parents.isEmpty, startedFresh: fresh)
+        let pick = CloudBootFilesRules.newest(local: .init(at: localAt, device: deviceId, firstCopy: localFirst),
+                                              arrived: .init(at: arrived.createdAt, device: arrived.originDevice, firstCopy: arrivedFirst), now: t)
         let item = itemKey(path)
         if pick == .local {
             // His edit here is newer: it is recorded BESIDE the arrived version (same parents), so the other Mac sees two
@@ -633,7 +1108,12 @@ public actor BackendCloudFolder {
             try keepVersion(itemKey: item, name: Self.name(path), place: Self.place(path), at: arrived.createdAt,
                             device: arrived.originDevice, content: copyBytes, now: t)
             await engine.setNextParents(sourceId: profile.sourceId, relative: path, parents: arrived.parents)
-            try CloudFolderDisk.write(copyRoot, path, bytes: local, expecting: copyHash, cloneFrom: cloneSource(folderFile: path))
+            do {
+                try ordinaryWrite(path, bytes: local, expecting: copyHash, cloneFrom: cloneSource(folderFile: path), mirror: true, permission: permission)
+            } catch {
+                await engine.setNextParents(sourceId: profile.sourceId, relative: path, parents: nil)
+                throw error
+            }
             try spent(Int64(local.count))
             CloudFolderDisk.setModified(copyRoot, path, modified)
             try setBase(path, Base(hash: localHash, bytes: Int64(local.count), modified: modified))
@@ -643,7 +1123,7 @@ public actor BackendCloudFolder {
         guard try ensureSafetyCopy() else { return false }
         // His own losing edit may exist nowhere else: kept under its own key, never trimmed, for its full 30 days.
         let until = try keepMine(path, at: localAt, content: local, now: t)
-        try CloudFolderDisk.write(roots, path, bytes: copyBytes, expecting: localHash, cloneFrom: cloneSource(copyFile: path))
+        try ordinaryWrite(path, bytes: copyBytes, expecting: localHash, cloneFrom: cloneSource(copyFile: path), permission: permission)
         CloudFolderDisk.setModified(roots, path, arrived.createdAt)
         try setBase(path, Base(hash: copyHash, bytes: Int64(copyBytes.count), modified: CloudFolderDisk.modified(roots, path) ?? arrived.createdAt))
         try state().run("INSERT OR REPLACE INTO folder_lines(path,device,kept_until,at) VALUES (?,?,?,?)", [.text(path), .text(arrived.originDevice), .int(until), .int(t)])
@@ -689,33 +1169,86 @@ public actor BackendCloudFolder {
     /// Every path an arrival touched (`folder_arrived`) whose copy holds bytes the folder has not agreed on yet is placed
     /// by the rules (new file, newer version over his unchanged one, or the one rule when both changed). A path that could
     /// not be placed now stays listed and is tried at the next look. Nothing is written while the folder is missing.
+    private var lastPlacementPath: String?
+
     func placeArrivals(engine: BackendCloudBrainFiles) async throws {
+        // 15 Dec: nothing reaches his folder while this kind is on hold, also not what was taken in before.
+        guard arrivalHold == nil, recoveryBoundary() != .unreadable else { return }
         // A root that vanished (or was emptied) is never silently filled by a pull.
         guard try !rootUnavailable(), try !checkDisk() else { return }
+        try noteRowsLeftByAnEarlierBuild()
         let db = try state()
         var clashes: [String] = []
+        var localPaths = CloudProjectFoldersRules.LocalPaths()
         defer { try? setControl("clashNames", clashes.isEmpty ? nil : clashes.joined(separator: "\n")) }
-        for row in try db.rows("SELECT path FROM folder_arrived ORDER BY path LIMIT 2000") {
+        // A blocked path keeps its place in the queue, but doesn't get first turn on every pass.
+        var batch: [DeckMemoryRow] = []
+        if let lastPlacementPath {
+            batch = try db.rows("SELECT path FROM folder_arrived WHERE path>? ORDER BY path LIMIT 2000", [.text(lastPlacementPath)])
+        }
+        if batch.isEmpty {
+            batch = try db.rows("SELECT path FROM folder_arrived ORDER BY path LIMIT 2000")
+        }
+        for row in batch {
             let path = row.text(0)
-            if try deleteState().mark(at: path) != nil { continue }
+            lastPlacementPath = path
+            if try deleteState().mark(at: path)?.mark == .notOnThisMac { try dropArrived(path); continue }
+            let old = try arrivedOld(path)
+            guard let permission = localPaths.permission(path, in: roots) else { continue }
+            let versions = try db.rows("SELECT version,hash,origin,at,case_clash FROM folder_arrived_versions WHERE path=? ORDER BY at,version", [.text(path)])
+            if try deleteState().mark(at: path)?.mark == .onlyOnThisMac {
+                guard let version = try await engine.currentVersion(sourceId: profile.sourceId, relative: path),
+                      versions.contains(where: { $0.text(0) == version.version }),
+                      permission.isCurrent(path, in: roots) else { continue }
+                let local = CloudFolderDisk.read(roots, path)
+                guard permission.isCurrent(path, in: roots) else { continue }
+                if case .blocked = local { continue }
+                if case .file(let bytes) = local, BackendCloudBrainMemoryHash.bytes(bytes) != version.rawHash {
+                    let at = now()
+                    try keepMine(path, at: at, content: bytes, now: at)
+                    try setBase(path, Base(hash: BackendCloudBrainMemoryHash.bytes(bytes), bytes: Int64(bytes.count), modified: at))
+                }
+                try takeFromBin(itemKey(path), now: now())
+                try deleteState().clearMark(at: path)
+            }
+            let hasClash = CloudFolderDisk.caseClash(copyRoot, path) || CloudFolderDisk.caseClash(roots, path)
+            let clashesToPlace = versions.filter { $0.int(4) != 0 }
+            if hasClash || !clashesToPlace.isEmpty {
+                var deferred = false
+                for version in clashesToPlace {
+                    if old, try onlyListed(path, hash: version.text(1), createdAt: version.int(3)) { continue }
+                    if (try? await keptBesideByCapitals(path, hash: version.text(1), origin: version.text(2),
+                                                        engine: engine, permission: permission)) == true {
+                        try db.run("DELETE FROM folder_arrived_versions WHERE path=? AND version=?", [.text(path), .text(version.text(0))])
+                    } else { deferred = true }
+                }
+                if !deferred { try dropArrived(path) }
+                continue
+            }
             guard profile.refusal(path) == nil, !CloudFolderDisk.caseClash(roots, path), case .file(let copyBytes) = CloudFolderDisk.read(copyRoot, path) else {
-                try db.run("DELETE FROM folder_arrived WHERE path=?", [.text(path)]); continue
+                try dropArrived(path); continue
             }
             // Review 14 Nov (point 8): a name that is a folder here and a file there (or the other way) stays apart, named.
             if CloudFolderDisk.fileFolderClash(roots, path) { clashes.append(Self.name(path)); continue }
             let copyHash = BackendCloudBrainMemoryHash.bytes(copyBytes)
+            // From before the fresh start: the same rule as at its arrival, asked again now (he may have deleted the file since).
+            if old {
+                let version = try await engine.currentVersion(sourceId: profile.sourceId, relative: path)
+                if try onlyListed(path, hash: copyHash, createdAt: version?.createdAt ?? 0) { try dropArrived(path); continue }
+            }
+            guard permission.isCurrent(path, in: roots) else { continue }
             if copyHash != (try base(path))?.hash {
-                do { try await arrive(path, copy: copyBytes, copyHash: copyHash, known: try base(path), engine: engine) }
+                do { try await arrive(path, copy: copyBytes, copyHash: copyHash, known: try base(path), engine: engine, permission: permission) }
                 catch { continue }
             }
             // Placed (or his newer edit is now the copy's): done. Otherwise it waits for the next look.
-            if case .file(let held) = CloudFolderDisk.read(copyRoot, path), BackendCloudBrainMemoryHash.bytes(held) == (try base(path))?.hash {
-                try db.run("DELETE FROM folder_arrived WHERE path=?", [.text(path)])
-            }
+            if case .file(let held) = CloudFolderDisk.read(copyRoot, path), BackendCloudBrainMemoryHash.bytes(held) == (try base(path))?.hash { try dropArrived(path) }
         }
     }
 
-    func arrive(_ path: String, copy copyBytes: Data, copyHash: String, known: Base?, engine: BackendCloudBrainFiles) async throws {
+    func arrive(_ path: String, copy copyBytes: Data, copyHash: String, known: Base?, engine: BackendCloudBrainFiles,
+                permission: CloudProjectFoldersRules.LocalPathPermission? = nil) async throws {
+        guard permission?.isCurrent(path, in: roots) != false else { return }
         let t = now()
         switch CloudFolderDisk.read(roots, path) {
         case .blocked:
@@ -723,7 +1256,7 @@ public actor BackendCloudFolder {
         case .absent:
             // A previously agreed file disappeared here: let the two-look witness decide before any placement.
             if known != nil { return }
-            try CloudFolderDisk.write(roots, path, bytes: copyBytes, expecting: nil, cloneFrom: cloneSource(copyFile: path))
+            try ordinaryWrite(path, bytes: copyBytes, expecting: nil, cloneFrom: cloneSource(copyFile: path), permission: permission)
             if let at = try await engine.currentVersion(sourceId: profile.sourceId, relative: path)?.createdAt { CloudFolderDisk.setModified(roots, path, at) }
             try setBase(path, Base(hash: copyHash, bytes: Int64(copyBytes.count), modified: CloudFolderDisk.modified(roots, path) ?? t))
             try state().run("DELETE FROM folder_gone WHERE path=?", [.text(path)])
@@ -739,20 +1272,22 @@ public actor BackendCloudFolder {
                 guard try ensureSafetyCopy() else { return }
                 // Bytes that never arrived from another device are HIS (an edit made here that lost to a newer one): kept
                 // under his own key for their full 30 days. Bytes that came from another device: the one kept version.
-                if try await engine.arrivedVersion(sourceId: profile.sourceId, relative: path, rawHash: localHash) == nil {
+                let wasArrived = try await engine.arrivedVersion(sourceId: profile.sourceId, relative: path, rawHash: localHash) != nil
+                guard permission?.isCurrent(path, in: roots) != false else { return }
+                if !wasArrived {
                     try keepMine(path, at: known.modified, content: local, now: t)
                 } else {
                     try keepVersion(itemKey: itemKey(path), name: Self.name(path), place: Self.place(path),
                                     at: known.modified, device: deviceId, content: local, now: t)
                 }
-                try CloudFolderDisk.write(roots, path, bytes: copyBytes, expecting: localHash, cloneFrom: cloneSource(copyFile: path))
+                try ordinaryWrite(path, bytes: copyBytes, expecting: localHash, cloneFrom: cloneSource(copyFile: path), permission: permission)
                 if let at = try await engine.currentVersion(sourceId: profile.sourceId, relative: path)?.createdAt { CloudFolderDisk.setModified(roots, path, at) }
                 try setBase(path, Base(hash: copyHash, bytes: Int64(copyBytes.count), modified: CloudFolderDisk.modified(roots, path) ?? t))
                 return
             }
             // Both changed (or a file of the same name was here before he joined: rule J, his first copy loses and is kept).
             let modified = CloudFolderDisk.modified(roots, path) ?? t
-            if try await bothChanged(path, local: local, localHash: localHash, modified: modified, engine: engine) {
+            if try await bothChanged(path, local: local, localHash: localHash, modified: modified, engine: engine, permission: permission) {
                 while try await engine.reconcile(sourceId: profile.sourceId, paths: [path], limit: 16).remaining {}
             }
         }
@@ -786,7 +1321,7 @@ public actor BackendCloudFolder {
             guard try deleteState().mark(at: path) == nil,
                   case .absent = CloudFolderDisk.read(roots, path),
                   case .file(let bytes) = CloudFolderDisk.read(copyRoot, path) else { continue }
-            try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: nil)
+            try ordinaryDisk(path, mirror: false, unmarked: true) { try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: nil) }
             try setBase(path, Base(hash: BackendCloudBrainMemoryHash.bytes(bytes), bytes: Int64(bytes.count), modified: now()))
         }
         await retryRemovalHeads(engine: engine)
@@ -826,13 +1361,13 @@ public actor BackendCloudFolder {
             guard let binned = try keeper().bin(itemKey: item), let bytes = keeper().content(kind: profile.keeperKind, sha256: binned.sha256), folderPresent() else { leave(); return false }
             switch CloudFolderDisk.read(roots, path) {
             case .blocked: leave(); return false
-            case .absent: try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: nil)
+            case .absent: try ordinaryDisk(path, mirror: false) { try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: nil) }
             case .file(let there):
                 let hash = BackendCloudBrainMemoryHash.bytes(there)
                 if hash != binned.sha256 {
                     // The file Put back displaces is his: kept under its own key for its full 30 days.
                     try keepMine(path, at: t, content: there, now: t)
-                    try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: hash)
+                    try ordinaryDisk(path, mirror: false) { try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: hash) }
                 }
             }
             try deleteState().clearMark(at: path)
@@ -933,9 +1468,24 @@ public actor BackendCloudFolder {
         if try control("folderMissing") == "1" {
             lines.append(profile.keeperKind == Self.kind ? "Your Cloud folder is not on this Mac" : "Your artifacts folder is not on this Mac")
         }
-        let waiting = try names("gateWaiting")
         let words = profile.words
-        if !waiting.isEmpty { lines.append(words.gate(waiting)) }
+        // 15 Dec: an owner that did not read the Cloud yet sends nothing, and said nothing: the page called it complete.
+        switch arrivalHold {
+        case .macs(let names)?:
+            let names = names.isEmpty ? ["One of your devices"] : names
+            lines.append(words.gate(names))
+            lines.append("What they sent earlier stays in your Cloud until then.")
+        case .disk?:
+            let read = try hasReadCloud()
+            lines.append(profile.label + " from your other devices wait until this Mac has 15 GB free." + (read ? "" : " Nothing new from here is sent until then."))
+        case nil:
+            let read = try hasReadCloud(), waiting = try read ? names("gateWaiting") : []
+            if !waiting.isEmpty, try roots.isMany || profile.sourceId == CloudFileKind.cloudFolder.sourceId || profile.sourceId == CloudFileKind.artifacts.sourceId || filesNotSentHere() {
+                lines.append(words.gate(waiting))
+            } else if !read, try roots.isMany || filesNotSentHere() {
+                lines.append(profile.label + ": this Mac is still reading what your Cloud holds. Nothing new from here has been sent yet.")
+            }
+        }
         if try control("roomLow") == "1" { lines.append(words.roomLow) }
         if try control("folderFull") == "1" { lines.append(words.full) }
         if try control("dayFull") == "1", try control("day") == String(now() / CloudFolderFormat.day) { lines.append(words.dayFull) }
@@ -947,6 +1497,12 @@ public actor BackendCloudFolder {
         if !spelling.isEmpty { lines.append(words.spelling(spelling)) }
         if !clash.isEmpty { lines.append(words.clash(clash)) }
         return lines
+    }
+
+    /// A small folder only (project folders are never walked for a page line): a file here that is not in the Cloud yet.
+    private func filesNotSentHere() throws -> Bool {
+        for path in CloudFolderWalk.run(roots, kind: profile).files.keys where try base(path) == nil { return true }
+        return false
     }
 
     // MARK: The safety copy
@@ -984,6 +1540,8 @@ public actor BackendCloudFolder {
     /// Copies a file or folder into the top of the Cloud folder under a free name ("Name", "Name 2", ...). Returns the
     /// new path. Never the Cloud folder itself, anything inside it, or a folder that holds it.
     public func add(_ source: URL) throws -> URL {
+        try arrivalExclusion.withExclusive {
+            try withOrdinaryFileCommit(at: folder) {
         let from = source.resolvingSymlinksInPath().standardizedFileURL.path
         let mine = folder.resolvingSymlinksInPath().standardizedFileURL.path
         guard from != mine, !from.hasPrefix(mine + "/"), !mine.hasPrefix(from + "/"), FileManager.default.fileExists(atPath: from) else {
@@ -997,10 +1555,14 @@ public actor BackendCloudFolder {
             let target = folder.appendingPathComponent(candidate)
             if FileManager.default.fileExists(atPath: target.path) { continue }
             try FileManager.default.copyItem(at: URL(fileURLWithPath: from), to: target)
+            try BackendCloudBrainMemoryHash.synchronizeDirectory(folder)
             dirty = true
+            arrivalChanged()
             return target
         }
         throw NativeRPCError.invalidArguments("Your Cloud folder already holds 99 items called “\(name)”.")
+            }
+        }
     }
 
     // MARK: A store the app fills itself (lane L3 slice 2: artifacts)
@@ -1009,16 +1571,68 @@ public actor BackendCloudFolder {
     /// being placed: a new file only when none is there (`expecting` nil), else only over exactly the bytes with
     /// fingerprint `expecting`; every folder on the way checked, never through a link. The next look records it.
     public func storeWrite(_ relative: String, bytes: Data, modified: Int64?, expecting: String?) async throws {
-        await enter()
-        defer { leave() }
-        guard profile.refusal(relative) == nil, Int64(bytes.count) <= profile.maximumFileBytes, !CloudFolderDisk.caseClash(roots, relative) else {
-            throw CloudFailure.unsafeConfiguration
+        guard let destination = CloudFolderDisk.url(roots, relative) else { throw CloudFailure.unavailable }
+        try await withOrdinaryStoreMutation(at: destination) { owner in
+            guard owner.profile.refusal(relative) == nil,
+                (owner.arrivalWriter.files != nil || Int64(bytes.count) <= owner.profile.maximumFileBytes),
+                !CloudFolderDisk.caseClash(owner.roots, relative) else { throw CloudFailure.unsafeConfiguration }
+            guard owner.folderPresent(), try owner.control("folderMissing") != "1",
+                try owner.deleteState().mark(at: relative) == nil else { throw CloudFailure.unavailable }
+            if case .absent = CloudFolderDisk.read(owner.roots, relative), try owner.base(relative) != nil {
+                throw CloudFailure.unavailable
+            }
+            if case .file(let old) = CloudFolderDisk.read(owner.roots, relative) {
+                guard BackendCloudBrainMemoryHash.bytes(old) == expecting else { throw CloudFailure.versionChanged }
+                try owner.keeper().keep(kind: owner.profile.keeperKind, itemKey: owner.itemKey(relative), name: Self.name(relative), place: relative,
+                    at: CloudFolderDisk.modified(owner.roots, relative) ?? owner.now(), device: owner.deviceId, content: old, now: owner.now())
+            } else if expecting != nil { throw CloudFailure.versionChanged }
+            guard let place = owner.roots.locate(relative) else { throw CloudFailure.unavailable }
+            try BackendCloudOrdinaryFileDisk.write(root: place.root, relative: place.relative, bytes: bytes,
+                expecting: expecting, modified: modified)
+            guard case .file(let back) = CloudFolderDisk.read(owner.roots, relative), back == bytes else { throw CloudFailure.checksumMismatch }
+            owner.dirty = true
+            owner.arrivalChanged()
         }
-        guard folderPresent(), try control("folderMissing") != "1", try deleteState().mark(at: relative) == nil else { throw CloudFailure.unavailable }
-        if case .absent = CloudFolderDisk.read(roots, relative), try base(relative) != nil { throw CloudFailure.unavailable }
-        try CloudFolderDisk.write(roots, relative, bytes: bytes, expecting: expecting)
-        if let modified { CloudFolderDisk.setModified(roots, relative, modified) }
-        dirty = true
+    }
+
+    var beforeStoreCommitForTests: (@Sendable () async throws -> Void)?
+    func setBeforeStoreCommitForTests(_ hook: (@Sendable () async throws -> Void)?) { beforeStoreCommitForTests = hook }
+
+    /// Artifacts use this same path for root creation. The queue is actor serialization only;
+    /// G02 acquires the real exclusion/OS/session/root reservations before the final callback.
+    func withOrdinaryStoreMutation<T: Sendable>(at destination: URL,
+        operation: @Sendable (isolated BackendCloudFolder) throws -> T) async throws -> T {
+        await enterQueue()
+        defer { leaveQueue() }
+        let binding = arrivalWriter, expectedRoots = roots.all
+        func commit() throws -> T {
+            try binding.withCommit {
+                guard expectedRoots == roots.all else { throw CloudFailure.versionChanged }
+                if binding.files != nil {
+                    let source = try binding.source(for: destination)
+                    guard let registered = binding.sources[source] else { throw ArrivalFailure.unavailable }
+                    try registered.check()
+                }
+                return try operation(self)
+            }
+        }
+        if let files = binding.files, let access = binding.access {
+            let source = try binding.source(for: destination)
+            let reservation = try await files.reserveArrivalOwner(sourceId: source, entry: nil, lifetime: access.account)
+            do {
+                try await beforeStoreCommitForTests?()
+                let result = try reservation.withCommit { try commit() }
+                await reservation.release()
+                return result
+            } catch {
+                await reservation.release()
+                throw error
+            }
+        }
+        await arrivalExclusion.enterOrdinary()
+        defer { arrivalExclusion.left() }
+        try await beforeStoreCommitForTests?()
+        return try arrivalLocks.withWriter(at: destination) { try commit() }
     }
     /// Page remove is explicit Everywhere. Tools pass their AI actor through deleteItems instead.
     public func storeRemove(_ relative: String, expecting: String) async throws {
@@ -1147,23 +1761,47 @@ extension BackendCloudFolder: CloudDomainAdapter {
         await enter()
         defer { leave() }
         let engine = try core()
+        let old: Bool
+        switch recoveryBoundary() {
+        case .ordinary: old = false
+        case .before(let cutoff): old = origin.committedAt.map { $0 < cutoff } ?? true
+        case .unreadable:
+            throw CloudRecordRefusal(operationIds: prepared.operations.map(\.opId),
+                reason: "Waiting: this Mac could not read when it recovered the folder's sync state.")
+        }
+        try noteRowsLeftByAnEarlierBuild()
         // Review 15 Nov (MUST 4, 5): this pack's about-records are saved first, each checked against the VERIFIED signer
         // of the pack. A forged one is refused before anything of the pack takes effect.
         try CloudFileDeleteRecords.takeAbouts(prepared.operations, signer: origin.deviceId, domain: profile.domain, in: state())
         await finishArrivedRemovals(engine: engine)
         let incoming = try prepared.operations.filter { !CloudFileDeleteRecords.isAbout($0) }.map { try Self.describe($0, kind: profile) }
+        // A freshly signed-in Mac maps its project folders here, inside this job. The change goes through setRoots (old
+        // writers fenced) and this job takes the new map as its own, or every write of the pack is refused as a root change.
+        if let rootsResolver {
+            let next = try await rootsResolver(incoming.compactMap { $0.relative.split(separator: "/").first.map(String.init) })
+            if roots.isMany, next != roots.all {
+                setRoots(next)
+                arrivalJob = arrivalWriter; arrivalJobRoots = roots.all
+            }
+        }
         let announced = await deleteRuleAnnounced(origin.deviceId.lowercased())
         var travels: [String: CloudDeleteTravelRemoval] = [:], cloudOnly: Set<String> = []
         for item in incoming where item.archive {
-            let travel = CloudFileDeleteRecords.arrivedRemoval(item.operation, place: item.relative, signer: origin.deviceId,
-                                                               announced: announced, in: try state())
+            // From before a fresh start: the safe way, his file stays.
+            let travel = old ? .intent(CloudFileDeleteRecords.safeIntent(item.operation, place: item.relative, signer: origin.deviceId))
+                : CloudFileDeleteRecords.arrivedRemoval(item.operation, place: item.relative, signer: origin.deviceId,
+                                                        announced: announced, in: try state())
             travels[item.operation.opId] = travel
             if case .intent(let intent) = travel, intent.scope == .cloud { cloudOnly.insert(item.relative) }
         }
         // His unsent edits are recorded first, so an arrival can never pass for a successor of an edit it never saw.
         if try hasReadCloud(), await everyMacUnderstands() {
+            var localPaths = CloudProjectFoldersRules.LocalPaths()
             for path in Set(incoming.map(\.relative)) where !cloudOnly.contains(path) {
-                do { _ = try await settle(path, engine: engine) } catch CloudFailure.unsafeConfiguration {}
+                guard profile.refusal(path) == nil, let permission = localPaths.permission(path, in: roots) else { continue }
+                do { _ = try await settle(path, engine: engine, permission: permission) }
+                catch CloudFailure.unsafeConfiguration {}
+                catch CloudFailure.versionChanged {}
             }
             while try await engine.reconcile(sourceId: profile.sourceId, limit: 4096).remaining {}
         }
@@ -1171,12 +1809,22 @@ extension BackendCloudFolder: CloudDomainAdapter {
         do { receipt = try await CloudFileDeleteRecords.apply(prepared, origin: origin, engine: engine, db: state(), row: profile.inventoryRow) }
         catch let failure as CloudFailure { if let refusal = Self.refusal(failure) { throw refusal }; throw failure }
         var seen: Set<String> = []
-        for item in incoming where !item.archive {
-            // A new version from another device: the place is in the Cloud again, its old "Cloud" choice is forgotten.
+        var localPaths = CloudProjectFoldersRules.LocalPaths()
+        var queued = Set<String>()
+        for item in incoming where !item.archive && queued.insert(item.relative + "\n" + item.version).inserted {
             try CloudFileDeleteRecords.forgetCleared(item.relative, in: state())
-            // Review 14 Nov (point 9): kept beside under a plain new name; never placed over the other file, never a removal.
-            if try deleteState().mark(at: item.relative) == nil, try await keptBesideByCapitals(item, engine: engine) { continue }
-            try state().run("INSERT OR IGNORE INTO folder_arrived(path) VALUES (?)", [.text(item.relative)])
+            try noteArrived(item.relative, old: old)
+            let mark = try deleteState().mark(at: item.relative)?.mark
+            let caseClash = mark == nil && (CloudFolderDisk.caseClash(copyRoot, item.relative) || CloudFolderDisk.caseClash(roots, item.relative))
+            if mark == .onlyOnThisMac || caseClash {
+                try state().run("""
+                    INSERT OR IGNORE INTO folder_arrived_versions(path,version,hash,origin,at,case_clash) VALUES (?,?,?,?,?,?)
+                    """, [.text(item.relative), .text(item.version), .text(item.hash), .text(origin.deviceId), .int(item.operation.createdAt), .int(caseClash ? 1 : 0)])
+            }
+            if old, mark == nil, localPaths.allows(item.relative, in: roots),
+               try onlyListed(item.relative, hash: item.hash, createdAt: item.operation.createdAt) {
+                try dropArrived(item.relative)
+            }
         }
         var removals = false
         for item in incoming where seen.insert(item.version + "\n" + item.relative).inserted {
@@ -1187,16 +1835,6 @@ extension BackendCloudFolder: CloudDomainAdapter {
                                    device: origin.deviceId.lowercased(), travel: travel)
                 removals = true
                 continue
-            }
-            if try deleteState().mark(at: item.relative)?.mark == .onlyOnThisMac,
-               try await engine.currentVersion(sourceId: profile.sourceId, relative: item.relative)?.version == item.version {
-                // A new put on top of a Cloud removal reunites every device. Preserve this device's differing bytes.
-                if case .file(let local) = CloudFolderDisk.read(roots, item.relative), BackendCloudBrainMemoryHash.bytes(local) != item.hash {
-                    try keepMine(item.relative, at: now(), content: local, now: now())
-                    try setBase(item.relative, Base(hash: BackendCloudBrainMemoryHash.bytes(local), bytes: Int64(local.count), modified: now()))
-                }
-                try deleteState().clearMark(at: item.relative)
-                try takeFromBin(itemKey(item.relative), now: now())
             }
             try await keptBeside(item, engine: engine)
         }
@@ -1214,8 +1852,12 @@ extension BackendCloudFolder: CloudDomainAdapter {
         // Arrived on top of the copy's version: the engine already wrote it; nothing was kept beside.
         if item.parents.contains(current.version) { return }
         let t = now()
-        let pick = CloudBootFilesRules.newest(local: .init(at: current.createdAt, device: current.originDevice, firstCopy: current.parents.isEmpty),
-                                              arrived: .init(at: item.operation.createdAt, device: item.operation.originDevice, firstCopy: item.parents.isEmpty), now: t)
+        // 14 Dec: after a fresh start neither side counts as a first copy: only the time decides (rule J off; review M1).
+        let fresh = startedFreshHere()
+        let currentFirst = CloudBootFilesRules.firstCopy(parentless: current.parents.isEmpty, startedFresh: fresh)
+        let arrivedFirst = CloudBootFilesRules.firstCopy(parentless: item.parents.isEmpty, startedFresh: fresh)
+        let pick = CloudBootFilesRules.newest(local: .init(at: current.createdAt, device: current.originDevice, firstCopy: currentFirst),
+                                              arrived: .init(at: item.operation.createdAt, device: item.operation.originDevice, firstCopy: arrivedFirst), now: t)
         let key = itemKey(item.relative)
         if pick == .local {
             try keepVersion(itemKey: key, name: Self.name(item.relative), place: Self.place(item.relative), at: item.operation.createdAt,
@@ -1225,7 +1867,9 @@ extension BackendCloudFolder: CloudDomainAdapter {
         // The arrived one is newer: it becomes the copy's bytes, then reaches his folder. Echo fix (14 Nov): the copy's
         // row ADOPTS the arrived version (an import), so nothing is journaled or uploaded again: the other Mac picked the
         // same version by the same rule, and both now hold it under one version id.
-        try CloudFolderDisk.write(copyRoot, item.relative, bytes: arrivedBytes, expecting: current.rawHash)
+        try ordinaryDisk(item.relative, mirror: true) {
+            try CloudFolderDisk.write(copyRoot, item.relative, bytes: arrivedBytes, expecting: current.rawHash)
+        }
         CloudFolderDisk.setModified(copyRoot, item.relative, item.operation.createdAt)
         try await engine.adoptArrival(sourceId: profile.sourceId, relative: item.relative, version: item.version, parents: item.parents,
                                       createdAt: item.operation.createdAt, rawHash: item.hash, rawBytes: Int64(arrivedBytes.count),
@@ -1238,29 +1882,34 @@ extension BackendCloudFolder: CloudDomainAdapter {
     /// A file that arrived under a name that differs only by capitals from one here ("plan.md" while "Plan.md" is
     /// here): the engine kept its bytes aside (`case-clash`); it is written beside the file here as
     /// "plan (from MacBook Pro).md" (once: the same bytes already beside it are not written again). True when handled.
-    func keptBesideByCapitals(_ item: Incoming, engine: BackendCloudBrainFiles) async throws -> Bool {
-        guard try await engine.currentVersion(sourceId: profile.sourceId, relative: item.relative) == nil,
-              CloudFolderDisk.caseClash(copyRoot, item.relative) || CloudFolderDisk.caseClash(roots, item.relative) else { return false }
-        guard let bytes = await engine.retainedBytes(item.hash), folderPresent() else { return true }
-        let mac = await macName(item.operation.originDevice.lowercased()) ?? "another device"
-        let parent = (item.relative as NSString).deletingLastPathComponent, name = Self.name(item.relative)
+    func keptBesideByCapitals(_ path: String, hash: String, origin: String, engine: BackendCloudBrainFiles,
+                             permission original: CloudProjectFoldersRules.LocalPathPermission) async throws -> Bool {
+        guard try await engine.currentVersion(sourceId: profile.sourceId, relative: path) == nil,
+              let bytes = await engine.retainedBytes(hash), folderPresent() else { return false }
+        let mac = await macName(origin.lowercased()) ?? "another device"
+        let parent = (path as NSString).deletingLastPathComponent, name = Self.name(path)
+        var localPaths = CloudProjectFoldersRules.LocalPaths()
         for number in 1...99 {
             let besideName = CloudFolderFormat.besideName(name, mac: mac, number: number)
             let beside = parent.isEmpty ? besideName : parent + "/" + besideName
             guard profile.refusal(beside) == nil else { return true }
+            guard let permission = localPaths.permission(beside, in: roots) else { continue }
             switch CloudFolderDisk.read(roots, beside) {
             case .file(let there):
-                if BackendCloudBrainMemoryHash.bytes(there) == item.hash { return true }
+                if BackendCloudBrainMemoryHash.bytes(there) == hash { return true }
                 continue
             case .blocked: continue
             case .absent:
                 if CloudFolderDisk.caseClash(roots, beside) { continue }
-                try CloudFolderDisk.write(roots, beside, bytes: bytes, expecting: nil)
+                try ordinaryDisk(beside, mirror: false, unmarked: true) {
+                    guard original.isCurrent(path, in: roots), permission.isCurrent(beside, in: roots) else { throw CloudFailure.versionChanged }
+                    try CloudFolderDisk.write(roots, beside, bytes: bytes, expecting: nil)
+                }
                 dirty = true
                 return true
             }
         }
-        return true
+        return false
     }
     public func verify(_ receipt: CloudImportReceipt) async throws -> CloudVerification {
         try await CloudFileDeleteRecords.verify(receipt, db: state(), engine: core(), keeper: keeper(), kind: profile.keeperKind)
@@ -1375,7 +2024,9 @@ extension BackendCloudFolder: CloudDeleteOwning {
                     if case .file(let copy) = CloudFolderDisk.read(copyRoot, path) {
                         try keepVersion(itemKey: itemKey(path), name: Self.name(path), place: Self.place(path), at: now(), device: deviceId, content: copy, now: now())
                     }
-                    try CloudFolderDisk.write(copyRoot, path, bytes: local, expecting: copyHash, cloneFrom: cloneSource(folderFile: path))
+                    try ordinaryDisk(path, mirror: true) {
+                        try CloudFolderDisk.write(copyRoot, path, bytes: local, expecting: copyHash, cloneFrom: cloneSource(folderFile: path))
+                    }
                 }
                 while try await engine.reconcile(sourceId: profile.sourceId, paths: [path], limit: 4096).remaining {}
             }
@@ -1401,9 +2052,11 @@ extension BackendCloudFolder: CloudDeleteOwning {
             let binned = try CloudFileDeleteRecords.binned(place: path, in: state())
             if let binned, try await engine.currentVersion(sourceId: profile.sourceId, relative: path) != nil {
                 let bytes = keeper().content(kind: profile.keeperKind, sha256: binned)
-                if case .absent = CloudFolderDisk.read(copyRoot, path), let bytes { try CloudFolderDisk.write(copyRoot, path, bytes: bytes, expecting: nil) }
+                if case .absent = CloudFolderDisk.read(copyRoot, path), let bytes {
+                    try ordinaryDisk(path, mirror: true) { try CloudFolderDisk.write(copyRoot, path, bytes: bytes, expecting: nil) }
+                }
                 if scope == .everywhere, restoreLocal, case .absent = CloudFolderDisk.read(roots, path), let bytes {
-                    try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: nil)
+                    try ordinaryDisk(path, mirror: false) { try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: nil) }
                 }
                 if case .file = CloudFolderDisk.read(roots, path), try keeper().bin(itemKey: itemKey(path))?.sha256 == binned {
                     try takeFromBin(itemKey(path), now: now())
@@ -1428,7 +2081,7 @@ extension BackendCloudFolder: CloudDeleteOwning {
             else if let binned = try keeper().bin(itemKey: itemKey(path)), binned.sha256 == current.rawHash {
                 // A crash after the copy went, before the journal: the copy is made again from the Bin to finish.
                 retained = keeper().content(kind: profile.keeperKind, sha256: binned.sha256)
-                if let retained { try CloudFolderDisk.write(copyRoot, path, bytes: retained, expecting: nil) }
+                if let retained { try ordinaryDisk(path, mirror: true) { try CloudFolderDisk.write(copyRoot, path, bytes: retained, expecting: nil) } }
             }
             guard let bytes = retained, BackendCloudBrainMemoryHash.bytes(bytes) == current.rawHash else { throw CloudFailure.unavailable }
             let local = CloudFolderDisk.read(roots, path)
@@ -1443,7 +2096,7 @@ extension BackendCloudFolder: CloudDeleteOwning {
             try state().run("INSERT OR REPLACE INTO file_delete_binned(place,hash) VALUES (?,?)", [.text(path), .text(current.rawHash)])
             try crashPointForTests?("press:afterBin")
             if intent.scope == .everywhere, case .file(let data) = local {
-                try CloudFolderDisk.remove(roots, path, expecting: BackendCloudBrainMemoryHash.bytes(data))
+                try ordinaryDisk(path, mirror: false) { try CloudFolderDisk.remove(roots, path, expecting: BackendCloudBrainMemoryHash.bytes(data)) }
             }
             // The pump can wake DURING reconcile. Persist attribution first, then bind its exact journal id.
             if modern {
@@ -1451,7 +2104,7 @@ extension BackendCloudFolder: CloudDeleteOwning {
                 try state().run("INSERT OR REPLACE INTO file_delete_sending(place,body,after_seq) VALUES (?,?,?)",
                     [.text(path), .blob(try JSONEncoder().encode(intent)), .int(after)])
             }
-            try CloudFolderDisk.remove(copyRoot, path, expecting: current.rawHash)
+            try ordinaryDisk(path, mirror: true) { try CloudFolderDisk.remove(copyRoot, path, expecting: current.rawHash) }
             try crashPointForTests?("press:afterCopy")
             while try await engine.reconcile(sourceId: profile.sourceId, paths: [path], limit: 4096).remaining {}
             guard try await engine.currentVersion(sourceId: profile.sourceId, relative: path) == nil else { throw CloudFailure.unavailable }
@@ -1526,7 +2179,9 @@ extension BackendCloudFolder: CloudDeleteOwning {
                         if case .file(let local) = CloudFolderDisk.read(roots, path) { bytes = local; here = true }
                         else if let kept = try keeper().bin(itemKey: itemKey(path)) { bytes = keeper().content(kind: profile.keeperKind, sha256: kept.sha256) }
                         if let bytes {
-                            if case .absent = CloudFolderDisk.read(copyRoot, path) { try CloudFolderDisk.write(copyRoot, path, bytes: bytes, expecting: nil) }
+                            if case .absent = CloudFolderDisk.read(copyRoot, path) {
+                                try ordinaryDisk(path, mirror: true) { try CloudFolderDisk.write(copyRoot, path, bytes: bytes, expecting: nil) }
+                            }
                             await engine.setNextParents(sourceId: profile.sourceId, relative: path, parents: BackendCloudBrainFiles.strings(row.text(2)))
                             try setBase(path, Base(hash: BackendCloudBrainMemoryHash.bytes(bytes), bytes: Int64(bytes.count),
                                                    modified: CloudFolderDisk.modified(roots, path) ?? now()))
@@ -1561,10 +2216,12 @@ extension BackendCloudFolder: CloudDeleteOwning {
             if to == .cloud {
                 guard case .file(let local) = CloudFolderDisk.read(roots, path) else { throw CloudFailure.unavailable }
                 // A Cloud-scope removal archived the copy: fresh capture inherits that removal's version.
-                if case .file(let old) = CloudFolderDisk.read(copyRoot, path) {
-                    try CloudFolderDisk.remove(copyRoot, path, expecting: BackendCloudBrainMemoryHash.bytes(old))
+                try ordinaryDisk(path, mirror: true) {
+                    if case .file(let old) = CloudFolderDisk.read(copyRoot, path) {
+                        try CloudFolderDisk.remove(copyRoot, path, expecting: BackendCloudBrainMemoryHash.bytes(old))
+                    }
+                    try CloudFolderDisk.write(copyRoot, path, bytes: local, expecting: nil, cloneFrom: cloneSource(folderFile: path))
                 }
-                try CloudFolderDisk.write(copyRoot, path, bytes: local, expecting: nil, cloneFrom: cloneSource(folderFile: path))
                 try setBase(path, Base(hash: BackendCloudBrainMemoryHash.bytes(local), bytes: Int64(local.count), modified: CloudFolderDisk.modified(roots, path) ?? now()))
                 let before = try await engine.currentVersion(sourceId: profile.sourceId, relative: path)?.version
                 while try await engine.reconcile(sourceId: profile.sourceId, paths: [path], limit: 4096).remaining {}
@@ -1582,7 +2239,7 @@ extension BackendCloudFolder: CloudDeleteOwning {
                     try keepMine(path, at: now(), content: held, now: now())
                     hash = BackendCloudBrainMemoryHash.bytes(held)
                 }
-                try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: hash)
+                try ordinaryDisk(path, mirror: false) { try CloudFolderDisk.write(roots, path, bytes: bytes, expecting: hash) }
                 try deleteState().clearMark(at: path)
                 try setBase(path, Base(hash: BackendCloudBrainMemoryHash.bytes(bytes), bytes: Int64(bytes.count), modified: CloudFolderDisk.modified(roots, path) ?? now()))
             }
@@ -1642,8 +2299,10 @@ extension BackendCloudFolder: CloudDeleteOwning {
         do {
             let heads = try CloudFileDeleteRecords.heads(in: state(), label: profile.label)
             guard !heads.isEmpty, try !rootUnavailable() else { return }
+            var localPaths = CloudProjectFoldersRules.LocalPaths()
             for head in heads {
-                do { try await applyHead(head, engine: engine) }
+                guard let permission = localPaths.permission(head.place, in: roots) else { continue }
+                do { try await applyHead(head, engine: engine, permission: permission) }
                 catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
             }
         } catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
@@ -1652,7 +2311,8 @@ extension BackendCloudFolder: CloudDeleteOwning {
         try CloudFileDeleteRecords.dropHead(place: head.place, in: state())
         CloudSyncDiagnostics.shared.info("\(profile.label) delete rule: an arrived removal of \(Self.name(head.place)) was dropped (\(why)); nothing was removed")
     }
-    func applyHead(_ head: CloudFileDeleteRecords.Head, engine: BackendCloudBrainFiles) async throws {
+    func applyHead(_ head: CloudFileDeleteRecords.Head, engine: BackendCloudBrainFiles,
+                   permission: CloudProjectFoldersRules.LocalPathPermission) async throws {
         let path = head.place
         guard profile.refusal(path) == nil else { return try dropHead(head, why: "this file does not travel") }
         guard let current = try await engine.currentVersion(sourceId: profile.sourceId, relative: path) else {
@@ -1666,12 +2326,19 @@ extension BackendCloudFolder: CloudDeleteOwning {
         if case .blocked = local { return }
         var cloudScope = false
         if case .intent(let intent) = travel, intent.scope == .cloud { cloudScope = true }
+        // 15 Dec: removed on another Mac before this kind's fresh start here, and saved by an earlier build: his file stays.
+        switch recoveryBoundary() {
+        case .ordinary: break
+        case .before(let cutoff): if head.at < cutoff { cloudScope = true }
+        case .unreadable: return
+        }
         let binGroup: CloudBinGroup
         if case .intent(let intent) = travel { binGroup = await group(intent, path: path) }
         else {
             let name = await macName(head.mac.lowercased()) ?? "Another of your devices"
             binGroup = CloudFileDeleteRecords.legacyGroup(item: deleteItem(path), mac: head.mac, macName: name, at: head.at, era: .olderVersion)
         }
+        guard permission.isCurrent(path, in: roots) else { return }
         if cloudScope {
             // Scope Cloud never touches a device's file, including a differing local edit. The Cloud copy goes to the Bin.
             if case .file(let bytes) = CloudFolderDisk.read(copyRoot, path) {
@@ -1690,12 +2357,19 @@ extension BackendCloudFolder: CloudDeleteOwning {
             let retained: Data?
             if case .file(let bytes) = local { retained = bytes }
             else { retained = await engine.retainedBytes(current.rawHash) }
-            guard let bytes = retained else { return }
+            guard let bytes = retained, permission.isCurrent(path, in: roots) else { return }
             try keepBinnedHistory(path, replacingWith: BackendCloudBrainMemoryHash.bytes(bytes))
             try keeper().binPut(kind: profile.keeperKind, itemKey: itemKey(path), name: Self.name(path), place: Self.place(path), path: path,
                 removedAt: head.at, device: head.mac, content: bytes, shown: profile.listed(path), now: now())
             try CloudFileDeleteRecords.rememberBin(binGroup, place: path, in: state())
-            if case .file = local { try CloudFolderDisk.remove(roots, path, expecting: current.rawHash) }
+            if case .file = local {
+                try ordinaryDisk(path, mirror: false) {
+                    try crashPointForTests?("arrival:beforeLocalRemoval")
+                    try CloudFolderDisk.removeArrived(roots, path, expecting: current.rawHash, byteCount: bytes.count) {
+                        permission.isCurrent(path, in: roots)
+                    }
+                }
+            }
             try deleteState().clearMark(at: path)
         }
         // MUST 7: the private copy's removal and the engine's "removed" are one step. The marker below is read before
@@ -1706,7 +2380,7 @@ extension BackendCloudFolder: CloudDeleteOwning {
             guard BackendCloudBrainMemoryHash.bytes(copy) == current.rawHash else {
                 try state().run("DELETE FROM file_delete_applying WHERE place=?", [.text(path)]); return
             }
-            try CloudFolderDisk.remove(copyRoot, path, expecting: current.rawHash)
+            try ordinaryDisk(path, mirror: true) { try CloudFolderDisk.remove(copyRoot, path, expecting: current.rawHash) }
         }
         try crashPointForTests?("arrival:afterCopy")
         try await finishHead(head, engine: engine)
@@ -1741,7 +2415,7 @@ extension BackendCloudFolder: CloudDeleteOwning {
                         guard BackendCloudBrainMemoryHash.bytes(copy) == current.rawHash else {
                             try state().run("DELETE FROM file_delete_applying WHERE place=?", [.text(path)]); continue
                         }
-                        try CloudFolderDisk.remove(copyRoot, path, expecting: current.rawHash)
+                        try ordinaryDisk(path, mirror: true) { try CloudFolderDisk.remove(copyRoot, path, expecting: current.rawHash) }
                     }
                     try await finishHead(head, engine: engine)
                 } catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
@@ -1851,7 +2525,7 @@ extension BackendCloudFolder: CloudDeleteOwning {
                 if case .file(let bytes) = CloudFolderDisk.read(roots, path) {
                     var expecting: String?
                     if case .file(let copy) = CloudFolderDisk.read(copyRoot, path) { expecting = BackendCloudBrainMemoryHash.bytes(copy) }
-                    try CloudFolderDisk.write(copyRoot, path, bytes: bytes, expecting: expecting)
+                    try ordinaryDisk(path, mirror: true) { try CloudFolderDisk.write(copyRoot, path, bytes: bytes, expecting: expecting) }
                     // Adopt only the old removal's ancestry, with bytes untouched, then capture on TOP of it.
                     try await engine.adoptRemoval(sourceId: profile.sourceId, relative: path, version: row.text(1),
                         parents: BackendCloudBrainFiles.strings(row.text(2)), createdAt: row.int(3), originDevice: row.text(4))
@@ -1878,5 +2552,35 @@ extension BackendCloudFolder: CloudDeleteOwning {
         for key in ["massMissing", "brake:sentAt", "brake:sentCount", "brake:appliedAt", "brake:appliedCount"] { try setControl(key, nil) }
         try setControl("deleteRuleMigrated", "1")
         CloudSyncDiagnostics.shared.info("\(profile.label) delete rule: \(intended) intended, \(marked) queued marks, \(held) held files kept, \(previouslyGone) previously absent marks, \(oldBinCount) existing Bin items kept")
+    }
+}
+
+// W8 reaches the retained kind's real writer, keeper and mark connection.
+extension BackendCloudFolder: BackendArrivalW8DeleteWriter, BackendArrivalW8DeleteRouting {
+    public func arrivalW8Item(_ entry: ArrivalEntry) async throws -> CloudDeleteItem? {
+        let binding = arrivalWriter
+        guard let access = binding.access else { throw ArrivalFailure.unavailable }
+        guard access.kinds.contains(entry.kind) else { return nil }
+        return try arrivalExclusion.withExclusive {
+            try binding.withCommit { try arrivalFileCustody().item(entry, kind: profile.keeperKind) }
+        }
+    }
+    public func arrivalW8Mark(_ entry: ArrivalEntry, lease: BackendArrivalW8Delete.Lease) async throws -> CloudDeleteMark? {
+        await enter(); defer { leave() }
+        guard let binding = arrivalJob, let access = binding.access else { throw ArrivalFailure.unavailable }
+        try binding.withCommit {}
+        return try BackendArrivalB1FileAuthority.withKeeperMutation(lease: lease, access: access) {
+            try access.check()
+            return try arrivalFileCustody().mark(entry)
+        }
+    }
+    public func arrivalW8Perform(_ action: BackendArrivalW8Delete.OwnerAction, lease: BackendArrivalW8Delete.Lease) async throws -> BackendArrivalW8Delete.OwnerAnswer {
+        await enter(); defer { leave() }
+        guard let binding = arrivalJob, let access = binding.access else { throw ArrivalFailure.unavailable }
+        try binding.withCommit {}
+        guard lease.account === access.account else { throw ArrivalFailure.identityMismatch }
+        let answer = try arrivalFileCustody().perform(action, lease: lease, access: access)
+        arrivalChanged()
+        return answer
     }
 }

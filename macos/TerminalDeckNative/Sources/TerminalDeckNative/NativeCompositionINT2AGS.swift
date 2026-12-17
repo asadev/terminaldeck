@@ -48,6 +48,7 @@ extension NativeCompositionProduction {
             })
         let accountConfiguration = await sessions.agentSettingsAccountConfiguration()
         let profileContext: @Sendable () async throws -> NativeRPCContext = {
+            if let pinned = BackendArrivalLaunchProviders.originalRPC { return pinned }
             #if TD_HOST_ACCOUNT_BRIDGE
             if let scoped = BackendHOSTProfileScope.context { return scoped }
             #endif
@@ -55,7 +56,7 @@ extension NativeCompositionProduction {
             // This callback runs only after launchAuthority validated a backend task/restore.
             return try authority.localContext()
         }
-        let facts = BackendAGSSelectedAccountFacts(providers: root.providers, profiles: sessions.profiles,
+        let facts = BackendAGSSelectedAccountFacts(providers: BackendArrivalLaunchProviders(root.providers), profiles: sessions.profiles,
             configuration: accountConfiguration, projectRoot: { [files] cwd in
                 guard let files else { throw NativeRPCError(code: "unavailable", message: "The project reader is not ready.") }
                 let status = try await files.git.status(cwd: cwd, context: try await profileContext())
@@ -73,6 +74,77 @@ extension NativeCompositionProduction {
             return tabs
         })
         try await sessions.launch.setAgentSettingsResolver { input, context in try await launch.resolve(input, context: context) }
+        let launchProfiles = sessions.profiles
+        try await sessions.launch.setArrivalLaunchValidator { [weak authority] resolved, context in
+            guard let authority else { throw BackendArrivalW4AI.Failure.ownerBindingUnavailable }
+            // G52 already chose these identities. Reads here validate that choice;
+            // they cannot fall through the profile owner's default-login resolver.
+            let input = resolved.input
+            guard let provider = input.provider, let registry = BackendPROJRegistry.installed else {
+                throw BackendArrivalW4AI.Failure.ownerBindingUnavailable
+            }
+            let inherited: NativeRPCContext?
+            #if TD_HOST_ACCOUNT_BRIDGE
+            inherited = BackendHOSTProfileScope.context ?? NativeCompositionCallContext.rpc
+            #else
+            inherited = NativeCompositionCallContext.rpc
+            #endif
+            let rpc: NativeRPCContext
+            if let inherited { rpc = inherited }
+            else {
+                // Only the existing task/restore authority can establish the
+                // backend-owned path. Absence of an RPC is not person authority.
+                guard let settings = input.agentSettings else {
+                    throw BackendSessionFailure.missingCapability("the original authorized pending launch context")
+                }
+                try await launchAuthority(input, settings)
+                rpc = try authority.localContext()
+            }
+            let authorize: @Sendable () async throws -> Void = {
+                try Task.checkCancellation()
+                // Keep the original RPC, including a tool's original consent and
+                // cancellation. A post-wait localContext would mint a different caller.
+                _ = try await authority.createContext(input, context: rpc)
+            }
+            try await authorize()
+            let project = try await registry.resolve(projectID: input.projectId, folder: input.cwd)
+            guard project == input.projectId else { throw BackendArrivalW4AI.Failure.incompleteSource }
+            let folders = try await registry.projects().first(where: { $0.id == project })?.folders
+            let profileIDs = Array(Set([input.profileId, input.homeProfileId].compactMap { $0 })).sorted()
+            let read: @Sendable () async throws -> [BackendAccountProfile] = {
+                let operation: @Sendable () async throws -> [BackendAccountProfile] = {
+                    var result: [BackendAccountProfile] = []
+                    for id in profileIDs {
+                        guard let profile = try await launchProfiles.find(id), profile.provider == provider else {
+                            throw BackendSessionFailure.missingCapability("the selected pending launch profile")
+                        }
+                        result.append(profile)
+                    }
+                    return result
+                }
+                #if TD_HOST_ACCOUNT_BRIDGE
+                return try await BackendHOSTProfileScope.withContext(rpc, operation: operation)
+                #else
+                return try await operation()
+                #endif
+            }
+            let selectedProfiles = try await read()
+            return BackendArrivalLaunchRevalidation(check: {
+                try await authorize()
+                guard try await registry.resolve(projectID: input.projectId, folder: input.cwd) == project,
+                    try await registry.projects().first(where: { $0.id == project })?.folders == folders else {
+                    throw BackendSessionFailure.missingCapability("the unchanged pending launch project roots")
+                }
+                let current = try await read()
+                guard NativeArrivalG44ProfileSelection.same(current, selectedProfiles) else {
+                    throw BackendSessionFailure.missingCapability("the unchanged pending launch profile home")
+                }
+                try await authorize()
+            }, finalCheck: {
+                try Task.checkCancellation()
+                try authority.authorizeMutation(rpc)
+            }, rpc: rpc)
+        }
         let runner = BackendAGSHookRunner(execute: BackendAGSHookRunner.local(workingFolder: root.dataRoot.path))
         let events = BackendAGSEvents(store: store, runner: runner, problem: { message in report(message) })
         let alerts = BackendAGSAlerts(snapshot: { await lifecycle.acceptedAlertBaseline() },
@@ -198,4 +270,16 @@ extension NativeCompositionProduction {
             })
         } catch { report("Skills could not start: " + error.localizedDescription) }
     }
+}
+
+/// Presentation names/last-used times may change during arrival. The login's
+/// actual home, provider and kept-login ownership must still be the same.
+enum NativeArrivalG44ProfileSelection {
+  static func same(_ current: [BackendAccountProfile], _ selected: [BackendAccountProfile]) -> Bool {
+    guard current.count == selected.count else { return false }
+    return zip(current, selected).allSatisfy { a, b in
+      a.id == b.id && a.provider == b.provider && a.configDir == b.configDir &&
+        a.system == b.system && a.loginStore == b.loginStore && Set(a.keptSlots ?? []) == Set(b.keptSlots ?? [])
+    }
+  }
 }

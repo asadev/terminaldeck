@@ -48,11 +48,20 @@ public actor BackendCloudAccountOutboxFactory: CloudOutboxPort {
     public func coverage(sourceId: String) async throws -> CloudCoverage { try await resolve().coverage(sourceId: sourceId) }
     public func flush() async throws -> [CloudReceipt] { try await resolve().flush() }
     public func restoreProgress() async throws -> CloudRestoreProgress { try await resolve().restoreProgress() }
+    public func bindPlacementProgress(owner: String, read: CloudReleasedProgress.Read?) async {
+        if let engine = try? await resolve() { await engine.bindPlacementProgress(owner: owner, read: read) }
+    }
+    public func placementProgress() async -> [CloudReleasedProgress.Measurement] { await value?.placementProgress() ?? [] }
+
     public func contextReady(projectId: String) async throws -> CloudContextReady { try await resolve().contextReady(projectId: projectId) }
     public func register(adapter: any CloudDomainAdapter) async throws { try await resolve().register(adapter: adapter) }
     public func bootstrap(_ snapshots: [CloudDomainSnapshot]) async throws -> CloudCheckpointReceipt { try await resolve().bootstrap(snapshots) }
     public func bootstrap(sources: [any CloudDomainAdapter], cut: CloudSnapshotCut) async throws -> CloudCheckpointReceipt { try await resolve().bootstrap(sources: sources, cut: cut) }
     public func pull() async throws -> [CloudImportReceipt] { try await resolve().pull() }
+    public func firstRead(owner: String, domains: Set<String>) async throws { try await resolve().firstRead(owner: owner, domains: domains) }
+    public func withdraw(domains: Set<String>) async { await value?.withdraw(domains: domains) }
+    public func hold(domains: Set<String>) async { await value?.hold(domains: domains) }
+    public func takeAgain(domains: Set<String>) async { await value?.takeAgain(domains: domains) }
     public func syncNow() async throws { try await resolve().syncNow() }
     // Sync review round 5 S9: every port addition reaches the engine; the defaults would refuse, do nothing or say nil.
     public func abandonUnpublishedSetup() async throws { try await resolve().abandonUnpublishedSetup() }

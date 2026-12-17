@@ -57,6 +57,17 @@ public struct BackendCloudSecretsClaudeMCP: Sendable {
     }
     /// Fields Claude Code keeps for a server. Others are dropped by its schema.
     static let knownFields: Set<String> = ["type", "command", "args", "env", "url", "headers", "headersHelper", "oauth", "timeout", "cwd"]
+    /// The CLI owns user/local configuration. Its current runner has no final-commit callback;
+    /// neither an async check nor a lock held around the child process can supply that authority.
+    public static let arrivalCommitUnavailable = "Claude Code's user/local MCP command does not support Arrival's final owner commit fence. This app cannot change that configuration through Arrival."
+    private static func requireCLICommit(requireWriter: @Sendable () throws -> Void) throws {
+        try Task.checkCancellation()
+        try requireWriter()
+        if BackendArrivalW3Keys.mutationAuthority != nil || BackendArrivalW3Keys.keeperLease != nil
+            || CloudArrivalWriteLifetime.current != nil {
+            throw BackendCloudSecretsWaiting(reason: arrivalCommitUnavailable)
+        }
+    }
     static let localScopeParked = "Add this MCP server on this Mac: Claude Code may file project servers under a different folder than this app sees, so Cloud does not add them automatically."
     /// The app's own name rule (BackendMcpClientCommands.validName): a letter or
     /// digit first, so cloud data can never be read as a command option.
@@ -96,6 +107,7 @@ public struct BackendCloudSecretsClaudeMCP: Sendable {
         // Add-only: an existing name is never replaced. A different local one
         // stays, and the cloud one is kept as an encrypted conflict.
         if before != .missing { return try Self.matches(before, definition) ? .alreadyPresent : .keptBoth }
+        try Self.requireCLICommit(requireWriter: requireWriter)
         guard scope == "user" else { throw BackendCloudSecretsWaiting(reason: Self.localScopeParked) }
         guard Self.acceptable(name) else {
             throw BackendCloudSecretsWaiting(reason: "This MCP server's name must start with a letter or number and use only letters, numbers, - and _. It stays saved in Cloud.")
@@ -103,9 +115,16 @@ public struct BackendCloudSecretsClaudeMCP: Sendable {
         var json = try CloudSecretsCanonical.encode(definition)
         defer { json.resetBytes(in: 0..<json.count) }
         var environment = configuration.environment
-        environment["PATH"] = try await loginPath()
-        let output = try await run("claude", ["mcp", "add-json", "--scope", scope, "--", name, String(decoding: json, as: UTF8.self)],
+        do { environment["PATH"] = try await loginPath() }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw BackendCloudSecretsWaiting(reason: "Claude Code's command path could not be resolved.") }
+        try Self.requireCLICommit(requireWriter: requireWriter)
+        let output: BackendGitOutcome
+        do {
+            output = try await run("claude", ["mcp", "add-json", "--scope", scope, "--", name, String(decoding: json, as: UTF8.self)],
                                    environment, configuration.home, 30_000)
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw BackendCloudSecretsWaiting(reason: "Claude Code's MCP command could not complete.") }
         let after = try configuration.cloudDefinitions(scope: scope, project: project)[name]
         if after != .missing {
             if try Self.matches(after, definition) { return output.ok ? .applied : .alreadyPresent }
@@ -122,41 +141,34 @@ public struct BackendCloudSecretsClaudeMCP: Sendable {
                        requireWriter: @Sendable () throws -> Void) async throws -> Bool {
         try requireWriter()
         guard Self.acceptable(name), ["user", "local", "project"].contains(scope) else { throw CloudFailure.invalidRequest }
+        if scope == "project" {
+            guard let project, project.hasPrefix("/"), definition.raw.fields != nil else { throw CloudFailure.invalidRequest }
+            return try BackendCloudSecretsProjectFile.removeDefinition(configuration: configuration, name: name,
+                expecting: definition, project: project, requireWriter: requireWriter)
+        }
         let before = try configuration.cloudDefinitions(scope: scope, project: project)[name]
         guard before != .missing else { return true }
         guard try Self.matches(before, definition) else { return false }
+        try Self.requireCLICommit(requireWriter: requireWriter)
         var environment = configuration.environment
-        environment["PATH"] = try await loginPath()
-        let result = try await run("claude", ["mcp", "remove", "--scope", scope, "--", name],
+        do { environment["PATH"] = try await loginPath() }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw BackendCloudSecretsWaiting(reason: "Claude Code's command path could not be resolved.") }
+        try Self.requireCLICommit(requireWriter: requireWriter)
+        let result: BackendGitOutcome
+        do {
+            result = try await run("claude", ["mcp", "remove", "--scope", scope, "--", name],
                                    environment, project ?? configuration.home, 30_000)
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw BackendCloudSecretsWaiting(reason: "Claude Code's MCP command could not complete.") }
         guard result.ok else { throw CloudFailure.unavailable }
         return try configuration.cloudDefinitions(scope: scope, project: project)[name] == .missing
     }
-    /// Claude's own words, only when they cannot carry a value from the
-    /// definition: any value (raw or JSON-escaped, any length of 2 or more) or
-    /// anything that looks like echoed JSON replaces the whole text with a
-    /// plain reason.
+    /// Child output can echo arbitrary credentials, including transformed or single-character values.
+    /// Only fixed status words cross the error/tool boundary, never stdout or stderr.
     static func said(_ output: BackendGitOutcome, hiding definition: CloudValue) -> String {
-        func strings(_ value: NativeRPCValue) -> [String] {
-            switch value {
-            case .string(let text): return [text]
-            case .array(let items): return items.flatMap(strings)
-            case .object(let fields): return fields.flatMap { strings($0.value) }
-            default: return []
-            }
-        }
-        let text = [output.stderr, output.stdout].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            .joined(separator: " ").components(separatedBy: .newlines).joined(separator: " ")
-        if text.isEmpty { return output.timedOut ? "it did not finish within 30 seconds." : "it gave no reason." }
-        let values = strings(definition.raw).filter { $0.count >= 2 }
-        let escaped = values.compactMap { value -> String? in
-            guard let data = try? JSONEncoder().encode(value) else { return nil }
-            return String(String(decoding: data, as: UTF8.self).dropFirst().dropLast())
-        }
-        if text.contains("{") || (values + escaped).contains(where: { text.contains($0) }) {
-            return "Claude Code refused the definition (exit \(output.exitCode))."
-        }
-        return String(text.prefix(300))
+        if output.timedOut { return "it did not finish within 30 seconds." }
+        return "Claude Code refused the definition (exit \(output.exitCode))."
     }
 }
 
@@ -180,6 +192,28 @@ enum BackendCloudSecretsProjectFile {
             guard UUID(uuidString: String(middle)) != nil else { continue }
             _ = unlink(folder.appendingPathComponent(name).path)
         }
+    }
+    /// The same project-file owner as Add. The folder lease, exact definition comparison and byte CAS
+    /// remain held through the final fenced replacement; user/local config never enters this path.
+    static func removeDefinition(configuration: BackendMcpClientConfiguration, name: String, expecting definition: CloudValue,
+                                 project: String, requireWriter: @Sendable () throws -> Void) throws -> Bool {
+        let path = URL(fileURLWithPath: project).appendingPathComponent(".mcp.json")
+        let lease = try BackendCloudSecretsFolderLock(folder: path.deletingLastPathComponent())
+        defer { withExtendedLifetime(lease) {} }
+        sweep(path)
+        for _ in 0..<3 {
+            guard let before = try BackendAccountFiles.boundedRead(path, maximum: BackendMcpClientConfiguration.maximumConfigBytes) else { return true }
+            let root = try NativeRPCValue.parseJSON(before, maximumBytes: BackendMcpClientConfiguration.maximumConfigBytes)
+            guard root.fields != nil else { throw CloudFailure.invalidRequest }
+            let definitions = root["mcpServers"]
+            if definitions == .missing { return true }
+            guard definitions.fields != nil else { throw CloudFailure.invalidRequest }
+            if definitions[name] == .missing { return true }
+            guard try CloudSecretsCanonical.encode(CloudValue(definitions[name])) == CloudSecretsCanonical.encode(definition) else { return false }
+            let bytes = try root.setting("mcpServers", definitions.removing(name)).encodedJSON(pretty: true)
+            if try replace(path, expected: before, with: bytes, beforeReplace: { try requireWriter() }) { return true }
+        }
+        throw BackendCloudSecretsWaiting(reason: "This project's .mcp.json kept changing while the MCP server was being removed.")
     }
     static func replace(_ path: URL, expected: Data?, with bytes: Data, beforeReplace: () throws -> Void) throws -> Bool {
         let folder = path.deletingLastPathComponent()
@@ -205,20 +239,27 @@ enum BackendCloudSecretsProjectFile {
             }
             guard fsync(descriptor) == 0 else { throw CloudFailure.unavailable }
         }
-        try beforeReplace()
-        // Re-check immediately before replacing.
-        guard try BackendAccountFiles.boundedRead(path, maximum: BackendMcpClientConfiguration.maximumConfigBytes) == expected else { return false }
-        if expected == nil {
-            guard renamex_np(temporary.path, path.path, UInt32(RENAME_EXCL)) == 0 else {
-                guard errno == EEXIST else { throw CloudFailure.unavailable }
-                return false
+        let replaced = try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            try beforeReplace()
+            guard try BackendAccountFiles.boundedRead(path, maximum: BackendMcpClientConfiguration.maximumConfigBytes) == expected else { return false }
+            if expected == nil {
+                guard renamex_np(temporary.path, path.path, UInt32(RENAME_EXCL)) == 0 else {
+                    guard errno == EEXIST else { throw CloudFailure.unavailable }
+                    return false
+                }
+            } else {
+                guard Darwin.rename(temporary.path, path.path) == 0 else { throw CloudFailure.unavailable }
             }
-        } else {
-            guard Darwin.rename(temporary.path, path.path) == 0 else { throw CloudFailure.unavailable }
+            let directory = Darwin.open(folder.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+            guard directory >= 0 else { throw CloudFailure.unavailable }
+            defer { Darwin.close(directory) }
+            guard fsync(directory) == 0 else { throw CloudFailure.unavailable }
+            guard try BackendAccountFiles.boundedRead(path, maximum: BackendMcpClientConfiguration.maximumConfigBytes) == bytes else {
+                throw CloudFailure.checksumMismatch
+            }
+            return true
         }
-        let directory = Darwin.open(folder.path, O_RDONLY | O_CLOEXEC)
-        if directory >= 0 { _ = fsync(directory); Darwin.close(directory) }
-        return true
+        return replaced
     }
 }
 
@@ -312,7 +353,14 @@ public actor BackendCloudSecretsMCPPending {
         try requireWriter()
         let raw = try CloudSecretsCrypto.random(32)
         let blob = try cipher.encrypt(raw.base64EncodedString(), false)
-        try BackendAccountFiles.writeAtomic(Data(blob.base64EncodedString().utf8), to: file)
+        try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            try requireWriter()
+            try BackendAccountFiles.writeAtomic(Data(blob.base64EncodedString().utf8), to: file)
+            try syncDirectory()
+            guard try BackendAccountFiles.boundedRead(file, maximum: 4096) == Data(blob.base64EncodedString().utf8) else {
+                throw CloudFailure.checksumMismatch
+            }
+        }
         nameKey = SymmetricKey(data: raw); return nameKey!
     }
     private func file(_ id: String) throws -> URL {
@@ -323,8 +371,12 @@ public actor BackendCloudSecretsMCPPending {
         try requireWriter()
         let fileId = try self.id(scope: entry.scope, project: entry.project, name: entry.name)
         let blob = try cipher.encrypt(String(decoding: try JSONEncoder().encode(entry), as: UTF8.self), false)
-        try BackendAccountFiles.writeAtomic(Data(blob.base64EncodedString().utf8), to: file(fileId))
-        guard try read(fileId) == entry else { throw CloudFailure.checksumMismatch }
+        try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            try requireWriter()
+            try BackendAccountFiles.writeAtomic(Data(blob.base64EncodedString().utf8), to: file(fileId))
+            try syncDirectory()
+            guard try read(fileId) == entry else { throw CloudFailure.checksumMismatch }
+        }
     }
     func read(_ id: String) throws -> Entry? {
         guard let bytes = try BackendAccountFiles.boundedRead(file(id), maximum: CloudWire.maximumBlobBytes) else { return nil }
@@ -332,17 +384,39 @@ public actor BackendCloudSecretsMCPPending {
         return try JSONDecoder().decode(Entry.self, from: Data(cipher.decrypt(blob).utf8))
     }
     func entries() throws -> [(String, Entry)] {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".bin") }.sorted()
-        return names.compactMap { name in
-            let id = String(name.dropLast(4))
-            return (try? read(id)).flatMap { $0 }.map { (id, $0) }
+        var info = stat()
+        if lstat(directory.path, &info) != 0 {
+            if errno == ENOENT { return [] }
+            throw CloudFailure.unavailable
         }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else { throw CloudFailure.unavailable }
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".bin") }.sorted()
+        return try names.map { name in
+            let id = String(name.dropLast(4))
+            guard let entry = try read(id) else { throw CloudFailure.unavailable }
+            return (id, entry)
+        }
+    }
+    private func syncDirectory() throws {
+        let descriptor = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw CloudFailure.unavailable }
+        defer { Darwin.close(descriptor) }
+        guard fsync(descriptor) == 0 else { throw CloudFailure.unavailable }
     }
     func remove(_ id: String) throws {
         try requireWriter()
         let path = try file(id)
-        guard unlink(path.path) == 0 || errno == ENOENT else { throw CloudFailure.unavailable }
+        try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            try requireWriter()
+            guard unlink(path.path) == 0 || errno == ENOENT else { throw CloudFailure.unavailable }
+            let descriptor = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard descriptor >= 0 else {
+                if errno == ENOENT { return }
+                throw CloudFailure.unavailable
+            }
+            defer { Darwin.close(descriptor) }
+            guard fsync(descriptor) == 0, try read(id) == nil else { throw CloudFailure.checksumMismatch }
+        }
     }
 }
 
@@ -447,6 +521,7 @@ public actor BackendCloudSecretsMCPStore: CloudSecretsLogicalStore, CloudSecrets
         let current = try configuration.cloudDefinitions(scope: scope, project: project)[record.recordId]
         if current != .missing { return try same(current, expected) ? .alreadyPresent : .keptBoth }
         do { return try await mergeDefinition(record.recordId, expected) }
+        catch let waiting as BackendCloudSecretsWaiting { throw waiting }
         catch { throw CloudFailure.unavailable }
     }
     private func removeCompared(_ record: CloudSecretRecord) async throws -> Bool {
@@ -456,6 +531,7 @@ public actor BackendCloudSecretsMCPStore: CloudSecretsLogicalStore, CloudSecrets
         guard current != .missing else { return true }
         guard try same(current, expected) else { return false }
         do { return try await removeDefinition(record.recordId, expected) }
+        catch let waiting as BackendCloudSecretsWaiting { throw waiting }
         catch { throw CloudFailure.unavailable }
     }
     public func capture() async throws -> [CloudSecretRecord] { try await captureRead().records }
@@ -520,7 +596,9 @@ public actor BackendCloudSecretsMCPStore: CloudSecretsLogicalStore, CloudSecrets
         // place (compare-and-remove, then add). Both changed: his stays and the other is added beside it.
         if let before = definition(await exchanged.last(record.recordId)), try same(local, before), let removeDefinition {
             let removed: Bool
-            do { removed = try await removeDefinition(record.recordId, before) } catch { throw CloudFailure.unavailable }
+            do { removed = try await removeDefinition(record.recordId, before) }
+            catch let waiting as BackendCloudSecretsWaiting { throw waiting }
+            catch { throw CloudFailure.unavailable }
             if removed {
                 do { return try await mergeDefinition(record.recordId, incoming) }
                 catch {

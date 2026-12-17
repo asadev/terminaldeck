@@ -13,7 +13,7 @@ extension NativeCompositionProduction {
         let owner = "native.hoot-routing", root = self.root, joins = self.joins, runtime = hoot.runtime, hootPolicy = hoot.policy
         let require: @Sendable (BackendMCPCallContext) async throws -> Void = { native in
             let context = try await authority.resolve(native)
-            guard context.caller.kind == .local, !context.cancellation.isCancelled else {
+            guard context.caller.reachesLikeHoot, !context.cancellation.isCancelled else {
                 throw NativeRPCError(code: "not-granted", message: "Only Hoot and this Mac's person can use these routing cards.")
             }
         }
@@ -21,7 +21,7 @@ extension NativeCompositionProduction {
             // A fresh real core call per operation, not a nested handler under
             // the route approval. No preApproved/approved flag is manufactured.
             let current = try await authority.resolve(native)
-            guard current.caller.kind == .local, !current.cancellation.isCancelled else { throw CancellationError() }
+            guard current.caller.reachesLikeHoot, !current.cancellation.isCancelled else { throw CancellationError() }
             let answer = await core.control.call(name: name, arguments: arguments,
                 options: .init(caller: current.caller, attended: current.attended, granted: current.granted,
                     cancellation: native.cancellation, sessionLimits: current.sessionLimits))

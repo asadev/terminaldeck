@@ -37,13 +37,19 @@ final class CloudSessionMoveTests: XCTestCase {
         var last: [String: Any]?
         var on: [String: Bool] = ["A": true, "B": true, "C": true]
         /// The old Mac's history as the Cloud holds it (`heldRaw` of it).
-        let raw = Data(("{\"type\":\"user\",\"sessionId\":\"conv-1\",\"cwd\":\"/Users/old/site\",\"message\":\"hello\"}\n"
+        var raw = Data(("{\"type\":\"user\",\"sessionId\":\"conv-1\",\"cwd\":\"/Users/old/site\",\"message\":\"hello\"}\n"
                         + "{\"type\":\"assistant\",\"sessionId\":\"conv-1\",\"cwd\":\"/Users/old/site\",\"message\":\"hi\"}\n").utf8)
         var heldRaw: Int64 = 40
+        var provider = "claude"
+        var visibleHistory = Data()
         var codeAt: Int64? = 1_794_699_400_000
         var actions: [(String, String)] = []
         static let names = ["A": "MacBook Air", "B": "Mac mini", "C": "iMac"]
         init(clock: Clock) { self.clock = clock }
+
+        func useGemini(raw: Data, visible: Data) {
+            provider = "gemini"; self.raw = raw; heldRaw = Int64(raw.count); visibleHistory = visible
+        }
 
         func setHeld(_ length: Int64) { heldRaw = length }
         func setOn(_ machine: String, _ value: Bool) { on[machine] = value }
@@ -124,7 +130,7 @@ final class CloudSessionMoveTests: XCTestCase {
 
         func sessions(_ caller: String) -> Data {
             var row: [String: Any] = ["ref": CloudSessionMoveTests.ref, "sessionId": CloudSessionMoveTests.sessionId, "name": "Site redesign",
-                                      "lastUsedAt": CloudSessionMoveTests.start - 60_000, "ai": "claude", "kind": "chat", "status": "idle",
+                                      "lastUsedAt": CloudSessionMoveTests.start - 60_000, "ai": provider, "kind": "chat", "status": "idle",
                                       "cwd": "/Users/old/site", "login": "Work", "conversationId": CloudSessionMoveTests.conversation,
                                       "startedAt": CloudSessionMoveTests.start - 3_600_000, "project": ["cloudRef": "p1", "name": "Site"],
                                       "machine": "ref-" + owner, "machineName": Self.names[owner]!, "machineOn": on[owner] ?? false,
@@ -135,11 +141,13 @@ final class CloudSessionMoveTests: XCTestCase {
 
         func rawUnit(_ path: String) -> (status: Int, data: Data) {
             let from = Int64(path.components(separatedBy: "from=").last!.components(separatedBy: "&").first!)!
-            if from >= heldRaw { return (200, try! JSONSerialization.data(withJSONObject: ["gen": 1, "length": heldRaw, "done": true])) }
-            let bytes = raw.prefix(Int(heldRaw))
-            let body: [String: Any] = ["gen": 1, "length": heldRaw, "done": false, "kind": "piece", "from": 0, "rawLen": bytes.count,
-                                       "sha256": BackendCloudChats.hex(Data(bytes)), "next": heldRaw,
-                                       "gz": BackendCloudChats.gzip(Data(bytes))!.base64EncodedString()]
+            let stream = path.contains("stream=read&") ? visibleHistory : raw.prefix(Int(heldRaw))
+            let length = stream.count
+            if from >= length { return (200, try! JSONSerialization.data(withJSONObject: ["gen": 1, "length": length, "done": true])) }
+            let bytes = Data(stream)
+            let body: [String: Any] = ["gen": 1, "length": length, "done": false, "kind": "piece", "from": 0, "rawLen": bytes.count,
+                                       "sha256": BackendCloudChats.hex(bytes), "next": length,
+                                       "gz": BackendCloudChats.gzip(bytes)!.base64EncodedString()]
             return (200, try! JSONSerialization.data(withJSONObject: body))
         }
     }
@@ -171,7 +179,7 @@ final class CloudSessionMoveTests: XCTestCase {
     }
 
     func mover(_ name: String, _ cloud: Cloud, _ mac: Mac, _ clock: Clock,
-               attemptSeconds: Double = 960, modify: (inout BackendCloudSessionMove.Ports) -> Void = { _ in }) -> BackendCloudSessionMove {
+               attemptSeconds: Double = 960, autoStart: Bool = false, modify: (inout BackendCloudSessionMove.Ports) -> Void = { _ in }) -> BackendCloudSessionMove {
         let send: BackendCloudChatsUploader.Send = { method, path, body in await cloud.handle(name, method, path, body) }
         var ports = BackendCloudSessionMove.Ports(
             send: send,
@@ -191,7 +199,261 @@ final class CloudSessionMoveTests: XCTestCase {
             sleep: { ms in clock.advance(ms); await Task.yield() },
             now: { clock.now })
         modify(&ports)
-        return BackendCloudSessionMove(ports: ports, file: root.appendingPathComponent(name).appendingPathComponent("cloud-moves.json"), autoStart: false, attemptSeconds: attemptSeconds)
+        return BackendCloudSessionMove(ports: ports, file: root.appendingPathComponent(name).appendingPathComponent("cloud-moves.json"), autoStart: autoStart, attemptSeconds: attemptSeconds)
+    }
+
+    private actor PhoneWire {
+        var frames: [NativeRPCValue] = []
+        func receive(_ text: String) throws { frames.append(try NativeRPCValue.parseJSON(Data(text.utf8))) }
+    }
+
+    func testPhoneContinueIsOwnerOnlyAndAnswersAfterTheExistingMoveLaunches() async throws {
+        let clock = Clock(Self.start), mac = Mac()
+        let cloud = Cloud(clock: clock)
+        await cloud.setOn("A", false)
+        let mover = mover("B", cloud, mac, clock, autoStart: true)
+        let trust = BackendRemoteTrustStore(directory: root.appendingPathComponent("remote"))
+        try await trust.open()
+        let host = BackendRemoteHost(trust: trust, manager: BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in }),
+                                     state: NativeStateStore(), home: root.path, hostName: "Test Mac", appVersion: "test", privateRoots: [])
+        await host.setFreePlanCheck { false }
+        try await host.register(BackendPhoneCloudContinue.feature(mover: { mover }, list: { id, _ in
+            try .init(.sessions, fields: [.init("sessions", .array([.object([.init("id", .string(id))])]))])
+        }))
+        try await host.start()
+        defer { Task { await host.stop(); await trust.close() } }
+
+        func connect(_ kind: BackendRemoteDeviceKind, _ access: BackendINT2PhoneAccessLevel) async throws -> (UUID, PhoneWire) {
+            let offer = try await trust.createPairingOffer()
+            let device = try await trust.redeem(offer.token, name: "Phone", address: "fixture", publicKey: nil)
+            _ = try await trust.approve(device.device.id, kind: kind)
+            try await trust.setPhoneAccess(device.device.id, level: access)
+            let wire = PhoneWire()
+            let accepted = await host.accept(.init(address: "fixture", send: { try await wire.receive($0) }, close: { _, _ in }))
+            let id = try XCTUnwrap(accepted)
+            await host.receive(id, text: #"{"t":"hello","protocol":1,"token":"\#(device.credential)","device":{"name":"Phone","platform":"ios"}}"#)
+            return (id, wire)
+        }
+
+        let request = #"{"t":"cloud.session.continue","rid":"phone-1","ref":"\#(Self.ref)"}"#
+        let (guest, guestWire) = try await connect(.guest, .full)
+        let (look, lookWire) = try await connect(.mine, .look)
+        for (connection, wire) in [(guest, guestWire), (look, lookWire)] {
+            await host.receive(connection, text: request)
+            let frames = await wire.frames
+            XCTAssertEqual(frames.first(where: { $0["rid"].string == "phone-1" })?["code"].string, "unauthorized")
+        }
+        let denied = await cloud.asked("B")
+        XCTAssertTrue(denied.isEmpty)
+
+        let (owner, wire) = try await connect(.mine, .full)
+        await host.receive(owner, text: request)
+        let frames = await wire.frames
+        XCTAssertTrue(frames.first(where: { $0["t"].string == "welcome" })?["capabilities"].elements?
+            .contains(.string("cloud.session.continue")) == true)
+        let responseIndex = try XCTUnwrap(frames.firstIndex(where: { $0["t"].string == "cloud.session.continued" }))
+        XCTAssertGreaterThan(responseIndex, 0)
+        XCTAssertEqual(frames[responseIndex - 1]["sessions"].elements?.first?["id"].string, "local-new")
+        XCTAssertEqual(frames[responseIndex]["id"].string, "local-new")
+        XCTAssertEqual(frames[responseIndex]["rid"].string, "phone-1")
+        let actions = await cloud.asked("B"), launched = await mac.launched
+        XCTAssertEqual(actions.filter { $0 == "ask" }.count, 1)
+        XCTAssertTrue(actions.contains("take"))
+        XCTAssertEqual(launched.count, 1)
+        XCTAssertEqual(launched.first?.conversationId, Self.conversation)
+    }
+
+    private actor ContinuationListPause {
+        private var waiting: CheckedContinuation<Void, Never>?
+        func pause(_ entered: XCTestExpectation) async {
+            await withCheckedContinuation { continuation in
+                waiting = continuation
+                entered.fulfill()
+            }
+        }
+        func resume() { waiting?.resume(); waiting = nil }
+    }
+
+    func testPhoneContinueDiscardsBothRepliesIfFullControlChangesWhileCollectingRows() async throws {
+        let clock = Clock(Self.start), mac = Mac(), cloud = Cloud(clock: clock)
+        await cloud.setOn("A", false)
+        let mover = mover("B", cloud, mac, clock, autoStart: true)
+        let trust = BackendRemoteTrustStore(directory: root.appendingPathComponent("remote-list"))
+        try await trust.open()
+        let host = BackendRemoteHost(trust: trust, manager: BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in }),
+                                     state: NativeStateStore(), home: root.path, hostName: "Test Mac", appVersion: "test", privateRoots: [])
+        await host.setFreePlanCheck { false }
+        let pause = ContinuationListPause(), entered = expectation(description: "Live row collected before the rest of the list")
+        try await host.register(BackendPhoneCloudContinue.feature(mover: { mover }, list: { id, _ in
+            let row = NativeRPCValue.object([.init("id", .string(id)), .init("title", .string("Private fixture"))])
+            await pause.pause(entered)
+            return try .init(.sessions, fields: [.init("sessions", .array([row]))])
+        }))
+        try await host.start()
+        defer { Task { await host.stop(); await trust.close() } }
+        let offer = try await trust.createPairingOffer()
+        let device = try await trust.redeem(offer.token, name: "Phone", address: "fixture", publicKey: nil)
+        let deviceID = device.device.id
+        _ = try await trust.approve(deviceID, kind: .mine)
+        try await trust.setPhoneAccess(deviceID, level: .full)
+        let wire = PhoneWire()
+        let accepted = await host.accept(.init(address: "fixture", send: { try await wire.receive($0) }, close: { _, _ in }))
+        let connection = try XCTUnwrap(accepted)
+        await host.receive(connection, text: #"{"t":"hello","protocol":1,"token":"\#(device.credential)","device":{"name":"Phone","platform":"ios"}}"#)
+        let request = Task { await host.receive(connection, text: #"{"t":"cloud.session.continue","rid":"phone-2","ref":"\#(Self.ref)"}"#) }
+        await fulfillment(of: [entered], timeout: 5)
+        try await trust.setPhoneAccess(deviceID, level: nil)
+        await host.phoneAccessChanged(deviceID)
+        // Regranting access begins a new authorization. It cannot revive the pending reply.
+        try await trust.setPhoneAccess(deviceID, level: .full)
+        await host.phoneAccessChanged(deviceID)
+        await pause.resume()
+        await request.value
+        let frames = await wire.frames
+        XCTAssertFalse(frames.contains { $0["t"].string == "cloud.session.continued" })
+        XCTAssertFalse(frames.contains { $0["sessions"].elements?.contains(where: { $0["id"].string == "local-new" }) == true })
+        XCTAssertTrue(frames.contains { $0["code"].string == "unauthorized" })
+    }
+
+    private struct TerminalFixture: BackendRemoteServePTYSource {
+        let session: BackendSessionMeta
+        func list() -> [BackendSessionMeta] { [session] }
+        func write(_ id: String, data: String) throws {}
+        func resize(_ id: String, cols: Int, rows: Int) throws {}
+        func kill(_ id: String) {}
+        func snapshot(_ id: String) -> BackendRemoteServePTYSnapshot? {
+            guard id == session.id else { return nil }
+            return .init(sequence: 0, session: session, replay: "initial screen", status: .idle)
+        }
+        func currentSequence() -> UInt64 { 0 }
+        func observe(_ callback: @escaping @Sendable (BackendRemoteServePTYEvent) -> Void) -> NativeRPCSubscription {
+            .init {}
+        }
+    }
+
+    func testHootOnlyTierReceivesNoSessionsOrFolderPushes() async throws {
+        let trust = BackendRemoteTrustStore(directory: root.appendingPathComponent("remote-tier"))
+        let manager = BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in })
+        let cwd = root.appendingPathComponent("private-project").path
+        var row = BackendSessionMeta(id: "local-fixture", input: .init(cwd: cwd),
+            spawn: .init(provider: "codex", command: "/bin/cat", args: [], path: "/usr/bin"))
+        row.title = "Private project terminal"
+        let terminal = TerminalFixture(session: row)
+        let host = BackendRemoteHost(trust: trust, manager: manager,
+            state: NativeStateStore(), home: root.path, hostName: "Test Mac", appVersion: "test", privateRoots: [],
+            operations: .init(create: { _, _ in throw CocoaError(.featureUnsupported) }), ptySource: terminal)
+        try await host.start()
+        defer { Task { await host.stop() } }
+        let offer = try await trust.createPairingOffer()
+        let phone = try await trust.redeem(offer.token, name: "Phone", address: "fixture", publicKey: nil)
+        let device = phone.device.id
+        _ = try await trust.approve(device, kind: .mine)
+        try await trust.setPhoneAccess(device, level: .hoot)
+        let wire = PhoneWire()
+        let accepted = await host.accept(.init(address: "fixture", send: { try await wire.receive($0) }, close: { _, _ in }))
+        let connection = try XCTUnwrap(accepted)
+        await host.receive(connection, text: #"{"t":"hello","protocol":1,"token":"\#(phone.credential)","device":{"name":"Phone","platform":"ios"}}"#)
+        await host.sessionsChanged()
+        await host.remoteServeFoldersChanged(device)
+        let restricted = await wire.frames
+        let welcome = try XCTUnwrap(restricted.first { $0["t"].string == "welcome" })
+        XCTAssertEqual(welcome["sessions"].elements?.count, 0)
+        XCTAssertNil(welcome["folders"].elements)
+        XCTAssertFalse(restricted.contains { ["sessions", "folders"].contains($0["t"].string ?? "") })
+
+        try await trust.setPhoneAccess(device, level: .look)
+        await host.sessionsChanged()
+        await host.remoteServeFoldersChanged(device)
+        let allowed = await wire.frames
+        XCTAssertTrue(allowed.contains { message in
+            message["t"].string == "sessions" && message["sessions"].elements?.contains { $0["id"].string == "local-fixture" } == true
+        })
+        XCTAssertTrue(allowed.contains { $0["t"].string == "folders" && $0["folders"].elements?.isEmpty == false })
+
+        try await host.deliverSession(connection, row.id, from: terminal)
+        await host.noteSessionEvent(.data(id: row.id, text: "before-downgrade"))
+        let before = await wire.frames
+        XCTAssertTrue(before.contains { $0["t"].string == "attached" && $0["id"].string == row.id })
+        XCTAssertTrue(before.contains { $0["t"].string == "output" && $0["data"].string == "before-downgrade" })
+        try await trust.setPhoneAccess(device, level: .hoot)
+        // A lifecycle event can arrive before the asynchronous access-change push.
+        await host.noteSessionEvent(.data(id: row.id, text: "after-downgrade"))
+        await host.phoneAccessChanged(device)
+        let after = await wire.frames
+        XCTAssertFalse(after.contains { $0["data"].string == "after-downgrade" })
+        do {
+            try await host.deliverSession(connection, row.id, from: terminal)
+            XCTFail("Hoot-only access cannot replay a terminal")
+        } catch let error as NativeRPCError {
+            XCTAssertEqual(error.code, "unauthorized")
+        }
+    }
+
+    func testPhoneContinueRefusesWhenCloudHasOnlyTheReadableCopy() async throws {
+        let clock = Clock(Self.start), cloud = Cloud(clock: clock), mac = Mac()
+        await cloud.setOn("A", false)
+        await cloud.setHeld(0)
+        let mover = mover("B", cloud, mac, clock, autoStart: true)
+        do {
+            _ = try await mover.continueSaved(ref: Self.ref)
+            XCTFail("A readable copy without resume history must stay where it is")
+        } catch let error as NativeRPCError {
+            XCTAssertEqual(error.message, "The Cloud doesn’t have the history needed to continue this conversation.")
+        }
+        let actions = await cloud.asked("B"), launched = await mac.launched
+        XCTAssertTrue(actions.isEmpty)
+        XCTAssertTrue(launched.isEmpty)
+    }
+
+    func testOfflineGeminiWithANewerReadableTurnRefusesBeforeAsking() async throws {
+        let clock = Clock(Self.start), cloud = Cloud(clock: clock), mac = Mac()
+        await cloud.setOn("A", false)
+        let raw = Data(#"{"sessionId":"conv-1","messages":[{"type":"user","id":"turn-one","content":"older"}]}"#.utf8)
+        let newTurn = BackendCloudChatsReadable.Message(role: .person, id: "turn-two", text: "newer", at: 2)
+        let visible = try XCTUnwrap(BackendCloudChatsReadable.line(newTurn, conversation: Self.conversation, sequence: 2, provider: .gemini))
+        await cloud.useGemini(raw: raw, visible: visible)
+        let engine = mover("B", cloud, mac, clock, autoStart: true)
+        do {
+            _ = try await engine.continueSaved(ref: Self.ref)
+            XCTFail("A stale Gemini history cannot take ownership")
+        } catch let error as NativeRPCError {
+            XCTAssertTrue(error.message.contains("latest visible turn"))
+        }
+        let actions = await cloud.asked("B")
+        XCTAssertTrue(actions.isEmpty)
+        let oldTurn = BackendCloudChatsReadable.Message(role: .person, id: "turn-one", text: "older", at: 1)
+        await cloud.useGemini(raw: raw, visible: try XCTUnwrap(BackendCloudChatsReadable.line(oldTurn, conversation: Self.conversation, sequence: 1, provider: .gemini)))
+        let id = try await engine.continueSaved(ref: Self.ref)
+        XCTAssertEqual(id, "local-new")
+    }
+
+    func testRetryRepairsMissingHistoryWithoutRepeatingCheckout() async throws {
+        let clock = Clock(Self.start), cloud = Cloud(clock: clock), mac = Mac()
+        await mac.setAlive(false); await cloud.setOn("A", false)
+        actor Launch {
+            var first = true
+            func run(_ request: BackendCloudSessionMove.LaunchRequest, on mac: Mac) async throws -> String {
+                if first { first = false; throw CocoaError(.fileWriteUnknown) }
+                return await mac.launch(request)
+            }
+        }
+        let launch = Launch()
+        let engine = mover("B", cloud, mac, clock, autoStart: true) { ports in
+            ports.launch = { request in try await launch.run(request, on: mac) }
+        }
+        do {
+            _ = try await engine.continueSaved(ref: Self.ref)
+            XCTFail("The first launch is refused")
+        } catch {}
+        let before = await engine.entry(ref: Self.ref)
+        XCTAssertEqual(before?.resumeStep, .launching)
+        let staging = await engine.moveFolder(Self.ref)
+        try FileManager.default.removeItem(at: try XCTUnwrap(staging).appendingPathComponent("raw"))
+        let id = try await engine.continueSaved(ref: Self.ref)
+        XCTAssertEqual(id, "local-new")
+        let backups = await mac.backups, checkouts = await mac.took.count
+        XCTAssertEqual(backups, 1)
+        XCTAssertEqual(checkouts, 1)
     }
 
     struct World {

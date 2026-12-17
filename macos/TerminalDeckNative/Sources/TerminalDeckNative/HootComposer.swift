@@ -1120,6 +1120,12 @@ enum HootPastedFiles {
 }
 
 extension HootEffortSlider {
+    static func shimmerSchedule(reduceMotion: Bool) -> AnimationTimelineSchedule { .animation(paused: reduceMotion) }
+
+    static func shimmerPhase(at date: Date, still: Bool) -> CGFloat {
+        still ? 0 : CGFloat(date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3) / 3)
+    }
+
     /// Small round dots every 6 pt (the mask for the glowing track).
     static var dots: some View {
         Canvas { context, size in
@@ -1135,8 +1141,8 @@ extension HootEffortSlider {
     /// Sized by the content itself (the gradient never takes extra room).
     func shimmer<Content: View>(@ViewBuilder _ content: @escaping () -> Content) -> some View {
         content().hidden().overlay {
-            TimelineView(.animation(paused: reduceMotion)) { timeline in
-                let phase = reduceMotion ? 0 : CGFloat(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3) / 3)
+            NativePresentationTimeline(schedule: { _ in Self.shimmerSchedule(reduceMotion: reduceMotion) }) { date, ticking in
+                let phase = Self.shimmerPhase(at: date, still: reduceMotion || !ticking)
                 LinearGradient(colors: Self.aiColours, startPoint: UnitPoint(x: -1 + phase * 2, y: 0.5),
                                endPoint: UnitPoint(x: 1 + phase * 2, y: 0.5))
             }

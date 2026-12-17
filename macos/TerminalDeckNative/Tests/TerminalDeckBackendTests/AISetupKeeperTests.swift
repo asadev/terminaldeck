@@ -184,9 +184,10 @@ struct AISetupKeeperTests {
         #expect(CloudProjectFoldersRules.refusal(key + "/notes/src/.git/config") == .rebuildable)
         #expect(CloudProjectFoldersRules.refusal(key + "/notes/.DS_Store") == .temporary)
         #expect(CloudProjectFoldersRules.refusal(key + "/notes/._shot.png") == .temporary)
-        #expect(CloudProjectFoldersRules.refusal(key + "/.claude/settings.json") == .hidden)
+        // AI setup at a project's top travels with rules and skills (I09), never twice; loose root files travel here.
+        #expect(CloudProjectFoldersRules.refusal(key + "/.claude/settings.json") == .rebuildable)
         #expect(CloudProjectFoldersRules.refusal("notes/card.md") == .name)
-        #expect(CloudProjectFoldersRules.refusal(key + "/card.md") == .name)
+        #expect(CloudProjectFoldersRules.refusal(key + "/card.md") == nil)
         // On unless someone switched it off.
         #expect(CloudProjectFoldersRules.isOn(UserDefaults(suiteName: "td-setup-" + UUID().uuidString)!))
     }

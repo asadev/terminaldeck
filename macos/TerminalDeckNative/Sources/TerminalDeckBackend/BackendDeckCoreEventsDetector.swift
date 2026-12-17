@@ -17,14 +17,20 @@ public actor BackendDeckCoreEventsDetector {
     public static let answerLagMilliseconds: Double = 1_000
     public static let answerSlackMilliseconds: Double = 2_000
     private enum Phase { case quiet, turn, asked, settling }
-    private struct Track { var phase: Phase = .quiet; var trigger: String?; var settle: UUID?; var startedAt: Double? }
-    private struct Facts: Sendable { let trigger: String?; let startedAt: Double?; let expectAnswer: Bool }
+    private struct Track { var phase: Phase = .quiet; var trigger: String?; var settle: UUID?; var startedAt: Double?; var input: UUID? }
+    private struct Facts: Sendable { let trigger: String?; let startedAt: Double?; let expectAnswer: Bool; let leadSends: [LeadSend] }
+    private struct LeadSend: Sendable {
+        let ticket: String
+        let key: String?
+        var delivered = false
+    }
     private let surface: any BackendDeckCoreEventsDetectionSurface
     private let starterOf: @Sendable (String) async -> String?
     private let enqueue: @Sendable (String, NativeRPCValue, String?) async -> Bool
     private let clock: any BackendDeckCoreEventsClock
     private let report: @Sendable (String) -> Void
     private var tracks: [String: Track] = [:]
+    private var leadSends: [String: [LeadSend]] = [:]
     private var pendingBuilds: [UUID: Task<Void,Never>] = [:]
     /// Settle-timer hops onto this actor, recorded as they start, for awaitIdle().
     private let settles = BackendDeckCoreEventsWork()
@@ -36,17 +42,33 @@ public actor BackendDeckCoreEventsDetector {
     public func noteRow(_ row: NativeRPCValue) {
         guard row["outcome"].string == "ok", ["sessions.send","sessions.keys"].contains(row["tool"].string ?? ""), let session = row["sessionId"].string else { return }
         let caller = row["caller"], trigger = caller["kind"].string == "key" && caller["keyId"].string != nil ? "key:" + caller["keyId"].string! : "copilot"
-        var track = tracks[session] ?? Track(); track.trigger = trigger; tracks[session] = track
+        let isSend = row["tool"].string == "sessions.send"
+        // Ticketed sends are matched by their own turn marker before routing an event.
+        if isSend, BackendAgentDoorTurn.sendingTicket != nil { return }
+        if isSend { leadSends[session] = nil }
+        var track = tracks[session] ?? Track()
+        track.trigger = trigger
+        tracks[session] = track
+    }
+    public func noteLeadSend(session: String, key: String?, ticket: String) {
+        if leadSends[session, default: []].count >= 32 { leadSends[session]?.removeFirst() }
+        leadSends[session, default: []].append(.init(ticket: ticket, key: key))
+    }
+    public func settleLeadSend(session: String, ticket: String, delivered: Bool) {
+        guard let index = leadSends[session]?.firstIndex(where: { $0.ticket == ticket }) else { return }
+        if delivered { leadSends[session]?[index].delivered = true }
+        else { leadSends[session]?.remove(at: index) }
     }
     public func noteStatus(sessionId: String, status: String) {
         var track = tracks[sessionId] ?? Track()
         switch status {
         case "working":
-            cancelSettle(&track); if track.phase == .quiet { track.startedAt = clock.now() }; track.phase = .turn
+            cancelSettle(&track); if track.phase == .quiet { track.startedAt = clock.now() }; track.phase = .turn; track.input = nil
         case "input":
             cancelSettle(&track); if track.phase == .quiet { track.startedAt = clock.now() }
             if track.phase == .asked { tracks[sessionId] = track; return }
-            track.phase = .asked; emit(sessionId:sessionId,type:"needs-input",trigger:track.trigger,facts:nil)
+            track.phase = .asked; track.input = UUID()
+            emit(sessionId: sessionId, type: "needs-input", trigger: track.trigger, facts: nil, input: track.input)
         case "completed":
             if track.phase == .quiet { return }; finish(sessionId:sessionId,track:&track,definitive:true)
         case "waiting", "idle":
@@ -58,6 +80,7 @@ public actor BackendDeckCoreEventsDetector {
         tracks[sessionId] = track
     }
     public func noteExit(sessionId: String, exitCode: Double) {
+        leadSends[sessionId] = nil
         var track = tracks.removeValue(forKey:sessionId) ?? Track(); cancelSettle(&track); let trigger = track.trigger
         let pendingID = UUID()
         pendingBuilds[pendingID] = Task {
@@ -67,7 +90,7 @@ public actor BackendDeckCoreEventsDetector {
             _ = await enqueue(key,built.0,built.1)
         }
     }
-    public func stop() { for var track in tracks.values { cancelSettle(&track) }; tracks.removeAll() }
+    public func stop() { for var track in tracks.values { cancelSettle(&track) }; tracks.removeAll(); leadSends.removeAll() }
     /// Deterministic completion seam for callers/tests that must know a negative
     /// detection result has settled. It awaits a settle timer that has fired and
     /// the real build tasks, never polls. (A build parked on its answer-lag pause
@@ -86,17 +109,58 @@ public actor BackendDeckCoreEventsDetector {
         track.settle = nil; finish(sessionId:session,track:&track,definitive:false); tracks[session] = track
     }
     private func finish(sessionId: String, track: inout Track, definitive: Bool) {
-        cancelSettle(&track); let facts = Facts(trigger:track.trigger,startedAt:track.startedAt,expectAnswer:track.trigger != nil || definitive)
-        track.phase = .quiet; track.trigger = nil; track.startedAt = nil
+        cancelSettle(&track); let facts = Facts(trigger:track.trigger,startedAt:track.startedAt,expectAnswer:track.trigger != nil || definitive, leadSends: leadSends[sessionId] ?? [])
+        track.phase = .quiet; track.trigger = nil; track.startedAt = nil; track.input = nil
         emit(sessionId:sessionId,type:"finished",trigger:facts.trigger,facts:facts)
     }
     private func cancelSettle(_ track: inout Track) { if let settle = track.settle { clock.cancel(settle) }; track.settle = nil }
-    private func emit(sessionId: String, type: String, trigger: String?, facts: Facts?) {
+    private func emit(sessionId: String, type: String, trigger: String?, facts: Facts?, input: UUID? = nil) {
         let pendingID = UUID()
         pendingBuilds[pendingID] = Task {
             defer { self.pendingBuilds[pendingID] = nil }
+            if let facts, !facts.leadSends.isEmpty {
+                let at = clock.now()
+                var outstanding = facts.leadSends
+                for attempt in 0...Self.answerLagRetries {
+                    if attempt > 0 { await pause(Self.answerLagMilliseconds) }
+                    for send in outstanding.reversed() {
+                        guard let current = leadSends[sessionId]?.first(where: { $0.ticket == send.ticket }) else {
+                            outstanding.removeAll { $0.ticket == send.ticket }
+                            continue
+                        }
+                        guard current.delivered, let key = current.key else { continue }
+                        if await BackendAgentDoorNotificationsHook.finish(key: key, id: send.ticket, sessionID: sessionId, at: at) {
+                            leadSends[sessionId]?.removeAll { $0.ticket == send.ticket }
+                            outstanding.removeAll { $0.ticket == send.ticket }
+                        }
+                    }
+                    if outstanding.isEmpty || leadSends[sessionId]?.allSatisfy({ $0.key == nil }) != false { break }
+                }
+                return
+            }
+
+            if let input, leadSends[sessionId]?.isEmpty == false {
+                for attempt in 0...Self.answerLagRetries {
+                    if attempt > 0 { await pause(Self.answerLagMilliseconds) }
+                    guard tracks[sessionId]?.input == input, tracks[sessionId]?.phase == .asked else { return }
+                    let candidates = leadSends[sessionId] ?? []
+                    if candidates.isEmpty { break }
+                    // A receipt identifies what was sent, while the transcript identifies which turn owns the screen.
+                    for send in candidates.reversed() {
+                        guard send.delivered, let key = send.key,
+                              await BackendAgentDoorNotificationsHook.matchesInput(key: key, id: send.ticket, sessionID: sessionId),
+                              let built = await build(sessionId: sessionId, type: type, facts: nil, exitCode: nil),
+                              await BackendAgentDoorNotificationsHook.matchesInput(key: key, id: send.ticket, sessionID: sessionId),
+                              tracks[sessionId]?.input == input, tracks[sessionId]?.phase == .asked else { continue }
+                        await BackendAgentDoorNotificationsHook.sendInput(key: key, id: send.ticket, sessionID: sessionId, event: built.0)
+                        return
+                    }
+                    if attempt == Self.answerLagRetries { return }
+                }
+            }
             let who: String?; if let trigger { who = trigger } else { who = await starterOf(sessionId) }
             guard let key = keyId(who), let built = await build(sessionId:sessionId,type:type,facts:facts,exitCode:nil) else { return }
+            if let input, tracks[sessionId]?.input != input || tracks[sessionId]?.phase != .asked || leadSends[sessionId]?.isEmpty == false { return }
             _ = await enqueue(key,built.0,built.1)
         }
     }

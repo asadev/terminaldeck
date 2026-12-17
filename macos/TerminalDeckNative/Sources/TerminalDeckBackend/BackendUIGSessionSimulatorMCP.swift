@@ -6,9 +6,10 @@ public struct BackendUIGSessionSimulatorMCP: Sendable {
     public let service: any BackendDeckToolsMachinesDeviceService
     public let attachments: BackendUIGSessionSimulatorAttachments
     public let recording: BackendUIGSessionSimulatorRecording?
+    private let macPictures: BackendDeckToolsMacPictures?
     public init(service: any BackendDeckToolsMachinesDeviceService, attachments: BackendUIGSessionSimulatorAttachments,
-                recording: BackendUIGSessionSimulatorRecording? = nil) {
-        self.service = service; self.attachments = attachments; self.recording = recording
+                recording: BackendUIGSessionSimulatorRecording? = nil, macPictures: BackendDeckToolsMacPictures? = nil) {
+        self.service = service; self.attachments = attachments; self.recording = recording; self.macPictures = macPictures
     }
     private func session(_ context: BackendDeckToolsMachinesContext, args: NativeRPCValue, manages: Bool = false) throws -> String {
         if context.kind == .session {
@@ -22,9 +23,23 @@ public struct BackendUIGSessionSimulatorMCP: Sendable {
         return try args["sessionId"].requireString("sessionId", nonempty: true)
     }
     /// A session drives only its own devices (up to two). `deviceId` may be a device's id or its name.
-    private func scoped(_ context: BackendDeckToolsMachinesContext, args: NativeRPCValue, cancellation: BackendMCPCancellation) async throws -> (BackendDeckToolsMachinesDevices, [BackendUIGSessionSimulatorTicket], NativeRPCValue) {
-        guard context.kind == .session else { return (BackendDeckToolsMachinesDevices(service: service), [], args) }
+    private func scoped(_ context: BackendDeckToolsMachinesContext, tool: String, args: NativeRPCValue, cancellation: BackendMCPCancellation) async throws -> (BackendDeckToolsMachinesDevices, [BackendUIGSessionSimulatorTicket], NativeRPCValue) {
+        let takingMacPicture = tool == "devices.screenshot" && args["deviceId"].string?.hasPrefix("mac:") == true
+        let localPictures: BackendDeckToolsMacPictures?
+        if tool == "devices.list" || takingMacPicture, let macPictures, BackendDeckToolsMacPictures.permits(context),
+           await macPictures.authorize(context) {
+            localPictures = macPictures
+        } else {
+            localPictures = nil
+        }
+        let devices = BackendDeckToolsMachinesDevices(service: service, macPictures: localPictures)
+        guard context.kind == .session else { return (devices, [], args) }
         let id = try session(context, args: args)
+        // A Mac picture needs a live local session. It does not depend on the phone panel or its inventory.
+        if localPictures != nil, takingMacPicture {
+            _ = try await attachments.live(id)
+            return (devices, [], args)
+        }
         try await attachments.refresh(service: service)
         var tickets = try await attachments.attached(sessionID: id)
         if tickets.isEmpty { tickets = [try await attachments.snapshot(sessionID: id)] } // nothing attached: the old "attach a device first" answers
@@ -48,7 +63,8 @@ public struct BackendUIGSessionSimulatorMCP: Sendable {
                 driven = args.setting("deviceId", .string(match))
             }
         }
-        return (BackendDeckToolsMachinesDevices(service: BackendUIGSessionSimulatorDeviceService(base: service, attachments: attachments, tickets: tickets, cancellation: cancellation)), tickets, driven)
+        let scopedService = BackendUIGSessionSimulatorDeviceService(base: service, attachments: attachments, tickets: tickets, cancellation: cancellation)
+        return (BackendDeckToolsMachinesDevices(service: scopedService, macPictures: localPictures), tickets, driven)
     }
     public func definitions(environment: any BackendDeckToolsMachinesEnvironment) throws -> [BackendDeckToolsDefinition] {
         let original = try BackendDeckToolsMachinesDevices(service: service).definitions(environment: environment)
@@ -59,7 +75,7 @@ public struct BackendUIGSessionSimulatorMCP: Sendable {
                 do {
                     let context = try await environment.context(for: call)
                     try await environment.validate(arguments: args, schema: row.spec.inputSchema)
-                    let (devices, tickets, driven) = try await scoped(context, args: args, cancellation: call.cancellation)
+                    let (devices, tickets, driven) = try await scoped(context, tool: row.spec.id, args: args, cancellation: call.cancellation)
                     let policy = try await devices.policy(row.spec, driven, context); prepared = policy
                     return try await environment.execute(context: context, policy: policy) {
                         if call.cancellation.isCancelled { throw CancellationError() }

@@ -20,11 +20,18 @@ final class NativeCloudChats {
     /// sync choice ("Sessions and chats", lane/same-everywhere) connects its switch by setting this, once, at launch.
     static var sessionsAndChatsInSync: @MainActor () -> Bool = { true }
 
+    @ObservationIgnored var hootHistoryKept = BackendHootElsewhereKeep()
+    @ObservationIgnored var hootHistoryFetchKey: String?
+    @ObservationIgnored var hootHistoryFetch: Task<Void, Never>?
+    @ObservationIgnored var hootHistoryRetryAt: ContinuousClock.Instant?
+    var hootHistoryContentRevision = 0
+
     /// Other machines' sessions of his account (never this Mac's own), newest use first.
+    private(set) var listRevision = 0
     private(set) var fetchedOthers: [BackendCloudSessionsRead.Row] = []
     /// Ownership may change before the local launcher answers. The original row stays until launch succeeds.
     var others: [BackendCloudSessionsRead.Row] {
-        Self.retainingMoves(fetchedOthers, moves: Array(moves.values))
+        NativeArrivalWavePresentation.shared.accountSessionRows(Self.retainingMoves(fetchedOthers, moves: Array(moves.values)), true)
     }
     static func retainingMoves(_ rows: [BackendCloudSessionsRead.Row], moves: [BackendCloudSessionMoveEntry]) -> [BackendCloudSessionsRead.Row] {
         var result = rows
@@ -41,7 +48,8 @@ final class NativeCloudChats {
     /// Every session and chat of the account the Cloud holds: open ones and earlier chats, newest use first.
     var all: [BackendCloudSessionsRead.Row] {
         var seen = Set<String>()
-        return (open + earlier.values.flatMap { $0 }).filter { seen.insert($0.ref).inserted }.sorted { ($0.lastUsedAt ?? 0) > ($1.lastUsedAt ?? 0) }
+        let rows = (open + earlier.values.flatMap { $0 }).filter { seen.insert($0.ref).inserted }.sorted { ($0.lastUsedAt ?? 0) > ($1.lastUsedAt ?? 0) }
+        return NativeArrivalWavePresentation.shared.accountSessionRows(rows, false)
     }
     /// The account's machines by ref, with their current names and on/off.
     private(set) var machines: [String: BackendCloudSessionsRead.Machine] = [:]
@@ -56,6 +64,9 @@ final class NativeCloudChats {
         return others.first { row in snapshot.liveTwin(sessionId: row.sessionId, machineRef: row.machine, machineName: row.machineName)?.tabId == MachinesRules.tabId(machineId: machine, sessionId: id) }
     }
 
+    @ObservationIgnored var releasedHistory: BackendCloudReleasedChats?
+    @ObservationIgnored var historyHomes: (@Sendable () async throws -> [BackendCloudConversationHome])?
+    @ObservationIgnored var historyChanged: (@Sendable () async -> Void)?
     @ObservationIgnored private var uploader: BackendCloudChatsUploader?
     /// The delete rule's owner of chats (the Your Cloud page's "Sessions and chats" and an AI's `cloud.delete`).
     @ObservationIgnored private(set) var deleteOwner: BackendCloudChatsDeleteOwner?
@@ -73,6 +84,100 @@ final class NativeCloudChats {
     @ObservationIgnored private var listed: [BackendCloudChats.Listed] = []
     @ObservationIgnored private var othersAt: Int64 = 0
     @ObservationIgnored private var earlierAt: Int64 = 0
+    @ObservationIgnored private var arrivalGeneration = UUID()
+    @ObservationIgnored private var arrivalServiceOpenRows: [BackendCloudSessionsRead.Row] = []
+    @ObservationIgnored private var arrivalServiceEarlierRows: [BackendCloudSessionsRead.Row] = []
+    @ObservationIgnored private var arrivalOpenRead = false
+    @ObservationIgnored private var arrivalEarlierRead = false
+    @ObservationIgnored private var releasedSessions = Set<String>()
+    @ObservationIgnored private var releasedRefs = Set<String>()
+
+    /// The retained uploader, not a transcript-name guess, supplies the chat/Bin relationships.
+    func releasedChatCut() async throws -> BackendCloudReleasedChatCut {
+        guard ready, arrivalOpenRead, arrivalEarlierRead, let uploader else { throw CloudFailure.unavailable }
+        let generation = arrivalGeneration
+        let state = await uploader.state
+        guard generation == arrivalGeneration, ready, arrivalOpenRead, arrivalEarlierRead else { throw CancellationError() }
+        let rows = arrivalServiceOpenRows + arrivalServiceEarlierRows
+        var refsBySession: [String: String] = [:]
+        for row in rows { if let id = row.sessionId, refsBySession[id] == nil || row.mine == true { refsBySession[id] = row.ref } }
+        var relationships: [BackendCloudReleasedChatCut.Relationship] = []
+        func add(_ url: URL, recursive: Bool, session: String) {
+            let ref = refsBySession[session]
+            relationships.append(.init(path: url, recursive: recursive, session: session, ref: ref,
+                binned: state.sessions[session]?.binned == true))
+        }
+        for entry in listed + state.archive.values.map(\.listed) {
+            let session = entry.row.sessionId
+            if let file = entry.source.raw {
+                add(file, recursive: false, session: session)
+                if file.pathExtension == "jsonl" { add(file.deletingPathExtension(), recursive: true, session: session) }
+            }
+            for file in entry.source.tools { add(file, recursive: false, session: session) }
+            if let file = entry.source.snap {
+                var root = file.deletingLastPathComponent()
+                if root.lastPathComponent == "new-engine" { root.deleteLastPathComponent() }
+                add(root, recursive: true, session: session)
+            }
+        }
+        // The uploader keeps source paths after a tab closes, including sources already in its Bin.
+        for (session, held) in state.sessions {
+            for stream in held.streams.values {
+                guard let path = stream.source else { continue }
+                let file = URL(fileURLWithPath: path)
+                add(file, recursive: false, session: session)
+                if file.pathExtension == "jsonl" { add(file.deletingPathExtension(), recursive: true, session: session) }
+            }
+        }
+        return .init(relationships: relationships)
+    }
+    func releasedChatIsListed(sessions: Set<String>, refs: Set<String>) -> Bool? {
+        guard ready, arrivalOpenRead, arrivalEarlierRead else { return nil }
+        return !releasedRefs.isDisjoint(with: refs) || !releasedSessions.isDisjoint(with: sessions)
+    }
+
+    /// The service owns these aliases. No synthetic machine/presence metadata is attached to an
+    /// Arrival row, and a missing initial page is not an authoritative empty list.
+    func arrivalSessionRows() throws -> [BackendArrivalAppChats.SessionRow] {
+        try arrivalSessionCut().rows
+    }
+
+    func arrivalSessionCut() throws -> BackendArrivalB6SessionRows.Cut {
+        guard ready, arrivalOpenRead, arrivalEarlierRead else { throw BackendArrivalB6Unavailable.completeSessionArchive }
+        return try Self.arrivalSessionCut(open: arrivalServiceOpenRows, earlier: arrivalServiceEarlierRows)
+    }
+
+    static func arrivalSessionCut(open: [BackendCloudSessionsRead.Row], earlier: [BackendCloudSessionsRead.Row]) throws
+        -> BackendArrivalB6SessionRows.Cut {
+        var rows: [BackendArrivalAppChats.SessionRow] = [], positions: [String: Int] = [:]
+        var aliases: [String: String] = [:]
+        for row in open + earlier {
+            guard let id = row.sessionId, !id.isEmpty, let name = row.name, !name.isEmpty, !row.ref.isEmpty else {
+                throw BackendArrivalAppChats.Failure.incompleteInventory
+            }
+            let type: BackendArrivalAppChats.SessionType
+            switch row.kind {
+            case "chat", "hoot": type = .chat
+            case "terminal", "agent": type = .terminal
+            default: throw BackendArrivalAppChats.Failure.incompleteInventory
+            }
+            let projected = BackendArrivalAppChats.SessionRow(id: id, name: name, type: type,
+                provider: row.ai.flatMap(CloudConversationProvider.init(rawValue:)),
+                providerConversationId: row.conversationId, projectId: row.project?.cloudRef)
+            guard aliases[row.ref] == nil || aliases[row.ref] == id else {
+                throw BackendArrivalAppChats.Failure.changedSource
+            }
+            aliases[row.ref] = id
+            if let position = positions[id] {
+                guard rows[position] == projected else { throw BackendArrivalAppChats.Failure.changedSource }
+            } else {
+                positions[id] = rows.count
+                rows.append(projected)
+            }
+        }
+        return try BackendArrivalB6SessionRows.Cut(rows: rows, aliases: [:], serviceAliases: aliases).validated()
+    }
+
     @ObservationIgnored var tick: Duration = .seconds(30)
     static let othersEveryMs: Int64 = 60_000
     static let earlierEveryMs: Int64 = 300_000
@@ -161,6 +266,11 @@ final class NativeCloudChats {
         uploader = nil; deleteOwner = nil; send = nil; hootID = nil; salt = nil; listed = []; scannedAt = 0
         mover = nil; moves = [:]; moveNotes = [:]; seenMeta = [:]
         fetchedOthers = []; open = []; earlier = [:]; machines = [:]; liveRefs = [:]; othersAt = 0; earlierAt = 0
+        arrivalGeneration = UUID()
+        arrivalOpenRead = false; arrivalEarlierRead = false
+        arrivalServiceOpenRows = []; arrivalServiceEarlierRows = []; releasedHistory = nil
+        releasedRefs = []; releasedSessions = []
+        resetHootHistory()
     }
 
     /// Signed in, Cloud on here ("Use Cloud on this Mac"), not paused, and this kind in sync on this device.
@@ -227,25 +337,45 @@ final class NativeCloudChats {
     /// Other machines' sessions (every minute) and the kept chats of closed sessions (every 5 minutes).
     func readOthers() async {
         guard let send, let uploader, ready, !(await uploader.missing) else { return }
+        let generation = arrivalGeneration
         let now = Self.now()
         if now - othersAt >= Self.othersEveryMs {
             othersAt = now
             if let read = await BackendCloudSessionsRead.list(send, earlier: false) {
+                guard generation == arrivalGeneration, self.uploader === uploader, ready else { return }
+                arrivalOpenRead = true
+                arrivalServiceOpenRows = read.rows
                 machines = Dictionary(read.machines.compactMap { machine in machine.ref.map { ($0, machine) } }, uniquingKeysWith: { first, _ in first })
+                listRevision += 1
                 open = read.rows.sorted { ($0.lastUsedAt ?? 0) > ($1.lastUsedAt ?? 0) }
                 fetchedOthers = open.filter { $0.mine != true }
                 NativeReachLive.shared.accountRefreshed()
                 // Step 2's fallback to the socket: a session of this Mac another Mac asked for.
                 for row in open where row.mine == true && row.move != nil { Task { await self.mover?.hint(ref: row.ref) } }
+            } else {
+                guard generation == arrivalGeneration, self.uploader === uploader, ready else { return }
+                arrivalOpenRead = false
             }
         }
         if now - earlierAt >= Self.earlierEveryMs {
             earlierAt = now
             if let read = await BackendCloudSessionsRead.list(send, earlier: true) {
+                guard generation == arrivalGeneration, self.uploader === uploader, ready else { return }
+                arrivalEarlierRead = true
+                arrivalServiceEarlierRows = read.rows
                 // Newest use first, by the history's own date (an earlier chat copied today is not "today").
                 earlier = Dictionary(grouping: read.rows.sorted { ($0.lastUsedAt ?? 0) > ($1.lastUsedAt ?? 0) }) { $0.project?.cloudRef ?? "" }
+            } else {
+                guard generation == arrivalGeneration, self.uploader === uploader, ready else { return }
+                arrivalEarlierRead = false
             }
         }
+        guard generation == arrivalGeneration, self.uploader === uploader, ready else { return }
+        if arrivalOpenRead, arrivalEarlierRead {
+            releasedRefs = Set((arrivalServiceOpenRows + arrivalServiceEarlierRows).map(\.ref))
+            releasedSessions = Set((arrivalServiceOpenRows + arrivalServiceEarlierRows).compactMap(\.sessionId))
+        }
+        await releasedHistory?.listed(all, send: send)
     }
 
     /// The next look reads the account's lists again (after a chat went to the Bin or came back).
@@ -265,6 +395,13 @@ final class NativeCloudChats {
         guard let send, ready else { return nil }
         return await BackendCloudSessionsRead.chat(send, ref: ref, before: before, after: after)
     }
+    var hootHistoryAccountID: String? { ready ? arrivalGeneration.uuidString : nil }
+
+    func hootHistoryPage(ref: String, cursor: BackendHootElsewhereKeep.Cursor) async -> BackendCloudSessionsRead.ChatRead {
+        guard let send, ready else { return .unavailable }
+        return await BackendCloudSessionsRead.chatRead(send, ref: ref, before: cursor.before, after: cursor.after)
+    }
+
     func row(ref: String) -> BackendCloudSessionsRead.Row? {
         others.first { $0.ref == ref } ?? open.first { $0.ref == ref } ?? earlier.values.lazy.flatMap { $0 }.first { $0.ref == ref }
     }

@@ -95,7 +95,10 @@ public enum CloudBackupDatabase {
     defer { close(snapshotFD) }
     guard fsync(snapshotFD) == 0, renameatx_np(stage.fd, "snapshot.sqlite", parent.fd, name, UInt32(RENAME_EXCL)) == 0,
       fsync(parent.fd) == 0 else { throw CloudBackupError.alreadyExists }
-    _ = unlinkat(parent.fd, stageName, AT_REMOVEDIR)
+    // The copy's own SQLite sidecars stay behind in the stage; an unremoved stage would make the
+    // package look like a live database next to its sidecar, so the snapshot could never be sealed.
+    for sidecar in ["snapshot.sqlite-shm", "snapshot.sqlite-wal", "snapshot.sqlite-journal"] { _ = unlinkat(stage.fd, sidecar, 0) }
+    guard unlinkat(parent.fd, stageName, AT_REMOVEDIR) == 0 else { throw CloudBackupError.incomplete }
     return .snapshot(.init(file: destination, proof: proof))
   }
 

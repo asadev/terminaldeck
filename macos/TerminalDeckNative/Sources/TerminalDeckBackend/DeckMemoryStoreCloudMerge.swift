@@ -187,6 +187,7 @@ extension DeckMemoryStore {
     /// Sets (or clears) the resolver lane A2's project list supplies, then places any memory that was waiting for it.
     @discardableResult
     public func cloudSetProjectResolver(_ resolver: DeckMemoryCloudProjectResolver?) async throws -> Int {
+        cloudResolverGeneration += 1
         DeckMemoryCloudProjects.shared.set(resolver, for: self)
         guard cloudMemoryEnabled else { return 0 }
         return try await cloudRetryWaitingProjects()
@@ -204,6 +205,7 @@ extension DeckMemoryStore {
     /// this Mac's own rows of that project already are. Nothing is un-archived: no `projects/<id>` folder is made, so
     /// no project appears in any list (the lean rule reads `projects/` only). A project in neither place still waits.
     func cloudProjectPlacement(_ incoming: String, origin: String) throws -> (id: String, archived: Bool)? {
+        cloudCheckedProjects.insert(.init(project: incoming, origin: origin))
         if origin == (try cloudStoreId()) { return (incoming, false) }
         if let resolver = DeckMemoryCloudProjects.shared.resolver(for: self),
            let local = resolver(incoming, origin), !local.isEmpty, DeckMemoryOwner.folderName(local) == local { return (local, false) }
@@ -364,6 +366,9 @@ extension DeckMemoryStore {
             total.joinedRunning = true
             return total
         }
+        if let kept = cloudReleaseKept, kept.value.parkedNow == 0 || cloudParkedRetryAt.map({ now() < $0 }) == true,
+           kept.stamp == (try cloudCheckStamp()) { return kept.value }
+        cloudPlacementPasses += 1
         cloudReleaseRunning = true
         defer { cloudReleaseRunning = false }
         try cloudForgetLocalOnlyWaiting()
@@ -394,6 +399,10 @@ extension DeckMemoryStore {
         // Kept-as-history entries are counted as placed by the pass (they leave the waiting table); the line says them apart.
         total.placedForArchived -= min(total.placedForArchived, cloudArchivedIndexKept)
         if total.placed > 0 { noteFiles.removeAll(); hub.post(.init(area: .index, at: now())) }
+        var unchanged = total
+        unchanged.placed = 0; unchanged.parked = 0; unchanged.placedForArchived = 0
+        unchanged.archivedProjects = 0; unchanged.archivedIndexKeptAsHistory = 0; unchanged.parkedReasons = [:]
+        cloudReleaseKept = total.waiting.isEmpty ? (try cloudCheckStamp(), unchanged) : nil
         return total
     }
     /// MAC-NEXT-8: board rows an older build kept waiting (or set aside) for a project are another Mac's live status:
@@ -408,7 +417,7 @@ extension DeckMemoryStore {
     static let cloudParkedRetryGap: TimeInterval = 10 * 60
     /// A project or agent record was applied: the next release tries every set-aside row again (what it waited for
     /// may be here now), with no restart and no 10-minute wait.
-    public func cloudRetrySetAsideNow() { cloudParkedRetryAt = nil }
+    public func cloudRetrySetAsideNow() { cloudParkedRetryAt = nil; cloudResolverGeneration += 1 }
     /// When set-aside rows are next tried again by a release (nil: at the next release); nothing when none is set aside.
     public func cloudSetAsideRetryAt() throws -> Date? {
         guard try cloudParkedCount() > 0 else { return nil }

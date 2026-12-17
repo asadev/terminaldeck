@@ -115,8 +115,25 @@ public enum BackendTaskAgentTranscripts {
             return try? NativeRPCValue.parseJSON(Data(head.prefix { $0 != 0x0a }), maximumBytes: 1024 * 1024)
         }
         // Older Gemini wrote one JSON object; the metadata sits at its top.
-        guard let whole = try? Data(contentsOf: file, options: .mappedIfSafe), whole.count <= maximumTailBytes else { return nil }
-        return try? NativeRPCValue.parseJSON(whole, maximumBytes: maximumTailBytes)
+        if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maximumTailBytes,
+           let whole = try? Data(contentsOf: file, options: .mappedIfSafe) {
+            return try? NativeRPCValue.parseJSON(whole, maximumBytes: maximumTailBytes)
+        }
+        // 12 Dec (R7): a long conversation outgrows that budget; its top-level fields still lead the file,
+        // so they are read from the head alone (before "messages"), never by loading the whole record.
+        return geminiHeadFields(head)
+    }
+    static func geminiHeadFields(_ head: Data) -> NativeRPCValue? {
+        let text = String(decoding: head, as: UTF8.self)
+        let lead = text.range(of: "\"messages\"").map { String(text[..<$0.lowerBound]) } ?? text
+        var fields: [String] = []
+        for key in ["sessionId", "projectHash", "startTime"] {
+            guard let range = lead.range(of: "\"\(key)\"\\s*:\\s*\"(?:[^\"\\\\]|\\\\.){0,4000}\"", options: .regularExpression),
+                  let colon = lead[range].firstIndex(of: ":") else { continue }
+            fields.append("\"\(key)\":" + lead[lead.index(after: colon)..<range.upperBound].trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        guard !fields.isEmpty else { return nil }
+        return try? NativeRPCValue.parseJSON(Data(("{" + fields.joined(separator: ",") + "}").utf8), maximumBytes: 64 * 1024)
     }
 
     // MARK: Read
@@ -151,6 +168,8 @@ public enum BackendTaskAgentTranscripts {
             messages[id] = message
         }
         if target.path.hasSuffix(".json") {
+            // A record past the budget cannot be parsed whole: no answer (the screen is used), as before 12 Dec.
+            guard ((try? confined(target).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) <= maximumTailBytes else { return nil }
             let whole = try bounded(target)
             for message in (try NativeRPCValue.parseJSON(whole, maximumBytes: maximumTailBytes))["messages"].elements ?? [] { take(message) }
         } else {

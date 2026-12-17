@@ -20,8 +20,10 @@ struct DamagedSavedFilesTests {
     /// #16: one password typed again after the sign-ins file failed to read keeps the old file's bytes.
     @Test func serverSignInsKeepTheUnreadableFileBeforeSaving() throws {
         let dir = try scratch(); defer { try? FileManager.default.removeItem(at: dir) }
-        let cipher = BackendBrowserPasswordsCipher(available: { true }, decrypt: { _ in throw NativeRPCError(code: "decrypt", message: "rotated") },
-                                                   encrypt: { text, _ in Data(text.utf8) })
+        let cipher = BackendBrowserPasswordsCipher(available: { true }, decrypt: { bytes in
+            if bytes == Data("old sign-ins".utf8) { throw NativeRPCError(code: "decrypt", message: "rotated") }
+            return String(decoding: bytes, as: UTF8.self)
+        }, encrypt: { text, _ in Data(text.utf8) })
         let store = BackendServersCredentials(dataRoot: dir, cipher: cipher, policy: .init(mayRead: true, mayWrite: true),
                                               keyValidator: .init(validate: { _, _ in nil }))
         let old = Data("b2xkIHNpZ24taW5z".utf8)

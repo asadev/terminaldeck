@@ -29,14 +29,22 @@ public struct BackendAGSLaunchBinding: Sendable {
     private let facts: BackendAGSSelectedAccountFacts
     private let reserve: @Sendable () async throws -> BackendAGSLaunchFileLease
     private let authorize: @Sendable (BackendCreateSessionInput, AGSAgentSettings) async throws -> Void
+    private let mcpPolicy: @Sendable () -> BackendMcpPolicyDocument
     public init(facts: BackendAGSSelectedAccountFacts, reserve: @escaping @Sendable () async throws -> BackendAGSLaunchFileLease,
                 authorize: @escaping @Sendable (BackendCreateSessionInput, AGSAgentSettings) async throws -> Void) {
-        self.facts = facts; self.reserve = reserve; self.authorize = authorize
+        self.init(facts: facts, reserve: reserve, authorize: authorize, mcpPolicy: { BackendMcpPolicy.load() })
+    }
+    public init(facts: BackendAGSSelectedAccountFacts, reserve: @escaping @Sendable () async throws -> BackendAGSLaunchFileLease,
+                authorize: @escaping @Sendable (BackendCreateSessionInput, AGSAgentSettings) async throws -> Void,
+                mcpPolicy: @escaping @Sendable () -> BackendMcpPolicyDocument) {
+        self.facts = facts; self.reserve = reserve; self.authorize = authorize; self.mcpPolicy = mcpPolicy
     }
     public func prepare(_ input: BackendCreateSessionInput, settings: AGSAgentSettings,
                         context: BackendLaunchContext, nativeServerNames: Set<String>) async throws -> BackendAGSPreparedLaunch {
         try BackendAGSValidation.check(settings); try await authorize(input, settings)
+        if let pending = BackendArrivalLaunchScope.pending { try await pending.recheck(input) }
         let measured = try await facts.capture(input, context: context)
+        try Self.requirePendingFacts(input, measured: measured)
         guard measured.provider.id == settings.provider else { throw BackendAGSSelectedAccountFacts.unavailable("The saved agent settings belong to a different selected CLI.") }
         let lease = try await reserve()
         do {
@@ -48,7 +56,8 @@ public struct BackendAGSLaunchBinding: Sendable {
                 for name in measured.serverNames.union(nativeServerNames) where name != "deck-control" { checked.mcpServers[name] = false }
             }
             // TRUTH-B: the MCP page's switches (server, tool, Claude Code, this agent) hold under agent settings too.
-            BackendMcpPolicy.applyToAgentSettings(&checked, accountServers: measured.serverNames, agentID: input.agentProfileID ?? input.agentInstructions)
+            BackendMcpPolicy.applyToAgentSettings(&checked, accountServers: measured.serverNames,
+                agentID: input.agentProfileID ?? input.agentInstructions, document: mcpPolicy())
             // Never turn on an unknown or owner-disabled account server as a side effect.
             for name in measured.serverNames where measured.servers[name]["enabled"].bool == false {
                 guard checked.mcpServers[name] != true else { throw BackendAGSSelectedAccountFacts.unavailable("That selected-account MCP server is disabled. Enable it in its own configuration first.") }
@@ -77,6 +86,20 @@ public struct BackendAGSLaunchBinding: Sendable {
             return .init(lease: lease, facts: measured, settings: checked, input: launched, requestedSettings: settings, plan: plan, nativeServerNames: nativeServerNames)
         } catch { await lease.abandon(); throw error }
     }
+    static func requirePendingFacts(_ input: BackendCreateSessionInput,
+        measured: BackendAGSSelectedAccountFacts.Snapshot) throws {
+        guard let pending = BackendArrivalLaunchScope.pending else { return }
+        try pending.requireSelection(input)
+        guard measured.provider.id == input.provider, measured.loginID == input.profileId,
+            measured.account.id == (input.homeProfileId ?? input.profileId),
+            let executable = BackendArrivalLaunchScope.executable,
+            measured.provider.command == executable.provider.command,
+            measured.provider.args == executable.provider.args,
+            measured.provider.resumeArgs == executable.provider.resumeArgs else {
+            throw BackendSessionFailure.providerMismatch
+        }
+        try executable.check()
+    }
     /// What the person asked to be off. A tab relaunched from its own saved settings asks for nothing new: its "off"
     /// entries include servers the first launch turned off itself (off in Codex's own list, the MCP page's switches,
     /// "Add-ons off"), so a plugin server among them is left as Codex has it instead of refusing the relaunch.
@@ -99,7 +122,9 @@ public struct BackendAGSLaunchBinding: Sendable {
             // Recheck the original authorized choice. Account-disabled servers are added to
             // prepared.settings during preparation; those restrictions are not a changed user choice.
             try await authorize(originalInput, prepared.requestedSettings)
+            if let pending = BackendArrivalLaunchScope.pending { try await pending.recheck(prepared.input) }
             try await facts.recheck(prepared.facts, input: prepared.input, context: context)
+            try Self.requirePendingFacts(prepared.input, measured: prepared.facts)
             guard let generated = generatedServers.fields, generated.allSatisfy({ BackendAGSSelectedAccountFacts.validName($0.key) && $0.value.fields != nil }) else {
                 throw BackendAGSSelectedAccountFacts.unavailable("The generated native MCP configuration is incomplete.")
             }
@@ -145,6 +170,9 @@ public struct BackendAGSLaunchBinding: Sendable {
             }
             args += prepared.plan.arguments
             environment.merge(prepared.plan.environment) { _, next in next }
+            // The private-file owner still owns its final write. This is a
+            // cancellation check before dispatch, not a lock across its await.
+            try BackendArrivalLaunchScope.checkBeforeDispatch(prepared.input)
             try await prepared.lease.write(files)
             try Task.checkCancellation()
             let allFiles = files.keys.sorted().map { prepared.lease.directory.appendingPathComponent($0).path }
@@ -173,7 +201,10 @@ public struct BackendAGSLaunchBinding: Sendable {
     /// The launcher calls this after resolving the real account/seat and before spawn.
     public static func requireAccount(_ prepared: BackendAGSPreparedLaunch, actual: BackendAccountLaunch, provider: BackendProviderSpec) throws {
         guard provider.command == prepared.facts.provider.command, provider.id == prepared.facts.provider.id,
-              actual.profile == nil || actual.profile?.id == prepared.facts.loginID else { throw SelectionChanged() }
+              actual.profile == nil || actual.profile?.id == prepared.facts.loginID else {
+            if BackendArrivalLaunchScope.pending != nil { throw BackendSessionFailure.providerMismatch }
+            throw SelectionChanged()
+        }
         let key = BackendAccountProfile.configEnvironment(prepared.settings.provider)
         let effective = key.flatMap { actual.environment[$0] ?? prepared.facts.environment[$0] }
         if let effective, URL(fileURLWithPath: effective).standardizedFileURL.path != URL(fileURLWithPath: prepared.facts.account.configDir).standardizedFileURL.path {

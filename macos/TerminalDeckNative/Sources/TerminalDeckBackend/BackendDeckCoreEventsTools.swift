@@ -58,6 +58,7 @@ public enum BackendDeckCoreEventsTools {
             },run:{ args,context in
                 let keyID = try key(context,tool:id)
                 guard let hub = await hub() else { throw BackendDeckCoreSecurityRefusal(.notPermitted,"Notifications are not running on this computer right now.") }
+                if id != "notifications.ack" { try await BackendAgentDoorNotificationsHook.refresh(context) }
                 switch id {
                 case "notifications.wait":
                     let ack = await hub.acknowledge(keyId:keyID,ids:try ids(args,"ack")), acked = ack["acked"].elements?.count ?? 0

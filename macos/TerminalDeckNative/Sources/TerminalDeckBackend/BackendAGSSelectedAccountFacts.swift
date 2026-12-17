@@ -64,7 +64,9 @@ public struct BackendAGSSelectedAccountFacts: Sendable {
         guard context.deviceBoundary == nil, context.appFenceID == nil else { throw Self.unavailable("Private agent settings require this Mac's selected-account launch path.") }
         let path = try await providers.loginPath(), provider = try await providers.resolve(input, loginPath: path)
         let login = try await BackendDefaultClaudeLogin.$environmentOverrides.withValue(context.environmentOverrides) {
-            try await profiles.resolve(sessionProfileID: input.profileId, projectPath: input.cwd, provider: provider.id)
+            try await BackendDefaultClaudeLogin.$asksForChoice.withValue(context.fromWindow) {
+                try await profiles.resolve(sessionProfileID: input.profileId, projectPath: input.cwd, provider: provider.id)
+            }
         }
         guard login.provider == provider.id else { throw Self.unavailable("The selected account belongs to a different coding agent.") }
         var home = login

@@ -24,6 +24,13 @@ public actor BackendTaskConfiguration {
     private var importSelections: [String: Set<String>] = [:]
     private var agsStore: BackendAGSStore?
     private var savingAGS = false
+    private var arrivalAgentRemoval: UUID?
+    @TaskLocal private static var arrivalAgentCommit: UUID?
+    private func arrivalRequireAgentWriter() throws {
+      guard arrivalAgentRemoval == nil || Self.arrivalAgentCommit == arrivalAgentRemoval else {
+        throw ArrivalReceiveFailure.ownerBusy
+      }
+    }
     private var agsWaiters: [CheckedContinuation<Void, Never>] = []
     private var agsFailure: NativeRPCError?
     private var profileChangePlans: [String: NativeRPCValue] = [:]
@@ -208,6 +215,7 @@ public actor BackendTaskConfiguration {
             do {
                 // agent-instructions.ts writeInstructions: whole file, newline-terminated, within the limit.
                 guard text.utf16.count <= 32_000 else { throw NativeRPCError.invalidArguments("The instructions are longer than 32000 characters.") }
+                try arrivalRequireAgentWriter()
                 if !FileManager.default.fileExists(atPath: try instructions.file(id + ".md").path) { try instructions.writeBytes(id + ".md", data: Data((text + "\n").utf8)) }
                 agents[index] = agents[index].setting("instructions", .null); moved = true
             } catch { continue }
@@ -265,6 +273,10 @@ public actor BackendTaskConfiguration {
     }
     /// L4-AGENTS: set by the app; a new agent (or a removed one) has any run history under its id retired, so a
     /// new hire with a name used before starts with no runs of the agent that had that id.
+    private var arrivalSeatEffects: BackendArrivalSeatEffects.Owner?
+    public func setArrivalSeatEffects(registry: BackendPROJRegistry, store: BackendTaskStore) {
+      arrivalSeatEffects = .init(registry: registry, store: store)
+    }
     private var retireHistory: (@Sendable (String) async -> Void)?
     public func setHistoryRetirement(_ retire: (@Sendable (String) async -> Void)?) { retireHistory = retire }
     /// L4-AGENTS: told after an agent is removed for good (a project it led then gets no lead).
@@ -310,6 +322,7 @@ public actor BackendTaskConfiguration {
         if persistence.ownership != .memory {
             // The file first: a save that cannot write it changes nothing.
             do {
+                try arrivalRequireAgentWriter()
                 if let text = row["instructions"].string, !text.isEmpty { try instructions.writeBytes(id + ".md", data: Data((text + "\n").utf8)) }
                 else { try instructions.remove(id + ".md") }
             } catch { throw NativeRPCError.invalidArguments("The instructions file could not be written: \(error.localizedDescription)") }
@@ -488,6 +501,7 @@ public actor BackendTaskConfiguration {
         try savable()
         let beforeConfig = try persistence.readOwnedBytes("task-config.json")
         let beforeInstructions = try instructions.readOwnedBytes(id + ".md", maximumBytes: 128_000)
+        try arrivalRequireAgentWriter()
         savingAGS = true
         defer { if savingAGS { releaseAGSBarrier() } }
         let prepared: BackendAGSProfileTransaction
@@ -502,6 +516,7 @@ public actor BackendTaskConfiguration {
         do {
             try Task.checkCancellation()
             if persistence.ownership != .memory {
+                try arrivalRequireAgentWriter()
                 if let text = row["instructions"].string, !text.isEmpty { try instructions.writeBytes(id + ".md", data: Data((text + "\n").utf8)) }
                 else { try instructions.remove(id + ".md") }
                 row = row.setting("instructions", .null)
@@ -516,6 +531,7 @@ public actor BackendTaskConfiguration {
             do {
                 try prepared.restore()
                 if let beforeConfig { try persistence.writeBytes("task-config.json", data: beforeConfig) } else { try persistence.remove("task-config.json") }
+                try arrivalRequireAgentWriter()
                 if let beforeInstructions { try instructions.writeBytes(id + ".md", data: beforeInstructions) } else { try instructions.remove(id + ".md") }
                 try await store.cancelProfileTransaction(prepared)
             } catch {
@@ -563,43 +579,161 @@ public actor BackendTaskConfiguration {
         try await removeAgentRecord(id, actor: actor, notify: false)
     }
     private func removeAgentRecord(_ id: String, actor: CloudDeleteActor, notify: Bool) async throws {
-        try await waitForAGS()
-        try started(); try persistence.writable(); guard agents.contains(where: { $0["id"].string == id }) else { throw NativeRPCError.invalidArguments("That agent no longer exists.") }
-        guard let row = agents.first(where: { $0["id"].string == id }) else { return }
-        let shown = try view(row), entity = "agent:" + id
-        let instructionBin = try recordDeletes.binRows(kind: "agent").first { $0.item.id == "instruction:" + id + ".md" && $0.actor.group == actor.group }
-        let currentText = shown["instructions"].string ?? ""
-        let lastText = try recordDeletes.saved("instruction:" + id + ".md")?["text"].string ?? ""
-        let text = currentText.isEmpty ? (instructionBin?.value["text"].string ?? lastText) : currentText
-        // Lead decision 4 (review A6): the links this removal clears are kept with the Bin copy, so Put back restores
-        // them: who reported to it, and which connection identities named it.
-        let reports = agents.filter { $0["id"].string != id && $0["reportsTo"].string == id }.compactMap { $0["id"].string }
-        var identities: [NativeRPCValue] = []
-        for connection in connections {
+      try await waitForAGS()
+      let selected = BackendArrivalB9KeeperTransactions.expected
+      let expected = selected.isEmpty ? try recordDeletes.arrivalOriginals().filter {
+        $0.recordId == "agent:" + id || $0.recordId == "instruction:" + id + ".md"
+      } : selected
+      try await arrivalDeleteAgents([id], actor: actor, expected: expected,
+        lease: BackendArrivalB9KeeperTransactions.lease, notify: notify)
+      guard notify else { return }
+      await changed()
+      if BackendArrivalB9KeeperTransactions.lease != nil { return }
+      await retireHistory?(id)
+      await agentRemoved?(id)
+    }
+
+    func arrivalDeleteAgents(_ ids: [String], actor: CloudDeleteActor, expected: [ArrivalEntry],
+      lease: BackendArrivalW8Delete.Lease?, notify: Bool,
+      received: (ArrivalEntry, ArrivalCounter, Int64)? = nil) async throws {
+      guard let lease else {
+        try arrivalDeleteAgentsCommit(ids, actor: actor, expected: expected, lease: nil, notify: notify)
+        return
+      }
+      try await waitForAGS(); try started(); try savable(); try persistence.writable()
+      guard !savingAGS, !ids.isEmpty, Set(ids).count == ids.count else { throw ArrivalReceiveFailure.ownerBusy }
+      // Reuse the canonical profile claim barrier, including its existing waiters, instead of
+      // keeping an NSLock across registry/history awaits or installing another config owner.
+      let token = UUID()
+      savingAGS = true; arrivalAgentRemoval = token
+      defer {
+        arrivalAgentRemoval = nil
+        releaseAGSBarrier()
+      }
+      for id in ids {
+        let selected = expected.filter { $0.recordId == "agent:" + id || $0.recordId == "instruction:" + id + ".md" }
+        guard let original = selected.first(where: { $0.recordId == "agent:" + id }),
+          agents.contains(where: { $0["id"].string == id }) else { throw CloudFailure.versionChanged }
+        try Self.$arrivalAgentCommit.withValue(token) {
+          try arrivalDeleteAgentsCommit([id], actor: actor, expected: selected, lease: lease,
+            notify: notify, received: received, prepareOnly: true)
+        }
+        guard let effects = arrivalSeatEffects else { throw BackendArrivalW8Delete.Failure.missingWriterLease }
+        let effectEntries = selected + (received.map { [$0.0] } ?? [])
+        try await BackendArrivalB9KeeperTransactions.$lease.withValue(lease) {
+          try await BackendArrivalB9KeeperTransactions.$expected.withValue(effectEntries) {
+            try await BackendArrivalSeatEffects.$owner.withValue(effects) {
+              try await BackendArrivalSeatEffects.remove(original, actor: actor, lease: lease) {
+                try await self.arrivalCommitAgentEffects(id, actor: actor, expected: selected,
+                  lease: lease, notify: notify, received: received, token: token)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    private func arrivalCommitAgentEffects(_ id: String, actor: CloudDeleteActor, expected: [ArrivalEntry],
+      lease: BackendArrivalW8Delete.Lease, notify: Bool, received: (ArrivalEntry, ArrivalCounter, Int64)?,
+      token: UUID) throws {
+      guard arrivalAgentRemoval == token else { throw CloudFailure.versionChanged }
+      try Self.$arrivalAgentCommit.withValue(token) {
+        try arrivalDeleteAgentsCommit([id], actor: actor, expected: expected,
+          lease: lease, notify: notify, received: received)
+      }
+    }
+
+    private func arrivalDeleteAgentsCommit(_ ids: [String], actor: CloudDeleteActor, expected: [ArrivalEntry],
+      lease: BackendArrivalW8Delete.Lease?, notify: Bool,
+      received: (ArrivalEntry, ArrivalCounter, Int64)? = nil, prepareOnly: Bool = false) throws {
+      try started(); try savable(); try persistence.writable()
+      guard lease == nil || (arrivalAgentRemoval != nil && Self.arrivalAgentCommit == arrivalAgentRemoval) else {
+        throw BackendArrivalW8Delete.Failure.missingWriterLease
+      }
+      guard (!savingAGS || (arrivalAgentRemoval != nil && Self.arrivalAgentCommit == arrivalAgentRemoval)), agsFailure == nil, !ids.isEmpty,
+        ids.allSatisfy({ id in agents.contains { $0["id"].string == id } }) else { throw CloudFailure.versionChanged }
+      try recordDeletes.arrivalWithState(lease: lease, expected: expected, table: BackendCloudLeanAgents.agentKind.table) { state, keeper in
+        let pending = expected.isEmpty || received != nil ? nil : try BackendArrivalB9KeeperTransactions.pending(entries: expected,
+          intent: actor.intent(place: "", scope: .everywhere))
+        var payloads: [(String, NativeRPCValue, String)] = []
+        for id in ids {
+          guard let row = agents.first(where: { $0["id"].string == id }) else { throw CloudFailure.versionChanged }
+          let shown = try view(row)["instructions"].string ?? ""
+          let companion = "instruction:" + id + ".md"
+          let heldText: String?
+          if let held = try keeper.bin(itemKey: companion), let bytes = keeper.content(kind: held.kind, sha256: held.sha256) {
+            let saved = try NativeRPCValue.parseJSON(bytes)
+            heldText = saved["deleteActor"]["group"].string == actor.group ? saved["text"].string : nil
+          } else { heldText = nil }
+          let text = try shown.isEmpty ? (heldText ?? recordDeletes.arrivalSavedUnlocked(companion)?["text"].string ?? "") : shown
+          if !expected.isEmpty {
+            for (entity, local, table) in [
+              ("agent:" + id, BackendCloudLeanAgents.travelling(row), BackendCloudLeanAgents.agentKind.table),
+              ("instruction:" + id + ".md", BackendCloudLeanAgents.instruction(id, text), BackendCloudLeanAgents.instructionTable)
+            ] where expected.contains(where: { $0.recordId == entity }) {
+              guard let merged = try recordDeletes.arrivalViewUnlocked(entity, table: table), merged.exists,
+                CloudBrainRecordAdapter.equal(merged.shown(), local) else { throw CloudFailure.versionChanged }
+            }
+          }
+          let reports = agents.filter { $0["id"].string != id && $0["reportsTo"].string == id }.compactMap { $0["id"].string }
+          var identities: [NativeRPCValue] = []
+          for connection in connections {
             guard let key = connection["keyId"].string else { continue }
             for field in connection["identities"].fields ?? [] where field.value.string == id {
-                identities.append(.object([.init("keyId", .string(key)), .init("field", .string(field.key))]))
+              identities.append(.object([.init("keyId", .string(key)), .init("field", .string(field.key))]))
             }
+          }
+          let payload = NativeRPCValue.object([.init("row", row), .init("text", .string(text)),
+            .init("reports", .array(reports.map(NativeRPCValue.string))), .init("identities", .array(identities)),
+            .init("deleteActor", try NativeRPCValue.parseJSON(JSONEncoder().encode(actor)))])
+          payloads.append(("agent:" + id, payload, row["name"].string ?? "Agent"))
         }
-        let payload = NativeRPCValue.object([.init("row", row), .init("text", .string(text)),
-            .init("reports", .array(reports.map(NativeRPCValue.string))), .init("identities", .array(identities))])
-        try recordDeletes.putBin(kind: "agent", entity: entity, name: row["name"].string ?? "Agent", value: payload, actor: actor)
-        if let instructionBin { try recordDeletes.takeBin(instructionBin.item.id, permanently: true) }
+        if let pending { try state.arrivalPrepare(pending, expected: expected, actor: actor) }
+        if let received { try state.arrivalReceived(received.0, generation: received.1, committedAt: received.2) }
+        for (entity, payload, name) in payloads {
+          let bytes = try payload.encodedJSON()
+          if let pending { try keeper.arrivalRetain(action: BackendArrivalB9KeeperTransactions.actionIdentity(pending), itemKey: entity, kind: "agent", content: bytes) }
+          else if received != nil { try keeper.arrivalRetain(action: actor.group, itemKey: entity, kind: "agent", content: bytes) }
+          _ = try keeper.binPut(kind: "agent", itemKey: entity, name: name, place: nil, path: entity,
+            removedAt: actor.at, device: actor.mac, content: bytes, shown: true, now: actor.at)
+        }
+        if prepareOnly { return }
         if notify {
-            try recordDeletes.saveIntent(actor.intent(place: entity, scope: .everywhere))
-            try recordDeletes.saveIntent(actor.intent(place: "instruction:" + id + ".md", scope: .everywhere))
+          for id in ids {
+            try recordDeletes.arrivalClearRestoringUnlocked("agent:" + id)
+            try recordDeletes.arrivalClearRestoringUnlocked("instruction:" + id + ".md")
+            try state.putIntent(actor.intent(place: "agent:" + id, scope: .everywhere))
+            try state.putIntent(actor.intent(place: "instruction:" + id + ".md", scope: .everywhere))
+          }
         }
-        let before = (agents, connections); agents.removeAll { $0["id"].string == id }
-        agents = BackendAGTOrg.clearReports(to: id, in: agents) // AGT: its reports become independent
-        connections = connections.map { connection in var identities = connection["identities"]; for field in identities.fields ?? [] where field.value.string == id { identities = identities.removing(field.key) }; return connection.setting("identities", identities) }
-        do { try flush(); try instructions.remove(id + ".md"); instructionsRead[id] = nil }
-        catch { (agents, connections) = before; try? flush(); throw error }
-        try recordDeletes.clearSaved(entity)
-        try recordDeletes.clearSaved("instruction:" + id + ".md")
-        guard notify else { return }
-        await changed()
-        await retireHistory?(id)   // L4-AGENTS: its runs are kept for the totals, under a retired id
-        await agentRemoved?(id)
+        let before = (agents, connections)
+        for id in ids {
+          agents.removeAll { $0["id"].string == id }
+          agents = BackendAGTOrg.clearReports(to: id, in: agents)
+          connections = connections.map { connection in
+            var named = connection["identities"]
+            for field in named.fields ?? [] where field.value.string == id { named = named.removing(field.key) }
+            return connection.setting("identities", named)
+          }
+        }
+        var committed = false
+        do {
+          try flush()
+          committed = true
+          try arrivalRequireAgentWriter()
+          for id in ids { try instructions.remove(id + ".md"); instructionsRead[id] = nil }
+          if persistence.ownership != .memory {
+            guard let disk = try persistence.read("task-config.json"), disk["agents"] == .array(agents.map { $0.removing("instructionsFile") }) else {
+              throw CloudFailure.checksumMismatch
+            }
+          }
+          if let pending { try state.arrivalApplied(pending) }
+          if let received {
+            try keeper.arrivalAcceptVerified(action: actor.group, generation: received.1, committedAt: received.2)
+            try state.arrivalReceivedApplied(received.0)
+          }
+        } catch { if !committed { (agents, connections) = before }; throw error }
+      }
     }
     /// Folder reads create/update profiles only; source files are never changed.
     /// Explicit import and event-driven re-sync share the same restrictions.
@@ -1164,6 +1298,7 @@ public actor BackendTaskConfiguration {
         var beforeFiles: [String: Data?] = [:]
         for row in rows { let id = row["id"].string!; beforeFiles[id] = .some(try instructions.readOwnedBytes(id + ".md", maximumBytes: 128_000)) }
         let previousPlans = profileChangePlans
+        try arrivalRequireAgentWriter()
         savingAGS = true; defer { if savingAGS { releaseAGSBarrier() } }
         let prepared: BackendAGSProfileTransaction?
         if let store = agsStore, !settingsMap.isEmpty { prepared = try await store.prepareProfilesTransaction(settingsMap, expectedRevision: expectedAGSRevision!) } else { prepared = nil }
@@ -1172,6 +1307,7 @@ public actor BackendTaskConfiguration {
             if persistence.ownership != .memory {
                 for row in rows {
                     let id = row["id"].string!
+                    try arrivalRequireAgentWriter()
                     if let text = row["instructions"].string, !text.isEmpty { try instructions.writeBytes(id + ".md", data: Data((text + "\n").utf8)) } else { try instructions.remove(id + ".md") }
                     if let index = next.firstIndex(where: { $0["id"].string == id }) { next[index] = next[index].setting("instructions", .null) }
                 }
@@ -1186,6 +1322,7 @@ public actor BackendTaskConfiguration {
             do {
                 try prepared?.restore()
                 if let beforeConfig { try persistence.writeBytes("task-config.json", data: beforeConfig) } else { try persistence.remove("task-config.json") }
+                try arrivalRequireAgentWriter()
                 for (id, bytes) in beforeFiles { if let bytes { try instructions.writeBytes(id + ".md", data: bytes) } else { try instructions.remove(id + ".md") } }
                 if let prepared, let store = agsStore { try await store.cancelProfileTransaction(prepared) }
             } catch { agsFailure = .init(code: "settings-rollback-failed", message: "The grouped profile save could not restore its original records. Task claims are paused."); throw agsFailure! }
@@ -1339,6 +1476,7 @@ public actor BackendTaskConfiguration {
                 }
                 let before = try instructions.readOwnedBytes(file.name, maximumBytes: CloudBrainAgentsInstructions.exportLimit)
                 undo.append((file.name, before))
+                try arrivalRequireAgentWriter()
                 try instructions.writeBytes(file.name, data: file.bytes, replace: before != nil)
                 instructionsRead[String(file.name.dropLast(3))] = nil
             }
@@ -1409,14 +1547,20 @@ public actor BackendTaskConfiguration {
         try recordDeletes.putBin(kind: "agent", entity: entity, name: (row["name"].string ?? "Agent") + " instructions",
             value: .object([.init("row", row), .init("text", .string(text)), .init("instructionOnly", .bool(true))]), actor: actor)
         if intended { try recordDeletes.saveIntent(actor.intent(place: entity, scope: .everywhere)) }
-        try await cloudLeanWrite(row: nil, instructionsFor: id, text: "")
+        // The write may only proceed on the text this removal read (`current`): after a by-hand or witnessed removal the
+        // file is already gone, so `previous` (the last synced text) would never match and the delete would not travel.
+        try await BackendArrivalB9KeeperTransactions.$expectedInstructions.withValue([id: current]) {
+          try await cloudLeanWrite(row: nil, instructionsFor: id, text: "")
+        }
         if try recordDeletes.mark(entity) == nil { try recordDeletes.clearSaved(entity) }
     }
     /// Put back (lead decision 4): the "reports to" links and connection identities its removal cleared come back,
     /// each only where nothing newer took its place (an agent now reporting elsewhere, an identity now set) and only
     /// when the org chart still accepts it. One save, no change notice, no session, no run.
     public func cloudLeanRestoreLinks(_ id: String, reports: [String], identities: [(keyId: String, field: String)]) async throws {
-        try await waitForAGS(); try started(); try savable(); try persistence.writable()
+        try await waitForAGS()
+        try recordDeletes.arrivalWithState(lease: BackendArrivalB9KeeperTransactions.lease) { _, _ in
+        try started(); try savable(); try persistence.writable()
         guard !savingAGS, agsFailure == nil else { throw CloudFailure.unavailable }
         guard agents.contains(where: { $0["id"].string == id }) else { return }
         var nextAgents = agents
@@ -1440,6 +1584,7 @@ public actor BackendTaskConfiguration {
         guard nextAgents != before.0 || nextConnections != before.1 else { return }
         agents = nextAgents; connections = nextConnections
         do { try flush() } catch { (agents, connections) = before; throw error }
+        }
     }
     /// One agent row cleaned and checked exactly as a save would store it. Writes nothing.
     public func cloudLeanClean(_ row: NativeRPCValue) throws -> NativeRPCValue {
@@ -1453,7 +1598,32 @@ public actor BackendTaskConfiguration {
     /// Stores an agent row that arrived from the Cloud (already cleaned) and/or one agent's instruction text, in one
     /// save: no change notice, no run-history retirement, no profile save, no session. An import is never an event.
     public func cloudLeanWrite(row: NativeRPCValue?, instructionsFor agentID: String?, text: String) async throws {
-        try await waitForAGS(); try started(); try savable(); try persistence.writable()
+        try await waitForAGS()
+        try recordDeletes.arrivalWithState(lease: BackendArrivalB9KeeperTransactions.lease) { state, keeper in
+            if let agentID, let expected = BackendArrivalB9KeeperTransactions.expectedInstructions[agentID] {
+              guard let current = agents.first(where: { $0["id"].string == agentID }),
+                (try view(current)["instructions"].string ?? "") == expected else { throw CloudFailure.versionChanged }
+            }
+            let rowEntity = row?["id"].string.map { "agent:" + $0 }
+            let instructionEntity = agentID.map { "instruction:" + $0 + ".md" }
+            let originals = try state.arrivalOriginals().filter { $0.recordId == rowEntity || $0.recordId == instructionEntity }
+            try BackendArrivalB9KeeperTransactions.lease?.require(originals)
+            for entity in BackendArrivalB9KeeperTransactions.markPlaces {
+              guard try state.mark(at: entity) == BackendArrivalB9KeeperTransactions.marks[entity] else { throw CloudFailure.versionChanged }
+            }
+            if let group = BackendArrivalB9KeeperTransactions.restoringGroup {
+                guard let id = row?["id"].string ?? agentID,
+                  let held = try keeper.bin(itemKey: row == nil ? "instruction:" + id + ".md" : "agent:" + id)
+                    ?? keeper.bin(itemKey: "agent:" + id),
+                  let bytes = keeper.content(kind: held.kind, sha256: held.sha256),
+                  try NativeRPCValue.parseJSON(bytes)["deleteActor"]["group"].string == group,
+                  row == nil || !agents.contains(where: { $0["id"].string == id }) else { throw CloudFailure.versionChanged }
+            }
+            try cloudLeanWriteReady(row: row, instructionsFor: agentID, text: text)
+        }
+    }
+    private func cloudLeanWriteReady(row: NativeRPCValue?, instructionsFor agentID: String?, text: String) throws {
+        try started(); try savable(); try persistence.writable()
         guard !savingAGS, agsFailure == nil else { throw CloudFailure.unavailable }
         var next = agents
         if let row, let id = row["id"].string {
@@ -1472,6 +1642,7 @@ public actor BackendTaskConfiguration {
                 }
             } else {
                 // As a save does: the whole file, newline-terminated; no text means no file.
+                try arrivalRequireAgentWriter()
                 if text.isEmpty { try instructions.remove(agentID + ".md") } else { try instructions.writeBytes(agentID + ".md", data: Data((text + "\n").utf8)) }
                 instructionsRead[agentID] = nil
             }
@@ -1481,10 +1652,83 @@ public actor BackendTaskConfiguration {
         do { if agents != before { try flush() } } catch { agents = before; throw error }
     }
     private func started() throws { guard loaded else { throw NativeRPCError(code: "not-started", message: "Task settings have not been opened") } }
-    private func savable() throws { if let configBlocked { throw NativeRPCError(code: "task-config-unreadable", message: configBlocked) } }
+    private func savable() throws { try arrivalRequireAgentWriter(); if let configBlocked { throw NativeRPCError(code: "task-config-unreadable", message: configBlocked) } }
     private func flush() throws {
         try savable()
         try persistence.write("task-config.json", value: BackendTaskValues.object([("v", .number(1)), ("agents", .array(agents.map { $0.removing("instructionsFile") })), ("connections", .array(connections)), ("agentImportSelections", importSelectionsWire), ("profileChangePlans", .array(profileChangePlans.keys.sorted().compactMap { profileChangePlans[$0] }))]))
         cloudCaptureAgents()
     }
+}
+
+
+extension BackendTaskConfiguration {
+  func arrivalPrepareAgents() async throws { try await waitForAGS(); try started(); try savable() }
+  func arrivalReplayAgents(_ pending: BackendArrivalW8Delete.PendingPublication, expected: [ArrivalEntry],
+    actor: CloudDeleteActor, lease: BackendArrivalW8Delete.Lease) async throws {
+    try await waitForAGS()
+    let ids = Set(expected.compactMap { BackendCloudLeanAgents.agentKind.id(of: $0.recordId) })
+    guard !ids.isEmpty else { throw CloudFailure.unavailable }
+    if ids.allSatisfy({ id in !agents.contains { $0["id"].string == id } }) {
+      try recordDeletes.arrivalWithState(lease: lease) { state, keeper in
+        for id in ids {
+          guard let bytes = try keeper.arrivalRetained(action: BackendArrivalB9KeeperTransactions.actionIdentity(pending), itemKey: "agent:" + id, kind: "agent"),
+            try NativeRPCValue.parseJSON(bytes)["deleteActor"]["group"].string == pending.intent.group else { throw CloudFailure.versionChanged }
+        }
+        try arrivalRequireAgentWriter()
+        for id in ids { try instructions.remove(id + ".md"); instructionsRead[id] = nil }
+        try state.arrivalApplied(pending)
+      }
+    } else {
+      try await arrivalDeleteAgents(ids.sorted(), actor: actor, expected: expected, lease: lease, notify: true)
+    }
+  }
+  func arrivalReceiveAgent(_ entry: ArrivalEntry, intent: CloudDeleteIntent, generation: ArrivalCounter,
+    committedAt: Int64, lease: BackendArrivalW8Delete.Lease) async throws {
+    try await waitForAGS()
+    let originals = try recordDeletes.arrivalOriginals().filter {
+      $0.recordId == entry.recordId && entry.parents.contains($0.versionId)
+    }
+    let actor = CloudDeleteActor(by: intent.by, mac: intent.mac, macName: RecordsDeleteLedger.unknownMac,
+      session: intent.session, agent: intent.agent, at: intent.at, group: intent.group)
+    if let id = BackendCloudLeanAgents.agentKind.id(of: entry.recordId) {
+      if agents.contains(where: { $0["id"].string == id }) {
+        guard !originals.isEmpty else { throw CloudFailure.versionChanged }
+        try await arrivalDeleteAgents([id], actor: actor, expected: originals, lease: lease, notify: false,
+          received: (entry, generation, committedAt))
+      } else {
+        try recordDeletes.arrivalWithState(lease: lease) { state, _ in try state.arrivalReceived(entry, generation: generation, committedAt: committedAt) }
+      }
+    } else if let id = BackendCloudLeanAgents.instructionKind.id(of: entry.recordId) {
+      try recordDeletes.arrivalWithState(lease: lease, expected: originals, table: BackendCloudLeanAgents.instructionTable) { state, keeper in
+        if let row = agents.first(where: { $0["id"].string == id }), let text = try view(row)["instructions"].string, !text.isEmpty {
+          guard !originals.isEmpty else { throw CloudFailure.versionChanged }
+          let payload = NativeRPCValue.object([.init("row", row), .init("text", .string(text)), .init("instructionOnly", .bool(true)),
+            .init("deleteActor", try NativeRPCValue.parseJSON(JSONEncoder().encode(actor)))])
+          let bytes = try payload.encodedJSON()
+          try state.arrivalReceived(entry, generation: generation, committedAt: committedAt)
+          try keeper.arrivalRetain(action: intent.group, itemKey: entry.recordId, kind: "agent", content: bytes)
+          _ = try keeper.binPut(kind: "agent", itemKey: entry.recordId, name: (row["name"].string ?? "Agent") + " instructions",
+            place: nil, path: entry.recordId, removedAt: intent.at, device: intent.mac, content: bytes, shown: true, now: committedAt)
+          try cloudLeanWriteReady(row: nil, instructionsFor: id, text: "")
+          try keeper.arrivalAcceptVerified(action: intent.group, generation: generation, committedAt: committedAt)
+        } else { try state.arrivalReceived(entry, generation: generation, committedAt: committedAt) }
+        try state.arrivalReceivedApplied(entry)
+      }
+    } else { throw CloudFailure.invalidRequest }
+  }
+  func arrivalUseAgentVersion(_ item: String, sha256: String, lease: BackendArrivalW8Delete.Lease) async throws {
+    try await waitForAGS()
+    try recordDeletes.arrivalWithState(lease: lease) { state, keeper in
+      guard let id = BackendCloudLeanAgents.agentKind.id(of: item), let current = agents.first(where: { $0["id"].string == id }),
+        try state.mark(at: item) == nil, try keeper.version(itemKey: item, sha256: sha256) != nil,
+        let bytes = keeper.content(kind: "agent", sha256: sha256) else { throw CloudFailure.versionChanged }
+      let saved = try NativeRPCValue.parseJSON(bytes)
+      let row = saved["row"]
+      guard row["id"].string == id else { throw CloudFailure.invalidRequest }
+      let prior = NativeRPCValue.object([.init("row", current), .init("text", try view(current)["instructions"])])
+      _ = try keeper.keep(kind: "agent", itemKey: item, name: current["name"].string ?? "Agent", place: nil,
+        at: BackendArrivalB9KeeperTransactions.timestamp(current["updatedAt"].number), device: "", content: prior.encodedJSON(), now: Int64(BackendTaskValues.time()))
+      try cloudLeanWriteReady(row: cloudLeanClean(row), instructionsFor: id, text: saved["text"].string ?? "")
+    }
+  }
 }

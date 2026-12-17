@@ -21,6 +21,7 @@ public actor BackendAppsChannels {
     public static let writeChannels: Set<String> = ["apps:create", "apps:deploy", "apps:rollback", "apps:restart", "apps:remove", "apps:env:apply", "apps:env:patch", "apps:domains:apply", "apps:caddy:install", "apps:auto-deploy:apply"]
     public static let invokeChannels = readChannels.union(writeChannels)
     public static let eventChannels: Set<String> = ["apps:changed", "apps:deployment", "apps:logs", "apps:logs:end"]
+    private let arrivalNotices = BackendArrivalB8Notices()
     private let runtime: BackendAppsRuntime, store: BackendAppsStore, caddy: BackendAppsCaddy
     private let deploy: BackendAppsDeploy, backups: BackendAppsDataBackups
     private let autoDeploy: BackendAppsAutoDeploy
@@ -118,6 +119,7 @@ public actor BackendAppsChannels {
         default: throw BackendAppsRuntime.unavailable(NativeAppsUnavailableReason.operationNotImplemented)
         }
         if let id = appOptional, let record = try? await store.read(server, id) { try? await publish?("apps:changed", BackendAppsValidation.object([("serverId", .string(server)), ("appId", .string(id)), ("record", BackendAppsStore.publicRecord(record))]), context.ownerID) }
+        arrivalNotices.yield("deployRun")
         return value
     }
 
@@ -354,4 +356,39 @@ public actor BackendAppsChannels {
     private func containerID(_ record: NativeRPCValue) throws -> String { try Self.containerID(record) }
     private static func masked(_ env: [String: String]) -> NativeRPCValue { .array(env.keys.sorted().map { BackendAppsValidation.object([("key", .string($0)), ("value", .string("••••••••")), ("secret", .bool(true))]) }) }
     private func masked(_ env: [String: String]) -> NativeRPCValue { Self.masked(env) }
+}
+
+extension BackendAppsChannels {
+  /// The retained Channels owner hands its SAME authoritative store to Arrival through existing grants.
+  /// No deployment, repair helper, installer, auto-deploy or action-log route is used for capture.
+  public func arrivalB8History(serverIDs: [String], context: NativeRPCContext,
+    authority: BackendArrivalW5Browser.Authority) async throws -> [ArrivalEntry] {
+    try await authority.check()
+    var entries: [ArrivalEntry] = []
+    for server in serverIDs.sorted() {
+      try await authorize(.init(channel: "apps:list", serverID: server, appID: nil, destructive: false,
+        confirmation: nil, preview: .object([.init("serverId", .string(server))])), context)
+      try await authority.check()
+      entries += try await store.arrivalB8History(server)
+    }
+    try await authority.check()
+    return entries
+  }
+  public func arrivalB8MergeHistory(_ restoration: BackendArrivalHistory.Restoration,
+    context: NativeRPCContext, authority: BackendArrivalW5Browser.Authority) async throws -> ArrivalPlacementReceipt {
+    guard let server = restoration.record.value.raw["serverId"].string,
+      let app = restoration.record.value.raw["appId"].string else { throw ArrivalFailure.invalidWire }
+    // This is archive placement, not an approved deployment or a synthetic apps:deploy action.
+    try await authorize(.init(channel: "apps:read", serverID: server, appID: app, destructive: false,
+      confirmation: nil, preview: .object([.init("serverId", .string(server)), .init("appId", .string(app))])), context)
+    return try await store.arrivalB8MergeHistory(restoration, authority: authority)
+  }
+  public func arrivalB8VerifyHistory(_ restoration: BackendArrivalHistory.Restoration,
+    context: NativeRPCContext) async throws -> Bool {
+    guard let server = restoration.record.value.raw["serverId"].string else { throw ArrivalFailure.invalidWire }
+    try await authorize(.init(channel: "apps:read", serverID: server, appID: restoration.record.value.raw["appId"].string,
+      destructive: false, confirmation: nil, preview: .object([.init("serverId", .string(server))])), context)
+    return try await store.arrivalB8VerifyHistory(restoration)
+  }
+  public func arrivalB8Changes() -> AsyncStream<String> { arrivalNotices.stream() }
 }

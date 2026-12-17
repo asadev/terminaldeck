@@ -22,6 +22,8 @@ final class BackendPTYProcess: @unchecked Sendable {
     let claudeFolder: String?
     var onData: (@Sendable (Data) -> Void)?
     var onExit: (@Sendable (Int) -> Void)?
+    /// An owner retaining the group may defer collection while the unreaped root still pins its identity.
+    var beforeReap: (@Sendable (Int32) -> Bool)?
 
     private init(pid: pid_t, master: Int32, queue: DispatchQueue, secret: String?, claudeFolder: String?) {
         self.pid = pid; self.master = master; self.queue = queue; self.claudeFolder = claudeFolder
@@ -189,6 +191,15 @@ final class BackendPTYProcess: @unchecked Sendable {
         processSource.setEventHandler { [weak self] in self?.reap() }
         watcher = processSource
         processSource.resume()
+        // A retained group may have exited before its observer was armed. Peek without releasing its PID.
+        if beforeReap != nil {
+            queue.async { [weak self] in
+                guard let self, !self.exited else { return }
+                var info = siginfo_t()
+                if waitid(P_PID, id_t(self.pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0,
+                   info.si_pid == self.pid { self.reap() }
+            }
+        }
     }
 
     /// 18 Oct (#48): a child that was released while the manager began shutting down is never started or listed;
@@ -311,6 +322,10 @@ final class BackendPTYProcess: @unchecked Sendable {
 
     private func reap() {
         guard !exited else { return }
+        if let beforeReap, !beforeReap(pid) {
+            queue.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in self?.reap() }
+            return
+        }
         // The root is still unreaped here, so its original group identifier
         // cannot have been reused. A child that ignored HUP must not escape
         // teardown merely because the group's root exited first.
@@ -339,7 +354,7 @@ final class BackendPTYProcess: @unchecked Sendable {
         let signal = status & 0x7f
         let code = signal == 0 ? Int((status >> 8) & 0xff) : 128 + Int(signal)
         let callback = onExit
-        onData = nil; onExit = nil
+        onData = nil; onExit = nil; beforeReap = nil
         callback?(answer == pid ? code : -1)
     }
 

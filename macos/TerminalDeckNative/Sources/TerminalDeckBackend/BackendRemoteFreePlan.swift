@@ -22,7 +22,7 @@ public enum BackendRemoteFreePlan {
     public static let paidPrefixes: [String] = ["browser.", "tunnel.", "net.", "sims.", "files."]
     /// Single kinds refused: a session on another computer driving this computer's browser windows, and the list of
     /// this computer's local web ports (the localhost tunnel's first read).
-    public static let paidKinds: Set<String> = ["window.call", "ports"]
+    public static let paidKinds: Set<String> = ["window.call", "ports", BackendPhoneCloudContinue.request]
     /// Pages read or acted on through `panel.read` / `panel.act` that are paid: Tasks (with connected task systems)
     /// and the Simulators page. Every other page (Projects, Agents, ...) stays served.
     public static let paidPanels: Set<String> = ["tasks", "connected-tasks", "simulators"]

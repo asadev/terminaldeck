@@ -49,6 +49,7 @@ public final class BackendServersCredentials: @unchecked Sendable {
     private let lock = NSLock()
     private var saved: [String: BackendServersCredential]?
     private var held: [String: BackendServersCredential] = [:]
+    private var arrivalReferences: ArrivalReferenceOwner?
     /// U1: what the last read could not understand. `blocked` means not even a copy of the file could be
     /// kept, so nothing is saved over it and the next read tries again.
     private var problem: String?, blocked = false
@@ -80,9 +81,9 @@ public final class BackendServersCredentials: @unchecked Sendable {
         var list: [String: BackendServersCredential] = [:], damaged = false
         if FileManager.default.fileExists(atPath: activeFile.path) {
             if let attrs = try? FileManager.default.attributesOfItem(atPath: activeFile.path), let size = attrs[.size] as? NSNumber,
-               size.intValue <= 4 * 1024 * 1024, let encoded = try? String(contentsOf: activeFile, encoding: .utf8),
+               size.intValue >= 0, let encoded = try? String(contentsOf: activeFile, encoding: .utf8),
                let blob = Data(base64Encoded: encoded.trimmingCharacters(in: .whitespacesAndNewlines)),
-               let plain = try? cipher.decrypt(blob), let raw = try? NativeRPCValue.parseJSON(Data(plain.utf8), maximumBytes: 4 * 1024 * 1024) {
+               let plain = try? cipher.decrypt(blob), let raw = try? NativeRPCValue.parseJSON(Data(plain.utf8), maximumBytes: max(plain.utf8.count, 1)) {
                 for row in raw["entries"].elements ?? [] {
                     guard let id = row["serverId"].string, !id.isEmpty else { damaged = true; continue }
                     if row["kind"].string == "password", let value = row["password"].string { list[id] = .password(value) }
@@ -99,7 +100,8 @@ public final class BackendServersCredentials: @unchecked Sendable {
         }
         saved = list; return list
     }
-    private func persist(_ next: [String: BackendServersCredential]) throws -> BackendServersSaveOutcome {
+    private func persist(_ next: [String: BackendServersCredential], releasingHeld serverID: String? = nil) throws -> BackendServersSaveOutcome {
+        return try BackendArrivalServerTokenWriter.withMutation {
         try policy.requireWrite()
         if blocked { return .init(ok: false, message: problem ?? DamagedFile.sentence("The saved server sign-ins", copy: nil)) }
         guard try cipher.available() else { return .init(ok: false, message: Self.noSecureStore) }
@@ -110,14 +112,21 @@ public final class BackendServersCredentials: @unchecked Sendable {
         let raw = NativeRPCValue.object([.init("version", .number(1)), .init("entries", .array(entries))])
         let text = String(decoding: try raw.encodedJSON(), as: UTF8.self)
         let blob = try cipher.encrypt(text, FileManager.default.fileExists(atPath: activeFile.path))
-        try BackendRemoteServeSecretFile.write(directory: activeFile.deletingLastPathComponent(), file: activeFile, contents: Data(blob.base64EncodedString().utf8))
+            try policy.requireWrite()
+            let encoded = Data(blob.base64EncodedString().utf8)
+            try BackendRemoteServeSecretFile.write(directory: activeFile.deletingLastPathComponent(), file: activeFile, contents: encoded)
+            let readback = try Data(contentsOf: activeFile)
+            guard readback == encoded, let opened = Data(base64Encoded: String(decoding: readback, as: UTF8.self)),
+              try cipher.decrypt(opened) == text else { throw CloudFailure.checksumMismatch }
+            saved = next
+            if let serverID { held[serverID] = nil }
         defer { problem = nil }
-        saved = next
         if let cloudObserver { DispatchQueue.global(qos: .utility).async { cloudObserver() } }
         return .init(ok: true, message: problem.map { "Saved. " + $0 } ?? "Saved.")
+        }
     }
     public func save(_ serverID: String, credential: BackendServersCredential) throws -> BackendServersSaveOutcome {
-        try lock.withLock { var next = try load(); next[serverID] = credential; held[serverID] = nil; return try persist(next) }
+        try lock.withLock { var next = try load(); next[serverID] = credential; return try persist(next, releasingHeld: serverID) }
     }
     public func holdForSession(_ serverID: String, credential: BackendServersCredential) { lock.withLock { held[serverID] = credential } }
     /// Internal by design. IPC/MCP files cannot obtain a sign-in by calling a
@@ -127,9 +136,14 @@ public final class BackendServersCredentials: @unchecked Sendable {
     public func isHeldForSessionOnly(_ serverID: String) -> Bool { lock.withLock { held[serverID] != nil } }
     public func forget(_ serverID: String) throws -> BackendServersSaveOutcome {
         try lock.withLock {
-            held[serverID] = nil; var current = try load()
-            guard current.removeValue(forKey: serverID) != nil else { return .init(ok: true, message: "Nothing was stored.") }
-            return try persist(current)
+            var current = try load()
+            guard current.removeValue(forKey: serverID) != nil else {
+              return try BackendArrivalServerTokenWriter.withMutation {
+                held[serverID] = nil
+                return .init(ok: true, message: "Nothing was stored.")
+              }
+            }
+            return try persist(current, releasingHeld: serverID)
         }
     }
     /// Portable records exclude session-only credentials and do not expose an RPC value.
@@ -151,9 +165,18 @@ public final class BackendServersCredentials: @unchecked Sendable {
             return .applied
         }
     }
+    func arrivalRemoveCompared(_ id: String, expecting: BackendServersCredential) throws -> Bool {
+        try lock.withLock {
+            var entries = try load()
+            guard problem == nil, !blocked, held[id] == nil, entries[id] == expecting else { return false }
+            entries[id] = nil
+            guard try persist(entries).ok else { throw CloudFailure.unavailable }
+            return try load()[id] == nil
+        }
+    }
     func cloudNeedsRecovery() throws -> Bool {
         try lock.withLock {
-            guard let bytes = try BackendAccountFiles.boundedRead(activeFile, maximum: 4 * 1024 * 1024) else { return false }
+            guard let bytes = try BackendAccountFiles.boundedRead(activeFile, maximum: Int.max) else { return false }
             guard let blob = Data(base64Encoded: String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) else { return true }
             return (try? cipher.decrypt(blob)) == nil
         }
@@ -165,13 +188,15 @@ public final class BackendServersCredentials: @unchecked Sendable {
             // Keep any still-readable local values (for example a key lost
             // while this process still holds its old cipher) before switching.
             var previous: [String: BackendServersCredential] = [:]
-            if let bytes = try BackendAccountFiles.boundedRead(activeFile, maximum: 4 * 1024 * 1024),
+            if let bytes = try BackendAccountFiles.boundedRead(activeFile, maximum: Int.max),
                let blob = Data(base64Encoded: String(decoding: bytes, as: UTF8.self)), (try? cipher.decrypt(blob)) != nil {
                 previous = try cloudRecordsUnlocked()
             }
-            cloudFile = restored; cipher = replacement; saved = nil; problem = nil; blocked = false
-            _ = try cloudRecordsUnlocked()
-            if !alreadyExists, !previous.isEmpty { guard try persist(previous).ok else { throw CloudFailure.unavailable } }
+            try BackendArrivalServerTokenWriter.withMutation {
+                cloudFile = restored; cipher = replacement; saved = nil; problem = nil; blocked = false
+                _ = try cloudRecordsUnlocked()
+                if !alreadyExists, !previous.isEmpty { guard try persist(previous).ok else { throw CloudFailure.unavailable } }
+            }
         }
     }
     private func cloudRecordsUnlocked() throws -> [String: BackendServersCredential] {
@@ -221,7 +246,9 @@ public final class BackendServersCredentials: @unchecked Sendable {
         try lock.withLock {
             try policy.requireWrite()
             guard selection.kind == value.kind else { throw CloudFailure.invalidRequest }
-            return try BackendCloudSecretsSSHFiles.add(value.bytes, to: selection.file)
+            return try BackendArrivalServerTokenWriter.withMutation {
+                try BackendCloudSecretsSSHFiles.add(value.bytes, to: selection.file)
+            }
         }
     }
     func cloudSSHMerge(_ id: String, value: BackendCloudSecretsSSHValue) throws -> CloudApplyStatus {
@@ -229,16 +256,24 @@ public final class BackendServersCredentials: @unchecked Sendable {
             try policy.requireWrite()
             if let existing = try cloudSSHReadUnlocked(id) { return existing == value ? .alreadyPresent : .keptBoth }
             let path = try cloudSSHPath(id)
+            try BackendArrivalServerTokenWriter.withMutation {
             let plain = String(decoding: try JSONEncoder().encode(CloudSSHFile(id: id, value: value)), as: UTF8.self)
             let blob = try cipher.encrypt(plain, false)
             let encoded = Data(blob.base64EncodedString().utf8)
             guard encoded.count <= CloudWire.maximumBlobBytes else { throw CloudFailure.invalidRequest }
-            try BackendAccountFiles.writeAtomic(encoded, to: path)
-            guard try cloudSSHReadUnlocked(id) == value else { throw CloudFailure.checksumMismatch }
+                try BackendAccountFiles.writeAtomic(encoded, to: path)
+                guard try cloudSSHReadUnlocked(id) == value else { throw CloudFailure.checksumMismatch }
+            }
             return .applied
         }
     }
-    public func close() { lock.withLock { held = [:]; saved = nil; problem = nil; blocked = false; earlierNeedsOK = false; earlierBlocked = false } }
+    public func close() {
+      lock.withLock {
+        arrivalReferences?.validity.invalidate()
+        arrivalReferences = nil
+        held = [:]; saved = nil; problem = nil; blocked = false; earlierNeedsOK = false; earlierBlocked = false
+      }
+    }
     /// What is known about sign-ins left by the earlier app. Converts them when that needs no question from macOS.
     public func earlierAppStanding() -> BackendServersEarlierStanding { lock.withLock { settleEarlierQuietly() } }
     /// The person's own press on the Servers page (the caller enforces that): macOS may ask once for the earlier
@@ -271,7 +306,9 @@ public final class BackendServersCredentials: @unchecked Sendable {
     }
     private func convertEarlier(with key: Data) throws -> BackendServersEarlierStanding {
         try policy.requireWrite()
-        switch try BackendServersEarlierAppMigration.convert(file: file, earlierKey: key, cipher: cipher) {
+        switch try BackendArrivalServerTokenWriter.withMutation({
+          try BackendServersEarlierAppMigration.convert(file: file, earlierKey: key, cipher: cipher)
+        }) {
         case .notNeeded: return .clear
         case .oldKeyCannotOpen: return .keyGone
         case .converted:
@@ -298,4 +335,213 @@ public final class BackendServersCredentials: @unchecked Sendable {
         }
         return .accepted(.key(privateKey: value, passphrase: opener))
     }
+}
+
+extension BackendServersCredentials {
+  /// Binding to the active retained graph; no second reference index or credential writer lives here.
+  final class ArrivalReferenceOwner: Sendable {
+    let subject: String
+    let account: CloudArrivalWriteLifetime
+    let attachment: CloudArrivalWriteLifetime
+    let graphFence: CloudArrivalWriteLifetime?
+    let metadataWriter: BackendArrivalSigning.Writer?
+    let validity = CloudArrivalWriteLifetime()
+    let read: @Sendable () async throws -> [BackendArrivalServerCredentialReference]
+    let resolve: @Sendable (String) async throws -> CloudSecretRecord
+    fileprivate init(subject: String, account: CloudArrivalWriteLifetime, attachment: CloudArrivalWriteLifetime,
+      graphFence: CloudArrivalWriteLifetime?, metadataWriter: BackendArrivalSigning.Writer?, read: @escaping @Sendable () async throws -> [BackendArrivalServerCredentialReference],
+      resolve: @escaping @Sendable (String) async throws -> CloudSecretRecord) {
+      self.subject = subject; self.account = account; self.attachment = attachment; self.graphFence = graphFence; self.metadataWriter = metadataWriter
+      self.read = read; self.resolve = resolve
+    }
+    func check() throws {
+      try Task.checkCancellation()
+      try account.check(); try attachment.check(); try graphFence?.check(); try validity.check()
+    }
+  }
+  struct ArrivalReferenceSnapshot: Sendable {
+    let owner: ArrivalReferenceOwner
+    let saved: [String: BackendServersCredential]
+    let references: [BackendArrivalServerCredentialReference]
+    let complete: Bool
+    fileprivate init(owner: ArrivalReferenceOwner, saved: [String: BackendServersCredential],
+      references: [BackendArrivalServerCredentialReference], complete: Bool) {
+      self.owner = owner; self.saved = saved; self.references = references; self.complete = complete
+    }
+  }
+
+  func arrivalInstallReferences(subject: String, account: CloudArrivalWriteLifetime,
+    attachment: CloudArrivalWriteLifetime, graphFence: CloudArrivalWriteLifetime? = nil,
+    metadataWriter: BackendArrivalSigning.Writer? = nil, read: @escaping @Sendable () async throws -> [BackendArrivalServerCredentialReference],
+    resolve: @escaping @Sendable (String) async throws -> CloudSecretRecord) throws {
+    guard !subject.isEmpty else { throw BackendArrivalB8Failure.ownerUnavailable }
+    try lock.withLock {
+      try account.check(); try attachment.check(); try graphFence?.check()
+      if let owner = arrivalReferences {
+        if owner.subject == subject, owner.account === account, owner.attachment === attachment,
+          owner.graphFence === graphFence { return }
+        guard !owner.account.isActive || !owner.attachment.isActive || !owner.validity.isActive
+          || owner.graphFence?.isActive == false else { throw BackendArrivalB8Failure.changed }
+        owner.validity.invalidate()
+      }
+      arrivalReferences = .init(subject: subject, account: account, attachment: attachment, graphFence: graphFence, metadataWriter: metadataWriter, read: read, resolve: resolve)
+    }
+  }
+
+  func arrivalEndReferences(account: CloudArrivalWriteLifetime, attachment: CloudArrivalWriteLifetime) {
+    lock.withLock {
+      guard let owner = arrivalReferences, owner.account === account, owner.attachment === attachment else { return }
+      owner.validity.invalidate()
+      arrivalReferences = nil
+    }
+  }
+
+  /// Disk is authoritative even when the ordinary UI reader has cached a value. This path never calls
+  /// load(), earlier-app conversion, cipher.available/encrypt, a damaged-copy helper, or a save.
+  func arrivalSavedCredentials() throws -> [String: BackendServersCredential] {
+    try lock.withLock { try arrivalSavedCredentialsLocked() }
+  }
+  private func arrivalSavedCredentialsLocked() throws -> [String: BackendServersCredential] {
+    try policy.requireRead()
+    let directory = activeFile.deletingLastPathComponent()
+    guard try directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+      throw BackendArrivalB8Failure.incompleteInventory
+    }
+    let disk = try BackendTaskPersistence(directory: directory)
+    guard let bytes = try disk.readOwnedBytes(activeFile.lastPathComponent, maximumBytes: Int.max) else { return [:] }
+    guard let blob = Data(base64Encoded: String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) else {
+      throw BackendArrivalB8Failure.incompleteInventory
+    }
+    let plain = try cipher.decrypt(blob)
+    let data = Data(plain.utf8)
+    let raw = try NativeRPCValue.parseJSON(data, maximumBytes: max(data.count, 1))
+    guard let header = raw.fields, Set(header.map(\.key)).count == header.count,
+      raw["version"].number == 1, let rows = raw["entries"].elements else {
+      throw BackendArrivalB8Failure.incompleteInventory
+    }
+    var result: [String: BackendServersCredential] = [:]
+    for row in rows {
+      guard let id = row["serverId"].string, !id.isEmpty, result[id] == nil,
+        let fields = row.fields, Set(fields.map(\.key)).count == fields.count else {
+        throw BackendArrivalB8Failure.incompleteInventory
+      }
+      switch row["kind"].string {
+      case "password":
+        guard let value = row["password"].string, !value.isEmpty,
+          row["privateKey"].isNullish, row["passphrase"].isNullish else { throw BackendArrivalB8Failure.incompleteInventory }
+        result[id] = .password(value)
+      case "key":
+        guard let key = row["privateKey"].string, !key.isEmpty, row["password"].isNullish,
+          row["passphrase"].isNullish || row["passphrase"].string != nil else { throw BackendArrivalB8Failure.incompleteInventory }
+        result[id] = .key(privateKey: key, passphrase: row["passphrase"].string)
+      default: throw BackendArrivalB8Failure.incompleteInventory
+      }
+    }
+    return result
+  }
+
+  func arrivalReferenceOwner() throws -> ArrivalReferenceOwner {
+    // G57 is the account discovery cut. The retained logical owner's current API cannot select
+    // rows before reading them, so a limited caller must refuse before any credential inventory.
+    if let scope = BackendArrivalServerTokenWriter.callerScope {
+      guard scope.projects == nil, scope.folders == nil, scope.providers == nil else {
+        throw NativeRPCError(code: "scope-unavailable", message: "Saved server credential discovery is unavailable for this caller.")
+      }
+      try scope.withCurrentGrant {}
+    }
+    return try lock.withLock {
+      guard let owner = arrivalReferences else { throw BackendArrivalB8Failure.ownerUnavailable }
+      try owner.check()
+      return owner
+    }
+  }
+  private static func arrivalCredential(_ record: CloudSecretRecord, serverId: String) throws -> BackendServersCredential {
+    guard record.sourceId == "servers", record.recordId == serverId, record.domain == CloudSecretsDomain.server.rawValue else {
+      throw BackendArrivalB8Failure.changed
+    }
+    let value = try BackendCloudSecretsRecords.decode(BackendCloudSecretsServerValue.self, record,
+      source: "servers", domain: .server)
+    guard value.server?.valid != false else { throw BackendArrivalB8Failure.changed }
+    return try value.credential()
+  }
+  static func arrivalFields(_ credential: BackendServersCredential) -> Set<String> {
+    switch credential {
+    case .password: return ["password"]
+    case .key(_, let passphrase): return passphrase == nil ? ["privateKey"] : ["privateKey", "passphrase"]
+    case .sshConfig: return []
+    }
+  }
+
+  func arrivalReferenceSnapshot() async throws -> ArrivalReferenceSnapshot {
+    let owner = try arrivalReferenceOwner()
+    let saved = try arrivalSavedCredentials()
+    let refs = try await owner.read()
+    var seen = Set<BackendArrivalServerCredentialReference>()
+    var fields: [String: Set<String>] = [:]
+    var whole = Set<String>()
+    for ref in refs {
+      try owner.check()
+      guard !ref.reference.isEmpty, !ref.reference.contains("\0"), let local = saved[ref.serverId],
+        seen.insert(ref).inserted else {
+        throw BackendArrivalB8Failure.incompleteInventory
+      }
+      let record = try await owner.resolve(ref.reference)
+      guard try Self.arrivalCredential(record, serverId: ref.serverId) == local else { throw BackendArrivalB8Failure.changed }
+      if let field = ref.field {
+        guard Self.arrivalFields(local).contains(field) else { throw BackendArrivalB8Failure.incompleteInventory }
+        fields[ref.serverId, default: []].insert(field)
+      } else { whole.insert(ref.serverId) }
+    }
+    for (id, credential) in saved {
+      guard whole.contains(id) || fields[id] == Self.arrivalFields(credential) else { throw BackendArrivalB8Failure.incompleteInventory }
+    }
+    let snapshot = ArrivalReferenceSnapshot(owner: owner, saved: saved, references: refs.sorted {
+      ($0.serverId, $0.reference, $0.field ?? "") < ($1.serverId, $1.reference, $1.field ?? "")
+    }, complete: true)
+    return try arrivalWithReferences(snapshot, subject: owner.subject, account: owner.account) { snapshot }
+  }
+
+  func arrivalImportReferences(serverId: String, references: [String]) async throws -> ArrivalReferenceSnapshot {
+    let owner = try arrivalReferenceOwner()
+    guard !references.isEmpty, Set(references).count == references.count,
+      references.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }) else { throw ArrivalFailure.invalidWire }
+    guard let local = try arrivalSavedCredentials()[serverId] else { throw BackendArrivalB8Failure.ownerUnavailable }
+    for ref in references {
+      let record = try await owner.resolve(ref)
+      try owner.check()
+      guard try Self.arrivalCredential(record, serverId: serverId) == local else { throw BackendArrivalB8Failure.changed }
+    }
+    return .init(owner: owner, saved: [serverId: local], references: references.map {
+      .init(serverId: serverId, reference: $0, field: nil)
+    }, complete: false)
+  }
+
+  /// The server store takes its lock first, then this actual credential owner. Both remain held only
+  /// through the synchronous real metadata write, excluding credential replacement and graph detach.
+  func arrivalWithReferences<T>(_ snapshot: ArrivalReferenceSnapshot, subject: String,
+    account: CloudArrivalWriteLifetime, operation: () throws -> T) throws -> T {
+    try lock.withLock {
+      let owner = snapshot.owner
+      guard arrivalReferences === owner, owner.subject == subject, owner.account === account else {
+        throw BackendArrivalB8Failure.changed
+      }
+      if let authority = BackendArrivalW3Keys.mutationAuthority, authority.account !== owner.account {
+        throw BackendArrivalB8Failure.changed
+      }
+      if let current = CloudArrivalWriteLifetime.current, current !== owner.account { throw BackendArrivalB8Failure.changed }
+      let authority = BackendArrivalW3Keys.mutationAuthority ?? .init(account: owner.account, attachment: owner.attachment)
+      return try BackendArrivalW3Keys.$mutationAuthority.withValue(authority) {
+        try BackendArrivalW3Keys.$additionalOwnerFences.withValue(BackendArrivalW3Keys.additionalOwnerFences + [owner.attachment, owner.validity] + (owner.graphFence.map { [$0] } ?? [])) {
+          try BackendArrivalServerTokenWriter.withMutation {
+            try Task.checkCancellation()
+            let current = try arrivalSavedCredentialsLocked()
+            guard (snapshot.complete ? current == snapshot.saved : snapshot.saved.allSatisfy({ current[$0.key] == $0.value && held[$0.key] == nil })) else {
+              throw BackendArrivalB8Failure.changed
+            }
+            return try operation()
+          }
+        }
+      }
+    }
+  }
 }

@@ -150,6 +150,32 @@ final class BackendDeckCoreCatalogueDispatchTests: XCTestCase {
         XCTAssertEqual(output.value["sentAt"], .number(1_000_000))
         XCTAssertEqual(output.summary?["text"], args["text"])
     }
+    func testKeySendMarksBothTerminalAndChatUsingTheSameResolvedIdentity() async throws {
+        let surface = BackendDeckCoreCatalogueDispatchTestSurface()
+        let caller = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "fixture", keyName: "Duet")
+        let args = Rules.object([("sessionId", .string("s1")), ("text", .string("Please check"))])
+        surface.sessions = [surface.session(id: "s1", cwd: "/work")]
+        _ = try await Builtins.run(id: "sessions.send", arguments: args, context: context(caller: caller), surface: surface)
+        XCTAssertEqual(surface.writes, ["From Duet (your connected agent): Please check", "\r"])
+        surface.sessions[0] = surface.sessions[0].setting("chat", .bool(true))
+        _ = try await Builtins.run(id: "sessions.send", arguments: args, context: context(caller: caller), surface: surface)
+        XCTAssertEqual(surface.chatMessages, ["From Duet (your connected agent): Please check"])
+    }
+    func testLongKeyMessageEndsInsideOnePasteBeforeReturn() async throws {
+        let surface = BackendDeckCoreCatalogueDispatchTestSurface()
+        surface.sessions = [surface.session(id: "s1", cwd: "/work")]
+        surface.pasteEnabled = true
+        let caller = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "fixture", keyName: "Duet")
+        let text = String(repeating: "Check the latest decision. ", count: 140) + "arrived."
+        let args = Rules.object([("sessionId", .string("s1")), ("text", .string(text))])
+        _ = try await Builtins.run(id: "sessions.send", arguments: args, context: context(caller: caller), surface: surface)
+        XCTAssertEqual(surface.writes, [TerminalText.bracketedPasteStart + "From Duet (your connected agent): " + text + TerminalText.bracketedPasteEnd, "\r"])
+        XCTAssertTrue(surface.writes[0].hasSuffix("arrived." + TerminalText.bracketedPasteEnd))
+        surface.writes = []
+        _ = try await Builtins.run(id: "sessions.send", arguments: args.setting("submit", .bool(false)), context: context(caller: caller), surface: surface)
+        XCTAssertEqual(surface.writes.count, 1)
+        XCTAssertTrue(surface.writes[0].hasSuffix("arrived." + TerminalText.bracketedPasteEnd))
+    }
     func testTranscriptUsesNewestMessagesCapsAndReportsWindowBounds() async throws {
         let surface = BackendDeckCoreCatalogueDispatchTestSurface()
         surface.sessions = [surface.session(id: "s1", cwd: "/work")]
@@ -188,7 +214,7 @@ private final class BackendDeckCoreCatalogueDispatchTestSurface: BackendDeckCore
     // Each test owns one fixture; no production or persisted data is involved.
     var projects = ["/work"], sessions: [NativeRPCValue] = [], workspace: [String] = []
     var grant: [String]?, accountRows: [NativeRPCValue]?
-    var events: [String] = [], writes: [String] = [], lastStart = NativeRPCValue.missing
+    var events: [String] = [], writes: [String] = [], chatMessages: [String] = [], lastStart = NativeRPCValue.missing
     var failSpec = false, delivered = true
     var match = NativeRPCValue.object([.init("path", .null)]), messages: [NativeRPCValue] = [], screen = ""
     var readFrom: Double = 0
@@ -217,6 +243,9 @@ private final class BackendDeckCoreCatalogueDispatchTestSurface: BackendDeckCore
         let meta = session(id: "new", cwd: input["cwd"].string ?? "").merging(input)
         sessions.append(meta); return meta
     }
+    func sendChat(_ sessionID: String, text: String) async throws { chatMessages.append(text) }
+    var pasteEnabled = false
+    func bracketedPaste(_ sessionID: String) -> Bool { pasteEnabled }
     func writeToSession(_ sessionID: String, data: String) async throws { writes.append(data) }
     func writeSpec(directory: String, input: NativeRPCValue) throws -> NativeRPCValue {
         events.append("spec")

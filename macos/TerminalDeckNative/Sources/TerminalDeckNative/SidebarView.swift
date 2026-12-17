@@ -125,12 +125,18 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
     private var running: [SidebarItem] {
         let cloud = NativeCloudChats.shared
         return NativeSessionRailContinuity.shared.project(NativeRemoteSessionRows.running(state, localIDs: store.liveIDs ?? [],
-            links: NativeMachineLinks.shared.snapshot, liveRefs: cloud.liveRefs, moves: cloud.moves,
-            started: NativeSessionRailContinuity.shared.started(store.started))).filter { !NativeChatArchives.shared.contains($0.id) }
+            links: NativeMachineLinks.shared.snapshot, liveRefs: cloud.liveRefs, cloudRows: cloud.all, moves: cloud.moves,
+            started: NativeSessionRailContinuity.shared.started(store.started))).filter {
+                !NativeChatArchives.shared.contains($0.id) && NativeRemoteSessionRows.listed($0,
+                    links: NativeMachineLinks.shared.snapshot, liveRefs: cloud.liveRefs, cloudRows: cloud.all, moves: cloud.moves)
+            }
     }
     /// These exact rows are drawn below Running; their Retry uses the same key-only action as the renderer.
     var heldRows: [SIDEBARHeldSessionRow] {
-        SIDEBARLayout.held(state).map { item in
+        SIDEBARLayout.held(state).filter {
+            NativeRemoteSessionRows.listed($0, links: NativeMachineLinks.shared.snapshot,
+                liveRefs: NativeCloudChats.shared.liveRefs, cloudRows: NativeCloudChats.shared.all)
+        }.map { item in
             let project = SIDEBARLayout.project(for: item.id, in: state)
             let folder = project.map { URL(fileURLWithPath: $0.id).lastPathComponent }
             return SIDEBARHeldSessionRow(session: item, folder: folder, retry: { choose(item.id) })
@@ -177,7 +183,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                     // this list; their page is opened from a session's or a project's menu.
                     let lines = runningLines(sessions)
                     if !lines.isEmpty || hostFailed {
-                        header("Running")
+                        header("Sessions")
                         ForEach(lines, id: \.id) { line in
                             switch line.entry {
                             case .own:

@@ -160,3 +160,24 @@ public struct BackendCodeBackupLiveAccount: BackendCodeBackupAccount {
         ]), secrets: [token, encoded])
     }
 }
+
+extension BackendCodeBackupAccount {
+    /// Resolve only a repository on this already-authenticated owner's host. URL text never
+    /// selects a command, helper, credential host, local folder or a new sign-in policy.
+    public func arrivalTransport(url: String, host: String) async throws -> BackendCodeBackupTransport? {
+        let clean = try CloudArrivalRepository.sanitizeRemote(url)
+        guard clean.secret == nil else { throw ArrivalRepositoryFailure.invalidMetadata }
+        guard let home = BackendCodeBackupGitReader.githubHome(url, host: host.lowercased()),
+            home.split(separator: "/").count == 2,
+            home.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 47, 95].contains($0) }),
+            !home.contains(".."), !home.hasPrefix("-") else { return nil }
+        if url.contains("://") {
+            guard let parsed = URLComponents(string: url), ["https", "ssh"].contains(parsed.scheme?.lowercased() ?? ""),
+                parsed.host?.lowercased() == host.lowercased(), parsed.port == nil,
+                parsed.query == nil, parsed.fragment == nil else { return nil }
+        } else {
+            guard url.hasPrefix("git@" + host.lowercased() + ":") else { return nil }
+        }
+        return await transport(home)
+    }
+}

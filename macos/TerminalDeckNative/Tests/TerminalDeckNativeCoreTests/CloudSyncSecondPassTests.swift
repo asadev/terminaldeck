@@ -83,6 +83,93 @@ extension CloudSyncTests {
     XCTAssertTrue(try store.kindWaitingRows().isEmpty)
   }
 
+  /// 26 Nov (MacBook, 30,486 packs set aside): once the kind is set up, the set-aside packs are read again a feed page
+  /// at a time and a bounded number per pull; the rest follow in the next pulls, in feed order, and none is lost.
+  func testSyncCatchupSetAsidePacksAreReadAgainInBoundedPagesOnceTheKindIsSetUp() async throws {
+    let mac = CloudSyncTestIdentity(deviceId: device, seed: 7), x = CloudSyncTestIdentity(deviceId: secondMac, seed: 8)
+    let server = try CloudSyncFixtureServer(root: scratch(), device: mac.deviceId)
+    let list = try CloudSyncFixtureTrust([mac, x])
+    let root = try scratch()
+    let store = try makeStore(root)
+    let memory = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("domain"))
+    let engine = try CloudSyncEngine(store: store, transport: server, objects: server, content: makeContent(), budget: CloudSyncBudget(store: store),
+      subject: subject, deviceId: mac.deviceId, epoch: 1, brainDomains: ["memory", "tasks"],
+      deviceSigner: { deviceId, payload in
+        guard deviceId == mac.deviceId else { throw CloudFailure.unsafeConfiguration }
+        return try mac.sign(payload)
+      }, trust: list)
+    try await engine.register(adapter: memory)
+    var tasks: [CloudOperation] = []
+    for index in 0..<5 {
+      let task = try secondPassOp(domain: "tasks", entity: "task-\(index)", origin: x.deviceId)
+      tasks.append(task)
+      try await commit([task], as: x, on: server, then: mac)
+    }
+    _ = try await engine.pull()
+    XCTAssertEqual(try store.kindWaitingRows().count, 5, "all five set aside while the kind is not set up")
+
+    await engine.setKindWaitingPerPull(2)
+    let adapter = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("tasks"), domain: "tasks")
+    try await engine.register(adapter: adapter)
+    let before = await server.requestedCursors.count
+    _ = try await engine.pull()
+    let afterFirst = await adapter.appliedOrder()
+    XCTAssertEqual(afterFirst, Array(tasks.prefix(2)).map(\.opId), "a bounded number per pull, in feed order")
+    XCTAssertEqual(try store.kindWaitingRows().count, 3)
+    let reads = await server.requestedCursors.count - before
+    XCTAssertLessThanOrEqual(reads, 2, "one page read for both waiting packs (plus the ordinary feed read), not one per pack")
+    var pulls = 1
+    while try store.kindWaitingRows().count > 0, pulls < 10 { _ = try await engine.pull(); pulls += 1 }
+    let applied = await adapter.appliedOrder()
+    XCTAssertEqual(applied, tasks.map(\.opId), "every set-aside pack applied once, in order")
+    XCTAssertTrue(try store.kindWaitingRows().isEmpty)
+  }
+
+  /// Review M2: set-aside packs that can never be opened, at the low end of the list, do not keep the rows behind them
+  /// waiting: each fetch goes on after the last row taken, and a fetch that moved nothing asks for no next fetch.
+  func testSyncCatchupUnopenableSetAsidePacksAtTheLowEndNeitherBlockNorLoop() async throws {
+    let mac = CloudSyncTestIdentity(deviceId: device, seed: 7), x = CloudSyncTestIdentity(deviceId: secondMac, seed: 8)
+    let server = try CloudSyncFixtureServer(root: scratch(), device: mac.deviceId)
+    let list = try CloudSyncFixtureTrust([mac, x])
+    let root = try scratch()
+    let store = try makeStore(root)
+    let memory = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("domain"))
+    let engine = try CloudSyncEngine(store: store, transport: server, objects: server, content: makeContent(), budget: CloudSyncBudget(store: store),
+      subject: subject, deviceId: mac.deviceId, epoch: 1, brainDomains: ["memory", "tasks"],
+      deviceSigner: { deviceId, payload in
+        guard deviceId == mac.deviceId else { throw CloudFailure.unsafeConfiguration }
+        return try mac.sign(payload)
+      }, trust: list)
+    try await engine.register(adapter: memory)
+    var tasks: [CloudOperation] = []
+    for index in 0..<11 {
+      let task = try secondPassOp(domain: "tasks", entity: "task-\(index)", origin: x.deviceId)
+      tasks.append(task)
+      try await commit([task], as: x, on: server, then: mac)
+    }
+    _ = try await engine.pull()
+    XCTAssertEqual(try store.kindWaitingRows().count, 11)
+    // The first 8 can never be read again; only 9, 10 and 11 can be applied.
+    for seq in 1...8 { try await server.forgetPosition(CloudSequence(UInt64(seq))) }
+    await engine.setKindWaitingPerPull(4)
+    let adapter = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("tasks"), domain: "tasks")
+    try await engine.register(adapter: adapter)
+    var pulls = 0
+    while try store.kindWaitingRows().count > 8, pulls < 6 {
+      await engine.debugClearPullRequested()
+      let before = try store.kindWaitingRows().count
+      _ = try await engine.pull()
+      pulls += 1
+      let after = try store.kindWaitingRows().count
+      let again = await engine.debugPullRequested
+      if after == before { XCTAssertFalse(again, "a fetch that moved nothing asks for no next fetch (pull \(pulls))") }
+    }
+    let applied = await adapter.appliedOrder()
+    XCTAssertEqual(applied, Array(tasks.suffix(3)).map(\.opId), "the rows behind the unopenable ones are reached")
+    XCTAssertEqual(try store.kindWaitingRows().count, 8, "the unopenable ones stay listed")
+    XCTAssertLessThanOrEqual(pulls, 3)
+  }
+
   /// T1: a Trust click that finds the engine busy (here: paused) is remembered durably, also for a device that
   /// has no row (its pack went past the list): the release runs first in the next pull, after a restart too.
   func testSecondPassABusyTrustClickIsRememberedAndActedOnAfterARestart() async throws {

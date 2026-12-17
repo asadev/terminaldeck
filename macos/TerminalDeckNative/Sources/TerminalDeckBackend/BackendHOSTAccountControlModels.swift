@@ -1,5 +1,3 @@
-// Stage B resumed for managed agent survival; opt in with TD_HOST_ACCOUNT_BRIDGE.
-#if TD_HOST_ACCOUNT_BRIDGE
 import Foundation
 import CryptoKit
 import TerminalDeckNativeCore
@@ -40,9 +38,13 @@ public struct BackendHOSTAccountControlRequest: Codable, Equatable, Sendable {
         return try NativeRPCValue.parseJSON(argumentsJSON, maximumBytes: 2 * 1024 * 1024).requireArray("original account arguments")
     }
     static let profileChannels: Set<String> = ["host.profiles.find", "host.profiles.list", "host.profiles.snapshot", "host.profiles.resolve", "host.profiles.managed"]
-    static var channels: Set<String> { BackendAccountRPC.channels.union(BackendAppAccountSignInService.channels).union(BackendSessionHookRPC.channels).union(profileChannels).union(["host.usage.probe"]) }
+    static var channels: Set<String> { BackendAccountRPC.channels.union(BackendAppAccountSignInService.channels).union(BackendSessionHookRPC.channels).union(profileChannels).union(["host.usage.probe", BackendCloudProviderLoginsRPC.channel]) }
     public var mutation: Bool {
-        ["profiles:create", "profiles:rename", "profiles:delete", "profiles:remove-copy", "profiles:set-default", "profiles:set-project-default", "profiles:signout",
+        if channel == BackendCloudProviderLoginsRPC.channel {
+            let operation = try? arguments().first?.string
+            return operation != "capture" && operation != "verify" && operation != "missing" && operation != "path"
+        }
+        return ["profiles:create", "profiles:rename", "profiles:delete", "profiles:remove-copy", "profiles:set-default", "profiles:set-project-default", "profiles:signout",
          // ACCOUNTS-SPEC: setting a level and the steps of a sign-in the app runs are changes too.
          "profiles:set-level", "profiles:signin-start", "profiles:signin-code", "profiles:signin-cancel", "profiles:add-signin", "profiles:signin-discard", "profiles:vault-recover",
          "profiles:api:add", "profiles:api:update", "profiles:api:check", "profiles:api:remove",
@@ -91,4 +93,77 @@ struct BackendHOSTAccountControlProfiles: Codable, Sendable {
     var original: BackendAccountProfilesSnapshot { .init(profiles: profiles, defaultProfileID: defaultProfileID, projectDefaults: projectDefaults, systemNames: systemNames) }
 }
 
-#endif
+
+/// A retained reference to the existing writers' authority, never a wire grant.
+/// Only the real owner can supply its mark/original check and its keeper lease.
+/// Reinstalling those references after an await does not acquire the owner: the
+/// synchronous final writer must enter withCommit under its own edit exclusion.
+struct BackendHOSTAccountArrivalMutation: Sendable {
+  let keys: BackendArrivalW3Keys.MutationAuthority?
+  let ai: BackendArrivalW4AI.Authority?
+  let keeper: BackendArrivalW8Delete.Lease?
+  let additional: [CloudArrivalWriteLifetime]
+  let expected: (@Sendable () throws -> Void)?
+
+  static var current: Self? {
+    guard BackendArrivalW3Keys.mutationAuthority != nil || BackendArrivalW4AI.mutationAuthority != nil ||
+      BackendArrivalW3Keys.keeperLease != nil else { return nil }
+    return Self(keys: BackendArrivalW3Keys.mutationAuthority, ai: BackendArrivalW4AI.mutationAuthority,
+      keeper: BackendArrivalW3Keys.keeperLease, additional: BackendArrivalW3Keys.additionalOwnerFences,
+      expected: BackendArrivalW3Keys.ownerMutationCheck)
+  }
+
+  func withCommit<T>(_ operation: () throws -> T) throws -> T {
+    // A legacy account-only lifetime cannot stand for an attachment fence.
+    guard keys != nil || ai != nil || keeper != nil else { throw BackendHOSTAccountArrivalFailure.pairedAuthorityUnavailable }
+    return try BackendArrivalW3Keys.$mutationAuthority.withValue(keys) {
+      try BackendArrivalW3Keys.$keeperLease.withValue(keeper) {
+        try BackendArrivalW3Keys.$additionalOwnerFences.withValue(additional) {
+          try BackendArrivalW3Keys.$ownerMutationCheck.withValue(expected) {
+            try BackendArrivalW4AI.$mutationAuthority.withValue(ai) {
+              if let keys {
+                if let ai, ai.lifetime !== keys.account { throw BackendHOSTAccountArrivalFailure.pairedAuthorityUnavailable }
+                return try BackendArrivalW3Keys.withCurrentOwnerMutation {
+                  if let ai { return try ai.withMutation(operation) }
+                  return try operation()
+                }
+              }
+              if let keeper {
+                if let ai, ai.lifetime !== keeper.account { throw BackendHOSTAccountArrivalFailure.pairedAuthorityUnavailable }
+                return try BackendArrivalW3Keys.withCurrentOwnerMutation {
+                  if let ai { return try ai.withAttachmentMutation(under: keeper.account, operation) }
+                  return try operation()
+                }
+              }
+              guard let ai else { throw BackendHOSTAccountArrivalFailure.pairedAuthorityUnavailable }
+              return try ai.withMutation {
+                try CloudArrivalWriteLifetime.$current.withValue(ai.lifetime) {
+                  try BackendArrivalW3Keys.withCurrentOwnerMutationInsideAccount(operation)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// A missing final primitive is unavailable, never a successful empty operation.
+public enum BackendHOSTAccountArrivalFailure: Error, Equatable, LocalizedError, Sendable {
+  case pairedAuthorityUnavailable, finalProfileWriterUnavailable, hostFinalWriterUnavailable
+  case externalCredentialWriterUnavailable
+
+  public var errorDescription: String? {
+    switch self {
+    case .pairedAuthorityUnavailable:
+      "This account operation is unavailable for this Cloud connection."
+    case .finalProfileWriterUnavailable:
+      "API account creation and removal are unavailable for this Arrival connection."
+    case .hostFinalWriterUnavailable:
+      "This session host cannot safely apply this arriving account or hook change."
+    case .externalCredentialWriterUnavailable:
+      "This provider's credential change is unavailable during Arrival."
+    }
+  }
+}

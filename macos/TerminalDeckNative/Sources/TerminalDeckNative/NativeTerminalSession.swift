@@ -177,6 +177,7 @@ final class NativeTerminalSession {
         subscriptions.append(bridge.on("session:status") { [weak self] args in
             guard let self, Self.string(args, 0) == id else { return }
             if let status = TerminalStatus.parse(args.count > 1 ? args[1] : nil) { self.status = status }
+            self.scheduleControlsRead()
         })
         subscriptions.append(bridge.on("session:renamed") { [weak self] args in
             guard let self, Self.string(args, 0) == id, let title = Self.string(args, 1), let info = self.info else { return }
@@ -440,6 +441,7 @@ final class NativeTerminalSession {
         terminal.alphaValue = end != nil ? Self.endedAlpha : owner?.here == false && !takingBack ? 0 : 1
         sendSize(force: true)
         reconsider()
+        scheduleControlsRead()
     }
 
     /// A completed account switch already returned this metadata. Use it before
@@ -459,6 +461,9 @@ final class NativeTerminalSession {
             guard let self, let found = TerminalSessionInfo.find(id, in: list) else { return }
             self.info = found
             self.usageState.useChatContext(found.chat)
+            // The first page read can beat session:list. Read again with the actual folder and provider.
+            self.readControls()
+            self.usageState.readContext(force: true)
             if let code = found.exitCode, self.end == nil { self.setEnd(.exited(code: code)) }
         }
     }

@@ -114,9 +114,10 @@ struct HootAccountChip: View {
     }
 
     private var chipName: String {
-        // The page's own name for it first (API-key accounts included), then Hoot's.
-        let listed = lists.accounts(brain.chosenProvider).first { $0.id == brain.currentAccountID }?.name
-        return HootAccountNames.name(brain.currentAccountID, fallback: listed ?? brain.currentAccountName, provider: brain.chosenProvider, live: live)
+        if let listed = lists.accounts(brain.chosenProvider).first(where: { $0.id == brain.currentAccountID }) {
+            return listed.name
+        }
+        return HootAccountNames.name(brain.currentAccountID, fallback: brain.currentAccountName, provider: brain.chosenProvider, live: live)
     }
 }
 

@@ -161,6 +161,7 @@ extension CloudSyncStore {
         try noteUnlistedRefused(seq)
         return
       }
+      noteAddedToWaitingLists()
       try execute("INSERT INTO refused_packs(seq,class,deviceId,reason,firstAt,checks) VALUES (?,?,?,?,CAST(? AS INTEGER),1)",
         [key, Data(storageClass.rawValue.utf8), Data((deviceId ?? "").utf8), Data(reason.utf8), Data(String(CloudSyncBytes.now()).utf8)])
     }
@@ -218,6 +219,7 @@ extension CloudSyncStore {
   }
   /// Kept by position only; nothing of the pack itself is stored. Recording the same position again changes nothing.
   func waitForKind(seq: CloudSequence, storageClass: CloudStorageClass, deviceId: String, domains: [String]) throws {
+    noteAddedToWaitingLists()
     try execute("INSERT OR IGNORE INTO kind_waiting_packs(seq,class,deviceId,domains,waitingSince) VALUES (?,?,?,?,CAST(? AS INTEGER))",
       [Data(seq.rawValue.utf8), Data(storageClass.rawValue.utf8), Data(deviceId.utf8), try CloudSyncCanonical.encode(domains.sorted()),
        Data(String(CloudSyncBytes.now()).utf8)])
@@ -228,6 +230,26 @@ extension CloudSyncStore {
       KindWaitingRow(seq: try CloudSequence(rawValue: String(decoding: row[0], as: UTF8.self)),
         storageClass: CloudStorageClass(rawValue: String(decoding: row[1], as: UTF8.self)) ?? .brain,
         deviceId: String(decoding: row[2], as: UTF8.self), domains: (try? JSONDecoder().decode([String].self, from: row[3])) ?? [])
+    }
+  }
+  /// 14 Dec (SYNC-UPLOADER.md, B): whether pack `seq` waited for its kind (its row goes only after it was applied).
+  func kindWaiting(_ seq: CloudSequence) throws -> Bool {
+    try !rows("SELECT 1 FROM kind_waiting_packs WHERE seq=? LIMIT 1", [Data(seq.rawValue.utf8)]).isEmpty
+  }
+  /// Whether a pack waiting after position `seq` holds `domain` and passes `taken`; read 256 rows at a time, in feed order.
+  func kindWaitingHolds(_ domain: String, after seq: UInt64, taken: ([String]) -> Bool) throws -> Bool {
+    var from = seq
+    while true {
+      let page = try rows("SELECT seq,domains FROM kind_waiting_packs WHERE CAST(seq AS INTEGER) > CAST(? AS INTEGER) ORDER BY CAST(seq AS INTEGER) LIMIT 256",
+        [Data(String(from).utf8)])
+      let before = from
+      for row in page {
+        if let n = UInt64(String(decoding: row[0], as: UTF8.self)), n > from { from = n }
+        let domains = (try? JSONDecoder().decode([String].self, from: row[1])) ?? []
+        if domains.contains(domain), taken(domains) { return true }
+      }
+      // An empty page, or one whose positions do not read as numbers: nothing later to look at.
+      if page.count < 256 || from == before { return false }
     }
   }
   func kindWaitingCount() throws -> Int { integer(try rows("SELECT count(*) FROM kind_waiting_packs")[0][0]) }

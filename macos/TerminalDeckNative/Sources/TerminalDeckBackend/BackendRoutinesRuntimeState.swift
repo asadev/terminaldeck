@@ -10,6 +10,7 @@ public struct BackendRoutinesRefusal: Sendable, Equatable {
 public struct BackendRoutinesRuntime: Sendable, Equatable {
     public var runs: [Double] = []
     public var scheduleCursors: [String: Double] = [:]
+    public var schedulesCoveredByPeer = false
     public var activeRunID: String?
     public var pendingAtCheckpoint = 0
     public var lastFiredAt: Double?, lastFinishedAt: Double?, lastOutcome: String?, lastError: String?
@@ -21,6 +22,7 @@ public struct BackendRoutinesRuntime: Sendable, Equatable {
         refusals.append(refusal); if refusals.count > 10 { refusals = Array(refusals.suffix(10)) }
     }
     public var wire: NativeRPCValue { BackendRoutinesValues.object([
+        ("schedulesCoveredByPeer", .bool(schedulesCoveredByPeer)),
         ("scheduleCursors", .object(scheduleCursors.keys.sorted().map { .init($0, .number(scheduleCursors[$0]!)) })),
         ("activeRunID", BackendRoutinesValues.text(activeRunID)), ("pendingAtCheckpoint", .number(Double(pendingAtCheckpoint))),
         ("runs", .array(runs.map(NativeRPCValue.number))), ("lastFiredAt", BackendRoutinesValues.number(lastFiredAt)),
@@ -100,6 +102,7 @@ public final class BackendRoutinesRuntimeState: @unchecked Sendable {
         for field in raw["routines"].spreadFields where field.key != "__proto__" {
             let value = field.value; var runtime = BackendRoutinesRuntime()
             runtime.activeRunID = value["activeRunID"].string
+            runtime.schedulesCoveredByPeer = value["schedulesCoveredByPeer"].bool == true
             runtime.pendingAtCheckpoint = Int(min(100, max(0, value["pendingAtCheckpoint"].number ?? 0)))
             for cursor in value["scheduleCursors"].spreadFields {
                 if cursor.key.utf8.count <= 300, let at = cursor.value.number, at.isFinite, at >= 0 { runtime.scheduleCursors[cursor.key] = at }

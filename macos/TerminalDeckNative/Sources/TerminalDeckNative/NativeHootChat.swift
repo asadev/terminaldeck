@@ -104,7 +104,7 @@ struct HootChatSource: Equatable, Sendable {
             if id != "hoot", let sessions,
                TerminalSessionInfo.find(id, in: sessions).map({ $0.exitCode != nil }) ?? true {
                 guard let key = saved.tabKey, let rows = sessions as? [[String: Any]],
-                      let row = rows.first(where: { $0["tabKey"] as? String == key && TerminalSessionInfo.decode($0)?.exitCode == nil }), let next = row["id"] as? String else { NativeChatOutbox.remove(id); continue }
+                      let row = rows.first(where: { $0["tabKey"] as? String == key && TerminalSessionInfo.decode($0)?.exitCode == nil }), let next = row["id"] as? String else { continue }
                 guard NativeChatOutbox.load(next) == nil else { continue }
                 do {
                     try NativeChatOutbox.save(next, name: saved.name, entries: saved.entries, draft: saved.draft, tabKey: key)
@@ -118,7 +118,52 @@ struct HootChatSource: Equatable, Sendable {
             await model.start()
         }
     }
-    private(set) var rows: [HootChatRow] = [] { didSet { if findVisible { updateFind() } } }
+    private var localRows: [HootChatRow] = []
+    private var cloudHootEvents: [HootChatEvent] = []
+    private var cloudHootDevices: [String: String] = [:]
+    /// The other-device conversation a merged row came from (its id starts "cloud-hoot:<conversation>:").
+    static func cloudHootConversation(_ rowID: String) -> String? {
+        guard rowID.hasPrefix("cloud-hoot:") else { return nil }
+        return rowID.dropFirst("cloud-hoot:".count).split(separator: ":", maxSplits: 1).first.map(String.init)
+    }
+    @ObservationIgnored private var mergedHootCache: (revision: Int, rows: [HootChatRow])?
+    private(set) var rows: [HootChatRow] {
+        get {
+            guard source.isHoot, !cloudHootEvents.isEmpty else { return localRows }
+            _ = localRows
+            if let cached = mergedHootCache, cached.revision == transcriptRevision { return cached.rows }
+            let own = Set(sessionEvents.map(\.id))
+            // 12 Dec (review R2): New chat on this Mac is a clean page; other devices' earlier history stays out of it.
+            let since = sessionEvents.last { $0.record.kind == .session && $0.record.value["newChat"].bool == true }?.at ?? 0
+            let saved = cloudHootEvents.filter { !own.contains($0.id) && !$0.turnID.hasPrefix("bg:") && $0.at >= since }.map { event in
+                HootChatEvent(conversationID: event.conversationID, turnID: "cloud-hoot:" + event.conversationID + ":" + event.turnID,
+                    sequence: event.sequence, provider: event.provider, record: event.record, at: event.at)
+            }
+            // Saved messages have no local rewind/fork boundary. The live owner's event sequences stay untouched.
+            let history = Self.chatRows(saved).filter { [.user, .message, .error].contains($0.kind) }.map { row in
+                var row = row; row.sequence = 0; return row
+            }
+            var merged = (localRows + history).sorted { $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at }
+            // Each block from another device opens with that device's name, so it never reads as this Mac's thread.
+            var previous: String?
+            for index in merged.indices {
+                let device = Self.cloudHootConversation(merged[index].id).map { cloudHootDevices[$0] ?? "another device" }
+                if let device, device != previous { merged[index].value = merged[index].value.setting("fromDevice", .string(device)) }
+                previous = device
+            }
+            mergedHootCache = (transcriptRevision, merged)
+            return merged
+        }
+        set { mergedHootCache = nil; localRows = newValue; if findVisible { updateFind() } }
+    }
+    /// `devices`: each other-device conversation's device name, by conversation ID.
+    func showCloudHoot(_ events: [HootChatEvent], devices: [String: String] = [:]) {
+        guard source.isHoot else { return }
+        mergedHootCache = nil
+        cloudHootEvents = events
+        cloudHootDevices = devices
+        if findVisible { updateFind() }
+    }
     var findVisible = false {
         didSet { Self.queueOwners[source.sessionID ?? "hoot"]?.searching = findVisible ? self : nil }
     }
@@ -613,6 +658,16 @@ struct HootChatSource: Equatable, Sendable {
             }
         }
     }
+    func adoptCloudDraftIfEmpty() {
+        guard !composerDraft.canSend, queuedMessages.isEmpty,
+            let saved = NativeChatOutbox.load(source.sessionID ?? "hoot") else { return }
+        restoringOutbox = true
+        defer { restoringOutbox = false }
+        if let draft = saved.draft {
+            composerDraft.text = draft.text; composerDraft.mentions = draft.mentions; composerDraft.attachments = draft.attachments
+        }
+        queuedMessages = saved.entries.map(Self.restoreQueuedMessage)
+    }
     @ObservationIgnored private var draftSync: Task<Void, Never>?
     @ObservationIgnored private var draftSyncSoon: Task<Void, Never>?
     /// Typing sends the draft to the session once it pauses for 0.3 s, not once per key press (#174).
@@ -715,7 +770,10 @@ struct HootChatSource: Equatable, Sendable {
             if let id = row.value["routing"]["id"].string { latest[id] = row.value["routing"] }
         }
         var seen: Set<String> = []
-        return rows.compactMap { row in
+        let visible = Set(SavedConversationDisplay.visibleIndices(rows.map { $0.value["text"].string ?? "" }))
+        return rows.enumerated().compactMap { index, row in
+            // Tool rows have no text and keep their existing folded presentation.
+            if let text = row.value["text"].string, !text.isEmpty && !visible.contains(index) { return nil }
             guard let id = row.value["routing"]["id"].string else { return row }
             guard seen.insert(id).inserted, let route = latest[id] else { return nil }
             var shown = row; shown.value = shown.value.setting("routing", route)
@@ -724,6 +782,7 @@ struct HootChatSource: Equatable, Sendable {
     }
     var currentRoutes: [NativeRPCValue] { displayRows.compactMap { $0.value["routing"].fields == nil ? nil : $0.value["routing"] } }
     func attachmentPreview(for row: HootChatRow) -> NSImage? {
+        guard Self.cloudHootConversation(row.id) == nil else { return nil }
         if fixtureMode { return fixtureImages[row.id] }
         // 15 Nov (item 22): after a restart the picture comes from its saved file in the app's own picture folders.
         return NativeHOOTSIMFeedback.preview(conversation: conversationID, rowID: row.id) ?? HootSavedPicture.thumbnail(for: row.value)
@@ -996,7 +1055,7 @@ struct HootChatSource: Equatable, Sendable {
         holdQueuedMessages("Session changed. Review before sending this queued message.")
         if !fixtureMode {
             do {
-                try saveOutbox()
+                try saveOutbox(failed: { [weak self] in self?.problem = "Could not move saved drafts. " + $0.localizedDescription })
                 if let old = previous.source.sessionID, old != source.sessionID {
                     previous.outboxTransferred = true
                     Self.queueOwners[old]?.pending = nil
@@ -1142,16 +1201,17 @@ struct HootChatSource: Equatable, Sendable {
     private func persistQueue() {
         draftSave?.cancel(); draftSave = nil
         guard !fixtureMode, !outboxTransferred, !restoringOutbox else { return }
-        do { try saveOutbox() }
-        catch { problem = "Could not save queued messages. " + error.localizedDescription }
+        let failed: @MainActor (Error) -> Void = { [weak self] in self?.problem = "Could not save queued messages. " + $0.localizedDescription }
+        do { try saveOutbox(failed: failed) }
+        catch { failed(error) }
     }
-    private func saveOutbox() throws {
+    private func saveOutbox(failed: @escaping @MainActor (Error) -> Void) throws {
             let entries = try queuedMessages.map {
                 NativeChatOutbox.Entry(id: $0.id, draft: $0.draft, context: try $0.context?.encodedJSON(), held: $0.held || $0.editing,
                     problem: $0.editing ? "Editing was interrupted. Review before sending after restart." : $0.problem, deliveryPending: $0.deliveryPending, editedPendingDelivery: $0.deliveryPending && $0.editing && $0.draft.text != $0.originalText)
             }
             try NativeChatOutbox.save(source.sessionID ?? "hoot", name: source.agentName, entries: entries,
-                draft: composerDraft, tabKey: outboxTabKey)
+                draft: composerDraft, tabKey: outboxTabKey, failed: failed)
     }
     func holdQueuedMessages(_ reason: String) {
         for index in queuedMessages.indices {
@@ -1286,7 +1346,7 @@ struct HootChatSource: Equatable, Sendable {
     static func notSentYet(_ reason: String) -> String {
         "Not sent. " + reason + " Your message is back in the box. Delivery is unconfirmed; it will not send again automatically."
     }
-    func queueTool(_ operation: String, id: String?, text: String?, before: String? = nil, context: NativeRPCValue) async throws -> NativeRPCValue {
+    func queueTool(_ operation: String, id: String?, text: String?, before: String? = nil, context: NativeRPCValue, caller: BackendDeckCoreSecurityCaller? = nil) async throws -> NativeRPCValue {
         if operation == "queue" {
             guard !readOnly, acceptingMessages, let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   text.utf8.count <= 262_144 else { throw NativeRPCError.invalidArguments("This chat needs a nonempty message of at most 256 KiB.") }
@@ -1300,11 +1360,19 @@ struct HootChatSource: Equatable, Sendable {
             case "edit":
                 guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 262_144 else { throw NativeRPCError.invalidArguments("Supply nonempty text of at most 256 KiB.") }
                 editQueued(id, editing: true)
-                setQueuedText(id, text: text); editQueued(id, editing: false)
+                setQueuedText(id, text: text)
+                if let index = queuedMessages.firstIndex(where: { $0.id == id }) { queuedMessages[index].context = context }
+                editQueued(id, editing: false)
             case "remove": removeQueued(id)
             case "reorder":
                 guard moveQueued(id, before: before) else { throw NativeRPCError.invalidArguments("Choose another queued message to move before, or omit beforeId to move to the end.") }
-            case "send-now": try await steerQueued(id)
+            case "send-now":
+                if let caller, caller.kind == .key, let index = queuedMessages.firstIndex(where: { $0.id == id }), queuedMessages[index].context != context {
+                    queuedMessages[index].draft.text = BackendConnectedAgentDelivery.message(queuedMessages[index].draft.text, caller: caller)
+                    queuedMessages[index].context = context
+                    flushMessages()
+                }
+                try await steerQueued(id)
             default: throw NativeRPCError.invalidArguments("Unknown queue action.")
             }
         }
@@ -1313,7 +1381,7 @@ struct HootChatSource: Equatable, Sendable {
             .init("editing", .bool($0.editing)), .init("held", .bool($0.held)), .init("deliveryPending", .bool($0.deliveryPending)), .init("problem", $0.problem.map(NativeRPCValue.string) ?? .null)]) })
     }
     func queueCapture(text: String, paths: [String], source capture: NativeRPCValue,
-                      validate: @MainActor () async throws -> Void = {}) async throws -> String {
+                      authenticatedContext: NativeRPCValue? = nil, validate: @MainActor () async throws -> Void = {}) async throws -> String {
         guard !readOnly, acceptingMessages, !changingConversation, text.utf8.count <= 262_144 else {
             throw NativeRPCError.invalidArguments("This chat cannot accept the capture yet. Keep it and try again.")
         }
@@ -1324,7 +1392,7 @@ struct HootChatSource: Equatable, Sendable {
         try attachmentLimits.validate(draft.attachments.map { try NativeHOOTSIMFeedback.attachment(url: $0.url) })
         try await validate()
         let tagged = try NativeCapturedFeedback.chatSource(capture)
-        let item = QueuedMessage(draft: draft, context: .object([.init("source", tagged)]))
+        let item = QueuedMessage(draft: draft, context: authenticatedContext ?? .object([.init("source", tagged)]))
         // Hold a team chat before acknowledging the capture; its answer may finish while the picture is prepared.
         if !fixtureMode, !source.isHoot { _ = try await invokeChat("queued", [queuedMessages.count + 1]) }
         do {
@@ -1335,7 +1403,8 @@ struct HootChatSource: Equatable, Sendable {
                 let entries = try next.map { NativeChatOutbox.Entry(id: $0.id, draft: $0.draft,
                     context: try $0.context?.encodedJSON(), held: $0.held || $0.editing, problem: $0.problem, deliveryPending: $0.deliveryPending, editedPendingDelivery: $0.deliveryPending && $0.editing && $0.draft.text != $0.originalText) }
                 try NativeChatOutbox.save(source.sessionID ?? "hoot", name: source.agentName, entries: entries,
-                    draft: composerDraft, tabKey: outboxTabKey)
+                    draft: composerDraft, tabKey: outboxTabKey,
+                    failed: { [weak self] in self?.problem = "Could not save queued messages. " + $0.localizedDescription })
             }
             queuedMessages = next
         } catch {
@@ -1763,15 +1832,17 @@ struct NativeHootChat: View {
                     ForEach(items) { item in
                         Group { switch item {
                         case .row(let row):
-                            if row.value["routing"].isNullish { chatRow(row) }
-                            else {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    replyName(.awake, animated: false)
-                                    routingCard(row.value["routing"])
+                            fromDevice(row) {
+                                if row.value["routing"].isNullish { chatRow(row) }
+                                else {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        replyName(.awake, animated: false)
+                                        routingCard(row.value["routing"])
+                                    }
                                 }
                             }
                         case .reply(let key, let answer, let steps, let open):
-                            replyRow(answer, steps: steps, live: live && open, latest: open, key: key)
+                            fromDevice(answer) { replyRow(answer, steps: steps, live: live && open, latest: open, key: key) }
                         } }.id(item.id)
                         .background(model.findVisible && model.findMatch?.id == item.id ? Color.yellow.opacity(0.08) : Color.clear)
                         if item.id == progressAnchor, !model.todos.isEmpty {
@@ -1997,6 +2068,16 @@ struct NativeHootChat: View {
             }
         }
     }
+    /// 12 Dec: one small grey line naming the other device a block came from; nothing else changes.
+    @ViewBuilder private func fromDevice<Content: View>(_ row: HootChatRow?, @ViewBuilder _ content: () -> Content) -> some View {
+        if let row, let device = row.value["fromDevice"].string {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("From " + device).font(.system(size: 11)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: row.kind == .user ? .trailing : .leading)
+                content()
+            }
+        } else { content() }
+    }
     @ViewBuilder private func chatRow(_ row: HootChatRow) -> some View {
         if let about = row.value["background"]["id"].string {
             Button {
@@ -2031,7 +2112,7 @@ struct NativeHootChat: View {
             HootMessageFrame(row: row, trailing: true, onRewind: shownAction(model.messageAction("rewind", row: row)) { model.rewind(to: row) },
                              onFork: shownAction(model.messageAction("fork", row: row)) { model.fork(from: row) },
                              actionsBusy: model.busy || model.changingMessageHistory,
-                             onHandoff: shownAction(model.canHandoff) { model.handoff(upTo: row, fromIsland: compact) }) {
+                             onHandoff: shownAction(model.canHandoff && row.sequence > 0) { model.handoff(upTo: row, fromIsland: compact) }) {
             VStack(alignment: .leading, spacing: 10) {
                 let team = AGTTeamChatHistory.shared.rows.first { $0["session"]["id"].string == model.source.sessionID }
                 if let sender = incomingAgentName(row) {
@@ -2040,10 +2121,16 @@ struct NativeHootChat: View {
                         Text(sender).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                     }
                 }
-                if row.value["attachmentCount"].number ?? 0 > 0 { attachmentCard(row) }
-                // 15 Nov (item 22): never the app's picture markers or file paths; Hoot still receives them.
-                let shownText = HootMessageDisplay.shown(row.value["text"].string ?? "")
-                if !shownText.isEmpty { NativeChatMarkdown(text: shownText) }
+                let text = row.value["text"].string ?? ""
+                let hasPictureMarker = SavedConversationDisplay.parts(text).contains { part in
+                    if case .picture = part { return true }; return false
+                }
+                if row.value["attachmentCount"].number ?? 0 > 0 && !hasPictureMarker { attachmentCard(row) }
+                if !(text.hasPrefix("Screen from ") && text.contains("\nAccessibility tree:")) {
+                    NativeSavedConversationContent(text: text,
+                        localCapture: !model.fixtureMode && NativeHootChatModel.cloudHootConversation(row.id) == nil,
+                        suppliedPicture: model.fixtureMode && hasPictureMarker ? model.attachmentPreview(for: row) : nil)
+                }
             }
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
@@ -2099,13 +2186,14 @@ struct NativeHootChat: View {
             HootMessageFrame(row: row, trailing: false, onRewind: nil,
                              onFork: shownAction(model.messageAction("fork", row: row)) { model.fork(from: row) },
                              actionsBusy: model.busy || model.changingMessageHistory,
-                             onHandoff: shownAction(model.canHandoff && [.message, .textDelta].contains(row.kind), when: [.message, .textDelta].contains(row.kind)) { model.handoff(upTo: row, fromIsland: compact) }) {
+                             onHandoff: shownAction(model.canHandoff && row.sequence > 0 && [.message, .textDelta].contains(row.kind), when: [.message, .textDelta].contains(row.kind)) { model.handoff(upTo: row, fromIsland: compact) }) {
             VStack(alignment: .leading, spacing: 6) {
                     replyName(.awake, animated: false)
                     // Hoot writes markdown: the sessions' own renderer (bold, italics, code, lists, tables,
                     // headings, links, code blocks), with its marked parts (Needs you, Done, Waiting on,
                     // Heads-up) drawn as boxes.
                     HootReplyText(text: row.value["text"].string ?? "", streaming: row.kind == .textDelta,
+                                  localCapture: !model.fixtureMode && NativeHootChatModel.cloudHootConversation(row.id) == nil,
                                   onReply: model.fixtureMode ? nil : { model.replyByNumber($0) })
             }.frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -2151,6 +2239,7 @@ struct NativeHootChat: View {
             }
             if let answer {
                 HootReplyText(text: answer.value["text"].string ?? "", streaming: answer.kind == .textDelta,
+                              localCapture: !model.fixtureMode && NativeHootChatModel.cloudHootConversation(answer.id) == nil,
                               onReply: model.fixtureMode ? nil : { model.replyByNumber($0) })
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
                         let current = model.rows.last(where: { $0.kind == .user })?.id ?? model.rows.first?.id ?? "pending"
@@ -2166,7 +2255,7 @@ struct NativeHootChat: View {
             HootMessageFrame(row: answer, trailing: false, onRewind: nil,
                              onFork: shownAction(model.messageAction("fork", row: answer)) { model.fork(from: answer) },
                              actionsBusy: model.busy || model.changingMessageHistory,
-                             onHandoff: shownAction(model.canHandoff) { model.handoff(upTo: answer, fromIsland: compact) }) { reply }
+                             onHandoff: shownAction(model.canHandoff && answer.sequence > 0) { model.handoff(upTo: answer, fromIsland: compact) }) { reply }
         } else if live {
             VStack(spacing: 0) { Color.clear.frame(height: 18); reply }
         } else if !steps.isEmpty {
@@ -2538,10 +2627,17 @@ extension View {
 struct HootThinkingLabel: View {
     var title = "Thinking"
     var animated = true
+    private static let step = 0.45
+    static func schedule(from date: Date) -> PeriodicTimelineSchedule { .periodic(from: date, by: step) }
+
+    func label(at date: Date, ticking: Bool) -> String {
+        let dots = animated && ticking ? Int(date.timeIntervalSinceReferenceDate / Self.step) % 3 + 1 : 3
+        return title + String(repeating: ".", count: dots) + String(repeating: " ", count: 3 - dots)
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.45)) { context in
-            let dots = animated ? Int(context.date.timeIntervalSinceReferenceDate / 0.45) % 3 + 1 : 3
-            Text(title + String(repeating: ".", count: dots) + String(repeating: " ", count: 3 - dots))
+        NativePresentationTimeline(schedule: Self.schedule) { date, ticking in
+            Text(label(at: date, ticking: ticking))
                 .font(NativeChatMarkdown.bodyType).foregroundStyle(.secondary).monospacedDigit()
         }
         .accessibilityLabel(title)

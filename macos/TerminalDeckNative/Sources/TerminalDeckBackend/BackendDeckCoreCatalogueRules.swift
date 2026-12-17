@@ -28,7 +28,11 @@ public enum BackendDeckCoreCatalogueRules {
     /// except its own (Asad, 11 Oct: "yes Hoot should be able to do all of it other than its own"). AI apps,
     /// sessions and phones keep the refusals they have.
     public static func isHoot(_ caller: BackendDeckCoreSecurityCaller?) -> Bool { caller?.kind == .local && caller?.sessionID?.isEmpty == false }
+    /// 16 Dec 2026 (Duet): a Full-control key that stands in for Hoot may change every setting Hoot may, and Hoot's own
+    /// and WhatsApp's too; only the switches about who reaches this Mac stay with the person (a lost key cannot lock him out).
+    public static let standInClosedPrefixes = ["remote.", "deckControl.", "security."]
     public static func isProtectedSetting(_ key: String, for caller: BackendDeckCoreSecurityCaller?) -> Bool {
+        if caller?.standsInForHoot == true { return standInClosedPrefixes.contains { key.hasPrefix($0) } }
         guard isHoot(caller) else { return isProtectedSetting(key) }
         // The one list (HootOwnSettings: named keys first, its prefixes and name rule as a second net).
         return HootOwnSettings.isOwn(key)

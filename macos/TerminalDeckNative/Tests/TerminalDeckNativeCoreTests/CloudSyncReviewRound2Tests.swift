@@ -12,6 +12,8 @@ extension CloudSyncTests {
     await server.withoutZeroHeadGuard()
     let early = try op(entity: "reader-early"), base = try op(entity: "shared", text: "base")
     let (reader, readerStore, readerAdapter) = try await engine(root: scratch(), server: server)
+    // The reader's own early record is in its local store already; it is never applied back (26 Nov, cause D).
+    await readerAdapter.holdLocally([early])
     _ = try await reader.enqueue([early])
     _ = try await reader.flush()
     XCTAssertEqual(try readerStore.value("brainSeq"), CloudSequence(1))
@@ -27,8 +29,11 @@ extension CloudSyncTests {
     let order = await readerAdapter.appliedOrder()
     let baseIndex = try XCTUnwrap(order.firstIndex(of: base.opId)), childIndex = try XCTUnwrap(order.firstIndex(of: child.opId))
     XCTAssertLessThan(baseIndex, childIndex)
-    XCTAssertEqual(Set(order), [early.opId, base.opId, child.opId])
-    XCTAssertEqual(order.count, 3)
+    // Incoming arrivals are the publisher's two records; the reader's own record was there before and stays.
+    XCTAssertEqual(Set(order), [base.opId, child.opId])
+    XCTAssertEqual(order.count, 2)
+    let held = await readerAdapter.count()
+    XCTAssertEqual(held, 3)
     XCTAssertEqual(try readerStore.value("inventoryVerified"), true)
     XCTAssertEqual(try CloudSyncPack.heads(readerStore.operations().filter { $0.entityId == "shared" }).map(\.opId), [child.opId])
   }

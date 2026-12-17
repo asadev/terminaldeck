@@ -45,6 +45,8 @@ public struct DeckMemoryFlowRecordTarget: Sendable, Equatable {
 /// last read. Claude Code and Codex append to their record, so the reader keeps a byte
 /// position at a line start; Gemini rewrites its record, so the reader keeps the last
 /// message id. No AI, no screen scraping, no timer: the caller asks when a signal arrives.
+/// 15 Dec: a file with the same identity, size and change time as at the last read is not read at all, and a
+/// session new to a file continues where any session last read it (`shared`).
 public enum DeckMemoryFlowTranscripts {
     public struct Read: Sendable, Equatable {
         public var pieces: [DeckMemoryFlowPiece]
@@ -53,6 +55,10 @@ public enum DeckMemoryFlowTranscripts {
         public var restarted: Bool
         /// CLI record completion, separate from screen status. Callers that only need diary pieces ignore it.
         public var completedAt: Date? = nil
+        /// Bytes taken from the file by this read (0 when nothing changed).
+        public var bytesRead: Int64 = 0
+        /// A record was found but could not supply messages. A turn signal may still carry them.
+        public var useTurnSignal = false
     }
     public static let chunkBytes = 4 * 1024 * 1024
     public static let maximumLineBytes = 16 * 1024 * 1024
@@ -60,13 +66,17 @@ public enum DeckMemoryFlowTranscripts {
     public static let maximumFirstReadBytes: Int64 = 64 * 1024 * 1024
     static let geminiMaximumBytes = 8 * 1024 * 1024
 
-    public static func readNew(_ target: DeckMemoryFlowRecordTarget, record: DeckMemoryFlowState.Record?) throws -> Read {
+    /// `shared`: how far this file was read by any session, used only when `record` is not this file's (a session new to it).
+    public static func readNew(_ target: DeckMemoryFlowRecordTarget, record: DeckMemoryFlowState.Record?,
+                               shared: DeckMemoryFlowState.Record? = nil) throws -> Read {
         let canonical = NativeTranscriptPaths.canonical(target.path)
         guard target.roots.contains(where: { NativeTranscriptPaths.isDescendant(canonical, of: NativeTranscriptPaths.canonical($0)) }) else {
             throw NativeRPCError(code: "access-denied", message: "That conversation record is outside the session's own account folder.")
         }
-        var start = record ?? .init(path: canonical)
-        if start.path != canonical { start = .init(path: canonical) }
+        // The session's own position in this file; else (no position at all, or one in another file) the file's shared one.
+        var start = DeckMemoryFlowState.Record(path: canonical), borrowed = false
+        if let record, record.path == canonical { start = record }
+        else if let shared, shared.path == canonical { start = shared; borrowed = true }
         if target.provider == "gemini" { return try readGemini(target, canonical: canonical, record: start) }
 
         let descriptor = Darwin.open(canonical, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
@@ -79,15 +89,20 @@ public enum DeckMemoryFlowTranscripts {
         guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             throw NativeRPCError(code: "unavailable", message: "The conversation record is not a plain file.")
         }
-        let size = Int64(info.st_size), inode = UInt64(info.st_ino)
+        let size = Int64(info.st_size), inode = UInt64(info.st_ino), modified = changeTime(info)
+        // Nothing was added since the last read: not one byte is read.
+        if start.inode == inode, start.size == size, start.modified == modified {
+            return Read(pieces: [], record: start, restarted: false)
+        }
         var next = start, restarted = false
         if (start.inode != 0 && start.inode != inode) || size < start.offset {
             next.offset = 0; next.family = nil; restarted = true
         }
         next.inode = inode
         var skipFirstLine = false
-        if next.offset == 0, size > maximumFirstReadBytes { next.offset = size - maximumFirstReadBytes; skipFirstLine = true }
-        var completedAt: Date?
+        // A record first seen (or a borrowed position far behind) is read only within the first-read window from its end.
+        if next.offset == 0 || borrowed, size - next.offset > maximumFirstReadBytes { next.offset = size - maximumFirstReadBytes; skipFirstLine = true }
+        var completedAt: Date?, bytesRead: Int64 = 0
         var pieces: [DeckMemoryFlowPiece] = [], offset = next.offset, carry = Data(), family = next.family
         while offset + Int64(carry.count) < size {
             let position = offset + Int64(carry.count)
@@ -95,6 +110,7 @@ public enum DeckMemoryFlowTranscripts {
             var buffer = Data(count: want)
             let got = buffer.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress, want, off_t(position)) }
             guard got > 0 else { break }
+            bytesRead += Int64(got)
             carry.append(buffer.subdata(in: 0..<got))
             var lineStart = 0
             while let newline = carry[lineStart...].firstIndex(of: 0x0A) {
@@ -111,7 +127,14 @@ public enum DeckMemoryFlowTranscripts {
             if carry.count > maximumLineBytes { offset += Int64(carry.count); carry = Data(); skipFirstLine = true }
         }
         next.offset = offset; next.family = family
-        return Read(pieces: pieces, record: next, restarted: restarted, completedAt: completedAt)
+        // Stamped only when everything up to `size` was taken (a whole read, or a half line still being written).
+        if offset + Int64(carry.count) >= size { next.size = size; next.modified = modified } else { next.size = nil; next.modified = nil }
+        return Read(pieces: pieces, record: next, restarted: restarted, completedAt: completedAt, bytesRead: bytesRead)
+    }
+
+    /// The file's last change in nanoseconds since 1970.
+    static func changeTime(_ info: stat) -> Int64 {
+        Int64(info.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(info.st_mtimespec.tv_nsec)
     }
 
     @discardableResult
@@ -119,7 +142,7 @@ public enum DeckMemoryFlowTranscripts {
                       into pieces: inout [DeckMemoryFlowPiece]) -> Date? {
         var found: [DeckMemoryFlowPiece] = [], completedAt: Date?
         switch target.provider {
-        case "claude": claude(line, conversation: target.conversation, into: &found)
+        case "claude": claude(line, conversation: target.conversation, notBefore: target.notBefore, into: &found)
         case "codex": completedAt = codex(line, conversation: target.conversation, lineOffset: lineOffset, family: &family, into: &found)
         default: return nil
         }
@@ -132,7 +155,7 @@ public enum DeckMemoryFlowTranscripts {
 
     // MARK: Claude Code (one JSON line per record; the app's own chat rules decide what is a message)
 
-    static func claude(_ line: Data, conversation: String, into pieces: inout [DeckMemoryFlowPiece]) {
+    static func claude(_ line: Data, conversation: String, notBefore: Double? = nil, into pieces: inout [DeckMemoryFlowPiece]) {
         guard let text = String(data: line, encoding: .utf8) else { return }
         // Tool results are large and are not something anyone said.
         if text.contains("\"tool_use_id\"") { return }
@@ -144,18 +167,26 @@ public enum DeckMemoryFlowTranscripts {
         guard text.contains("\"tool_use\""), let row = try? NativeRPCValue.parseJSON(line, maximumBytes: maximumLineBytes),
               row["type"].string == "assistant", row["isSidechain"].bool != true, row["isMeta"].bool != true else { return }
         let at = row["timestamp"].string.flatMap(BackendTaskAgentTranscripts.milliseconds).map { Date(timeIntervalSince1970: $0 / 1000) }
+        // Older than the session: `parse` drops it anyway, so its tool lines are not built (or scrubbed) at all.
+        if let floor = notBefore, let at, at.timeIntervalSince1970 * 1000 < floor { return }
         for block in row["message"]["content"].elements ?? [] where block["type"].string == "tool_use" {
             guard let id = block["id"].string, let name = block["name"].string else { continue }
             pieces.append(.init(role: .tool, text: toolLine(name: name, input: block["input"]), at: at, key: "claude:" + conversation + ":tool:" + id))
         }
     }
 
+    static let tellingKeys = ["description", "command", "file_path", "path", "notebook_path", "pattern", "query", "url", "prompt", "skill", "subject"]
+
     /// "Bash: npm test": the tool's name and the one argument that says what it did. Secrets are scrubbed.
+    /// 15 Dec: only that one argument goes through the scrubbing rule (the same rule, field by field, as scrubbing them
+    /// all), never the rest of the input (a whole file a Write carried, both sides of an Edit), which is not kept.
     static func toolLine(name: String, input: NativeRPCValue) -> String {
-        let scrubbed = BackendDeckCoreSecurityActionLog.scrubArguments(input)
-        let telling = ["description", "command", "file_path", "path", "notebook_path", "pattern", "query", "url", "prompt", "skill", "subject"]
         var detail = ""
-        for key in telling {
+        let fields = input.fields ?? []
+        for key in tellingKeys {
+            // The same field the whole-input scrub would have answered for this key (a repeated key: its last one).
+            guard let field = fields.last(where: { $0.key == key }) else { continue }
+            let scrubbed = BackendDeckCoreSecurityActionLog.scrubArguments(.object([field]))
             if let value = scrubbed[key].string?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty { detail = value; break }
         }
         detail = detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
@@ -216,20 +247,34 @@ public enum DeckMemoryFlowTranscripts {
         guard values.isRegularFile == true, values.isSymbolicLink != true else {
             throw NativeRPCError(code: "unavailable", message: "The conversation record is not a plain file.")
         }
-        let size = values.fileSize ?? 0
         let handle = try FileHandle(forReadingFrom: file); defer { try? handle.close() }
-        let start = max(0, size - geminiMaximumBytes)
+        // The same file, size and change time as at the last read: nothing was rewritten, nothing is read.
+        var info = stat()
+        let stamped = fstat(handle.fileDescriptor, &info) == 0
+        let inode: UInt64 = stamped ? UInt64(info.st_ino) : 0
+        let modified: Int64? = stamped ? changeTime(info) : nil, length: Int64? = stamped ? Int64(info.st_size) : nil
+        if stamped, record.inode == inode, record.size == length, record.modified == modified {
+            return Read(pieces: [], record: record, restarted: false)
+        }
+        let size = length ?? Int64(values.fileSize ?? 0)
+        let wholeJSON = canonical.hasSuffix(".json")
+        // A whole JSON document cannot be parsed from a tail. Leave the last good message id intact.
+        if wholeJSON, size > Int64(geminiMaximumBytes) {
+            return Read(pieces: [], record: record, restarted: false, useTurnSignal: true)
+        }
+        let start = max(0, size - Int64(geminiMaximumBytes))
         try handle.seek(toOffset: UInt64(start))
         var data = try handle.read(upToCount: geminiMaximumBytes) ?? Data()
+        let bytesRead = Int64(data.count)
         var order: [String] = [], messages: [String: NativeRPCValue] = [:]
         func take(_ message: NativeRPCValue) {
             guard let id = message["id"].string, message["type"].string != nil else { return }
             if messages[id] == nil { order.append(id) }
             messages[id] = message
         }
-        if canonical.hasSuffix(".json") {
-            guard start == 0, let whole = try? NativeRPCValue.parseJSON(data, maximumBytes: geminiMaximumBytes) else {
-                return Read(pieces: [], record: record, restarted: false)
+        if wholeJSON {
+            guard let whole = try? NativeRPCValue.parseJSON(data, maximumBytes: geminiMaximumBytes) else {
+                return Read(pieces: [], record: record, restarted: false, bytesRead: bytesRead, useTurnSignal: true)
             }
             for message in whole["messages"].elements ?? [] { take(message) }
         } else {
@@ -265,7 +310,8 @@ public enum DeckMemoryFlowTranscripts {
             pieces.append(.init(role: role, text: text, at: at.map { Date(timeIntervalSince1970: $0 / 1000) }, key: "gemini:" + target.conversation + ":" + id))
         }
         if let last = order.last { next.lastMessageID = last }
-        return Read(pieces: pieces, record: next, restarted: false, completedAt: completedAt)
+        if stamped { next.inode = inode; next.size = length; next.modified = modified }
+        return Read(pieces: pieces, record: next, restarted: false, completedAt: completedAt, bytesRead: bytesRead)
     }
 
     // MARK: When there is no record to read: what the turn-end signal itself carried

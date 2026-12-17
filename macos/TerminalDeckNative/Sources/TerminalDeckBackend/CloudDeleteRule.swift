@@ -1,4 +1,5 @@
 import Foundation
+import TerminalDeckNativeCore
 
 public enum CloudDeleteScope: String, Codable, Sendable, CaseIterable {
     case everywhere, cloud
@@ -99,12 +100,14 @@ struct CloudDeleteState {
         case files(BackendCloudBrainFilesDatabase)
     }
     private let database: Database
+    private let arrivalScope: String
     private var prefix: String {
         if case .memory = database { return "cloud." }
         return ""
     }
 
-    init(memory: DeckMemoryDatabase) throws {
+    init(memory: DeckMemoryDatabase, arrivalScope: String = "") throws {
+        self.arrivalScope = arrivalScope
         database = .memory(memory)
         // Without the attachment, SQLite must not create these local Cloud tables in memory.db by accident.
         guard try memory.rows("PRAGMA database_list").contains(where: { $0.text(1) == "cloud" }) else {
@@ -112,7 +115,8 @@ struct CloudDeleteState {
         }
         try createTables()
     }
-    init(files: BackendCloudBrainFilesDatabase) throws {
+    init(files: BackendCloudBrainFilesDatabase, arrivalScope: String = "") throws {
+        self.arrivalScope = arrivalScope
         database = .files(files)
         try createTables()
     }
@@ -160,6 +164,179 @@ struct CloudDeleteState {
             guard let mark = CloudLocalMark(rawValue: row.text(1)) else { throw CloudDeleteRuleError.invalidState }
             return .init(place: row.text(0), mark: mark, at: row.int(2))
         }
+    }
+    // Arrival transactions share this exact owner connection, including memory's attached schema.
+    struct ArrivalAction: Codable, Equatable, Sendable {
+      let pending: BackendArrivalW8Delete.PendingPublication
+      let expected: [ArrivalEntry]
+      let applied: Bool
+      let receipt: ArrivalIndexPublished?
+      let actor: CloudDeleteActor?
+      init(pending: BackendArrivalW8Delete.PendingPublication, expected: [ArrivalEntry], applied: Bool,
+        receipt: ArrivalIndexPublished?, actor: CloudDeleteActor? = nil) {
+        self.pending = pending; self.expected = expected; self.applied = applied; self.receipt = receipt; self.actor = actor
+      }
+    }
+    private func arrivalSchema() throws {
+      try exec("""
+      CREATE TABLE IF NOT EXISTS \(prefix)arrival_keeper_actions(
+        action TEXT PRIMARY KEY, body BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS \(prefix)arrival_keeper_originals(
+        identity TEXT PRIMARY KEY, body BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS \(prefix)arrival_keeper_received(
+        identity TEXT PRIMARY KEY,body BLOB NOT NULL,generation TEXT NOT NULL,committed_at INTEGER NOT NULL);
+      """)
+    }
+    private var arrivalPrefix: String { arrivalScope + "\n" }
+    func arrivalOriginals() throws -> [ArrivalEntry] {
+      try arrivalSchema()
+      return try rows("SELECT body FROM \(prefix)arrival_keeper_originals WHERE substr(identity,1,length(?))=? ORDER BY identity", [.text(arrivalPrefix), .text(arrivalPrefix)]).map {
+        let entry = try JSONDecoder().decode(ArrivalEntry.self, from: $0.data(0) ?? Data())
+        try entry.validate()
+        return entry
+      }
+    }
+    func arrivalOriginal(kind: String, projectId: String?, recordId: String, versionId: String) throws -> ArrivalEntry? {
+      try arrivalSchema()
+      let key = arrivalPrefix + BackendArrivalW8Delete.identity(kind: kind, projectId: projectId, recordId: recordId) + "\n" + versionId
+      guard let bytes = try rows("SELECT body FROM \(prefix)arrival_keeper_originals WHERE identity=?", [.text(key)]).first?.data(0) else { return nil }
+      let entry = try JSONDecoder().decode(ArrivalEntry.self, from: bytes)
+      try entry.validate()
+      guard entry.kind == kind, entry.projectId == projectId, entry.recordId == recordId, entry.versionId == versionId else { throw CloudDeleteRuleError.invalidState }
+      return entry
+    }
+    func arrivalRemember(_ entry: ArrivalEntry) throws {
+      try arrivalSchema()
+      try entry.validate()
+      guard entry.kind == BackendArrivalHistory.kind ? entry.storageClass == .secrets : entry.storageClass == .brain,
+        ["memory", "tasks", "seats", "agents", "projects", "app-history"].contains(entry.kind) else {
+        throw CloudDeleteRuleError.invalidState
+      }
+      if entry.kind == BackendArrivalHistory.kind {
+        guard try BackendArrivalHistory.record(entry).category == .taskRun else { throw CloudDeleteRuleError.invalidState }
+      }
+      let identity = arrivalPrefix + BackendArrivalW8Delete.identity(entry) + "\n" + entry.versionId
+      let body = try JSONEncoder().encode(entry)
+      if let old = try rows("SELECT body FROM \(prefix)arrival_keeper_originals WHERE identity=?", [.text(identity)]).first {
+        guard try JSONDecoder().decode(ArrivalEntry.self, from: old.data(0) ?? Data()) == entry else { throw CloudDeleteRuleError.invalidState }
+        return
+      }
+      try run("INSERT INTO \(prefix)arrival_keeper_originals(identity,body) VALUES (?,?)", [.text(identity), .blob(body)])
+    }
+    func arrivalReceived(_ entry: ArrivalEntry, generation: ArrivalCounter, committedAt: Int64) throws {
+      try arrivalSchema()
+      _ = try BackendArrivalW8Delete.retentionEnd(committedAt)
+      guard entry.removed != nil, generation.value > 0,
+        entry.kind == BackendArrivalHistory.kind ? entry.storageClass == .secrets : entry.storageClass == .brain,
+        ["memory", "tasks", "seats", "agents", "projects", "app-history"].contains(entry.kind) else { throw CloudDeleteRuleError.invalidState }
+      try exec("CREATE TABLE IF NOT EXISTS \(prefix)arrival_keeper_received(identity TEXT PRIMARY KEY,body BLOB NOT NULL,generation TEXT NOT NULL,committed_at INTEGER NOT NULL)")
+      let identity = arrivalPrefix + BackendArrivalW8Delete.identity(entry) + "\n" + entry.versionId
+      let body = try JSONEncoder().encode(entry)
+      if let old = try rows("SELECT body,generation,committed_at FROM \(prefix)arrival_keeper_received WHERE identity=?", [.text(identity)]).first {
+        guard try JSONDecoder().decode(ArrivalEntry.self, from: old.data(0) ?? Data()) == entry,
+          old.text(1) == String(generation.value), old.int(2) == committedAt else { throw CloudDeleteRuleError.invalidState }
+        return
+      }
+      try run("INSERT INTO \(prefix)arrival_keeper_received(identity,body,generation,committed_at) VALUES (?,?,?,?)",
+        [.text(identity), .blob(body), .text(String(generation.value)), .int(committedAt)])
+    }
+    func arrivalActions() throws -> [ArrivalAction] {
+      try arrivalSchema()
+      return try rows("SELECT body FROM \(prefix)arrival_keeper_actions WHERE substr(action,1,length(?))=? ORDER BY action", [.text(arrivalPrefix), .text(arrivalPrefix)]).map {
+        let action = try JSONDecoder().decode(ArrivalAction.self, from: $0.data(0) ?? Data())
+        try action.pending.validate()
+        return action
+      }
+    }
+    /// Persist the exact recoverable action before retention starts. Applied is written only after
+    /// keeper bytes/references and the actual removal have both been durably read back.
+    func arrivalPrepare(_ pending: BackendArrivalW8Delete.PendingPublication, expected: [ArrivalEntry], actor: CloudDeleteActor? = nil) throws {
+      try pending.validate()
+      guard !expected.isEmpty, expected.allSatisfy({ $0.removed == nil && $0.storageClass == .brain
+        && ["memory", "tasks", "seats", "agents", "projects", "app-history"].contains($0.kind) }),
+        pending.entries.count == expected.count,
+        Set(pending.entries.map(BackendArrivalW8Delete.identity)) == Set(expected.map(BackendArrivalW8Delete.identity)) else {
+        throw CloudDeleteRuleError.invalidState
+      }
+      let authority = try BackendArrivalW8Delete.intent(pending.entries[0])
+      guard try BackendArrivalB9KeeperTransactions.pending(entries: expected, intent: authority) == pending else {
+        throw BackendArrivalW8Delete.Failure.changed
+      }
+      for old in try arrivalActions() where old.pending.intent.group == pending.intent.group {
+        if old.pending == pending {
+          guard old.expected == expected || (old.applied && old.receipt != nil && old.expected.isEmpty) else { throw BackendArrivalW8Delete.Failure.changed }
+          return
+        }
+        guard Set(old.expected.map(BackendArrivalW8Delete.identity)).isDisjoint(with: Set(expected.map(BackendArrivalW8Delete.identity))) else {
+          throw BackendArrivalW8Delete.Failure.changed
+        }
+      }
+      try arrivalSave(.init(pending: pending, expected: expected, applied: false, receipt: nil, actor: actor))
+    }
+    func arrivalApplied(_ pending: BackendArrivalW8Delete.PendingPublication) throws {
+      guard let action = try arrivalActions().first(where: { $0.pending == pending }) else { throw BackendArrivalW8Delete.Failure.changed }
+      try arrivalSave(.init(pending: action.pending, expected: action.expected, applied: true, receipt: action.receipt, actor: action.actor))
+    }
+    func arrivalRecordPublication(_ pending: BackendArrivalW8Delete.PendingPublication, receipt: ArrivalIndexPublished) throws {
+      _ = try BackendArrivalB9KeeperTransactions.acceptedAt(pending, receipt: receipt)
+      guard let action = try arrivalActions().first(where: { $0.pending == pending }), action.applied,
+        action.pending.publicationReceipt == nil || action.pending.publicationReceipt == receipt else { throw BackendArrivalW8Delete.Failure.changed }
+      let recorded = BackendArrivalW8Delete.PendingPublication(entries: action.pending.entries, intent: action.pending.intent, publicationReceipt: receipt)
+      try arrivalSave(.init(pending: recorded, expected: action.expected, applied: true, receipt: action.receipt, actor: action.actor))
+    }
+    func arrivalPublished(_ pending: BackendArrivalW8Delete.PendingPublication, receipt: ArrivalIndexPublished) throws -> Int64 {
+      let accepted = try BackendArrivalB9KeeperTransactions.acceptedAt(pending, receipt: receipt)
+      let actions = try arrivalActions()
+      guard let action = actions.first(where: { $0.pending == pending }), action.applied,
+        !actions.contains(where: { $0.pending.intent.group != pending.intent.group && $0.receipt?.requestId == receipt.requestId }),
+        action.receipt == nil || action.receipt == receipt,
+        action.pending.publicationReceipt == nil || action.pending.publicationReceipt == receipt else { throw BackendArrivalW8Delete.Failure.changed }
+      if pending.intent.scope == "everywhere" { try arrivalDiscardOriginals(action.expected) }
+      // Accepted action metadata keeps its exact tombstones/receipt, not another forever copy of
+      // raw removed memory/task material. Bytes remain in the actual 30-day keeper references.
+      try arrivalSave(.init(pending: action.pending, expected: [], applied: true, receipt: receipt, actor: action.actor))
+      return accepted
+    }
+    private func arrivalDiscardOriginals(_ entries: [ArrivalEntry]) throws {
+      for entry in entries {
+        let identity = arrivalPrefix + BackendArrivalW8Delete.identity(entry) + "\n" + entry.versionId
+        try run("DELETE FROM \(prefix)arrival_keeper_originals WHERE identity=?", [.text(identity)])
+      }
+    }
+    func arrivalReceivedApplied(_ entry: ArrivalEntry) throws {
+      guard entry.removed != nil else { throw CloudDeleteRuleError.invalidState }
+      if entry.removed?.scope == "everywhere" {
+        for parent in entry.parents {
+          let identity = arrivalPrefix + BackendArrivalW8Delete.identity(entry) + "\n" + parent
+          try run("DELETE FROM \(prefix)arrival_keeper_originals WHERE identity=?", [.text(identity)])
+        }
+      }
+    }
+    /// nil keeps the released legacy ageing rule. An unaccepted Arrival action has no deadline.
+    func arrivalDeadline(entity: String, group: String) throws -> Int64? {
+      let actions = try arrivalActions().filter {
+        $0.pending.intent.group == group && $0.pending.entries.contains(where: { $0.recordId == entity })
+      }
+      if !actions.isEmpty {
+        guard let accepted = actions.compactMap(\.receipt).map(\.committedAt).max() else { return Int64.max }
+        return try BackendArrivalW8Delete.retentionEnd(accepted)
+      }
+      for row in try rows("SELECT body,committed_at FROM \(prefix)arrival_keeper_received WHERE substr(identity,1,length(?))=?",
+        [.text(arrivalPrefix), .text(arrivalPrefix)]) {
+        let entry = try JSONDecoder().decode(ArrivalEntry.self, from: row.data(0) ?? Data())
+        if entry.recordId == entity, entry.removed?.group == group { return try BackendArrivalW8Delete.retentionEnd(row.int(1)) }
+      }
+      return nil
+    }
+    private func arrivalSave(_ action: ArrivalAction) throws {
+      try arrivalSchema()
+      let body = try JSONEncoder().encode(action)
+      try run("INSERT INTO \(prefix)arrival_keeper_actions(action,body) VALUES (?,?) ON CONFLICT(action) DO UPDATE SET body=excluded.body",
+        [.text(arrivalPrefix + (try BackendArrivalB9KeeperTransactions.actionIdentity(action.pending))), .blob(body)])
+      guard let back = try arrivalActions().first(where: { $0.pending == action.pending }), back == action,
+        back.pending.publicationReceipt == action.pending.publicationReceipt else {
+        throw CloudDeleteRuleError.invalidState
+      }
     }
     private func exec(_ sql: String) throws {
         switch database {

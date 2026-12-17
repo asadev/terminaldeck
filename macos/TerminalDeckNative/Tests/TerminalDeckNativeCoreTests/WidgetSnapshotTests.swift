@@ -43,6 +43,41 @@ final class WidgetSnapshotTests: XCTestCase {
         try DeckWidgetStore.write(value, url: file); XCTAssertEqual(DeckWidgetStore.read(url: file), value)
         try Data("bad json".utf8).write(to: file); XCTAssertEqual(DeckWidgetStore.read(url: file), .empty)
     }
+    func testOnlyWidgetContentOrFifteenMinutesWritesTheSnapshot() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("snapshot.json")
+        let now = Date(timeIntervalSince1970: 1_000)
+        var value = DeckWidgetSnapshot(updatedAt: 1_000_000, connected: true, needsYouCount: 1,
+                                       needsYou: [.init(id: "a", name: "Before", agent: "Claude")], cpuPercent: 10)
+        var writer = DeckWidgetSnapshotWriter()
+        XCTAssertTrue(try writer.saveIfNeeded(value, now: now, url: file))
+        let first = try Data(contentsOf: file)
+        value.updatedAt = 1_100_000
+        value.cpuPercent = 20
+        XCTAssertFalse(try writer.saveIfNeeded(value, now: now + 100, url: file))
+        XCTAssertEqual(try Data(contentsOf: file), first)
+        XCTAssertEqual(writer.refreshDelay(at: now + 100), 800)
+
+        value.needsYou[0].name = "After"
+        XCTAssertTrue(try writer.saveIfNeeded(value, now: now + 100, url: file))
+        XCTAssertEqual(DeckWidgetStore.read(url: file).needsYou[0].name, "After")
+        value.updatedAt = 2_000_000
+        value.cpuPercent = 30
+        XCTAssertTrue(try writer.saveIfNeeded(value, now: now + 1000, url: file))
+        XCTAssertEqual(DeckWidgetStore.read(url: file), value)
+    }
+
+    func testLoadRefreshRedrawsEvenWhenThePreviousReloadWasDelayed() {
+        let original = DeckWidgetSnapshot(updatedAt: 10_000, connected: true, cpuPercent: 10)
+        var gate = DeckWidgetReloadGate()
+        gate.reloaded(original, now: Date(timeIntervalSince1970: 60))
+        let refreshed = DeckWidgetSnapshot(updatedAt: 911_000, connected: true, cpuPercent: 80)
+        let refreshTime = Date(timeIntervalSince1970: 911)
+        XCTAssertNil(gate.decide(refreshed, now: refreshTime))
+        XCTAssertEqual(gate.decide(refreshed, now: refreshTime, force: true), 0)
+    }
+
     func testTasksWidgetDestinationUsesMatchingDueFilter() {
         let tasks: [TaskRow] = [
             .init(id: "past", crmStatus: "To-Do", dueDate: "2025-01-01"),

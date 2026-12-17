@@ -31,6 +31,11 @@ public actor BackendCloudSecretsKnown: CloudSecretsKnownStore {
               pending.allSatisfy({ UUID(uuidString: $0.key) != nil && $0.value.count == 129 }) else { throw CloudFailure.invalidRequest }
         let bytes = try JSONEncoder().encode(File(v: 1, epoch: epoch, entries: entries, pending: pending))
         guard bytes.count <= Self.maximumBytes else { throw CloudFailure.invalidRequest }
-        try BackendAccountFiles.writeAtomic(bytes, to: file(slot))
+        try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            try requireWriter()
+            let target = try file(slot)
+            try BackendAccountFiles.writeAtomic(bytes, to: target)
+            guard try BackendAccountFiles.boundedRead(target, maximum: Self.maximumBytes) == bytes else { throw CloudFailure.checksumMismatch }
+        }
     }
 }

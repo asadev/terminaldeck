@@ -24,6 +24,35 @@ final class CloudBackupTests: XCTestCase, @unchecked Sendable {
     XCTAssertNotEqual(a.chunks[1].blob, b.chunks[1].blob)
   }
 
+  /// The five-minute code look reads only files whose stamp moved, and pure build caches never count.
+  func testCodeLookReadsOnlyMovedFilesAndLeavesBuildCachesOut() async throws {
+    let f = try CloudBackupFixture(); defer { f.clean() }
+    let source = f.source, scratch = f.base.appendingPathComponent("scratch")
+    for folder in [scratch, source.appendingPathComponent(".build-plain")] {
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    try Data("one".utf8).write(to: source.appendingPathComponent("a.txt"))
+    try Data("cache".utf8).write(to: source.appendingPathComponent(".build-plain/out.o"))
+    try await Task.sleep(for: .seconds(3)) // only settled files are kept
+    let first = try await CloudCodeBackupPackage.fingerprint(source: source, scratch: scratch, known: [:])
+    let full = try await CloudCodeBackupPackage.fingerprint(source: source, scratch: scratch)
+    XCTAssertEqual(Set(first.hashes.keys), ["a.txt"])
+    XCTAssertEqual(first.digest, full)
+    // A kept hash is trusted while the stamp is unchanged: the file is not read again.
+    let entry = try XCTUnwrap(first.hashes["a.txt"])
+    let forged = String(entry.dropLast(64)) + String(repeating: "0", count: 64)
+    let cached = try await CloudCodeBackupPackage.fingerprint(source: source, scratch: scratch, known: ["a.txt": forged])
+    XCTAssertNotEqual(cached.digest, first.digest)
+    // A build cache never counts; a moved file is read again (and not kept until it settles).
+    try Data("cache changed".utf8).write(to: source.appendingPathComponent(".build-plain/out.o"))
+    let unchanged = try await CloudCodeBackupPackage.fingerprint(source: source, scratch: scratch, known: first.hashes)
+    XCTAssertEqual(unchanged.digest, first.digest)
+    try Data("two".utf8).write(to: source.appendingPathComponent("a.txt"))
+    let moved = try await CloudCodeBackupPackage.fingerprint(source: source, scratch: scratch, known: first.hashes)
+    XCTAssertNotEqual(moved.digest, first.digest)
+    XCTAssertNil(moved.hashes["a.txt"])
+  }
+
   func testAM2SecretSeparationAndAuthExclusion() async throws {
     let f = try CloudBackupFixture(); defer { f.clean() }
     try f.write(".env", "FIXTURE_ONLY_ENV=abc")

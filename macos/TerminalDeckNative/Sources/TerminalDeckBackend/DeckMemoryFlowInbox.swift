@@ -24,7 +24,7 @@ public enum DeckMemoryFlowInbox {
         var catchUp: (@Sendable (String, Double) async -> Bool)?
         var typed: [String: [Typed]] = [:]
     }
-    private struct Typed: Sendable { var text: String; var author: DeckMemoryAuthor; var givenBy: String?; var at: Double }
+    private struct Typed: Sendable { var text: String; var author: DeckMemoryAuthor; var givenBy: String?; var at: Double; let exact: Bool }
 
     /// Read what this session said since the helper last looked and bring its notes and
     /// "where we are" topics up to date NOW, without the usual pause.
@@ -83,14 +83,14 @@ public enum DeckMemoryFlowInbox {
     /// The task engine (FORK-TASKS): a brief, or a comment passed on into a session, is typed by the
     /// APP, so `by: .app`, with `givenBy` saying whose task or words it carries: "person",
     /// "orchestrator" (Hoot), or "agent:<id>". The diary keeps it beside the row (`given_by`).
-    public static func typed(sessionID: String, text: String, by author: DeckMemoryAuthor, givenBy: String? = nil,
+    public static func typed(sessionID: String, text: String, by author: DeckMemoryAuthor, givenBy: String? = nil, exact: Bool = false,
                              at: Double = Date().timeIntervalSince1970 * 1000) {
         let wanted = squeeze(text)
         guard !sessionID.isEmpty, !wanted.isEmpty else { return }
         let giver = givenBy.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : String($0.prefix(120)) }
         box.lock.withLock {
             var list = (box.typed[sessionID] ?? []).filter { at - $0.at < typedLifetime }
-            list.append(.init(text: wanted, author: author, givenBy: giver, at: at))
+            list.append(.init(text: wanted, author: author, givenBy: giver, at: at, exact: exact))
             if list.count > maximumTyped { list.removeFirst(list.count - maximumTyped) }
             box.typed[sessionID] = list
         }
@@ -106,7 +106,7 @@ public enum DeckMemoryFlowInbox {
         let said = squeeze(text)
         guard !said.isEmpty else { return nil }
         return box.lock.withLock {
-            guard var list = box.typed[sessionID], let index = list.firstIndex(where: { matches($0.text, said) }) else { return nil }
+            guard var list = box.typed[sessionID], let index = list.firstIndex(where: { $0.exact ? $0.text == said : matches($0.text, said) }) else { return nil }
             let found = list.remove(at: index)
             box.typed[sessionID] = list.isEmpty ? nil : list
             return (found.author, found.givenBy)

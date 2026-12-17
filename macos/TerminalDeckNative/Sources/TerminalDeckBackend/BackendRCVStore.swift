@@ -123,12 +123,23 @@ public actor BackendRCVStore {
     @discardableResult
     public func update<T: Sendable>(_ change: @Sendable (inout BackendRCVState) throws -> T) async throws -> T {
         try requireStarted()
+        let expected = state
         var next = state
         let result = try change(&next)
         Self.bound(&next, now: Date().timeIntervalSince1970 * 1000)
         let sourcesMoved = next.sources != state.sources || next.secrets != state.secrets || next.receiverKey != state.receiverKey
-        state = next
-        try await save()
+        // Arrival must not join a coalesced task inherited from a different caller's fence.
+        if BackendArrivalW3Keys.mutationAuthority != nil || BackendArrivalW3Keys.keeperLease != nil {
+            if let saving { try await saving.value }
+            try BackendArrivalW3Keys.withCurrentOwnerMutation {
+                guard state == expected else { throw CloudFailure.versionChanged }
+                try write(next)
+                state = next; persisted = next
+            }
+        } else {
+            state = next
+            try await save()
+        }
         if sourcesMoved, let follower = sourcesFollower { await follower() }
         return result
     }

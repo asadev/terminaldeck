@@ -19,7 +19,7 @@ extension NativeCompositionProduction {
                 // Only the owner's own Hoot/local callers. Worker sessions and outside keys cannot start
                 // remote work or change where it goes.
                 let resolved = try await authority.resolve(native)
-                guard resolved.caller.kind == .local, !native.cancellation.isCancelled else {
+                guard resolved.caller.reachesLikeHoot, !native.cancellation.isCancelled else {
                     throw NativeRPCError(code: "not-granted", message: "Remote workers belong to the owner and Hoot, not to worker sessions or outside keys.")
                 }
             }

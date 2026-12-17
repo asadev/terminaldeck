@@ -232,3 +232,76 @@ public actor BackendAppsStore {
         return value
     }
 }
+
+extension BackendAppsStore {
+  /// The actual deployment rows, never BackendAppsDeployHistory.ordered's display window.
+  /// Two saved reads pin the complete active set; an offline/failed server remains unavailable.
+  public func arrivalB8DeploymentRows(_ serverID: String) async throws -> [NativeRPCValue] {
+    let rootReceipt = try await arrivalB8RootReceipt(serverID)
+    let first = try await list(serverID)
+    var result: [NativeRPCValue] = []
+    for app in first {
+      guard let appID = app["id"].string else { throw BackendArrivalB8Failure.incompleteInventory }
+      let rows: [NativeRPCValue]
+      if app["deployments"] == .missing { rows = [] }
+      else if let saved = app["deployments"].elements { rows = saved }
+      else { throw BackendArrivalB8Failure.incompleteInventory }
+      guard rows.allSatisfy({ $0["id"].string?.isEmpty == false }),
+        Set(rows.compactMap { $0["id"].string }).count == rows.count else { throw BackendArrivalB8Failure.incompleteInventory }
+      for row in rows {
+        result.append(.object([.init("serverId", .string(serverID)), .init("appId", .string(appID)), .init("row", row)]))
+      }
+    }
+    guard try await list(serverID) == first,
+      try await arrivalB8RootReceipt(serverID) == rootReceipt else { throw BackendArrivalB8Failure.changed }
+    return result
+  }
+  public func arrivalB8History(_ serverID: String) async throws -> [ArrivalEntry] {
+    var entries: [ArrivalEntry] = []
+    for wrapped in try await arrivalB8DeploymentRows(serverID) {
+      let row = wrapped["row"]
+      guard !row["_arrivalB8"].isNullish else {
+        // Existing remote rows have no v2 original receipt. They cannot be admitted by an unfenced remote save.
+        throw BackendArrivalB8Failure.ownerUnavailable
+      }
+      let receipt = try JSONDecoder().decode(ArrivalEntry.self, from: row["_arrivalB8"].encodedJSON())
+      let record = try BackendArrivalHistory.record(receipt)
+      guard record.category == .deployRun, record.value.raw["serverId"].string == serverID,
+        record.value.raw["appId"] == wrapped["appId"],
+        ArrivalBrowserHistoryRecords.inert(record.value.raw["row"]) == row.removing("_arrivalB8").removing("_arrivalImported") else {
+        throw BackendArrivalB8Failure.changed
+      }
+      entries.append(receipt)
+    }
+    return entries
+  }
+  /// This owner has an asynchronous SSH final writer (writeFile). Neither W5 nor W6 can fence its
+  /// remote rename with a synchronous lifetime lock. Refuse until the actual runtime provides that capability.
+  public func arrivalB8MergeHistory(_ restoration: BackendArrivalHistory.Restoration,
+    authority: BackendArrivalW5Browser.Authority) async throws -> ArrivalPlacementReceipt {
+    try await authority.check()
+    guard restoration.record.category == .deployRun, !restoration.running, !restoration.enqueue else { throw ArrivalFailure.invalidWire }
+    throw BackendArrivalB8Failure.ownerUnavailable
+  }
+  public func arrivalB8VerifyHistory(_ restoration: BackendArrivalHistory.Restoration) async throws -> Bool {
+    guard let server = restoration.record.value.raw["serverId"].string else { throw ArrivalFailure.invalidWire }
+    return try await arrivalB8History(server).contains(restoration.entry)
+  }
+}
+
+extension BackendAppsStore {
+  private func arrivalB8RootReceipt(_ serverID: String) async throws -> String {
+    try checkPath(stateRoot + "/state.json")
+    let path = BackendAppsRuntime.quote(stateRoot)
+    // A missing/unactivated or unreadable remote root is not an empty inventory. This is a cut
+    // observation only, never a record identity/revision and never a remote repair/install command.
+    let script = Self.parentChecks(stateRoot + "/state.json", root: stateRoot)
+      + "; test -d " + path + " && test -r " + path + " && test -x " + path
+      + " || exit 45; stat -c '%d:%i:%Y' -- " + path
+    let answer = try await runtime.run(serverID, script, maximumBytes: 1024)
+    guard answer.code == 0, !answer.truncated, !answer.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw BackendArrivalB8Failure.ownerUnavailable
+    }
+    return answer.stdout
+  }
+}

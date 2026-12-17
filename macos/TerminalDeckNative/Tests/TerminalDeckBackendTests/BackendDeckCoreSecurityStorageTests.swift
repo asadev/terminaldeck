@@ -56,14 +56,43 @@ final class BackendDeckCoreSecurityStorageTests: XCTestCase {
     }
     func testStrictLevelsNamesAskingAndFolderLimits() async throws {
         let keys = BackendDeckCoreSecurityAccessKeys(directory: try temporary())
-        let made = try await make(keys, name: "Chat\nGPT", extra: .object([.init("askFirst", .string("no")), .init("folders", .array([.string("/work/a"), .string("/work/a"), .string("relative")]))]))
-        XCTAssertEqual(made["view"]["name"], .string("Chat GPT")); XCTAssertEqual(made["view"]["askFirst"], .bool(true))
+        let made = try await make(keys, name: "Lark\nConnector", extra: .object([.init("askFirst", .string("no")), .init("folders", .array([.string("/work/a"), .string("/work/a"), .string("relative")]))]))
+        XCTAssertEqual(made["view"]["name"], .string("Lark Connector")); XCTAssertEqual(made["view"]["askFirst"], .bool(true))
         XCTAssertEqual(made["view"]["folders"], .array([.string("/work/a")]))
         do { _ = try await make(keys, level: "admin"); XCTFail("An unknown level must refuse") } catch {}
         do { _ = try await make(keys, name: String(repeating: "x", count: 61)); XCTFail("A long name must refuse") } catch {}
         XCTAssertEqual(BackendDeckCoreSecurityAccessKeys.tiersFor("look"), [.read])
         XCTAssertEqual(BackendDeckCoreSecurityAccessKeys.tiersFor("work"), [.read, .act])
         XCTAssertEqual(BackendDeckCoreSecurityAccessKeys.tiersFor("full"), [.read, .act, .alter])
+    }
+    func testNewKeysAreCompactLegacyFilesStayExpandedAndKeepSavedAsking() async throws {
+        let dir = try temporary(), keys = BackendDeckCoreSecurityAccessKeys(directory: dir)
+        let made = try await make(keys)
+        let id = try XCTUnwrap(made["view"]["id"].string)
+        XCTAssertEqual(made["view"]["compact"], .bool(true))
+        let current = await keys.caller(id: id, nameAtArrival: "Old name")
+        XCTAssertTrue(current.compactList)
+        XCTAssertFalse(current.standsInForHoot)
+        let file = dir.appendingPathComponent("access-keys.json")
+        let raw = try NativeRPCValue.parseJSON(Data(contentsOf: file))
+        let old = raw.setting("keys", .array((raw["keys"].elements ?? []).map { $0.removing("compact").setting("askFirst", .bool(true)) }))
+        try old.encodedJSON().write(to: file)
+        let reopened = BackendDeckCoreSecurityAccessKeys(directory: dir)
+        let legacy = await reopened.caller(id: id, nameAtArrival: "Old name")
+        XCTAssertFalse(legacy.compactList)
+        XCTAssertEqual(legacy.askFirst, true)
+        _ = try await reopened.setAskFirst(id: id, askFirst: .bool(true))
+        _ = try await reopened.setCompact(id: id, on: .bool(true))
+        let again = BackendDeckCoreSecurityAccessKeys(directory: dir)
+        let changed = await again.caller(id: id, nameAtArrival: "Old name")
+        XCTAssertTrue(changed.compactList)
+        XCTAssertEqual(changed.askFirst, true)
+        _ = try await again.setLevel(id: id, level: .string("work"))
+        let downgraded = await again.caller(id: id, nameAtArrival: "Old name")
+        XCTAssertFalse(downgraded.standsInForHoot)
+        _ = try await again.revoke(id: id)
+        let revoked = await again.caller(id: id, nameAtArrival: "Old name")
+        XCTAssertTrue(revoked.tiers.isEmpty)
     }
     func testUnreadableStoreFailsClosedAndPreservesCopy() async throws {
         let dir = try temporary(); let file = dir.appendingPathComponent("access-keys.json")

@@ -174,10 +174,11 @@ public actor BackendCloudArtifacts {
     /// - `stateRoot`: `<cloud>/<subject>/artifacts` (the owner's state is `<stateRoot>/owner`).
     public init(deviceId: String, store: URL, stateRoot: URL, everyMacUnderstands: @escaping @Sendable () async -> Bool,
                 freeDisk: (@Sendable () -> Int64?)? = nil,
-                now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) throws {
+                now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+                arrivalLocks: BackendArrivalB1FileAuthority.Locks = .init()) throws {
         let ownerState = stateRoot.appendingPathComponent("owner", isDirectory: true)
         owner = try BackendCloudFolder(deviceId: deviceId, folder: store, stateRoot: ownerState, kind: .artifacts,
-                                       everyMacUnderstands: everyMacUnderstands, freeDisk: freeDisk, now: now)
+                                       everyMacUnderstands: everyMacUnderstands, freeDisk: freeDisk, now: now, arrivalLocks: arrivalLocks)
         self.store = store.standardizedFileURL
         self.stateRoot = stateRoot.standardizedFileURL
         self.deviceId = deviceId.lowercased()
@@ -200,12 +201,32 @@ public actor BackendCloudArtifacts {
 
     /// The store, made once when artifacts start on this Mac (never again by itself: a store that is gone later is said
     /// on the Cloud page and "Make it again" makes it again, as the Cloud folder does).
-    public func prepareStore() throws {
-        let ledger = stateRoot.appendingPathComponent("store-made")
-        guard !FileManager.default.fileExists(atPath: ledger.path) else { return }
-        try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try FileManager.default.createDirectory(at: stateRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try Data("1".utf8).write(to: ledger, options: .atomic)
+    public func prepareStore() async throws {
+        let ledger = stateRoot.appendingPathComponent("store-made"), stateRoot = self.stateRoot, store = self.store
+        try await owner.withOrdinaryStoreMutation(at: store) { _ in
+            if FileManager.default.fileExists(atPath: ledger.path) { return }
+            _ = try BackendCloudOrdinaryFileDisk.Directory(store, create: true)
+            _ = try BackendCloudOrdinaryFileDisk.Directory(stateRoot, create: true)
+            try BackendCloudOrdinaryFileDisk.write(root: stateRoot, relative: "store-made", bytes: Data("1".utf8), expecting: nil, modified: nil)
+        }
+    }
+
+    /// The feed ledger belongs to this actor, but its final write uses the store owner's gate.
+    private func recordFeed(_ binding: BackendCloudOrdinaryFileBinding, path: String,
+        stamp: CloudFolderDisk.Stamp, state: String, name: String) throws {
+        try owner.arrivalExclusion.withExclusive {
+            try owner.arrivalLocks.withWriter(at: store.appendingPathComponent(path)) {
+                try binding.withCommit {
+                    if binding.files != nil {
+                        let id = try binding.source(for: store.appendingPathComponent(path))
+                        guard let registered = binding.sources[id] else { throw ArrivalFailure.unavailable }
+                        try registered.check()
+                    }
+                    try database().run("INSERT OR REPLACE INTO artifacts_fed(path,bytes,modified,state,name) VALUES (?,?,?,?,?)",
+                        [.text(path), .int(stamp.bytes), .int(stamp.modified), .text(state), .text(name)])
+                }
+            }
+        }
     }
 
     // MARK: Feeding the store from the Artifacts page's list
@@ -215,7 +236,9 @@ public actor BackendCloudArtifacts {
     /// a file outside its project folder, through a link, or still being written. Returns how many it copied.
     @discardableResult
     public func feed(_ entries: [CloudArtifactEntry]) async throws -> Int {
+        let binding = await owner.ordinaryBindingSnapshot()
         guard try await owner.hasReadCloud() else { return 0 }
+        try binding.withCommit {}
         let db = try database()
         var copied = 0
         for entry in entries {
@@ -226,17 +249,22 @@ public actor BackendCloudArtifacts {
             guard root.path.hasPrefix("/"), let stamp = CloudFolderDisk.stamp(root, entry.relPath) else { continue }
             let held = try db.first("SELECT bytes,modified,state FROM artifacts_fed WHERE path=?", [.text(path)])
             // Unchanged since it was last looked at (copied, removed by him, or kept here): nothing to do.
-            if let held, held.int(0) == stamp.bytes, held.int(1) == stamp.modified { continue }
+            if let held, held.int(0) == stamp.bytes, held.int(1) == stamp.modified {
+                if held.text(2) == "fed" {
+                    do { try await writeAbout(path, entry) }
+                    catch { _ = CloudSyncDiagnostics.shared.report("artifacts", error) }
+                }
+                continue
+            }
             func mark(_ state: String) throws {
-                try db.run("INSERT OR REPLACE INTO artifacts_fed(path,bytes,modified,state,name) VALUES (?,?,?,?,?)",
-                           [.text(path), .int(stamp.bytes), .int(stamp.modified), .text(state), .text(entry.name)])
+                try recordFeed(binding, path: path, stamp: stamp, state: state, name: entry.name)
             }
             switch owner.profile.refusal(path) {
             case nil: break
             case .secret?: try mark("secret"); continue
             default: continue
             }
-            if stamp.bytes > CloudArtifactsFormat.maximumFileBytes { try mark("large"); continue }
+            if binding.files == nil, stamp.bytes > CloudArtifactsFormat.maximumFileBytes { try mark("large"); continue }
             guard case .file(let bytes) = CloudFolderDisk.read(root, entry.relPath), CloudFolderDisk.stamp(root, entry.relPath) == stamp,
                   Int64(bytes.count) == stamp.bytes else { continue }
             if CloudArtifactsFormat.holdsSecret(entry.relPath, bytes) { try mark("secret"); continue }
@@ -247,15 +275,24 @@ public actor BackendCloudArtifacts {
             case .absent: expecting = nil
             case .file(let there):
                 let thereHash = BackendCloudBrainMemoryHash.bytes(there)
-                if thereHash == hash { try mark("fed"); continue }
+                if thereHash == hash {
+                    try await writeAbout(path, entry)
+                    try mark("fed"); continue
+                }
                 // A copy from another device is in the store and this Mac never copied its own: only a NEWER file of his
                 // replaces it (two Macs that both have the project must never send an older file over a newer one).
                 if held == nil, let at = CloudFolderDisk.stamp(store, path)?.modified, at >= stamp.modified { try mark("fed"); continue }
                 expecting = thereHash
             }
-            do { try await owner.storeWrite(path, bytes: bytes, modified: stamp.modified, expecting: expecting) } catch { continue }
-            try? await writeAbout(path, entry)
-            try mark("fed")
+            do {
+                try await owner.storeWrite(path, bytes: bytes, modified: stamp.modified, expecting: expecting)
+                try await writeAbout(path, entry)
+                try mark("fed")
+            } catch {
+                // A failed about/metadata write is still an incomplete feed and is retried.
+                _ = CloudSyncDiagnostics.shared.report("artifacts", error)
+                continue
+            }
             copied += 1
         }
         return copied
@@ -282,6 +319,7 @@ public actor BackendCloudArtifacts {
     /// Every artifact in the store (made here or on another device), newest change first.
     public func items() throws -> [CloudArtifactItem] {
         let walk = CloudFolderWalk.run(store)
+        guard walk.present, walk.reliable else { throw ArrivalFailure.unavailable }
         var made: [CloudArtifactItem] = []
         for (path, entry) in walk.files where !CloudArtifactsFormat.isAbout(path) {
             guard let slash = path.firstIndex(of: "/") else { continue }
@@ -354,6 +392,7 @@ public enum BackendCloudArtifactsWords {
 
 extension BackendCloudArtifacts: CloudDeleteOwning {
     public func deleteItems(_ items: [CloudDeleteItem], scope: CloudDeleteScope, by actor: CloudDeleteActor) async throws -> CloudBinGroup {
+        let binding = await owner.ordinaryBindingSnapshot()
         var all = items
         for item in items {
             guard !CloudArtifactsFormat.isAbout(item.id), owner.profile.refusal(item.id) == nil else { throw CloudFailure.invalidRequest }
@@ -366,7 +405,13 @@ extension BackendCloudArtifacts: CloudDeleteOwning {
         // Only what was really removed (one item that failed never stops the rest; review 15 Nov).
         let removed = Set(group.items.map(\.id))
         let done = items.filter { removed.contains($0.id) }
-        for item in done { try database().run("UPDATE artifacts_fed SET state='removed' WHERE path=?", [.text(item.id)]) }
+        try owner.arrivalExclusion.withExclusive {
+            try owner.arrivalLocks.withWriter(at: store) {
+                try binding.withCommit {
+                    for item in done { try database().run("UPDATE artifacts_fed SET state='removed' WHERE path=?", [.text(item.id)]) }
+                }
+            }
+        }
         return .init(id: group.id, by: group.by, macName: group.macName, session: group.session, agent: group.agent, at: group.at, items: done)
     }
     public func bringBack(_ items: [CloudDeleteItem], to: CloudBringBackDestination) async throws -> [CloudDeleteItem] {

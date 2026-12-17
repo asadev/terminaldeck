@@ -134,12 +134,20 @@ final class AppModel {
     private(set) var pageSubtitle: String?
     private(set) var pageFailure: EngineFailure?
     /// nil until the page's first `sidebar` message — the sidebar stays empty, never fake.
-    private(set) var sidebar: SidebarState?
+    private var sidebarValue: SidebarState?
+    private(set) var sidebar: SidebarState? {
+        get { sidebarValue }
+        set { if NativeStateChanges.differs(sidebarValue, newValue, "app.sidebar") { sidebarValue = newValue } }
+    }
     /// The rail exactly as the page sent it; `sidebar` is it with the names given here laid over (NativeSessionNames).
     @ObservationIgnored private var pageSidebar: SidebarState?
     private(set) var sidebarSelection: String?
     /// nil until the page's first `tabs` message.
-    private(set) var tabs: TabsState?
+    private var tabsValue: TabsState?
+    private(set) var tabs: TabsState? {
+        get { tabsValue }
+        set { if NativeStateChanges.differs(tabsValue, newValue, "app.tabs") { tabsValue = newValue } }
+    }
     private var nativeHootOpen = false
     private var nativeHootSelected = false
     /// The native browser tab on show, when one is (the page knows nothing of these).

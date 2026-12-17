@@ -92,12 +92,23 @@ public struct DeckWidgetSnapshot: Codable, Equatable, Sendable {
 }
 
 extension DeckWidgetSnapshot {
-    /// What a person acts on. CPU and memory are left out: they change all the time and wait for the idle refresh.
+    /// The iPhone's foreground redraw key.
     public var contentKey: String {
         let weekly = weeklyLimitRemainingPercent.map { String(Int($0.rounded())) } ?? "-"
         return [String(connected), machineId ?? "-", machineName ?? "-", needsYouCount.map(String.init) ?? "-",
                 needsYou.map(\.id).joined(separator: ","), tasksDueCount.map(String.init) ?? "-", nextTask?.id ?? "-",
                 weekly].joined(separator: "|")
+    }
+
+    /// CPU and memory are sampled on the 15-minute refresh. The other fields include the displayed names
+    /// and the deep links, so a rename or changed destination is visible even when the ID list is unchanged.
+    var visibleContent: Self {
+        var content = self
+        content.updatedAt = 0
+        content.cpuPercent = nil
+        content.memoryPercent = nil
+        content.weeklyLimitRemainingPercent = weeklyLimitRemainingPercent?.rounded()
+        return content
     }
 }
 
@@ -108,11 +119,11 @@ public struct DeckWidgetReloadGate: Sendable {
     public static let contentInterval: TimeInterval = 60
     public static let loadInterval: TimeInterval = 15 * 60
     public private(set) var lastReload: Date?
-    private var shownContent: String?
+    private var shownContent: DeckWidgetSnapshot?
     public init() {}
     /// nil: no redraw. 0: redraw now (already recorded). Otherwise: redraw once after this many seconds, then call `reloaded`.
     public mutating func decide(_ snapshot: DeckWidgetSnapshot, now: Date = Date(), force: Bool = false) -> TimeInterval? {
-        let content = snapshot.contentKey
+        let content = snapshot.visibleContent
         let changed = content != shownContent
         let since = lastReload.map { now.timeIntervalSince($0) } ?? .infinity
         if force || since >= Self.loadInterval || (changed && since >= Self.contentInterval) {
@@ -121,7 +132,34 @@ public struct DeckWidgetReloadGate: Sendable {
         return changed ? Self.contentInterval - since : nil
     }
     public mutating func reloaded(_ snapshot: DeckWidgetSnapshot, now: Date = Date()) {
-        lastReload = now; shownContent = snapshot.contentKey
+        lastReload = now; shownContent = snapshot.visibleContent
+    }
+}
+
+/// Track the last successful write so ordinary refresh events do not reopen or rewrite the snapshot.
+public struct DeckWidgetSnapshotWriter {
+    private var lastWritten: (snapshot: DeckWidgetSnapshot, at: Date)?
+    public init() {}
+
+    @discardableResult
+    public mutating func saveIfNeeded(_ snapshot: DeckWidgetSnapshot, now: Date = Date(), url: URL? = nil) throws -> Bool {
+        guard let file = url ?? DeckWidgetStore.fileURL() else { throw CocoaError(.fileNoSuchFile) }
+        if lastWritten == nil, let data = try? Data(contentsOf: file), let previous = try? DeckWidgetSnapshot.decode(data),
+           let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+            lastWritten = (previous, previous.asOf ?? modified)
+        }
+        if let previous = lastWritten, refreshDelay(at: now) > 0, snapshot.visibleContent == previous.snapshot.visibleContent {
+            return false
+        }
+        try DeckWidgetStore.write(snapshot, url: file)
+        lastWritten = (snapshot, snapshot.asOf ?? now)
+        return true
+    }
+
+    public func refreshDelay(at now: Date = Date()) -> TimeInterval {
+        guard let lastWritten else { return DeckWidgetReloadGate.loadInterval }
+        let age = now.timeIntervalSince(lastWritten.at)
+        return age >= 0 ? max(0, DeckWidgetReloadGate.loadInterval - age) : 0
     }
 }
 

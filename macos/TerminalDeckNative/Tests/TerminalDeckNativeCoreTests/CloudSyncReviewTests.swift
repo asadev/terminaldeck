@@ -12,8 +12,8 @@ extension CloudSyncTests {
     return .init(v: 1, opId: id, originDevice: device, domain: "api-key", entityId: id, revision: id, parents: [], kind: .put,
       source: .init(sourceId: "fixture-source", recordId: id), createdAt: 1000, payload: payload, payloadHash: CloudSyncBytes.hash(try CloudSyncCanonical.encode(payload)))
   }
-  func reviewProtectedClient(_ root: URL, server: CloudSyncFixtureServer, content: CloudSyncProtectedFixtureContent) async throws -> (CloudSyncEngine, CloudSyncStore, CloudSyncFixtureAdapter) {
-    let store = try makeStore(root), adapter = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("protected"), domain: "api-key")
+  func reviewProtectedClient(_ root: URL, server: CloudSyncFixtureServer, content: CloudSyncProtectedFixtureContent, row: String = "I01") async throws -> (CloudSyncEngine, CloudSyncStore, CloudSyncFixtureAdapter) {
+    let store = try makeStore(root), adapter = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("protected"), domain: "api-key", row: row)
     let client = try CloudSyncEngine(store: store, transport: server, objects: server, content: makeContent(), budget: CloudSyncBudget(store: store),
       subject: subject, deviceId: device, epoch: 1, brainDomains: ["memory"], secretsDomains: ["api-key"], secretsContent: content,
       signer: { _ in CloudSyncBytes.base64(Data(repeating: 7, count: 64)) }, verifySignature: { _, _ in }, firstUpload: true)
@@ -209,7 +209,9 @@ extension CloudSyncTests {
     let server = try CloudSyncFixtureServer(root: scratch(), device: device)
     let remote = try op(entity: "remote-first"), local = try op(entity: "local-cut"), later = try op(entity: "local-later")
     _ = try await server.commit(reviewBrainSegment([remote]))
-    let (client, store, _) = try await engine(root: scratch(), server: server)
+    let (client, store, adapter) = try await engine(root: scratch(), server: server)
+    // The setup cut's record is this Mac's own, in its local store already (26 Nov, cause D: never applied back).
+    await adapter.holdLocally([local])
     await server.beforeNextCheckpoint { [client, later] in _ = try await client.enqueue([later]) }
     let receipt = try await client.bootstrap([snapshot([local])])
     XCTAssertTrue(receipt.published)

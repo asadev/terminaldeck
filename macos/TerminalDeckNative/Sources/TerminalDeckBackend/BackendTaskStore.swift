@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 import TerminalDeckNativeCore
 
 /// Wire-preserving record: optional popup fields and unknown future fields are
@@ -24,7 +26,13 @@ public actor BackendTaskStore {
     private var cloudImporting = false
     private var cloudCaptureFailed = false
     private var cloudRoots: [String: CloudBrainProjectRoot] = [:]
-    private let persistence: BackendTaskPersistence
+    var arrivalAccount: CloudBrainAgentsAccount?
+    var arrivalLifetime: CloudArrivalWriteLifetime?
+    var arrivalAttachment: CloudArrivalWriteLifetime?
+    private var arrivalEnabled: (@Sendable () -> Bool)?
+    private var arrivalKeyEpoch: Int?
+    private var arrivalRunImages: [String: NativeRPCValue] = [:]
+    let persistence: BackendTaskPersistence
     nonisolated let recordDeletes: RecordsDeleteLedger
     private var tasks: [String: BackendTaskRecord] = [:] { didSet { sessionIndex = nil } }
     private var trash: [String: BackendTaskRecord] = [:]
@@ -91,7 +99,20 @@ public actor BackendTaskStore {
         if cloudArchive == nil { cloudArchive = .init(ownerDirectory: persistence.ownership == .memory ? nil : persistence.directory, namespace: "tasks", domains: ["tasks"]) }
         try cloudArchive!.attach(account)
     }
-    public func cloudDetach() { cloudArchive?.detach() }
+    public func cloudDetach() {
+      if let account = arrivalAccount ?? (try? recordDeletes.arrivalAccount()) { recordDeletes.arrivalRetireAdapter(account: account) }
+      arrivalAttachment?.invalidate()
+      arrivalAccount = nil; arrivalLifetime = nil; arrivalAttachment = nil
+      arrivalEnabled = nil; arrivalKeyEpoch = nil
+      arrivalRunImages = [:]
+      cloudArchive?.detach()
+    }
+    public func cloudDetach(account: CloudBrainAgentsAccount) {
+      // A late legacy stop cannot detach a newer Arrival graph sharing this original archive.
+      guard arrivalAccount == nil, (cloudArchive?.ledger?.account ?? (try? recordDeletes.arrivalAccount())) == account else { return }
+      recordDeletes.arrivalRetireAdapter(account: account)
+      cloudArchive?.detach()
+    }
     /// Folder → projectId/rootId of every registered project root, refreshed by the tasks adapter (finding 11).
     public func cloudSetProjectRoots(_ roots: [CloudBrainProjectRoot]) {
         cloudRoots = Dictionary(roots.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
@@ -140,7 +161,10 @@ public actor BackendTaskStore {
     public func cloudTaskSnapshot(cut: CloudSnapshotCut) throws -> CloudBrainAgentsExport {
         try requireStarted()
         guard cloudArchive?.attached == true else { throw CloudFailure.gateClosed }
-        let records = try cloudDiskRecords()
+        let records = try cloudDiskRecords().filter { record in
+          let payload = try record.persistedValue().raw
+          return payload["kind"].string != "run" || arrivalRunImages[payload["id"].string ?? ""] != payload["record"]
+        }
         _ = try cloudArchive!.capture(records, sourceID: "task-store", complete: true, shape: cloudShape([:]))
         cloudCaptureFailed = false
         return .init(operations: try cloudArchive!.ownOperations(), coverage: try cloudTaskInventory())
@@ -150,7 +174,10 @@ public actor BackendTaskStore {
         guard !cloudImporting, cloudArchive?.attached == true, !parts.isEmpty else { return }
         do {
             let records = try CloudBrainTasks.records(tasks: parts.contains(.tasks) ? tasksFileValue() : nil, runs: parts.contains(.runs) ? runsFileValue() : nil,
-                receipts: parts.contains(.receipts) ? receiptsFileValue() : nil)
+                receipts: parts.contains(.receipts) ? receiptsFileValue() : nil).filter { record in
+                  let payload = try record.persistedValue().raw
+                  return payload["kind"].string != "run" || arrivalRunImages[payload["id"].string ?? ""] != payload["record"]
+                }
             try cloudArchive!.capture(records, sourceID: "task-store", complete: true, scope: Self.cloudScope(parts), shape: cloudShape([:]))
         } catch { cloudCaptureFailed = true }
     }
@@ -296,6 +323,32 @@ public actor BackendTaskStore {
             tasks[id] = record
         }
         do { try flush(.tasks, now: true) } catch { (tasks, order, trash, trashOrder) = before; throw error }
+    }
+    /// The task list's own folder: files uploaded into tasks live in it (`BackendTaskAttachments`), and travel as task
+    /// files (row I27) from and to exactly there.
+    public nonisolated var cloudFilesFolder: URL { persistence.directory }
+    /// The finished runs of this app's own tasks (task-runs.json), as stored. A run still working never travels.
+    public func cloudKindsRuns() throws -> [NativeRPCValue] {
+        try requireStarted()
+        return runOrder.compactMap { runs[$0] }.filter { run in
+            run["ended_at"].number != nil && (run["task_id"].string?.hasPrefix(BackendCloudKindsTasks.localKey + ":") ?? false)
+        }
+    }
+    /// Stores a finished run as another Mac shared it (its history only). This Mac's own fields of a run it already has
+    /// stay. Written at once; no change callback, run observer, task engine or connector is invoked, and a run still
+    /// working here is never touched.
+    public func cloudKindsWriteRun(_ value: NativeRPCValue) throws {
+        try requireStarted(); try persistence.writable()
+        guard let id = value["id"].string, !id.isEmpty, value["agent_id"].string != nil, value["started_at"].number != nil,
+              value["ended_at"].number != nil, value["session_id"].string != nil || value["conversation_id"].string != nil,
+              value["task_id"].string?.hasPrefix(BackendCloudKindsTasks.localKey + ":") == true else {
+            throw NativeRPCError.invalidArguments("Only a finished run of a task of this app can come from the Cloud.")
+        }
+        if let current = runs[id], current["ended_at"].isNullish { throw NativeRPCError.invalidArguments("This run is still working on this Mac.") }
+        let before = (runs, runOrder)
+        if runs[id] == nil { runOrder.append(id) }
+        runs[id] = runs[id].map { $0.merging(value) } ?? value
+        do { try flush(.runs, now: true) } catch { (runs, runOrder) = before; throw error }
     }
     // MARK: Tasks everywhere: read-only copies of the tasks a CRM task link sent to another Mac
     /// On a copy: where it lives, `{device, mac, system}` (this Mac only, never sent). A copy is never edited here.
@@ -493,41 +546,126 @@ public actor BackendTaskStore {
         // This Mac's name comes from the device list (lead decision 5); read before the checks, so no await follows them.
         let given: CloudDeleteActor
         if let actor { given = actor } else { given = await recordDeletes.currentActor() }
-        try requireStarted(); try persistence.writable(); guard let record = tasks[id] else { throw NativeRPCError.invalidArguments("That task no longer exists.") }
-        try refuseCopy(record)
-        let before = (tasks, trash), now = BackendTaskValues.time()
-        let who = given
-        let intent = who.intent(place: "task:" + id, scope: .everywhere)
-        try recordDeletes.saveIntent(intent)
-        // A new delete is never read as a put back (lead decision 1).
-        try recordDeletes.clearRestoring("task:" + id)
-        let metadata = RecordsDeleteLedger.metadata(intent, macName: who.macName)
-        tasks[id] = nil; trash[id] = try BackendTaskRecord(record.value.merging(metadata).setting("deletedAt", .number(Double(who.at))).setting("updatedAt", .number(now)))
-        let oldOrder = order, oldTrashOrder = trashOrder; order.removeAll { $0 == id }; if !trashOrder.contains(id) { trashOrder.append(id) }
-        do { try flush(.tasks, now: true) } catch { (tasks, trash) = before; order = oldOrder; trashOrder = oldTrashOrder; throw error }; await changed()
-    }
-    /// Remove exactly one local record already in Trash; active tasks are never eligible.
-    public func purgeTrash(_ id: String) async throws {
-        try requireStarted(); try persistence.writable()
-        guard let record = trash[id], record.isLocal, record.sessionID == nil else {
-            throw NativeRPCError.invalidArguments("Only a stopped local task in Trash can be permanently deleted.")
-        }
-        try recordDeletes.save("purged:task:" + id, .bool(true))
-        let before = trash, beforeOrder = trashOrder
-        trash[id] = nil; trashOrder.removeAll { $0 == id }
-        do { try flush(.tasks, now: true) } catch { trash = before; trashOrder = beforeOrder; try? recordDeletes.clearSaved("purged:task:" + id); throw error }
+        let scoped = BackendArrivalB9KeeperTransactions.expected
+        let expected = scoped.isEmpty ? try recordDeletes.arrivalOriginals().filter { $0.recordId == "task:" + id } : scoped
+        try arrivalMoveToTrash(id, actor: given, expected: expected,
+          comparing: nil, lease: BackendArrivalB9KeeperTransactions.lease)
         await changed()
     }
-    public func restore(_ id: String) async throws -> BackendTaskRecord {
+    /// Actor exclusion plus the durable ledger transaction surround the final expected-row check,
+    /// keep/pending write and tasks.json publication. No await exists inside this operation.
+    func arrivalMoveToTrash(_ id: String, actor: CloudDeleteActor, expected: [ArrivalEntry],
+      comparing: BackendTaskRecord?, lease: BackendArrivalW8Delete.Lease?) throws {
+      guard let current = tasks[id], comparing == nil || current == comparing else { throw CloudFailure.versionChanged }
+      try arrivalDeleteTasks(actor: actor, expected: expected, comparing: [current], lease: lease)
+    }
+    func arrivalDeleteTasks(actor: CloudDeleteActor, expected: [ArrivalEntry], comparing: [BackendTaskRecord],
+      lease: BackendArrivalW8Delete.Lease?, engineCommit: Bool = false) throws {
+      try requireStarted(); try persistence.writable()
+      if let lease { try arrivalRequireActive(lease: lease) }
+      guard !comparing.isEmpty, comparing.allSatisfy({ tasks[$0.id] == $0 }) else { throw CloudFailure.versionChanged }
+      let removal = BackendArrivalTaskRemovalAuthority.current
+      for record in comparing {
+        try refuseCopy(record)
+        if lease != nil, record.sessionID != nil, removal == nil { throw ArrivalReceiveFailure.ownerBusy }
+      }
+      try recordDeletes.arrivalWithState(lease: lease, expected: expected, table: BackendCloudKindsTasks.table) { state, keeper in
+        func commit() throws {
+          if lease != nil, arrivalEnabled?() != true { throw CloudFailure.unavailable }
+          // The local service also retires Hoot work without a session id. Its asynchronous engine
+          // callback needs E3's real fenced capability; a raw record write cannot stand in for it.
+          if let removal {
+            guard let lease, lease.account === removal.lease.account, comparing.count == 1, comparing[0] == removal.expected, expected == removal.originals,
+              actor == removal.actor, removal.received == nil else { throw BackendArrivalW8Delete.Failure.invalidAuthority }
+            try removal.requireFinalRecord(comparing[0])
+          }
+          if lease != nil, recordDeletes.arrivalNeedsTaskEngineUnlocked(), !engineCommit, removal == nil { throw BackendArrivalW8Delete.Failure.missingWriterLease }
+          let pending = expected.isEmpty ? nil : try BackendArrivalB9KeeperTransactions.pending(entries: expected,
+            intent: actor.intent(place: "", scope: .everywhere))
+          if let pending {
+            guard Set(expected.map(\.recordId)) == Set(comparing.map { "task:" + $0.id }) else { throw CloudFailure.versionChanged }
+            try state.arrivalPrepare(pending, expected: expected, actor: actor)
+            for record in comparing {
+              try keeper.arrivalRetain(action: BackendArrivalB9KeeperTransactions.actionIdentity(pending), itemKey: "task:" + record.id, kind: "task", content: record.value.encodedJSON())
+            }
+          }
+          let before = (tasks, trash, order, trashOrder)
+          for record in comparing {
+            let intent = actor.intent(place: "task:" + record.id, scope: .everywhere)
+            try recordDeletes.arrivalClearRestoringUnlocked(intent.place)
+            try state.putIntent(intent)
+            let metadata = RecordsDeleteLedger.metadata(intent, macName: actor.macName)
+            tasks[record.id] = nil
+            trash[record.id] = try BackendTaskRecord(record.value.merging(metadata).setting("deletedAt", .number(Double(actor.at))).setting("updatedAt", .number(BackendTaskValues.time())))
+            order.removeAll { $0 == record.id }
+            if !trashOrder.contains(record.id) { trashOrder.append(record.id) }
+          }
+          var committed = false
+          do {
+            try flush(.tasks, now: true)
+            committed = true
+            if persistence.ownership != .memory {
+              guard try persistence.read("tasks.json") == tasksFileValue() else { throw CloudFailure.checksumMismatch }
+            }
+            if let pending { try state.arrivalApplied(pending) }
+          } catch { if !committed { (tasks, trash, order, trashOrder) = before }; throw error }
+        }
+        if let removal { try removal.lease.withMutation(commit) }
+        else { try commit() }
+      }
+    }
+
+    /// Remove exactly one local record already in Trash; active tasks are never eligible.
+    public func purgeTrash(_ id: String) async throws {
+      try recordDeletes.arrivalWithState(lease: BackendArrivalB9KeeperTransactions.lease) { _, keeper in
         try requireStarted(); try persistence.writable()
-        guard let record = trash[id], record.isLocal, tasks[id] == nil else { throw NativeRPCError.invalidArguments("That task is not in the Trash.") }
-        try recordDeletes.clearIntent("task:" + id)
-        try recordDeletes.clearSaved("purged:task:" + id)
-        try recordDeletes.save("task:" + id, .bool(true), restoring: true)
-        let before = (tasks, trash), restored = try BackendTaskRecord(RecordsDeleteLedger.clearing(record.value).setting("deletedAt", .null).setting("updatedAt", .number(BackendTaskValues.time())))
+        guard let record = trash[id], record.isLocal, record.sessionID == nil else {
+          throw NativeRPCError.invalidArguments("Only a stopped local task in Trash can be permanently deleted.")
+        }
+        let before = (trash, trashOrder)
+        trash[id] = nil; trashOrder.removeAll { $0 == id }
+        var committed = false
+        do {
+          try flush(.tasks, now: true)
+          committed = true
+          if persistence.ownership != .memory {
+            guard try persistence.read("tasks.json") == tasksFileValue() else { throw CloudFailure.checksumMismatch }
+          }
+          try recordDeletes.arrivalSaveUnlocked("purged:task:" + id, .bool(true), restoring: false)
+          try keeper.arrivalPurge(itemKey: "task:" + id)
+        } catch { if !committed { (trash, trashOrder) = before }; throw error }
+      }
+      await changed()
+    }
+    public func restore(_ id: String) async throws -> BackendTaskRecord {
+      let restored = try recordDeletes.arrivalWithState(lease: BackendArrivalB9KeeperTransactions.lease) { state, keeper in
+        try requireStarted(); try persistence.writable()
+        guard let record = trash[id], record.isLocal, tasks[id] == nil else {
+          throw NativeRPCError.invalidArguments("That task is not in the Trash.")
+        }
+        try BackendArrivalB9KeeperTransactions.lease?.require(state.arrivalOriginals().filter { $0.recordId == "task:" + id })
+        // The Trash record remains authoritative until tasks.json is published and read back.
+        let before = (tasks, trash, order, trashOrder)
+        let restored = try BackendTaskRecord(RecordsDeleteLedger.clearing(record.value)
+          .setting("deletedAt", .null).setting("updatedAt", .number(BackendTaskValues.time())))
         trash[id] = nil; tasks[id] = restored
-        let oldOrder = order, oldTrashOrder = trashOrder; trashOrder.removeAll { $0 == id }; order.append(id)
-        do { try flush(.tasks, now: true) } catch { (tasks, trash) = before; order = oldOrder; trashOrder = oldTrashOrder; throw error }; await changed(); return restored
+        trashOrder.removeAll { $0 == id }; order.append(id)
+        var committed = false
+        do {
+          try flush(.tasks, now: true)
+          committed = true
+          if persistence.ownership != .memory {
+            guard try persistence.read("tasks.json") == tasksFileValue() else { throw CloudFailure.checksumMismatch }
+          }
+          try state.clearIntent(at: "task:" + id)
+          try state.clearMark(at: "task:" + id)
+          try recordDeletes.arrivalClearSavedUnlocked("purged:task:" + id)
+          try recordDeletes.arrivalSaveUnlocked("task:" + id, .bool(true), restoring: true)
+          return restored
+        } catch { if !committed { (tasks, trash, order, trashOrder) = before }; throw error }
+      }
+      await changed()
+      return restored
     }
     public func updateInTrash(_ id: String, patch: NativeRPCValue) async throws {
         try requireStarted(); try persistence.writable(); guard let current = trash[id] else { throw NativeRPCError.invalidArguments("That task is not in the Trash.") }
@@ -596,10 +734,21 @@ public actor BackendTaskStore {
         if let last = trashAgedAt, now >= last, now - last < 3_600_000 { return }
         trashAgedAt = now
         let cutoff = now - Self.trashDays * 86_400_000
-        for id in trashOrder { if let row = trash[id], row.isLocal, row.sessionID == nil, let deleted = row.value["deletedAt"].number, deleted < cutoff {
-            // Remembered here only, so the same Trash copy arriving again is not placed back into this Trash.
-            if (try? recordDeletes.save(RecordsDeleteLedger.agedKey("task:" + id), .bool(true))) != nil { trash[id] = nil }
-        } }
+        for id in trashOrder {
+          guard let row = trash[id], row.isLocal, row.sessionID == nil, let deleted = row.value["deletedAt"].number else { continue }
+          do {
+            if let group = row.value["deletedGroup"].string,
+              let deadline = try recordDeletes.arrivalDeadline("task:" + id, group: group) {
+              guard service >= deadline else { continue }
+            } else { guard deleted < cutoff else { continue } }
+            try recordDeletes.save(RecordsDeleteLedger.agedKey("task:" + id), .bool(true))
+            trash[id] = nil
+          } catch {
+            CloudSyncDiagnostics.shared.info("tasks: a retained removal stays while its acceptance cannot be read.")
+          }
+        }
+        do { try recordDeletes.arrivalSweepTaskTrash(before: service) }
+        catch { CloudSyncDiagnostics.shared.info("tasks: retained bytes stay while their keeper cleanup cannot finish.") }
     }
     private func prune() {
         ageTrash()
@@ -716,20 +865,23 @@ public actor BackendTaskStore {
     /// old agent's runs. They are kept for the totals under a retired id, never deleted; its runtime state goes.
     public func retireAgentHistory(_ profileID: String) async throws {
         try requireStarted(); try persistence.writable()
-        let ownRuns = runOrder.filter { runs[$0]?["agent_id"].string == profileID }
-        let ownRollups = (runRollups.fields ?? []).filter { $0.key.hasPrefix(profileID + ":") }
-        guard !ownRuns.isEmpty || !ownRollups.isEmpty || !runtimeState[profileID].isNullish else { return }
-        let before = (runs, runRollups, runtimeState), retired = profileID + "~retired-" + String(Int(BackendTaskValues.time()))
-        for id in ownRuns { runs[id] = runs[id]?.setting("agent_id", .string(retired)) }
-        var rollups = runRollups
-        for field in ownRollups {
-            rollups = rollups.removing(field.key)
-            var bucket = field.value; if bucket["agent_id"].string == profileID { bucket = bucket.setting("agent_id", .string(retired)) }
-            rollups = rollups.setting(retired + String(field.key.dropFirst(profileID.count)), bucket)
+        let retiredHistory = try BackendArrivalSeatEffects.withMutation(agentIDs: [profileID]) {
+          let ownRuns = runOrder.filter { runs[$0]?["agent_id"].string == profileID }
+          let ownRollups = (runRollups.fields ?? []).filter { $0.key.hasPrefix(profileID + ":") }
+          guard !ownRuns.isEmpty || !ownRollups.isEmpty || !runtimeState[profileID].isNullish else { return false }
+          let before = (runs, runRollups, runtimeState), retired = profileID + "~retired-" + String(Int(BackendTaskValues.time()))
+          for id in ownRuns { runs[id] = runs[id]?.setting("agent_id", .string(retired)) }
+          var rollups = runRollups
+          for field in ownRollups {
+              rollups = rollups.removing(field.key)
+              var bucket = field.value; if bucket["agent_id"].string == profileID { bucket = bucket.setting("agent_id", .string(retired)) }
+              rollups = rollups.setting(retired + String(field.key.dropFirst(profileID.count)), bucket)
+          }
+          runRollups = rollups; runtimeState = runtimeState.removing(profileID)
+          do { try flush(.runs, now: true) } catch { (runs, runRollups, runtimeState) = before; throw error }
+          return true
         }
-        runRollups = rollups; runtimeState = runtimeState.removing(profileID)
-        do { try flush(.runs, now: true) } catch { (runs, runRollups, runtimeState) = before; throw error }
-        await changed()
+        if retiredHistory { await changed() }
     }
     public func updateAgentRuntime(_ profileID: String, patch: NativeRPCValue) async throws {
         try requireStarted(); try requireCompletionFence(); try persistence.writable()
@@ -795,4 +947,1014 @@ public actor BackendTaskStore {
         // A failed write keeps the parts marked: tried again after the delay, and by the next change written at once.
         do { try writeDirty() } catch { scheduleWrite(after: max(writeDelay, 1_000)) }
     }
+}
+
+
+extension BackendTaskStore {
+  func arrivalFinishPending(_ pending: BackendArrivalW8Delete.PendingPublication,
+    lease: BackendArrivalW8Delete.Lease) throws {
+    try arrivalRequireActive(lease: lease)
+    try recordDeletes.arrivalWithState(lease: lease) { state, _ in
+      guard arrivalEnabled?() == true else { throw CloudFailure.unavailable }
+      for entry in pending.entries {
+        guard let id = BackendCloudKindsTasks.kind.id(of: entry.recordId), tasks[id] == nil,
+          trash[id]?.value["deletedGroup"].string == pending.intent.group else { throw CloudFailure.versionChanged }
+      }
+      try state.arrivalApplied(pending)
+    }
+  }
+  func arrivalReceiveRemoval(_ entry: ArrivalEntry, intent: CloudDeleteIntent, generation: ArrivalCounter,
+    committedAt: Int64, expected: [ArrivalEntry], lease: BackendArrivalW8Delete.Lease, engineCommit: Bool = false) throws {
+    try arrivalRequireActive(lease: lease); try persistence.writable()
+    guard let id = BackendCloudKindsTasks.kind.id(of: entry.recordId), intent.scope == .everywhere else { throw CloudFailure.invalidRequest }
+    try recordDeletes.arrivalWithState(lease: lease, expected: tasks[id] == nil ? [] : expected,
+      table: BackendCloudKindsTasks.table) { state, keeper in
+      let removal = BackendArrivalTaskRemovalAuthority.current
+      func commit() throws {
+        guard arrivalEnabled?() == true else { throw CloudFailure.unavailable }
+        if let record = tasks[id] {
+          if let removal {
+            guard lease.account === removal.lease.account, removal.entry == entry, removal.originals == expected, removal.received?.0 == generation,
+              removal.received?.1 == committedAt, removal.actor.intent(place: entry.recordId, scope: .everywhere) == intent else {
+              throw BackendArrivalW8Delete.Failure.invalidAuthority
+            }
+            try removal.requireFinalRecord(record)
+          }
+          guard engineCommit || removal != nil || !recordDeletes.arrivalNeedsTaskEngineUnlocked() else { throw BackendArrivalW8Delete.Failure.missingWriterLease }
+          guard !expected.isEmpty, record.isLocal else { throw CloudFailure.versionChanged }
+          guard record.sessionID == nil || removal != nil else { throw ArrivalReceiveFailure.ownerBusy }
+          try refuseCopy(record)
+          try state.arrivalReceived(entry, generation: generation, committedAt: committedAt)
+          try keeper.arrivalRetain(action: intent.group, itemKey: entry.recordId, kind: "task", content: record.value.encodedJSON())
+          try state.arrivalReceived(entry, generation: generation, committedAt: committedAt)
+          let before = (tasks, trash, order, trashOrder)
+          let actor = CloudDeleteActor(by: intent.by, mac: intent.mac, macName: RecordsDeleteLedger.unknownMac,
+            session: intent.session, agent: intent.agent, at: intent.at, group: intent.group)
+          tasks[id] = nil
+          trash[id] = try BackendTaskRecord(record.value.merging(RecordsDeleteLedger.metadata(intent, macName: actor.macName))
+            .setting("deletedAt", .number(Double(intent.at))))
+          order.removeAll { $0 == id }; if !trashOrder.contains(id) { trashOrder.append(id) }
+          var committed = false
+          do {
+            try flush(.tasks, now: true)
+            committed = true
+            if persistence.ownership != .memory {
+              guard try persistence.read("tasks.json") == tasksFileValue() else { throw CloudFailure.checksumMismatch }
+            }
+            try keeper.arrivalAcceptVerified(action: intent.group, generation: generation, committedAt: committedAt)
+          } catch { if !committed { (tasks, trash, order, trashOrder) = before }; throw error }
+        } else { try state.arrivalReceived(entry, generation: generation, committedAt: committedAt) }
+        try state.arrivalReceivedApplied(entry)
+      }
+      if let removal { try removal.lease.withMutation(commit) }
+      else { try commit() }
+    }
+  }
+  func arrivalUseVersion(_ item: String, sha256: String, lease: BackendArrivalW8Delete.Lease) throws {
+    try recordDeletes.arrivalWithState(lease: lease) { state, keeper in
+      try requireStarted(); try persistence.writable()
+      guard let id = BackendCloudKindsTasks.kind.id(of: item), let current = tasks[id],
+        current.isLocal, current.sessionID == nil, try state.mark(at: item) == nil,
+        try keeper.version(itemKey: item, sha256: sha256) != nil,
+        let bytes = keeper.content(kind: "task", sha256: sha256) else { throw CloudFailure.versionChanged }
+      let previous = try BackendTaskRecord(NativeRPCValue.parseJSON(bytes))
+      guard previous.id == id else { throw CloudFailure.invalidRequest }
+      _ = try keeper.keep(kind: "task", itemKey: item, name: current.value["title"].string ?? "Task", place: nil,
+        at: BackendArrivalB9KeeperTransactions.timestamp(current.value["updatedAt"].number), device: "", content: current.value.encodedJSON(), now: Int64(BackendTaskValues.time()))
+      let inert = CloudBrainTasks.show(previous.value, existing: current.value, operationID: sha256, localPath: { _, _ in nil })
+      tasks[id] = try BackendTaskRecord(inert)
+      do { try flush(.tasks, now: true) } catch { tasks[id] = current; throw error }
+    }
+  }
+}
+
+
+extension BackendTaskStore {
+  public func arrivalHistoryInventory(keyEpoch: Int, authority: BackendArrivalW5Browser.Authority,
+    enabled: @Sendable () -> Bool = { true }) throws -> BackendArrivalHistory.Inventory {
+    try requireStarted()
+    try authority.withMutation { guard enabled() else { throw CloudFailure.unavailable } }
+    try arrivalCheck()
+    guard arrivalKeyEpoch == keyEpoch else { throw CloudFailure.versionChanged }
+    let entries = try arrivalRunEntries(authority: authority)
+    return try authority.withMutation {
+      guard enabled() else { throw CloudFailure.unavailable }
+      return .init(entries: entries, coverage: [.init(category: .taskRun, items: entries.count, complete: true)])
+    }
+  }
+
+  public func arrivalHistoryMerge(_ restoration: BackendArrivalHistory.Restoration,
+    authority: BackendArrivalW5Browser.Authority, enabled: @Sendable () -> Bool = { true }) throws -> ArrivalPlacementReceipt {
+    try arrivalCheck(); try persistence.writable()
+    guard authority.lifetime === arrivalLifetime, let attachment = arrivalAttachment,
+      let account = arrivalAccount else { throw CloudFailure.unavailable }
+    let record = restoration.record
+    let replacementAt = recordDeletes.serviceNow()
+    guard record.value.raw["id"].string == record.id, record.value.raw["agent_id"].string != nil,
+      record.value.raw["session_id"].string != nil || record.value.raw["conversation_id"].string != nil,
+      record.value.raw["started_at"].number != nil else { throw CloudFailure.invalidRequest }
+    // Restoration is constructed by BackendArrivalHistory only after filesVerified succeeds;
+    // the exact original Entry retains those immutable receipts/references alongside the row.
+    guard record.category == .taskRun, !restoration.running, !restoration.enqueue,
+      try BackendArrivalHistory.record(restoration.entry) == record else { throw CloudFailure.unavailable }
+    return try recordDeletes.arrivalWithState(lease: authority.keeperLease) { state, keeper in
+      try attachment.withMutation {
+        guard enabled(), arrivalEnabled?() == true, recordDeletes.arrivalAccountUnlocked() == account,
+          try recordDeletes.arrivalHistorySuppressedUnlocked(restoration.entry.recordId) == false,
+          try state.mark(at: restoration.entry.recordId) == nil else { throw CloudFailure.unavailable }
+        let before = (runs, runOrder)
+        let known = try state.arrivalOriginals().filter { $0.kind == BackendArrivalHistory.kind && $0.recordId == restoration.entry.recordId }
+        var shouldPlace = true
+        if let current = runs[record.id], !CloudBrainRecordAdapter.equal(current, restoration.readableValue.raw) {
+          guard let original = try known.first(where: { try ArrivalBrowserHistoryRecords.inert(BackendArrivalHistory.record($0).value.raw) == current }) else {
+            // A live/unversioned local change cannot be compared yet. Preserve it; the actual
+            // archive's next capture supplies its original revision instead of guessing a stamp.
+            throw CloudFailure.unavailable
+          }
+          shouldPlace = try BackendArrivalB9KeeperTransactions.preferred(restoration.entry, over: original, known: known)
+          guard let replacementAt, replacementAt > 0 else { throw CloudFailure.unavailable }
+          let loser = shouldPlace ? current : restoration.readableValue.raw
+          _ = try keeper.keep(kind: "taskRun", itemKey: record.recordId, name: "Task run", place: nil,
+            at: shouldPlace ? original.modifiedAt : restoration.entry.modifiedAt,
+            device: shouldPlace ? original.originDeviceId : restoration.entry.originDeviceId,
+            content: loser.encodedJSON(), now: replacementAt)
+        }
+        // Persist original signed value/revision before its inert local projection; crash replay
+        // reuses this original and never starts a task or a session.
+        try state.arrivalRemember(restoration.entry)
+        guard shouldPlace else { return BackendArrivalB9KeeperTransactions.receipt(restoration.entry) }
+        arrivalRunImages[record.id] = restoration.readableValue.raw
+        runs[record.id] = restoration.readableValue.raw
+        if !runOrder.contains(record.id) { runOrder.append(record.id) }
+        var committed = false
+        do {
+          try flush(.runs, now: true)
+          committed = true
+          if persistence.ownership != .memory {
+            guard try persistence.read(Self.runsFile) == runsFileValue() else { throw CloudFailure.checksumMismatch }
+          }
+        } catch { if !committed { (runs, runOrder) = before }; throw error }
+        try recordDeletes.arrivalSaveUnlocked(BackendArrivalTaskLinks.runKey(account.subjectHash, restoration.entry.recordId),
+          BackendArrivalTaskLinks.pointer(restoration.entry), restoring: false)
+        return BackendArrivalB9KeeperTransactions.receipt(restoration.entry)
+      }
+    }
+  }
+  public func arrivalHistoryVerify(_ restoration: BackendArrivalHistory.Restoration,
+    authority: BackendArrivalW5Browser.Authority, enabled: @Sendable () -> Bool = { true }) throws -> Bool {
+    try arrivalCheck()
+    guard authority.lifetime === arrivalLifetime, let attachment = arrivalAttachment,
+      let account = arrivalAccount else { throw CloudFailure.unavailable }
+    return try recordDeletes.arrivalWithState(lease: authority.keeperLease) { state, _ in
+      try attachment.withMutation {
+        guard enabled(), arrivalEnabled?() == true, recordDeletes.arrivalAccountUnlocked() == account,
+          try recordDeletes.arrivalHistorySuppressedUnlocked(restoration.entry.recordId) == false,
+          try state.mark(at: restoration.entry.recordId) == nil else { return false }
+        let known = try state.arrivalOriginals().filter { $0.kind == BackendArrivalHistory.kind && $0.recordId == restoration.entry.recordId }
+        guard restoration.record.category == .taskRun,
+          known.contains(restoration.entry), let current = runs[restoration.record.id] else { return false }
+        if current != restoration.readableValue.raw {
+          guard let original = try known.first(where: { try ArrivalBrowserHistoryRecords.inert(BackendArrivalHistory.record($0).value.raw) == current }),
+            try !BackendArrivalB9KeeperTransactions.preferred(restoration.entry, over: original, known: known) else { return false }
+        }
+        return try persistence.ownership == .memory || persistence.read(Self.runsFile) == runsFileValue()
+      }
+    }
+  }
+}
+
+/// A cut is part of the real field revision's detail value, not a lookup in today's task list.
+/// Old field revisions lack this witness and cannot establish a complete attachment/run set.
+enum BackendTaskArrivalLinks {
+  static let cutKey = "arrivalOriginalLinks"
+
+  static func references(_ value: NativeRPCValue) throws -> [String] {
+    guard let rows = value.elements else { throw CloudFailure.unavailable }
+    let ids = try rows.map { row -> String in
+      guard let id = row.string ?? row["recordId"].string ?? row["id"].string else { throw CloudFailure.unavailable }
+      try CloudArrivalWire.stableId(id)
+      return id
+    }
+    guard Set(ids).count == ids.count else { throw CloudFailure.invalidRequest }
+    return ids
+  }
+
+  static func read(_ row: NativeRPCValue) throws -> BackendArrivalRecords.TaskLinks {
+    let detail = row["detail"], cut = detail[cutKey]
+    guard cut["v"].number == 1, cut["taskId"].string == row["id"].string,
+      let comments = detail["comments"].elements else { throw CloudFailure.unavailable }
+    let attachments = try references(detail["attachments"])
+    guard attachments == (try references(cut["attachments"])) else { throw CloudFailure.checksumMismatch }
+    let result = BackendArrivalRecords.TaskLinks(comments: CloudValue(.array(comments)), attachments: attachments,
+      runHistory: try references(cut["runHistory"]))
+    try BackendArrivalE2Tasks.validate(result)
+    return result
+  }
+
+  static func original(_ operation: CloudOperation) throws -> BackendArrivalRecords.TaskLinks {
+    guard operation.v == 1, operation.kind == .put, operation.domain == BackendCloudKindsTasks.domain,
+      operation.source.sourceId == BackendCloudKindsTasks.sourceID,
+      operation.source.recordId == operation.entityId,
+      BackendCloudKindsTasks.kind.id(of: operation.entityId) != nil,
+      operation.opId == operation.revision,
+      CloudSyncBytes.hash(try CloudWire.canonical(operation.payload)) == operation.payloadHash else { throw CloudFailure.invalidRequest }
+    let version = try CloudBrainMergeVersion(payload: operation.payload.raw)
+    guard let fields = version.fields["detail"], let id = version.fields["id"]?.string,
+      BackendCloudKindsTasks.kind.entity(id) == operation.entityId else { throw CloudFailure.unavailable }
+    return try read(.object([.init("id", .string(id)), .init("detail", fields)]))
+  }
+}
+
+extension BackendTaskStore {
+  /// Called by the enabled account graph, using its retained store and both of its own lifetimes.
+  /// Replays use the SAME original archive as the legacy adapter and all ordinary post-write captures.
+  public func arrivalActivate(account: CloudBrainAgentsAccount, keyEpoch: Int,
+    lifetime: CloudArrivalWriteLifetime, enabled: @escaping @Sendable () -> Bool) throws {
+    try requireStarted()
+    try persistence.writable()
+    guard keyEpoch > 0 else { throw CloudFailure.invalidRequest }
+    if persistence.ownership != .memory {
+      let descriptor = Darwin.open(persistence.directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard descriptor >= 0 else { throw CloudFailure.unavailable }
+      Darwin.close(descriptor)
+    }
+    if let previous = arrivalLifetime, !previous.isActive { cloudDetach() }
+    try recordDeletes.arrivalWithState(lease: .init(account: lifetime, attachment: lifetime)) { state, _ in
+      guard enabled(), recordDeletes.arrivalAccountUnlocked() == account else { throw CloudFailure.unavailable }
+      if let current = arrivalLifetime {
+        guard current === lifetime, arrivalAccount == account, arrivalKeyEpoch == keyEpoch else { throw CloudFailure.unsafeConfiguration }
+        try arrivalAttachment?.check()
+        return
+      }
+      try cloudAttach(account)
+      arrivalAccount = account; arrivalLifetime = lifetime; arrivalAttachment = CloudArrivalWriteLifetime()
+      arrivalEnabled = enabled; arrivalKeyEpoch = keyEpoch
+      // This is a cache of the actual durable original map, never a replacement provenance store.
+      for original in try state.arrivalOriginals() where original.kind == BackendArrivalHistory.kind && original.removed == nil {
+        let record = try BackendArrivalHistory.record(original)
+        let image = ArrivalBrowserHistoryRecords.inert(record.value.raw)
+        if CloudBrainRecordAdapter.equal(runs[record.id], image) { arrivalRunImages[record.id] = image }
+      }
+    }
+  }
+
+  public func arrivalDeactivate(account: CloudBrainAgentsAccount, lifetime: CloudArrivalWriteLifetime) {
+    guard arrivalAccount == account, arrivalLifetime === lifetime else { return }
+    cloudDetach()
+  }
+
+  /// Retires only this delivery attachment; the still-running field adapter keeps its original reservation.
+  public func arrivalRetireLinkDelivery(account: CloudArrivalWriteLifetime, attachment: CloudArrivalWriteLifetime) {
+    guard arrivalLifetime === account, arrivalAttachment === attachment else { return }
+    attachment.invalidate()
+    arrivalAccount = nil; arrivalLifetime = nil; arrivalAttachment = nil; arrivalEnabled = nil; arrivalKeyEpoch = nil
+    arrivalRunImages = [:]; cloudArchive?.detach()
+  }
+
+  func arrivalCheck() throws {
+    try arrivalCheck(recordedAccount: recordDeletes.arrivalAccount())
+  }
+  func arrivalCheckHoldingLedger() throws {
+    guard let recorded = recordDeletes.arrivalAccountUnlocked() else { throw CloudFailure.unavailable }
+    try arrivalCheck(recordedAccount: recorded)
+  }
+  private func arrivalCheck(recordedAccount: CloudBrainAgentsAccount) throws {
+    try BackendArrivalE2Tasks.additionalCheck?()
+    try requireStarted()
+    guard let account = arrivalAccount, let lifetime = arrivalLifetime, let attachment = arrivalAttachment,
+      let enabled = arrivalEnabled, enabled(), cloudArchive?.ledger?.account == account,
+      recordedAccount == account else { throw CloudFailure.unavailable }
+    try lifetime.check(); try attachment.check(); try Task.checkCancellation()
+    if persistence.ownership != .memory {
+      let descriptor = Darwin.open(persistence.directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      guard descriptor >= 0 else { throw CloudFailure.unavailable }
+      Darwin.close(descriptor)
+      if !runOrder.isEmpty || cloudArchive?.ledger?.local.contains(where: { $0.key.hasPrefix("tasks:run:") && $0.value.image != nil }) == true,
+        try persistence.read(Self.runsFile) == nil,
+        try persistence.read("tasks.json")?["agentRuns"].elements == nil {
+        // A formerly captured physical run file went missing. Keep the known Cloud originals;
+        // neither an empty cut nor a receive callback may silently repair a hand removal.
+        throw CloudFailure.unavailable
+      }
+    }
+  }
+
+  public func arrivalLinkCapture() async throws -> (@Sendable (CloudOperation) throws -> BackendArrivalRecords.TaskLinks) {
+    try arrivalCheck()
+    guard let account = arrivalAccount, let lifetime = arrivalLifetime, let attachment = arrivalAttachment,
+      let enabled = arrivalEnabled else { throw CloudFailure.unavailable }
+    let ledger = recordDeletes
+    return { operation in
+      try ledger.arrivalReadOriginal(operation, account: account, lifetime: lifetime, attachment: attachment, enabled: enabled)
+      return try BackendTaskArrivalLinks.original(operation)
+    }
+  }
+
+  /// Current readback deliberately reopens tasks.json. It never substitutes for original capture.
+  public func arrivalReadLinks(taskId: String) async throws -> BackendArrivalRecords.TaskLinks {
+    try arrivalCheck()
+    let id = BackendCloudKindsTasks.kind.id(of: taskId) ?? taskId
+    let rows: [NativeRPCValue]
+    if persistence.ownership == .memory { rows = try cloudKindsTasks().map(\.row) }
+    else {
+      guard let file = try persistence.read("tasks.json"), file["v"].number == 1,
+        let active = file["tasks"].elements else { throw CloudFailure.unavailable }
+      // A Bin row is never reachable through this readback capability.
+      rows = active
+    }
+    guard let row = rows.first(where: { $0["id"].string == id }), row["local"].bool == true,
+      tasks[id]?.value == row else { throw CloudFailure.versionChanged }
+    let result = try BackendTaskArrivalLinks.read(arrivalExportRow(row))
+    try arrivalCheck()
+    return result
+  }
+
+  /// Only active Arrival capture adds this original cut; off/legacy owners keep their old projection.
+  func arrivalExportRow(_ row: NativeRPCValue) throws -> NativeRPCValue {
+    guard arrivalAccount != nil else { return row }
+    try arrivalCheck()
+    guard row["local"].bool == true, let id = row["id"].string else { throw CloudFailure.invalidRequest }
+    var detail = row["detail"].fields == nil ? NativeRPCValue.object([]) : row["detail"]
+    if detail["comments"].isNullish { detail = detail.setting("comments", .array([])) }
+    if detail["attachments"].isNullish { detail = detail.setting("attachments", .array([])) }
+    let files = try BackendTaskArrivalLinks.references(detail["attachments"])
+    let proofs = try (detail["attachments"].elements ?? []).map { file -> NativeRPCValue in
+      guard let id = file["id"].string else { throw CloudFailure.invalidRequest }
+      // Link-only attachments keep their logical identity; only owned uploaded/document bytes
+      // have a private path. A failed/missing owned file refuses the entire original cut.
+      guard file["kind"].string == "upload" || file["kind"].string == "document" else {
+        return .object([.init("id", .string(id)), .init("linked", .bool(true))])
+      }
+      let proof = try arrivalAttachmentProof(file)
+      return .object([.init("id", .string(id)), .init("bytes", .string(String(proof.bytes))), .init("sha256", .string(proof.hash))])
+    }
+    let history = try arrivalRunEntries().filter { try BackendArrivalHistory.record($0).value.raw["task_id"].string == id }
+    let heldRuns = detail[BackendTaskArrivalLinks.cutKey]["runHistory"]
+    let retainedRuns = heldRuns.isNullish ? [] : try BackendTaskArrivalLinks.references(heldRuns)
+    let runIDs = Array(Set(history.map(\.recordId) + retainedRuns)).sorted()
+    let cut = NativeRPCValue.object([.init("v", .number(1)), .init("taskId", .string(id)),
+      .init("attachments", .array(files.map(NativeRPCValue.string))), .init("files", .array(proofs)),
+      .init("runHistory", .array(runIDs.map(NativeRPCValue.string)))])
+    return row.setting("detail", detail.setting(BackendTaskArrivalLinks.cutKey, cut))
+  }
+
+  private func arrivalRunEntries(authority: BackendArrivalW5Browser.Authority? = nil) throws -> [ArrivalEntry] {
+    try arrivalCheck()
+    guard let epoch = arrivalKeyEpoch, var archive = cloudArchive else { throw CloudFailure.unavailable }
+    defer { cloudArchive = archive }
+    let originals = try recordDeletes.arrivalOriginals().filter { $0.kind == BackendArrivalHistory.kind && $0.removed == nil }
+    let imported = try Set(originals.compactMap { entry -> String? in
+      let record = try BackendArrivalHistory.record(entry)
+      guard record.category == .taskRun else { throw CloudFailure.invalidRequest }
+      return CloudBrainRecordAdapter.equal(ArrivalBrowserHistoryRecords.inert(record.value.raw), runs[record.id]) ? record.id : nil
+    })
+    let records = try cloudDiskRecords().filter {
+      let payload = try $0.persistedValue().raw
+      return payload["kind"].string == "run" && !imported.contains(payload["id"].string ?? "")
+    }
+    let keys = Set(records.map(\.key))
+    guard let lifetime = arrivalLifetime, let attachment = arrivalAttachment else { throw CloudFailure.unavailable }
+    let captured = try lifetime.withMutation {
+      try attachment.withMutation {
+        try archive.capture(records, sourceID: "task-store", complete: true,
+          scope: { keys.contains($0) }, shape: cloudShape([:]))
+      }
+    }
+    guard captured.refused.isEmpty, captured.foreign == 0 else { throw CloudFailure.unavailable }
+    var entries = originals
+    for original in try archive.revisions() where original.kind == .put && original.payload.raw["kind"].string == "run" {
+      guard let id = original.payload.raw["id"].string else { throw CloudFailure.unavailable }
+      let value = original.payload.raw["record"]
+      let files = value["files"].isNullish ? [] : try BackendTaskArrivalLinks.references(value["files"])
+      let record = BackendArrivalHistory.Record(category: .taskRun, id: id, projectId: original.projectId,
+        value: CloudValue(value), files: files)
+      if try recordDeletes.arrivalHistoryRemoved(record.recordId) { continue }
+      let entry = try BackendArrivalHistory.entry(record, revision: .init(id: original.revision, parents: original.parents,
+        deviceId: original.originDevice, modifiedAt: original.createdAt, keyEpoch: epoch))
+      if let held = entries.first(where: { $0.recordId == entry.recordId && $0.versionId == entry.versionId }) {
+        guard try BackendArrivalHistory.record(held) == record,
+          held.parents == entry.parents, held.originDeviceId == entry.originDeviceId,
+          held.modifiedAt == entry.modifiedAt else { throw CloudFailure.versionChanged }
+      } else { entries.append(entry) }
+    }
+    entries = try entries.filter { try !recordDeletes.arrivalHistoryRemoved($0.recordId) }
+    let retained = try Set(entries.map { try BackendArrivalHistory.record($0).id })
+    guard Set(runOrder).isSubset(of: retained) else { throw CloudFailure.unavailable }
+    // Persist original references through the same keeper; no second history/version database.
+    try recordDeletes.arrivalWithState(lease: authority?.keeperLease, externallyFenced: authority == nil) { state, _ in
+      guard let lifetime = arrivalLifetime, let attachment = arrivalAttachment, let enabled = arrivalEnabled else { throw CloudFailure.unavailable }
+      let remember = { [entries] in
+        try attachment.withMutation {
+          guard enabled() else { throw CloudFailure.unavailable }
+          for entry in entries { try state.arrivalRemember(entry) }
+        }
+      }
+      if authority != nil { try remember() }
+      else { try lifetime.withMutation(remember) }
+    }
+    return entries.sorted { ($0.recordId, $0.versionId) < ($1.recordId, $1.versionId) }
+  }
+}
+
+extension BackendTaskStore {
+  /// The task actor is the row/file writer. The retained field adapter holds its own reservation
+  /// across this call; ledger marks, expected graph, links and field bookkeeping commit together.
+  func arrivalWriteFields(_ value: NativeRPCValue, expecting: NativeRPCValue?, operation: CloudOperation,
+    links: BackendArrivalRecords.TaskLinks, heads: [String], lifetime: CloudArrivalWriteLifetime,
+    bookkeeping: @escaping @Sendable () throws -> Void) throws {
+    try arrivalCheck(); try persistence.writable()
+    guard arrivalLifetime === lifetime, let attachment = arrivalAttachment, let epoch = arrivalKeyEpoch,
+      let enabled = arrivalEnabled, let account = arrivalAccount,
+      let id = BackendCloudKindsTasks.kind.id(of: operation.entityId), value["id"].string == id else { throw CloudFailure.unavailable }
+    guard try BackendArrivalE2Tasks.equal(BackendTaskArrivalLinks.read(value), links) else { throw CloudFailure.checksumMismatch }
+    let adapter = try recordDeletes.arrivalCurrentAdapter()
+    let source = try BackendArrivalRecords.tasks(adapter: adapter, keyEpoch: epoch, links: { _ in links },
+      place: { _, _ in throw CloudFailure.unavailable })
+    let entry = try source.entry(operation)
+    let inherited = BackendArrivalB9KeeperTransactions.lease
+    if let inherited, inherited.account !== lifetime { throw CloudFailure.versionChanged }
+    let lease = inherited ?? BackendArrivalW8Delete.Lease(account: lifetime, attachment: attachment)
+    let restoring = BackendTaskArrivalRestoration.current
+    try recordDeletes.arrivalWithState(lease: lease) { state, keeper in
+      let mutation = { [self] in
+        let originalRow = tasks[id] ?? trash[id]
+        let restoringTrash = restoring != nil && trash[id]?.value["deletedGroup"].string == restoring?.group
+        let replayingRestoration = try restoring != nil && heads == [operation.revision]
+          && CloudBrainRecordAdapter.equal(tasks[id]?.value, value) && state.arrivalOriginals().contains(entry)
+        guard enabled(), recordDeletes.arrivalAccountUnlocked() == account,
+          originalRow?.value == expecting, (trash[id] == nil || restoringTrash),
+          (restoring == nil || tasks[id] == nil || replayingRestoration),
+          (try state.mark(at: operation.entityId) == nil || restoringTrash),
+          try recordDeletes.arrivalHeadsUnlocked(operation.entityId) == heads.sorted(),
+          let view = try recordDeletes.arrivalViewUnlocked(operation.entityId, table: BackendCloudKindsTasks.table), view.exists else { throw CloudFailure.versionChanged }
+        try lease.require([entry])
+        // Link readiness is checked independently at this actual write, including every run body.
+        try arrivalVerifyRunLinks(links, state: state)
+        try arrivalVerifyAttachmentLinks(value)
+        if let current = originalRow, current.value != value {
+          guard let service = recordDeletes.arrivalServiceTimeUnlocked(), service > 0 else { throw CloudFailure.unavailable }
+          _ = try keeper.keep(kind: "task", itemKey: operation.entityId, name: current.value["title"].string ?? "Task", place: nil,
+            at: BackendArrivalB9KeeperTransactions.timestamp(current.value["updatedAt"].number), device: "",
+            content: current.value.encodedJSON(), now: service)
+        }
+        try state.arrivalRemember(entry)
+        let before = (tasks, order, trash, trashOrder)
+        if tasks[id] == nil { order.append(id) }
+        trash[id] = nil; trashOrder.removeAll { $0 == id }
+        tasks[id] = try BackendTaskRecord(value)
+        var committed = false
+        do {
+          try flush(.tasks, now: true); committed = true
+          if persistence.ownership != .memory {
+            guard try persistence.read("tasks.json") == tasksFileValue() else { throw ArrivalReceiveFailure.ownerVerification }
+          }
+          guard try BackendArrivalE2Tasks.equal(BackendTaskArrivalLinks.read(tasks[id]?.value ?? .null), links) else { throw ArrivalReceiveFailure.ownerVerification }
+          try recordDeletes.arrivalSaveUnlocked("speaks:" + operation.entityId, .bool(true), restoring: false)
+          try recordDeletes.arrivalClearSavedUnlocked(RecordsDeleteLedger.agedKey(operation.entityId))
+          try bookkeeping()
+        } catch { if !committed { (tasks, order, trash, trashOrder) = before }; throw error }
+      }
+      if inherited != nil { try attachment.withMutation(mutation) }
+      else { try mutation() }
+    }
+  }
+
+  private func arrivalVerifyRunLinks(_ links: BackendArrivalRecords.TaskLinks, state: CloudDeleteState) throws {
+    let history = try state.arrivalOriginals().filter { $0.kind == BackendArrivalHistory.kind && $0.removed == nil }
+    for id in links.runHistory {
+      guard let entry = history.first(where: { $0.recordId == id }) else { throw CloudFailure.unavailable }
+      let record = try BackendArrivalHistory.record(entry)
+      guard record.category == .taskRun, CloudBrainRecordAdapter.equal(runs[record.id], ArrivalBrowserHistoryRecords.inert(record.value.raw)) else { throw CloudFailure.unavailable }
+    }
+  }
+}
+
+extension BackendTaskStore {
+  func arrivalOpenAttachment(_ file: NativeRPCValue) throws -> Int32 {
+    guard let relative = file["file"].string, !relative.hasPrefix("/"), !relative.contains("\0"),
+      !relative.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+      throw ArrivalReceiveFailure.unsafePath
+    }
+    let components = relative.split(separator: "/").map(String.init)
+    guard components.count == 2, UUID(uuidString: components[0]) != nil else { throw ArrivalReceiveFailure.unsafePath }
+    let originalId: String
+    if file["kind"].string == "document" {
+      guard let document = file["documentId"].string else { throw ArrivalReceiveFailure.unsafePath }
+      let identity = document.split(separator: "/").map(String.init)
+      guard identity.count == 2, identity[0] == "local:" + components[0] else { throw ArrivalReceiveFailure.unsafePath }
+      originalId = identity[1]
+    } else { originalId = file["id"].string ?? "" }
+    guard UUID(uuidString: originalId) != nil, components[1].hasPrefix(originalId + "-") else { throw ArrivalReceiveFailure.unsafePath }
+    let root = persistence.directory
+    return try BackendFilesystemAuthority.openStable(.init(root: root,
+      path: root.appendingPathComponent(relative), relative: relative))
+  }
+
+  func arrivalAttachmentProof(_ file: NativeRPCValue) throws -> (bytes: Int64, hash: String) {
+    let descriptor = try arrivalOpenAttachment(file)
+    defer { Darwin.close(descriptor) }
+    return try arrivalAttachmentProof(file, descriptor: descriptor)
+  }
+
+  func arrivalAttachmentProof(_ file: NativeRPCValue, descriptor: Int32) throws -> (bytes: Int64, hash: String) {
+    guard lseek(descriptor, 0, SEEK_SET) >= 0 else { throw CloudFailure.unavailable }
+    var before = stat()
+    guard fstat(descriptor, &before) == 0, before.st_mode & S_IFMT == S_IFREG, before.st_size >= 0 else { throw CloudFailure.unavailable }
+    var digest = SHA256(), buffer = [UInt8](repeating: 0, count: 64 * 1024), count: Int64 = 0
+    while true {
+      try Task.checkCancellation()
+      let n = Darwin.read(descriptor, &buffer, buffer.count)
+      if n == 0 { break }
+      if n < 0 { if errno == EINTR { continue }; throw CloudFailure.unavailable }
+      let (next, overflow) = count.addingReportingOverflow(Int64(n))
+      guard !overflow else { throw CloudFailure.invalidRequest }
+      count = next; digest.update(data: Data(buffer.prefix(n)))
+    }
+    var after = stat()
+    guard fstat(descriptor, &after) == 0, count == before.st_size, after.st_size == before.st_size,
+      after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec, after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
+      file["sizeBytes"].number == nil || Int64(exactly: file["sizeBytes"].number ?? -1) == count else { throw CloudFailure.versionChanged }
+    return (count, digest.finalize().map { String(format: "%02x", $0) }.joined())
+  }
+
+  private func arrivalVerifyAttachmentLinks(_ value: NativeRPCValue) throws {
+    let detail = value["detail"]
+    guard let files = detail["attachments"].elements,
+      let proofs = detail[BackendTaskArrivalLinks.cutKey]["files"].elements,
+      proofs.count == files.count, Set(proofs.compactMap { $0["id"].string }).count == proofs.count else { throw CloudFailure.unavailable }
+    for file in files {
+      guard let proof = proofs.first(where: { $0["id"].string == file["id"].string }) else { throw CloudFailure.unavailable }
+      if file["kind"].string == "upload" || file["kind"].string == "document" {
+        let actual = try arrivalAttachmentProof(file)
+        guard proof["sha256"].string == actual.hash, proof["bytes"].string == String(actual.bytes) else { throw CloudFailure.checksumMismatch }
+      } else { guard proof["linked"].bool == true else { throw CloudFailure.unavailable } }
+    }
+  }
+
+  /// Bounded reads for G38/G05 over a witnessed immutable original. The file owner supplies
+  /// its real relative file name; this method never derives an identity from that path.
+  public func arrivalReadAttachment(operation: CloudOperation, attachmentId: String,
+    offset: Int64, maximumBytes: Int) async throws -> Data {
+    let capture = try await arrivalLinkCapture()
+    let links = try capture(operation)
+    guard links.attachments.contains(attachmentId), offset >= 0, maximumBytes > 0 else { throw CloudFailure.invalidRequest }
+    let detail = try CloudBrainMergeVersion(payload: operation.payload.raw).fields["detail"] ?? .null
+    let row = NativeRPCValue.object([.init("id", .string(BackendCloudKindsTasks.kind.id(of: operation.entityId) ?? "")), .init("detail", detail)])
+    try arrivalVerifyAttachmentLinks(row)
+    guard let file = detail["attachments"].elements?.first(where: { $0["id"].string == attachmentId }) else { throw CloudFailure.unavailable }
+    let descriptor = try arrivalOpenAttachment(file)
+    defer { Darwin.close(descriptor) }
+    var info = stat()
+    guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, offset <= info.st_size else { throw CloudFailure.invalidRequest }
+    guard let proof = detail[BackendTaskArrivalLinks.cutKey]["files"].elements?.first(where: { $0["id"].string == attachmentId }) else { throw CloudFailure.unavailable }
+    let before = try arrivalAttachmentProof(file, descriptor: descriptor)
+    guard proof["sha256"].string == before.hash, proof["bytes"].string == String(before.bytes) else { throw CloudFailure.checksumMismatch }
+    let length = Int(min(Int64(min(maximumBytes, CloudArrivalBundle.readBufferBytes)), info.st_size - offset))
+    var bytes = Data(count: length), received = 0
+    while received < length {
+      try Task.checkCancellation()
+      let count = bytes.withUnsafeMutableBytes { raw -> Int in
+        guard let address = raw.baseAddress else { return -1 }
+        return Darwin.pread(descriptor, address.advanced(by: received), length - received, off_t(offset + Int64(received)))
+      }
+      if count < 0, errno == EINTR { continue }
+      guard count > 0 else { throw CloudFailure.unavailable }
+      received += count
+    }
+    let after = try arrivalAttachmentProof(file, descriptor: descriptor)
+    guard after == before else { throw CloudFailure.checksumMismatch }
+    try arrivalCheck()
+    return bytes
+  }
+}
+
+extension BackendTaskStore {
+  /// G42 calls only after draining its real session/Hoot/goals effects while holding its
+  /// engine reservation. This actor owns the last row comparison, pending bytes and file commit.
+  public func arrivalCommitTaskRemoval(_ entry: ArrivalEntry, actor: CloudDeleteActor,
+    lease: BackendArrivalW8Delete.Lease, comparing: BackendTaskRecord) throws {
+    guard entry.kind == "tasks", entry.removed == nil,
+      BackendCloudKindsTasks.kind.id(of: entry.recordId) == comparing.id,
+      BackendArrivalTaskRemovalAuthority.current != nil || (comparing.sessionID == nil && comparing.value["hootTurnOpen"].bool != true
+        && !["running", "queued", "setup"].contains(comparing.process)) else { throw ArrivalReceiveFailure.ownerBusy }
+    let supplied = BackendArrivalB9KeeperTransactions.expected
+    let expected = supplied.isEmpty ? [entry] : supplied.filter { $0.recordId == entry.recordId }
+    try arrivalDeleteTasks(actor: actor, expected: expected, comparing: [comparing], lease: lease, engineCommit: true)
+  }
+
+  /// Receive-side counterpart; verified generation/acceptance is kept before actual row removal.
+  public func arrivalCommitVerifiedTaskRemoval(_ entry: ArrivalEntry, actor: CloudDeleteActor,
+    generation: ArrivalCounter, committedAt: Int64, lease: BackendArrivalW8Delete.Lease,
+    comparing: BackendTaskRecord?) throws {
+    guard entry.kind == "tasks", let id = BackendCloudKindsTasks.kind.id(of: entry.recordId), tasks[id] == comparing,
+      BackendArrivalTaskRemovalAuthority.current != nil || (comparing?.sessionID == nil && comparing?.value["hootTurnOpen"].bool != true
+        && !["running", "queued", "setup"].contains(comparing?.process ?? "stopped")) else { throw ArrivalReceiveFailure.ownerBusy }
+    let intent = try BackendArrivalW8Delete.intent(entry)
+    guard intent.scope == .everywhere, intent == actor.intent(place: intent.place, scope: .everywhere) else { throw CloudFailure.invalidRequest }
+    let context = try arrivalVerifiedRemovalContext(entry, lease: lease)
+    guard context.generation == generation, context.committedAt == committedAt else { throw BackendArrivalW8Delete.Failure.invalidHistory }
+    let expected = try recordDeletes.arrivalOriginals().filter { $0.recordId == entry.recordId && entry.parents.contains($0.versionId) }
+    try arrivalReceiveRemoval(entry, intent: intent, generation: generation, committedAt: committedAt,
+      expected: expected, lease: lease, engineCommit: true)
+  }
+}
+
+extension BackendTaskStore {
+  /// The common W8 caller supplies authenticated retained originals and a freshly read catalog.
+  /// Only its person-only restoration route installs this context; ordinary links/tools cannot.
+  public func arrivalRestore(_ entry: ArrivalEntry,
+    lease: BackendArrivalW8Delete.Lease) async throws -> ArrivalEntry {
+    try arrivalCheck(); try persistence.writable()
+    guard let context = BackendTaskArrivalRestoration.current, context.originals.contains(entry), entry.removed == nil,
+      entry.kind == "tasks", let id = BackendCloudKindsTasks.kind.id(of: entry.recordId),
+      let epoch = arrivalKeyEpoch, let account = arrivalAccount, let enabled = arrivalEnabled,
+      lease.account === arrivalLifetime else { throw BackendArrivalW8Delete.Failure.invalidHistory }
+    let current = context.latest.filter { BackendArrivalW8Delete.identity($0) == BackendArrivalW8Delete.identity(entry) }
+    guard !current.isEmpty, current.allSatisfy({ $0.removed?.group == context.group }) else { throw CloudFailure.versionChanged }
+    for removed in current {
+      guard try BackendArrivalW8Delete.intent(removed).scope == .everywhere else { throw BackendArrivalW8Delete.Failure.invalidAuthority }
+    }
+    let operation = try BackendArrivalB9KeeperTransactions.operation(entry)
+    let links = try BackendTaskArrivalLinks.original(operation)
+    let adapter = try recordDeletes.arrivalCurrentAdapter()
+    let source = try BackendArrivalRecords.tasks(adapter: adapter, keyEpoch: entry.keyEpoch, links: { _ in links },
+      place: { _, _ in throw CloudFailure.unavailable })
+    guard try source.entry(operation) == entry else { throw CloudFailure.checksumMismatch }
+    let version = try CloudBrainMergeVersion(payload: operation.payload.raw)
+    var fields = NativeRPCValue.object(version.fields.map { .init($0.key, $0.value) })
+    for (name, collection) in version.collections {
+      fields = fields.setting(name, .array(collection.keys.sorted().compactMap { collection[$0]?.value }))
+    }
+    fields = RecordsDeleteLedger.clearing(fields).setting("place", .string("tasks"))
+    let restored = BackendCloudKindsTasks.compose(fields, existing: nil, projects: [], open: true).row
+    // Capture the actual local deletion through the adapter's own reservation before proposing
+    // its inverse. The draft therefore follows the real field heads, including this removal.
+    let restoreKey = "arrival-restore:" + account.subjectHash + ":" + entry.recordId + ":" + context.group
+    let hasDraft = try recordDeletes.arrivalWithState(lease: lease) { _, _ in
+      try recordDeletes.arrivalSavedUnlocked(restoreKey) != nil
+    }
+    if !hasDraft { _ = try await adapter.captureLocal() }
+    try arrivalRequireActive(lease: lease)
+    let proposal: ArrivalEntry = try recordDeletes.arrivalWithState(lease: lease) { state, keeper in
+      try lease.require([entry] + current)
+      guard enabled(), recordDeletes.arrivalAccountUnlocked() == account else { throw CloudFailure.versionChanged }
+      if let saved = try recordDeletes.arrivalSavedUnlocked(restoreKey) {
+        guard saved["original"].string == entry.versionId, CloudBrainRecordAdapter.equal(saved["row"], restored) else { throw CloudFailure.versionChanged }
+        let authored = try CloudArrivalWire.decode(ArrivalEntry.self, from: saved["entry"].encodedJSON())
+        guard authored.recordId == entry.recordId, authored.removed == nil,
+          authored.keyEpoch == epoch else { throw CloudFailure.versionChanged }
+        return authored
+      }
+      guard tasks[id] == nil else { throw CloudFailure.versionChanged }
+      if let local = trash[id] {
+        guard local.isLocal, local.value["deletedGroup"].string == context.group else { throw CloudFailure.versionChanged }
+        try keeper.arrivalRetain(action: "restore:" + context.group, itemKey: entry.recordId, kind: "task", content: local.value.encodedJSON())
+      }
+      try state.arrivalRemember(entry)
+      try arrivalVerifyRunLinks(links, state: state); try arrivalVerifyAttachmentLinks(restored)
+      try keeper.arrivalRetain(action: "restore-original:" + context.group, itemKey: entry.recordId, kind: "task",
+        content: CloudArrivalWire.encode(entry))
+      let operation = try recordDeletes.arrivalDraftTaskUnlocked(entity: entry.recordId, value: fields,
+        originalVersions: Set(context.originals.filter { $0.recordId == entry.recordId }.map(\.versionId)), group: context.group)
+      let source = try BackendArrivalRecords.tasks(adapter: adapter, keyEpoch: epoch, links: { _ in links },
+        place: { _, _ in throw CloudFailure.unavailable })
+      let authored = try source.entry(operation)
+      let body = try JSONDecoder().decode(CloudValue.self, from: CloudArrivalWire.encode(authored))
+      // The actual owner intent retains the whole draft before the adapter receives it. Lost
+      // replies reuse this exact UUID/body; no second source revision database is introduced.
+      try recordDeletes.arrivalSaveUnlocked(restoreKey, .object([.init("original", .string(entry.versionId)),
+        .init("entry", body.raw), .init("row", restored)]), restoring: true)
+      return authored
+    }
+    let proposalOperation = try BackendArrivalB9KeeperTransactions.operation(proposal)
+    let prepared = try await adapter.validateIncoming([proposalOperation], files: [])
+    let writer = try recordDeletes.arrivalCurrentTaskOwner()
+    try await BackendArrivalB9KeeperTransactions.$lease.withValue(lease) {
+      _ = try await writer.arrivalApply(prepared,
+        origin: .init(deviceId: account.deviceID, sequence: .zero), links: links, lifetime: lease.account)
+    }
+    try arrivalRequireActive(lease: lease)
+    return try recordDeletes.arrivalWithState(lease: lease) { state, _ in
+      try lease.require([entry] + current)
+      guard enabled(), let local = tasks[id], local.sessionID == nil, local.value["stopped"].bool == true,
+        local.value["hootTurnOpen"].bool != true, trash[id] == nil,
+        try recordDeletes.arrivalHeadsUnlocked(entry.recordId) == [proposal.versionId],
+        try recordDeletes.arrivalTaskShownUnlocked(entry.recordId, row: local.value),
+        try state.arrivalOriginals().contains(proposal) else { throw CloudFailure.versionChanged }
+      try arrivalVerifyAttachmentLinks(local.value); try arrivalVerifyRunLinks(links, state: state)
+      try state.clearIntent(at: entry.recordId); try state.clearMark(at: entry.recordId)
+      return proposal
+    }
+  }
+
+  public func arrivalVerifiedRemovalContext(_ entry: ArrivalEntry,
+    lease: BackendArrivalW8Delete.Lease) throws -> (generation: ArrivalCounter, committedAt: Int64) {
+    try recordDeletes.arrivalWithState(lease: lease) { _, _ in
+      try lease.require([entry])
+      return try recordDeletes.arrivalReceiveContextUnlocked(entry)
+    }
+  }
+}
+
+extension BackendTaskStore {
+  func arrivalHistoryDelete(_ entries: [ArrivalEntry], actor: CloudDeleteActor,
+    lease: BackendArrivalW8Delete.Lease) throws {
+    try arrivalCheck(); try persistence.writable()
+    guard !entries.isEmpty, let account = arrivalAccount, lease.account === arrivalLifetime else { throw CloudFailure.unavailable }
+    let pending = try BackendArrivalB9KeeperTransactions.pending(entries: entries, intent: actor.intent(place: "", scope: .everywhere))
+    try recordDeletes.arrivalWithState(lease: lease) { state, keeper in
+      try lease.require(entries)
+      guard arrivalEnabled?() == true, recordDeletes.arrivalAccountUnlocked() == account else { throw CloudFailure.versionChanged }
+      let selected = try arrivalSelectHistoryHeads(entries, known: state.arrivalOriginals())
+      for entry in selected {
+        let record = try BackendArrivalHistory.record(entry)
+        guard CloudBrainRecordAdapter.equal(runs[record.id], record.value.raw) || CloudBrainRecordAdapter.equal(runs[record.id], ArrivalBrowserHistoryRecords.inert(record.value.raw)) else { throw CloudFailure.versionChanged }
+      }
+      for entry in entries {
+        let record = try BackendArrivalHistory.record(entry)
+        guard record.category == .taskRun,
+          try state.mark(at: entry.recordId) == nil,
+          try state.arrivalOriginals().contains(entry) else { throw CloudFailure.versionChanged }
+        try keeper.arrivalRetain(action: BackendArrivalB9KeeperTransactions.actionIdentity(pending), itemKey: entry.recordId,
+          kind: "taskRun", content: CloudArrivalWire.encode(entry))
+      }
+      try state.arrivalPrepare(pending, expected: entries, actor: actor)
+      let before = (runs, runOrder)
+      for entry in entries {
+        let record = try BackendArrivalHistory.record(entry)
+        runs[record.id] = nil; runOrder.removeAll { $0 == record.id }
+        let body = try JSONDecoder().decode(CloudValue.self, from: CloudArrivalWire.encode(entry))
+        try recordDeletes.arrivalSaveUnlocked("arrival-history-removed:" + account.subjectHash + ":" + entry.recordId,
+          body.raw, restoring: false)
+      }
+      var committed = false
+      do {
+        try flush(.runs, now: true); committed = true
+        if persistence.ownership != .memory {
+          guard try persistence.read(Self.runsFile) == runsFileValue() else { throw ArrivalReceiveFailure.ownerVerification }
+        }
+        try state.arrivalApplied(pending)
+      } catch { if !committed { (runs, runOrder) = before }; throw error }
+    }
+  }
+
+  /// Called only from W8's verified-publication route, with the exact retained context on disk.
+  func arrivalHistoryReceiveRemoval(_ entry: ArrivalEntry, intent: CloudDeleteIntent,
+    generation: ArrivalCounter, committedAt: Int64, lease: BackendArrivalW8Delete.Lease) throws {
+    try arrivalCheck(); try persistence.writable()
+    guard entry.kind == BackendArrivalHistory.kind, intent.scope == .everywhere,
+      try BackendArrivalW8Delete.intent(entry) == intent, let account = arrivalAccount,
+      lease.account === arrivalLifetime else { throw CloudFailure.invalidRequest }
+    try recordDeletes.arrivalWithState(lease: lease) { state, keeper in
+      try lease.require([entry])
+      let context = try recordDeletes.arrivalReceiveContextUnlocked(entry)
+      guard context.0 == generation, context.1 == committedAt else { throw BackendArrivalW8Delete.Failure.invalidHistory }
+      guard arrivalEnabled?() == true, recordDeletes.arrivalAccountUnlocked() == account else { throw CloudFailure.unavailable }
+      let allOriginals = try state.arrivalOriginals().filter { $0.recordId == entry.recordId }
+      let originals = try state.arrivalOriginals().filter { $0.recordId == entry.recordId && entry.parents.contains($0.versionId) }
+      guard !originals.isEmpty else { throw CloudFailure.unavailable }
+      let hasCurrent = try originals.contains { runs[try BackendArrivalHistory.record($0).id] != nil }
+      if hasCurrent { try arrivalValidateHistoryHeads(expected: originals, known: allOriginals) }
+      var ids = Set<String>()
+      for original in originals {
+        let record = try BackendArrivalHistory.record(original)
+        guard record.category == .taskRun else { throw CloudFailure.unavailable }
+        if let current = runs[record.id] {
+          guard CloudBrainRecordAdapter.equal(current, record.value.raw) || CloudBrainRecordAdapter.equal(current, ArrivalBrowserHistoryRecords.inert(record.value.raw)) else { throw CloudFailure.versionChanged }
+        }
+        ids.insert(record.id)
+        try keeper.arrivalRetain(action: intent.group, itemKey: entry.recordId, kind: "taskRun", content: CloudArrivalWire.encode(original))
+      }
+      // Exact signed entry, generation and service committedAt precede the first destructive write.
+      try state.arrivalReceived(entry, generation: generation, committedAt: committedAt)
+      let before = (runs, runOrder)
+      for id in ids { runs[id] = nil }
+      runOrder.removeAll { ids.contains($0) }
+      let body = try JSONDecoder().decode(CloudValue.self, from: CloudArrivalWire.encode(entry))
+      try recordDeletes.arrivalSaveUnlocked("arrival-history-removed:" + account.subjectHash + ":" + entry.recordId, body.raw, restoring: false)
+      var committed = false
+      do {
+        try flush(.runs, now: true); committed = true
+        if persistence.ownership != .memory {
+          guard try persistence.read(Self.runsFile) == runsFileValue() else { throw ArrivalReceiveFailure.ownerVerification }
+        }
+        try keeper.arrivalAcceptVerified(action: intent.group, generation: generation, committedAt: committedAt)
+        // Keep the original references for exact replay; the active inventory excludes the
+        // durable suppression marker, while raw material remains in its ordinary keeper.
+      } catch { if !committed { (runs, runOrder) = before }; throw error }
+    }
+  }
+}
+
+extension BackendTaskStore {
+  func arrivalHistoryReplay(_ pending: BackendArrivalW8Delete.PendingPublication, expected: [ArrivalEntry],
+    actor: CloudDeleteActor, lease: BackendArrivalW8Delete.Lease) throws {
+    try arrivalRequireActive(lease: lease)
+    try recordDeletes.arrivalWithState(lease: lease) { state, _ in
+      try lease.require(expected)
+      guard arrivalEnabled?() == true else { throw CloudFailure.unavailable }
+      let selected = try arrivalSelectHistoryHeads(expected, known: state.arrivalOriginals())
+      guard expected.allSatisfy({ $0.kind == BackendArrivalHistory.kind }) else { throw CloudFailure.invalidRequest }
+      for entry in selected {
+        let row = try BackendArrivalHistory.record(entry)
+        if let current = runs[row.id], current != row.value.raw && current != ArrivalBrowserHistoryRecords.inert(row.value.raw) {
+          throw CloudFailure.versionChanged
+        }
+      }
+      let before = (runs, runOrder)
+      for entry in expected {
+        let row = try BackendArrivalHistory.record(entry)
+        runs[row.id] = nil; runOrder.removeAll { $0 == row.id }
+      }
+      var committed = false
+      do {
+        try flush(.runs, now: true); committed = true
+        if persistence.ownership != .memory {
+          guard try persistence.read(Self.runsFile) == runsFileValue() else { throw ArrivalReceiveFailure.ownerVerification }
+        }
+        try state.arrivalApplied(pending)
+      } catch { if !committed { (runs, runOrder) = before }; throw error }
+    }
+  }
+
+  public func arrivalHistoryEvidence(keyEpoch: Int, authority: BackendArrivalW5Browser.Authority,
+    enabled: @Sendable () -> Bool = { true }) throws -> [BackendArrivalDelegatedEvidence.Fact] {
+    let inventory = try arrivalHistoryInventory(keyEpoch: keyEpoch, authority: authority, enabled: enabled)
+    let partitions = Dictionary(grouping: inventory.entries, by: { $0.projectId ?? "" })
+    let keys = partitions.isEmpty ? [""] : partitions.keys.sorted()
+    let facts: [BackendArrivalDelegatedEvidence.Fact] = try keys.map { key in
+      let entries = partitions[key] ?? []
+      let bytes = try entries.reduce(Int64(0)) { count, entry in
+        let (next, overflow) = count.addingReportingOverflow(entry.rawBytes.value)
+        guard !overflow else { throw CloudFailure.invalidRequest }
+        return next
+      }
+      var digest = SHA256()
+      digest.update(data: Data("task-run-archive-1\n".utf8))
+      for entry in entries {
+        let body = try CloudArrivalWire.encode(entry)
+        var length = UInt64(body.count).bigEndian
+        withUnsafeBytes(of: &length) { digest.update(data: Data($0)) }
+        digest.update(data: body)
+      }
+      return .init(sourceId: "task-run-archive", kind: BackendArrivalHistory.kind,
+        projectId: key.isEmpty ? nil : key,
+        coverage: .complete(items: Int64(entries.count), bytes: bytes,
+          root: digest.finalize().map { String(format: "%02x", $0) }.joined()))
+    }
+    try BackendArrivalDelegatedEvidence.validate(facts, expectedSourceIds: ["task-run-archive"])
+    return facts
+  }
+
+  /// No forwarding Task is created: the existing archive terminates its own subscriptions on
+  /// exact account detach, and each pull checks both captured lifetimes before and after waiting.
+  public func arrivalHistoryChanges() throws -> AsyncThrowingStream<String, Error> {
+    try arrivalCheck()
+    guard let lifetime = arrivalLifetime, let attachment = arrivalAttachment else { throw CloudFailure.unavailable }
+    let reader = BackendTaskArrivalHistoryChanges(stream: cloudTaskNotices(), lifetime: lifetime, attachment: attachment)
+    return AsyncThrowingStream(unfolding: { try await reader.next() })
+  }
+}
+
+private actor BackendTaskArrivalHistoryChanges {
+  private var iterator: AsyncStream<Void>.Iterator
+  private let lifetime: CloudArrivalWriteLifetime
+  private let attachment: CloudArrivalWriteLifetime
+  init(stream: AsyncStream<Void>, lifetime: CloudArrivalWriteLifetime, attachment: CloudArrivalWriteLifetime) {
+    iterator = stream.makeAsyncIterator(); self.lifetime = lifetime; self.attachment = attachment
+  }
+  func next() async throws -> String? {
+    try lifetime.check(); try attachment.check()
+    var pull = iterator
+    let event = await pull.next(isolation: self)
+    iterator = pull
+    try lifetime.check(); try attachment.check()
+    return event == nil ? nil : BackendArrivalHistory.kind
+  }
+}
+
+extension BackendTaskStore {
+  /// Compatibility calls with an Arrival cut still acquire this store's attachment fence. A
+  /// captured cut from a retired graph cannot fall back to the account-only legacy write.
+  func arrivalWriteLegacyFields(_ value: NativeRPCValue, trash toTrash: Bool, expecting: NativeRPCValue?,
+    lifetime: CloudArrivalWriteLifetime, bookkeeping: @escaping @Sendable () throws -> Void) throws {
+    try arrivalCheck()
+    guard lifetime === arrivalLifetime, let attachment = arrivalAttachment,
+      let id = value["id"].string, let enabled = arrivalEnabled else { throw CloudFailure.unavailable }
+    let lease = BackendArrivalW8Delete.Lease(account: lifetime, attachment: attachment)
+    try recordDeletes.arrivalWithState(lease: lease) { state, _ in
+      guard enabled(), (tasks[id] ?? trash[id])?.value == expecting,
+        try state.mark(at: BackendCloudKindsTasks.kind.entity(id)) == nil else { throw CloudFailure.versionChanged }
+      try arrivalVerifyAttachmentLinks(value)
+      try arrivalVerifyRunLinks(BackendTaskArrivalLinks.read(value), state: state)
+      try cloudKindsWrite(value, trash: toTrash)
+      if persistence.ownership != .memory {
+        guard try persistence.read("tasks.json") == tasksFileValue() else { throw ArrivalReceiveFailure.ownerVerification }
+      }
+      let entity = BackendCloudKindsTasks.kind.entity(id)
+      try recordDeletes.arrivalSaveUnlocked("speaks:" + entity, .bool(true), restoring: false)
+      if !toTrash { try recordDeletes.arrivalClearSavedUnlocked(RecordsDeleteLedger.agedKey(entity)) }
+      try bookkeeping()
+    }
+  }
+}
+
+extension BackendTaskStore {
+  func arrivalRequireActive(lease: BackendArrivalW8Delete.Lease) throws {
+    try arrivalCheck()
+    guard lease.account === arrivalLifetime else { throw CloudFailure.versionChanged }
+    try lease.check()
+  }
+}
+
+extension BackendTaskStore {
+  func arrivalVerifyOriginalLinks(_ operation: CloudOperation, links: BackendArrivalRecords.TaskLinks) async throws -> Bool {
+    let capture = try await arrivalLinkCapture()
+    let actual = try await arrivalReadLinks(taskId: operation.entityId)
+    guard try BackendArrivalE2Tasks.equal(capture(operation), links),
+      try BackendArrivalE2Tasks.equal(actual, links) else { return false }
+    let fields = try CloudBrainMergeVersion(payload: operation.payload.raw).fields
+    let original = NativeRPCValue.object(fields.map { .init($0.key, $0.value) })
+    // Compare reopened bytes against the ORIGINAL proof, rather than a hash of today's row.
+    try arrivalVerifyAttachmentLinks(original)
+    return true
+  }
+}
+
+extension BackendTaskStore {
+  func arrivalRestoreHistory(_ entry: ArrivalEntry, lease: BackendArrivalW8Delete.Lease) throws -> ArrivalEntry {
+    try arrivalRequireActive(lease: lease); try persistence.writable()
+    guard let context = BackendTaskArrivalRestoration.current, context.originals.contains(entry),
+      entry.removed == nil, let account = arrivalAccount, let epoch = arrivalKeyEpoch,
+      let attachment = arrivalAttachment else { throw BackendArrivalW8Delete.Failure.invalidHistory }
+    let record = try BackendArrivalHistory.record(entry)
+    guard record.category == .taskRun, record.files.isEmpty else { throw CloudFailure.unavailable }
+    let current = context.latest.filter { BackendArrivalW8Delete.identity($0) == BackendArrivalW8Delete.identity(entry) }
+    guard !current.isEmpty, current.allSatisfy({ $0.removed?.group == context.group }) else { throw CloudFailure.versionChanged }
+    for tombstone in current {
+      guard try BackendArrivalW8Delete.intent(tombstone).scope == .everywhere else { throw CloudFailure.invalidRequest }
+    }
+    let key = "arrival-history-restore:" + account.subjectHash + ":" + entry.recordId + ":" + context.group
+    return try recordDeletes.arrivalWithState(lease: lease) { state, keeper in
+      try attachment.withMutation {
+        try lease.require([entry] + current)
+        guard arrivalEnabled?() == true, recordDeletes.arrivalAccountUnlocked() == account else { throw CloudFailure.unavailable }
+        let authored: ArrivalEntry
+        if let saved = try recordDeletes.arrivalSavedUnlocked(key) {
+          authored = try CloudArrivalWire.decode(ArrivalEntry.self, from: saved.encodedJSON())
+          guard try BackendArrivalHistory.record(authored) == record,
+            runs[record.id] == nil || CloudBrainRecordAdapter.equal(runs[record.id], ArrivalBrowserHistoryRecords.inert(record.value.raw)) else { throw CloudFailure.versionChanged }
+        } else {
+          guard runs[record.id] == nil, let now = recordDeletes.arrivalServiceTimeUnlocked(), now > 0,
+            let parentTime = current.map(\.modifiedAt).max(), parentTime < Int64.max else { throw CloudFailure.versionChanged }
+          try keeper.arrivalRetain(action: "restore-history:" + context.group, itemKey: entry.recordId,
+            kind: "taskRun", content: CloudArrivalWire.encode(entry))
+          authored = try BackendArrivalHistory.entry(record, revision: .init(id: UUID().uuidString.lowercased(),
+            parents: Array(Set(current.map(\.versionId) + [entry.versionId])).sorted(), deviceId: account.deviceID,
+            modifiedAt: max(now, parentTime + 1), keyEpoch: epoch))
+          let body = try JSONDecoder().decode(CloudValue.self, from: CloudArrivalWire.encode(authored))
+          try recordDeletes.arrivalSaveUnlocked(key, body.raw, restoring: true)
+        }
+        try state.arrivalRemember(authored)
+        let before = (runs, runOrder)
+        arrivalRunImages[record.id] = ArrivalBrowserHistoryRecords.inert(record.value.raw)
+        runs[record.id] = ArrivalBrowserHistoryRecords.inert(record.value.raw)
+        if !runOrder.contains(record.id) { runOrder.append(record.id) }
+        var committed = false
+        do {
+          try flush(.runs, now: true); committed = true
+          if persistence.ownership != .memory {
+            guard try persistence.read(Self.runsFile) == runsFileValue() else { throw ArrivalReceiveFailure.ownerVerification }
+          }
+          try recordDeletes.arrivalClearSavedUnlocked("arrival-history-removed:" + account.subjectHash + ":" + entry.recordId)
+          try state.clearIntent(at: entry.recordId); try state.clearMark(at: entry.recordId)
+        } catch { if !committed { (runs, runOrder) = before }; throw error }
+        return authored
+      }
+    }
+  }
+}
+
+extension BackendTaskStore {
+  private func arrivalValidateHistoryHeads(expected: [ArrivalEntry], known: [ArrivalEntry]) throws {
+    for original in expected {
+      for other in known where other.kind == BackendArrivalHistory.kind && other.recordId == original.recordId && other.versionId != original.versionId {
+        if expected.contains(other) { continue }
+        if try BackendArrivalB9KeeperTransactions.preferred(other, over: original, known: known) { throw CloudFailure.versionChanged }
+      }
+    }
+  }
+}
+
+extension BackendTaskStore {
+  private func arrivalSelectHistoryHeads(_ expected: [ArrivalEntry], known: [ArrivalEntry]) throws -> [ArrivalEntry] {
+    try arrivalValidateHistoryHeads(expected: expected, known: known)
+    return try Dictionary(grouping: expected, by: BackendArrivalW8Delete.identity).values.map { entries in
+      guard var selected = entries.first else { throw CloudFailure.invalidRequest }
+      for other in entries.dropFirst() {
+        if try BackendArrivalB9KeeperTransactions.preferred(other, over: selected, known: known) { selected = other }
+      }
+      return selected
+    }
+  }
 }

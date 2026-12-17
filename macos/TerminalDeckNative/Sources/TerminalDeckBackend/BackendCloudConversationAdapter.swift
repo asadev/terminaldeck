@@ -3,14 +3,22 @@ import TerminalDeckNativeCore
 
 public actor BackendCloudConversationAdapter: CloudDomainAdapter {
   public nonisolated let inventoryRows: [String]
-  private let roots: [CloudConversationRoot]
+  private var roots: [CloudConversationRoot]
   private let provider: CloudConversationProvider
   private let chunks: BackendCloudConversationChunks
   private let archive: BackendCloudConversationArchive
   private let reconciler: BackendCloudConversationReconciler
   private let deviceID: String
   private let blocked: [String]
+  private var captureAdmission: @Sendable (CloudConversationFile) async throws -> Bool = { _ in true }
+  public func setCaptureAdmission(_ admit: @escaping @Sendable (CloudConversationFile) async throws -> Bool) { captureAdmission = admit }
   private var verification: (receipt: CloudImportReceipt, operations: [CloudOperation])?
+  /// The retained account/profile owner refreshes its complete selection after a home is added.
+  /// Domain registration stays unchanged; an inactive home never needs a live session to be captured.
+  public func setRoots(_ roots: [CloudConversationRoot]) throws {
+    guard !roots.isEmpty, roots.allSatisfy({ $0.provider == provider }) else { throw CloudFailure.invalidRequest }
+    self.roots = roots
+  }
   /// Every store must belong to the same signed-in account; a mixed construction is refused.
   public init(provider: CloudConversationProvider, roots: [CloudConversationRoot], chunks: BackendCloudConversationChunks,
               archive: BackendCloudConversationArchive, reconciler: BackendCloudConversationReconciler, deviceID: String,
@@ -37,7 +45,7 @@ public actor BackendCloudConversationAdapter: CloudDomainAdapter {
   /// Only operations authored by this device are offered; imported history is never re-sent.
   public func snapshotPages(cut: CloudSnapshotCut) async -> AsyncThrowingStream<CloudDomainSnapshot, Error> {
     do {
-      let reader = try CloudConversationExport(roots: roots, chunks: chunks, journal: reconciler, deviceID: deviceID, cut: cut)
+      let reader = try CloudConversationExport(roots: roots, chunks: chunks, journal: reconciler, deviceID: deviceID, cut: cut, admit: captureAdmission)
       let blocked = blocked, deviceID = deviceID
       return AsyncThrowingStream(unfolding: {
         guard let page = try await reader.next() else { return nil }

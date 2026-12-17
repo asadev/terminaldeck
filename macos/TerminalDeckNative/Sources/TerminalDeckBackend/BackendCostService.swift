@@ -97,8 +97,14 @@ public actor BackendCostService {
     /// `named`: the conversation the session is in. Then only that transcript is found and checked (28 Oct, CPU: the
     /// usage bar asked about once a second per shown session, and every call listed and proved every transcript in
     /// the folder, 41 to 100 of them, to keep one).
-    public func sessionTranscripts(folder: String, context: NativeRPCContext, named: String? = nil) async throws -> (scope: NativeTranscriptScope, files: [NativeTranscriptFile]) {
-        let scope = try Self.sessionScope(try await scopeProvider(nil, context), folder: folder)
+    public func sessionTranscripts(folder: String, context: NativeRPCContext, named: String? = nil, configDirectory: String? = nil) async throws -> (scope: NativeTranscriptScope, files: [NativeTranscriptFile]) {
+        var scope = try Self.sessionScope(try await scopeProvider(nil, context), folder: folder)
+        if let configDirectory {
+            try await authorizeDataDirectory(configDirectory, context: context)
+            scope.configDirectory = configDirectory
+            scope.additionalConfigDirectories = []
+            scope.deviceHomesRoot = nil
+        }
         _ = try await projects.files.authority.authorize(folder, context: context, intent: .read)
         var found: [NativeTranscriptFile] = [], seen = Set<String>()
         for directory in try NativeTranscriptPaths.projectDirectories(folder, scope: scope) {

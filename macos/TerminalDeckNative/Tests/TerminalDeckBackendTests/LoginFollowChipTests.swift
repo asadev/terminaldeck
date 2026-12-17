@@ -13,7 +13,7 @@ struct LoginFollowChipTests {
     private func launch(_ runtime: BackendF4Runtime) async throws -> BackendAccountLaunch {
         try await runtime.adapter.resolve(BackendCreateSessionInput(cwd: runtime.root.path, cols: 80, rows: 24, provider: "claude"),
             provider: BackendProviderSpec(id: "claude", command: "/bin/true", args: [], resumeArgs: []),
-            loginPath: "/usr/bin:/bin", context: BackendLaunchContext(isAppComposed: true))
+            loginPath: "/usr/bin:/bin", context: BackendLaunchContext(isAppComposed: true, fromWindow: true))
     }
     @Test func signedOutDefaultStartsOnMatchingSavedLoginAndNamesIt() async throws {
         let runtime = try await BackendF4Runtime.wire()
@@ -105,6 +105,96 @@ struct LoginFollowChipTests {
             _ = await runtime.dispose(removeRoot: true)
         } catch { _ = await runtime.dispose(removeRoot: true); throw error }
     }
+    @Test func startupReadiesHootWithTwoMatchingSavedLoginsAndNoPreferredID() async throws {
+        let runtime = try await BackendF4Runtime.wire()
+        do {
+            let second = try await runtime.create("Second")
+            let first = try await runtime.create("First")
+            try remembered("work@example.com", folder: runtime.configuration.homeDirectory)
+            for profile in [second, first] {
+                try remembered("work@example.com", folder: URL(fileURLWithPath: profile.configDir))
+            }
+            await runtime.adapter.setSignInCheck { profile, _ in profile.system ? "signed-out" : "signed-in" }
+            let profiles = await runtime.profiles
+            let ready = BackendHootReadyDefaults(settings: BackendAppSettingsStore(userData: runtime.root), enabled: true,
+                profiles: { provider, folder in
+                    let selected = try await profiles.resolve(sessionProfileID: nil, projectPath: folder, provider: provider.rawValue)
+                    return [selected]
+                }, available: { $0 == .claude }, signedIn: { profile, _ in !profile.system })
+            let initial = try await ready.read(projectPath: runtime.root.path)
+            #expect(initial.ready && initial.profile?.id == first.id)
+
+            try await profiles.markUsed(id: first.id, projectPath: "/another/first-project")
+            try await profiles.markUsed(id: second.id, projectPath: "/another/second-project")
+            let recent = try await ready.read(projectPath: runtime.root.path)
+            #expect(recent.ready && recent.profile?.id == second.id)
+
+            try await profiles.setDefault(first.id)
+            let app = try await profiles.resolve(sessionProfileID: "system", projectPath: nil, provider: "claude")
+            #expect(app.id == first.id, "a matching app preference outranks use in another project")
+            #expect(try await profiles.snapshot().levels.app["claude"] == first.id)
+            _ = await runtime.dispose(removeRoot: true)
+        } catch { _ = await runtime.dispose(removeRoot: true); throw error }
+    }
+    #if TD_HOST_ACCOUNT_BRIDGE
+    @Test func retainedHostChoiceErrorRetriesUnattendedReadWithAMatchingID() async throws {
+        let root = try BackendF4Runtime.makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = try BackendF4Runtime.configuration(root)
+        try remembered("work@example.com", folder: configuration.homeDirectory)
+        var local = LoginAgainTests.system
+        local.configDir = configuration.systemDirectory("claude")
+        let system = local
+        let first = LoginAgainTests.kept
+        var duplicate = first
+        duplicate.id = first.id + "-2"
+        var other = first
+        other.id = "a-different-account"
+        let listed = [system, duplicate, other, first], otherID = other.id
+        let snapshot = BackendHOSTAccountControlProfiles(.init(profiles: Array(listed.dropFirst()), defaultProfileID: nil,
+            projectDefaults: [:], systemNames: [:]))
+        let paths = try BackendHOSTPaths(dataDirectory: configuration.dataDirectory)
+        _ = try paths.secret(create: true)
+        let server = try BackendHOSTServer(paths: paths, hostVersion: "fixture", manager: BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in }),
+            launch: { _ in throw BackendHOSTFailure.unavailable }, snapshot: { _ in nil }, onIdle: {}, resource: { method, payload in
+                #expect(method == "account.facade")
+                let request = try JSONDecoder().decode(BackendHOSTAccountControlRequest.self, from: payload)
+                let args = try request.arguments()
+                #expect(!request.mutation)
+                switch request.channel {
+                case "host.profiles.resolve":
+                    guard let picked = args.first?["sessionProfileId"].string,
+                          let profile = listed.first(where: { $0.id == picked && !$0.system }) else {
+                        throw BackendAccountFailure(BackendDefaultClaudeLogin.chooseMarker)
+                    }
+                    return try JSONEncoder().encode(profile)
+                case "host.profiles.list": return try JSONEncoder().encode(listed)
+                case "host.profiles.snapshot": return try JSONEncoder().encode(snapshot)
+                case "profiles:signin":
+                    let email = args.first?.string == otherID ? "other@example.com" : "work@example.com"
+                    return try NativeRPCValue.object([.init("state", .string("signed-in")), .init("account", .string(email))]).encodedJSON()
+                default: throw BackendHOSTFailure.invalid("Unexpected fixture request.")
+                }
+            })
+        defer { server.stopListening() }
+        let client = try BackendHOSTClient(paths: paths)
+        defer { client.detach() }
+        let context = BackendF4Runtime.context, attachment = UUID()
+        let authority = BackendHOSTAccountControlAuthority(hostInstance: client.hello.instance, currentAttachment: { attachment },
+            authorizeRPC: { actual, _, _ in #expect(actual.ownerID == context.ownerID) },
+            authorizeMetadata: { _ in }, authorizeMutation: { _ in Issue.record("Startup must remain read-only") })
+        let frontend = BackendHOSTAccountControlFrontend(client: client, authority: authority, configuration: configuration)
+        let startup = try await frontend.resolve(sessionProfileID: nil, projectPath: root.path, provider: "claude", context: context)
+        #expect(startup.id == first.id)
+        do {
+            _ = try await BackendDefaultClaudeLogin.$asksForChoice.withValue(true) {
+                try await frontend.resolve(sessionProfileID: nil, projectPath: root.path, provider: "claude", context: context)
+            }
+            Issue.record("The older host’s Switch choice must still reach the new session")
+        } catch { #expect(error.localizedDescription.contains(BackendDefaultClaudeLogin.chooseMarker)) }
+    }
+    #endif
+
     @Test func onlySavedLoginIsUsedOnlyWhenDefaultRemembersNoEmail() throws {
         let saved = LoginAgainTests.kept
         #expect(BackendDefaultClaudeLogin.candidates(remembered: nil, signedIn: [saved], emails: [:]) == [saved])

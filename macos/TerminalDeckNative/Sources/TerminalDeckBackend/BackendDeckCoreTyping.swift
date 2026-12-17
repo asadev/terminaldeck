@@ -51,8 +51,10 @@ public enum BackendDeckCoreTyping {
             if index < keys.count - 1 { try await clock.sleep(key.bytes == "\u{1b}" ? escapeGapMs : gapMs) }
         }
     }
-    public static func typeLine(write: @Sendable (String) async throws -> Void, text: String, submit: Bool, clock: BackendDeckCoreBriefClock = .real) async throws {
-        try Task.checkCancellation(); try await write(submit && text.contains("@") ? text + " " : text)
+    public static func typeLine(write: @Sendable (String) async throws -> Void, text: String, submit: Bool, bracketed: Bool = false, clock: BackendDeckCoreBriefClock = .real) async throws {
+        // Explicit boundaries keep the CLI paste detector from separating the final bytes of a long message.
+        let line = submit && text.contains("@") ? text + " " : text
+        try Task.checkCancellation(); try await write(TerminalText.pasteData(line, bracketed: bracketed))
         if submit { try await clock.sleep(submitGapMs); try Task.checkCancellation(); try await write("\r") }
     }
 }

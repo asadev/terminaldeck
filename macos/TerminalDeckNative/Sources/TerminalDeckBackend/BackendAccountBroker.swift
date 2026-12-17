@@ -1145,3 +1145,62 @@ public actor BackendAccountBroker {
         try? FileManager.default.removeItem(at: URL(fileURLWithPath: shimDirectory, isDirectory: true))
     }
 }
+
+extension BackendAccountBroker {
+    struct CloudCredentialSnapshot: Sendable {
+        let usesKeychain: Bool
+        let slots: [String: String]
+    }
+    private func cloudKeychainSlots(_ profile: BackendAccountProfile) async throws -> [String: (service: String, user: String)] {
+        guard !closed, try await profiles.find(profile.id) == profile else { throw CloudFailure.versionChanged }
+        if profile.provider == "gemini", profile.system {
+            return ["keychain:gemini-cli-oauth": ("gemini-cli-oauth", "main-account")]
+        }
+        guard profile.provider == "claude", let source = await BackendAccountVaultServer.sourceFor(profile.id, deps: deps),
+            case .keychain(let directory) = source else { return [:] }
+        return Dictionary(uniqueKeysWithValues: ["keychain:Claude Code-credentials", "keychain:Claude Code"].map {
+            ($0, (service: BackendAccountShimParsing.serviceName(slot: $0, directory: directory), user: keychainUser))
+        })
+    }
+    /// Read the selected provider's exact service/account, through the same runner as live sessions.
+    func cloudCredentialSnapshot(_ profile: BackendAccountProfile) async throws -> CloudCredentialSnapshot {
+        let destinations = try await cloudKeychainSlots(profile)
+        var slots: [String: String] = [:]
+        for (slot, destination) in destinations {
+            let answer = await realSecurity(["find-generic-password", "-a", destination.user, "-w", "-s", destination.service], nil)
+            try Task.checkCancellation()
+            guard !closed, try await profiles.find(profile.id) == profile else { throw CloudFailure.versionChanged }
+            if answer.code == BackendAccountShimParsing.exitNotFound { continue }
+            guard answer.code == 0 else { throw CloudFailure.unavailable }
+            let value = answer.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty { slots[slot] = value }
+        }
+        return .init(usesKeychain: !destinations.isEmpty, slots: slots)
+    }
+    func cloudMergeKeychain(_ profile: BackendAccountProfile, slot: String, value: String,
+        requireWriter: @Sendable () throws -> Void) async throws -> CloudApplyStatus? {
+        let snapshot = try await cloudCredentialSnapshot(profile)
+        guard snapshot.usesKeychain else { return nil }
+        guard let destination = try await cloudKeychainSlots(profile)[slot] else { throw CloudFailure.invalidRequest }
+        if let held = snapshot.slots[slot] { return held == value ? .alreadyPresent : .keptBoth }
+        let command = BackendAccountVaultServer.keychainCommand(.add(slot: slot, suffix: nil, value: value), service: destination.service, user: destination.user)
+        try requireWriter()
+        // Add only: a key written by its provider during the read cannot be overwritten.
+        _ = await realSecurity(command.argv, command.stdin?.replacingOccurrences(of: "add-generic-password -U ", with: "add-generic-password "))
+        let actual = try await cloudCredentialSnapshot(profile)
+        guard let held = actual.slots[slot] else { throw CloudFailure.unavailable }
+        return held == value ? .applied : .keptBoth
+    }
+    func cloudRemoveKeychain(_ profile: BackendAccountProfile, slot: String, expecting: String,
+        requireWriter: @Sendable () throws -> Void) async throws -> Bool? {
+        let snapshot = try await cloudCredentialSnapshot(profile)
+        guard snapshot.usesKeychain else { return nil }
+        guard let destination = try await cloudKeychainSlots(profile)[slot] else { throw CloudFailure.invalidRequest }
+        guard let held = snapshot.slots[slot] else { return true }
+        guard held == expecting else { return false }
+        try requireWriter()
+        let answer = await realSecurity(["delete-generic-password", "-a", destination.user, "-s", destination.service], nil)
+        guard answer.code == 0 || answer.code == BackendAccountShimParsing.exitNotFound else { throw CloudFailure.unavailable }
+        return try await cloudCredentialSnapshot(profile).slots[slot] == nil
+    }
+}

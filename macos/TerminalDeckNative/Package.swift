@@ -108,7 +108,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TerminalDeckNativeCoreTests",
-            dependencies: ["TerminalDeckNativeCore"],
+            dependencies: ["TerminalDeckNativeCore", "TerminalDeckBackend"],
             swiftSettings: hostReleaseSettings
         ),
         .testTarget(

@@ -24,7 +24,7 @@ struct CloudBootWiringUITests {
         #expect(NativeCloudBrainRegistration.bootFilesOn)
         #expect(NativeCloudBrainRegistration.brainDomains.contains(CloudBrainFilesFormat.domain(CloudBootFilesFormat.inventoryRow)))
         // No account: nothing of boot files is built, no tool.
-        #expect(BackendCloudOverviewBuilder.inventory(.bootFiles) == [CloudBootFilesFormat.inventoryRow])
+        #expect(BackendCloudOverviewBuilder.inventory(.bootFiles) == [CloudBootFilesFormat.inventoryRow, CloudProjectFoldersRules.inventoryRow])
         let model = NativeCloudBoot()
         #expect(model.boot == nil)
         let entries = try await model.toolEntries(visible: { true })

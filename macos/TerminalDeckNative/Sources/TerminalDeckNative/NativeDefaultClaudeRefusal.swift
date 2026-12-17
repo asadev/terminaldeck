@@ -56,7 +56,7 @@ struct NativeDefaultClaudeRefusal: View {
                 }
             }
             do {
-                let value = try await EngineBridge.shared.invoke("profiles:resolve", [["sessionProfileId": "system", "projectPath": cwd ?? "", "provider": "claude"]])
+                let value = try await EngineBridge.shared.invoke("profiles:resolve", [["sessionProfileId": "system", "projectPath": cwd ?? "", "provider": "claude", "askClaudeChoice": true]])
                 let id = (value as? [String: Any])?["id"] as? String
                 target = choices.first { $0.id == id }
                 if let id, let email = emails[id] { target?.name = email }

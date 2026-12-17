@@ -108,6 +108,15 @@ extension NativeCloudContentsModel {
     /// Reads what is open now: the chosen version's text, else the item's. Called whenever the selection changes.
     func open() async {
         guard let item = selectedItem else { opened = nil; return }
+        do {
+            if let value = try await NativeArrivalWavePresentation.shared.open(item, versionChosen, arrivalAllowsBinRead) {
+                opened = value
+                return
+            }
+        } catch {
+            opened = .init(itemId: item.id, versionId: versionChosen, text: nil, line: "Could not read this Cloud item")
+            return
+        }
         if item.kind == .instructionFiles, fileVersions[item.id] == nil { await loadFileVersions(item) }
         let versionId = versionChosen
         var text: String?
@@ -349,6 +358,9 @@ extension NativeCloudContentsModel {
         do { try await files.putBack(path); return nil } catch { return Self.couldNotPutBack }
     }
     func performUseVersion(_ item: BackendCloudContents.Item, _ version: BackendCloudContents.Version) async -> String? {
+        do {
+            if try await NativeArrivalWavePresentation.shared.useVersion(item, version, arrivalAllowsBinRead) { return nil }
+        } catch { return Self.couldNotUse }
         guard version.canUse, let handle = handles[item.id], let relative = handle.relative else { return Self.couldNotUse }
         if item.kind == .instructionFiles {
             guard let hash = keptHashes[version.id] else { return Self.couldNotUse }
@@ -586,7 +598,9 @@ enum NativeCloudDeleteOwners {
         if let memory = await NativeCloudFileOps.store() { owners["memory"] = memory }
         if let folder = NativeCloudFolder.current { owners["cloudFolder"] = folder }
         if let artifacts = NativeCloudArtifacts.shared.owner { owners["artifacts"] = artifacts }
-        // Sessions in the Cloud: a chat's copy (into the Bin by hand, or by an AI's `cloud.delete`).
+        // G21 extends this actor. Its raw publication adapter is W8's sole chat writer;
+        // the existing readable-chat Bin keeps its own methods, without raw manual actions.
+        let arrivalOwners = await NativeArrivalWavePresentation.shared.deleteOwners()
         if let chats = NativeCloudChats.shared.deleteOwner { owners[BackendCloudChatsDeleteOwner.kind] = chats }
         if let boot = NativeCloudBoot.shared.boot { owners["boot"] = boot }
         if let tasks = NativeCloudBrainRegistration.kinds?.tasks { owners["task"] = tasks }
@@ -599,6 +613,9 @@ enum NativeCloudDeleteOwners {
             for source in secretSources {
                 if let owner = await graph.deleteOwner(sourceId: source) { owners["secrets|" + source] = owner }
             }
+        }
+        for (route, owner) in arrivalOwners where route != BackendCloudChatsDeleteOwner.kind {
+            owners[route] = owner
         }
         return owners
     }

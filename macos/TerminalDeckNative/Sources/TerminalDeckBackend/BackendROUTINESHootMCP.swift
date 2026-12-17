@@ -45,8 +45,8 @@ public enum BackendROUTINESHootMCP {
                 }
                 if operation == "set" {
                     let field = try arguments["field"].requireString("field")
-                    // Bypass is the owner's own choice in Hoot's settings; no AI app or key may set or widen to it.
-                    if field == "permissionMode", let mode = arguments["value"].string, BackendHootChatStore.bypassModes.contains(mode) || mode == "allow" {
+                    // The connected Full-control agent may configure Hoot, including its permission mode.
+                    if !caller.standsInForHoot, field == "permissionMode", let mode = arguments["value"].string, BackendHootChatStore.bypassModes.contains(mode) || mode == "allow" {
                         throw NativeRPCError(code: "not-granted", message: "Only you can turn on Bypass, in Hoot's settings.")
                     }
                     if field != "permissionMode" { try BackendROUTINESHootSettings.validate(field: field, value: arguments["value"]) }

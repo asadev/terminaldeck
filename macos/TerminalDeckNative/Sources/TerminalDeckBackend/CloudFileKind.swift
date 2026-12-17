@@ -75,6 +75,51 @@ public struct CloudFileKind: Sendable {
         pathRule: { CloudProjectFoldersRules.refusal($0) }, dailySendBytes: nil, obeysRoomFloor: false,
         maximumFiles: 2_000_000, bytesPerLook: 256 * 1_048_576, lookSeconds: 10, clonesCopies: true)
 
+    /// Files uploaded into tasks (row I27, `CloudTaskFilesRules`): the task list's own folder, only the files a task's
+    /// page uploaded there. Each arrives where the task's row points, so the task opens it on every Mac.
+    public static let taskFiles = CloudFileKind(
+        inventoryRow: CloudTaskFilesRules.inventoryRow, sourceId: "taskfiles", keeperKind: "taskFiles", label: "Task files",
+        feature: CloudTaskFilesRules.feature, format: CloudTaskFilesRules.format,
+        maximumFileBytes: Int64(CrmFiles.maxUploadBytes), maximumFolderBytes: .max,
+        words: CloudFileKindWords(
+            gate: { CloudFolderFormat.gateLine($0).replacingOccurrences(of: "Cloud folder", with: "task files") },
+            roomLow: "", full: "", dayFull: "", busy: { CloudFolderFormat.busyLine($0) }, diskLow: CloudFolderFormat.diskLowLine,
+            tooLarge: { _ in "" }, secret: { _ in "" }, spelling: { CloudFolderFormat.spellingLine($0) }, clash: { CloudFolderFormat.clashLine($0) },
+            folderMissing: "The task list's folder is not on this Mac. Nothing was removed from your other devices.",
+            exclusions: CloudTaskFilesRules.exclusions,
+            safetyCopyFailed: "task files: the safety copy could not be made, so no file of a task is replaced or removed by sync yet. It tries again by itself."),
+        pathRule: { CloudTaskFilesRules.refusal($0) }, dailySendBytes: nil, obeysRoomFloor: false, lookSeconds: 10)
+
+    /// His routines (row I28, `CloudRoutinesRules`): the routines folder of this Mac, one `<id>.md` file each. They arrive
+    /// listed; each runs on one of his Macs only (`BackendReleasedBackgroundClaims`).
+    public static let routines = CloudFileKind(
+        inventoryRow: CloudRoutinesRules.inventoryRow, sourceId: "routines", keeperKind: "routines", label: "Routines",
+        feature: CloudRoutinesRules.feature, format: CloudRoutinesRules.format,
+        maximumFileBytes: 1_048_576, maximumFolderBytes: .max,
+        words: CloudFileKindWords(
+            gate: { CloudFolderFormat.gateLine($0).replacingOccurrences(of: "Cloud folder", with: "routines") },
+            roomLow: "", full: "", dayFull: "", busy: { CloudFolderFormat.busyLine($0) }, diskLow: CloudFolderFormat.diskLowLine,
+            tooLarge: { _ in "" }, secret: { _ in "" }, spelling: { CloudFolderFormat.spellingLine($0) }, clash: { CloudFolderFormat.clashLine($0) },
+            folderMissing: "The routines folder is not on this Mac. Nothing was removed from your other devices.",
+            exclusions: CloudRoutinesRules.exclusions,
+            safetyCopyFailed: "routines: the safety copy could not be made, so no routine is replaced or removed by sync yet. It tries again by itself."),
+        pathRule: { CloudRoutinesRules.refusal($0) }, dailySendBytes: nil, obeysRoomFloor: false, lookSeconds: 10)
+
+    /// His dev processes (row I29, `CloudDevProcessRules`): one small file per project whose dev server he started, so
+    /// it runs on one of his Macs (`BackendReleasedBackgroundClaims`).
+    public static let devProcesses = CloudFileKind(
+        inventoryRow: CloudDevProcessRules.inventoryRow, sourceId: "devprocesses", keeperKind: "devProcesses", label: "Dev processes",
+        feature: CloudDevProcessRules.feature, format: CloudDevProcessRules.format,
+        maximumFileBytes: 65_536, maximumFolderBytes: .max,
+        words: CloudFileKindWords(
+            gate: { CloudFolderFormat.gateLine($0).replacingOccurrences(of: "Cloud folder", with: "dev processes") },
+            roomLow: "", full: "", dayFull: "", busy: { CloudFolderFormat.busyLine($0) }, diskLow: CloudFolderFormat.diskLowLine,
+            tooLarge: { _ in "" }, secret: { _ in "" }, spelling: { CloudFolderFormat.spellingLine($0) }, clash: { CloudFolderFormat.clashLine($0) },
+            folderMissing: "The dev processes folder is not on this Mac. Nothing was removed from your other devices.",
+            exclusions: CloudDevProcessRules.exclusions,
+            safetyCopyFailed: "dev processes: the safety copy could not be made, so none is replaced or removed by sync yet. It tries again by itself."),
+        pathRule: { CloudDevProcessRules.refusal($0) }, dailySendBytes: nil, obeysRoomFloor: false, lookSeconds: 10)
+
     /// The Cloud folder, exactly as slice 1 built it (every value and line is the one it had).
     public static let cloudFolder = CloudFileKind(
         inventoryRow: CloudFolderFormat.inventoryRow, sourceId: "folder", keeperKind: "cloudFolder", label: "Cloud folder",
@@ -103,6 +148,82 @@ public struct CloudFileKind: Sendable {
             folderMissing: "Your artifacts kept for your other devices are not on this Mac. Nothing was removed from your other devices.",
             exclusions: CloudArtifactsFormat.exclusions,
             safetyCopyFailed: "artifacts: the safety copy of the artifacts kept for your other devices could not be made, so none is replaced or removed by sync yet. It tries again by itself."))
+}
+
+/// FILES UPLOADED INTO TASKS (sign in and everything comes, 27 Nov: "If it is a problem, just fix"). A task's row
+/// travels (`BackendCloudKindsTasks`, row I12) with the list of its files; the bytes of the files uploaded into it travel
+/// here, row I27, on the Cloud folder's owner (`BackendCloudFolder`, kind `CloudFileKind.taskFiles`) over the task
+/// list's own folder. Only what `BackendTaskAttachments.upload` writes there travels: `<task id>/<file id>-<name>`;
+/// the task list's own files beside them (tasks.json, the agents' file, the delete ledger) never do.
+public enum CloudTaskFilesRules {
+    public static let inventoryRow = "I27"
+    /// "Every Mac understands task-file records" (`DeckMemoryStore.cloudFeatureAnnounce`); no dot allowed.
+    public static let feature = "taskfiles"
+    public static let format = 1
+    public static let exclusions = ["Files you uploaded into a task travel with it and open on every Mac."]
+
+    /// nil when `relative` (inside the task list's folder) is a file uploaded into a task.
+    public static func refusal(_ relative: String) -> CloudFolderSkip? {
+        guard CloudBootFilesRules.cleanRelative(relative), let parts = CloudBootFilesRules.parts(relative), parts.count == 2,
+              UUID(uuidString: parts[0]) != nil else { return .name }
+        let name = parts[1]
+        guard name.count > 37, UUID(uuidString: String(name.prefix(36))) != nil, name.dropFirst(36).first == "-" else { return .name }
+        let lower = name.lowercased()
+        if CloudProjectFoldersRules.junkEndings.contains(where: { lower.hasSuffix($0) }) { return .temporary }
+        return nil
+    }
+}
+
+/// ROUTINES (sign in and everything comes, 27 Nov): row I28 over the routines folder (`BackendRoutinesPaths
+/// .routinesDirFor`). Only the routine files themselves travel: `<id>.md` at the top, a usable routine name.
+public enum CloudRoutinesRules {
+    public static let inventoryRow = "I28"
+    public static let feature = "routines"
+    public static let format = 1
+    public static let exclusions = ["Your routines travel and are listed on every Mac; each one runs on one of your Macs at a time."]
+    /// The claim's item id of a routine (the same names the Arrival definitions use).
+    public static func itemId(_ routine: String) -> String { "routine-" + routine }
+    public static func refusal(_ relative: String) -> CloudFolderSkip? {
+        guard CloudBootFilesRules.cleanRelative(relative), let parts = CloudBootFilesRules.parts(relative), parts.count == 1,
+              relative.hasSuffix(BackendRoutinesStore.routineExtension),
+              BackendRoutinesFormat.isValidId(String(relative.dropLast(BackendRoutinesStore.routineExtension.count))) else { return .name }
+        return nil
+    }
+}
+
+/// DEV PROCESSES (sign in and everything comes, 27 Nov): row I29 over `<data>/dev-processes`. One file per project whose
+/// dev server he started: `<project key>.json` (`CloudProjectFoldersRules.key`), holding the project's id, its name and
+/// the Mac that wrote it. The command itself is read from the project on the Mac that runs it, as today.
+public enum CloudDevProcessRules {
+    public static let inventoryRow = "I29"
+    public static let feature = "devprocesses"
+    public static let format = 1
+    public static let folderName = "dev-processes"
+    public static let exclusions = ["The dev servers you started travel; each one runs on one of your Macs at a time."]
+    public static func itemId(projectKey: String) -> String { "dev-" + projectKey }
+    public static func refusal(_ relative: String) -> CloudFolderSkip? {
+        guard CloudBootFilesRules.cleanRelative(relative), let parts = CloudBootFilesRules.parts(relative), parts.count == 1,
+              relative.hasSuffix(".json"), CloudProjectFoldersRules.isKey(String(relative.dropLast(5))) else { return .name }
+        return nil
+    }
+    public struct Definition: Codable, Equatable, Sendable {
+        public let v: Int
+        public let projectId: String
+        public let name: String
+        /// The Mac that wrote it: there he starts it by hand, as before; every other Mac starts it when it holds the claim.
+        public let device: String
+        public init(projectId: String, name: String, device: String) { v = 1; self.projectId = projectId; self.name = name; self.device = device }
+    }
+    public static func fileName(projectId: String) -> String { CloudProjectFoldersRules.key(projectId: projectId) + ".json" }
+    public static func read(_ data: Data) -> Definition? {
+        guard data.count <= 65_536, let value = try? JSONDecoder().decode(Definition.self, from: data), value.v == 1,
+              !value.projectId.isEmpty, !value.device.isEmpty else { return nil }
+        return value
+    }
+    public static func encode(_ value: Definition) throws -> Data {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(value)
+    }
 }
 
 /// The plain lines one kind says on the Cloud page (names and plain words only).

@@ -81,6 +81,81 @@ final class HOSTMCPPersistenceTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try leaseToken(prepared).0, token); XCTAssertEqual(try Data(contentsOf: config), originalConfig)
         XCTAssertEqual(receipt.count, 2)
     }
+    func testExistingDeviceToolsUseNewAppPicturesWithSameHostAndLease() async throws {
+        let fixture = try await fixture(), session = UUID().uuidString
+        let service = BackendDeckToolsMachinesPortDevices()
+        let attachments = BackendUIGSessionSimulatorAttachments(resolveLocalSession: {
+            .init(sessionID: $0, incarnation: "first")
+        })
+        let environment = BackendDeckToolsMachinesPortEnvironment(BackendDeckToolsMachinesPortContext(.session, session: session))
+        let toolIDs: Set<String> = ["devices.list", "devices.screenshot"]
+        let oldDefinitions = try BackendUIGSessionSimulatorMCP(service: service, attachments: attachments)
+            .definitions(environment: environment).filter { toolIDs.contains($0.spec.id) }
+        try await fixture.owner.installTools(oldDefinitions.map(\.spec))
+        let prepared = try await fixture.owner.sessionTools.prepareOrdinary()
+        try await fixture.owner.sessionTools.bind(prepared.id, sessionID: session, machineID: "")
+        let (token, config) = try leaseToken(prepared), originalConfig = try Data(contentsOf: config)
+        let before = await fixture.owner.projection()
+        let oldApp = try BackendHOSTAppRelayClient(paths: fixture.paths, host: fixture.hello, handler: { call in
+            try await XCTUnwrap(oldDefinitions.first { $0.spec.id == call.toolID }).handler(call.context, call.arguments)
+        })
+        addTeardownBlock { oldApp.detach() }
+        let display = BackendDeckToolsMachinesPortObject(["deviceId": .string("mac:main")])
+        let refused = try await http(fixture, token: token, tool: "devices_screenshot", arguments: display).1
+        XCTAssertEqual(refused["result"]["content"].elements?.first?["text"].string,
+                       "The session or attached device changed. Refresh the attachment before trying again.")
+        let oldList = try await http(fixture, token: token, tool: "devices_list").1
+        XCTAssertFalse(oldList["result"]["structuredContent"]["devices"].elements?.contains(where: { $0["id"].string == "mac:main" }) ?? true)
+        oldApp.detach()
+
+        let folder = BackendCompositionDevices.picturesDirectory(home: fixture.root.path)
+        let manager = BackendAppDeviceManager(locate: { .unavailable("Unused phone engine") },
+            platform: .init(environment: [:], home: fixture.root.path), picturesDirectory: { folder })
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="))
+        let displayIDs = ["mac:main", "mac:8B687A30-C4E6-48DD-B8B3-6713BB0736BD"]
+        let mac = BackendDeckToolsMacPictures(authorize: { $0.sessionID == session }, displays: {
+            displayIDs.map { BackendDeckToolsMachinesPortObject(["id": .string($0), "platform": .string("mac"),
+                "kind": .string("display"), "state": .string("awake"), "usable": .bool(true)]) }
+        }, screenshot: { id in
+            try await manager.saveScreenshot(.init(png: png, width: 1, height: 1), name: id).wireValue
+        })
+        let newDefinitions = try BackendUIGSessionSimulatorMCP(service: service, attachments: attachments, macPictures: mac)
+            .definitions(environment: environment).filter { toolIDs.contains($0.spec.id) }
+        XCTAssertEqual(newDefinitions.map { $0.spec.wireValue }, oldDefinitions.map { $0.spec.wireValue })
+        XCTAssertTrue(newDefinitions.allSatisfy { $0.spec.tier == .read })
+        // Swap only the app. Even the host's original catalogue and lease are left in place.
+        let newApp = try BackendHOSTAppRelayClient(paths: fixture.paths, host: fixture.hello, handler: { call in
+            try await XCTUnwrap(newDefinitions.first { $0.spec.id == call.toolID }).handler(call.context, call.arguments)
+        })
+        addTeardownBlock { newApp.detach() }
+        let list = try await http(fixture, token: token, tool: "devices_list").1["result"]["structuredContent"]
+        XCTAssertEqual(list["devices"].elements?.filter { $0["platform"].string == "mac" }.compactMap { $0["id"].string }, displayIDs)
+
+        await service.clear()
+        for id in displayIDs + ["mac:app"] {
+            let arguments = display.setting("deviceId", .string(id))
+            let picture = try await http(fixture, token: token, tool: "devices_screenshot", arguments: arguments).1["result"]
+            XCTAssertEqual(picture["isError"], .bool(false))
+            let result = picture["structuredContent"]
+            XCTAssertEqual(Set(result.fields?.map(\.key) ?? []), ["path", "width", "height", "deviceId"])
+            XCTAssertEqual(result["width"], .number(1))
+            XCTAssertEqual(result["height"], .number(1))
+            XCTAssertEqual(result["deviceId"], .string(id))
+            let path = try XCTUnwrap(result["path"].string)
+            let file = URL(fileURLWithPath: path)
+            XCTAssertEqual(file.deletingLastPathComponent().path, folder.path)
+            XCTAssertEqual(try Data(contentsOf: file), png)
+        }
+        let phoneCalls = await service.names(), questions = await environment.questionCount()
+        XCTAssertTrue(phoneCalls.isEmpty)
+        XCTAssertEqual(questions, 0)
+        let after = await fixture.owner.projection()
+        XCTAssertEqual(after.url, before.url)
+        XCTAssertEqual(after.leaseCount, before.leaseCount)
+        XCTAssertEqual(after.callerCount, before.callerCount)
+        XCTAssertEqual(try Data(contentsOf: config), originalConfig)
+    }
+
     func testRealNativeServerRefusesWrongTokenDisallowedTierAndRevokedDynamicPermission() async throws {
         let fixture = try await fixture(), receipt = HOSTMCPReceipts(), token = try BackendAccountFiles.randomHex(bytes: 32)
         let registration = try await fixture.owner.endpoint.register(token: token, grant: .init(attended: false,

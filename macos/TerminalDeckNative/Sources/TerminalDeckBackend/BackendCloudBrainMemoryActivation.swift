@@ -42,6 +42,13 @@ public actor BackendCloudBrainMemoryActivation {
     /// For tests: how many journal pumps run now.
     var pumpCount: Int { pumps.count }
 
+    /// Arrival shares the activated adapters and their exact snapshot/capture root. It must never
+    /// attach this memory database to a second account folder merely to obtain a complete cut.
+    public func arrivalSources(keyEpoch: Int) throws -> [BackendArrivalRecords.Source] {
+        guard running, !stopped, adapters.count == rows.count else { throw CloudFailure.unavailable }
+        return try adapters.map { try BackendArrivalRecords.memory(adapter: $0, keyEpoch: keyEpoch) }
+    }
+
     public func start(outbox: any CloudOutboxPort) async throws {
         guard !stopped else { throw CancellationError() }
         guard !running, !starting else { return }

@@ -1,5 +1,3 @@
-// Stage B resumed for managed agent survival; opt in with TD_HOST_ACCOUNT_BRIDGE.
-#if TD_HOST_ACCOUNT_BRIDGE
 import Foundation
 import TerminalDeckNativeCore
 
@@ -9,6 +7,9 @@ public final class BackendHOSTAccountControlAuthority: @unchecked Sendable {
     public typealias AuthorizeRPC = @Sendable (NativeRPCContext, String, [NativeRPCValue]) async throws -> Void
     private struct Pending: Sendable {
         let request: BackendHOSTAccountControlRequest, context: NativeRPCContext, expires: Date
+        let arrival: BackendHOSTAccountArrivalMutation?
+        let finalLifetime = CloudArrivalWriteLifetime()
+        var cancellations: [(BackendMCPCancellation, UUID)] = []
         var approved = false
     }
     /// The CURRENT host instance (it changes when a crashed host is replaced; L8, 11 Oct).
@@ -19,7 +20,7 @@ public final class BackendHOSTAccountControlAuthority: @unchecked Sendable {
     private let authorizeMetadata: @Sendable (NativeRPCContext) throws -> Void
     private let authorizeMutation: @Sendable (NativeRPCContext) throws -> Void
     private let providers: BackendNativeProviders?
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
     private var pending: [UUID: Pending] = [:]
     private var closed = false
     public init(hostInstance: UUID, currentAttachment: @escaping @Sendable () -> UUID?,
@@ -44,15 +45,94 @@ public final class BackendHOSTAccountControlAuthority: @unchecked Sendable {
     public func begin(channel: String, arguments: [NativeRPCValue], context: NativeRPCContext) throws -> BackendHOSTAccountControlRequest {
         guard BackendHOSTAccountControlRequest.channels.contains(channel), let attachment = currentAttachment() else { throw BackendHOSTFailure.unavailable }
         let request = try BackendHOSTAccountControlRequest(hostInstance: hostInstance, attachment: attachment, context: context, channel: channel, arguments: arguments)
+        let expired = lock.withLock {
+            let expired = pending.values.filter { $0.expires <= Date() }
+            for value in expired { pending[value.request.nonce] = nil }
+            return expired
+        }
+        for value in expired { retire(value) }
         try lock.withLock {
-            pending = pending.filter { $0.value.expires > Date() }
             guard !closed, pending.count < 128 else { throw BackendHOSTFailure.unavailable }
-            pending[request.nonce] = .init(request: request, context: context, expires: Date().addingTimeInterval(60))
+            pending[request.nonce] = .init(request: request, context: context, expires: Date().addingTimeInterval(60), arrival: BackendHOSTAccountArrivalMutation.current)
         }
         return request
     }
-    public func complete(_ nonce: UUID) { lock.withLock { pending[nonce] = nil } }
-    public func close() { lock.withLock { closed = true; pending.removeAll() } }
+    struct LocalCommit: Sendable {
+        let authority: BackendHOSTAccountControlAuthority
+        let request: BackendHOSTAccountControlRequest
+    }
+    @TaskLocal static var localCommit: LocalCommit?
+
+    /// Runs only the original already-authorized app handler. The binding stays
+    /// in this process; serialization of the context cannot serialize a lease.
+    func withLocalCommit<T: Sendable>(_ request: BackendHOSTAccountControlRequest,
+                                    operation: @Sendable () async throws -> T) async throws -> T {
+        try await Self.$localCommit.withValue(.init(authority: self, request: request), operation: operation)
+    }
+
+    func requiresArrivalCommit(_ request: BackendHOSTAccountControlRequest) throws -> Bool {
+        try lock.withLock {
+            guard !closed, let value = pending[request.nonce], value.request == request else { throw BackendHOSTFailure.authentication }
+            return value.arrival != nil
+        }
+    }
+
+    func requireHostFinalWriter(_ request: BackendHOSTAccountControlRequest) throws {
+        if request.mutation, try requiresArrivalCommit(request) {
+            // The existing account.facade wire cannot execute an app closure
+            // under a host writer. No serialized bit upgrades an older host.
+            throw BackendHOSTAccountArrivalFailure.hostFinalWriterUnavailable
+        }
+    }
+
+    /// G56. Called INSIDE the actual writer's synchronous commit. The retained
+    /// original, not fields returned by a helper or supplied by an RPC, selects
+    /// the existing account/attachment/keeper/expected-state authority.
+    public func arrivalWithCommit<T>(context: BackendHOSTAccountControlContext,
+                                    operation: () throws -> T) throws -> T {
+        let value = try lock.withLock {
+            let matches = pending.values.filter { $0.request.context == context && $0.request.mutation && $0.approved }
+            guard !closed, matches.count == 1, let value = matches.first else { throw BackendHOSTFailure.authentication }
+            return value
+        }
+        guard let arrival = value.arrival else { throw BackendHOSTAccountArrivalFailure.pairedAuthorityUnavailable }
+        return try arrival.withCommit {
+            // Completion/close and a final write share this short synchronous
+            // gate. Never hold it while RPC approval or an owner actor awaits.
+            try value.finalLifetime.withMutation {
+              try lock.withLock {
+                guard !closed, let live = pending[value.request.nonce], live.approved,
+                      live.request == value.request, live.expires > Date(),
+                      live.request.hostInstance == hostInstance, live.request.attachment == currentAttachment(),
+                      !Task.isCancelled else { throw BackendHOSTFailure.authentication }
+                try authorizeMutation(live.context)
+                return try operation()
+              }
+            }
+        }
+    }
+
+    static func withCurrentArrivalCommit<T>(context: NativeRPCContext, operation: () throws -> T) throws -> T {
+        if let localCommit, try localCommit.authority.requiresArrivalCommit(localCommit.request) {
+            guard localCommit.request.context == BackendHOSTAccountControlContext(context) else { throw BackendHOSTFailure.authentication }
+            return try localCommit.authority.arrivalWithCommit(context: localCommit.request.context, operation: operation)
+        }
+        if let arrival = BackendHOSTAccountArrivalMutation.current { return try arrival.withCommit(operation) }
+        return try BackendArrivalW3Keys.withCurrentOwnerMutation(operation)
+    }
+
+    private func retire(_ value: Pending) {
+        for (cancellation, token) in value.cancellations { cancellation.removeObserver(token) }
+        value.finalLifetime.invalidate()
+    }
+    public func complete(_ nonce: UUID) {
+        let value = lock.withLock { pending.removeValue(forKey: nonce) }
+        if let value { retire(value) }
+    }
+    public func close() {
+        let values = lock.withLock { closed = true; let values = Array(pending.values); pending.removeAll(); return values }
+        for value in values { retire(value) }
+    }
     /// Private frontend controls use the same original request authority as
     /// profile operations. No wire context is promoted to local ownership.
     public func recheckExternal(channel: String, args: [NativeRPCValue], context: NativeRPCContext, mutation: Bool) async throws {
@@ -78,10 +158,19 @@ public final class BackendHOSTAccountControlAuthority: @unchecked Sendable {
         return try original(request, cancellation: cancellation)
     }
     public func authorize(request: BackendHOSTAccountControlRequest, cancellation: BackendMCPCancellation) async throws -> BackendHOSTAccountControlApproval {
-        _ = try await recheck(request, cancellation: cancellation)
-        try lock.withLock {
-            guard var value = pending[request.nonce], !closed else { throw BackendHOSTFailure.authentication }
-            value.approved = true; pending[request.nonce] = value
+        let checked = try await recheck(request, cancellation: cancellation)
+        let finalLifetime = checked.finalLifetime
+        let token = cancellation.observe { finalLifetime.invalidate() }
+        do {
+            try lock.withLock {
+                guard var value = pending[request.nonce], value.request == request, !closed else { throw BackendHOSTFailure.authentication }
+                value.approved = true
+                value.cancellations.append((cancellation, token))
+                pending[request.nonce] = value
+            }
+        } catch {
+            cancellation.removeObserver(token)
+            throw error
         }
         _ = try original(request, cancellation: cancellation)
         return .init(request)
@@ -123,7 +212,9 @@ public final class BackendHOSTAccountControlAuthority: @unchecked Sendable {
         let payload = try arguments["request"].encodedJSON()
         switch kind {
         case "authorize":
-            let value = try await authorize(request: JSONDecoder().decode(BackendHOSTAccountControlRequest.self, from: payload), cancellation: cancellation)
+            let request = try JSONDecoder().decode(BackendHOSTAccountControlRequest.self, from: payload)
+            try requireHostFinalWriter(request)
+            let value = try await authorize(request: request, cancellation: cancellation)
             return try NativeRPCValue.parseJSON(JSONEncoder().encode(value))
         case "provider":
             let value = try await resolveProvider(request: JSONDecoder().decode(BackendHOSTAccountControlProviderRequest.self, from: payload), cancellation: cancellation)
@@ -132,5 +223,3 @@ public final class BackendHOSTAccountControlAuthority: @unchecked Sendable {
         }
     }
 }
-
-#endif

@@ -1,6 +1,12 @@
 import Foundation
 import TerminalDeckNativeCore
 
+struct BackendRemoteLinkFrame: Sendable {
+    let text: String
+    let grant: BackendMCPCancellation?
+    var allowed: Bool { grant?.isCancelled != true }
+}
+
 /// 14 Nov phone link, the root on the Mac's side (Asad: "If I type something, it takes half a minute to reach my
 /// terminal ... the connection stopped kind of thing is coming again and again"). Every message to a phone or the web
 /// rides one ordered, reliable data channel (`td.ctl`), and before this the Mac handed the channel everything at once:
@@ -50,6 +56,7 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
     static let newestOnly: Set<String> = ["sessions", "folders"]
 
     struct Item {
+        let frame: BackendRemoteLinkFrame
         let data: Data
         let type: String
         let answer: Bool
@@ -82,6 +89,7 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
     private let log: @Sendable (String) -> Void
     private let label: @Sendable () -> String
     private let send: @Sendable (Data) -> Bool
+    private let handed: @Sendable (BackendRemoteLinkFrame) -> Void
     private let queued: @Sendable () -> UInt64
     private let now: @Sendable () -> Double
     private let failed: @Sendable (String) -> Void
@@ -96,9 +104,10 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
          now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 * 1_000 },
          failed: @escaping @Sendable (String) -> Void, resync: @escaping @Sendable (String) -> Void,
          listsLost: @escaping @Sendable () -> Void = {}, log: @escaping @Sendable (String) -> Void = { _ in },
-         label: @escaping @Sendable () -> String = { "a device" }) {
+         label: @escaping @Sendable () -> String = { "a device" },
+         handed: @escaping @Sendable (BackendRemoteLinkFrame) -> Void = { _ in }) {
         self.send = send; self.queued = queued; self.now = now; self.failed = failed; self.resync = resync; self.listsLost = listsLost
-        self.log = log; self.label = label
+        self.log = log; self.label = label; self.handed = handed
     }
 
     /// Which class a serialized frame is in: `pong`, or a top-level `rid` (never a rid deep inside a list or a page).
@@ -113,7 +122,8 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
         return (type, value?["rid"].string != nil, value)
     }
 
-    private func item(_ text: String) -> Item {
+    private func item(_ frame: BackendRemoteLinkFrame) -> Item {
+        let text = frame.text
         let (type, answer, value) = Self.parse(text)
         var session: String?, replaceKey: String?, listKey: String?
         switch type {
@@ -127,7 +137,7 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
             if Self.newestOnly.contains(type) { replaceKey = type }
         }
         let live = type == "output" && !text.contains(#""replay":true"#)
-        return Item(data: Data(text.utf8), type: type, answer: answer, session: session, live: live,
+        return Item(frame: frame, data: Data(text.utf8), type: type, answer: answer, session: session, live: live,
                     replaceKey: replaceKey, listKey: listKey, at: now())
     }
 
@@ -143,7 +153,12 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
     /// Takes one frame; false once the link has failed (nothing more goes).
     @discardableResult
     func put(_ text: String) -> Bool {
-        let entry = item(text)
+        put(.init(text: text, grant: nil))
+    }
+
+    func put(_ frame: BackendRemoteLinkFrame) -> Bool {
+        guard frame.allowed else { return true }
+        let entry = item(frame)
         var dropped: String?, over = false, lost = false
         let open = lock.withLock { () -> Bool in
             guard !stopped else { return false }
@@ -260,7 +275,9 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
                     }
                 } else { break }
                 total -= next.data.count
-                if !send(next.data) {
+                guard next.frame.allowed else { continue }
+                if send(next.data) { handed(next.frame) }
+                else {
                     if keepOnFailure {
                         if next.answer { answers.insert(next, at: 0) } else { stream.insert(next, at: 0) }
                         total += next.data.count; stopped = true
@@ -317,10 +334,10 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
     var waitingBytes: Int { lock.withLock { total } }
     /// link.keep: stops and hands back everything that waits, in the order it would have gone (answers, then the
     /// stream); nil when something waiting was already thrown away (then the connection cannot carry on safely).
-    func takeAll() -> [Data]? {
-        lock.withLock { () -> [Data]? in
+    func takeAll() -> [BackendRemoteLinkFrame]? {
+        lock.withLock { () -> [BackendRemoteLinkFrame]? in
             defer { stopped = true; answers = []; stream = []; total = 0; backlog = [:] }
-            return droppedAll ? nil : (answers + stream).map(\.data)
+            return droppedAll ? nil : (answers + stream).map(\.frame)
         }
     }
 }

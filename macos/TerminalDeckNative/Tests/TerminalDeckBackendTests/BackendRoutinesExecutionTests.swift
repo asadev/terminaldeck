@@ -74,6 +74,41 @@ struct BackendRoutinesTestRig: Sendable {
 }
 
 @MainActor final class BackendRoutinesExecutionTests: XCTestCase {
+    func testCancelOverlapReplacesAStartStillCheckingOwnership() async throws {
+        let rig = try await BackendRoutinesTestRig.make(); addTeardownBlock { await rig.clean() }
+        try rig.write("manual", extra: "overlap: cancel")
+        let first = BackendRemoteServeMachinesTestsGate(), second = BackendRemoteServeMachinesTestsGate()
+        final class Gate: BackendRoutinesClaimGate, @unchecked Sendable {
+            private let lock = NSLock()
+            private var checks = 0
+            let first: BackendRemoteServeMachinesTestsGate, second: BackendRemoteServeMachinesTestsGate
+            init(_ first: BackendRemoteServeMachinesTestsGate, _ second: BackendRemoteServeMachinesTestsGate) { self.first = first; self.second = second }
+            func wanted(_ routines: [String: String], ranHere: Set<String>) {}
+            func problem(_ id: String) -> String? { nil }
+            func startCheck(_ id: String, requiresLease: Bool) -> (@Sendable () async -> String?)? {
+                let gate = lock.withLock { checks += 1; return checks == 1 ? first : second }
+                return { await gate.suspend(); return nil }
+            }
+        }
+        await rig.engine.setClaimGate(Gate(first, second))
+        await rig.engine.reload()
+        let old = Task { await rig.engine.runNow("manual", by: "first") }
+        await first.waitUntilEntered()
+        let replacement = Task { await rig.engine.runNow("manual", by: "replacement") }
+        await second.waitUntilEntered()
+        await first.release()
+        let cancelled = await old.value
+        XCTAssertFalse(cancelled.started)
+        let before = await rig.runner.calls
+        XCTAssertTrue(before.isEmpty)
+        await second.release()
+        let started = await replacement.value
+        XCTAssertTrue(started.started)
+        await BackendRoutinesTestRig.settle()
+        let calls = await rig.runner.calls
+        XCTAssertEqual(calls.map(\.cause), [.manual(by: "replacement")])
+    }
+
     func testFinishFailureAndFolderScope() async throws {
         let rig = try await BackendRoutinesTestRig.make(); addTeardownBlock { await rig.clean() }
         try rig.write("finish", when: "session-finished"); try rig.write("fail", when: "session-failed"); await rig.engine.reload()

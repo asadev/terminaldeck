@@ -23,7 +23,7 @@ public enum BackendRemoteClientParse: Equatable, Sendable {
 /// capability implementation remain mandatory decisions in the actual server.
 public enum BackendRemoteProtocol {
     public static let version = 1
-    public static let capabilities = ["localhost", "create", "close", "rename", "upload", "credential", "github", "host.control",
+    public static let capabilities = ["localhost", "create", "close", "rename", "upload", "credential", "github", "host.control", BackendPhoneCloudContinue.capability,
         "devserver", "hoot", "routines", "hoot.files", "web", "controls", "usage", "send", "account", "logins", "devices",
         "settings", "windows", "hostwindows", "watch", "folders.pick", "files", "git", "panels", "browser.profiles", "browser.control",
         "device.access", "hoot.events", "chats", "terminal.picture", "browser.thumbs", "terminal.handoff", "pictures", "chats.files", "chats.history", "chats.apps", "chats.rich", "git.write",

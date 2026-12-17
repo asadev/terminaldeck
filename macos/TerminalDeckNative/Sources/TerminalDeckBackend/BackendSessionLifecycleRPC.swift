@@ -27,6 +27,7 @@ public actor BackendSessionLifecycleRPC {
     }
     /// Shared Retry route, also used by the native app's bridge. The caller authorizes mutations before dispatch.
     public static func retryHeld(restore: BackendSessionRestoreCoordinator, args: [NativeRPCValue]) async throws -> NativeRPCValue {
+        guard !BackendArrivalAccountCall.isArrival else { throw CloudFailure.unavailable }
         guard args.count == 1 else { throw NativeRPCError.invalidArguments("Retry uses this tab's original saved account and cannot select a replacement.") }
         let key = try args[0].requireString("held session key", nonempty: true)
         return .array(try await restore.retryHeld(key).map(\.wireValue))
@@ -34,6 +35,13 @@ public actor BackendSessionLifecycleRPC {
 
     public func invoke(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext) async throws -> NativeRPCValue {
         guard Self.channels.contains(channel) else { throw BackendSessionFailure.unsupported("This native session orchestration channel is not registered.") }
+        // The switch/restore owners have async process and ledger commits and
+        // no Arrival final capability parameter. Do not let inherited Arrival
+        // authority silently fall through to their ordinary session routes.
+        if BackendArrivalAccountCall.isArrival,
+           ["session:switch-account", "session:switch-later", "session:switch-cancel", "session:held-retry", "session:held-forget"].contains(channel) {
+            throw CloudFailure.unavailable
+        }
         func value(_ index: Int) -> NativeRPCValue { args.indices.contains(index) ? args[index] : .missing }
         func id(_ index: Int) throws -> String { try value(index).requireString("session/account id", nonempty: true) }
         if ["session:switch-account", "session:switch-later", "session:switch-cancel", "session:held-retry", "session:held-forget"].contains(channel) { try authorize(context) }
@@ -114,6 +122,58 @@ public actor BackendSessionHookRPC {
     private let server: BackendSessionHookServer
     public init(installation: BackendSessionHookInstallation, server: BackendSessionHookServer) { self.installation = installation; self.server = server }
     public func invoke(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext) async throws -> NativeRPCValue {
+        let call = try BackendArrivalAccountCall.capture(context: context)
+        if call != nil {
+            switch channel {
+            case "hooks:sync":
+                // The legacy no-argument sync returns every default profile's
+                // status. Arrival uses the exact-profile typed G62 route below;
+                // do not invent a wire target or account-wide scoped response.
+                throw CloudFailure.unavailable
+            case "hooks:install", "hooks:remove", "hooks:offer-accept", "hooks:offer-decline":
+                // Ordinary install/remove also touches backups and the offer
+                // choice. Arrival aligns only the exact imported destination
+                // through G62, whose owner guards all transitive writes.
+                throw CloudFailure.unavailable
+            default: break
+            }
+        }
+        return try await perform(channel, args: args, context: context)
+    }
+
+    /// The same installation owner used by ordinary hook RPCs, with G62's
+    /// drained completion. There is no background alignSoon task to outlive
+    /// this account/attachment or overwrite a replacement instance endpoint.
+    public func arrivalAlign(provider: String, profileId: String,
+      authority: BackendArrivalW4AI.Authority, context: NativeRPCContext) async throws {
+        guard let call = try BackendArrivalAccountCall.capture(context: context) else { throw CloudFailure.unavailable }
+        try await arrivalAlign(provider: provider, profileId: profileId, authority: authority, context: context, call: call)
+    }
+
+    private func arrivalAlign(provider: String, profileId: String,
+      authority: BackendArrivalW4AI.Authority, context: NativeRPCContext,
+      call: BackendArrivalAccountCall) async throws {
+        guard BackendSessionHookInstallation.events[provider] != nil, !profileId.isEmpty,
+              BackendArrivalW4AI.mutationAuthority?.lifetime === authority.lifetime,
+              BackendArrivalW4AI.mutationAuthority?.subject == authority.subject else { throw CloudFailure.unavailable }
+        try await call.call {
+            try await Self.withArrivalFileCommit(call, context: context) {
+                try await self.installation.arrivalAlign(provider: provider, profileId: profileId, authority: authority)
+            }
+        }
+    }
+
+    private static func withArrivalFileCommit<T: Sendable>(_ call: BackendArrivalAccountCall,
+      context: NativeRPCContext, operation: @Sendable () async throws -> T) async throws -> T {
+        guard let fileOwner = BackendArrivalAISettings.fileMutation else { throw CloudFailure.unavailable }
+        return try await BackendArrivalAISettings.$fileMutation.withValue({ destination, expected, write in
+            try fileOwner(destination, expected) {
+                try call.withCommit(context: context, operation: write)
+            }
+        }, operation: operation)
+    }
+
+    private func perform(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext) async throws -> NativeRPCValue {
         switch channel {
         case "hooks:status": return .array(await installation.allStatus().map(\.wireValue))
         case "hooks:sync": return .array(try await installation.sync(context: context).map(\.wireValue))

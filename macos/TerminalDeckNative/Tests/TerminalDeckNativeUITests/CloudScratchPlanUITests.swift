@@ -10,7 +10,7 @@ import TerminalDeckBackend
 @MainActor
 struct CloudScratchPlanUITests {
     @Test func exactlyTheProvenRowsAreOnAndTheLeanRowsAreI01ToI06() throws {
-        #expect(NativeCloudBrainRegistration.provenRows == ["I01", "I02", "I03", "I04", "I05", "I06", "I09", "I10", "I11", "I12", "I21", "I23", "I24"])
+        #expect(NativeCloudBrainRegistration.provenRows == Set(["I01", "I02", "I03", "I04", "I05", "I06", "I09", "I10", "I11", "I12", "I21", "I23", "I24", "I26", "I27", "I28", "I29"]).union(BackendCloudReleasedChats.rows))
         #expect(NativeCloudScratch.active == nil)
         // Without a plan the switched-on rows are exactly the proven ones: nothing more.
         #expect(NativeCloudBrainRegistration.enabledRows == NativeCloudBrainRegistration.provenRows)
@@ -19,7 +19,10 @@ struct CloudScratchPlanUITests {
             .union([CloudBrainFilesFormat.domain(CloudBootFilesFormat.inventoryRow)])
             .union(try BackendCloudLeanRecords.domains(BackendCloudLeanRecords.rows))
             .union(try BackendCloudKinds.domains(BackendCloudKinds.rows))
-            .union([CloudFolderFormat.domain, CloudArtifactsFormat.domain])
+            .union([CloudFolderFormat.domain, CloudArtifactsFormat.domain, CloudFileKind.projectFolders.domain, BackendCloudPrograms.domain,
+                    CloudFileKind.taskFiles.domain, CloudFileKind.routines.domain, CloudFileKind.devProcesses.domain])
+            .union(["backup"]) // code backup (lane rel-code) joins the released brain domains
+            .union(BackendCloudReleasedChats.domains)
         #expect(NativeCloudBrainRegistration.brainDomains == expected)
         #expect(NativeCloudBrainRegistration.leanMemoryRows == ["I01", "I02", "I03", "I04", "I05", "I06"])
         #expect(NativeCloudBrainRegistration.leanMemoryRows.isSubset(of: Set(CloudBrainMemoryFormat.inventoryRows)))

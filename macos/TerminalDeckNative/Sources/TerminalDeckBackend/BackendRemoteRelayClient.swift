@@ -488,6 +488,7 @@ public actor BackendRemoteRelayClient {
                     var wire = BackendRemoteHostWire(address: "relay:" + response.devicePublicKey.map { String(format: "%02x", $0) }.joined(),
                         peerPublicKey: response.devicePublicKey, send: { [weak self] text in try await self?.channelSend(id, text: text) },
                         close: { [weak self] _, _ in await self?.closeChannel(id) })
+                    wire.authorizedSend = { [weak self] text, grant in try await self?.channelSend(id, text: text, grant: grant) }
                     wire.channelBinding = response.transport.channelBinding
                     wire.earlyBinding = response.earlyBinding
                     let endpoint = await host.accept(wire)
@@ -525,6 +526,7 @@ public actor BackendRemoteRelayClient {
             var wire = BackendRemoteHostWire(address: "reach:" + deviceId, peerPublicKey: opened.admission.reachKey,
                 send: { [weak self] text in try await self?.channelSend(id, text: text) },
                 close: { [weak self] _, _ in await self?.closeChannel(id) })
+            wire.authorizedSend = { [weak self] text, grant in try await self?.channelSend(id, text: text, grant: grant) }
             wire.channelBinding = opened.transport.channelBinding
             wire.reach = opened.admission
             let endpoint = await host.accept(wire)
@@ -558,9 +560,9 @@ public actor BackendRemoteRelayClient {
             await closeChannel(id)
         }
     }
-    private func channelSend(_ id: Data, text: String) async throws {
+    private func channelSend(_ id: Data, text: String, grant: BackendMCPCancellation? = nil) async throws {
         guard let transport = channels[id]?.transport else { throw NativeRPCError(code: "relay-channel", message: "The relay channel is closed") }
-        let sealed = try await transport.send(Data(text.utf8))
+        guard let sealed = try await transport.authorizedSend(Data(text.utf8), grant: grant) else { return }
         try await envelope(.data, channel: id, payload: sealed)
     }
     private func closeChannel(_ id: Data) async {
@@ -750,5 +752,14 @@ public final class BackendReachRelayLink: BackendReachRelayDoor, @unchecked Send
     public func tied() async -> Bool {
         for client in BackendRemoteRelayClient.liveClients() where await client.accountTied() { return true }
         return false
+    }
+}
+
+
+// Check before a nonce is consumed. At that point the frame is committed to this sealed channel.
+private extension BackendSealedTransport {
+    func authorizedSend(_ data: Data, grant: BackendMCPCancellation?) throws -> Data? {
+        guard grant?.isCancelled != true else { return nil }
+        return try send(data)
     }
 }

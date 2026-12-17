@@ -18,7 +18,8 @@ struct CloudSecretsWiringTests {
     /// `standing` is this Mac's own stores as lane V's lean local-store check reports them: the fixture answers the
     /// page's question and refuses the unlock's check the way `recoverAfterVerifiedCloudUnlock()` does.
     private func made(stores: [any CloudSecretsLogicalStore] = [WiringStore(sourceId: "api", domain: .apiKey)],
-                      standing: WiringStanding = WiringStanding(), log: CloudSecretsLog = .none) async throws -> Wired {
+                      standing: WiringStanding = WiringStanding(), log: CloudSecretsLog = .none,
+                      turnsOnBySelf: Bool = false) async throws -> Wired {
         let server = CloudSecretsFixtureServer(), client = try await CloudSecretsFixtureClient(server: server)
         let outbox = WiringOutbox(), changes = WiringCounter(), restores = WiringCounter()
         let graph = try BackendCloudSecretsGraph(recovery: client.coordinator, content: client.content, policy: client.policy,
@@ -32,7 +33,7 @@ struct CloudSecretsWiringTests {
                 case .cannotCheck(let owners): throw BackendCloudRecoveryCannotCheck(owners: owners)
                 case .notConverted(let owners): throw BackendCloudRecoveryNotConverted(owners: owners)
                 }
-            }, localStanding: { standing.get() }, changed: { changes.add() }, log: log)
+            }, localStanding: { standing.get() }, changed: { changes.add() }, turnsOnBySelf: turnsOnBySelf, log: log)
         return Wired(graph: graph, client: client, outbox: outbox, changes: changes, restores: restores)
     }
     /// An account whose ports seal the graph, as the app's assembly does.
@@ -128,16 +129,22 @@ struct CloudSecretsWiringTests {
     @Test func onlyTheLeanSourcesEachUnderItsOwnDomainReachTheSyncCore() {
         let lean: [any CloudSecretsLogicalStore] = BackendCloudSecretsLean.sources.map { WiringStore(sourceId: $0.key, domain: $0.value) }
         let out: [any CloudSecretsLogicalStore] = [
-            WiringStore(sourceId: "github", domain: .app), WiringStore(sourceId: "cookies", domain: .browserCookies),
-            WiringStore(sourceId: "browser-passwords", domain: .browserPassword), WiringStore(sourceId: "subscriptions", domain: .aiSubscription),
+            WiringStore(sourceId: "unknown-app", domain: .app), WiringStore(sourceId: "cookies", domain: .browserCookies),
+            WiringStore(sourceId: "unknown-browser-passwords", domain: .browserPassword), WiringStore(sourceId: "subscriptions", domain: .aiSubscription),
             WiringStore(sourceId: "project/one", domain: .project), WiringStore(sourceId: "mcp-project", domain: .mcp),
             // A lean name under another source's domain is not that source.
             WiringStore(sourceId: "voice", domain: .apiKey)]
         #expect(BackendCloudSecretsLean.domains(out).isEmpty)
         let domains = BackendCloudSecretsLean.domains(out + lean + out + lean)
-        #expect(domains == ["api-key", "server", "ssh", "mcp", "task-connection", "receiver", "app", "project", "whatsapp"])
-        let kept = BackendCloudSecretsLean.admitted(out + lean + lean).map { $0.sourceId }.sorted()
-        #expect(kept == ["api", "mcp-user", "project-files", "receiver", "servers", "ssh", "tasks", "voice", "whatsapp"])
+        #expect(domains == ["api-key", "server", "ssh", "mcp", "task-connection", "receiver", "app", "project", "whatsapp", "browser-password", "browser-cookies"])
+        let kept = BackendCloudSecretsLean.admitted(out + lean).map { $0.sourceId }.sorted()
+        #expect(kept == ["ai-settings", "api", "browser-data", "browser-passwords", "github", "key-files", "mcp-user", "project-files", "provider-logins",
+                         "receiver", "servers", "signing", "ssh", "tasks", "voice", "whatsapp"])
+        // App-domain owners deliberately reach assembly unchanged so duplicate sources fail
+        // loudly there. Other domains still deduplicate their single registered owner.
+        let duplicated = BackendCloudSecretsLean.admitted(lean + lean)
+        #expect(duplicated.filter { $0.domain == .app }.count == 10)
+        #expect(duplicated.filter { $0.domain != .app }.count == 13) // project sources (project files, key files) also reach assembly unchanged
         // Nothing handed in: the sync core is built with no saved-password domain and no saved-password content port.
         let parts = BackendCloudSecretsEngineParts()
         #expect(parts.domains.isEmpty)
@@ -293,6 +300,19 @@ struct CloudSecretsWiringTests {
         #expect(await w.graph.keyHeld())
     }
 
+    @Test func aFailedAccountKeyHandOverIsWrittenDownAndSetUpGoesOn() async throws {
+        // Review 7D S5: going on without the hand-over stays (as before); one log line now says why, never the key.
+        let lines = WiringSeen()
+        let w = try await made(log: CloudSecretsLog { lines.add($0) })
+        await w.graph.bindAccountRecovery(prepare: { throw CloudFailure.unavailable }, stop: {})
+        await w.graph.perform(.setup)
+        #expect(await w.graph.keyHeld())
+        #expect(!(await w.outbox.joined).isEmpty)
+        let said = lines.all().filter { $0.contains("handing the account key to the service did not finish: not available just now") }
+        #expect(!said.isEmpty)
+        #expect(lines.all().allSatisfy(CloudSecretsLog.safe))
+    }
+
     @Test func withThisMacsOwnStoreKeyLostNothingJoinsAndThePageNeverSaysProtected() async throws {
         // Lane V's lean rule: sources join the sync core and are captured only while this Mac holds the confirmed
         // key AND its own stores open. A lost local key is said as it is, with nothing switched.
@@ -333,6 +353,20 @@ struct CloudSecretsWiringTests {
         let ready = await w.graph.page()
         #expect(ready.standing == .protected)
     }
+    @Test func ownerRefreshDoesNotAuthorizeInteractiveSigningCapture() async throws {
+        let captures = WiringCounter(), interactive = WiringCounter()
+        let signing = WiringCountingStore(sourceId: BackendCloudSigningStore.source, domain: .app, captures: captures,
+            interactive: interactive)
+        let w = try await made(stores: [signing])
+        await w.graph.perform(.setup)
+        let baseline = captures.count()
+        await w.graph.refreshSavedItems()
+        #expect(captures.count() > baseline)
+        #expect(interactive.count() == 0)
+        await w.graph.syncNow()
+        #expect(interactive.count() == 1)
+    }
+
     @Test func aSourceThatFailsToSaveIsNamedAndThePageNeverSaysProtected_B2() async throws {
         // Review B-M2: a per-source save failure used to be dropped (`try?`), leaving "Protected" and a settled row.
         let failing = WiringFlag()
@@ -383,12 +417,34 @@ struct CloudSecretsWiringTests {
         failing.set(false)
         await w.graph.syncNow()
         let joined = await w.outbox.joined
-        #expect(joined.count == 9)
-        #expect(Set(joined).count == 9)
+        #expect(joined.count == BackendCloudSecretsLean.sources.count)
+        #expect(Set(joined).count == BackendCloudSecretsLean.sources.count)
         let recovered = await w.graph.page()
         #expect(recovered.gapKinds.isEmpty)
         #expect(!recovered.gaps.contains { $0.hasPrefix("Not saved to Cloud from this Mac:") })
         #expect(lines.all().filter { $0.contains("saving API keys works again") }.count == 1)
+    }
+
+    @Test func unreadableSigningDoesNotBlockExistingAppSecretsAtAutomaticFirstSignIn() async throws {
+        let failing = WiringFlag()
+        failing.set(true)
+        let healthy = BackendCloudSecretsLean.sources.filter { $0.key != BackendCloudSigningStore.source }
+        let counters = Dictionary(uniqueKeysWithValues: healthy.keys.map { ($0, WiringCounter()) })
+        let stores: [any CloudSecretsLogicalStore] = [WiringFailingStore(sourceId: BackendCloudSigningStore.source, domain: .app, failing: failing)]
+            + healthy.map { WiringCountingStore(sourceId: $0.key, domain: $0.value, captures: counters[$0.key]!) as any CloudSecretsLogicalStore }
+        let w = try await made(stores: stores, turnsOnBySelf: true)
+        await w.graph.catchUp()
+        #expect(await w.client.local.value?.acknowledged == true)
+        // Every readable kind was read to join and then saved, including those after the unreadable one in the first
+        // set-up pass. Signing joins the shared app domain as its own failure, never an empty row (rule of 27 Nov,
+        // lane rel-keys: a failed read stays that source's failure while the other sources go on).
+        #expect(Set(await w.outbox.joined) == Set(healthy.keys).union([BackendCloudSigningStore.source]))
+        #expect(counters.values.allSatisfy { $0.count() >= 2 })
+        let page = await w.graph.page()
+        #expect(page.gapKinds == ["Signing identities"])
+        failing.set(false)
+        await w.graph.syncNow()
+        #expect(await w.graph.page().gapKinds.isEmpty)
     }
 
     @Test func whatIsNotSavedIsNamedAndTheSignOutGuardReadsSavedPasswordsOwnFacts() async throws {
@@ -396,7 +452,7 @@ struct CloudSecretsWiringTests {
         // Every source of this version that did not join is named in one plain sentence, on the page and in the tool.
         let expected = BackendCloudSecretsLeanCoverage.notSaved(registered: ["api"])
         #expect(w.graph.notSaved == expected)
-        #expect(expected.count == 8) // eight lean sources besides "api" (project secret files joined 14 Nov, WhatsApp keys 16 Nov)
+        #expect(expected.count == 15) // every lean source but API keys: keys, key files, AI and GitHub sign-ins, signing, browser data, AI program settings
         let page = await w.graph.page()
         #expect(page.notSaved == expected)
         #expect(page.skipped.isEmpty)
@@ -492,7 +548,12 @@ private struct WiringCountingStore: CloudSecretsLogicalStore {
     let inventoryRow = "I13"
     let domain: CloudSecretsDomain
     let captures: WiringCounter
-    func capture() async throws -> [CloudSecretRecord] { captures.add(); return [] }
+    var interactive: WiringCounter? = nil
+    func capture() async throws -> [CloudSecretRecord] {
+        captures.add()
+        if BackendCloudSigningStore.retryRequest != nil { interactive?.add() }
+        return []
+    }
     func validate(_ record: CloudSecretRecord) async throws {}
     func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus { .alreadyPresent }
     func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool { true }
@@ -553,6 +614,7 @@ private final class WiringSent: @unchecked Sendable {
 /// The sync core's side of lane V's service: records which sources joined, sends nothing.
 private actor WiringOutbox: CloudOutboxPort {
     var joined: [String] = []
+    private var domains: Set<String> = []
     func enqueue(_ operations: [CloudOperation], files: [CloudLocalBlob]) async throws -> CloudLocalReceipt {
         .init(operationIds: operations.map { $0.opId }, queued: operations.count, bytes: 0, savedAt: CloudSecretsFixtureServer.now)
     }
@@ -561,12 +623,19 @@ private actor WiringOutbox: CloudOutboxPort {
     func restoreProgress() async throws -> CloudRestoreProgress { throw CloudFailure.unavailable }
     func contextReady(projectId: String) async throws -> CloudContextReady { throw CloudFailure.unavailable }
     func register(adapter: any CloudDomainAdapter) async throws {
-        guard let secret = adapter as? CloudSecretsLogicalAdapter else { throw CloudFailure.unsupportedFormat }
-        // The real engine reads inventory before claiming a source's domain. This can fail for one store.
-        _ = try await adapter.sourceInventory()
-        // As the sync core does: a second adapter for the same source is refused.
-        guard !joined.contains(secret.sourceId) else { throw CloudFailure.idReused }
-        joined.append(secret.sourceId)
+        // As the real graph: one source's own adapter, or the one router of a domain several sources share
+        // (app credentials, project files). The real engine reads inventory before claiming a source's domain;
+        // this can fail for one store, and reading every source first preserves its registration retry.
+        let inventory = try await adapter.sourceInventory()
+        let ids: [String]
+        if let secret = adapter as? CloudSecretsLogicalAdapter { ids = [secret.sourceId] }
+        else if adapter is BackendCloudSecretsDomainRouter || adapter is any CloudDomainDeclaring { ids = inventory.map(\.sourceId) }
+        else { throw CloudFailure.unsupportedFormat }
+        let offered = Set(inventory.map(\.domain)).union((adapter as? any CloudDomainDeclaring)?.declaredDomains ?? [])
+        // As the sync core does: a second adapter for the same source or domain is refused.
+        guard !ids.isEmpty, Set(ids).count == ids.count, offered.isDisjoint(with: domains), !ids.contains(where: { joined.contains($0) }) else { throw CloudFailure.idReused }
+        domains.formUnion(offered)
+        joined.append(contentsOf: ids)
     }
     func bootstrap(_ snapshots: [CloudDomainSnapshot]) async throws -> CloudCheckpointReceipt { throw CloudFailure.unavailable }
     func bootstrap(sources: [any CloudDomainAdapter], cut: CloudSnapshotCut) async throws -> CloudCheckpointReceipt { throw CloudFailure.unavailable }

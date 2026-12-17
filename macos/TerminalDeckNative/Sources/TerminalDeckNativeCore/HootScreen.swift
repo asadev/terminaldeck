@@ -60,6 +60,9 @@ public enum HootScreen {
         public let paragraphs: [String]
     }
 
+    /// The one line a failed start shows; the "Start Hoot" button is beside it.
+    public static let couldNotStart = "\(assistant) could not start. Start \(assistant) to try again."
+
     /// The notices above the terminal, in the web's order; none over another machine's Hoot.
     public static func notices(stage: HootStage, problem: String?, elsewhere: Bool) -> [Notice] {
         guard !elsewhere else { return [] }
@@ -74,8 +77,10 @@ public enum HootScreen {
                 "This window could not check whether \(assistant) is signed in — asking timed out or was refused. It is running, so the conversation below is live; if it answers with a login prompt, open the terminal.",
             ])]
         case .stopped:
+            // 12 Dec: the page showed the start's inner check ("The selected account changed after agent settings
+            // preparation. No session was started."). The reason goes to the app's log; the page says one plain line.
             guard let problem, !problem.isEmpty else { return [] }
-            return [Notice(kind: .problem, title: nil, paragraphs: [problem])]
+            return [Notice(kind: .problem, title: nil, paragraphs: [couldNotStart])]
         default:
             return []
         }

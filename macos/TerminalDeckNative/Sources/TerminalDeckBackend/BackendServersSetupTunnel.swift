@@ -10,6 +10,10 @@ public enum BackendServersSetupTunnelResult: Sendable {
 /// Raw OAuth redirect bytes, loopback on both ends at the identical port.
 /// Nothing here parses, stores, logs or types an authorization code.
 public final class BackendServersSetupTunnel: @unchecked Sendable {
+    /// This owner carries a live provider sign-in, not a retained launch registration. Its port and
+    /// authorization stream must never be promoted into an automatically restored background item.
+    public static let arrivalOwnership: BackendArrivalManagedLaunchItems.Ownership = .signInTransport
+
     public let port: Int
     private let lock = NSLock()
     private let listener: NWListener

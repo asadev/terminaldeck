@@ -150,7 +150,7 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
     }
     let bytes = try CloudSyncBytes.unbase64(segment.ciphertext)
     guard bytes.count == d.bytes, CloudSyncBytes.hash(bytes) == d.sha256 else { throw CloudFailure.checksumMismatch }
-    // Exactly the Worker's rule (feed.ts:91): every domain name must match ^[a-z0-9][a-z0-9/_-]*$ (<=128).
+    // Validate domain names: every domain name must match ^[a-z0-9][a-z0-9/_-]*$ (<=128).
     guard d.domains.allSatisfy({ $0.range(of: CloudWire.domainNamePattern, options: .regularExpression) != nil && $0.utf8.count <= 128 }) else {
       throw CloudFailure.remote(.init(code: "invalid_request", message: "Fixture refuses this domain name.", retryable: false, requestId: d.requestId))
     }
@@ -174,6 +174,11 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
     if lostACK { lostACK = false; throw CloudFailure.unavailable }
     return receipt
   }
+  /// Review M2: a position the feed no longer serves (a pack this Mac cannot open stays listed for good).
+  func forgetPosition(_ seq: CloudSequence) throws {
+    for (key, receipt) in disk.receipts where receipt.seq == seq { disk.receipts.removeValue(forKey: key) }
+    try persist()
+  }
   /// A service that serves a pack it already served again, at a new feed position (same id, same bytes).
   func repeatPack(_ segmentId: String) throws {
     guard let old = disk.receipts[segmentId] else { throw CloudFailure.invalidRequest }
@@ -196,7 +201,7 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
         getUrl: URL(string: "https://cloud.test/v1/transfers/segments/" + d.segmentId + "?g=" + String(linkGeneration))!, expiresAt: CloudSyncBytes.now() + 60_000)
     }
     let next = entries.last?.seq ?? after
-    // Like the Worker (feed.ts:226): "more to come" only when packs exist beyond the returned page, never merely
+    // "more to come" only when packs exist beyond the returned page, never merely
     // because the head lies further on (a first upload in slot 1 is not a pack).
     return .init(segments: entries, headSeq: CloudSequence(disk.head), nextAfter: next, hasMore: disk.receipts.values.contains { $0.seq > next })
   }
@@ -349,7 +354,9 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
 }
 
 actor CloudSyncFixtureAdapter: CloudDomainAdapter {
-  nonisolated let inventoryRows = ["I01"]
+  /// The owner's own row, on its inventory and on every receipt (a saved-password owner never shares memory's).
+  nonisolated let inventoryRows: [String]
+  nonisolated let row: String
   let root: URL
   var rows: [String: CloudOperation]
   var effects = 0
@@ -358,17 +365,22 @@ actor CloudSyncFixtureAdapter: CloudDomainAdapter {
   let domain: String
   let acceptsFiles: Bool
   var receivedFiles: [String: Data] = [:]
-  init(root: URL, domain: String = "memory", acceptsFiles: Bool = false) throws {
+  init(root: URL, domain: String = "memory", acceptsFiles: Bool = false, row: String = "I01") throws {
     self.domain = domain; self.acceptsFiles = acceptsFiles
+    self.row = row; inventoryRows = [row]
     self.root = root
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let file = root.appendingPathComponent("fixture-domain.json")
     rows = (try? JSONDecoder().decode([String: CloudOperation].self, from: Data(contentsOf: file))) ?? [:]
   }
   var inventoryCalls = 0
+  /// What this owner answers instead of its inventory (a stopped chats owner answers with a cancellation).
+  var inventoryError: (any Error)?
+  func failInventory(_ error: (any Error)?) { inventoryError = error }
   func sourceInventory() async throws -> [CloudSourceInventory] {
     inventoryCalls += 1
-    return [.init(sourceId: "fixture-source", inventoryRow: "I01", domain: domain, items: rows.count, bytes: 0, complete: localComplete,
+    if let inventoryError { throw inventoryError }
+    return [.init(sourceId: "fixture-source", inventoryRow: row, domain: domain, items: rows.count, bytes: 0, complete: localComplete,
       blockedReasons: localGaps, exclusions: localExclusions)]
   }
   /// What this adapter reports about its own source: gaps (incomplete) and intentional exclusions.
@@ -380,7 +392,7 @@ actor CloudSyncFixtureAdapter: CloudDomainAdapter {
   func setUp(with operations: [CloudOperation]) { setupOperations = operations }
   func snapshot(cut: CloudSnapshotCut) async throws -> CloudDomainSnapshot {
     guard let setupOperations else { return .init(cut: cut, operations: Array(rows.values), files: [], coverage: []) }
-    return .init(cut: cut, operations: setupOperations, files: [], coverage: [.init(sourceId: "fixture-source", inventoryRow: "I01",
+    return .init(cut: cut, operations: setupOperations, files: [], coverage: [.init(sourceId: "fixture-source", inventoryRow: row,
       complete: localComplete, items: setupOperations.count, bytes: 0, blockedReasons: localGaps, exclusions: localExclusions)])
   }
   func changes(after: String?) async -> AsyncThrowingStream<CloudOperation, Error> { AsyncThrowingStream { $0.finish() } }
@@ -432,7 +444,7 @@ actor CloudSyncFixtureAdapter: CloudDomainAdapter {
       }
     }
     try JSONEncoder().encode(rows).write(to: root.appendingPathComponent("fixture-domain.json"), options: .atomic)
-    return .init(preparationId: prepared.preparationId, inventoryRow: "I01", results: results,
+    return .init(preparationId: prepared.preparationId, inventoryRow: row, results: results,
       counts: .init(domains: 1, records: prepared.operations.count, files: prepared.files.count, bytes: 0, blocked: 0))
   }
   func verify(_ receipt: CloudImportReceipt) async throws -> CloudVerification { .init(verified: true, counts: receipt.counts, reasons: []) }
@@ -441,5 +453,9 @@ actor CloudSyncFixtureAdapter: CloudDomainAdapter {
   func appliedOrder() -> [String] { order }
   /// A local change with no operation behind it (e.g. a tidy-up): only the live source count moves.
   func addLocalRowWithoutOperation(_ op: CloudOperation) { rows[op.opId] = op }
+  /// This Mac's own records, already in its local store before it sends them (a real adapter sends what it holds).
+  /// Since 26 Nov (cause D) a Mac never applies its own sent packs again, so they reach `rows` only this way, never
+  /// through `order` (incoming arrivals).
+  func holdLocally(_ ops: [CloudOperation]) { for op in ops { rows[op.opId] = op } }
   func fileBytes(_ id: String) -> Data? { receivedFiles[id] }
 }

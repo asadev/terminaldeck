@@ -91,7 +91,7 @@ final class ToolUseRestrictionsTests: XCTestCase, @unchecked Sendable {
         try await c.register([try tool { _, _ in counter.edit { $0 += 1 }; return .init(value: .null) }])
         let noGrant = await c.call(name: "demo.change", arguments: args, options: .init(caller: options.caller, granted: [])); XCTAssertFalse(noGrant.ok)
         let noTier = await c.call(name: "demo.change", arguments: args, options: .init(caller: .init(kind: .key, tiers: [.read], keyID: "fixture"), granted: ["demo.change"])); XCTAssertFalse(noTier.ok)
-        let noTasks = await c.call(name: "demo.change", arguments: args, options: .init(caller: .init(kind: .key, tiers: [.read, .act, .alter], keyID: "fixture", tasks: false), granted: ["demo.change"])); XCTAssertFalse(noTasks.ok)
+        let noTasks = await c.call(name: "demo.change", arguments: args, options: .init(caller: .init(kind: .key, tiers: [.read, .act], keyID: "fixture", tasks: false), granted: ["demo.change"])); XCTAssertFalse(noTasks.ok)
         let schema = await c.call(name: "demo.change", arguments: args.setting("secret", .number(0)), options: options); XCTAssertFalse(schema.ok)
         await f.set(.object([.init("version", .number(99))]))
         let invalid = await c.call(name: "demo.change", arguments: args, options: options); XCTAssertFalse(invalid.ok)

@@ -11,7 +11,9 @@ public struct BackendCloudSecretsAPIKeychain: BackendCloudSecretsAPICredentials 
     public init(trustedExecutables: [URL]) { self.trustedExecutables = trustedExecutables }
     public func read(_ record: BackendAPIAccountRecord) throws -> String? { try BackendAPIAccountKeychain.cloudRead(record) }
     public func addAbsent(_ key: String, record: BackendAPIAccountRecord) throws {
-        try BackendAPIAccountKeychain.write(key, record: record, trustedExecutables: trustedExecutables, onlyIfAbsent: true)
+        try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            try BackendAPIAccountKeychain.write(key, record: record, trustedExecutables: trustedExecutables, onlyIfAbsent: true)
+        }
     }
 }
 public struct BackendCloudSecretsAPIValue: Codable, Equatable, Sendable {
@@ -57,15 +59,20 @@ public actor BackendCloudSecretsAPIStore: CloudSecretsLogicalStore {
         let value = try value(record)
         guard let destination = try await records().first(where: { $0.accountID == record.recordId }) else { throw CloudFailure.unavailable }
         guard value.matches(destination) else { return .keptBoth }
-        if let existing = try credentials.read(destination) { return existing == value.key ? .alreadyPresent : .keptBoth }
-        do { try credentials.addAbsent(value.key, record: destination) }
-        catch {
-            // A simultaneous local save wins; access errors still fail closed.
-            guard let existing = try credentials.read(destination) else { throw CloudFailure.unavailable }
-            return existing == value.key ? .alreadyPresent : .keptBoth
+        // Metadata lookup may suspend; the credential owner performs its atomic add and independent
+        // readback only inside the final account/attachment fence. No blocking lock crosses that lookup.
+        return try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            if let existing = try credentials.read(destination) { return existing == value.key ? .alreadyPresent : .keptBoth }
+            do { try credentials.addAbsent(value.key, record: destination) }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                // A simultaneous local save wins; access errors still fail closed.
+                guard let existing = try credentials.read(destination) else { throw CloudFailure.unavailable }
+                return existing == value.key ? .alreadyPresent : .keptBoth
+            }
+            guard try credentials.read(destination) == value.key else { throw CloudFailure.checksumMismatch }
+            return .applied
         }
-        guard try credentials.read(destination) == value.key else { throw CloudFailure.checksumMismatch }
-        return .applied
     }
     public func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {
         let value = try value(record)
@@ -105,6 +112,10 @@ public struct BackendCloudSecretsServerDefinition: Codable, Equatable, Sendable 
         projectId = server.projectIdInferred ? nil : server.projectId
         lookOnly = server.isLookOnly ? true : nil
         hostKeyAlgorithm = server.hostKey?.algorithm; hostKeyFingerprint = server.hostKey?.fingerprint
+    }
+    func matchesDestination(_ server: BackendServersStoredServer) -> Bool {
+        address == server.address && port == server.port && username == server.username
+            && hostKeyAlgorithm == server.hostKey?.algorithm && hostKeyFingerprint == server.hostKey?.fingerprint
     }
     /// The same rules the server list applies to what a person types; anything else is refused before any writer.
     var valid: Bool {
@@ -183,23 +194,39 @@ public actor BackendCloudSecretsServerStore: CloudSecretsLogicalStore {
     public func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {
         try await validate(record)
         let incoming = try decoded(record), credential = try incoming.credential()
-        if !(try await exists(record.recordId)) {
-            // The server itself is not on this Mac. With its definition (saved by the other Mac inside this sealed
-            // record) it is added first, under the same id, add-only, with this Mac's own permissions closed.
-            // Without one the sign-in has nowhere to go and waits.
-            guard let servers, let definition = incoming.server else { throw CloudFailure.unavailable }
-            try servers.cloudAddIfAbsent(id: record.recordId, name: definition.name, address: definition.address, port: definition.port,
-                username: definition.username, projectId: definition.projectId, lookOnly: definition.lookOnly == true,
-                hostKey: definition.hostKeyFingerprint.map { (algorithm: definition.hostKeyAlgorithm ?? "", fingerprint: $0) })
-        }
+        let present = try await exists(record.recordId)
+        // Each real writer acquires its own exclusion before S15 (g58). Acquiring S15 here
+        // would invert that lock order against an ordinary settings save in the same owners.
+        if let servers {
+            if let current = try servers.get(record.recordId) {
+                if let definition = incoming.server, !definition.matchesDestination(current) { return .keptBoth }
+            } else {
+                guard let definition = incoming.server else { throw CloudFailure.unavailable }
+                try servers.cloudAddIfAbsent(id: record.recordId, name: definition.name, address: definition.address, port: definition.port,
+                    username: definition.username, projectId: definition.projectId, lookOnly: definition.lookOnly == true,
+                    hostKey: definition.hostKeyFingerprint.map { (algorithm: definition.hostKeyAlgorithm ?? "", fingerprint: $0) })
+                guard let current = try servers.get(record.recordId), definition.matchesDestination(current) else { throw CloudFailure.versionChanged }
+            }
+        } else if !present { throw CloudFailure.unavailable }
         let outcome = try store.cloudMerge(record.recordId, credential: credential)
-        // The list's own note of which kind of sign-in is saved, as the app writes it after a save by hand.
-        if outcome == .applied, let servers { _ = try? servers.setCredentialKind(record.recordId, credential: credential.kind) }
+        if outcome == .applied || outcome == .alreadyPresent {
+            if let servers, try servers.get(record.recordId)?.credential != credential.kind {
+                guard try servers.setCredentialKind(record.recordId, credential: credential.kind) else { throw CloudFailure.unavailable }
+                guard try servers.get(record.recordId)?.credential == credential.kind else { throw CloudFailure.checksumMismatch }
+            }
+            guard try store.read(record.recordId) == credential else { throw CloudFailure.checksumMismatch }
+        }
         return outcome
     }
     public func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {
+        let incoming = try decoded(record), credential = try incoming.credential()
+        if let servers {
+            guard let current = try servers.get(record.recordId) else { return false }
+            if let definition = incoming.server, !definition.matchesDestination(current) { return outcome == .keptBoth }
+            if outcome != .keptBoth, current.credential != credential.kind { return false }
+        } else if !(try await exists(record.recordId)) { return false }
         let local = try store.read(record.recordId)
-        return outcome == .keptBoth ? local != nil : local == (try value(record))
+        return outcome == .keptBoth ? local != nil : local == credential
     }
 }
 
@@ -250,8 +277,10 @@ public actor BackendCloudSecretsTaskStore: CloudSecretsLogicalStore {
         self.sourceId = sourceId; self.tokens = tokens; self.connectionIds = connectionIds; insert = insertIfAbsent; self.names = names
     }
     public func capture() async throws -> [CloudSecretRecord] {
-        let named = (try? await names()) ?? [:]
-        return try await connectionIds().compactMap { id in
+        let named = try await names()
+        let ids = try await connectionIds()
+        guard ids.allSatisfy({ !$0.isEmpty }), Set(ids).count == ids.count else { throw CloudFailure.invalidRequest }
+        return try ids.compactMap { id in
             guard let token = try tokens.read(id) else { return nil }
             return try BackendCloudSecretsRecords.record(sourceId, id, domain, Value(token: token, name: named[id]))
         }
@@ -265,10 +294,18 @@ public actor BackendCloudSecretsTaskStore: CloudSecretsLogicalStore {
     public func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {
         let value = try value(record)
         guard try await connectionIds().contains(record.recordId) else { throw CloudFailure.unavailable }
-        return try await insert(record.recordId, value.token)
+        // This async callback belongs to the retained task actor. Its g58 final writer consumes
+        // the inherited S15 scope; wrapping the await in a second lock would not fence that owner.
+        let outcome = try await insert(record.recordId, value.token)
+        guard try tokens.read(record.recordId).map({ outcome == .keptBoth || $0 == value.token }) == true else {
+            throw CloudFailure.checksumMismatch
+        }
+        return outcome
     }
     public func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {
+        let incoming = try value(record)
+        guard try await connectionIds().contains(record.recordId) else { return false }
         let local = try tokens.read(record.recordId)
-        return outcome == .keptBoth ? local != nil : local == (try value(record).token)
+        return outcome == .keptBoth ? local != nil : local == incoming.token
     }
 }

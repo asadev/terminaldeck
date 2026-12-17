@@ -90,18 +90,19 @@ public final class BackendCompositionClientsSecurityAuthority: BackendKnowledgeT
         _ = try await freshCaller(context)
         return context
     }
-    private func clientKind(_ caller: BackendDeckCoreSecurityCaller) -> BackendKnowledgeToolCaller.Kind {
-        switch caller.kind { case .local: .local; case .session: .session; case .key: .key; case .remote: .remote }
+    static func clientKind(_ caller: BackendDeckCoreSecurityCaller) -> BackendKnowledgeToolCaller.Kind {
+        if caller.standsInForHoot { return .local }
+        return switch caller.kind { case .local: .local; case .session: .session; case .key: .key; case .remote: .remote }
     }
-    private func roleAllows(_ tool: String, caller: BackendDeckCoreSecurityCaller) -> Bool {
-        if tool.hasPrefix("plugin.") || BackendPluginManagementTools.ids.contains(tool) { return caller.kind == .local }
-        if tool.hasPrefix("memory.") { return BackendMemoryMCP.grantToolNames(for: clientKind(caller), machineID: caller.machineID ?? "").contains(tool) }
-        if tool.hasPrefix("knowledge.") { return BackendKnowledgeMCP.grantToolNames(for: clientKind(caller), machineID: caller.machineID ?? "").contains(tool) }
+    static func roleAllows(_ tool: String, caller: BackendDeckCoreSecurityCaller) -> Bool {
+        if tool.hasPrefix("plugin.") || BackendPluginManagementTools.ids.contains(tool) { return caller.reachesLikeHoot }
+        if tool.hasPrefix("memory.") { return BackendMemoryMCP.grantToolNames(for: Self.clientKind(caller), machineID: caller.machineID ?? "").contains(tool) }
+        if tool.hasPrefix("knowledge.") { return BackendKnowledgeMCP.grantToolNames(for: Self.clientKind(caller), machineID: caller.machineID ?? "").contains(tool) }
         // These source configuration tools use their explicit grant/tier/consent.
         return ["mcp.list", "mcp.add", "mcp.edit", "mcp.remove", "mcp.connect", "mcp.disconnect", "mcp.call", "mcp.store", "mcp.install", "mcp.export", "mcp.import"].contains(tool)
     }
     private func requireRole(_ tool: String, caller: BackendDeckCoreSecurityCaller) throws {
-        guard !roleAllows(tool, caller: caller) else { return }
+        guard !Self.roleAllows(tool, caller: caller) else { return }
         if tool.hasPrefix("plugin.") { throw BackendDeckCoreSecurityRefusal(.notGranted, tool + " is a plugin tool, and plugin tools are Hoot’s own.") }
         if tool == "knowledge.note" {
             if caller.kind == .local { throw BackendDeckCoreSecurityRefusal(.notGranted, "knowledge.note is a worker session’s; you record with knowledge_record.") }
@@ -165,7 +166,7 @@ public final class BackendCompositionClientsSecurityAuthority: BackendKnowledgeT
     }
     public func caller(_ native: BackendMCPCallContext) async throws -> BackendKnowledgeToolCaller {
         let context = try await securityContext(native), (_, _, caller) = try await freshCaller(context)
-        guard caller.kind == .session else { return .init(kind: clientKind(caller)) }
+        guard caller.kind == .session else { return .init(kind: Self.clientKind(caller)) }
         guard let sessionID = caller.sessionID, let session = manager.list().first(where: { $0.id == sessionID }), sessionID == native.sessionID else {
             throw refused("This session is no longer one the native app is holding.")
         }
@@ -190,7 +191,7 @@ public final class BackendCompositionClientsSecurityAuthority: BackendKnowledgeT
         return known
     }
     public func isLocalHoot(_ native: BackendMCPCallContext) async -> Bool {
-        do { let context = try await securityContext(native); return try await freshCaller(context).2.kind == .local }
+        do { let context = try await securityContext(native); return try await freshCaller(context).2.reachesLikeHoot }
         catch { return false }
     }
     /// Called by the original memory/knowledge/plugin handlers after their own
@@ -231,10 +232,10 @@ public final class BackendCompositionClientsSecurityAuthority: BackendKnowledgeT
     public func dispatchTarget(_ native: BackendMCPCallContext, tool: String, arguments: NativeRPCValue, validate: @escaping @Sendable () async throws -> Void) async throws -> NativeRPCValue {
         let context = try await securityContext(native)
         let (_, grant, caller) = try await freshCaller(context)
-        guard let control = pluginControl, caller.kind == .local, grant.tools.map({ BackendMCPToolNames.permits(tool, granted: $0) }) ?? true else { throw refused("The declared target tool is not in this caller's current grant") }
+        guard let control = pluginControl, caller.reachesLikeHoot, grant.tools.map({ BackendMCPToolNames.permits(tool, granted: $0) }) ?? true else { throw refused("The declared target tool is not in this caller's current grant") }
         try await grant.beforeTool?(tool, arguments)
         let (_, latest, current) = try await freshCaller(context)
-        guard latest.tools.map({ BackendMCPToolNames.permits(tool, granted: $0) }) ?? true else { throw refused("The target grant changed") }
+        guard current.reachesLikeHoot, latest.tools.map({ BackendMCPToolNames.permits(tool, granted: $0) }) ?? true else { throw refused("The target grant changed") }
         try await validate()
         return try await BackendPluginTargetFence.$check.withValue(validate) {
             let result = await control.call(name: tool, arguments: arguments, options: .init(caller: current, attended: latest.attended, granted: latest.tools, cancellation: context.cancellation))
@@ -270,7 +271,7 @@ public final class BackendCompositionClientsSecurityAuthority: BackendKnowledgeT
         let context = try await securityContext(native), (scope, grant, caller) = try await freshCaller(context)
         let specs = lock.withLock { (lazyMetadata + pluginMetadata).map(\.tool) }
         var names = base.allowedTools
-        let admitted = specs.filter { roleAllows($0.id, caller: caller) && base.allowedTiers.contains($0.tier) }
+        let admitted = specs.filter { Self.roleAllows($0.id, caller: caller) && base.allowedTiers.contains($0.tier) }
         names.formUnion(admitted.flatMap { [$0.id, $0.wireName] })
         if admitted.contains(where: { !$0.advertised }) { names.formUnion(["tools.describe", "tools_describe"]) }
         return BackendMCPCallerGrant(attended: base.attended, allowedTools: names, allowedTiers: base.allowedTiers, projectRoot: base.projectRoot,
@@ -357,7 +358,19 @@ public final class BackendCompositionClientsSecurityAuthority: BackendKnowledgeT
                 try await revalidate(context, tool: tool.id)
                 let dispatch = Dispatch(authorityID: id, tool: tool.id, tier: tool.tier, arguments: args, context: context)
                 return try await Scope.$dispatch.withValue(dispatch) {
-                    let reply = try await contexts.invoke(handler: handler, arguments: args, context: context)
+                    let reply: BackendMCPToolReply
+                    if tool.id == "plugins.change", args["op"].string == "allow", let plugin = args["id"].string,
+                       BackendMCPTool.permitsAgentDoorBranch(context.caller) {
+                        let allowance = BackendConnectedAgentKeyPolicy.PluginAllowance(id: plugin, input: args.removing("op").removing("id")) { [self] in
+                            guard let (_, _, caller) = try? await freshCaller(context) else { return false }
+                            return BackendMCPTool.permitsAgentDoorBranch(caller)
+                        }
+                        reply = try await BackendConnectedAgentKeyPolicy.$pluginAllowance.withValue(allowance) {
+                            try await contexts.invoke(handler: handler, arguments: args, context: context)
+                        }
+                    } else {
+                        reply = try await contexts.invoke(handler: handler, arguments: args, context: context)
+                    }
                     if reply.isError { throw BackendDeckCoreSecurityRefusal(.notPermitted, reply.content.compactMap { $0["text"].string }.joined(separator: "\n")) }
                     guard let value = reply.structuredContent else { throw NativeRPCError.malformed("The native client tool did not return its source object result.") }
                     return BackendDeckCoreSecurityToolOutput(value: value, summary: resultSummary?(value) ?? Self.resultSummary(tool.id, value))

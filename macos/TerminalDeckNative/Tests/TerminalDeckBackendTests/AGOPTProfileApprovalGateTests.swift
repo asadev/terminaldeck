@@ -29,16 +29,14 @@ final class AGOPTProfileApprovalGateTests: XCTestCase, @unchecked Sendable {
         })])
         return .init(control: control, runs: runs)
     }
-    func key(askFirst: Bool = true) -> BackendDeckCoreSecurityCallOptions {
-        .init(caller: .init(kind: .key, tiers: [.read, .act, .alter], keyID: "exact-commander", keyName: "Commander", askFirst: askFirst, tasks: true))
+    func key(askFirst: Bool = true, agentDoor: Bool = false) -> BackendDeckCoreSecurityCallOptions {
+        .init(caller: .init(kind: .key, tiers: [.read, .act, .alter], keyID: "exact-commander", keyName: "Commander", askFirst: askFirst, tasks: true, agentDoor: agentDoor))
     }
-    /// Asad, 11 Oct: "app itself will not ask any permissions at all it all depends on ai model settings directly". A key's
-    /// agent widening runs as a standing approval: no card, whatever its old ask-first switch says.
-    /// (The rig's broker fails the test if anything is asked.)
-    func testKeyWideningRunsWithNoCardWhateverItsAskSetting() async throws {
-        for askFirst in [true, false] {
+    func testPublicProfileApprovalAndConnectedAssistantStandingAuthority() async throws {
+        for (askFirst, door) in [(true, false), (false, false), (false, true)] {
             let r = try await rig()
-            let done = await r.control.call(name: "tasks_agents", arguments: Self.args, options: key(askFirst: askFirst))
+            let done = await r.control.call(name: "tasks_agents", arguments: Self.args,
+                options: key(askFirst: askFirst, agentDoor: door))
             XCTAssertTrue(done.ok, done.error ?? ""); XCTAssertEqual(r.runs.get(), 24)
             XCTAssertEqual(done.row["confirmed"]["by"], .string("standing:key:exact-commander"))
         }

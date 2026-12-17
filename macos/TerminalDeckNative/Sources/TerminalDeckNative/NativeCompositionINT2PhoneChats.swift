@@ -108,7 +108,14 @@ extension NativeCompositionProduction {
         // 31 Oct: what an agent changed (git.status/git.diff, which no native Mac served) and Commit/Push (git.write).
         let changes = files.map { files in BackendPhoneChanges(git: files.git, context: { try authority.localContext() }) }
         // #27: the phone's Files on the person's own device, the whole Mac as this Mac's own file browser (never a guest).
-        let lease = try await endpoint.installFeatures(ownerID: owner, features: [await bridge.feature(), history, folders.feature(), BackendPhoneFiles(home: configuration.homeDirectory.path).feature()]
+        let continuation = BackendPhoneCloudContinue.feature(mover: { @MainActor in
+            guard NativeCloudOffers.shows(.sessionMove) else { return nil }
+            return NativeCloudChats.shared.mover
+        }, list: { [weak endpoint] id, context in
+            guard let endpoint else { throw NativeRPCError(code: "unavailable", message: "This Mac is no longer connected.") }
+            return try await endpoint.phoneContinuationList(id, for: context)
+        })
+        let lease = try await endpoint.installFeatures(ownerID: owner, features: [await bridge.feature(), history, folders.feature(), BackendPhoneFiles(home: configuration.homeDirectory.path).feature(), continuation]
             + (changes?.features() ?? []) + (chatMCPAppsPhoneFeature().map { [$0] } ?? []),
             connectionClosed: { await bridge.disconnected($0) })
         do {

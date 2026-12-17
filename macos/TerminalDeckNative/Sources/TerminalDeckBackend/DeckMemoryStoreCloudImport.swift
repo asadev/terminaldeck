@@ -512,9 +512,22 @@ extension DeckMemoryStore {
         }
         return .init(verified: true, counts: receipt.counts, reasons: [])
     }
+    /// Versions that came in more than one piece and miss one. 15 Dec 2026 (MacBook; SYNC-WRITES.md): the Cloud line asks
+    /// this every 10-30 s while records go up. Grouping ALL pieces (89,038 on his Mac) made SQLite sort them in a temporary
+    /// file: 13.3 MiB written and the whole 911 MB database read, per question. A version in one piece is never unfinished,
+    /// so only those with more are looked at, through their own small index (8 pieces on his Mac). The answer is the same.
+    static let cloudUnfinishedVersionsQuery = """
+        SELECT COUNT(*) FROM (SELECT DISTINCT store_id,resource_key,revision FROM cloud_memory_parts WHERE total>1) g
+        WHERE (SELECT COUNT(DISTINCT p.part) FROM cloud_memory_parts p WHERE p.store_id=g.store_id AND p.resource_key=g.resource_key AND p.revision=g.revision)
+            < (SELECT MAX(p.total) FROM cloud_memory_parts p WHERE p.store_id=g.store_id AND p.resource_key=g.resource_key AND p.revision=g.revision)
+        """
     public func cloudMemoryReadiness() throws -> CloudVerification {
         guard cloudMemoryEnabled else { throw CloudFailure.unavailable }
-        let partial = try db.first("SELECT COUNT(*) FROM (SELECT store_id,resource_key,revision FROM cloud_memory_parts GROUP BY store_id,resource_key,revision HAVING COUNT(DISTINCT part)<MAX(total))")?.int(0) ?? 0
+        if let kept = cloudReadinessKept, kept.stamp == (try cloudCheckStamp()) { return kept.value }
+        let before = try cloudCheckStamp()
+        cloudReadinessPasses += 1
+        cloudReadinessFiles.removeAll()
+        let partial = try db.first(Self.cloudUnfinishedVersionsQuery)?.int(0) ?? 0
         // Y1: a row kept for its project (waiting or set aside) is counted below by that rule, not as an unresolved label.
         let waitingTable = try cloudWaitingTableForReading()
         let notWaiting = waitingTable.map { " AND NOT EXISTS (SELECT 1 FROM \($0) w WHERE w.store_id=v.store_id AND w.resource_key=v.resource_key AND w.revision=v.revision)" } ?? ""
@@ -526,15 +539,15 @@ extension DeckMemoryStore {
         var documentConflicts = 0
         for row in try db.rows("SELECT resource_key,projection,content_hash,store_id FROM cloud_memory_versions WHERE resource_key LIKE 'file/%' AND projection IS NOT NULL AND projection<>''") {
             let logical = String(row.text(0).dropFirst(5)), projection = row.text(1)
-            // A project-mapped placement (finding 26) is where this file belongs here, not a kept conflict.
-            let placed = try cloudPlacementPath(logical, origin: row.text(3)) ?? logical
-            guard placed != projection else { continue }
             let activeRule: Bool
             if DeckMemoryFiles.templateCategory(logical) != nil { activeRule = true }
             else if let kind = DeckMemoryFiles.classify(logical)?.kind {
                 switch kind { case .card, .playbook: activeRule = true; default: activeRule = false }
             } else { activeRule = false }
             guard activeRule else { continue }
+            let placed = try cloudPlacementPath(logical, origin: row.text(3)) ?? logical
+            cloudReadinessFiles.insert(placed)
+            guard placed != projection else { continue }
             let current = try DeckMemoryCloudSchema.safePath(placed, root: root)
             if (try? cloudHashFile(current)) != row.text(2) { documentConflicts += 1 }
         }
@@ -546,8 +559,11 @@ extension DeckMemoryStore {
         let blocked = Int(partial + unresolved) + captured + documentConflicts + waitingProjects
         let records = Int(try db.first("SELECT COUNT(*) FROM cloud_memory_versions WHERE resource_key NOT LIKE 'file/%'")?.int(0) ?? 0)
         let files = Int(try db.first("SELECT COUNT(*) FROM cloud_memory_versions WHERE resource_key LIKE 'file/%'")?.int(0) ?? 0)
-        return .init(verified: blocked == 0, counts: .init(domains: 6, records: records, files: files, bytes: 0, blocked: blocked),
+        let value = CloudVerification(verified: blocked == 0, counts: .init(domains: 6, records: records, files: files, bytes: 0, blocked: blocked),
                      reasons: blocked == 0 ? [] : ["Memory still has unfinished imports or kept conflicts to check."]
                         + (waitingProjects > 0 ? [DeckMemoryCloudLeanProjects.waitingLine(waitingProjects)] : []))
+        let after = try cloudCheckStamp()
+        cloudReadinessKept = before == after ? (after, value) : nil
+        return value
     }
 }

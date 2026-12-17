@@ -13,24 +13,26 @@ extension NativeHootChatModel {
 struct NativeChatWorkingLine: View {
     let state: ChatWorkingState
     var active = true
+    static func schedule(from date: Date) -> PeriodicTimelineSchedule { .periodic(from: date, by: 1) }
+
+    func label(at date: Date) -> String {
+        ["Working", state.elapsed(at: date.timeIntervalSince1970 * 1000), state.detail]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
     var body: some View {
         if state.active {
-            if active {
-                TimelineView(.periodic(from: .now, by: 1)) { tick in
-                    line(at: tick.date.timeIntervalSince1970 * 1000)
+            HStack(spacing: 8) {
+                SessionStatusDot(status: "working", size: 6)
+                NativePresentationTimeline(enabled: active, schedule: Self.schedule) { date, _ in
+                    Text(label(at: date))
+                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary).lineLimit(2)
                 }
-            } else { line(at: Date().timeIntervalSince1970 * 1000) }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("chat-working-status")
         }
-    }
-    private func line(at now: Double) -> some View {
-        HStack(spacing: 8) {
-            SessionStatusDot(status: "working", size: 6)
-            Text((["Working", state.elapsed(at: now), state.detail].compactMap { $0 }).joined(separator: " · "))
-                .font(.callout.monospacedDigit()).foregroundStyle(.secondary).lineLimit(2)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("chat-working-status")
     }
 }

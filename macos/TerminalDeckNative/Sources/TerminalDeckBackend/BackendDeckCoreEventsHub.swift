@@ -38,6 +38,7 @@ public actor BackendDeckCoreEventsHub {
     private var waiterOrder: [UUID] = []
     private let directory: URL?
     private let settings: Settings
+    private let permitsLead: @Sendable (String) -> Bool
     private let clock: any BackendDeckCoreEventsClock
     private let post: BackendDeckCoreEventsWebhookPost
     private let changed: @Sendable () -> Void
@@ -52,11 +53,12 @@ public actor BackendDeckCoreEventsHub {
     private let work = BackendDeckCoreEventsWork()
 
     public init(directory: URL? = nil, settings: @escaping Settings,
+                permitsLead: @escaping @Sendable (String) -> Bool = { _ in false },
                 clock: any BackendDeckCoreEventsClock = BackendDeckCoreEventsRealClock(),
                 post: @escaping BackendDeckCoreEventsWebhookPost = BackendDeckCoreEventsCallback.webhookPost,
                 pushing: @escaping Pushing = { _, _ in false },
                 onChange: @escaping @Sendable () -> Void = {}, report: @escaping @Sendable (String) -> Void = { _ in }) {
-        self.directory = directory; self.settings = settings; self.clock = clock; self.post = post
+        self.directory = directory; self.settings = settings; self.permitsLead = permitsLead; self.clock = clock; self.post = post
         self.pushing = pushing; self.changed = onChange; self.report = report
     }
     /// Invoke once after construction, before registration. No live directory is touched by construction.
@@ -67,7 +69,7 @@ public actor BackendDeckCoreEventsHub {
             guard let key = raw["keyId"].string, let state = raw["state"].string, ["pending","delivered","undelivered"].contains(state),
                   let attempts = raw["attempts"].number, attempts >= 0, attempts <= Double(Int.max),
                   event["id"].string != nil, event["sessionId"].string != nil, event["at"].number != nil,
-                  (["finished","needs-input","exited"].contains(event["type"].string ?? "") || BackendTAGTaskNotifications.valid(event)) else { return nil }
+                  (["finished","needs-input","exited","stuck"].contains(event["type"].string ?? "") || BackendTAGTaskNotifications.valid(event)) else { return nil }
             let next = raw["nextAt"].number ?? (state == "pending" ? clock.now() : nil)
             return Item(token: UUID(), event: event, keyID: key, state: state, attempts: Int(attempts), nextAt: next,
                         via: raw["via"].string, deliveredAt: raw["deliveredAt"].number, lastError: raw["lastError"].string)
@@ -79,9 +81,15 @@ public actor BackendDeckCoreEventsHub {
         }
         prune(); arm()
     }
+    private func permits(_ item: Item) -> Bool {
+        permits(item.event, keyId: item.keyID)
+    }
+    private func permits(_ event: NativeRPCValue, keyId: String) -> Bool {
+        !BackendMCPTool.leadNotificationRequiresAgentDoor(event) || permitsLead(keyId)
+    }
     public func setPushing(_ pushing: @escaping Pushing) { self.pushing = pushing }
     public func enqueue(keyId: String, event: NativeRPCValue, turn: String? = nil) async -> Bool {
-        guard !stopped, let settings = await settings(keyId), settings["mode"].string != "off", !stopped else { return false }
+        guard !stopped, let settings = await settings(keyId), settings["mode"].string != "off", !stopped, permits(event, keyId: keyId) else { return false }
         if let turn { guard !turns.contains(where: { $0.0 == turn }) else { return false }; turns.append((turn, clock.now())) }
         items.append(Item(token: UUID(), event: event, keyID: keyId, state: "pending", attempts: 0, nextAt: clock.now(), via: nil, deliveredAt: nil, lastError: nil))
         prune(); note(keyId, state: "pending", via: nil, error: nil)
@@ -109,12 +117,12 @@ public actor BackendDeckCoreEventsHub {
     }
     public func list(keyId: String) -> [NativeRPCValue] {
         prune()
-        return items.filter { $0.keyID == keyId }.map { $0.event.setting("delivery", .string($0.state)).setting("via", BackendDeckCoreEventsSupport.nullable($0.via)) }
+        return items.filter { $0.keyID == keyId && permits($0) }.map { $0.event.setting("delivery", .string($0.state)).setting("via", BackendDeckCoreEventsSupport.nullable($0.via)) }
     }
     public func ack(keyId: String, ids: [String]) -> NativeRPCValue {
         var wanted: [String] = []; for id in ids where !wanted.contains(id) { wanted.append(id) }
-        let acked = items.filter { $0.keyID == keyId && wanted.contains($0.id) }.map(\.id)
-        items.removeAll { $0.keyID == keyId && wanted.contains($0.id) }
+        let acked = items.filter { $0.keyID == keyId && wanted.contains($0.id) && permits($0) }.map(\.id)
+        items.removeAll { $0.keyID == keyId && wanted.contains($0.id) && permits($0) }
         if !acked.isEmpty { arm(); save(); changed() }
         return BackendDeckCoreEventsSupport.object([("acked", .array(acked.map(NativeRPCValue.string))), ("alreadyGone", .array(wanted.filter { !acked.contains($0) }.map(NativeRPCValue.string)))])
     }
@@ -129,10 +137,10 @@ public actor BackendDeckCoreEventsHub {
         } catch { return result(false, "Could not reach the address: \(error.localizedDescription)") }
     }
     @discardableResult public func deliveredBy(keyId: String, id: String, via: String) -> Bool {
-        guard let index = items.firstIndex(where: { $0.keyID == keyId && $0.id == id && $0.state != "delivered" }) else { return false }
+        guard let index = items.firstIndex(where: { $0.keyID == keyId && $0.id == id && $0.state != "delivered" && permits($0) }) else { return false }
         delivered(index, via: via); arm(); return true
     }
-    public func owes(keyId: String, id: String) -> Bool { items.contains { $0.keyID == keyId && $0.id == id && $0.state != "delivered" } }
+    public func owes(keyId: String, id: String) -> Bool { items.contains { $0.keyID == keyId && $0.id == id && $0.state != "delivered" && permits($0) } }
     public func lastDelivery(keyId: String) -> NativeRPCValue? { last[keyId]?.setting("outstanding", .number(Double(size(keyId: keyId)))) }
     // HOOTFIX crash 10:39 (EXC_CRASH, isolation check in size(keyId:) under notifications_wait):
     // the tool read the queue size with a SYNCHRONOUS actor call straight after `wait`, whose
@@ -142,13 +150,13 @@ public actor BackendDeckCoreEventsHub {
     public func outstanding(keyId: String) async -> Int { size(keyId: keyId) }
     public func listing(keyId: String) async -> [NativeRPCValue] { list(keyId: keyId) }
     public func acknowledge(keyId: String, ids: [String]) async -> NativeRPCValue { ack(keyId: keyId, ids: ids) }
-    public func size(keyId: String? = nil) -> Int { keyId.map { key in items.filter { $0.keyID == key }.count } ?? items.count }
+    public func size(keyId: String? = nil) -> Int { keyId.map { key in items.filter { $0.keyID == key && permits($0) }.count } ?? items.count }
     public func armed() -> Bool { timer != nil }
     public func reconcile() async {
         let keys = Set(items.map(\.keyID) + Array(last.keys) + waiters.values.map(\.keyID))
         var gone: Set<String> = []
         for key in keys { if await settings(key) == nil { gone.insert(key) } }
-        let before = items.count; items.removeAll { gone.contains($0.keyID) }; last = last.filter { !gone.contains($0.key) }
+        let before = items.count; items.removeAll { gone.contains($0.keyID) || !permits($0) }; last = last.filter { !gone.contains($0.key) }
         for id in waiterOrder where gone.contains(waiters[id]?.keyID ?? "") { settle(id, events: []) }
         if before != items.count { arm(); save() }; await attempt()
     }
@@ -177,6 +185,7 @@ public actor BackendDeckCoreEventsHub {
             }
             if offered { continue }
             guard let index = pendingIndex(token) else { continue }
+            guard permits(items[index]) else { items.remove(at: index); save(); continue }
             if config["mode"].string == "webhook", let url = config["url"].string, let secret = config["secret"].string { postOne(index, url: url, secret: secret) }
             else { missed(index, "nobody was waiting for it") }
         }
@@ -186,7 +195,10 @@ public actor BackendDeckCoreEventsHub {
     private func postOne(_ index: Int, url: String, secret: String) {
         items[index].attempts += 1; let item = items[index]; posting.insert(item.token)
         let body = item.event.compact, headers = BackendDeckCoreEventsWebhook.headers(secret: secret, id: item.id, timestamp: floor(clock.now()/1_000), body: body)
-        work.start { [post] in
+        work.start { [post, permitsLead] in
+            guard !BackendMCPTool.leadNotificationRequiresAgentDoor(item.event) || permitsLead(item.keyID) else {
+                await self.completePost(item.token, problem: "The connected assistant grant changed"); return
+            }
             let problem: String?
             do { let status = try await post(url, headers, body); problem = (200..<300).contains(status) ? nil : "the webhook answered \(status)" }
             catch { problem = "the webhook could not be reached: \(error.localizedDescription)" }
@@ -217,7 +229,7 @@ public actor BackendDeckCoreEventsHub {
         for item in items.filter({ $0.keyID == keyID && $0.state != "delivered" }) {
             if out.count >= max { break }
             if await pushing(keyID, item.id) { continue }
-            guard let index = items.firstIndex(where: { $0.token == item.token && $0.state != "delivered" }) else { continue }
+            guard let index = items.firstIndex(where: { $0.token == item.token && $0.state != "delivered" && permits($0) }) else { continue }
             delivered(index, via: via); out.append(item.event)
         }
         if !out.isEmpty { arm() }; return out

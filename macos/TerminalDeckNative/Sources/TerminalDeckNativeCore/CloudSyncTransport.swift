@@ -64,6 +64,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
   private let budget: CloudSyncBudget
   private let session: URLSession
   private var stopped = false
+  private var arrivalCapabilityAnswer: (@Sendable (CloudValue) async -> Void)?
   private var socket: (any CloudSyncSocketConnection)?
   private let socketFactory: CloudSyncSocketFactory?
   private let heartbeatInterval: Duration
@@ -94,7 +95,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     configuration.httpCookieStorage = nil
     configuration.urlCredentialStorage = nil
     configuration.timeoutIntervalForRequest = 60
-    configuration.timeoutIntervalForResource = 120
+    configuration.timeoutIntervalForResource = Self.resourceSeconds
     configuration.httpMaximumConnectionsPerHost = 2
     session = URLSession(configuration: configuration, delegate: CloudSyncNoRedirect(), delegateQueue: nil)
   }
@@ -438,6 +439,10 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     guard credentials.user.id == store.subject.sub else { throw CloudFailure.unsafeConfiguration }
     return try await auth.deviceRegistration().deviceId
   }
+  public func arrivalBindCapabilityAnswer(_ consumer: (@Sendable (CloudValue) async -> Void)?) {
+    guard !stopped else { return }
+    arrivalCapabilityAnswer = consumer
+  }
   public func capabilities() async throws -> CloudGate {
     guard !stopped, let url = URL(string: endpoint.base.absoluteString + "/capabilities") else { throw CloudFailure.unavailable }
     try await budget.reserve(http: 1)
@@ -450,7 +455,14 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
       request.setValue("Bearer " + credentials.accessToken, forHTTPHeaderField: "Authorization")
     }
     let data = try await perform(request)
-    do { return try CloudWire.decode(CloudGate.self, from: data) }
+    do {
+      let gate = try CloudWire.decode(CloudGate.self, from: data)
+      // Arrival consumes this response before discarding its fields outside the released gate.
+      if let consumer = arrivalCapabilityAnswer {
+        await consumer(try CloudWire.decode(CloudValue.self, from: data))
+      }
+      return gate
+    }
     catch { try await budget.failed(error); throw (error as? CloudFailure ?? .unavailable) }
   }
   public func registerDevice(_ request: CloudDeviceRegistration) async throws -> CloudDeviceRegistrationReceipt {
@@ -593,7 +605,9 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     guard result.released else { throw CloudFailure.unavailable }
   }
   // Transfer proofs are single-use. Build a new proof for every attempt, never persist its headers.
-  func transferRequest(method: String, url: URL, bytes: Data) async throws -> URLRequest {
+  /// `answerWait`: how long the request may go without an answer (its idle limit). 60 s, except for a file upload
+  /// (`upload`), whose answer can come long after its last byte left the app on a slow link.
+  func transferRequest(method: String, url: URL, bytes: Data, answerWait: TimeInterval = 60) async throws -> URLRequest {
     try endpoint.permitObject(url)
     guard !stopped else { throw CloudFailure.unavailable }
     let credentials = try await auth.credentials()
@@ -607,12 +621,39 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     guard proof.deviceId == registration.deviceId, proof.time == time, proof.requestId == id else { throw CloudFailure.invalidRequest }
     var request = URLRequest(url: url)
     request.httpMethod = method
-    request.timeoutInterval = min(60, max(1, Double(credentials.expiresAt - time) / 1000))
+    request.timeoutInterval = min(answerWait, max(1, Double(credentials.expiresAt - time) / 1000))
     request.setValue("Bearer " + credentials.accessToken, forHTTPHeaderField: "Authorization")
     request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
     for (name, value) in proof.headers { request.setValue(value, forHTTPHeaderField: name) }
     request.setValue(CloudSyncBytes.hash(bytes), forHTTPHeaderField: "X-TD-Content-SHA256")
     return request
+  }
+  /// The whole-request limit of every Cloud request (the session's `timeoutIntervalForResource`).
+  static let resourceSeconds: TimeInterval = 120
+  /// 13 Dec (the MacBook at ~42 KB/s): the slowest upload speed a file upload is given time for.
+  static let uploadFloorBytesPerSecond: Double = 8_192
+  /// 13 Dec: a file upload had the same 120 s as any request, so on a slow link a 10.7 MB Code backup file never
+  /// finished and its pack held every record behind it. Now it gets time for its size at the floor speed, never less
+  /// than 120 s, and never past its ticket (the service ends the upload there anyway).
+  /// `minimum`: 120 s for the whole upload; 60 s for the wait for its answer (`answerWait` in `transferRequest`).
+  static func uploadTimeLimit(bytes: Int, ticketExpiresAt: Int64, now: Int64,
+                              minimum: TimeInterval = CloudSyncTransport.resourceSeconds) -> TimeInterval {
+    let sized = (Double(max(0, bytes)) / uploadFloorBytesPerSecond).rounded(.up)
+    let ticketLeft = Double(max(0, ticketExpiresAt - now)) / 1000
+    return max(minimum, min(sized, ticketLeft))
+  }
+  /// Uploads under way on their own sessions; `stop()` cancels them with the shared session.
+  private var uploadSessions: [URLSession] = []
+  /// One session per file upload: the shared session's settings (no redirects, no caches or cookies) with the
+  /// upload's own whole-request limit. The caller invalidates it when the upload ends.
+  func uploadSession(bytes: Int, ticketExpiresAt: Int64) -> URLSession {
+    let configuration: URLSessionConfiguration = session.configuration
+    configuration.timeoutIntervalForResource = Self.uploadTimeLimit(bytes: bytes, ticketExpiresAt: ticketExpiresAt, now: CloudSyncBytes.now())
+    // 13 Dec (the MacBook's uplink, SYNC-DROPS.md): a full-speed upload filled the router's queue, starved his whole
+    // internet and dropped its own connection. As background traffic, macOS sends it with its low-delay congestion
+    // control and lets everything else on the link go first.
+    configuration.networkServiceType = .background
+    return URLSession(configuration: configuration, delegate: session.delegate, delegateQueue: nil)
   }
   public func upload(_ bytes: Data, ticket: CloudBlobTicket) async throws {
     guard !stopped, transfers < 2, bytes.count <= CloudWire.maximumBlobBytes, let url = ticket.putUrl else { throw CloudFailure.unavailable }
@@ -627,8 +668,13 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     defer { transfers -= 1 }
     if url.path.hasPrefix("/v1/") { try await sendPacer.take() }
     try await budget.reserve(http: 1)
-    var request = try await transferRequest(method: "PUT", url: url, bytes: bytes)
+    // 13 Dec: after the last byte leaves the app, up to 4 MiB can still wait in this Mac's send buffer and the router's
+    // queue, so on a slow link the answer came more than 60 s later and the upload was cut (-1001). The wait for the
+    // answer follows the file's size at the floor speed: at least 60 s, never past the ticket or the sign-in token.
+    let answerWait = Self.uploadTimeLimit(bytes: bytes.count, ticketExpiresAt: ticket.expiresAt, now: CloudSyncBytes.now(), minimum: 60)
+    var request = try await transferRequest(method: "PUT", url: url, bytes: bytes, answerWait: answerWait)
     request.timeoutInterval = min(request.timeoutInterval, max(1, Double(ticket.expiresAt - CloudSyncBytes.now()) / 1000))
+    request.networkServiceType = .background
     for (name, value) in ticket.headers {
       guard ["content-type", "content-md5"].contains(name.lowercased()) else { throw CloudFailure.unsafeConfiguration }
       request.setValue(value, forHTTPHeaderField: name)
@@ -638,14 +684,19 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     request.setValue(String(bytes.count), forHTTPHeaderField: "Content-Length")
     do {
       guard !stopped else { throw CloudFailure.unavailable }
-      let (answer, response) = try await session.upload(for: request, from: bytes)
+      let sending = uploadSession(bytes: bytes.count, ticketExpiresAt: ticket.expiresAt)
+      uploadSessions.append(sending)
+      defer { uploadSessions.removeAll { $0 === sending }; sending.finishTasksAndInvalidate() }
+      let (answer, response) = try await sending.upload(for: request, from: bytes)
       guard !stopped, let http = response as? HTTPURLResponse else { throw CloudFailure.unavailable }
       if (200..<300).contains(http.statusCode) { try? await budget.served() }
       guard (200..<300).contains(http.statusCode) else {
         if let code = (try? CloudWire.decode(FailureBody.self, from: answer))?.error.code, Self.protectedOnlyCodes.contains(code) {
           throw RecordedFailure(.secretsLocked)
         }
-        CloudSyncDiagnostics.shared.noteRefusal(method: "PUT", url: request.url, status: http.statusCode, code: nil)
+        // 13 Dec: the service's refusal code goes into the line too (an "http 400" after 8 minutes was unexplained).
+        CloudSyncDiagnostics.shared.noteRefusal(method: "PUT", url: request.url, status: http.statusCode,
+          code: (try? CloudWire.decode(FailureBody.self, from: answer))?.error.code)
         await slowDown(http.statusCode)
         if http.statusCode == 404 {
           try store.set("refresh-upload:" + ticket.uploadId, true)
@@ -660,7 +711,12 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
       }
     } catch let expired as CloudSyncTransferFailure { throw expired }
     catch let recorded as RecordedFailure { throw recorded.error }
-    catch { try await budget.failed(error); throw (error as? CloudFailure ?? .unavailable) }
+    catch {
+      // 13 Dec: an upload that ran out of time (or lost the network) said only "send failed: unavailable"; the line
+      // now names the step, e.g. "no answer at PUT /v1/transfers/… (network -1001)". The ticket is never written.
+      if !(error is CloudFailure), !Self.isCancellation(error) { CloudSyncDiagnostics.shared.noteNetwork(method: "PUT", url: request.url, error: error) }
+      try await budget.failed(error); throw (error as? CloudFailure ?? .unavailable)
+    }
   }
   public func download(_ url: URL, maximumBytes: Int) async throws -> Data {
     guard !stopped, transfers < 2, maximumBytes > 0, maximumBytes <= CloudWire.maximumBlobBytes else { throw CloudFailure.unavailable }
@@ -722,11 +778,14 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
   }
   public func stop() async {
     stopped = true
+    arrivalCapabilityAnswer = nil
     pathMonitor?.cancel()
     pathMonitor = nil
     wakeHandler = nil
     closeSocket()
     session.invalidateAndCancel()
+    for sending in uploadSessions { sending.invalidateAndCancel() }
+    uploadSessions = []
   }
   /// Doubling from the base, capped at 60 seconds (§4.5), with up to half a base of jitter. Beyond the cap the
   /// socket waits for a network or wake event (`networkOrWake()`), which ends the wait at once.

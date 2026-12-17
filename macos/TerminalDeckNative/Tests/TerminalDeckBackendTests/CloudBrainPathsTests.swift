@@ -20,7 +20,9 @@ struct CloudBrainPathsTests {
         let secondMap = try await second.commitMapping(planDigest: two.digest, receipt: f.receipt)
         #expect(firstMap.rootId == secondMap.rootId)
         #expect(firstMap.canonicalPath != secondMap.canonicalPath)
-        #expect(try await second.map(projectId: project, rootId: rootId, deviceId: f.firstDevice) == firstMap)
+        #expect(try await second.map(projectId: project, rootId: rootId, deviceId: f.firstDevice) == nil)
+        let imported = try await second.retainedOperations()
+        #expect(firstOperations.allSatisfy { imported.contains($0) })
         #expect(try await second.map(projectId: project, rootId: UUID().uuidString, deviceId: f.secondDevice) == nil)
         #expect(try Data(contentsOf: URL(fileURLWithPath: one.destination).appendingPathComponent("work.txt")) == f.bytes)
     }
@@ -89,7 +91,9 @@ struct CloudBrainPathsTests {
         let one = try BackendCloudBrainPaths.defaultDestination(projectName: "Site", rootId: a, home: home, developmentRoot: nil, occupied: { _ in false })
         let two = try BackendCloudBrainPaths.defaultDestination(projectName: "Site", rootId: b, home: home, developmentRoot: nil, occupied: { _ in false })
         #expect(one != two)
-        #expect(one.hasPrefix("/fixture-home/Terminal Deck Projects/Site/"))
+        let owned = BackendProjectFolders.defaultBase(home: home.path).appendingPathComponent("Projects", isDirectory: true)
+            .appendingPathComponent("Site", isDirectory: true).path
+        #expect(one.hasPrefix(owned + "/"))
         let dev = try BackendCloudBrainPaths.defaultDestination(projectName: "Site", rootId: a, home: home, developmentRoot: URL(fileURLWithPath: "/fixture-dev/code"), occupied: { _ in false })
         #expect(dev.hasPrefix("/fixture-dev/code/Site/"))
         let sibling = try BackendCloudBrainPaths.defaultDestination(projectName: "../Site", rootId: a, home: home, developmentRoot: nil, occupied: { $0 == one })

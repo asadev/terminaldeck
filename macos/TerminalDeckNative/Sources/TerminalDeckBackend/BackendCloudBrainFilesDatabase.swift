@@ -8,14 +8,17 @@ final class BackendCloudBrainFilesDatabase {
     private var handle: OpaquePointer?
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private var depth = 0
+    /// 13 Dec: kept only to name a damaged file in the log (`CloudStateDamaged`).
+    private let path: String
 
     /// `engineTables: false` for a small database of its own that is not a file engine's (the versions table).
     init(path: String, engineTables: Bool = true) throws {
+        self.path = path
         var live: OpaquePointer?
         let status = sqlite3_open_v2(path, &live, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
         guard status == SQLITE_OK, let live else {
             if let live { sqlite3_close(live) }
-            throw CloudFailure.unavailable
+            throw Self.failure(status, path: path)
         }
         handle = live
         sqlite3_busy_timeout(live, 5_000)
@@ -48,12 +51,24 @@ final class BackendCloudBrainFilesDatabase {
     func close() { if let handle { sqlite3_close(handle) }; handle = nil }
 
     func exec(_ sql: String) throws {
-        guard let handle, sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw CloudFailure.unavailable }
+        guard let handle else { throw CloudFailure.unavailable }
+        let status = sqlite3_exec(handle, sql, nil, nil, nil)
+        guard status == SQLITE_OK else { throw Self.failure(status, path: path) }
+    }
+    /// 13 Dec (MacBook): a damaged file ("malformed", "not a database") is named, so its owner can set it aside and the
+    /// log says what happened; every other failure stays `unavailable` as before.
+    static func failure(_ status: Int32, path: String) -> any Error {
+        let primary = status & 0xff
+        return primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB ? CloudStateDamaged(path: path, code: primary) : CloudFailure.unavailable
     }
     private func prepare(_ sql: String, _ args: [DeckMemorySQL]) throws -> OpaquePointer {
         guard let handle else { throw CloudFailure.unavailable }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw CloudFailure.unavailable }
+        let prepared = sqlite3_prepare_v2(handle, sql, -1, &statement, nil)
+        guard prepared == SQLITE_OK, let statement else {
+            if let statement { sqlite3_finalize(statement) }
+            throw Self.failure(prepared, path: path)
+        }
         for (offset, value) in args.enumerated() {
             let index = Int32(offset + 1), status: Int32
             switch value {
@@ -73,11 +88,14 @@ final class BackendCloudBrainFilesDatabase {
         }
         return statement
     }
+    /// Tests: each statement that runs outside a transaction (its own disk-synced commit).
+    var onOwnCommitForTests: ((String) -> Void)?
     @discardableResult func run(_ sql: String, _ args: [DeckMemorySQL] = []) throws -> Int64 {
+        if depth == 0 { onOwnCommitForTests?(sql) }
         let statement = try prepare(sql, args); defer { sqlite3_finalize(statement) }
         var status = sqlite3_step(statement)
         while status == SQLITE_ROW { status = sqlite3_step(statement) }
-        guard status == SQLITE_DONE else { throw CloudFailure.unavailable }
+        guard status == SQLITE_DONE else { throw Self.failure(status, path: path) }
         return sqlite3_last_insert_rowid(handle)
     }
     func rows(_ sql: String, _ args: [DeckMemorySQL] = []) throws -> [DeckMemoryRow] {
@@ -87,7 +105,7 @@ final class BackendCloudBrainFilesDatabase {
         while true {
             let status = sqlite3_step(statement)
             if status == SQLITE_DONE { break }
-            guard status == SQLITE_ROW else { throw CloudFailure.unavailable }
+            guard status == SQLITE_ROW else { throw Self.failure(status, path: path) }
             var values: [DeckMemorySQL] = []
             values.reserveCapacity(Int(columns))
             for column in 0..<columns {

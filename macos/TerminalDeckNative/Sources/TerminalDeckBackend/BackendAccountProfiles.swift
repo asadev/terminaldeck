@@ -106,6 +106,11 @@ public actor BackendAccountProfileStore {
     /// was not a JSON object, or came from a newer version. It boots as what
     /// could be read (possibly empty) and is moved aside before the first write.
     private var backupBeforeWrite = false
+    /// The store's existing OS writer lease remains the cross-process owner.
+    /// This gate is also handed to the real file reservation; ordinary edits
+    /// cannot change a prepared root cut while a file commit uses it.
+    public nonisolated let arrivalRootExclusion = BackendArrivalB1FileAuthority.Exclusion()
+    private nonisolated let arrivalRootsState = ArrivalRootsState()
     private var creatingIDs = Set<String>()
     private var creatingNames = Set<String>()
     private var creatingDirectories: [String: String] = [:]
@@ -248,7 +253,9 @@ public actor BackendAccountProfileStore {
         let preferred = [sessionProfileID, seat.flatMap { levels.seats[$0]?["claude"] },
                          levels.project(containing: projectPath, provider: "claude")?.id, levels.app["claude"],
                          projectPath.flatMap { raw["lastClaudeAccounts"][Self.projectKey($0)].string }].compactMap { $0 }
-        return try await resolver(login, profiles, preferred)
+        let unattended = [levels.app["claude"]].compactMap { $0 }
+            + BackendDefaultClaudeLogin.recentIDs(raw["lastClaudeAccounts"], profiles: profiles)
+        return try await resolver(login, profiles, BackendDefaultClaudeLogin.asksForChoice ? preferred : unattended)
     }
     /// The same answer with where it comes from: this session, its seat, its project, the whole app, or the AI's own login.
     public func effective(sessionProfileID: String?, projectPath: String?, provider: String?, seat: String? = nil) throws -> BackendAccountEffective {
@@ -326,7 +333,13 @@ public actor BackendAccountProfileStore {
         guard readiness == .ready, lease != nil else { throw BackendAccountFailure("Native accounts cannot write while Node owns the store.") }
     }
     private func persist() throws {
+        try arrivalRootExclusion.withExclusive { try persistWithRootExclusion() }
+    }
+    private func persistWithRootExclusion() throws {
         try writable()
+        // Invalidate before even a failed write: nobody may use a cut prepared
+        // before an attempted root mutation or backup/rename.
+        arrivalRootsState.invalidate()
         // Overwriting a file that could not be read is the one irreversible
         // thing this store does to a user's config: move it aside first.
         if backupBeforeWrite {
@@ -404,7 +417,13 @@ public actor BackendAccountProfileStore {
         defer { creatingIDs.remove(id); creatingNames.remove(nameKey); creatingDirectories[directory] = nil }
         let wasPresent = BackendAccountEmptyFolders.existsWithoutFollowing(directory)
         do {
-            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try arrivalRootExclusion.withExclusive {
+                arrivalRootsState.invalidate()
+                let reservation = try BackendArrivalB1FileAuthority.Locks().reserve([URL(fileURLWithPath: directory)], arrival: false)
+                try withExtendedLifetime(reservation) {
+                    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                }
+            }
             let profile = BackendAccountProfile(id: id, name: name, provider: provider, configDir: directory, system: false,
                 color: BackendAccountProfile.colors[(profiles.count + 1) % BackendAccountProfile.colors.count], createdAt: Date().timeIntervalSince1970 * 1000,
                 loginStore: vaultManaged && BackendAccountFiles.descendant(directory, root: configuration.profilesRoot.path) ? "app" : nil)
@@ -427,32 +446,38 @@ public actor BackendAccountProfileStore {
     public func rename(id: String, name: String) throws -> BackendAccountProfile {
         refreshIfChanged() // a write starts from what is on disk now, never putting back a choice changed elsewhere
         try writable()
+        try arrivalRootExclusion.withExclusive {}
         guard let profile = try find(id) else { throw BackendAccountFailure("no profile with id \(id)") }
         let name = try Self.normalizedName(name)
         guard !(try list(provider: profile.provider)).contains(where: { $0.id != id && $0.name.lowercased() == name.lowercased() }) else { throw Self.nameClash(profile.provider, name) }
+        let previousProfiles = profiles, previousNames = systemNames
         if profile.system {
             // Typing the generated name back in is a reset, not an override.
             systemNames[id] = name == BackendAccountProfile.generatedSystemName(profile.provider) ? nil : name
         } else if let index = profiles.firstIndex(where: { $0.id == id }) { profiles[index].name = name }
-        try persist()
-        return try find(id)!
+        do { try persist() } catch { profiles = previousProfiles; systemNames = previousNames; throw error }
+        guard let renamed = try find(id) else { throw CloudFailure.versionChanged }
+        return renamed
     }
     public func markSlotKept(id: String, slot: String) throws {
         refreshIfChanged() // a write starts from what is on disk now, never putting back a choice changed elsewhere
         guard BackendAccountProfile.validSlot(slot), let index = profiles.firstIndex(where: { $0.id == id }), !(profiles[index].keptSlots ?? []).contains(slot) else { return }
-        try writable(); profiles[index].keptSlots = (profiles[index].keptSlots ?? []) + [slot]; try persist()
+        try writable()
+        let previous = profiles[index].keptSlots
+        profiles[index].keptSlots = (profiles[index].keptSlots ?? []) + [slot]
+        do { try persist() } catch { profiles[index].keptSlots = previous; throw error }
     }
     public func markUsed(id: String, projectPath: String? = nil) throws {
         refreshIfChanged() // a write starts from what is on disk now, never putting back a choice changed elsewhere
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         try writable()
-        let previous = raw
+        let previous = raw, previousUsed = profiles[index].lastUsedAt
         if profiles[index].provider == "claude", let projectPath, projectPath.hasPrefix("/") {
             let remembered = raw["lastClaudeAccounts"].fields == nil ? NativeRPCValue.object([]) : raw["lastClaudeAccounts"]
             raw = raw.setting("lastClaudeAccounts", remembered.setting(Self.projectKey(projectPath), .string(id)))
         }
         profiles[index].lastUsedAt = Date().timeIntervalSince1970 * 1000
-        do { try persist() } catch { raw = previous; throw error }
+        do { try persist() } catch { raw = previous; profiles[index].lastUsedAt = previousUsed; throw error }
     }
     /// `setGlobalDefault(id)` when `projectPath` is nil, else `setProjectDefault(projectPath, id)`.
     public func setDefault(_ id: String?, projectPath: String? = nil) throws {
@@ -497,8 +522,14 @@ public actor BackendAccountProfileStore {
     public func deleteManagedDirectory(_ profile: BackendAccountProfile) throws -> Bool {
         try writable()
         guard managed(profile), !isProtected(profile.configDir) else { return false }
-        if FileManager.default.fileExists(atPath: profile.configDir) { try FileManager.default.removeItem(atPath: profile.configDir) }
-        return true
+        return try arrivalRootExclusion.withExclusive {
+            arrivalRootsState.invalidate()
+            let reservation = try BackendArrivalB1FileAuthority.Locks().reserve([URL(fileURLWithPath: profile.configDir)], arrival: false)
+            return try withExtendedLifetime(reservation) {
+                if FileManager.default.fileExists(atPath: profile.configDir) { try FileManager.default.removeItem(atPath: profile.configDir) }
+                return true
+            }
+        }
     }
     /// `isProtectedDir`: home, the filesystem root, ~/.claude and every agent's
     /// own install are never adopted and never deleted.
@@ -508,7 +539,86 @@ public actor BackendAccountProfileStore {
         let protected = ["/", configuration.homeDirectory.path, configuration.homeDirectory.appendingPathComponent(".claude").path] + BackendAccountProfile.signInProviders.map { configuration.systemDirectory($0) }
         return protected.contains { URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path == value }
     }
-    public func close() { lease = nil }
+    public func close() { arrivalRootsState.close(); lease = nil }
+
+    public struct ArrivalRootsCut: Sendable {
+        public let homes: [BackendCloudBrainProviderHome]
+        public let exclusion: BackendArrivalB1FileAuthority.Exclusion
+        private let state: ArrivalRootsState
+        private let token: UUID
+        private let file: URL
+        private let bytes: Data?
+        fileprivate init(homes: [BackendCloudBrainProviderHome], exclusion: BackendArrivalB1FileAuthority.Exclusion,
+            state: ArrivalRootsState, token: UUID, file: URL, bytes: Data?) {
+            self.homes = homes; self.exclusion = exclusion; self.state = state
+            self.token = token; self.file = file; self.bytes = bytes
+        }
+        public func check() throws {
+            try state.check(token)
+            guard try BackendAccountFiles.boundedRead(file, maximum: 4 * 1024 * 1024) == bytes else {
+                throw CloudFailure.versionChanged
+            }
+            try state.check(token)
+        }
+        /// Used inside G02's final synchronous callback. Never held across await.
+        public func withCurrent<T>(_ operation: () throws -> T) throws -> T {
+            try state.withCurrent(token) {
+                guard try BackendAccountFiles.boundedRead(file, maximum: 4 * 1024 * 1024) == bytes else {
+                    throw CloudFailure.versionChanged
+                }
+                return try operation()
+            }
+        }
+    }
+
+    /// No active/default selection filters this list. A corrupt newer record,
+    /// failed load, closed store or Node-owned store cannot attest completeness.
+    public func arrivalRoots() throws -> ArrivalRootsCut {
+        try writable()
+        refreshIfChanged()
+        guard !backupBeforeWrite, creatingIDs.isEmpty else { throw BackendArrivalAISettings.Failure.incompleteInventory }
+        return try arrivalRootExclusion.withExclusive {
+            let bytes = try BackendAccountFiles.boundedRead(file, maximum: 4 * 1024 * 1024)
+            guard BackendAccountFileStamp(file) == loadedStamp else { throw CloudFailure.versionChanged }
+            var homes = try list().filter { BackendAIToolInstallPlan.tools.contains($0.provider) }.map {
+                BackendCloudBrainProviderHome(provider: $0.provider, profileId: $0.id,
+                    home: URL(fileURLWithPath: $0.configDir, isDirectory: true))
+            } + [.init(provider: "agents", profileId: "shared",
+                home: configuration.homeDirectory.appendingPathComponent(".agents", isDirectory: true))]
+            // An inherited redirect does not make the provider's conventional
+            // default setup cease to exist. These are owner-declared scopes,
+            // not identities derived from their absolute local paths.
+            for provider in BackendAIToolInstallPlan.tools {
+                let conventional = configuration.homeDirectory.appendingPathComponent("." + provider, isDirectory: true)
+                if !homes.contains(where: { $0.provider == provider && $0.home.standardizedFileURL == conventional.standardizedFileURL }) {
+                    homes.append(.init(provider: provider, profileId: "default", home: conventional))
+                }
+            }
+            guard Set(homes.map { $0.provider + "\0" + $0.profileId }).count == homes.count else {
+                throw BackendArrivalAISettings.Failure.duplicateIdentity
+            }
+            return .init(homes: homes, exclusion: arrivalRootExclusion, state: arrivalRootsState,
+                token: try arrivalRootsState.current(), file: file, bytes: bytes)
+        }
+    }
+
+    fileprivate final class ArrivalRootsState: @unchecked Sendable {
+        private let lock = NSRecursiveLock()
+        private var token = UUID()
+        private var closed = false
+        func invalidate() { lock.withLock { token = UUID() } }
+        func close() { lock.withLock { closed = true; token = UUID() } }
+        func current() throws -> UUID {
+            try lock.withLock { guard !closed else { throw ArrivalFailure.unavailable }; return token }
+        }
+        func check(_ expected: UUID) throws { try withCurrent(expected) {} }
+        func withCurrent<T>(_ expected: UUID, _ operation: () throws -> T) throws -> T {
+            try lock.withLock {
+                guard !closed, token == expected else { throw CloudFailure.versionChanged }
+                return try operation()
+            }
+        }
+    }
 }
 
 /// Which version of a file was read: its change time, size and file number. A rename-over write (writeAtomic) or an
@@ -520,5 +630,153 @@ struct BackendAccountFileStamp: Equatable, Sendable {
         modified = (info[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
         size = (info[.size] as? NSNumber)?.int64Value ?? -1
         inode = (info[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+    }
+}
+
+/// One approved inventory for both the rule/file caller and the settings caller.
+/// A home is a scope, never a recursive include pattern. The lists extend the
+/// retained instruction and provider-settings owners, including binary assets.
+public enum BackendArrivalAIProfileRoots {
+    public struct Evidence: Sendable {
+        public enum Coverage: Equatable, Sendable {
+            case complete(items: Int64, bytes: Int64)
+            case failed
+        }
+        public let sourceId: String
+        public let coverage: Coverage
+    }
+    public struct Inventory: Sendable {
+        public let settings: BackendArrivalAISettings.Inventory
+        public let evidence: [Evidence]
+        public var complete: Bool { evidence.allSatisfy { if case .complete = $0.coverage { return true }; return false } }
+    }
+    public static let settings: [String: [String: BackendArrivalAISettings.Format]] = [
+        "claude": ["settings.json": .json, "settings.local.json": .json],
+        "codex": ["config.toml": .toml, "hooks.json": .json],
+        "gemini": ["settings.json": .json], "agents": [:]
+    ]
+    public static let assets: [String: [String]] = [
+        "claude": ["rules/**", "commands/**", "plugins/**"],
+        "codex": ["agents/**", "rules/**", "plugins/**"],
+        "gemini": ["commands/**", "extensions/**", "agents/**"], "agents": []
+    ]
+    public static func approvedIncludes(provider: String) throws -> [String] {
+        guard let instructions = BackendCloudBrainInstructions.homeIncludes[provider],
+            let documents = settings[provider], let assets = assets[provider] else {
+            throw BackendArrivalAISettings.Failure.incompleteInventory
+        }
+        return Array(Set(instructions + documents.keys.sorted() + assets)).sorted()
+    }
+    private static func hasUnrepresentedLinks(_ source: BackendCloudBrainFilesSource) throws -> Bool {
+        let problems = InventoryProblems()
+        guard let walker = FileManager.default.enumerator(at: source.root,
+            includingPropertiesForKeys: [.isSymbolicLinkKey, .isDirectoryKey], errorHandler: { _, _ in problems.failed = true; return false }) else {
+            return true
+        }
+        for case let item as URL in walker {
+            let relative = String(item.path.dropFirst(source.root.path.count + 1))
+            let values = try item.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+            if values.isSymbolicLink == true, source.included(relative) || source.mayContain(directory: relative) { return true }
+            if values.isDirectory == true, !source.mayContain(directory: relative) { walker.skipDescendants() }
+        }
+        return problems.failed
+    }
+    private final class InventoryProblems: @unchecked Sendable { var failed = false }
+
+    public static func inventory(cut: BackendAccountProfileStore.ArrivalRootsCut,
+        projects: [BackendCloudBrainProjectRoot], paths: BackendArrivalPaths,
+        declarations: @Sendable (BackendArrivalAISettings.Source, URL) throws -> [BackendArrivalAISettings.Binding]) throws -> Inventory {
+        try cut.check()
+        var evidence: [Evidence] = []
+        var sources: [BackendArrivalAISettings.Source] = []
+        var seen = Set<PortablePath>()
+        func scan(_ source: BackendCloudBrainFilesSource, provider: String, profile: String,
+            scope: BackendArrivalAISettings.Scope, formats: [String: BackendArrivalAISettings.Format]) throws {
+            // The retained walker deliberately follows no descendants through links.
+            // Reject a linked root as well, including an alias into another profile.
+            var info = stat()
+            guard lstat(source.root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+                evidence.append(.init(sourceId: source.sourceId, coverage: .failed)); return
+            }
+            let found = BackendCloudBrainFilesWalk.run(source)
+            guard found.reliable, found.blocked.isEmpty, try !hasUnrepresentedLinks(source) else {
+                evidence.append(.init(sourceId: source.sourceId, coverage: .failed)); return
+            }
+            var owned: [BackendArrivalAISettings.Source] = []
+            for relative in found.files {
+                try Task.checkCancellation()
+                let file = source.root.appendingPathComponent(relative)
+                let portable = try paths.export(file.path)
+                guard try paths.project(portable) == file.path, seen.insert(portable).inserted else {
+                    throw BackendArrivalAISettings.Failure.duplicateIdentity
+                }
+                let format = formats[relative] ?? .asset
+                let candidate = BackendArrivalAISettings.Source(id: "file/" + source.sourceId + "/" + relative,
+                    provider: provider, profileId: profile, scope: scope, file: portable, format: format,
+                    role: format == .asset ? .asset : .settings,
+                    executable: FileManager.default.isExecutableFile(atPath: file.path))
+                owned.append(.init(id: candidate.id, provider: provider, profileId: profile, scope: scope,
+                    file: portable, format: format, role: candidate.role, executable: candidate.executable,
+                    declarations: try declarations(candidate, file)))
+            }
+            sources += owned
+            evidence.append(.init(sourceId: source.sourceId,
+                coverage: .complete(items: Int64(owned.count), bytes: found.bytes)))
+        }
+        for home in cut.homes.sorted(by: { ($0.provider, $0.profileId) < ($1.provider, $1.profileId) }) {
+            let source = BackendCloudBrainFilesSource(sourceId: "home/" + home.provider + "/" + BackendCloudBrainFilesNames.token(home.profileId),
+                root: home.home, include: try approvedIncludes(provider: home.provider), exclude: BackendCloudBrainFilesNames.locks,
+                optional: false, projection: .archiveOnly("owner inventory"))
+            try scan(source, provider: home.provider, profile: home.profileId,
+                scope: home.profileId == BackendAccountProfile.systemID(home.provider) || home.profileId == "default" ? .home : .profile,
+                formats: settings[home.provider] ?? [:])
+        }
+        guard Set(projects.map { $0.projectId + "\0" + $0.rootId }).count == projects.count else {
+            throw BackendArrivalAISettings.Failure.duplicateIdentity
+        }
+        for project in projects.sorted(by: { ($0.projectId, $0.rootId) < ($1.projectId, $1.rootId) }) {
+            try CloudArrivalWire.stableId(project.projectId); try CloudArrivalWire.uuid(project.rootId)
+            for provider in settings.keys.sorted() {
+                let prefix = "." + provider + "/"
+                let formats = Dictionary(uniqueKeysWithValues: (settings[provider] ?? [:]).map { (prefix + $0.key, $0.value) })
+                let includes = BackendCloudBrainInstructions.projectIncludes.filter { $0.hasPrefix(prefix) }
+                    + (assets[provider] ?? []).map { prefix + $0 } + formats.keys.sorted()
+                    + (provider == "claude" ? ["CLAUDE.md", ".mcp.json"] : provider == "codex" ? ["AGENTS.md"] : provider == "gemini" ? ["GEMINI.md"] : [])
+                var projectFormats = formats
+                if provider == "claude" { projectFormats[".mcp.json"] = .json }
+                try scan(.init(sourceId: "project/" + project.rootId.lowercased() + "/" + provider,
+                    root: project.path, include: includes, exclude: BackendCloudBrainFilesNames.locks,
+                    optional: false, projection: .archiveOnly("owner inventory")),
+                    provider: provider, profile: "project", scope: .project, formats: projectFormats)
+            }
+        }
+        try cut.check()
+        return .init(settings: .init(sources: sources.sorted { $0.id < $1.id },
+            complete: evidence.allSatisfy { if case .complete = $0.coverage { return true }; return false }), evidence: evidence)
+    }
+}
+
+extension BackendAccountProfileStore {
+    /// Preserve the portable identity while the existing profile owner selects this Mac's home.
+    public func cloudImportLoginProfile(_ portable: BackendAccountProfile) throws -> BackendAccountProfile {
+        refreshIfChanged()
+        try writable()
+        if let current = try list().first(where: { $0.id == portable.id }) {
+            guard current.provider == portable.provider else { throw CloudFailure.idReused }
+            if current.system, current.name != portable.name { return try rename(id: current.id, name: portable.name) }
+            return current
+        }
+        guard !portable.system, !portable.id.isEmpty, portable.id.count <= 80,
+            PortablePath.validSegment(portable.id), ["claude", "codex", "gemini"].contains(portable.provider) else { throw CloudFailure.invalidRequest }
+        var profile = portable
+        profile.name = try Self.normalizedName(portable.name)
+        profile.configDir = configuration.profilesRoot.appendingPathComponent(portable.id).path
+        try arrivalRootExclusion.withExclusive {
+            arrivalRootsState.invalidate()
+            try FileManager.default.createDirectory(atPath: profile.configDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            profiles.append(profile)
+            do { try persistWithRootExclusion() } catch { profiles.removeLast(); throw error }
+        }
+        return profile
     }
 }

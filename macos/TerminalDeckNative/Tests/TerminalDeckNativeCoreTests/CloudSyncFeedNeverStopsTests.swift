@@ -57,6 +57,8 @@ extension CloudSyncTests {
     let server = try CloudSyncFixtureServer(root: scratch(), device: device)
     let (mini, miniStore, miniAdapter) = try await feedEngine(root: scratch(), server: server, deviceId: device)
     let miniRecords = try (0..<40).map { try incompressible("mini-\($0)") }
+    // The Mac mini's own records are in its local store already; its own packs are never applied back (26 Nov, cause D).
+    await miniAdapter.holdLocally(miniRecords)
     _ = try await mini.bootstrap([feedSetup(miniRecords)])
 
     // The MacBook sends, in packs of barely compressing text: 10 of the Mac mini's records again (same id, same
@@ -81,6 +83,7 @@ extension CloudSyncTests {
     await server.switchDevice(device)
     await miniAdapter.refuseWithIdReused(Set(refused.map(\.entityId)))
     let own = try (0..<5).map { try incompressible("mini-new-\($0)") }
+    await miniAdapter.holdLocally(own)
     _ = try await mini.enqueue(own)
     let before = await server.segmentCount()
     await mini.startEvents()
@@ -88,10 +91,12 @@ extension CloudSyncTests {
     XCTAssertTrue(reached, "the feed reached its head and the Mac mini's own records went up")
     let after = await server.segmentCount()
     XCTAssertGreaterThan(after, before, "sending went on")
-    // Every record landed exactly once: the Mac mini's 40, the MacBook's 60 new ones; the echo applied nothing twice.
+    // Every record landed exactly once: the Mac mini's own 45 stay, the MacBook's 60 new ones arrive; the echo and
+    // the Mac mini's own packs applied nothing.
     let rows = await miniAdapter.rows, effects = await miniAdapter.effectCount()
-    XCTAssertEqual(effects, rows.count, "no record applied twice")
-    for record in miniRecords + fresh { XCTAssertNotNil(rows[record.opId], record.entityId) }
+    XCTAssertEqual(effects, fresh.count, "only the MacBook's new records were applied, each once")
+    XCTAssertEqual(rows.count, miniRecords.count + own.count + fresh.count)
+    for record in miniRecords + own + fresh { XCTAssertNotNil(rows[record.opId], record.entityId) }
     for record in refused { XCTAssertNil(rows[record.opId], record.entityId) }
     for record in clashing { XCTAssertEqual(rows[record.opId], miniRecords.first { $0.opId == record.opId }, "the Mac mini keeps its own content") }
     // The refused and the clashing ones are parked and listed, nothing was refused as a whole pack.

@@ -129,15 +129,77 @@ public actor BackendConnectedTasksService {
         return (migrated, changed)
     }
 
+    private func savedValue() -> NativeRPCValue {
+        return NativeRPCValue.object([
+                .init("version", .number(1)),
+                .init("connections", .array(connections)),
+                .init("cache", .object(cache.sorted { $0.key < $1.key }.map { .init($0.key, $0.value) })),
+                .init("people", .object(people.sorted { $0.key < $1.key }.map { .init($0.key, $0.value) })),
+                .init("handoffs", .array(handoffs.suffix(500))),
+            ])
+    }
+
     private func save() throws {
-        cacheSave?.cancel(); cacheSave = nil
-        try persistence.write(Self.fileName, value: .object([
-            .init("version", .number(1)),
-            .init("connections", .array(connections)),
-            .init("cache", .object(cache.sorted { $0.key < $1.key }.map { .init($0.key, $0.value) })),
-            .init("people", .object(people.sorted { $0.key < $1.key }.map { .init($0.key, $0.value) })),
-            .init("handoffs", .array(handoffs.suffix(500))),
-        ]))
+        try BackendArrivalServerTokenWriter.withMutation {
+            let value = savedValue()
+            try persistence.write(Self.fileName, value: value)
+            if persistence.ownership != .memory {
+                guard let readback = try persistence.read(Self.fileName, maximumBytes: 16 * 1024 * 1024),
+                    try CloudSyncCanonical.encode(CloudValue(readback)) == CloudSyncCanonical.encode(CloudValue(value)) else {
+                    throw CloudFailure.checksumMismatch
+                }
+            }
+            cacheSave?.cancel(); cacheSave = nil
+        }
+    }
+
+    /// Actor isolation is the real connection/token writer lease. No suspension or second lock is
+    /// introduced between the compare, secret mutation, metadata save and independent readback.
+    private func withTokenMutation<T>(_ id: String, operation: () throws -> T) throws -> T {
+        try BackendArrivalServerTokenWriter.withMutation {
+            try persistence.writable()
+            let previous = try secrets.read(id)
+            let previousMetadata = try persistence.readOwnedBytes(Self.fileName, maximumBytes: Int.max)
+            let oldConnections = connections, oldCache = cache, oldPeople = people
+            let oldClients = clients, oldHandoffs = handoffs, oldOwners = owners
+            let oldReads = reads, oldDrafts = draftLists
+            do { return try operation() }
+            catch {
+                let failure = error
+                let attempted = savedValue()
+                connections = oldConnections; cache = oldCache; people = oldPeople
+                clients = oldClients; handoffs = oldHandoffs; owners = oldOwners
+                reads = oldReads; draftLists = oldDrafts
+                do {
+                    if try secrets.read(id) != previous {
+                        if let previous { try secrets.write(id, token: previous) }
+                        else { try secrets.remove(id) }
+                        guard try secrets.read(id) == previous else { throw CloudFailure.checksumMismatch }
+                    }
+                    let current = try persistence.readOwnedBytes(Self.fileName, maximumBytes: Int.max)
+                    if current != previousMetadata {
+                        guard current == (try attempted.encodedJSON(pretty: true)) else { throw CloudFailure.versionChanged }
+                        if let previousMetadata { try persistence.writeBytes(Self.fileName, data: previousMetadata) }
+                        else { try persistence.remove(Self.fileName) }
+                        guard try persistence.readOwnedBytes(Self.fileName, maximumBytes: Int.max) == previousMetadata else {
+                            throw CloudFailure.checksumMismatch
+                        }
+                    }
+                } catch {
+                    throw NativeRPCError(code: "token-unsettled", message: "The connection token change could not be settled. Its saved sign-in is unavailable.")
+                }
+                throw failure
+            }
+        }
+    }
+
+    private func writeToken(_ id: String, _ token: String) throws {
+        try secrets.write(id, token: token)
+        guard try secrets.read(id) == token else { throw CloudFailure.checksumMismatch }
+    }
+    private func removeToken(_ id: String) throws {
+        try secrets.remove(id)
+        guard try secrets.read(id) == nil else { throw CloudFailure.checksumMismatch }
     }
 
     private func saveCacheSoon() {
@@ -348,7 +410,6 @@ public actor BackendConnectedTasksService {
         let client = try BackendConnectedTasksClient(endpoint: url, token: token, transport: transport)
         let probe = try await probe(client, url: url)
         let id = "cts-" + UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "").prefix(10)
-        try secrets.write(id, token: token)
         let row = NativeRPCValue.object([
             .init("projectId", .string(Self.projectId(input))), .init("id", .string(id)), .init("name", .string(name)), .init("url", .string(url.absoluteString)),
             .init("enabled", .bool(true)), .init("changes", .string(mode.rawValue)), .init("markDone", .bool(input["markDone"].bool == true)),
@@ -356,10 +417,17 @@ public actor BackendConnectedTasksService {
             .init("tokenEnding", .string("…" + String(token.suffix(4)))), .init("docsUrl", probe.docs.map(NativeRPCValue.string) ?? .null),
             .init("problem", .null), .init("createdAt", .number(now())),
         ])
-        connections.append(row)
-        clients[id] = (url.absoluteString + "\u{0}" + token, client)
-        if let value = probe.people { people[id] = value }
-        do { try save() } catch { connections.removeAll { $0["id"].string == id }; try? secrets.remove(id); throw error }
+        try withTokenMutation(id) {
+            // A probe may suspend while another connection is made or the account is detached.
+            try requireStarted()
+            guard connections.count < Self.maximumConnections,
+                !connections.contains(where: { $0["url"].string == url.absoluteString }) else { throw CloudFailure.versionChanged }
+            try writeToken(id, token)
+            connections.append(row)
+            clients[id] = (url.absoluteString + "\u{0}" + token, client)
+            if let value = probe.people { people[id] = value }
+            try save()
+        }
         tokenSaved?()
         await changed()
         return view(row)
@@ -368,6 +436,7 @@ public actor BackendConnectedTasksService {
     /// Name, on/off, Changes made here, mark-done default; a new address or token is tested first.
     public func update(_ id: String, _ patch: NativeRPCValue) async throws -> NativeRPCValue {
         let before = try connection(id)
+        let beforeToken = try secrets.read(id)
         var simple: [(String, NativeRPCValue)] = []
         if patch.has("projectId") { simple.append(("projectId", .string(PROJProjects.resolve(projectID: try patch["projectId"].requireString("projectId", nonempty: true), folder: nil)))) }
         if patch.has("name") { simple.append(("name", .string(try Self.cleanName(patch["name"])))) }
@@ -388,20 +457,24 @@ public actor BackendConnectedTasksService {
             let client = try BackendConnectedTasksClient(endpoint: url, token: clean, transport: transport)
             probed = (url, clean, client, try await probe(client, url: url))
         }
-        var row = try connection(id) // as it is now, after any probe
-        if patch.has("projectId") { row = row.removing("projectIdInferred") }
-        for (key, value) in simple { row = row.setting(key, value) }
-        if let probed {
-            row = row.setting("url", .string(probed.url.absoluteString)).setting("profile", probed.probe.profile.wire)
-                .setting("server", probed.probe.server).setting("me", probed.probe.me)
-                .setting("tokenEnding", .string("…" + String(probed.token.suffix(4))))
-                .setting("docsUrl", probed.probe.docs.map(NativeRPCValue.string) ?? .null).setting("problem", .null)
-            try secrets.write(id, token: probed.token)
-            clients[id] = (probed.url.absoluteString + "\u{0}" + probed.token, probed.client)
-            if let value = probed.probe.people { people[id] = value }
+        let row = try withTokenMutation(id) {
+          guard try connection(id) == before, try secrets.read(id) == beforeToken else { throw CloudFailure.versionChanged }
+          var row = before
+          if patch.has("projectId") { row = row.removing("projectIdInferred") }
+          for (key, value) in simple { row = row.setting(key, value) }
+          if let probed {
+              row = row.setting("url", .string(probed.url.absoluteString)).setting("profile", probed.probe.profile.wire)
+                  .setting("server", probed.probe.server).setting("me", probed.probe.me)
+                  .setting("tokenEnding", .string("…" + String(probed.token.suffix(4))))
+                  .setting("docsUrl", probed.probe.docs.map(NativeRPCValue.string) ?? .null).setting("problem", .null)
+              try writeToken(id, probed.token)
+              clients[id] = (probed.url.absoluteString + "\u{0}" + probed.token, probed.client)
+              if let value = probed.probe.people { people[id] = value }
+          }
+          replace(row)
+          try save()
+          return row
         }
-        replace(row)
-        try save()
         if probed != nil { tokenSaved?() }
         await changed()
         return view(row)
@@ -411,14 +484,16 @@ public actor BackendConnectedTasksService {
         _ = try connection(id)
         // Review fix 1 (Decker): the token of a connection removed in the app is removed EVERYWHERE through the delete
         // rule (Bin 30 days), so Cloud never brings it back. Not handled (saved passwords off): removed below as before.
-        let tokenGone = (try? await BackendCloudKeysRemovals.shared.removeEverywhere(sourceId: "tasks", id: id)) == true
-        _ = try connection(id)
-        connections.removeAll { $0["id"].string == id }
-        cache[id] = nil; people[id] = nil; clients[id] = nil; owners[id] = nil
-        forget(id, nil)
-        handoffs.removeAll { $0["connection"].string == id }
-        if tokenGone { try? secrets.remove(id) } else { try secrets.remove(id) }
-        try save()
+        _ = try await BackendCloudKeysRemovals.shared.removeEverywhere(sourceId: "tasks", id: id)
+        try withTokenMutation(id) {
+            _ = try connection(id)
+            connections.removeAll { $0["id"].string == id }
+            cache[id] = nil; people[id] = nil; clients[id] = nil; owners[id] = nil
+            forget(id, nil)
+            handoffs.removeAll { $0["connection"].string == id }
+            try removeToken(id)
+            try save()
+        }
         // Tasks everywhere: a connection the person removed is removed on his other Macs too.
         cloudRemoved?(id)
         await changed()
@@ -453,22 +528,24 @@ public actor BackendConnectedTasksService {
         try BackendConnectedTasksClient.checkEndpoint(url)
         let name = try Self.cleanName(shared["name"])
         _ = try Self.changes(shared["changes"])
-        let index = connections.firstIndex { $0["id"].string == id }
-        guard index != nil || connections.count < Self.maximumConnections else {
-            throw NativeRPCError.invalidArguments("Up to \(Self.maximumConnections) task systems can be connected.")
+        try BackendArrivalServerTokenWriter.withMutation {
+            let index = connections.firstIndex { $0["id"].string == id }
+            guard index != nil || connections.count < Self.maximumConnections else {
+                throw NativeRPCError.invalidArguments("Up to \(Self.maximumConnections) task systems can be connected.")
+            }
+            var row = index.map { connections[$0] } ?? .object([.init("problem", .null)])
+            let before = row["url"].string
+            for key in Self.cloudSharedKeys { row = shared.has(key) ? row.setting(key, shared[key]) : row.removing(key) }
+            row = row.setting("name", .string(name))
+            if let explicit = shared["projectId"].string, !explicit.isEmpty { row = row.removing("projectIdInferred") }
+            else { row = row.removing("projectId").setting("projectIdInferred", .bool(true)) }
+            if before != address { clients[id] = nil }
+            // The token may already be here (saved passwords can arrive first): show its last four characters as a
+            // connection made here does. The token itself is never written into the row.
+            if let token = try? secrets.read(id), !token.isEmpty { row = row.setting("tokenEnding", .string("…" + String(token.suffix(4)))) }
+            if let index { connections[index] = row } else { connections.append(row) }
+            try save()
         }
-        var row = index.map { connections[$0] } ?? .object([.init("problem", .null)])
-        let before = row["url"].string
-        for key in Self.cloudSharedKeys { row = shared.has(key) ? row.setting(key, shared[key]) : row.removing(key) }
-        row = row.setting("name", .string(name))
-        if let explicit = shared["projectId"].string, !explicit.isEmpty { row = row.removing("projectIdInferred") }
-        else { row = row.removing("projectId").setting("projectIdInferred", .bool(true)) }
-        if before != address { clients[id] = nil }
-        // The token may already be here (saved passwords can arrive first): show its last four characters as a
-        // connection made here does. The token itself is never written into the row.
-        if let token = try? secrets.read(id), !token.isEmpty { row = row.setting("tokenEnding", .string("…" + String(token.suffix(4)))) }
-        if let index { connections[index] = row } else { connections.append(row) }
-        try save()
         await changed()
     }
 
@@ -476,12 +553,14 @@ public actor BackendConnectedTasksService {
     public func cloudRemoveConnection(_ id: String) async throws {
         try requireStarted()
         guard connections.contains(where: { $0["id"].string == id }) else { return }
-        connections.removeAll { $0["id"].string == id }
-        cache[id] = nil; people[id] = nil; clients[id] = nil; owners[id] = nil
-        forget(id, nil)
-        handoffs.removeAll { $0["connection"].string == id }
-        try? secrets.remove(id)
-        try save()
+        try withTokenMutation(id) {
+            connections.removeAll { $0["id"].string == id }
+            cache[id] = nil; people[id] = nil; clients[id] = nil; owners[id] = nil
+            forget(id, nil)
+            handoffs.removeAll { $0["connection"].string == id }
+            try removeToken(id)
+            try save()
+        }
         await changed()
     }
 
@@ -489,14 +568,22 @@ public actor BackendConnectedTasksService {
     /// has, never over a different token already here (both are kept by saved passwords then).
     public func cloudInsertTokenIfAbsent(_ id: String, _ token: String) async throws -> CloudApplyStatus {
         try requireStarted()
-        guard let index = connections.firstIndex(where: { $0["id"].string == id }), !token.isEmpty else { throw CloudFailure.unavailable }
-        if let existing = try secrets.read(id) { return existing == token ? .alreadyPresent : .keptBoth }
-        try secrets.write(id, token: token)
-        connections[index] = connections[index].setting("tokenEnding", .string("…" + String(token.suffix(4))))
-        clients[id] = nil
-        try save()
+        guard connections.contains(where: { $0["id"].string == id }), !token.isEmpty else { throw CloudFailure.unavailable }
+        let outcome = try withTokenMutation(id) {
+            guard let index = connections.firstIndex(where: { $0["id"].string == id }), !token.isEmpty else { throw CloudFailure.unavailable }
+            let existing = try secrets.read(id)
+            if let existing, existing != token { return CloudApplyStatus.keptBoth }
+            if existing == nil { try writeToken(id, token) }
+            let row = connections[index].setting("tokenEnding", .string("…" + String(token.suffix(4))))
+            if connections[index] != row || existing == nil {
+                connections[index] = row
+                clients[id] = nil
+                try save()
+            }
+            return existing == nil ? CloudApplyStatus.applied : .alreadyPresent
+        }
         await changed()
-        return .applied
+        return outcome
     }
 
     /// Keys travel (15 Nov): each connection's name, for the token's Bin row and his phones' list. Never a token.
@@ -511,15 +598,21 @@ public actor BackendConnectedTasksService {
     /// still exactly `token`; the connection itself stays (it travels with the tasks and has its own delete rule).
     public func cloudRemoveTokenIfSame(_ id: String, _ token: String) async throws -> Bool {
         try requireStarted()
-        guard let index = connections.firstIndex(where: { $0["id"].string == id }) else { return true }
-        guard let existing = try secrets.read(id) else { return true }
-        guard existing == token else { return false }
-        try secrets.remove(id)
-        connections[index] = connections[index].removing("tokenEnding")
-        clients[id] = nil
-        try save()
-        await changed()
-        return try secrets.read(id) == nil
+        let removed = try withTokenMutation(id) {
+            let index = connections.firstIndex(where: { $0["id"].string == id })
+            if let existing = try secrets.read(id) {
+                guard existing == token else { return false }
+                try removeToken(id)
+            }
+            if let index {
+                connections[index] = connections[index].removing("tokenEnding")
+                clients[id] = nil
+                try save()
+            }
+            return true
+        }
+        if removed { await changed() }
+        return removed
     }
 
     // MARK: Reading

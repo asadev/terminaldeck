@@ -88,7 +88,8 @@ public struct BackendCloudToolsRecipe: Sendable {
     let result = try await runner.run(command: "/usr/sbin/lsof", arguments: ["-nP", "-iTCP:\(port)", "-sTCP:LISTEN", "-Fpn"], environment: environment, cwd: folder, timeoutMilliseconds: 3000, outputLimit: 16384)
     guard result.succeeded else { throw CloudBackupError.unavailable }
     var current: Int32?, addresses: [Int32: [String]] = [:]
-    for line in result.output.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+    // The command runner uses a PTY, whose CRLF is one Swift Character. Split newline scalars instead.
+    for line in result.output.components(separatedBy: .newlines) {
       if line.first == "p" { current = Int32(line.dropFirst()) }
       if line.first == "n", let current { addresses[current, default: []].append(String(line.dropFirst())) }
     }

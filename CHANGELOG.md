@@ -10,6 +10,10 @@ A release with nothing under Unreleased is refused rather than shipped blank.
 
 ## [Unreleased]
 
+## [0.23.7] — 2026-12-17
+
+- More reliable Cloud sync, saved sessions you can pick up from your phone, synced Hoot chats and connected assistants, clearer signing certificate status, and lower Mac CPU use during sync and while hidden.
+
 ## [0.23.6] — 2026-11-23
 
 - Your other data no longer waits behind project folders; API keys reach your Cloud; lower CPU.

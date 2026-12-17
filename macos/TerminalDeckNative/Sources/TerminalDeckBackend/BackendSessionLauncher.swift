@@ -36,12 +36,156 @@ public protocol BackendProviderLaunchResolver: BackendLaunchCapability {
     /// Port providers/loginPath/agent-binaries/customProviderSpec here. An
     /// explicit unavailable provider throws; it never resolves to "shell".
     func loginPath() async throws -> String
+    /// G52 selects metadata without probing or requiring an installed executable.
+    func arrivalResolve(_ input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> BackendArrivalResolvedLaunch
     func loginSessionEnvironment() async -> [String: String]
     func resolve(_ input: BackendCreateSessionInput, loginPath: String) async throws -> BackendProviderSpec
 }
 
 public extension BackendProviderLaunchResolver {
+    func arrivalResolve(_ input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> BackendArrivalResolvedLaunch {
+        throw BackendArrivalW4AI.Failure.ownerBindingUnavailable
+    }
     func loginSessionEnvironment() async -> [String: String] { [:] }
+}
+
+/// Revalidation uses the retained selection/authority owners. It never selects a
+/// replacement login or creates another consent receipt after the requirements wait.
+public struct BackendArrivalLaunchRevalidation: Sendable {
+  public let check: @Sendable () async throws -> Void
+  public let finalCheck: @Sendable () throws -> Void
+  public let rpc: NativeRPCContext?
+  public init(check: @escaping @Sendable () async throws -> Void,
+    finalCheck: @escaping @Sendable () throws -> Void, rpc: NativeRPCContext? = nil) {
+    self.check = check
+    self.finalCheck = finalCheck
+    self.rpc = rpc
+  }
+}
+
+struct BackendArrivalPendingLaunch: Sendable {
+  let resolved: BackendArrivalResolvedLaunch
+  let validation: BackendArrivalLaunchRevalidation
+  let attachment: CloudArrivalWriteLifetime
+
+  func requireSelection(_ input: BackendCreateSessionInput) throws {
+    let selected = resolved.input
+    guard input.provider == selected.provider, input.profileId == selected.profileId,
+      input.homeProfileId == selected.homeProfileId, input.projectId == selected.projectId,
+      input.cwd == selected.cwd, input.shellAgent == selected.shellAgent,
+      input.taskID == selected.taskID, input.taskProject == selected.taskProject,
+      input.agentProfileID == selected.agentProfileID, input.agentInstructions == selected.agentInstructions,
+      input.resume == selected.resume, input.resumeConversationId == selected.resumeConversationId,
+      input.replaces == selected.replaces, input.tabKey == selected.tabKey else {
+      throw BackendSessionFailure.providerMismatch
+    }
+  }
+  func recheck(_ input: BackendCreateSessionInput) async throws {
+    try requireSelection(input)
+    try attachment.check()
+    try await validation.check()
+    try attachment.check()
+  }
+}
+
+/// One verified executable, obtained only after readiness, shared by AGS and
+/// the launcher. This scope is in-process only and is never decoded from RPC.
+enum BackendArrivalLaunchScope {
+  struct Executable: Sendable {
+    let input: BackendCreateSessionInput
+    let path: String
+    let provider: BackendProviderSpec
+    let fingerprint: String
+
+    init(input: BackendCreateSessionInput, path: String, provider: BackendProviderSpec) throws {
+      guard input.provider == provider.id else { throw BackendSessionFailure.providerMismatch }
+      self.input = input
+      self.path = path
+      self.provider = provider
+      fingerprint = try BackendAGSSelectedAccountFacts.binaryFingerprint(provider.command)
+    }
+    func check() throws {
+      guard try BackendAGSSelectedAccountFacts.binaryFingerprint(provider.command) == fingerprint else {
+        throw BackendSessionFailure.unsupported("The selected CLI changed during launch. Start again.")
+      }
+    }
+  }
+  @TaskLocal static var pending: BackendArrivalPendingLaunch?
+  @TaskLocal static var executable: Executable?
+
+  static func selection(_ input: BackendCreateSessionInput,
+    providers: any BackendProviderLaunchResolver) async throws -> (String, BackendProviderSpec) {
+    if let pending { try await pending.recheck(input) }
+    if let executable {
+      guard input.provider == executable.provider.id, input.cwd == executable.input.cwd,
+        input.profileId == executable.input.profileId, input.homeProfileId == executable.input.homeProfileId,
+        input.projectId == executable.input.projectId else { throw BackendSessionFailure.providerMismatch }
+      try executable.check()
+      return (executable.path, executable.provider)
+    }
+    let path = try await providers.loginPath()
+    let provider = try await providers.resolve(input, loginPath: path)
+    if let pending {
+      try await pending.recheck(input)
+      guard input.provider == provider.id else { throw BackendSessionFailure.providerMismatch }
+    }
+    return (path, provider)
+  }
+
+  static func requireAccount(_ account: BackendAccountLaunch, input: BackendCreateSessionInput) throws {
+    guard let pending else { return }
+    try pending.requireSelection(input)
+    guard BackendCreateSessionInput.chatProviders.contains(input.provider ?? "") else { return }
+    // A nil identity cannot attest the selected login (notably an older account
+    // adapter). Refuse before exec rather than accept another default account.
+    guard account.profile?.id == input.profileId,
+      (account.homeProfileID ?? account.profile?.id) == (input.homeProfileId ?? input.profileId) else {
+      throw BackendSessionFailure.missingCapability("the exact pending launch account identity")
+    }
+  }
+
+  static func checkBeforeDispatch(_ input: BackendCreateSessionInput) throws {
+    guard let pending else { return }
+    try pending.requireSelection(input)
+    try pending.attachment.check()
+    try pending.validation.finalCheck()
+    try executable?.check()
+  }
+
+  static func withFinalMutation<T>(_ input: BackendCreateSessionInput, _ operation: () throws -> T) throws -> T {
+    guard let pending else { return try operation() }
+    return try pending.attachment.withMutation {
+      try pending.requireSelection(input)
+      try pending.validation.finalCheck()
+      try executable?.check()
+      return try operation()
+    }
+  }
+}
+
+/// AGS's existing facts reader calls this adapter. Legacy calls still use its
+/// original resolver; a pending launch reads the already verified selection.
+public struct BackendArrivalLaunchProviders: BackendProviderLaunchResolver {
+  private let base: any BackendProviderLaunchResolver
+  public static var originalRPC: NativeRPCContext? { BackendArrivalLaunchScope.pending?.validation.rpc }
+  public var readiness: BackendLaunchReadiness { base.readiness }
+  public init(_ base: any BackendProviderLaunchResolver) { self.base = base }
+  public func loginPath() async throws -> String {
+    if let executable = BackendArrivalLaunchScope.executable { return executable.path }
+    return try await base.loginPath()
+  }
+  public func loginSessionEnvironment() async -> [String: String] { await base.loginSessionEnvironment() }
+  public func arrivalResolve(_ input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> BackendArrivalResolvedLaunch {
+    try await base.arrivalResolve(input, context: context)
+  }
+  public func resolve(_ input: BackendCreateSessionInput, loginPath: String) async throws -> BackendProviderSpec {
+    if BackendArrivalLaunchScope.executable != nil {
+      let (path, provider) = try await BackendArrivalLaunchScope.selection(input, providers: base)
+      guard path == loginPath else { throw BackendSessionFailure.providerMismatch }
+      return provider
+    }
+    return try await base.resolve(input, loginPath: loginPath)
+  }
 }
 
 public struct BackendAccountLaunch: Sendable {
@@ -225,6 +369,7 @@ public actor BackendSessionLauncher {
         self.manager = manager; self.dependencies = dependencies; self.hostedDispatch = hostedDispatch
     }
     #endif
+    private var arrivalReservations: [String: BackendArrivalB1FileAuthority.Reservation] = [:]
     private let gate = BackendSessionAsyncGate()
     /// A chat session (Asad, 13 Oct): its AI is started by the chat sessions' owner (BackendSessionChats) from the very
     /// launch a terminal would get (account, folder, instructions, tools, permissions), in its structured app mode.
@@ -270,8 +415,7 @@ public actor BackendSessionLauncher {
         if context.deviceBoundary != nil && context.appFenceID != nil {
             throw BackendSessionFailure.unsupported("A device boundary and an app fence cannot be nested for one session.")
         }
-        let path = try await dependencies.providers.loginPath()
-        let provider = try await dependencies.providers.resolve(input, loginPath: path)
+        let (path, provider) = try await BackendArrivalLaunchScope.selection(input, providers: dependencies.providers)
         if let requested = input.provider, requested != provider.id { throw BackendSessionFailure.providerMismatch }
         let fresh = !BackendAGSLaunchScope.restoring && input.replaces == nil
         // Only the New session page's explicit pick replaces the R73 bypass, and only on a fresh start.
@@ -307,6 +451,7 @@ public actor BackendSessionLauncher {
         let account = try await dependencies.accounts.resolve(input, provider: provider, loginPath: path, context: context)
         var session: BackendSessionMeta?
         do {
+            try BackendArrivalLaunchScope.requireAccount(account, input: input)
             if let prepared = BackendAGSLaunchScope.prepared { try BackendAGSLaunchBinding.requireAccount(prepared, actual: account, provider: provider) }
             let tabKey = try await dependencies.ledger.tabKey(input, context: context, live: live)
             var conversationID = selection.conversationID
@@ -360,10 +505,19 @@ public actor BackendSessionLauncher {
                 guard input.chat == true, input.replaces != nil else { throw BackendSessionFailure.invalidInput("A chat move needs its original identity.") }
                 guard let original = manager.list().first(where: { $0.id == input.replaces }) else { throw BackendSessionFailure.missingSession }
                 // Validate/bind the replacement lease before releasing the earlier AI's writer.
+                if let pending = BackendArrivalLaunchScope.pending { try await pending.recheck(input) }
+                try BackendArrivalLaunchScope.checkBeforeDispatch(input)
                 try await dependencies.accounts.bind(account, session: original)
+                try BackendArrivalLaunchScope.checkBeforeDispatch(input)
                 return try await chatMigration(input, spec)
             }
+            if let pending = BackendArrivalLaunchScope.pending { try await pending.recheck(input) }
+            let arrivalReservation = try BackendArrivalB1FileAuthority.Locks().reserve(
+                [URL(fileURLWithPath: input.cwd, isDirectory: true)], arrival: false)
             let created: BackendSessionMeta
+            // Awaited chat/host owners must enforce their own final writer fence;
+            // this check refuses a stale dispatch, it cannot guard a later RPC.
+            try BackendArrivalLaunchScope.checkBeforeDispatch(input)
             if input.chat == true {
                 guard let chatDispatch else { throw BackendSessionFailure.missingCapability("the chat sessions' owner") }
                 #if TD_HOST_INTEGRATED
@@ -381,11 +535,12 @@ public actor BackendSessionLauncher {
             } else {
                 #if TD_HOST_INTEGRATED
                 if let hostedDispatch, let hosted = try await hostedDispatch(input, spec, account, context) { created = hosted }
-                else { created = try manager.create(input, spawn: spec) }
+                else { created = try BackendArrivalLaunchScope.withFinalMutation(input) { try manager.create(input, spawn: spec) } }
                 #else
-                created = try manager.create(input, spawn: spec)
+                created = try BackendArrivalLaunchScope.withFinalMutation(input) { try manager.create(input, spawn: spec) }
                 #endif
             }
+            arrivalReservations[created.id] = arrivalReservation
             session = created
             await DeckMemorySessionCenter.shared?.started(created, input: input)   // lays down start.md / prompt.md at once
             try await dependencies.accounts.bind(account, session: created)
@@ -405,6 +560,8 @@ public actor BackendSessionLauncher {
         defer { gate.leave() }
         await dependencies.accounts.exited(sessionID: id)
     }
+
+    public func arrivalResourcesReleased(_ id: String) { arrivalReservations[id] = nil }
 
     public func removed(_ id: String, reason: BackendRemovalReason) async {
         await gate.enter()

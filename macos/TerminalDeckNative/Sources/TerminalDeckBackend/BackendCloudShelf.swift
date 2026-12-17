@@ -49,6 +49,45 @@ public enum BackendCloudShelf {
         guard let held, held.fingerprint == fingerprint else { return false }
         return now - held.since >= settleMs
     }
+    /// 15 Dec 2026 (MacBook; SYNC-DRAIN.md, Part 3): the pace while records are still going up. The view then changes at
+    /// every look: it never held still for `settleMs`, so nothing was put for days, and each look (every 30 s) read the
+    /// whole contents again. While sending, the view is built at most this often and goes up as it is then; once the
+    /// queue is empty the 30 s rules above decide again, so the final view follows at once.
+    public static let sendingPaceMs: Int64 = 600_000
+    /// Whether this round builds the view. `launch`: the first view of this start, or his switch just went on: never held
+    /// back. `wanted`: something moved, is owed or still settles; `lastBuild` 0 = none yet.
+    public static func buildDue(sending: Bool, launch: Bool, wanted: Bool, lastBuild: Int64, now: Int64) -> Bool {
+        if sending, !launch, lastBuild > 0, now >= lastBuild { return now - lastBuild >= sendingPaceMs }
+        return launch || wanted || now - lastBuild >= sendingPaceMs
+    }
+    /// A list of more than `partMaxRows` rows goes up
+    /// at most once an hour, whether anything is sending or not. Shorter lists keep their pace.
+    public static let longListMs: Int64 = 3_600_000
+    /// A changed long list that has to wait for its hour. It is looked at again with the ordinary ten-minute look.
+    public static func longListWaits(rows: Int, lastPut: Int64?, now: Int64) -> Bool {
+        guard rows > partMaxRows, let lastPut, now >= lastPut else { return false }
+        return now - lastPut < longListMs
+    }
+    /// The rows that go up: the service takes `partsMax` parts of `partMaxRows`. A kind with more keeps its newest (in key
+    /// order, as given): the whole list would be refused at every look and nothing of the kind would ever show.
+    public static func fitting(_ rows: [Row]) -> [Row] {
+        let most = partsMax * partMaxRows
+        guard rows.count > most else { return rows }
+        let newest = Set(rows.sorted { ($0.changedAt, $1.key) > ($1.changedAt, $0.key) }.prefix(most).map(\.key))
+        return rows.filter { newest.contains($0.key) }
+    }
+    /// Whether a CHANGED view of one kind goes up now (an unchanged one is never asked here). `lastPut`: when this kind last went.
+    public static func putDue(sending: Bool, rows: Int, lastPut: Int64?, held: (fingerprint: String, since: Int64)?, fingerprint: String, now: Int64) -> Bool {
+        guard !longListWaits(rows: rows, lastPut: lastPut, now: now) else { return false }
+        return sending || settled(held: held, fingerprint: fingerprint, now: now)
+    }
+    /// Whether an UNCHANGED view goes up once more for the day (a few KB: it carries the diary's numbers and the date the
+    /// phone shows). Never a long list: what did not change is not sent again. The Cloud folder and artifacts keep it at any
+    /// length, because a refused file waits for it.
+    public static func dailyPut(_ kind: BackendCloudContents.Kind, rows: Int, lastPut: Int64?, now: Int64) -> Bool {
+        guard let lastPut else { return true }
+        return now - lastPut >= dayMs && (rows <= partMaxRows || fileKinds.contains(kind))
+    }
     /// 15 Nov (MacBook short shelf): whether a new round may start while `running` (its start) is still marked. A
     /// round that never returns (a read or call that hangs) must not stop the shelf for the rest of the launch.
     public static func roundMayStart(running: Int64?, now: Int64) -> Bool {
@@ -395,7 +434,8 @@ public actor BackendCloudShelfPutter {
     @discardableResult
     public func setOn(_ on: Bool) async -> Bool {
         state.on = on
-        if on { for key in state.kinds.keys { state.kinds[key]?.fingerprint = nil } }
+        // Everything again, a long list too: it does not wait for its hour (`longListWaits`).
+        if on { for key in state.kinds.keys { state.kinds[key]?.fingerprint = nil; state.kinds[key]?.putAt = nil } }
         save()
         guard let body = try? JSONEncoder().encode(["on": on]), case .ok = await call("POST", "/shelf/setting", body) else { return false }
         if !on { state.kinds = [:]; state.asOf = nil; state.from = nil; save() }

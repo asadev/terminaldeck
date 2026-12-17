@@ -52,6 +52,19 @@ final class NativeCloudFeatureParts {
 /// The Cloud page's one summary, put together from what is already in hand. Reads no file, Keychain item or network.
 @MainActor
 enum NativeCloudOverview {
+    static func placement(model: NativeCloudAccount = .shared, choices: CloudSyncChoices? = nil) -> [CloudReleasedProgress.Row]? {
+        guard model.snapshot.visible(at: 0), let measured = model.snapshot.placement else { return nil }
+        let choices = choices ?? NativeCloudSyncChoices.shared.choices
+        let mapping: [(CloudSyncKind, [CloudReleasedProgress.Kind])] = [
+            (.memory, [.memory]), (.agents, [.seats]), (.instructionFiles, [.rules, .aiSettings, .projectFolders]), (.codeBackup, [.code]), (.secrets, [.keys, .ssh, .signing, .passwords, .aiSignIns]),
+            (.sessions, [.providerChats, .appChats]), (.tasks, [.tasks])
+        ]
+        let disabled = model.memoryIncluded == false ? Set(CloudReleasedProgress.Kind.allCases)
+            : Set(mapping.filter { !choices.isOn($0.0) }.flatMap { $0.1 })
+        return CloudReleasedProgress.rows(measured, caughtUp: model.progressRead && model.snapshot.catchingUp == false
+            && model.snapshot.heldChanges == 0 && model.snapshot.refusedPacks == 0, disabled: disabled)
+    }
+
     static func input(model: NativeCloudAccount, secrets: NativeCloudSecrets, parts: NativeCloudFeatureParts,
                       memoryOn: Bool = !NativeCloudBrainRegistration.memoryRows.isEmpty && NativeCloudSyncChoices.shared.isOn(.memory)) -> BackendCloudOverviewInput {
         var made = BackendCloudOverviewInput(snapshot: model.snapshot, newMacPending: model.newMacPending,
@@ -317,6 +330,28 @@ struct NativeCloudOverviewSection: View {
             Button("Remove") { NativeCloudSheetGuard.shared.pagePress(model: model) { model.removeJoined(deviceId) } }
         case .trustAgain(let deviceId):
             Button("Trust it again") { NativeCloudSheetGuard.shared.pagePress(model: model) { model.trustAgain(deviceId) } }
+        }
+    }
+}
+
+/// In the existing Cloud status disclosure. Unknown totals stay unknown; the owner's
+/// checked local subset remains useful while another kind is still being connected.
+struct NativeCloudPlacementDetails: View {
+    let rows: [CloudReleasedProgress.Row]
+    var body: some View {
+        VStack(alignment: .leading, spacing: DeckTokens.Spacing.s8) {
+            ForEach(rows) { row in
+                HStack(alignment: .firstTextBaseline, spacing: DeckTokens.Spacing.s8) {
+                    Text(row.title).foregroundStyle(.primary)
+                    Spacer(minLength: DeckTokens.Spacing.s8)
+                    Text(row.text).foregroundStyle(row.state == .here ? DeckTokens.good : DeckTokens.textSecondary)
+                        .multilineTextAlignment(.trailing).monospacedDigit()
+                }
+                .font(DeckTokens.Typography.callout)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("cloud.placement." + row.id)
+            }
         }
     }
 }

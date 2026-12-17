@@ -20,10 +20,14 @@ extension NativeCompositionProduction {
         guard let installed = devices else { report("Phone devices are unavailable: the device engine is not installed."); return }
         let manager = installed.manager, tools = installed.tools
         var source = BackendPhoneDevices.Source(
-            list: { await manager.list() },
+            list: { await manager.list(refresh: true) },
             power: { id, on in on ? try await manager.boot(id) : try await manager.shutDown(id) },
             stream: { id, row in
-                if id.hasPrefix("mac:") { return NativeMacReachSwitchingStream(display: id) }
+                if id.hasPrefix("mac:") {
+                    // Permission belongs to this app, even when the session keeper is an older build.
+                    if NativeMacScreen.screenState != .locked { try await NativeMacScreen.requestRecordingPermission() }
+                    return NativeMacReachSwitchingStream(display: id)
+                }
                 // 9 Nov: the direct screen, with screenshots standing in only until it shows (never for the whole watch).
                 return await NativePhoneDeviceScreens.shared.phoneStream(row) { try await manager.capture(id).png }
             },

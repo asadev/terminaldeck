@@ -2,6 +2,7 @@ import AppKit
 import Observation
 import WebKit
 import TerminalDeckNativeCore
+import TerminalDeckBackend
 
 /// The native browser's tabs — each one a tab in the main window's strip,
 /// beside the session tabs, exactly like the Electron app. The strip (lane S)
@@ -33,6 +34,7 @@ import TerminalDeckNativeCore
 @Observable
 final class NativeBrowserTabs {
     static let shared = NativeBrowserTabs()
+    nonisolated static let arrivalB7PublicationOwnerID = "browser-tab-recovery"
 
     /// Order and the chosen tab follow `BrowserTabList` (tested in Core).
     private(set) var list: BrowserTabList
@@ -66,10 +68,42 @@ final class NativeBrowserTabs {
     }
 
     @ObservationIgnored lazy var requestBridge = NativeBrowserRequestBridge(tabs: self)
+    private struct ArrivalTabReference: Codable, Equatable {
+        let recordID: String
+        let versionID: String
+        let material: BackendArrivalKeys.Sealed
+        var publication: BackendArrivalKeys.Sealed? = nil
+    }
+    private struct ArrivalTabFile: Codable, Equatable {
+        let subject: String
+        var entries: [ArrivalTabReference]
+        var pendingPublications: [String: BackendArrivalKeys.Sealed]? = nil
+    }
+    private struct ArrivalTabPendingPublication: Codable, Equatable {
+        let entries: [ArrivalEntry]
+        let receipt: ArrivalIndexPublished
+    }
+    private struct ArrivalTabOwner {
+        let subject: String
+        let deviceID: String
+        let epoch: Int
+        let file: URL
+        let authority: BackendArrivalW5Browser.Authority
+        let seal: @Sendable (Data) async throws -> BackendArrivalKeys.Sealed
+        let open: @Sendable (BackendArrivalKeys.Sealed) async throws -> Data
+    }
+    @ObservationIgnored private var arrivalTabOwner: ArrivalTabOwner?
+    @ObservationIgnored private var arrivalTabWrite: Task<Void, Never>?
+    @ObservationIgnored private var arrivalTabWriteID: UUID?
+    @ObservationIgnored private var arrivalTabDirty = false
+    @ObservationIgnored private var arrivalProfileGate: NativeArrivalBrowserProfileGate?
     private let persists: Bool
+    private let suppliedStore: (@MainActor (String) -> WKWebsiteDataStore)?
 
-    init(persist: Bool = true, downloads: (any NativeCompositionBrowserDownloadsPresentation)? = nil) {
+    init(persist: Bool = true, downloads: (any NativeCompositionBrowserDownloadsPresentation)? = nil,
+        websiteDataStore: (@MainActor (String) -> WKWebsiteDataStore)? = nil) {
         persists = persist
+        suppliedStore = websiteDataStore
         suppliedDownloads = downloads
         _ = NativeBrowserWebView.checkSuppressSwitchOnce
         list = BrowserTabsStore.decode(persist ? UserDefaults.standard.data(forKey: BrowserTabsStore.defaultsKey) : nil)
@@ -96,12 +130,16 @@ final class NativeBrowserTabs {
         let record = BrowserTabRecord(url: url?.absoluteString ?? "", title: "",
                                       profile: profile ?? activeProfileID, isolated: isolated)
         let tab = NativeBrowserTab(record: record, owner: self, configuration: configuration)
-        pages[record.id] = tab
-        list.insert(record, after: after ?? list.selectedID, select: show)
+        do {
+            try arrivalWithTabMutation(profiles: [record.profile]) {
+                pages[record.id] = tab
+                list.insert(record, after: after ?? list.selectedID, select: show)
+                save()
+            }
+        } catch { arrivalMutationFailed(error); return tab }
         // A page's own window, or a link opened in the background, loads at once.
         if show || configuration != nil || url != nil { tab.ensurePage() }
         if show && url == nil && configuration == nil { tab.focusAddress() }
-        save()
         announce(tab)
         if show { onSelect?(record.id) }
         return tab
@@ -110,10 +148,12 @@ final class NativeBrowserTabs {
     /// The strip chose this tab (or the window is showing it).
     func select(_ id: String) {
         guard let tab = pages[id] else { return }
+        do { try arrivalProfileGate?.requireOrdinaryAccess(tab.profile) }
+        catch { arrivalMutationFailed(error); return }
         if list.selectedID != id {
             let previous = list.selectedID.flatMap { pages[$0] }
-            list.select(id)
-            save()
+            do { try arrivalWithTabMutation(profiles: [tab.profile]) { list.select(id); save() } }
+            catch { arrivalMutationFailed(error); return }
             if let previous { announce(previous) }
             announce(tab)
         }
@@ -135,18 +175,22 @@ final class NativeBrowserTabs {
 
     func close(_ id: String) {
         guard let tab = pages[id] else { return }
-        onClosing?(id)
-        list.close(id)
-        pages[id] = nil
-        browserComposition?.dataBridge.tabClosed(id)
-        tab.tearDown()
-        NativeBRMachines.windowClosed(id) // lane BR: its tunnels and its machine go with it (TS browser:window-closed)
-        save()
+        do {
+            try arrivalWithTabMutation(profiles: [tab.profile]) {
+                onClosing?(id)
+                list.close(id)
+                pages[id] = nil
+                browserComposition?.dataBridge.tabClosed(id)
+                tab.tearDown()
+                NativeBRMachines.windowClosed(id)
+                save()
+            }
+        } catch { arrivalMutationFailed(error) }
     }
 
     func move(_ id: String, to index: Int) {
-        list.move(id, to: index)
-        save()
+        do { try arrivalWithTabMutation(profiles: list.tabs.map(\.profile)) { list.move(id, to: index); save() } }
+        catch { arrivalMutationFailed(error) }
     }
 
     func duplicate(_ id: String) {
@@ -174,15 +218,380 @@ final class NativeBrowserTabs {
 
     /// Called by a tab when its address, title, profile or isolation changes.
     func tabChanged(_ tab: NativeBrowserTab) {
-        list.update(tab.id, url: tab.url?.absoluteString ?? "", title: tab.title,
+        do {
+            let previous = list.record(tab.id)?.profile ?? tab.profile
+            try arrivalWithTabMutation(profiles: [previous, tab.profile]) {
+                list.update(tab.id, url: tab.url?.absoluteString ?? "", title: tab.title,
                     profile: tab.profile, isolated: tab.isolated)
-        save()
-        announce(tab)
+                save()
+            }
+            announce(tab)
+        } catch { arrivalMutationFailed(error) }
+    }
+
+    func arrivalB7UseProfileGate(_ gate: NativeArrivalBrowserProfileGate) throws {
+        guard arrivalProfileGate == nil || arrivalProfileGate === gate else { throw ArrivalReceiveFailure.ownerBusy }
+        arrivalProfileGate = gate
+    }
+    private func arrivalWithTabMutation<T>(profiles: [String], operation: () throws -> T) throws -> T {
+        if let arrivalProfileGate { return try arrivalProfileGate.withMutations(profileIDs: profiles, operation: operation) }
+        return try BackendArrivalW5Browser.withCurrentOwnerMutation(operation)
+    }
+    private func arrivalMutationFailed(_ error: any Error) {
+        browserComposition?.arrivalB7ReportFailure()
+        show(NativeRPCError.wrapping(error).message)
     }
 
     private func save() {
+        if let owner = arrivalTabOwner {
+            arrivalTabDirty = true
+            if arrivalTabWrite == nil {
+                let id = UUID()
+                arrivalTabWriteID = id
+                arrivalTabWrite = Task { [weak self] in
+                    guard let self else { return }
+                    defer {
+                        if self.arrivalTabWriteID == id { self.arrivalTabWrite = nil; self.arrivalTabWriteID = nil }
+                    }
+                    while self.arrivalTabDirty, self.arrivalTabOwner?.authority === owner.authority, !Task.isCancelled {
+                        self.arrivalTabDirty = false
+                        do { _ = try await self.arrivalB7CaptureTabs(authority: owner.authority) }
+                        catch is CancellationError { return }
+                        catch BackendArrivalB7Failure.staleRevision {
+                            if !self.arrivalTabDirty { self.browserComposition?.arrivalB7ReportFailure() }
+                        }
+                        catch { self.browserComposition?.arrivalB7ReportFailure(); return }
+                    }
+                }
+            }
+        }
         guard persists else { return }
         UserDefaults.standard.set(BrowserTabsStore.encode(list), forKey: BrowserTabsStore.defaultsKey)
+    }
+
+    /// A recovery projection only. It never ensures a page, selects, closes or navigates one.
+    /// Durable original revisions still require the actual tab owner's keeper transaction.
+    func arrivalB7CurrentTabs(deviceID: String) throws -> [BackendArrivalBrowser.Record] {
+        try CloudArrivalWire.uuid(deviceID)
+        return try list.tabs.filter { !$0.isolated }.map { tab in
+            let fields = try NativeRPCValue.parseJSON(JSONEncoder().encode(tab))
+            return .init(profileId: BackendBrowserProfiles.normalizedID(tab.profile), recordType: .tab,
+                identity: tab.id, fields: CloudValue(fields), deviceId: deviceID)
+        }
+    }
+
+    /// This retained tab owner holds only encrypted references in its recovery file. The existing
+    /// account secret owner retains the raw original bytes; there is no parallel key or raw store.
+    func arrivalB7AttachTabs(subject: String, deviceID: String, epoch: Int, file: URL,
+        authority: BackendArrivalW5Browser.Authority,
+        seal: @escaping @Sendable (Data) async throws -> BackendArrivalKeys.Sealed,
+        open: @escaping @Sendable (BackendArrivalKeys.Sealed) async throws -> Data) async throws {
+        try await authority.check()
+        guard !subject.isEmpty, epoch > 0 else { throw BackendArrivalB7Failure.invalidContent }
+        try CloudArrivalWire.uuid(deviceID)
+        if let current = arrivalTabOwner {
+            guard current.authority === authority, current.subject == subject, current.file == file else {
+                throw ArrivalReceiveFailure.ownerBusy
+            }
+            return
+        }
+        let owner = ArrivalTabOwner(subject: subject, deviceID: deviceID, epoch: epoch, file: file,
+            authority: authority, seal: seal, open: open)
+        _ = try await arrivalReadTabs(owner)
+        try await authority.check()
+        guard arrivalTabOwner == nil else { throw ArrivalReceiveFailure.ownerBusy }
+        arrivalTabOwner = owner
+    }
+    private func arrivalFile(_ owner: ArrivalTabOwner) throws -> ArrivalTabFile {
+        guard let bytes = try NativeArrivalB7OwnerFile.read(owner.file) else {
+            return .init(subject: owner.subject, entries: [])
+        }
+        let saved = try JSONDecoder().decode(ArrivalTabFile.self, from: bytes)
+        guard saved.subject == owner.subject,
+            Set(saved.entries.map { $0.recordID + ":" + $0.versionID }).count == saved.entries.count else {
+            throw BackendArrivalB7Failure.damagedOwner
+        }
+        return saved
+    }
+    private func arrivalReferences(_ owner: ArrivalTabOwner) throws -> [ArrivalTabReference] { try arrivalFile(owner).entries }
+    private func arrivalReadTabs(_ owner: ArrivalTabOwner) async throws -> [ArrivalEntry] {
+        let references = try arrivalReferences(owner)
+        var entries: [ArrivalEntry] = []
+        for reference in references {
+            try await owner.authority.check()
+            // Each sealed logical record is bounded by the existing index-line contract. Large
+            // browser values use content handles; no whole-file small-material fallback is used.
+            guard reference.material.rawBytes <= Int64(CloudArrivalWire.maximumManifestBytes) else {
+                throw BackendArrivalB7Failure.unavailable("tab.largeLogicalRecord")
+            }
+            let bytes = try await owner.open(reference.material)
+            try await owner.authority.check()
+            guard bytes.count == reference.material.rawBytes,
+                CloudSyncBytes.hash(bytes) == reference.material.rawSha256 else { throw ArrivalBrowserHistoryFailure.verificationFailed }
+            var entry = try CloudArrivalWire.decode(ArrivalEntry.self, from: bytes)
+            let record = try BackendArrivalBrowser.record(entry)
+            guard record.recordType == .tab, entry.removed == nil,
+                entry.recordId == reference.recordID, entry.versionId == reference.versionID else {
+                throw ArrivalBrowserHistoryFailure.invalidRecord
+            }
+            if let publication = reference.publication {
+                let proof = try await owner.open(publication)
+                try await owner.authority.check()
+                guard proof.count == publication.rawBytes, CloudSyncBytes.hash(proof) == publication.rawSha256 else {
+                    throw ArrivalBrowserHistoryFailure.verificationFailed
+                }
+                var accepted = try BackendArrivalB7Originals(value: NativeRPCValue.parseJSON(proof))
+                try accepted.bind(subject: owner.subject)
+                guard accepted.all.count == 1 else { throw BackendArrivalB7Failure.damagedOwner }
+                // remember compares every original field while allowing its authenticated
+                // service locator to have been added. It never invents an older original.
+                try accepted.remember(entry)
+                guard accepted.all.count == 1, let received = accepted.all.first else {
+                    throw BackendArrivalB7Failure.damagedOwner
+                }
+                entry = received
+            }
+            entries.append(entry)
+        }
+        return entries
+    }
+    func arrivalB7CaptureTabs(authority: BackendArrivalW5Browser.Authority) async throws -> [ArrivalEntry] {
+        guard let owner = arrivalTabOwner, owner.authority === authority else { throw BackendArrivalB7Failure.retired }
+        let cut = list
+        let originals = try await arrivalReadTabs(owner)
+        var retained = BackendArrivalB7Originals()
+        for entry in originals { try retained.remember(entry) }
+        for recordID in Set(originals.map(\.recordId)) {
+            try retained.adoptCurrent(CloudArrivalCompatibility.resolve(originals.filter { $0.recordId == recordID }).current)
+        }
+        for record in try arrivalB7CurrentTabs(deviceID: owner.deviceID) {
+            _ = try retained.admit(record, deviceID: owner.deviceID, keyEpoch: owner.epoch,
+                modifiedAt: Int64(Date().timeIntervalSince1970 * 1000))
+        }
+        try await arrivalWriteTabs(retained.all, owner: owner, expectedTabs: cut)
+        return try await arrivalStableTabs(owner, expectedTabs: cut)
+    }
+    private func arrivalStableTabs(_ owner: ArrivalTabOwner, expectedTabs: BrowserTabList) async throws -> [ArrivalEntry] {
+        let references = try arrivalReferences(owner)
+        let entries = try await arrivalReadTabs(owner)
+        try await owner.authority.check()
+        let check = {
+            guard self.arrivalTabOwner?.authority === owner.authority, self.list == expectedTabs,
+                  try self.arrivalReferences(owner) == references else { throw BackendArrivalB7Failure.staleRevision }
+        }
+        if let arrivalProfileGate {
+            try arrivalProfileGate.requireAuthority(owner.authority)
+            try arrivalProfileGate.withMutations(profileIDs: entries.map { try BackendArrivalBrowser.record($0).profileId }, operation: check)
+        } else { try owner.authority.withMutation(check) }
+        return entries
+    }
+    private func arrivalWriteTabs(_ entries: [ArrivalEntry], owner: ArrivalTabOwner, expectedTabs: BrowserTabList) async throws {
+        let priorBytes = try NativeArrivalB7OwnerFile.read(owner.file)
+        let priorFile = try arrivalFile(owner), priorReferences = priorFile.entries
+        var references = priorReferences
+        for entry in entries where !references.contains(where: { $0.recordID == entry.recordId && $0.versionID == entry.versionId }) {
+            let bytes = try CloudArrivalWire.encode(entry, maximumBytes: CloudArrivalWire.maximumManifestBytes)
+            let material = try await owner.seal(bytes)
+            guard material.rawBytes == bytes.count, material.rawSha256 == CloudSyncBytes.hash(bytes) else {
+                throw ArrivalBrowserHistoryFailure.verificationFailed
+            }
+            // Verify independently through the real sealed owner, not its returned hash alone.
+            let reopened = try await owner.open(material)
+            guard reopened == bytes else { throw ArrivalBrowserHistoryFailure.verificationFailed }
+            references.append(.init(recordID: entry.recordId, versionID: entry.versionId, material: material))
+        }
+        try await owner.authority.check()
+        guard arrivalTabOwner?.authority === owner.authority, list == expectedTabs,
+            try NativeArrivalB7OwnerFile.read(owner.file) == priorBytes,
+            try arrivalReferences(owner) == priorReferences else { throw BackendArrivalB7Failure.staleRevision }
+        if references == priorReferences { return }
+        var nextFile = priorFile
+        nextFile.entries = references
+        try arrivalCommitTabFile(nextFile, replacing: priorFile, owner: owner, expectedTabs: expectedTabs,
+            profiles: expectedTabs.tabs.map(\.profile) + entries.map { try BackendArrivalBrowser.record($0).profileId })
+    }
+    private func arrivalCommitTabFile(_ next: ArrivalTabFile, replacing prior: ArrivalTabFile,
+        owner: ArrivalTabOwner, expectedTabs: BrowserTabList, profiles: [String]) throws {
+        let commit = {
+            guard self.arrivalTabOwner?.authority === owner.authority, self.list == expectedTabs,
+                  try self.arrivalFile(owner) == prior else { throw BackendArrivalB7Failure.staleRevision }
+            try NativeArrivalB7OwnerFile.write(JSONEncoder().encode(next), to: owner.file)
+        }
+        if let arrivalProfileGate {
+            try arrivalProfileGate.requireAuthority(owner.authority)
+            try arrivalProfileGate.withMutations(profileIDs: profiles, operation: commit)
+        } else { try owner.authority.withMutation(commit) }
+    }
+    func arrivalB7MergeTab(_ entry: ArrivalEntry, authority: BackendArrivalW5Browser.Authority) async throws -> ArrivalPlacementReceipt {
+        let record = try BackendArrivalBrowser.record(entry)
+        guard record.recordType == .tab, entry.removed == nil,
+              let owner = arrivalTabOwner, owner.authority === authority else {
+            throw BackendArrivalB7Failure.retired
+        }
+        let cut = list
+        var originals = BackendArrivalB7Originals()
+        for existing in try await arrivalReadTabs(owner) { try originals.remember(existing) }
+        try originals.remember(entry)
+        try await arrivalWriteTabs(originals.all, owner: owner, expectedTabs: cut)
+        guard try await arrivalStableTabs(owner, expectedTabs: cut).contains(entry) else { throw ArrivalBrowserHistoryFailure.verificationFailed }
+        // Recovery only: this method never changes list/pages, ensures a view, selects or closes.
+        return .init(recordId: entry.recordId, versionId: entry.versionId, rawSha256: entry.rawSha256)
+    }
+    func arrivalB7VerifyTab(_ entry: ArrivalEntry, authority: BackendArrivalW5Browser.Authority) async throws -> Bool {
+        guard let owner = arrivalTabOwner, owner.authority === authority else { throw BackendArrivalB7Failure.retired }
+        let found = try await arrivalStableTabs(owner, expectedTabs: list).contains(entry)
+        try await authority.check()
+        guard arrivalTabOwner?.authority === authority else { throw CancellationError() }
+        return found
+    }
+
+    /// Receiver-verified publication custody, sealed beside each exact tab original. There is
+    /// no live-tab projection here and no close/retirement action (D44). The assembly calls this
+    /// before acknowledging this owner's publication through the common G09 journal.
+    func arrivalB7AcceptTabs(_ index: ArrivalVerifiedIndex, subject: String,
+        authority: BackendArrivalW5Browser.Authority) async throws {
+        guard let owner = arrivalTabOwner, owner.authority === authority, owner.subject == subject,
+              index.isForAccount(subject), index.scanComplete else {
+            throw BackendArrivalB7Failure.retired
+        }
+        try await authority.check()
+        let cut = list, priorFile = try arrivalFile(owner), prior = priorFile.entries
+        let entries = try await arrivalReadTabs(owner)
+        var next = prior
+        for (offset, entry) in entries.enumerated() {
+            var original: BackendArrivalB7Originals
+            if let previous = prior[offset].publication {
+                let bytes = try await owner.open(previous)
+                guard bytes.count == previous.rawBytes, CloudSyncBytes.hash(bytes) == previous.rawSha256 else {
+                    throw ArrivalBrowserHistoryFailure.verificationFailed
+                }
+                original = try BackendArrivalB7Originals(value: NativeRPCValue.parseJSON(bytes))
+            } else { original = BackendArrivalB7Originals() }
+            try original.bind(subject: subject)
+            try original.remember(entry)
+            guard try original.accept(index, subject: subject) else { continue }
+            let bytes = try original.value().encodedJSON()
+            if let existing = next[offset].publication, try await owner.open(existing) == bytes { continue }
+            let sealed = try await owner.seal(bytes)
+            guard sealed.rawBytes == bytes.count, sealed.rawSha256 == CloudSyncBytes.hash(bytes),
+                  try await owner.open(sealed) == bytes else { throw ArrivalBrowserHistoryFailure.verificationFailed }
+            next[offset].publication = sealed
+        }
+        // Even a true zero must reject a foreign/incomplete index before returning success.
+        var validation = BackendArrivalB7Originals()
+        _ = try validation.accept(index, subject: subject)
+        try await authority.check()
+        var nextFile = priorFile
+        nextFile.entries = next
+        try arrivalCommitTabFile(nextFile, replacing: priorFile, owner: owner, expectedTabs: cut,
+            profiles: entries.map { try BackendArrivalBrowser.record($0).profileId })
+        let reopened = try arrivalReferences(owner)
+        guard reopened == next else { throw ArrivalBrowserHistoryFailure.verificationFailed }
+        _ = try await arrivalReadTabs(owner)
+    }
+
+    /// G09 acknowledges only the actual pending originals named by the common publisher.
+    /// Its accepted journal remains the sole send/receipt journal; this owner fsyncs encrypted
+    /// original/receipt references before releasing its registered recipient ID.
+    func arrivalB7RecordTabPublication(requestId: String, expected: [ArrivalEntry],
+        index: ArrivalVerifiedIndex, subject: String, publisher: BackendArrivalCatalogPublisher,
+        authority: BackendArrivalW5Browser.Authority) async throws {
+        try await arrivalB7RecordTabPublication(requestId: requestId, expected: expected,
+            index: index, subject: subject, publication: .init(
+                lookup: { try await publisher.acceptedPublication(requestId: $0) },
+                acknowledge: { try await publisher.acknowledgePublication(requestId: $0, ownerId: $1) }),
+            authority: authority)
+    }
+    struct ArrivalTabPublicationPort: Sendable {
+        let lookup: @Sendable (String) async throws -> ArrivalIndexPublished?
+        let acknowledge: @Sendable (String, String) async throws -> Void
+    }
+    /// Internal service-port injection for scratch owner tests; production binds G09 above.
+    func arrivalB7RecordTabPublication(requestId: String, expected: [ArrivalEntry],
+        index: ArrivalVerifiedIndex, subject: String, publication port: ArrivalTabPublicationPort,
+        authority: BackendArrivalW5Browser.Authority) async throws {
+        guard !expected.isEmpty, let owner = arrivalTabOwner, owner.authority === authority, owner.subject == subject,
+              index.isForAccount(subject), index.scanComplete else { throw BackendArrivalB7Failure.retired }
+        try await authority.check()
+        let published = try await port.lookup(requestId)
+        try await authority.check()
+        guard arrivalTabOwner?.authority === authority else { throw CancellationError() }
+        let localPending: ArrivalTabPendingPublication?
+        if let saved = try arrivalFile(owner).pendingPublications?[requestId] {
+            let bytes = try await owner.open(saved)
+            guard bytes.count == saved.rawBytes, CloudSyncBytes.hash(bytes) == saved.rawSha256 else {
+                throw ArrivalBrowserHistoryFailure.verificationFailed
+            }
+            localPending = try JSONDecoder().decode(ArrivalTabPendingPublication.self, from: bytes)
+            guard localPending?.entries == expected else { throw ArrivalReceiveFailure.journalConflict }
+        } else { localPending = nil }
+        // G09 retains a binding tombstone after the last acknowledgement. If its reply was
+        // lost, this owner's authenticated durable receipt permits that SAME ack to be retried;
+        // nil alone never claims service acceptance or clears any local original.
+        guard !expected.isEmpty, let publication = index.publication,
+              let receipt = published ?? localPending?.receipt,
+              receipt.requestId == requestId, receipt.generation == publication.generation,
+              receipt.descriptorHash == publication.descriptorHash,
+              receipt.inventory == publication.inventory, receipt.committedAt == publication.committedAt else {
+            throw ArrivalReceiveFailure.invalidIndex
+        }
+        let retained = try await arrivalReadTabs(owner)
+        for entry in expected {
+            guard try BackendArrivalBrowser.record(entry).recordType == .tab else {
+                throw ArrivalBrowserHistoryFailure.invalidRecord
+            }
+            var candidate = BackendArrivalB7Originals()
+            try candidate.remember(entry)
+            guard try candidate.accept(index, subject: subject), let accepted = candidate.all.first,
+                  retained.contains(entry) || retained.contains(accepted) else { throw BackendArrivalB7Failure.staleRevision }
+        }
+        try await arrivalB7AcceptTabs(index, subject: subject, authority: authority)
+        // The exact common-publisher receipt (including its request/sequence) and pending
+        // originals are sealed in THIS owner's file before acknowledgement. Another catalog
+        // acceptance cannot replace the only durable receipt for this still-pending request.
+        let pending = ArrivalTabPendingPublication(entries: expected, receipt: receipt)
+        let cut = list, before = try arrivalFile(owner)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(pending)
+        let sealed: BackendArrivalKeys.Sealed
+        if let existing = before.pendingPublications?[requestId] {
+            guard existing.rawBytes == bytes.count, existing.rawSha256 == CloudSyncBytes.hash(bytes),
+                  try await owner.open(existing) == bytes else { throw ArrivalReceiveFailure.journalConflict }
+            sealed = existing
+        } else {
+            sealed = try await owner.seal(bytes)
+            guard sealed.rawBytes == bytes.count, sealed.rawSha256 == CloudSyncBytes.hash(bytes),
+                  try await owner.open(sealed) == bytes else { throw ArrivalBrowserHistoryFailure.verificationFailed }
+        }
+        var next = before
+        if next.pendingPublications == nil { next.pendingPublications = [:] }
+        next.pendingPublications?[requestId] = sealed
+        let profiles = try expected.map { try BackendArrivalBrowser.record($0).profileId }
+        try arrivalCommitTabFile(next, replacing: before, owner: owner, expectedTabs: cut, profiles: profiles)
+        guard let stored = try arrivalFile(owner).pendingPublications?[requestId], stored == sealed,
+              try await owner.open(stored) == bytes else { throw ArrivalBrowserHistoryFailure.verificationFailed }
+        try await authority.check()
+        guard arrivalTabOwner?.authority === authority else { throw CancellationError() }
+        try await port.acknowledge(requestId, Self.arrivalB7PublicationOwnerID)
+        // Only a successful acknowledgement releases this request's reference. Lost replies
+        // keep the exact receipt for replay; neither stop nor another publication clears it.
+        let acknowledged = try arrivalFile(owner)
+        guard acknowledged.pendingPublications?[requestId] == sealed else { throw ArrivalReceiveFailure.journalConflict }
+        var cleared = acknowledged
+        cleared.pendingPublications?.removeValue(forKey: requestId)
+        if cleared.pendingPublications?.isEmpty == true { cleared.pendingPublications = nil }
+        try arrivalCommitTabFile(cleared, replacing: acknowledged, owner: owner, expectedTabs: list, profiles: profiles)
+    }
+    func arrivalB7DetachTabs(authority: BackendArrivalW5Browser.Authority) async {
+        guard arrivalTabOwner?.authority === authority else { return }
+        arrivalTabOwner = nil
+        let task = arrivalTabWrite
+        arrivalTabWrite = nil
+        arrivalTabWriteID = nil
+        arrivalTabDirty = false
+        task?.cancel()
+        await task?.value
     }
 
     // MARK: Page set-up
@@ -209,6 +618,7 @@ final class NativeBrowserTabs {
 
     /// One persistent store per profile, apart from the app's own engine pages.
     func store(for profile: String) -> WKWebsiteDataStore {
+        if let suppliedStore { return suppliedStore(profile) }
         let isDefault = profile.isEmpty || profile == "default" || profiles.first(where: { $0.id == profile })?.isDefault == true
         let identifier = BrowserProfile.storeIdentifier(for: isDefault ? "" : profile)
         if let existing = stores[identifier] { return existing }
@@ -227,10 +637,12 @@ final class NativeBrowserTabs {
     }
     func installNativeBrowser(_ composition: NativeCompositionBrowser, downloads: NativeSafariDownloads) {
         browserComposition = composition; suppliedDownloads = downloads
+        arrivalProfileGate = composition.arrivalProfileGate
     }
     func uninstallNativeBrowser(_ composition: NativeCompositionBrowser) {
         guard browserComposition === composition else { return }
         browserComposition = nil; suppliedDownloads = nil
+        if arrivalProfileGate === composition.arrivalProfileGate { arrivalProfileGate = nil }
     }
     private func announce(_ tab: NativeBrowserTab) { browserComposition?.note(tab) }
     func applyNativeProfiles(_ value: Any) { applyProfiles(value) }
@@ -271,7 +683,8 @@ final class NativeBrowserTabs {
         activeProfileID = state.activeID
         for id in deleted {
             stores[BrowserProfile.storeIdentifier(for: id)] = nil
-            NativeBrowserBookmarksStore.shared.dropProfile(id)
+            do { try NativeBrowserBookmarksStore.shared.dropProfile(id) }
+            catch { arrivalMutationFailed(error) }
         }
         for tab in tabs where deleted.contains(tab.profile) {
             tab.switchStore(profile: "default", isolated: tab.isolated)
@@ -285,6 +698,9 @@ final class NativeBrowserTabs {
 
     /// Use this profile for `tab` (it reloads in that profile's cookies) and for new tabs.
     func choose(profile id: String, for tab: NativeBrowserTab) {
+        do { try arrivalProfileGate?.requireOrdinaryAccess(BackendBrowserProfiles.normalizedID(tab.profile))
+            try arrivalProfileGate?.requireOrdinaryAccess(BackendBrowserProfiles.normalizedID(id)) }
+        catch { arrivalMutationFailed(error); return }
         activeProfileID = id
         if EngineBridge.shared.isReady {
             Task { _ = try? await EngineBridge.shared.invoke("browser-profile:activate", [id]) }

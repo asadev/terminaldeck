@@ -35,7 +35,7 @@ extension NativeCompositionProduction {
                 let arguments = args["arguments"].isNullish ? NativeRPCValue.object([]) : args["arguments"]
                 let resolved = try await gate.authority.resolve(caller)
                 if id == "hoot" {
-                    guard resolved.caller.kind == .local, caller.sessionID.isEmpty else {
+                    guard resolved.caller.reachesLikeHoot, caller.sessionID.isEmpty else {
                         throw NativeRPCError(code: "not-granted", message: "Hoot's attached terminals belong to the Mac owner.")
                     }
                 } else {

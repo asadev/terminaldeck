@@ -90,6 +90,34 @@ import TerminalDeckNativeCore
         XCTAssertEqual(changed["ok"], .bool(false)); XCTAssertTrue(changed["message"].string!.contains("files changed while you were deciding"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("plugin-grants.json").path))
     }
+    func testConnectedAssistantPluginGrantAppliesOnlyWithMatchingCurrentProof() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let folder = dir.appendingPathComponent("plugins/word-count")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(manifest().compact.utf8).write(to: folder.appendingPathComponent("terminaldeck.json"))
+        try Data("fixture".utf8).write(to: folder.appendingPathComponent("index.js"))
+        let host = BackendPluginsHost(userData: dir, runtime: nil, environment: [:],
+            consent: BackendPluginsFixtureConsent(granted: false), services: .init(projects: { [] }))
+        let input = NativeRPCValue.object([.init("capabilities", .array([.string("tools.contribute")])), .init("projects", .array([]))])
+        for proof in [
+            BackendConnectedAgentKeyPolicy.PluginAllowance(id: "other", input: input, isCurrent: { true }),
+            .init(id: "word-count", input: .object([]), isCurrent: { true }),
+            .init(id: "word-count", input: input, isCurrent: { false }),
+        ] {
+            let result = await BackendConnectedAgentKeyPolicy.$pluginAllowance.withValue(proof) {
+                await host.allow("word-count", input: input)
+            }
+            XCTAssertEqual(result["ok"], .bool(false))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("plugin-grants.json").path))
+        }
+        let valid = BackendConnectedAgentKeyPolicy.PluginAllowance(id: "word-count", input: input, isCurrent: { true })
+        let granted = await BackendConnectedAgentKeyPolicy.$pluginAllowance.withValue(valid) {
+            await host.allow("word-count", input: input)
+        }
+        XCTAssertEqual(granted["ok"], .bool(true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("plugin-grants.json").path))
+    }
     func testSettingsRejectsOtherCallers() async throws {
         let host = BackendPluginsHost(userData: URL(fileURLWithPath: "/nonexistent-test-only"), runtime: nil, environment: [:], consent: BackendPluginsFixtureConsent(granted: false), services: .init(projects: { [] }))
         let registry = NativeChannelRegistry(); try await BackendPluginsChannels.register(registry: registry, ownerID: "owner", host: host)

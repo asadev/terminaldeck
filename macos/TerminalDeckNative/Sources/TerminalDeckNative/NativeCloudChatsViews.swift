@@ -296,7 +296,8 @@ struct NativeCloudChatMessages: View {
     let ref: String
     var terminal = false
     var body: some View {
-        let shown = reader.events.filter(NativeCloudChatReader.shown)
+        let readable = reader.events.filter(NativeCloudChatReader.shown)
+        let shown = SavedConversationDisplay.visibleIndices(readable.map { $0.record.value["text"].string ?? "" }).map { readable[$0] }
         if terminal || (reader.loaded && shown.isEmpty) {
             Text(terminal ? "A terminal, nothing to read." : "Nothing to read yet.")
                 .font(.callout).foregroundStyle(.secondary)
@@ -327,14 +328,14 @@ struct NativeCloudChatMessage: View {
         case .user:
             HStack {
                 Spacer(minLength: 60)
-                Text(text).textSelection(.enabled)
+                NativeSavedConversationContent(text: text)
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(Color.accentColor.opacity(0.14), in: .rect(cornerRadius: 12))
             }
         case .error:
-            Text(text).font(.callout).foregroundStyle(.secondary)
+            NativeSavedConversationContent(text: text).foregroundStyle(.secondary)
         default:
-            NativeChatMarkdown(text: text).frame(maxWidth: .infinity, alignment: .leading)
+            NativeSavedConversationContent(text: text).frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

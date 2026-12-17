@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import TerminalDeckNativeCore
 
@@ -5,19 +6,38 @@ import TerminalDeckNativeCore
 /// Nothing in this file opens a network connection, a Keychain item or a file by itself: every port is handed in
 /// by the account assembly, and without that hand-over none of it exists.
 public enum BackendCloudSecretsLean {
-    /// The sources of this version, each under its OWN domain, so no per-domain router is needed.
-    /// Out and never admitted: browser cookies, saved browser passwords, AI-subscription sign-ins, GitHub.
+    /// Browser logins share one routed source across profiles; all other sources retain their domains.
+    /// Rotating provider sign-ins remain excluded. Browser cookies/site-data use L2e's locked owner.
     /// 14 Nov (owner): project secret files join as `project-files` under `project` (BackendProjectSecretFilesStore).
     public static let sources: [String: CloudSecretsDomain] = [
-        "api": .apiKey, "servers": .server, "ssh": .ssh, "mcp-user": .mcp, "tasks": .taskConnection, "receiver": .receiver, "voice": .app, BackendWhatsAppKeysStore.source: .whatsapp,
-        BackendProjectSecretFilesRules.sourceId: .project
+        BackendCloudSigningStore.source: .app,
+        "api": .apiKey, "servers": .server, "ssh": .ssh, "mcp-user": .mcp, "tasks": .taskConnection, "receiver": .receiver, "voice": .app, "github": .app, BackendWhatsAppKeysStore.source: .whatsapp,
+        BackendProjectSecretFilesRules.sourceId: .project, "key-files": .project, "provider-logins": .app, "ai-settings": .app,
+        BackendCloudBrowserPasswordsDomain.source: .browserPassword,
+        BackendCloudBrowserData.source: .browserCookies
     ]
-    /// A store joins only when its source id AND its domain are on the list above, and once per domain.
+    /// A store joins only when its source id AND domain match. App credentials share one domain router.
     /// Anything else is left out whole: no adapter, no domain in the sync core, no count.
     public static func admitted(_ stores: [any CloudSecretsLogicalStore]) -> [any CloudSecretsLogicalStore] {
-        var domains: Set<String> = [], kept: [any CloudSecretsLogicalStore] = []
-        for store in stores {
-            guard let domain = sources[store.sourceId], domain == store.domain, domains.insert(domain.rawValue).inserted else { continue }
+        let profiles = stores.compactMap { $0 as? BackendCloudBrowserPasswordStore }
+            .filter { $0.sourceId == BackendCloudBrowserPasswordsDomain.source }
+        var offered = stores.filter { !($0 is BackendCloudBrowserPasswordStore) }
+        let routedCount = offered.filter { $0.sourceId == BackendCloudBrowserPasswordsDomain.source && $0.domain == .browserPassword }.count
+        if !profiles.isEmpty || routedCount > 1 {
+            let duplicateRouter = offered.contains { $0.sourceId == BackendCloudBrowserPasswordsDomain.source }
+            offered.removeAll { $0.sourceId == BackendCloudBrowserPasswordsDomain.source }
+            // Ambiguous composition is a failed capture, never a silently dropped profile/router.
+            offered.append(BackendCloudBrowserPasswordsDomain(inventory: {
+                .init(stores: profiles, complete: !duplicateRouter)
+            }))
+        }
+        var domains: Set<String> = [], sourceIds: Set<String> = [], kept: [any CloudSecretsLogicalStore] = []
+        for store in offered {
+            guard let domain = sources[store.sourceId], domain == store.domain else { continue }
+            if domain != .app && domain != .project {
+                guard sourceIds.insert(store.sourceId).inserted, domains.insert(domain.rawValue).inserted else { continue }
+            }
+            // Ambiguous app sources reach the throwing assembly check instead of hiding an owner.
             kept.append(store)
         }
         return kept
@@ -25,6 +45,12 @@ public enum BackendCloudSecretsLean {
     /// Exactly the domains the sync core may admit as saved passwords.
     public static func domains(_ stores: [any CloudSecretsLogicalStore]) -> Set<String> {
         Set(admitted(stores).map { $0.domain.rawValue })
+    }
+
+    public static func notSaved(registered: Set<String>, githubExpected: Bool = false) -> [String] {
+        // GitHub is on the lean list itself now; its one sentence comes from there whether or not it is expected.
+        _ = githubExpected
+        return BackendCloudSecretsLeanCoverage.notSaved(registered: registered)
     }
 
     /// The sync transport reports the service's `secrets_locked` answer as `CloudFailure.secretsLocked`. Lane V's
@@ -452,14 +478,194 @@ public final class BackendCloudSecretsEventTap: CloudTransportPort, CloudSyncWak
     public func currentDeviceId() async throws -> String { try await upstream.currentDeviceId() }
 }
 
+/// One registration per domain, with each original source and its encrypted adapter left intact.
+/// In particular, GitHub never takes voice's domain slot or rewrites a legacy operation's identity.
+actor BackendCloudSecretsDomainRouter: CloudDomainAdapter, CloudDomainDeclaring {
+  nonisolated let inventoryRows: [String]
+  nonisolated let declaredDomains: Set<String>
+  private let adapters: [String: CloudSecretsLogicalAdapter]
+  private var observations: [UUID: Task<Void, Never>] = [:]
+  private var receipts: [String: (CloudImportReceipt, [(CloudSecretsLogicalAdapter, CloudImportReceipt)])] = [:]
+  private var sealed = false
+  private var applying = false
+
+  init(_ adapters: [CloudSecretsLogicalAdapter]) throws {
+    guard let first = adapters.first, Set(adapters.map(\.sourceId)).count == adapters.count,
+      adapters.allSatisfy({ $0.domain == first.domain }) else { throw CloudFailure.idReused }
+    self.adapters = Dictionary(uniqueKeysWithValues: adapters.map { ($0.sourceId, $0) })
+    inventoryRows = Array(Set(adapters.flatMap(\.inventoryRows))).sorted()
+    declaredDomains = [first.domain.rawValue]
+  }
+  private func current() throws {
+    try Task.checkCancellation()
+    guard !sealed else { throw CloudFailure.gateClosed }
+  }
+  /// Sorted by name, except that the loose key files come after every other source of their domain. They fill the
+  /// project secret files' gaps and read that owner's paths, which needs the keys the owner receives only when it is
+  /// itself asked; asked first (by name), key files read as "cannot be read" with 0 items although they were saved.
+  private var ordered: [CloudSecretsLogicalAdapter] {
+    func rank(_ adapter: CloudSecretsLogicalAdapter) -> Int { adapter.sourceId == BackendCloudLooseKeyFiles.looseSourceId ? 1 : 0 }
+    return adapters.values.sorted { (rank($0), $0.sourceId) < (rank($1), $1.sourceId) }
+  }
+  func sourceInventory() async throws -> [CloudSourceInventory] {
+    try current()
+    var result: [CloudSourceInventory] = []
+    for adapter in ordered {
+      do { result += try await adapter.sourceInventory() }
+      catch is CancellationError { throw CancellationError() }
+      catch {
+        // Rule (Asad via Decker, 27 Nov): a failed read stays a FAILURE for that source, never an empty row, and the
+        // other sources of the domain go on. Registration reserves the shared domain, not a claim of complete capture;
+        // captureAll names this source's failure and its snapshot still throws.
+        guard let row = adapter.inventoryRows.first else { throw CloudFailure.invalidRequest }
+        result.append(.init(sourceId: adapter.sourceId, inventoryRow: row, domain: adapter.domain.rawValue,
+          items: 0, bytes: 0, complete: false, blockedReasons: ["Saved items from this source cannot be read on this Mac yet."]))
+      }
+      try current()
+    }
+    return result
+  }
+  func snapshot(cut: CloudSnapshotCut) async throws -> CloudDomainSnapshot {
+    try current()
+    var operations: [CloudOperation] = [], files: [CloudLocalBlob] = []
+    var coverage: [CloudCoverage] = [], associations: [CloudFileAssociation] = []
+    for adapter in ordered {
+      let page = try await adapter.snapshot(cut: cut)
+      try current()
+      guard page.cut == cut else { throw CloudFailure.versionChanged }
+      operations += page.operations; files += page.files
+      coverage += page.coverage; associations += page.associations
+    }
+    return .init(cut: cut, operations: operations, files: files, coverage: coverage, associations: associations)
+  }
+  func changes(after: String?) async -> AsyncThrowingStream<CloudOperation, Error> {
+    guard !sealed, after == nil else { return AsyncThrowingStream { $0.finish(throwing: CloudFailure.unavailable) } }
+    let id = UUID(), adapters = ordered
+    return AsyncThrowingStream { continuation in
+      let task = Task {
+        do {
+          try await withThrowingTaskGroup(of: Void.self) { group in
+            for adapter in adapters {
+              group.addTask {
+                for try await operation in await adapter.changes(after: nil) {
+                  try Task.checkCancellation()
+                  continuation.yield(operation)
+                }
+              }
+            }
+            try await group.waitForAll()
+          }
+          continuation.finish()
+        } catch { continuation.finish(throwing: error) }
+      }
+      observations[id] = task
+      continuation.onTermination = { [weak self] _ in Task { await self?.endObservation(id) } }
+    }
+  }
+  private func endObservation(_ id: UUID) async {
+    guard let task = observations[id] else { return }
+    task.cancel()
+    await task.value
+    observations[id] = nil
+  }
+  func seal() async {
+    sealed = true
+    let tasks = Array(observations.values)
+    observations.removeAll()
+    for task in tasks { task.cancel() }
+    for task in tasks { await task.value }
+    receipts.removeAll()
+  }
+  private func split(_ operations: [CloudOperation], files: [CloudLocalBlob]) throws -> [String: [CloudOperation]] {
+    try current()
+    guard files.isEmpty else { throw CloudFailure.invalidRequest }
+    for operation in operations {
+      guard let adapter = adapters[operation.source.sourceId], operation.domain == adapter.domain.rawValue else {
+        throw CloudFailure.unavailable
+      }
+    }
+    return Dictionary(grouping: operations, by: { $0.source.sourceId })
+  }
+  func validateIncoming(_ operations: [CloudOperation], files: [CloudLocalBlob]) async throws -> CloudPreparedImport {
+    let grouped = try split(operations, files: files)
+    for source in grouped.keys.sorted() {
+      guard let adapter = adapters[source], let values = grouped[source] else { throw CloudFailure.unavailable }
+      _ = try await adapter.validateIncoming(values, files: [])
+      try current()
+    }
+    return .init(preparationId: UUID().uuidString.lowercased(), operations: operations, files: [])
+  }
+  func applyPrepared(_ prepared: CloudPreparedImport, origin: CloudImportOrigin) async throws -> CloudImportReceipt {
+    guard !applying, UUID(uuidString: prepared.preparationId) != nil else { throw CloudFailure.invalidRequest }
+    applying = true
+    defer { applying = false }
+    let grouped = try split(prepared.operations, files: prepared.files)
+    var validated: [(CloudSecretsLogicalAdapter, CloudPreparedImport)] = []
+    // Revalidate the entire persisted ciphertext cut, including after process reconstruction,
+    // before any source writes. The actual logical owner retains its original import receipt.
+    for source in grouped.keys.sorted() {
+      guard let adapter = adapters[source], let values = grouped[source] else { throw CloudFailure.unavailable }
+      validated.append((adapter, try await adapter.validateIncoming(values, files: [])))
+      try current()
+    }
+    var children: [(CloudSecretsLogicalAdapter, CloudImportReceipt)] = []
+    var results: [CloudItemResult] = []
+    var records = 0, bytes: Int64 = 0, blocked = 0
+    for (adapter, child) in validated {
+      let receipt = try await adapter.applyPrepared(child, origin: origin)
+      try current()
+      children.append((adapter, receipt)); results += receipt.results
+      records += receipt.counts.records; bytes += receipt.counts.bytes; blocked += receipt.counts.blocked
+    }
+    let receipt = CloudImportReceipt(preparationId: prepared.preparationId, inventoryRow: inventoryRows.joined(separator: ","),
+      results: results, counts: .init(domains: 1, records: records, files: 0, bytes: bytes, blocked: blocked))
+    receipts[prepared.preparationId] = (receipt, children)
+    return receipt
+  }
+  func verify(_ receipt: CloudImportReceipt) async throws -> CloudVerification {
+    try current()
+    guard let (expected, children) = receipts[receipt.preparationId], expected == receipt else { throw CloudFailure.invalidRequest }
+    var reasons: [String] = []
+    for (adapter, child) in children {
+      let answer = try await adapter.verify(child)
+      try current()
+      guard answer.verified, answer.counts == child.counts else { throw CloudFailure.checksumMismatch }
+      reasons += answer.reasons
+    }
+    return .init(verified: true, counts: receipt.counts, reasons: Array(Set(reasons)).sorted())
+  }
+}
+
 /// Joins each saved-password source to the sync core exactly once, and only after this Mac holds the key (the sync
 /// core asks a source for its inventory when it joins, which needs the key).
 actor BackendCloudSecretsRegistrar {
     private let outbox: any CloudOutboxPort
-    private let adapters: [CloudSecretsLogicalAdapter]
+    private var adapters: [CloudSecretsLogicalAdapter]
     private var joined: Set<String> = []
     private var running: Task<[String: any Error], Never>?
+    private var runningToken: UUID?
+    private var closed = false
+    private var routers: [String: BackendCloudSecretsDomainRouter] = [:]
     init(outbox: any CloudOutboxPort, adapters: [CloudSecretsLogicalAdapter]) { self.outbox = outbox; self.adapters = adapters }
+    func admit(_ adapter: CloudSecretsLogicalAdapter) async throws {
+        guard !closed else { throw CloudFailure.unavailable }
+        if let old = adapters.first(where: { $0.sourceId == adapter.sourceId }) {
+            guard old === adapter else { throw CloudFailure.idReused }
+        } else {
+            guard !adapters.contains(where: { $0.domain == adapter.domain }) else { throw CloudFailure.idReused }
+            adapters.append(adapter)
+        }
+        // A concurrent legacy pass may have frozen its loop before this admission.
+        if let running {
+            let token = runningToken
+            _ = await running.value
+            if runningToken == token { self.running = nil; runningToken = nil }
+        }
+        guard !closed else { throw CloudFailure.unavailable }
+        let failures = await registerAvailable()
+        if let error = failures[adapter.sourceId] { throw error }
+        guard joined.contains(adapter.sourceId) else { throw CloudFailure.unavailable }
+    }
     /// Unlock still requires every source to be preserved before remote values may be merged.
     func registerAll() async throws {
         let failures = await registerAvailable()
@@ -470,19 +676,43 @@ actor BackendCloudSecretsRegistrar {
     func registerAvailable() async -> [String: any Error] {
         if let running { return await running.value }
         let task = Task { await self.registerPending() }
-        running = task
-        defer { running = nil }
+        let token = UUID()
+        running = task; runningToken = token
+        defer { if runningToken == token { running = nil; runningToken = nil } }
         return await task.value
     }
     private func registerPending() async -> [String: any Error] {
         var failures: [String: any Error] = [:]
-        for adapter in adapters where !joined.contains(adapter.sourceId) {
+        var attempted: Set<String> = []
+        while !closed, let adapter = adapters.first(where: { !joined.contains($0.sourceId) && !attempted.contains($0.sourceId) }) {
+            let group = adapters.filter { $0.domain == adapter.domain }
+            attempted.formUnion(group.map(\.sourceId))
             do {
-                try await outbox.register(adapter: adapter)
-                joined.insert(adapter.sourceId)
-            } catch { failures[adapter.sourceId] = error }
+                try Task.checkCancellation()
+                if group.count == 1 { try await outbox.register(adapter: adapter) }
+                else {
+                    let router = try BackendCloudSecretsDomainRouter(group)
+                    routers[adapter.domain.rawValue] = router
+                    try await outbox.register(adapter: router)
+                }
+                guard !closed else { throw CloudFailure.unavailable }
+                joined.formUnion(group.map(\.sourceId))
+            } catch {
+                if let router = routers.removeValue(forKey: adapter.domain.rawValue) { await router.seal() }
+                for member in group { failures[member.sourceId] = error }
+            }
         }
         return failures
+    }
+    func seal() async {
+        closed = true
+        let task = running
+        task?.cancel()
+        _ = await task?.value
+        running = nil; runningToken = nil
+        let retained = Array(routers.values)
+        routers.removeAll()
+        for router in retained { await router.seal() }
     }
     func joinedSources() -> Set<String> { joined }
 }
@@ -717,6 +947,8 @@ public enum BackendCloudSecretsWords {
         if let reason, !reason.isEmpty { line += " " + reason + (reason.hasSuffix(".") ? "" : ".") }
         return line + " It is tried again at the next sync."
     }
+    /// One kind that waits for the session host update (it is tried again at every sync).
+    public static func waitsForHostUpdate(_ title: String) -> String { title + ": waits for the session host update." }
     /// Said under the state line when a press on this section did not finish (Cloud did not answer, another sheet
     /// was open). Closing a sheet yourself is not a problem and says nothing.
     public static let stepNotFinished = "That step did not finish. Try it again."
@@ -728,15 +960,30 @@ final class BackendCloudSecretsGraphLink: @unchecked Sendable {
     weak var graph: BackendCloudSecretsGraph?
 }
 
+/// Source-compatible synchronous snapshots for callers outside this actor.
+private final class BackendCloudSecretsSources: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids: [String]
+    private var expectsGitHub = false
+    var githubExpected: Bool { lock.withLock { expectsGitHub } }
+    func arrivalActivated() { lock.withLock { expectsGitHub = true } }
+    init(_ ids: [String]) { self.ids = ids.sorted() }
+    var sourceIds: [String] { lock.withLock { ids } }
+    func include(_ id: String) { lock.withLock { if !ids.contains(id) { ids.append(id); ids.sort() } } }
+}
+
 /// One signed-in identity's saved passwords: lane V's service over the account's own outbox, the `cloud.secrets`
 /// tool and what the Cloud page shows. Built per subject + device, sealed at sign-out or a closed gate, never reused.
 public actor BackendCloudSecretsGraph {
     public enum Action: String, Sendable { case setup, requestDevice, recover, openApproval, startAgain, openWithPasskey, makeSpare, repairSpare }
     public nonisolated let service: CloudSecretsService
     public nonisolated let tools: BackendCloudSecretsTools
-    public nonisolated let sourceIds: [String]
+    private nonisolated let sourceSnapshot: BackendCloudSecretsSources
+    public nonisolated var sourceIds: [String] { sourceSnapshot.sourceIds }
     /// One sentence per source of this version that is not saved from this Mac (`BackendCloudSecretsLeanCoverage`).
-    public nonisolated let notSaved: [String]
+    public nonisolated var notSaved: [String] {
+        BackendCloudSecretsLean.notSaved(registered: Set(sourceIds), githubExpected: sourceSnapshot.githubExpected)
+    }
     /// This Mac's own stores, as lane V's local-store check sees them (`BackendCloudRecoveryLocalStores.standing()`).
     /// Sources join the sync core and are captured only while this says `.ready`.
     private let localStanding: @Sendable () async -> BackendCloudRecoveryLocalStanding
@@ -748,9 +995,21 @@ public actor BackendCloudSecretsGraph {
     private let deviceId: String
     private let mcp: BackendCloudSecretsMCPStore?
     /// 15 Nov: the sealed shelf reads what each source hands the sync core (`exportRecords`), in this order.
-    private let adapters: [CloudSecretsLogicalAdapter]
+    private var adapters: [CloudSecretsLogicalAdapter]
     private let projectFiles: BackendProjectSecretFilesStore?
-    private let deleteOwners: [String: any CloudDeleteOwning]
+    private var deleteOwners: [String: any CloudDeleteOwning]
+    private var stores: [String: any CloudSecretsLogicalStore]
+    private let outbox: any CloudOutboxPort
+    private let retainConflict: @Sendable (CloudOperation) async throws -> Void
+    private let knownStore: (any CloudSecretsKnownStore)?
+    private let admissionFence = CloudArrivalWriteLifetime()
+    private var admittingBrowser = false
+    private var pendingBrowser: (BackendProjectSecretFilesSavedDeleteOwner, CloudSecretsLogicalAdapter)?
+    private var browserObservation: Task<Void, Never>?
+    private var sourceObservers: [UUID: AsyncStream<String>.Continuation] = [:]
+    private var arrivalAccessObject: BackendArrivalB3SecretAccess?
+    private var arrivalAccessLifetime: CloudArrivalWriteLifetime?
+    private var arrivalAccessSubject: CloudSubject?
     /// The page/tool router chooses an owner by source, after its ordinary project-scope check. Bin operations
     /// are for the person's page only; the tools lane must never register them.
     public func deleteOwner(sourceId: String) -> (any CloudDeleteOwning)? { sealed ? nil : deleteOwners[sourceId] }
@@ -855,6 +1114,7 @@ public actor BackendCloudSecretsGraph {
                 log: CloudSecretsLog = .none,
                 pause: @escaping @Sendable (Int64) async -> Void = { try? await Task.sleep(nanoseconds: UInt64(max(0, $0)) * 1_000_000) }) throws {
         let kept = BackendCloudSecretsLean.admitted(stores)
+        guard Set(kept.map(\.sourceId)).count == kept.count else { throw CloudFailure.idReused }
         let adapters = kept.map { store in
             CloudSecretsLogicalAdapter(store: store, content: content, policy: policy, deviceId: deviceId,
                 keepConflicts: { try await outbox.enqueue($0, files: []) }, retainIncomingConflict: retainConflict, known: known)
@@ -865,15 +1125,16 @@ public actor BackendCloudSecretsGraph {
         service = made
         // `cloud.browser` is not part of this version: the lean tool never dispatches it. What this Mac does not
         // save is named in every status answer, in the same sentences the page shows.
-        let unsaved = BackendCloudSecretsLeanCoverage.notSaved(registered: Set(kept.map { $0.sourceId }))
+        let unsaved = BackendCloudSecretsLean.notSaved(registered: Set(kept.map { $0.sourceId }))
         // The tool never says "protected" while a save to Cloud failed (review B-M2): it asks this graph, which it
         // reaches weakly (the graph holds the tool).
         let owner = BackendCloudSecretsGraphLink()
         tools = BackendCloudSecretsTools(secrets: made, policy: policy, browser: { _, _ in throw CloudFailure.unavailable }, notSaved: unsaved,
                                          localStanding: localStanding, saveFailures: { await owner.graph?.failedSaves() ?? [] })
-        notSaved = unsaved
         self.localStanding = localStanding
-        sourceIds = kept.map { $0.sourceId }.sorted()
+        sourceSnapshot = BackendCloudSecretsSources(kept.map { $0.sourceId })
+        self.stores = Dictionary(uniqueKeysWithValues: kept.map { ($0.sourceId, $0) })
+        self.outbox = outbox; self.retainConflict = retainConflict; self.knownStore = known
         registrar = joiner
         self.adapters = adapters
         projectFiles = kept.compactMap { $0 as? BackendProjectSecretFilesStore }.first
@@ -888,6 +1149,153 @@ public actor BackendCloudSecretsGraph {
         self.spareOfferWait = spareOfferWait
         self.log = log
         owner.graph = self
+    }
+
+    /// Only the already-retained account graph can grant raw/revision access.
+    public func arrivalMutationFence() throws -> CloudArrivalWriteLifetime {
+        guard !sealed else { throw CloudFailure.unavailable }
+        return admissionFence
+    }
+    public func arrivalOwners() throws -> (CloudSecretsContent, any CloudSecretsLocalKeyPort, [any CloudSecretsLogicalStore]) {
+        guard !sealed else { throw CloudFailure.unavailable }
+        return (content, local, stores.values.sorted { $0.sourceId < $1.sourceId })
+    }
+    public func arrivalAccess(subject: CloudSubject, deviceId: String,
+        custody: BackendCloudSecretsConflicts, lifetime: CloudArrivalWriteLifetime,
+        check: @escaping @Sendable () async throws -> Void,
+        root: @escaping @Sendable (Int) async throws -> Data) throws -> BackendArrivalB3SecretAccess {
+        guard !sealed, self.deviceId == deviceId else { throw CloudFailure.unavailable }
+        try lifetime.check()
+        if let arrivalAccessObject {
+            guard arrivalAccessLifetime === lifetime, arrivalAccessSubject == subject else { throw CloudFailure.versionChanged }
+            return arrivalAccessObject
+        }
+        let made = BackendArrivalB3SecretAccess(subject: subject, deviceId: deviceId, graph: self,
+            content: content, local: local, custody: custody, lifetime: lifetime, check: check, root: root)
+        arrivalAccessObject = made; arrivalAccessLifetime = lifetime; arrivalAccessSubject = subject
+        return made
+    }
+    private func bindArrivalCoverage() async {
+        await tools.arrivalCoverage { [weak self] in
+            guard let self, !(await self.isSealed()) else { throw CloudFailure.unavailable }
+            return self.notSaved
+        }
+    }
+    private func historicalKeys(source: String, epoch: Int) async throws -> [CloudSecretsStoreKeys] {
+        guard epoch > 1 else { return [] }
+        var result: [CloudSecretsStoreKeys] = []
+        for old in 1..<epoch {
+            // G59 authorizes the same account/class/epoch root, rather than constructing an
+            // alternative key or reading a different account's protected store.
+            var root = try await content.arrivalHistoricalStoreKey(storageClass: .secrets, epoch: old)
+            defer { root.resetBytes(in: 0..<root.count) }
+            guard root.count == 32, !sealed else { throw CloudFailure.secretsLocked }
+            let shared = SymmetricKey(data: CloudSecretsCrypto.derive(root, salt: Data(),
+                info: "TD-CLOUD-SHARED-ID-1\n\(source)\n\(old)"))
+            let local = SymmetricKey(data: CloudSecretsCrypto.derive(root, salt: Data(),
+                info: "TD-CLOUD-DEVICE-HOLD-1\n\(deviceId)\n\(source)\n\(old)"))
+            result.append(.init(epoch: old, sharedKey: shared, local: local))
+        }
+        return result
+    }
+    private func activate(_ store: any CloudSecretsLogicalStore, epoch: Int) async throws {
+        guard !sealed else { throw CloudFailure.unavailable }
+        guard let keyed = store as? any CloudSecretsKeyedStore else { return }
+        let keys = try await content.storeKeys(label: store.sourceId, epoch: epoch)
+        guard !sealed else { throw CloudFailure.unavailable }
+        if let saved = store as? BackendProjectSecretFilesSavedDeleteOwner {
+            if let account = arrivalAccessLifetime, let subject = arrivalAccessSubject {
+                try await saved.arrivalAccount(account, graph: admissionFence, subject: subject.sub)
+            }
+            let needsMigration = try await saved.arrivalNeedsMigration(keys: keys)
+            let historical: [CloudSecretsStoreKeys]
+            if needsMigration { historical = try await historicalKeys(source: store.sourceId, epoch: epoch) }
+            else { historical = [] }
+            guard !sealed else { throw CloudFailure.unavailable }
+            try await saved.arrivalUse(keys: keys, historical: historical)
+        } else { await keyed.use(keys: keys) }
+        guard !sealed else { throw CloudFailure.unavailable }
+    }
+    public func activateArrivalOwners() async throws -> Int {
+        guard !sealed else { throw CloudFailure.unavailable }
+        sourceSnapshot.arrivalActivated()
+        await bindArrivalCoverage()
+        let state = await content.state(storageClass: .secrets)
+        guard !sealed, state.available else { throw CloudFailure.secretsLocked }
+        for store in stores.values { try await activate(store, epoch: state.epoch) }
+        guard !sealed else { throw CloudFailure.unavailable }
+        return state.epoch
+    }
+    public func arrivalChanges() throws -> AsyncStream<String> { try arrivalSubscription().events }
+    public func arrivalSubscription() throws -> (id: UUID, events: AsyncStream<String>) {
+        guard !sealed else { throw CloudFailure.unavailable }
+        let id = UUID()
+        let events = AsyncStream<String> { continuation in sourceObservers[id] = continuation }
+        return (id, events)
+    }
+    public func endArrivalSubscription(_ id: UUID) { sourceObservers.removeValue(forKey: id)?.finish() }
+    public func admitBrowser(_ owner: BackendProjectSecretFilesSavedDeleteOwner,
+        lifetime: CloudArrivalWriteLifetime) async throws {
+        try lifetime.check()
+        guard !sealed, owner.sourceId == BackendCloudBrowserPasswordsDomain.source,
+            owner.domain == .browserPassword else { throw CloudFailure.unavailable }
+        if let old = stores[owner.sourceId] {
+            guard let old = old as? BackendProjectSecretFilesSavedDeleteOwner, old === owner else { throw CloudFailure.idReused }
+            return
+        }
+        guard !admittingBrowser else { throw CloudFailure.unavailable }
+        if let pendingBrowser, pendingBrowser.0 !== owner { throw CloudFailure.idReused }
+        admittingBrowser = true
+        defer { admittingBrowser = false }
+        let adapter: CloudSecretsLogicalAdapter
+        if let pendingBrowser { adapter = pendingBrowser.1 }
+        else {
+            adapter = CloudSecretsLogicalAdapter(store: owner, content: content, policy: policy, deviceId: deviceId,
+                keepConflicts: { [outbox] in try await outbox.enqueue($0, files: []) },
+                retainIncomingConflict: retainConflict, known: knownStore, admissionLifetime: admissionFence)
+            pendingBrowser = (owner, adapter)
+        }
+        do {
+            let state = await content.state(storageClass: .secrets)
+            guard state.available, !sealed else { throw CloudFailure.secretsLocked }
+            try lifetime.check()
+            guard !sealed else { throw CloudFailure.unavailable }
+            try await owner.arrivalConfigure(deviceId: deviceId)
+            try await owner.arrivalBind(lifetime, graph: admissionFence, account: arrivalAccessLifetime ?? lifetime)
+            try await activate(owner, epoch: state.epoch)
+            try await owner.arrivalReady()
+            try lifetime.check()
+            guard !sealed else { throw CloudFailure.unavailable }
+            try await registrar.admit(adapter)
+            try lifetime.check()
+            guard !sealed else { throw CloudFailure.unavailable }
+            try await service.admit(adapter)
+            let commit = {
+                guard !self.sealed else { throw CloudFailure.unavailable }
+                self.stores[owner.sourceId] = owner
+                self.deleteOwners[owner.sourceId] = owner
+                self.adapters.append(adapter)
+                self.sourceSnapshot.include(owner.sourceId)
+                self.pendingBrowser = nil
+            }
+            if let account = arrivalAccessLifetime, account !== lifetime {
+                try account.withMutation { try lifetime.withMutation(commit) }
+            } else { try lifetime.withMutation(commit) }
+            let events = owner.arrivalChanges()
+            guard !sealed else { throw CloudFailure.unavailable }
+            browserObservation = Task { [weak self] in
+                for await _ in events {
+                    guard !Task.isCancelled, let self else { return }
+                    await self.sourceChanged(owner.sourceId)
+                }
+            }
+            await bindArrivalCoverage()
+            for observer in sourceObservers.values { observer.yield(owner.sourceId) }
+            changed()
+        } catch {
+            await owner.use(keys: nil)
+            throw error
+        }
     }
 
     /// One plain sentence per source whose last save to Cloud failed, for the `cloud.secrets` status answer.
@@ -927,8 +1335,40 @@ public actor BackendCloudSecretsGraph {
     }
     /// At start: finish an acknowledgement the service never confirmed, or (key already here) join the sync core
     /// and send what changed since the last run. Never on a timer.
+    public func accountRecoveryKeyStore() throws -> any CloudSecretsLocalKeyPort {
+        guard !sealed else { throw CloudFailure.gateClosed }
+        return local
+    }
+    private var accountRecovery: (@Sendable () async throws -> Void)?
+    private var stopAccountRecovery: (@Sendable () async -> Void)?
+    public func bindAccountRecovery(prepare: @escaping @Sendable () async throws -> Void,
+        stop: @escaping @Sendable () async -> Void) async {
+        guard !sealed else { return }
+        accountRecovery = prepare; stopAccountRecovery = stop
+        // Review 7D S5: going on without the hand-over is right, but the reason is written down (never the key).
+        await service.onAccountRootReady { [log] in
+            do { try await prepare() } catch {
+                log.say("handing the account key to the service did not finish: " + Self.cause(error))
+                throw error
+            }
+        }
+    }
+    private func recoverFromAccount() async {
+        guard !sealed, let accountRecovery else { return }
+        let wasOpen = await service.protection() == .protected
+        do {
+            try await accountRecovery()
+            guard !sealed else { return }
+            if !wasOpen, await service.protection() == .protected {
+                try await service.resumeAfterAccountUnlock()
+            }
+        } catch { log.say("account key recovery did not finish: " + Self.cause(error)) }
+    }
     public func catchUp() async {
         guard !sealed else { return }
+        await recoverFromAccount()
+        guard !sealed else { return }
+        await bindArrivalCoverage()
         switch await service.protection() {
         case .waitingForCloud: await finishWaiting()
         case .protected:
@@ -977,6 +1417,7 @@ public actor BackendCloudSecretsGraph {
                 try await service.setupSilently()
                 log.say("set the Cloud copy up on this Mac (the first device of the account)")
                 note(nil); turnOnFailed = false; cannotOpen = false
+                await recoverFromAccount()
                 // This Mac's existing logins go into the new vault at once.
                 await captureAll()
                 // Review point 4: a second Mac that asked meanwhile is answered now, not after its 10-minute re-ask.
@@ -990,6 +1431,16 @@ public actor BackendCloudSecretsGraph {
             catch {
                 log.say("turning on did not finish: " + Self.cause(error))
                 note(error)
+                if await service.protection() == .protected {
+                    // The key arrived even if one local source could not be captured. Keep
+                    // the released per-source retry and automatic handover working for the rest.
+                    await recoverFromAccount()
+                    await captureAll()
+                    _ = await answerBySelf()
+                    await sayStart()
+                    await offerSpare()
+                    return
+                }
                 guard let again = try? await service.status(), again.state == .ready, await service.protection() == .locked else {
                     // Could not turn on just now: the page offers "Turn on" to try again.
                     turnOnFailed = !(error is BackendCloudRecoveryBlocked)
@@ -1075,12 +1526,19 @@ public actor BackendCloudSecretsGraph {
     }
     /// Joins the sources (once) and sends what changed in each. Only while this Mac holds the confirmed key AND its
     /// own stores open: with a lost or blocked local key nothing joins and nothing is captured.
-    private func captureAll() async {
+    private func captureAll(signingRetry: BackendCloudSigningStore.RetryRequest? = nil) async {
         guard await localStanding() == .ready else { return }
         let failures = await registrar.registerAvailable()
-        for id in sourceIds {
+        var ids = sourceIds
+        if signingRetry != nil, let signing = ids.firstIndex(of: BackendCloudSigningStore.source) {
+            let id = ids.remove(at: signing)
+            ids.insert(id, at: 0)
+        }
+        for id in ids {
             if let error = failures[id] { note(error); failed(id, error) }
-            else { await capture(id) }
+            else if id == BackendCloudSigningStore.source, let signingRetry {
+                await BackendCloudSigningStore.$retryRequest.withValue(signingRetry) { await capture(id) }
+            } else { await capture(id) }
         }
         if failures.isEmpty { note(nil) }
     }
@@ -1096,6 +1554,13 @@ public actor BackendCloudSecretsGraph {
     private func failed(_ id: String, _ error: any Error) {
         // A blocked login store and a lost local key have their own state line; they are not a failed save.
         guard !(error is BackendCloudRecoveryBlocked), !(error is BackendCloudRecoveryKeyLost), !(error is BackendCloudRecoveryNotConverted), !(error is CancellationError) else { return }
+        // An older session host still running (kept on purpose through an app update): this kind waits, it did not fail.
+        if error is BackendCloudProviderLogins.WaitsForHostUpdate {
+            let words = BackendCloudSecretsWords.waitsForHostUpdate(BackendCloudSecretsLeanCoverage.title(id))
+            if saveFailures[id] != words { log.say("saving " + BackendCloudSecretsLeanCoverage.title(id) + " waits for the session host update") }
+            saveFailures[id] = words
+            return
+        }
         let reason = (error as? LocalizedError)?.errorDescription
         let words = BackendCloudSecretsWords.notSavedToCloud(BackendCloudSecretsLeanCoverage.title(id), reason: reason)
         if saveFailures[id] != words {
@@ -1105,9 +1570,30 @@ public actor BackendCloudSecretsGraph {
         saveFailures[id] = words
     }
     /// "Sync now" on the Cloud page: the voice key and a renamed server have no change signal of their own.
+    private var syncingNow = false
+    private var manualSyncPending = false
     public func syncNow() async {
+        await syncSavedItems(manual: true)
+    }
+    public func refreshSavedItems() async {
+        await syncSavedItems(manual: false)
+    }
+    private func syncSavedItems(manual: Bool) async {
+        guard !sealed else { return }
+        if syncingNow {
+            if manual { manualSyncPending = true }
+            return
+        }
+        syncingNow = true
+        defer { syncingNow = false; manualSyncPending = false }
+        await recoverFromAccount()
         guard !sealed, await service.protection() == .protected else { return }
-        await captureAll()
+        let shouldAsk = manual || manualSyncPending
+        manualSyncPending = false
+        await captureAll(signingRetry: shouldAsk ? .init() : nil)
+        if !shouldAsk, manualSyncPending, !sealed {
+            await captureAll(signingRetry: .init())
+        }
         changed()
     }
     /// The person has seen the skipped items.
@@ -1139,6 +1625,8 @@ public actor BackendCloudSecretsGraph {
         // The sync core's socket has just (re)connected: it is about to fetch, at start, on waking and when the
         // network returns. Saved passwords capture at the same moments, never on a timer of their own.
         if event.type == "hello" {
+            await recoverFromAccount()
+            guard !sealed else { return }
             switch await service.protection() {
             case .protected:
                 // A key change made while this Mac was away (or one still due) first, so it captures under the new key.
@@ -1205,6 +1693,7 @@ public actor BackendCloudSecretsGraph {
     /// One of the owners says its saved values changed.
     public func sourceChanged(_ sourceId: String) async {
         guard !sealed, sourceIds.contains(sourceId) else { return }
+        for observer in sourceObservers.values { observer.yield(sourceId) }
         guard await service.protection() == .protected, await localStanding() == .ready else { return }
         let failures = await registrar.registerAvailable()
         if let error = failures[sourceId] { note(error); failed(sourceId, error) }
@@ -1302,6 +1791,9 @@ public actor BackendCloudSecretsGraph {
             notePress(error)
         }
         changed()
+    }
+    public func bindArrivalPolicy(_ action: CloudRecoveryArrivalPolicy?) async {
+        await service.bindArrivalPolicy(action)
     }
     /// The stricter setting's switch on the Cloud page (owner's press only; no tool reaches this).
     public func setAskOnNewDevice(_ value: Bool) async {
@@ -1517,7 +2009,7 @@ public actor BackendCloudSecretsGraph {
         return nil
     }
     /// The one value a saved password holds: the text itself, or the one secret field of its record.
-    static func revealable(sourceId: String) -> Bool { !["mcp-user", "ssh", "receiver"].contains(sourceId) }
+    static func revealable(sourceId: String) -> Bool { !["mcp-user", "ssh", "receiver", "key-files", "provider-logins"].contains(sourceId) }
     static func plainValue(_ raw: NativeRPCValue) -> String? {
         if case .string(let text) = raw { return text.isEmpty ? nil : text }
         guard let fields = raw.fields else { return nil }
@@ -1608,8 +2100,20 @@ public actor BackendCloudSecretsGraph {
     public func seal() async {
         guard !sealed else { return }
         sealed = true
+        accountRecovery = nil
+        await stopAccountRecovery?(); stopAccountRecovery = nil
+        admissionFence.invalidate()
+        arrivalAccessObject = nil; arrivalAccessLifetime = nil; arrivalAccessSubject = nil
+        let browserTask = browserObservation
+        browserTask?.cancel(); browserObservation = nil
+        await browserTask?.value
         askAgain?.cancel(); askAgain = nil
         stopObserving?(); stopObserving = nil
+        for observer in sourceObservers.values { observer.finish() }
+        sourceObservers.removeAll()
+        await service.closeAdmission()
+        await registrar.seal()
+        if let pendingBrowser { await pendingBrowser.1.seal(); await pendingBrowser.0.use(keys: nil) }
         await tools.stop()
         await service.seal()
         await gate?.seal()
@@ -1629,10 +2133,7 @@ extension BackendCloudSecretsServerPort {
         }, remove: { record in
             do {
                 let value = try BackendCloudSecretsRecords.decode(BackendCloudSecretsServerValue.self, record, source: record.sourceId, domain: .server)
-                guard try credentials.read(record.recordId) == value.credential() else { return false }
-                let outcome = try credentials.forget(record.recordId)
-                guard outcome.ok else { throw CloudFailure.unavailable }
-                return try credentials.read(record.recordId) == nil
+                return try credentials.arrivalRemoveCompared(record.recordId, expecting: value.credential())
             } catch { throw CloudFailure.unavailable }
         }, macName: macName, serviceClock: serviceClock, now: now)
     }
@@ -1647,9 +2148,7 @@ public enum BackendCloudSecretsSavedDeleteOwners {
               name: { _ in "Voice key" }, remove: { record in
             do {
                 let value = try BackendCloudSecretsRecords.decode(BackendCloudSecretsVoiceValue.self, record, source: "voice", domain: .app)
-                guard try await owner.cloudSavedKey() == value else { return false }
-                try await owner.forget()
-                return try await owner.cloudSavedKey() == nil
+                return try await owner.arrivalRemoveKey(expecting: value)
             } catch { throw CloudFailure.unavailable }
         }, macName: macName, serviceClock: serviceClock, now: now)
     }

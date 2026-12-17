@@ -19,7 +19,6 @@ final class BackendRemoteServeAccountPortServiceTests: XCTestCase {
     }
     func testEveryAccountIsProbedAndSendsExactFourIdentityFields() async throws {
         let calls = ProbeCalls()
-        // Two different logins (one login twice is one row: testOneLoginKeptTwiceIsOneRowAndAnotherAIsStaysItsOwn).
         let address: @Sendable (String) -> String = { $0 == "system" ? "sherzod.davlatov@gmail.com" : "work@example.com" }
         let service = BackendRemoteServeAccountService(profiles: { [BackendRemoteServeAccountPortFixture.profile("system", system: true), BackendRemoteServeAccountPortFixture.profile()] }, attribution: { _ in nil }, probe: { profile in
             await calls.record(profile.id)
@@ -65,8 +64,7 @@ final class BackendRemoteServeAccountPortServiceTests: XCTestCase {
         let answer = try await feature.handle(frame, BackendRemoteServeAccountPortFixture.context(kind: .guest)).first, ids = await login.signed()
         XCTAssertEqual(answer?.value["code"], .string("unavailable")); XCTAssertEqual(answer?.value["message"], .string("This Mac does not manage its logins from here.")); XCTAssertEqual(ids, [])
     }
-    /// 28 Oct (phone review: app.imatch.ae@gmail.com twice in Switch account): one row per login, as the Mac's lists.
-    func testOneLoginKeptTwiceIsOneRowAndAnotherAIsStaysItsOwn() async throws {
+    func testTheSessionMenuNamesBothCopiesAndTicksTheActualSavedLogin() async throws {
         let fixture = BackendRemoteServeAccountPortFixture.self
         let codex = BackendAccountProfile(id: "system:codex", name: "Default (Codex)", provider: "codex", configDir: "/test/account/codex", system: true, color: "--accent", createdAt: 1)
         let api = BackendAccountProfile(id: "api-key-0123456789abcdef01234567", name: "app@example.com", provider: "claude", configDir: "/test/account/api", system: false, color: "--accent", createdAt: 1)
@@ -79,18 +77,18 @@ final class BackendRemoteServeAccountPortServiceTests: XCTestCase {
             default: return .init(state: .signedIn, account: "app@example.com", plan: "max", detail: "Signed in.")   // this Mac's own Claude and Codex, and the kept copy
             }
         }
-        // No session on it: this Mac's own sign-in stays, the app's copy of the same login folds into it.
         let plain = BackendRemoteServeAccountService(profiles: { profiles }, attribution: { _ in nil }, probe: probe)
         let ids = try await plain.read("none").accounts.compactMap { $0["id"].string }
-        XCTAssertEqual(ids, ["system", "work", "system:codex", "api-key-0123456789abcdef01234567"],
+        XCTAssertEqual(ids, ["system", "kept-app", "work", "system:codex", "api-key-0123456789abcdef01234567"],
                        "the same address under Codex is another AI's login; an API key is its own kind")
-        // A session running on the kept copy: that row stays (ticked) and this Mac's own folds into it.
         let running = BackendRemoteServeAccountService(profiles: { profiles }, attribution: { _ in
             .init(provider: "claude", configDir: "/test/account/kept-app", profileId: "kept-app", profileName: "app@example.com", source: "spawn", email: nil, reason: nil)
         }, probe: probe)
         let state = try await running.read("far-session-1")
         XCTAssertEqual(state.current["id"], .string("kept-app"))
-        XCTAssertEqual(state.accounts.compactMap { $0["id"].string }, ["kept-app", "work", "system:codex", "api-key-0123456789abcdef01234567"])
+        XCTAssertEqual(state.accounts.compactMap { $0["id"].string }, ids)
+        XCTAssertEqual(state.accounts.compactMap { $0["displayName"].string }, ["app · copy 2", "app", "work", "app", "app@example.com"])
+        XCTAssertEqual(state.current["displayName"], .string("app"))
         // Hoot's own list folds the same way (a login kept twice is one row; Hoot's account stays).
         let ready = NativeRPCValue.object([.init("provider", .string("claude")), .init("profileId", .string("kept-2")), .init("accounts", .array([
             .object([.init("id", .string("system")), .init("name", .string("Default")), .init("provider", .string("claude")), .init("signedIn", .bool(true))]),

@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 import XCTest
 import TerminalDeckBackend
@@ -111,6 +112,15 @@ final class CloudStatusLineUITests: XCTestCase {
         XCTAssertNotEqual(model.current().kind, .level)
         let source = try source("NativeCloudStatusLine.swift")
         XCTAssertTrue(source.contains("made.memoryChecked = memoryChecked"))
+    }
+
+    func testAnUnchangedLevelDoesNotPublish() {
+        let model = NativeCloudStatusLineModel(account: NativeCloudAccount())
+        let noChange = expectation(description: "unchanged level published")
+        noChange.isInverted = true
+        withObservationTracking { _ = model.levelAt } onChange: { noChange.fulfill() }
+        model.noted(.signedOut)
+        wait(for: [noChange], timeout: 0.05)
     }
 
     func testTwoWindowsKeepTheReReadsOnUntilBothClose_fix4() {
