@@ -10,9 +10,10 @@ public sealed class SessionDraftTests
   [InlineData("codex", false, "old@example.test", "Work", "Work")]
   [InlineData("codex", true, "work@example.test", "Work", "Work")]
   [InlineData("claude", true, "personal@example.test", "Imza Premium", "Imza Premium")]
-  [InlineData("claude", true, "fallback@example.test", "", "AI account")]
-  [InlineData("claude", true, "fallback@example.test", "   ", "AI account")]
+  [InlineData("claude", true, "fallback@example.test", "", "fallback")]
+  [InlineData("claude", true, "fallback@example.test", "   ", "fallback")]
   [InlineData("claude", true, null, "Work", "Work")]
+  [InlineData("claude", true, null, null, "AI account")]
   public void AccountChipUsesSignInIdentityAndNeverLeaksOntoShells(string provider, bool signedIn, string? email, string? name, string expected) =>
     Assert.Equal(expected, WorkspaceText.AccountIdentity(provider, signedIn, email, name));
 
