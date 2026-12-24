@@ -18,6 +18,8 @@ public sealed class WorkerRequest
   public required string CreationKey { get; init; }
   public byte[]? Bytes { get; init; }
   public TerminalSize? Size { get; init; }
+  // When this size was sent: a request that comes in late is an old size.
+  public long? Order { get; init; }
   public override string ToString() => "<private worker request>";
 }
 public static class WorkerPaths

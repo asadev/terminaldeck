@@ -25,11 +25,12 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
   private TerminalSize replaySize = launch.Size;
   private long rootStartedAt;
   private readonly TerminalModes modes = new();
-  // A new size being drawn (TerminalRedraw): what is printed meanwhile, and the size asked for since.
+  // A new size being drawn (TerminalRedraw): what is printed meanwhile.
   private StringBuilder? held;
   private TerminalRedraw.Watch watch = new();
-  private TerminalSize? wanted;
-  private bool redrawing;
+  // The size the console has; null while a call that gives it another one has not succeeded.
+  private TerminalSize? inConsole = launch.Size;
+  private TerminalSizeDelivery? sizes;
   // The replay holds everything, also what was saved before this worker started.
   private bool whole;
   private string Key => launch.Session.CreationKey;
@@ -44,6 +45,7 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
     File.WriteAllBytes(WorkerPaths.PathFor(root, Key, ".identity.json"), JsonSerializer.SerializeToUtf8Bytes(identity));
     rootStartedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     terminal = (ConPtyProcess)await new ConPtyTerminalFactory().StartAsync(launch.Process, launch.Size, ct);
+    sizes = new(GiveAsync, TerminalSizeDelivery.LogIn(root.DirectoryPath));
     using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, stopping.Token);
     var output = PumpAsync(lifetime.Token);
     var exit = ObserveExitAsync(lifetime.Token);
@@ -76,7 +78,7 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
     catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     finally
     {
-      lifetime.Cancel(); await terminal.DisposeAsync();
+      sizes.End(); lifetime.Cancel(); await terminal.DisposeAsync();
       try { await Task.WhenAll(output, exit); } catch (OperationCanceledException) { }
       await Task.WhenAll(clients.Values);
     }
@@ -103,39 +105,36 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
       }
     }
   }
-  // Gives a Claude Code session its new size and leaves one clean screen (TerminalRedraw says why and how). Returns at
-  // once: typing goes on, and the finished screen reaches everybody as a reset. The last size asked for wins.
-  private void Redraw(TerminalSize size, CancellationToken ct)
+  // Gives the program its new size (TerminalSizeDelivery). A size counts as given only when the console has taken it.
+  private async ValueTask GiveAsync(TerminalSize size, CancellationToken ct)
   {
-    lock (gate) { wanted = size; if (redrawing) return; redrawing = true; }
-    _ = Task.Run(async () =>
+    if (size == inConsole) return;
+    if (!TerminalRedraw.Applies(launch.Session.Definition.Provider)) { await ConsoleAsync(size, ct); lock (gate) Sized(size); return; }
+    // A Claude Code session is left with one clean screen (TerminalRedraw says why and how), which reaches everybody as a reset.
+    try { await RedrawAsync(size, ct); }
+    // Whatever else goes wrong with the clean screen, the program gets its size, as before. A size the console did not take is given again.
+    catch (Exception ex) when (ex is not (OutOfMemoryException or IOException or OperationCanceledException or InvalidOperationException))
     {
-      while (true)
-      {
-        TerminalSize next;
-        lock (gate) { if (wanted is not { } asked || asked == replaySize) { wanted = null; redrawing = false; return; } next = asked; wanted = null; }
-        try { await RedrawAsync(next, ct); }
-        // The program ended meanwhile, or its console did: what it printed is kept, and there is nothing to size.
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or ObjectDisposedException) { }
-        // Whatever else went wrong with the clean screen, the program gets its size, as before.
-        catch (Exception ex) when (ex is not OutOfMemoryException) { await PlainSizeAsync(next, ex, ct); }
-      }
-    }, CancellationToken.None);
-  }
-  private async Task PlainSizeAsync(TerminalSize size, Exception reason, CancellationToken ct)
-  {
-    try
-    {
-      lock (gate) { replaySize = size; Publish("geometry"); }
-      await terminal!.ResizeAsync(size, ct);
-      Directory.CreateDirectory(Path.Combine(root.DirectoryPath, "logs"));
-      File.AppendAllText(Path.Combine(root.DirectoryPath, "logs", "terminal-redraw.log"), $"{DateTimeOffset.UtcNow:O} {size.Columns}x{size.Rows} {reason.GetType().Name} {reason.StackTrace?.Split('\n')[0].Trim()}\n");
+      size = sizes!.Newest();
+      TerminalSizeDelivery.LogIn(root.DirectoryPath)($"{size.Columns}x{size.Rows} {ex.GetType().Name} {ex.StackTrace?.Split('\n')[0].Trim()}");
+      await PlainSizeAsync(size, ct);
     }
-    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException or InvalidOperationException or ObjectDisposedException) { }
+  }
+  private async Task ConsoleAsync(TerminalSize size, CancellationToken ct)
+  {
+    inConsole = null; await terminal!.StretchAsync(size, ct); inConsole = size;
+  }
+  private void Sized(TerminalSize size) { if (replaySize != size) { replaySize = size; Publish("geometry"); } }
+  // What the console host paints for the new size waits for the call, so viewers hear of the size before it.
+  private async Task PlainSizeAsync(TerminalSize size, CancellationToken ct)
+  {
+    lock (gate) { if (held is not null) Release(); held = new(); }
+    try { await ConsoleAsync(size, ct); }
+    finally { lock (gate) { if (inConsole == size) Sized(size); if (held is not null) Release(); } }
   }
   private async Task RedrawAsync(TerminalSize size, CancellationToken ct)
   {
-    var pieces = new List<TerminalRedraw.Piece>(); var taken = 0; var resized = false; bool alone;
+    var pieces = new List<TerminalRedraw.Piece>(); var taken = 0; bool alone;
     lock (gate)
     {
       if (!whole && launch.Session.ReplayPrefix.Length > 0) pieces.Add(new(launch.Session.ReplayPrefix, launch.Session.ReplaySize ?? launch.Size));
@@ -146,7 +145,7 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
     {
       lock (gate) watch = new();
       var until = Environment.TickCount64 + cap;
-      await terminal!.StretchAsync(given, ct);
+      await ConsoleAsync(given, ct);
       while (true)
       {
         await Task.Delay(10, ct); var now = Environment.TickCount64;
@@ -164,21 +163,19 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
       var before = alone ? null : TerminalRedraw.Before.Read(pieces);
       if (before is null || TerminalRedraw.TallRows(size) is not { } tall)
       {
-        // Viewers hear of the size first, so they have it when the console host paints.
-        lock (gate) { if (held is not null) Release(); replaySize = size; Publish("geometry"); }
-        await terminal!.ResizeAsync(size, ct); return;
+        await PlainSizeAsync(size, ct); return;
       }
       var high = await DrawAsync(new(size.Columns, tall), TerminalRedraw.TallCap);
       while (true)
       {
         var width = size.Columns;
-        lock (gate) { if (wanted is not { } newer) break; size = newer; wanted = null; }
+        var newer = sizes!.Newest(); if (newer == size) break;
+        size = newer;
         if (TerminalRedraw.TallRows(size) is not { } again) { high = ("", false, ""); break; }
         // Only the height is another one: the tall screen is right, and would not be drawn again.
         if (size.Columns == width) { if (size.Rows < tall) continue; high = ("", false, ""); break; }
         high = await DrawAsync(new(size.Columns, tall = again), TerminalRedraw.TallCap);
       }
-      resized = true;
       var real = await DrawAsync(size, TerminalRedraw.RealCap);
       var screen = TerminalRedraw.Compose(before, size, tall, high.Text, high.Drew, real.Text, real.State, out var rest);
       lock (gate)
@@ -188,7 +185,7 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
         replaySize = size; Publish("reset", redrawn: true);
       }
     }
-    finally { lock (gate) if (held is not null) { Release(); if (resized) { replaySize = size; Publish("geometry"); } } }
+    finally { lock (gate) if (held is not null) { Release(); if (inConsole == size) Sized(size); } }
   }
   // What was held goes out as it was printed.
   private void Release()
@@ -200,6 +197,7 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
   {
     var code = await terminal!.WaitForExitAsync(ct);
     await terminal.WaitForTreeExitAsync(ct);
+    sizes!.End();
     await terminal.FinishAsync(ct);
     // The last words of a program that ended while its new size was being drawn come before the news of its end.
     lock (gate) { if (held is not null) Release(); exitCode = code; Publish("status"); }
@@ -230,13 +228,8 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
             await terminal!.WriteAsync(request.Bytes, ct); await KeeperWire.WriteAsync(pipe, new WorkerMessage(Success: true), true, ct); break;
           case "resize":
             var size = request.Size ?? throw new ArgumentException();
-            if (TerminalRedraw.Applies(launch.Session.Definition.Provider))
-            {
-              size.Validate(); Redraw(size, ct);
-              await KeeperWire.WriteAsync(pipe, new WorkerMessage(Success: true), true, ct); break;
-            }
-            await terminal!.ResizeAsync(size, ct);
-            lock (gate) { if (replaySize != size) { replaySize = size; Publish("geometry"); } }
+            // Typing goes on meanwhile. The size is given from here on, however often the console refuses it.
+            sizes!.Ask(size, request.Order);
             await KeeperWire.WriteAsync(pipe, new WorkerMessage(Success: true), true, ct); break;
           case "quit":
             await terminal!.QuitAsync(ct); await KeeperWire.WriteAsync(pipe, new WorkerMessage(Success: true), true, ct); stopping.Cancel(); break;

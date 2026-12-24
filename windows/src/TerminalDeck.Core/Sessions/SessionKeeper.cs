@@ -514,8 +514,7 @@ public sealed class SessionKeeper
       // exit or while held. That visual update is not a broken connection.
       if (row.State != SessionState.Running || row.LeaseIdentity is null) return;
       await processes.ResizeAsync(row.LeaseIdentity, size, cancellationToken);
-      // A Claude Code session says itself when its screen has the new size (its saved text has the old one until then).
-      if (row.ReplaySize != size && !TerminalRedraw.Applies(row.Definition.Provider)) Commit(row with { ReplaySize = size }, "geometry", durableNow: false);
+      // The session's worker says when its console has the new size (RecordWorkerSizeAsync); until then it has the old one.
     }
     finally { gate.Release(); }
   }
