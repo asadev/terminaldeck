@@ -126,7 +126,7 @@ public sealed class DurableSessionProcessKeeper(AppDataRoot root, string keeperE
       await KeeperWire.WriteAsync(pipe, new WorkerRequest { Secret = secret, CreationKey = session.CreationKey, Operation = "watch" }, cancellationToken: handshake.Token);
       var initial = (await KeeperWire.ReadAsync<WorkerMessage>(pipe, true, handshake.Token)).Snapshot ?? throw new IOException("The worker snapshot is missing.");
       if (initial.CreationKey != session.CreationKey || initial.SessionId != session.Definition.Id) throw new IOException("The worker identity changed.");
-      await keeper.RestoreWorkerReplayAsync(initial.SessionId, initial.CreationKey, initial.Replay, initial.ActiveProcesses == 0, initial.ExitCode, ct, initial.ReplaySize);
+      await keeper.RestoreWorkerReplayAsync(initial.SessionId, initial.CreationKey, initial.Replay, initial.ActiveProcesses == 0, initial.ExitCode, ct, initial.ReplaySize, initial.Whole);
       ready.TrySetResult(); var sequence = initial.Sequence;
       await foreach (var change in Events(pipe, ct))
       {
@@ -140,7 +140,7 @@ public sealed class DurableSessionProcessKeeper(AppDataRoot root, string keeperE
           var status = await SnapshotAsync(session.CreationKey, ct);
           // A status snapshot can include output still queued on this pipe. Ignore
           // that output through its boundary so reconnect never duplicates it.
-          await keeper.RestoreWorkerReplayAsync(status.SessionId, status.CreationKey, status.Replay, status.ActiveProcesses == 0, status.ExitCode, ct, status.ReplaySize);
+          await keeper.RestoreWorkerReplayAsync(status.SessionId, status.CreationKey, status.Replay, status.ActiveProcesses == 0, status.ExitCode, ct, status.ReplaySize, status.Whole, change.Redrawn);
           sequence = status.Sequence;
         }
       }

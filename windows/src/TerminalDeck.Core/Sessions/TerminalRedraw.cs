@@ -1,0 +1,270 @@
+using System.Globalization;
+using System.Text;
+using TerminalDeck.Core.Platform;
+
+namespace TerminalDeck.Core.Sessions;
+
+// A session must stay clean when a panel opens or closes, or the window changes its size (24 Dec).
+//
+// Proven with recordings of a real Claude Code behind Windows' own console host (build 19045):
+// - Claude Code breaks every line itself, for the width it had, and draws only the rows of the screen again after a
+//   new size. The console host first paints its old screen, cut again for the new size, and then what Claude drew.
+//   The rows above keep their old breaks, and what was pushed up stays as a second copy, once for every size.
+// - It draws as much of the conversation as the screen has rows, also through the console host: 1,000 rows took it
+//   40 to 130 ms.
+// So a new size is given in two steps: the new width on a very tall screen, then the real size. What Claude drew
+// replaces the same stretch of the old text; only what is older stays as it was. The Mac does the same.
+// - In its full-screen mode Claude Code keeps the conversation to itself: its box is on the last row of any screen, and
+//   nothing goes into the terminal's history. The console host does not pass on that mode's own mark (?1049h), so it is
+//   known by its drawing. Then the terminal holds the one screen, and history is only what was there before it.
+public static class TerminalRedraw
+{
+  public const int MostRows = 1_000, MostCells = 250_000;
+  // Longest wait for each of the two drawings (ms); together about a second.
+  public const int TallCap = 900, RealCap = 400;
+
+  // The one program known to draw its conversation again. Every other one gets its settled size and nothing else.
+  public static bool Applies(string provider) => provider == "claude";
+  // The tall screen for this size, or null when it would show no more than the real one.
+  public static int? TallRows(TerminalSize size) => Math.Min(MostRows, MostCells / size.Columns) is var tall && tall > size.Rows ? tall : null;
+
+  // Watches the output after a new size for the program's own drawing. The console host's repaint comes first, the
+  // program's a moment later, each beginning at the top left corner; a newer console host sends the program's alone,
+  // with the marks around it. Time is any millisecond clock.
+  public sealed class Watch
+  {
+    private const string Home = "\u001b[H", Drawn = "\u001b[?2026l";
+    private string tail = "";
+    private int homes; private bool marked; private long latest, second;
+    public void Feed(string text, long now)
+    {
+      latest = now; var seen = tail + text;
+      for (var i = seen.IndexOf('\u001b'); i >= 0; i = i + 1 < seen.Length ? seen.IndexOf('\u001b', i + 1) : -1)
+      {
+        var here = seen.AsSpan(i);
+        if (here.StartsWith(Home, StringComparison.Ordinal) || here.StartsWith("\u001b[1;1H", StringComparison.Ordinal)) { if (++homes == 2) second = now; }
+        else if (homes > 0 && here.StartsWith(Drawn, StringComparison.Ordinal)) marked = true;
+      }
+      var cut = seen.LastIndexOf('\u001b');
+      tail = cut >= 0 && seen.Length - cut < Drawn.Length && TerminalSheet.Sequence(seen, cut) < 0 ? seen[cut..] : "";
+    }
+    // The program drew, and its drawing is all here (it can go on printing, a timer for one).
+    public bool Done(long now) => marked || homes >= 2 && (now - latest >= 30 || now - second >= 120);
+    public bool Drew => marked || homes >= 2;
+  }
+
+  public sealed record Piece(string Text, TerminalSize Size);
+
+  // The session's text before the new size, as the rows it left. Null when there is nothing to keep clean: the
+  // program drew nothing yet.
+  public sealed class Before
+  {
+    internal readonly List<TerminalSheet.Row> Rows = [];
+    // How many of them had left the screen.
+    internal int Past;
+    public static Before? Read(IEnumerable<Piece> pieces)
+    {
+      var before = new Before(); var blank = true;
+      foreach (var piece in pieces)
+      {
+        var sheet = new TerminalSheet(piece.Size); sheet.Feed(piece.Text);
+        var rows = sheet.Filled; before.Past = before.Rows.Count + Math.Min(rows.Count, sheet.Past);
+        before.Rows.AddRange(rows); blank = sheet.Blank;
+      }
+      return blank ? null : before;
+    }
+  }
+
+  // The finished screen: older rows, the program's drawing, and the state its next output counts on. Null when the
+  // program did not draw for the real size. `state`: what it switched on (TerminalModes). `rest`: a sequence cut off at
+  // the end, to go in front of what follows.
+  public static string? Compose(Before before, TerminalSize size, int tall, string onTall, bool drewTall, string onReal, string state, out string rest, int mostBytes = SessionKeeper.MaximumReplayBytes)
+  {
+    rest = "";
+    var home = onReal.IndexOf("\u001b[H", StringComparison.Ordinal);
+    var clear = onReal.IndexOf("\u001b[2J", StringComparison.Ordinal);
+    if (home < 0 || clear >= 0 && clear < home) home = clear;
+    if (home < 0) return null;
+    // What came before the drawing for the real size was still for the tall screen.
+    var above = new TerminalSheet(new(size.Columns, tall)); above.Feed(onTall + onReal[..home]);
+    var screen = new TerminalSheet(size) { Pen = above.Pen };
+    rest = onReal[(home + screen.Feed(onReal[home..]))..];
+    var real = screen.Screen; IReadOnlyList<TerminalSheet.Row> drawn = drewTall ? above.Filled : [];
+    var upper = drawn.Take(Top(drawn, real)).ToList();
+    var own = OwnScreen(before.Rows, drawn, upper, tall); if (own) upper.Clear();
+    var keep = own ? before.Past : Older(before.Rows, [.. upper, .. real]);
+
+    var paint = Lines(real, 0, real.Count, size.Columns);
+    var history = Lines(before.Rows, 0, keep, size.Columns); history.AddRange(Lines(upper, 0, upper.Count, size.Columns));
+    // The oldest lines go first when it is too much, with room left for what is printed next.
+    var room = mostBytes - mostBytes / 8 - paint.Sum(Bytes) - Encoding.UTF8.GetByteCount(state) - size.Rows; var from = history.Count;
+    while (from > 0 && room >= Bytes(history[from - 1])) room -= Bytes(history[--from]);
+    var text = new StringBuilder("\u001b[m");
+    for (var i = from; i < history.Count; i++) text.Append(history[i]).Append("\r\n");
+    // All of the history goes up, so the screen begins at its own first row.
+    text.Append('\n', size.Rows - 1).Append("\u001b[H").AppendJoin("\r\n", paint).Append(state);
+    var (column, row, full) = screen.Cursor;
+    if (full)
+    {
+      // The console host counts on the last column being just written: write it again.
+      var cells = real[row].Cells; if (cells[column].Text == "") column--;
+      text.Append(CultureInfo.InvariantCulture, $"\u001b[{row + 1};{column + 1}H").Append(cells[column].Style.Sgr).Append(cells[column].Text ?? " ");
+    }
+    else text.Append(CultureInfo.InvariantCulture, $"\u001b[{row + 1};{column + 1}H");
+    return text.Append(screen.Pen.Sgr).ToString();
+  }
+  private static int Bytes(string line) => Encoding.UTF8.GetByteCount(line) + 2;
+  private static List<string> Lines(IReadOnlyList<TerminalSheet.Row> rows, int from, int to, int width)
+  {
+    var lines = new List<string>();
+    for (var i = from; i < to;)
+    {
+      var count = 1; while (i + count < to && rows[i + count].Continues && rows[i + count].Cells.Length == rows[i].Cells.Length) count++;
+      lines.Add(TerminalSheet.Write(rows, i, count, width)); i += count;
+    }
+    return lines;
+  }
+
+  // The program has a full screen of its own (above). It drew down to the last row with nothing for a long stretch, or
+  // what it drew above the real screen was never printed here.
+  private static bool OwnScreen(IReadOnlyList<TerminalSheet.Row> oldRows, IReadOnlyList<TerminalSheet.Row> drawn, List<TerminalSheet.Row> upper, int tall)
+  {
+    if (drawn.Count < tall) return false;
+    var empty = 0; foreach (var row in drawn) { empty = row.Text.Length == 0 ? empty + 1 : 0; if (empty >= 10) return true; }
+    var old = new Letters(oldRows); var rows = new Letters(upper); int asked = 0, found = 0;
+    for (var row = 0; row < upper.Count; row += Math.Max(1, upper.Count / 40))
+    {
+      var length = rows.End(row) - rows.Starts[row]; if (length < 12) continue;
+      asked++; if (old.Holds(rows.All, rows.Starts[row], length)) found++;
+    }
+    // A table's cells are cut elsewhere at another width, so not every row is found.
+    return asked > 0 && found * 4 < asked;
+  }
+
+  // How many rows of the tall drawing are above the real screen: where the two drawings are the same text.
+  private static int Top(IReadOnlyList<TerminalSheet.Row> drawn, IReadOnlyList<TerminalSheet.Row> real)
+  {
+    var above = drawn.Select(r => r.Text).ToArray(); var here = real.Select(r => r.Text).ToArray();
+    var end = Math.Max(0, above.Length - Array.FindLastIndex(here, t => t.Length > 0) - 1); var best = (Matches: 0, At: end);
+    for (var at = Math.Max(0, above.Length - here.Length - 4); at <= above.Length; at++)
+    {
+      var matches = 0;
+      for (var i = 0; i < here.Length && at + i < above.Length; i++) if (here[i].Length > 0 && here[i] == above[at + i]) matches++;
+      if (matches > best.Matches) best = (matches, at);
+    }
+    return best.At;
+  }
+
+  // Rows as the letters they show, spaces and box drawing left out, so the same text reads the same at every width.
+  private sealed class Letters
+  {
+    public readonly List<int> All = []; public readonly int[] Starts;
+    public Letters(IReadOnlyList<TerminalSheet.Row> rows)
+    {
+      Starts = new int[rows.Count];
+      for (var r = 0; r < rows.Count; r++)
+      {
+        Starts[r] = All.Count;
+        foreach (var cell in rows[r].Cells)
+          if (cell.Text is { Length: > 0 } text && (char.IsHighSurrogate(text[0]) && text.Length > 1 ? char.ConvertToUtf32(text, 0) : text[0]) is var code && code > ' ' && code != 0xa0 && code is < 0x2500 or > 0x259f) All.Add(code);
+      }
+    }
+    public int End(int row) => row + 1 < Starts.Length ? Starts[row + 1] : All.Count;
+    public bool Empty(int row) => End(row) == Starts[row];
+    public bool Holds(List<int> other, int from, int count) { for (var at = 0; at + count <= All.Count; at++) if (Same(at, other, from, count)) return true; return false; }
+    public bool Same(int at, List<int> other, int from, int count)
+    {
+      if (at < 0 || at + count > All.Count) return false;
+      for (var i = 0; i < count; i++) if (All[at + i] != other[from + i]) return false;
+      return true;
+    }
+  }
+
+  // How many of the old rows are older than everything in the fresh drawing (they stay above it). Both end with the
+  // same text, so the drawing's length says where to look, and its first words where exactly. As on the Mac.
+  private static int Older(IReadOnlyList<TerminalSheet.Row> oldRows, IReadOnlyList<TerminalSheet.Row> freshRows)
+  {
+    var old = new Letters(oldRows); var fresh = new Letters(freshRows); var total = fresh.All.Count;
+    if (total == 0) return oldRows.Count;
+    var cut = Math.Max(0, old.All.Count - total);
+    // Its first rows, one by one, until one's words are found (a table's cells read in another order at another width).
+    for (var row = 0; row < Math.Min(40, freshRows.Count); row++)
+    {
+      if (fresh.Empty(row)) continue;
+      var before = fresh.Starts[row]; var key = Math.Min(48, total - before);
+      if (key < 16 && row > 0) break;
+      var wanted = total - before; var found = -1;
+      // A little new text can have come in between; a stretch that is on the old screen twice is longer.
+      var latest = Math.Min(old.All.Count - Math.Min(wanted - wanted / 10, old.All.Count), old.All.Count - key);
+      for (var at = latest; at >= Math.Max(0, old.All.Count - wanted * 3 - 20_000); at--)
+      {
+        if (!old.Same(at, fresh.All, before, key)) continue;
+        if (found >= 0 && Math.Abs(old.All.Count - found - wanted) <= Math.Abs(old.All.Count - at - wanted)) break;
+        found = at;
+      }
+      if (found < 0) continue;
+      cut = Math.Max(0, found - before);
+      // Rows above the match can read differently at another width (Claude Code's header shortens the folder's path):
+      // the drawing begins where its own first row stands on the old screen.
+      var top = 0; while (top < row && fresh.Empty(top)) top++;
+      if (top < row && fresh.End(top) - fresh.Starts[top] is >= 12 and var length)
+        for (var same = oldRows.Count - 1; same >= 0; same--)
+          if (old.Starts[same] < found && old.Starts[same] + before + 400 >= found && old.End(same) - old.Starts[same] == length && old.Same(old.Starts[same], fresh.All, fresh.Starts[top], length)) { cut = old.Starts[same]; break; }
+      break;
+    }
+    if (cut <= 0) return 0;
+    // A row the cut goes through stays: a few words twice rather than any lost.
+    var keep = 0; while (keep < oldRows.Count && (old.Starts[keep] < cut || old.Empty(keep))) keep++;
+    // Rows without letters just above it (a table's edge, a blank row) stay too, but for those the drawing begins with.
+    var edges = 0; while (edges < freshRows.Count && fresh.Empty(edges)) edges++;
+    while (edges > 0 && keep > 0 && old.Empty(keep - 1)) { keep--; edges--; }
+    return keep;
+  }
+}
+
+// What a program switched on in its terminal (pasting, focus, mouse, keys, title), so that a finished screen can switch
+// it on again. Fed with everything it prints from the start.
+public sealed class TerminalModes
+{
+  private readonly SortedDictionary<int, bool> on = [];
+  private readonly List<string> keys = [];
+  private string title = "", cursor = "", others = "", tail = "";
+  public bool WholeScreen { get; private set; }
+  public void Scan(string text)
+  {
+    text = tail + text; tail = "";
+    for (var i = text.IndexOf('\u001b'); i >= 0;)
+    {
+      var end = TerminalSheet.Sequence(text, i);
+      if (end < 0) { if (text.Length - i <= 4096) tail = text[i..]; return; }
+      Read(text[i..end]); i = end < text.Length ? text.IndexOf('\u001b', end) : -1;
+    }
+  }
+  private void Read(string sequence)
+  {
+    if (sequence == "\u001bc") { on.Clear(); keys.Clear(); cursor = others = ""; WholeScreen = false; return; }
+    if (sequence.StartsWith("\u001b]0;", StringComparison.Ordinal) || sequence.StartsWith("\u001b]2;", StringComparison.Ordinal)) { title = sequence; return; }
+    if (sequence.Length < 4 || sequence[1] != '[') return;
+    var body = sequence[2..^1];
+    switch (sequence[^1])
+    {
+      case 'h' or 'l' when body[0] == '?':
+        foreach (var part in body[1..].Split(';'))
+          if (int.TryParse(part, out var mode))
+          {
+            if (mode is 47 or 1047 or 1049) WholeScreen = sequence[^1] == 'h';
+            // Not a mode to go back to: a frame's own marks, and the console host's own way of sending keys.
+            else if (mode is not (2026 or 9001 or 1048)) on[mode] = sequence[^1] == 'h';
+          }
+        break;
+      case 'u' when body[0] == '>': keys.Add(sequence); if (keys.Count > 32) keys.RemoveAt(0); break;
+      case 'u' when body[0] == '=': if (keys.Count > 0) keys.RemoveAt(keys.Count - 1); keys.Add("\u001b[>" + body[1..].Split(';')[0] + "u"); break;
+      case 'u' when body[0] == '<':
+        var gone = int.TryParse(body.AsSpan(1), out var count) ? count : 1;
+        keys.RemoveRange(Math.Max(0, keys.Count - gone), Math.Min(keys.Count, Math.Max(0, gone))); break;
+      case 'm' when body[0] == '>': others = sequence; break;
+      case 'q' when body[^1] == ' ': cursor = sequence; break;
+    }
+  }
+  public string Bytes => title + string.Concat(on.Select(m => "\u001b[?" + m.Key.ToString(CultureInfo.InvariantCulture) + (m.Value ? "h" : "l"))) + others + string.Concat(keys) + cursor;
+}

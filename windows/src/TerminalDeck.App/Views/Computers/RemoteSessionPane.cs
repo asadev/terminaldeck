@@ -60,7 +60,7 @@ public sealed class RemoteSessionPane : Grid, IAsyncDisposable
           using var doc = JsonDocument.Parse(e.WebMessageAsJson); var m = doc.RootElement;
           switch (m.GetProperty("type").GetString())
           {
-            case "ready": ready = true; Post(new { type = "theme", theme = ActualTheme == ElementTheme.Dark ? "dark" : "light" }); await service.AttachAsync(computer, session, cols, rows, stop.Token); break;
+            case "ready": ready = true; Post(new { type = "sizing", mode = "answer" }); Post(new { type = "theme", theme = ActualTheme == ElementTheme.Dark ? "dark" : "light" }); await service.AttachAsync(computer, session, cols, rows, stop.Token); break;
             case "input":
               if (!service.RemoteAllowed || !service.List().Any(c => c.Id == computer && c.State == "Online")) { status.Text = "Reconnecting to that computer…"; break; }
               var text = m.GetProperty("data").GetString() ?? "";

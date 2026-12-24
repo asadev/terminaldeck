@@ -69,7 +69,7 @@ public sealed class WindowsKeeperRuntime
       {
         var snapshot = await processes.SnapshotAsync(row.CreationKey, ct);
         if (snapshot.SessionId == row.Definition.Id && snapshot.ActiveProcesses == 0)
-          await Sessions.RestoreWorkerReplayAsync(row.Definition.Id, row.LeaseIdentity!, snapshot.Replay, true, snapshot.ExitCode, ct, snapshot.ReplaySize);
+          await Sessions.RestoreWorkerReplayAsync(row.Definition.Id, row.LeaseIdentity!, snapshot.Replay, true, snapshot.ExitCode, ct, snapshot.ReplaySize, snapshot.Whole);
       }
       catch (Exception ex) when (ex is IOException or TimeoutException) { }
     }
@@ -116,7 +116,7 @@ public sealed class WindowsKeeperRuntime
         catch (ArgumentException) { continue; }
         var snapshot = await processes.SnapshotAsync(row.CreationKey, shutdown);
         if (snapshot.ActiveProcesses != 0 || snapshot.SessionId != row.Definition.Id) return false;
-        await Sessions.RestoreWorkerReplayAsync(row.Definition.Id, row.CreationKey, snapshot.Replay, true, snapshot.ExitCode, shutdown, snapshot.ReplaySize);
+        await Sessions.RestoreWorkerReplayAsync(row.Definition.Id, row.CreationKey, snapshot.Replay, true, snapshot.ExitCode, shutdown, snapshot.ReplaySize, snapshot.Whole);
         await processes.QuitAsync(row.CreationKey, shutdown);
       }
       return true;

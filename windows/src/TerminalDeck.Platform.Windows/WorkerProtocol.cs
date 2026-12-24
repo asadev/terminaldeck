@@ -9,7 +9,7 @@ public sealed record WorkerLaunch(SessionRecord Session, ProcessLaunch Process, 
 public sealed record WorkerIdentity(int Pid, long StartedUtcTicks, string CreationKey, string SessionId);
 // RootProcessId/RootStartedAt (Unix ms, taken just before it started) name the terminal's own program.
 public sealed record WorkerSnapshot(string CreationKey, string SessionId, ulong Sequence, string Replay, int ActiveProcesses, bool RootExited, int? ExitCode, TerminalSize? ReplaySize = null,
-  int? RootProcessId = null, long? RootStartedAt = null);
+  int? RootProcessId = null, long? RootStartedAt = null, bool Whole = false);
 public sealed record WorkerMessage(WorkerSnapshot? Snapshot = null, SessionEvent? Event = null, bool? Success = null);
 public sealed class WorkerRequest
 {

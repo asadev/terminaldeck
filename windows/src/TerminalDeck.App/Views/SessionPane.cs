@@ -101,6 +101,7 @@ public sealed partial class SessionPane : Grid
                 case "contextMenu": ShowTerminalMenu(); break;
                 case "ready":
                   PostTerminalTheme();
+                  PostSizing();
                   ApplyCopyOnSelect();
                   // Focused while the page was still loading (a new tab): put the cursor in it now.
                   if (terminal is { FocusState: not FocusState.Unfocused }) Post(new { type = "focus" });
@@ -184,6 +185,11 @@ public sealed partial class SessionPane : Grid
       foreground = $"#{foreground.Color.R:X2}{foreground.Color.G:X2}{foreground.Color.B:X2}" });
   }
   private void Post(object message) => terminal?.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(message));
+  // A running Claude Code session answers a new size with a whole clean screen; the old picture stands until then.
+  private void PostSizing()
+  {
+    Post(new { type = "sizing", mode = draft.IsLive && !ended && !IsEnded && TerminalDeck.Core.Sessions.TerminalRedraw.Applies(draft.Provider) ? "screen" : "now" });
+  }
   private async Task FollowAsync()
   {
     while (!stop.IsCancellationRequested)
@@ -199,7 +205,10 @@ public sealed partial class SessionPane : Grid
         await foreach (var change in attachment.Events(stop.Token))
         {
           if (change.Kind == "data") Post(new { type = "data", data = change.Text });
-          if (change.Kind == "reset") { replayReady = false; Post(new { type = "replay", data = change.Text ?? "", cols = change.ReplaySize?.Columns, rows = change.ReplaySize?.Rows }); }
+          // The finished screen of a new size: the session has that size already.
+          if (change.Kind == "reset" && change.Redrawn) Post(new { type = "replay", redrawn = true, data = change.Text ?? "", cols = change.ReplaySize?.Columns, rows = change.ReplaySize?.Rows });
+          else if (change.Kind == "reset") { replayReady = false; Post(new { type = "replay", data = change.Text ?? "", cols = change.ReplaySize?.Columns, rows = change.ReplaySize?.Rows }); }
+          if (change.Kind == "geometry" && change.ReplaySize is { } given) Post(new { type = "size", cols = given.Columns, rows = given.Rows });
           if (change.Kind is "exit" or "status" or "reset") await runtime.RefreshSessionsAsync();
         }
       }

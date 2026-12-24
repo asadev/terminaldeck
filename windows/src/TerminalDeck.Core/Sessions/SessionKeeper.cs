@@ -275,15 +275,17 @@ public sealed class SessionKeeper
 
   // A durable worker owns replay across supervisor crashes. Replace, do not
   // append, its reconnect snapshot; otherwise output before the crash doubles.
-  public async ValueTask RestoreWorkerReplayAsync(string id, string lease, string replay, bool exited, int? exitCode, CancellationToken cancellationToken = default, TerminalSize? replaySize = null)
+  public async ValueTask RestoreWorkerReplayAsync(string id, string lease, string replay, bool exited, int? exitCode, CancellationToken cancellationToken = default, TerminalSize? replaySize = null, bool whole = false, bool redrawn = false)
   {
     await gate.WaitAsync(cancellationToken);
     try
     {
       var row = Get(id);
       if (row.LeaseIdentity != lease || row.State == SessionState.Exited && !exited) return;
-      Commit(row with { Replay = Tail(row.ReplayPrefix + replay), State = exited ? SessionState.Exited : SessionState.Running,
-        ExitCode = exitCode, LeaseIdentity = lease, ReplaySize = replaySize ?? row.ReplaySize }, "reset", Tail(row.ReplayPrefix + replay));
+      // A worker that drew its screen afresh has what was saved before it in there already.
+      var text = Tail(whole ? replay : row.ReplayPrefix + replay);
+      Commit(row with { Replay = text, State = exited ? SessionState.Exited : SessionState.Running,
+        ExitCode = exitCode, LeaseIdentity = lease, ReplaySize = replaySize ?? row.ReplaySize }, "reset", text, redrawn: redrawn);
     }
     finally { gate.Release(); }
   }
@@ -512,7 +514,8 @@ public sealed class SessionKeeper
       // exit or while held. That visual update is not a broken connection.
       if (row.State != SessionState.Running || row.LeaseIdentity is null) return;
       await processes.ResizeAsync(row.LeaseIdentity, size, cancellationToken);
-      if (row.ReplaySize != size) Commit(row with { ReplaySize = size }, "geometry", durableNow: false);
+      // A Claude Code session says itself when its screen has the new size (its saved text has the old one until then).
+      if (row.ReplaySize != size && !TerminalRedraw.Applies(row.Definition.Provider)) Commit(row with { ReplaySize = size }, "geometry", durableNow: false);
     }
     finally { gate.Release(); }
   }
@@ -577,14 +580,14 @@ public sealed class SessionKeeper
     var change = new SessionEvent(next.Sequence, row.Definition.Id, "data", text, row.ExitCode, row.ReplaySize);
     foreach (var watcher in watchers.Where(w => w.Snapshot.Session.Definition.Id == change.Id && !w.Closed)) watcher.Publish(change);
   }
-  private void Commit(SessionRecord row, string kind, string? text = null, bool durableNow = true)
+  private void Commit(SessionRecord row, string kind, string? text = null, bool durableNow = true, bool redrawn = false)
   {
     if (kind == "reset") replayBuffers.GetOrAdd(row.Definition.Id, _ => new SessionReplayBuffer()).Replace(row.Replay);
     else row = WithReplay(row);
     var next = ledger with { Sequence = checked(ledger.Sequence + 1), Sessions = ledger.Sessions.Where(s => s.Definition.Id != row.Definition.Id).Append(row).OrderBy(s => s.CreatedAt).ToArray() };
     if (durableNow) Save(next); else ScheduleSave();
     Volatile.Write(ref ledger, next);
-    var change = new SessionEvent(next.Sequence, row.Definition.Id, kind, text, row.ExitCode, row.ReplaySize);
+    var change = new SessionEvent(next.Sequence, row.Definition.Id, kind, text, row.ExitCode, row.ReplaySize, redrawn);
     foreach (var watcher in watchers.Where(w => w.Snapshot.Session.Definition.Id == change.Id && !w.Closed)) watcher.Publish(change);
   }
 

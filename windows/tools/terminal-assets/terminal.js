@@ -87,7 +87,6 @@ document.fonts.load(`${fontWeight} 13px 'Deck Cascadia Mono'`).then(() => {
 }, () => { })
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') recoverRenderer() })
 term.onData(data => send({ type: 'input', data }))
-term.onResize(({ cols, rows }) => send({ type: 'resize', cols, rows }))
 term.onTitleChange(title => send({ type: 'title', title }))
 term.onBell(() => send({ type: 'bell' }))
 term.attachCustomKeyEventHandler(event => {
@@ -107,13 +106,87 @@ term.element.addEventListener('pointerup', () => {
 })
 term.element.addEventListener('contextmenu', event => { event.preventDefault(); send({ type: 'contextMenu' }) })
 search.onDidChangeResults(result => send({ type: 'findResult', index: result.resultIndex, count: result.resultCount }))
-let frame = 0
+// The size of the terminal (24 Dec). Nothing changes while the box moves (a panel sliding in, a window being dragged):
+// the old picture stands, and SETTLE ms after the last change the session is asked for ONE size. Who may change the
+// terminal's own size then depends on the session (the host says which, `sizing`):
+//   now     the terminal takes it at once; the program prints for it from then on
+//   screen  the session answers with a whole finished screen (`replay`), or with the size alone (`size`)
+//   answer  a session of another computer: its next output is for the new size
+const SETTLE = 150, SCREEN_WAIT = 1500, ANSWER_WAIT = 700
+let sizing = 'now'
+let settle = 0
+let fitted = false
+let asked = null // { cols, rows, timer, output } while the session has not answered.
 let replaying = false
+let moved = false
 let replayGeneration = 0
 let replayPending = []
+const clamp = (value, least, most) => Math.max(least, Math.min(most, value))
+// The size the box has room for, within what a session can have.
+function room() {
+  if (!screen.clientWidth || !screen.clientHeight) return null
+  const size = fit.proposeDimensions()
+  return size && Number.isFinite(size.cols) && Number.isFinite(size.rows) ? { cols: clamp(size.cols, 20, 500), rows: clamp(size.rows, 5, 200) } : null
+}
 function scheduleFit() {
-  cancelAnimationFrame(frame)
-  frame = requestAnimationFrame(() => { if (!replaying && screen.clientWidth && screen.clientHeight) fit.fit() })
+  clearTimeout(settle)
+  if (fitted) settle = setTimeout(applyFit, SETTLE)
+  else requestAnimationFrame(() => { if (!fitted) applyFit() })
+}
+function applyFit() {
+  if (replaying) { moved = true; return } // It looks at the box when it is done.
+  const size = room()
+  if (!size) return
+  fitted = true
+  const known = asked || term
+  if (size.cols !== known.cols || size.rows !== known.rows) ask(size)
+}
+function resize(cols, rows) {
+  const end = atEnd()
+  term.resize(cols, rows)
+  if (end) term.scrollToBottom()
+}
+function ask({ cols, rows }) {
+  const output = asked?.output || []
+  if (asked) clearTimeout(asked.timer)
+  if (sizing === 'now') { asked = null; resize(cols, rows); if (output.length) term.write(output.join('')) }
+  // Whatever happens, the terminal has its new size soon.
+  else asked = { cols, rows, output, timer: setTimeout(answered, sizing === 'screen' ? SCREEN_WAIT : ANSWER_WAIT) }
+  send({ type: 'resize', cols, rows })
+}
+// The size asked for is the session's now. In one go with what follows, so no half-drawn picture is shown.
+function answered(data = '') {
+  const { cols, rows, output, timer } = asked
+  clearTimeout(timer); asked = null
+  term.write('', () => resize(cols, rows))
+  if (output.length || data) term.write(output.join('') + data)
+}
+function output(data) {
+  if (replaying) replayPending.push(data)
+  else if (!asked || sizing !== 'answer') term.write(data)
+  // A computer with the clean redraw sends its whole screen, from a full reset on. Others just go on printing.
+  else if (data.startsWith('\x1bc')) { asked.output = []; answered(data) }
+  else asked.output.push(data)
+}
+// Where somebody reads further up: as the letters from there to the end, which are the same at every width.
+const letters = row => (term.buffer.active.getLine(row)?.translateToString(true) || '').replace(/[\s\u2500-\u259f]/g, '').length
+// A box that grew moves the view up by itself: at the end of what can be scrolled is the end too.
+function atEnd() {
+  const buffer = term.buffer.active, view = screen.querySelector('.xterm-viewport')
+  return buffer.viewportY >= buffer.baseY || !view || view.scrollTop + view.clientHeight >= view.scrollHeight - 2
+}
+function readingPlace() {
+  const buffer = term.buffer.active
+  if (atEnd()) return 0
+  let after = 0
+  for (let row = buffer.viewportY; row < buffer.length; row++) after += letters(row)
+  return after
+}
+function returnTo(place) {
+  if (!place) return
+  let row = term.buffer.active.length
+  for (let after = 0; row > 0 && after < place;) after += letters(--row)
+  term.scrollToLine(row)
 }
 new ResizeObserver(scheduleFit).observe(screen)
 // A DPI change (moving between 100/125/150% displays) can keep the CSS size
@@ -146,29 +219,51 @@ window.chrome?.webview?.addEventListener('message', event => {
   if (typeof message === 'string') { try { message = JSON.parse(message) } catch (_) { return } }
   if (!message || typeof message !== 'object') return
   switch (message.type) {
-    case 'data': if (typeof message.data === 'string') { if (replaying) replayPending.push(message.data); else term.write(message.data) } break
+    case 'data': if (typeof message.data === 'string') output(message.data); break
     // Absolute cursor moves and line wrapping belong to the source grid. A
     // replay at the new viewport's grid can place the prompt one cell away.
     // Rebuild at its recorded grid before one natural fit; never nudge the PTY.
+    // `redrawn`: the finished screen of a new size. The session has it already.
     case 'replay':
       if (typeof message.data === 'string') {
         const epoch = ++replayGeneration
+        const place = message.redrawn === true ? readingPlace() : 0
         replaying = true
         replayPending = []
-        cancelAnimationFrame(frame)
-        if (Number.isInteger(message.cols) && Number.isInteger(message.rows) && message.cols >= 20 && message.cols <= 500 && message.rows >= 5 && message.rows <= 200) term.resize(message.cols, message.rows)
-        term.reset()
+        const start = () => {
+          if (epoch !== replayGeneration) return
+          if (Number.isInteger(message.cols) && Number.isInteger(message.rows) && message.cols >= 20 && message.cols <= 500 && message.rows >= 5 && message.rows <= 200) term.resize(message.cols, message.rows)
+          term.reset()
+          term.write(message.data, finished)
+        }
         const finished = () => {
           if (epoch !== replayGeneration) return
           if (replayPending.length) { const pending = replayPending.join(''); replayPending = []; term.write(pending, finished); return }
           replaying = false
-          if (screen.clientWidth && screen.clientHeight) fit.fit()
-          send({ type: 'replayed', cols: term.cols, rows: term.rows })
+          returnTo(place)
+          if (message.redrawn === true) {
+            // It is the answer, unless the box has moved on since.
+            if (asked && asked.cols === term.cols && asked.rows === term.rows) { clearTimeout(asked.timer); asked = null }
+            // Another device can have given this size: only this window's own change asks again.
+            if (moved) { moved = false; applyFit() }
+            return
+          }
+          if (asked) { clearTimeout(asked.timer); asked = null }
+          moved = false
+          const size = room()
+          if (size) fitted = true
+          if (size && (size.cols !== term.cols || size.rows !== term.rows)) ask(size)
+          send({ type: 'replayed', cols: size?.cols ?? term.cols, rows: size?.rows ?? term.rows })
         }
-        term.write(message.data, finished)
+        // The old picture stands until the new one is whole: both happen in one go.
+        term.write('', start)
       }
       break
     case 'resize': scheduleFit(); break
+    case 'sizing':
+      if (['now', 'screen', 'answer'].includes(message.mode) && message.mode !== sizing) { sizing = message.mode; if (asked) { const { cols, rows } = asked; ask({ cols, rows }) } }
+      break
+    case 'size': if (asked && asked.cols === message.cols && asked.rows === message.rows) answered(); break
     case 'appearance': applyAppearance(message.appearance); break
     case 'theme': if (message.theme === 'dark' || message.theme === 'light') setTheme(message.theme, message); break
     case 'font':
