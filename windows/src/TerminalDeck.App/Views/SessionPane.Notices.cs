@@ -51,7 +51,7 @@ public sealed partial class SessionPane
   private bool IsEnded => draft.State is "exited" or "ended";
   private void ShowEnded(bool value)
   {
-    ended = value; endedOverlay.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+    ended = value; endedOverlay.Visibility = value ? Visibility.Visible : Visibility.Collapsed; PostSizing();
     if (!value) return;
     var exit = runtime?.Sessions.FirstOrDefault(row => row.Definition.Id == draft.Id)?.ExitCode;
     var failed = exit is not null and not 0;

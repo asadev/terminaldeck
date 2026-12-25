@@ -523,7 +523,8 @@ public sealed partial class CloudChatsUploader
     {
       if (CloudChatsReadable.Str(held, "session") is not { } id) continue;
       var session = Saved.Sessions.GetValueOrDefault(id) ?? new Session();
-      if (True(held, "binned")) session.Binned = true;
+      // Also false: a chat put back from the Bin on another device is copied again.
+      if (held.TryGetProperty("binned", out var binned) && binned.ValueKind is JsonValueKind.True or JsonValueKind.False) session.Binned = binned.GetBoolean();
       if (held.TryGetProperty("streams", out var streams) && streams.ValueKind == JsonValueKind.Object)
         foreach (var named in streams.EnumerateObject())
         {

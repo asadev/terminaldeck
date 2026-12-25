@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.Web.WebView2.Core;
 using TerminalDeck.App.Shell;
 using TerminalDeck.Core.Platform;
+using TerminalDeck.Core.Sessions;
 using TerminalDeck.Core.Storage;
 using TerminalDeck.Platform.Windows;
 
@@ -18,6 +19,7 @@ internal sealed class CliTerminalView : Grid, IAsyncDisposable
   private readonly CancellationTokenSource stop = new();
   private ITerminalProcess? process;
   private TerminalSize size = new(100, 26);
+  private TerminalSizeDelivery? sizes;
   private readonly TaskCompletionSource<int> finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
   public Task<int> Exited => finished.Task;
   public event Action? OutputChanged;
@@ -56,14 +58,17 @@ internal sealed class CliTerminalView : Grid, IAsyncDisposable
               case "ready":
                 PostTheme();
                 web.Focus(FocusState.Programmatic); Post(new { type = "focus" });
-                process = await new ConPtyTerminalFactory().StartAsync(launch, size, stop.Token);
+                var first = size; process = await new ConPtyTerminalFactory().StartAsync(launch, first, stop.Token);
+                sizes = new(process.ResizeAsync, TerminalSizeDelivery.LogIn(root.DirectoryPath));
+                // The box can have changed while the program started.
+                if (size != first) sizes.Ask(size);
                 _ = PumpAsync(); break;
               case "input" when process is not null:
                 var text = message.GetProperty("data").GetString() ?? "";
                 if (Encoding.UTF8.GetByteCount(text) <= 65536) await process.WriteAsync(Encoding.UTF8.GetBytes(text), stop.Token); break;
               case "resize":
                 size = new(Math.Clamp(message.GetProperty("cols").GetInt32(), 20, 500), Math.Clamp(message.GetProperty("rows").GetInt32(), 5, 200));
-                if (process is not null) await process.ResizeAsync(size, stop.Token); break;
+                sizes?.Ask(size); break;
               case "link":
                 if (Uri.TryCreate(message.GetProperty("uri").GetString(), UriKind.Absolute, out var uri) && uri.Scheme == "https") await Windows.System.Launcher.LaunchUriAsync(uri); break;
               case "copy":
@@ -103,7 +108,7 @@ internal sealed class CliTerminalView : Grid, IAsyncDisposable
         {
           var code = await exit;
           // Login state follows the CLI, not a browser child that may stay open.
-          finished.TrySetResult(code);
+          sizes?.End(); finished.TrySetResult(code);
           if (process is ConPtyProcess console) await console.FinishAsync(stop.Token);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -125,7 +130,7 @@ internal sealed class CliTerminalView : Grid, IAsyncDisposable
   }
   public async ValueTask DisposeAsync()
   {
-    stop.Cancel(); recent = "";
+    stop.Cancel(); sizes?.End(); recent = "";
     if (process is not null) { await process.QuitAsync(); await process.DisposeAsync(); }
     web.Close();
   }

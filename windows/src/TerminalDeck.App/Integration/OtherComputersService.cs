@@ -32,8 +32,10 @@ public sealed partial class OtherComputersService : IAsyncDisposable
   public event Action? Changed;
   public event Action<string, JsonElement>? Frame;
   public IReadOnlyList<ComputerConnection> List() { lock (views) return views.Values.OrderBy(v => v.Name).ToArray(); }
+  internal string DataFolder { get; }
   public OtherComputersService(AppDataRoot root)
   {
+    DataFolder = root.DirectoryPath;
     store = new(root, "other-computers-protected"); protector = new(root);
     System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += NetworkChanged;
     if (store.Load() is not { } encrypted) return;
@@ -138,8 +140,8 @@ public sealed partial class OtherComputersService : IAsyncDisposable
         var frame = await channel.ReceiveAsync(stop.Token);
         RequireRemoteAccess();
         var tag = frame.GetProperty("t").GetString();
-        // A free account's computer refuses a paid kind with a plain line (RemoteFreePlan); the connection stays.
-        if (tag == "error" && !frame.TryGetProperty("rid", out _) && Text(frame, "code", "") is "unauthorized" or "unauthenticated" && !RemoteFreePlan.IsRefusal(frame)) throw new ProtocolException(Text(frame, "message", "The other computer changed access."));
+        // One refused message (Work or Look only access, a paid kind) leaves the connection up.
+        if (ComputerRefusal.EndsConnection(frame)) throw new ProtocolException(Text(frame, "message", "The other computer changed access."));
         AcceptSnapshot(id, frame);
         CompleteRequest(id, frame);
         if (tag == "window.call") _ = ServeBrowserAsync(id, frame.Clone(), stop.Token);

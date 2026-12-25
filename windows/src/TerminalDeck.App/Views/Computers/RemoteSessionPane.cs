@@ -6,6 +6,7 @@ using Microsoft.Web.WebView2.Core;
 using TerminalDeck.App.Integration;
 using TerminalDeck.App.Shell;
 using Windows.ApplicationModel.DataTransfer;
+using TerminalSizeDelivery = TerminalDeck.Core.Sessions.TerminalSizeDelivery;
 
 namespace TerminalDeck.App.Views.Computers;
 
@@ -21,9 +22,11 @@ public sealed class RemoteSessionPane : Grid, IAsyncDisposable
   private bool ready, started;
   private readonly RemoteChatPane? chatPane;
   private int cols = 120, rows = 30;
+  private readonly TerminalSizeDelivery sizes;
   public RemoteSessionPane(OtherComputersService service, string computer, string session)
   {
     this.service = service; this.computer = computer; this.session = session;
+    sizes = new((size, ct) => service.ResizeAsync(computer, session, size.Columns, size.Rows, ct), TerminalSizeDelivery.LogIn(service.DataFolder));
     RowDefinitions.Add(new() { Height = GridLength.Auto }); RowDefinitions.Add(new() { Height = GridLength.Auto }); RowDefinitions.Add(new() { Height = new(1, GridUnitType.Star) });
     this.SetResourceReference(BackgroundProperty, "DeckCanvasBrush");
     var isChat = service.Services(computer).Sessions.Any(row => OtherComputersService.Text(row, "id", "") == session && row.TryGetProperty("chat", out var flag) && flag.ValueKind == JsonValueKind.True);
@@ -37,7 +40,8 @@ public sealed class RemoteSessionPane : Grid, IAsyncDisposable
     }
     Grid.SetRow(web, 2); Children.Add(web);
     service.Frame += Received; service.Changed += Changed;
-    Loaded += async (_, _) => { if (!started) { started = true; await StartAsync(); } };
+    Loaded += async (_, _) => { if (!started) { started = true; await StartAsync(); } else sizes.Again(); };
+    GotFocus += (_, _) => sizes.Again();
     ActualThemeChanged += (_, _) => Post(new { type = "theme", theme = ActualTheme == ElementTheme.Dark ? "dark" : "light" });
   }
   private async Task StartAsync()
@@ -60,7 +64,7 @@ public sealed class RemoteSessionPane : Grid, IAsyncDisposable
           using var doc = JsonDocument.Parse(e.WebMessageAsJson); var m = doc.RootElement;
           switch (m.GetProperty("type").GetString())
           {
-            case "ready": ready = true; Post(new { type = "theme", theme = ActualTheme == ElementTheme.Dark ? "dark" : "light" }); await service.AttachAsync(computer, session, cols, rows, stop.Token); break;
+            case "ready": ready = true; Post(new { type = "sizing", mode = "answer" }); Post(new { type = "theme", theme = ActualTheme == ElementTheme.Dark ? "dark" : "light" }); await service.AttachAsync(computer, session, cols, rows, stop.Token); break;
             case "input":
               if (!service.RemoteAllowed || !service.List().Any(c => c.Id == computer && c.State == "Online")) { status.Text = "Reconnecting to that computer…"; break; }
               var text = m.GetProperty("data").GetString() ?? "";
@@ -68,7 +72,7 @@ public sealed class RemoteSessionPane : Grid, IAsyncDisposable
               await service.SendAsync(computer, new { t = "input", id = session, data = text }, stop.Token); break;
             case "resize":
               cols = Math.Clamp(m.GetProperty("cols").GetInt32(), 20, 500); rows = Math.Clamp(m.GetProperty("rows").GetInt32(), 5, 200);
-              if (ready) await service.SendAsync(computer, new { t = "resize", id = session, cols, rows }, stop.Token); break;
+              if (ready) sizes.Ask(new(cols, rows)); break;
             case "copy": var package = new DataPackage(); package.SetText(m.GetProperty("text").GetString() ?? ""); Clipboard.SetContent(package); break;
             case "pasteRequest": var clip = Clipboard.GetContent(); if (clip.Contains(StandardDataFormats.Text)) Post(new { type = "paste", text = await clip.GetTextAsync() }); break;
             case "link": if (Uri.TryCreate(m.GetProperty("uri").GetString(), UriKind.Absolute, out var uri) && uri.Scheme is "https" or "http") await Windows.System.Launcher.LaunchUriAsync(uri); break;
@@ -104,7 +108,7 @@ public sealed class RemoteSessionPane : Grid, IAsyncDisposable
   private void Post(object value) { if (ready && !stop.IsCancellationRequested) web.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(value)); }
   public async ValueTask DisposeAsync()
   {
-    stop.Cancel(); service.Frame -= Received; service.Changed -= Changed;
+    stop.Cancel(); sizes.End(); service.Frame -= Received; service.Changed -= Changed;
     if (chatPane is not null) { await chatPane.DisposeAsync(); return; }
     try { await service.DetachAsync(computer, session); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
     web.Close();

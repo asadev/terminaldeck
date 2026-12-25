@@ -19,12 +19,104 @@
   }
   document.documentElement.style.setProperty('--max-visual-height', config.maxVisualHeight + 'px')
   theme(config.theme)
+  // A table always stands at the width of the text: short columns keep their natural width, long ones share
+  // the rest and wrap. Too many columns for that: every row becomes a block. Nothing scrolls sideways.
+  // The Mac draws by the same rule (ChatTableLayout).
+  const GAP = 16, MIN_COLUMN = 72
+  const measured = new WeakMap()
+  const total = values => values.reduce((sum, value) => sum + value, 0)
+  // Shares the space by the weight of the text (its square root, so one long column does not starve the others),
+  // each column between its lower width and its target.
+  function share(lower, targets, space) {
+    const upper = lower.map((value, i) => Math.max(value, targets[i]))
+    if (total(upper) <= space) return upper
+    const at = scale => upper.map((value, i) => Math.min(value, Math.max(lower[i], scale * Math.sqrt(value))))
+    let low = 0, high = Math.sqrt(Math.max(...upper))
+    for (let i = 0; i < 40; i++) { const middle = (low + high) / 2; if (total(at(middle)) > space) high = middle; else low = middle }
+    return at(low)
+  }
+  function columnWidths({ natural, words }, available) {
+    const space = available - (natural.length - 1) * GAP
+    // First every column gets its longest word (a very long path may break inside), then its whole text.
+    const base = natural.map(() => Math.min(MIN_COLUMN, space / natural.length))
+    const whole = share(base, natural.map((value, i) => Math.min(value, words[i], space * 0.4)), space)
+    const widths = share(whole, natural, space), sum = total(widths)
+    return widths.map(value => value * space / sum)
+  }
+  // The browser itself measures: links, code and formulas count as they are drawn. Only the body changes, never
+  // the message, so the observer below does not answer a measurement with another one.
+  const measuring = (read, ...classes) => {
+    document.body.classList.add('measuring', ...classes)
+    try { return read() } finally { document.body.classList.remove('measuring', ...classes) }
+  }
+  function prepareTable(table) {
+    const wrap = document.createElement('div'); wrap.className = 'table-fit'; table.replaceWith(wrap); wrap.append(table)
+    const headers = [], taken = []
+    let count = 0
+    for (const row of table.rows) {
+      let column = 0
+      for (const cell of row.cells) {
+        while (taken[column] > 0) column++
+        if (row.parentElement === table.tHead) headers[column] = cell.textContent.trim()
+        cell.dataset.column = column
+        cell.classList.toggle('first', column === 0)
+        cell.classList.toggle('empty', !cell.textContent.trim() && !cell.querySelector('img,svg,input'))
+        if (row.parentElement !== table.tHead && column > 0 && headers[column]) {
+          const label = document.createElement('span'); label.className = 'cell-header'; label.textContent = headers[column] + ': '; cell.prepend(label)
+        }
+        for (let i = 0; i < cell.colSpan; i++) taken[column++] = cell.rowSpan
+      }
+      count = Math.max(count, column, taken.length)
+      for (let i = 0; i < taken.length; i++) if (taken[i] > 0) taken[i]--
+    }
+    for (const old of table.querySelectorAll('colgroup,table>col')) old.remove()
+    const group = document.createElement('colgroup')
+    for (let i = 0; i < count; i++) group.append(document.createElement('col'))
+    table.prepend(group)
+  }
+  function fitTables() {
+    const tables = Array.from(root.querySelectorAll('.table-fit > table'))
+    const fresh = tables.filter(table => !measured.has(table))
+    if (fresh.length) {
+      const read = () => fresh.map(table => Array.from(table.querySelectorAll('col'), col => Math.max(0, Math.ceil(col.getBoundingClientRect().width) - GAP)))
+      const natural = measuring(read), words = measuring(read, 'words')
+      // A formula cannot break inside: its column has to hold it whole.
+      const solid = measuring(() => fresh.map((table, i) => {
+        const widths = natural[i].map(() => 0)
+        for (const part of table.querySelectorAll('.katex-base')) { const { column } = part.closest('th,td').dataset; widths[column] = Math.max(widths[column], part.getBoundingClientRect().width) }
+        return widths
+      }))
+      fresh.forEach((table, i) => measured.set(table, { natural: natural[i], words: words[i], solid: solid[i] }))
+    }
+    // The form follows the width without a scroll bar: one that comes and goes while the box grows cannot flip it.
+    const bar = window.innerWidth - document.documentElement.clientWidth
+    for (const table of tables) {
+      const size = measured.get(table), width = table.parentElement.clientWidth, count = size.natural.length
+      if (!width || !count) continue
+      const blocks = count > 1 && (Math.floor((width + bar) / (MIN_COLUMN + GAP)) < count ||
+        columnWidths(size, width + bar - GAP).some((value, i) => value + 1 < size.solid[i]))
+      if (table.classList.contains('blocks') !== blocks) table.classList.toggle('blocks', blocks)
+      if (blocks) continue
+      const cols = table.querySelectorAll('col')
+      // Column edges stand on whole screen pixels at 125, 150 and 175 % too: a tinted row shows no seam.
+      const step = [1, 2, 4].find(value => Number.isInteger(value * devicePixelRatio)) || 1
+      const snap = value => Math.round(value / step) * step
+      let edge = 0
+      columnWidths(size, width - GAP).forEach((value, i) => {
+        const next = snap(edge + value + GAP) - snap(edge) + 'px'
+        edge += value + GAP
+        if (cols[i].style.width !== next) cols[i].style.width = next
+      })
+    }
+  }
+  const measureAgain = () => { for (const table of root.querySelectorAll('.table-fit > table')) measured.delete(table) }
   const resize = () => {
+    fitTables()
     let width
     if (config.fitContent) {
       const previous = root.style.width
       root.style.width = 'max-content'
-      width = Math.ceil(root.getBoundingClientRect().width)
+      width = measuring(() => Math.ceil(root.getBoundingClientRect().width))
       root.style.width = previous
     }
     send({ type: 'size', height: Math.ceil(root.getBoundingClientRect().height), width })
@@ -40,7 +132,9 @@
     if (records.some(record => record.type !== 'attributes' || record.target !== root || record.attributeName !== 'style')) soon()
   }).observe(root, { subtree: true, childList: true, attributes: true, characterData: true })
   window.addEventListener('load', soon)
-  if (document.fonts) document.fonts.ready.then(soon)
+  if (document.fonts) document.fonts.ready.then(() => { measureAgain(); soon() })
+  // A picture inside a cell has its size only now.
+  root.addEventListener('load', event => { if (event.target.closest?.('table')) { measureAgain(); soon() } }, true)
   window.chrome.webview.addEventListener('message', event => {
     const value = event.data
     if (value.type === 'theme') theme(value.theme)
@@ -100,7 +194,7 @@
     }
     sync(root, next)
     for (const frame of frames.keys()) if (!root.contains(frame)) frames.delete(frame)
-    for (const table of root.querySelectorAll('table')) { if (table.parentElement.classList.contains('table-scroll')) continue; const wrap = document.createElement('div'); wrap.className = 'table-scroll'; table.replaceWith(wrap); wrap.append(table) }
+    for (const table of root.querySelectorAll('table')) if (!table.parentElement.classList.contains('table-fit')) prepareTable(table)
     for (const code of root.querySelectorAll('pre code')) {
       if (code.parentElement.previousElementSibling?.classList.contains('copy-code')) continue
       if (code.textContent.length < 200000) try { hljs.highlightElement(code) } catch { /* plain code stays selectable */ }
@@ -115,6 +209,7 @@
       else expression = expression.replace(/^\${1,2}|\${1,2}$/g, '')
       try { katex.render(expression, math, { displayMode, throwOnError: false, trust: false, strict: 'warn' }) } catch { /* source remains readable */ }
     }
+    fitTables() // before the first paint; drawings below may take a while
     mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', flowchart: { htmlLabels: false }, theme: config.theme.dark ? 'dark' : 'default', suppressErrorRendering: true })
     for (const block of root.querySelectorAll('.rich-block')) {
       const source = decode(block.dataset.source)

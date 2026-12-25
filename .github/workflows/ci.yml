@@ -48,7 +48,7 @@ jobs:
       - name: Update channel tests
         run: dotnet test windows/tests/TerminalDeck.Core.Tests/TerminalDeck.Core.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~GitHubReleaseChannel|FullyQualifiedName~UpdateReadiness"
       - name: Account sign-in (Cloud), Settings order and New session page tests
-        run: dotnet test windows/tests/TerminalDeck.Core.Tests/TerminalDeck.Core.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~TerminalDeck.Core.Tests.Cloud|FullyQualifiedName~W13SettingsContract|FullyQualifiedName~TerminalDeck.Core.Tests.NewSession"
+        run: dotnet test windows/tests/TerminalDeck.Core.Tests/TerminalDeck.Core.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~TerminalDeck.Core.Tests.Cloud|FullyQualifiedName~W13SettingsContract|FullyQualifiedName~TerminalDeck.Core.Tests.NewSession|FullyQualifiedName~TerminalRedrawTests|FullyQualifiedName~TerminalSizeDeliveryTests|FullyQualifiedName~ReplayGeometryTests"
 
   # Which parts changed. The Windows app job below runs only when windows/ (or this file) changed;
   # a skipped job counts as passed.

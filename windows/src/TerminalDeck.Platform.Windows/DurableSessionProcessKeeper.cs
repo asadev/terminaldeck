@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
@@ -12,6 +13,7 @@ public sealed class DurableSessionProcessKeeper(AppDataRoot root, string keeperE
 {
   public event Action<SessionRecord>? Started;
   private readonly string secret = Encoding.UTF8.GetString(credential.Span);
+  private readonly ConcurrentDictionary<string, TerminalSizeDelivery> sizes = new();
   public async ValueTask<WorkerSnapshot> SnapshotAsync(string key, CancellationToken ct = default)
   {
     var reply = await SendAsync(key, new() { Secret = secret, CreationKey = key, Operation = "snapshot" }, ct);
@@ -96,12 +98,19 @@ public sealed class DurableSessionProcessKeeper(AppDataRoot root, string keeperE
     if (bytes.Length > KeeperWire.MaximumInputBytes) throw new ArgumentException("That input is too large.");
     await RequireSuccessAsync(leaseIdentity, new() { Secret = secret, CreationKey = leaseIdentity, Operation = "write", Bytes = bytes.ToArray() }, ct);
   }
-  public async ValueTask ResizeAsync(string leaseIdentity, TerminalSize size, CancellationToken ct)
+  // Returns at once. A worker that does not answer is asked again; it says itself when its console has the size.
+  public ValueTask ResizeAsync(string leaseIdentity, TerminalSize size, CancellationToken ct)
   {
-    size.Validate(); await RequireSuccessAsync(leaseIdentity, new() { Secret = secret, CreationKey = leaseIdentity, Operation = "resize", Size = size }, ct);
+    sizes.GetOrAdd(leaseIdentity, key => new((next, ended) => RequireSuccessAsync(key,
+      new() { Secret = secret, CreationKey = key, Operation = "resize", Size = next, Order = Stopwatch.GetTimestamp() }, ended), TerminalSizeDelivery.LogIn(root.DirectoryPath))).Ask(size);
+    return ValueTask.CompletedTask;
   }
-  public async ValueTask QuitAsync(string leaseIdentity, CancellationToken ct) => await RequireSuccessAsync(leaseIdentity,
-    new() { Secret = secret, CreationKey = leaseIdentity, Operation = "quit" }, ct);
+  private void EndSizes(string key) { if (sizes.TryRemove(key, out var delivery)) delivery.End(); }
+  public async ValueTask QuitAsync(string leaseIdentity, CancellationToken ct)
+  {
+    EndSizes(leaseIdentity);
+    await RequireSuccessAsync(leaseIdentity, new() { Secret = secret, CreationKey = leaseIdentity, Operation = "quit" }, ct);
+  }
   private async ValueTask RequireSuccessAsync(string key, WorkerRequest request, CancellationToken ct)
   {
     if ((await SendAsync(key, request, ct)).Success != true) throw new IOException("The session worker refused this request.");
@@ -126,7 +135,7 @@ public sealed class DurableSessionProcessKeeper(AppDataRoot root, string keeperE
       await KeeperWire.WriteAsync(pipe, new WorkerRequest { Secret = secret, CreationKey = session.CreationKey, Operation = "watch" }, cancellationToken: handshake.Token);
       var initial = (await KeeperWire.ReadAsync<WorkerMessage>(pipe, true, handshake.Token)).Snapshot ?? throw new IOException("The worker snapshot is missing.");
       if (initial.CreationKey != session.CreationKey || initial.SessionId != session.Definition.Id) throw new IOException("The worker identity changed.");
-      await keeper.RestoreWorkerReplayAsync(initial.SessionId, initial.CreationKey, initial.Replay, initial.ActiveProcesses == 0, initial.ExitCode, ct, initial.ReplaySize);
+      await keeper.RestoreWorkerReplayAsync(initial.SessionId, initial.CreationKey, initial.Replay, initial.ActiveProcesses == 0, initial.ExitCode, ct, initial.ReplaySize, initial.Whole);
       ready.TrySetResult(); var sequence = initial.Sequence;
       await foreach (var change in Events(pipe, ct))
       {
@@ -140,7 +149,7 @@ public sealed class DurableSessionProcessKeeper(AppDataRoot root, string keeperE
           var status = await SnapshotAsync(session.CreationKey, ct);
           // A status snapshot can include output still queued on this pipe. Ignore
           // that output through its boundary so reconnect never duplicates it.
-          await keeper.RestoreWorkerReplayAsync(status.SessionId, status.CreationKey, status.Replay, status.ActiveProcesses == 0, status.ExitCode, ct, status.ReplaySize);
+          await keeper.RestoreWorkerReplayAsync(status.SessionId, status.CreationKey, status.Replay, status.ActiveProcesses == 0, status.ExitCode, ct, status.ReplaySize, status.Whole, change.Redrawn);
           sequence = status.Sequence;
         }
       }
@@ -150,6 +159,8 @@ public sealed class DurableSessionProcessKeeper(AppDataRoot root, string keeperE
       if (ct.IsCancellationRequested) ready.TrySetCanceled(ct);
       else await keeper.WorkerConnectionLostAsync(session.Definition.Id, session.CreationKey, ct);
     }
+    // Whoever looks at the session gives its size again when its worker is back.
+    finally { EndSizes(session.CreationKey); }
   }
   private static async IAsyncEnumerable<SessionEvent> Events(Stream pipe, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
   {
