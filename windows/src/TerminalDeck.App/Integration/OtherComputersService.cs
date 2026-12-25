@@ -138,8 +138,8 @@ public sealed partial class OtherComputersService : IAsyncDisposable
         var frame = await channel.ReceiveAsync(stop.Token);
         RequireRemoteAccess();
         var tag = frame.GetProperty("t").GetString();
-        // A free account's computer refuses a paid kind with a plain line (RemoteFreePlan); the connection stays.
-        if (tag == "error" && !frame.TryGetProperty("rid", out _) && Text(frame, "code", "") is "unauthorized" or "unauthenticated" && !RemoteFreePlan.IsRefusal(frame)) throw new ProtocolException(Text(frame, "message", "The other computer changed access."));
+        // One refused message (Work or Look only access, a paid kind) leaves the connection up.
+        if (ComputerRefusal.EndsConnection(frame)) throw new ProtocolException(Text(frame, "message", "The other computer changed access."));
         AcceptSnapshot(id, frame);
         CompleteRequest(id, frame);
         if (tag == "window.call") _ = ServeBrowserAsync(id, frame.Clone(), stop.Token);
