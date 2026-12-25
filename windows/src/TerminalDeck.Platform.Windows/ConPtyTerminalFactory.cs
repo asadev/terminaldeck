@@ -4,6 +4,7 @@ using System.Text;
 using System.Threading.Channels;
 using Microsoft.Win32.SafeHandles;
 using TerminalDeck.Core.Platform;
+using TerminalDeck.Core.Sessions;
 
 namespace TerminalDeck.Platform.Windows;
 
@@ -183,7 +184,13 @@ public sealed class ConPtyProcess : ITerminalProcess
   }
   public async ValueTask ResizeAsync(TerminalSize size, CancellationToken cancellationToken = default)
   {
-    size.Validate(); await consoleGate.WaitAsync(cancellationToken);
+    size.Validate(); await StretchAsync(size, cancellationToken);
+  }
+  // Also a screen taller than any window, for a moment (TerminalRedraw).
+  internal async ValueTask StretchAsync(TerminalSize size, CancellationToken cancellationToken = default)
+  {
+    if (size.Columns is < 20 or > 500 || size.Rows is < 5 or > TerminalRedraw.MostRows) throw new ArgumentOutOfRangeException(nameof(size));
+    await consoleGate.WaitAsync(cancellationToken);
     try { if (console == IntPtr.Zero || Native.ResizePseudoConsole(console, new((short)size.Columns, (short)size.Rows)) < 0) throw Failure(); }
     finally { consoleGate.Release(); }
   }

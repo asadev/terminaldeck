@@ -34,7 +34,8 @@ public sealed record SessionRecord(SessionDefinition Definition, string Creation
 public sealed record SessionActivity(string Id, string Provider, string Title, long? OutputAgeMs = null, long? OutputRunMs = null,
   long? InputAgeMs = null, bool? ProviderBusy = null);
 public sealed record SessionLedger(int Version, ulong Sequence, SessionRecord[] Sessions);
-public sealed record SessionEvent(ulong Sequence, string Id, string Kind, string? Text = null, int? ExitCode = null, TerminalSize? ReplaySize = null);
+// Redrawn: this reset is the finished screen of a new size (TerminalRedraw), not a session that has to be sized.
+public sealed record SessionEvent(ulong Sequence, string Id, string Kind, string? Text = null, int? ExitCode = null, TerminalSize? ReplaySize = null, bool Redrawn = false);
 public sealed record SessionSnapshot(ulong Sequence, SessionRecord Session, string Replay);
 public enum ProcessPresence { Live, Dead, Unknown }
 // ProcessId/ProcessStartedAt name the terminal's own program (the AI itself for an

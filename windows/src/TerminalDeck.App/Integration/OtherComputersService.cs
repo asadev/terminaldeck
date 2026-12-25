@@ -32,8 +32,10 @@ public sealed partial class OtherComputersService : IAsyncDisposable
   public event Action? Changed;
   public event Action<string, JsonElement>? Frame;
   public IReadOnlyList<ComputerConnection> List() { lock (views) return views.Values.OrderBy(v => v.Name).ToArray(); }
+  internal string DataFolder { get; }
   public OtherComputersService(AppDataRoot root)
   {
+    DataFolder = root.DirectoryPath;
     store = new(root, "other-computers-protected"); protector = new(root);
     System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += NetworkChanged;
     if (store.Load() is not { } encrypted) return;

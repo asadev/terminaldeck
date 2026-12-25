@@ -14,9 +14,10 @@ public sealed class ShellCommandsTests
     Assert.Equal("Ctrl+Shift+E", ShellCommands.All.Single(c => c.Id == "files").Shortcut);
     Assert.Equal("Ctrl+Shift+G", ShellCommands.All.Single(c => c.Id == "source-control").Shortcut);
     Assert.Contains(ShellCommands.All, c => c.Id == "github");
+    Assert.Single(SidebarState.Catalogue, p => p.Id == "Code");
     foreach (var id in new[] { "Files", "SourceControl", "GitHub" })
     {
-      Assert.Contains(SidebarState.Catalogue, p => p.Id == id);
+      Assert.DoesNotContain(SidebarState.Catalogue, p => p.Id == id); Assert.Equal("Code", SidebarState.CanonicalPage(id));
       Assert.True(Enum.TryParse<TerminalDeck.App.ViewModels.ShellPage>(id, out _));
       var state = new SidebarState(null, false); state.Pin(id, true); Assert.True(state.Pinned(id)); state.Pin(id, false); Assert.False(state.Pinned(id));
     }
