@@ -48,9 +48,4 @@ public static class RemoteFreePlan
     if (rid is not null) frame["rid"] = rid;
     return frame;
   }
-
-  /// A refusal frame from the other computer (this PC as a guest): the request is refused, the connection stays.
-  public static bool IsRefusal(System.Text.Json.JsonElement frame) =>
-    frame.ValueKind == System.Text.Json.JsonValueKind.Object && frame.TryGetProperty("reason", out var reason)
-    && reason.ValueKind == System.Text.Json.JsonValueKind.String && reason.GetString() == Reason;
 }
