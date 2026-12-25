@@ -106,19 +106,6 @@ internal static class W9Proof
         for (var section = 0; section < 4; section++)
         { window.Settings.SelectSection(section); await window.Settings.RenderAsync(); await SnapshotAsync(directory, "w9-settings-" + section + "-" + suffix); }
       }
-      if (Environment.GetEnvironmentVariable("TD_W9_PHONE") == "1")
-      {
-        window.Model.Page = ShellPage.Settings; window.Settings.SelectSection(2); await window.Settings.ShowCodeAsync();
-        // This private file is never copied into evidence or printed.
-        await File.WriteAllTextAsync(Path.Combine(directory, "pair-code.txt"), window.Settings.ActiveCode);
-        await File.WriteAllTextAsync(Path.Combine(directory, "phone-ready"), "ready");
-        await UntilAsync(() => Task.FromResult(runtime.Remote.Trust.Pending().Count > 0), TimeSpan.FromMinutes(5));
-        var device = runtime.Remote.Trust.Pending().Single(); runtime.ApprovePhone(device.Id);
-        runtime.SetPhoneWorkspace(device.Id, [project.Id], true, TerminalDeck.Core.Remote.PhoneAccess.Full);
-        await File.WriteAllTextAsync(Path.Combine(directory, "phone-approved"), "ready");
-        await UntilAsync(() => Task.FromResult(File.Exists(Path.Combine(directory, "phone-done"))), TimeSpan.FromMinutes(8));
-        runtime.Remote.Trust.Revoke(device.Id); Check("Android paired and owner granted its task project and Hoot", true);
-      }
       await runtime.StopAsync(shell.Definition.Id); await runtime.Chats.EndAsync(chat.Definition.Id);
       Check("Owned preview sessions stopped", (await runtime.Keeper.ListAsync()).Sessions!.Single(s => s.Definition.Id == shell.Definition.Id).State == TerminalDeck.Core.Sessions.SessionState.Exited);
     }

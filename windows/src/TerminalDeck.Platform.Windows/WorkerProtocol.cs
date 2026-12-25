@@ -9,7 +9,7 @@ public sealed record WorkerLaunch(SessionRecord Session, ProcessLaunch Process, 
 public sealed record WorkerIdentity(int Pid, long StartedUtcTicks, string CreationKey, string SessionId);
 // RootProcessId/RootStartedAt (Unix ms, taken just before it started) name the terminal's own program.
 public sealed record WorkerSnapshot(string CreationKey, string SessionId, ulong Sequence, string Replay, int ActiveProcesses, bool RootExited, int? ExitCode, TerminalSize? ReplaySize = null,
-  int? RootProcessId = null, long? RootStartedAt = null);
+  int? RootProcessId = null, long? RootStartedAt = null, bool Whole = false);
 public sealed record WorkerMessage(WorkerSnapshot? Snapshot = null, SessionEvent? Event = null, bool? Success = null);
 public sealed class WorkerRequest
 {
@@ -18,6 +18,8 @@ public sealed class WorkerRequest
   public required string CreationKey { get; init; }
   public byte[]? Bytes { get; init; }
   public TerminalSize? Size { get; init; }
+  // When this size was sent: a request that comes in late is an old size.
+  public long? Order { get; init; }
   public override string ToString() => "<private worker request>";
 }
 public static class WorkerPaths

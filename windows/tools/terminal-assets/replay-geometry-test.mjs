@@ -21,7 +21,7 @@ try {
   })
   await page.waitForFunction(() => window.messages.some(m => m.type === 'replayed'))
   const messages = await page.evaluate(() => window.messages)
-  assert.ok(messages.some(m => m.type === 'resize' && m.cols === 100 && m.rows === 30), 'recorded source geometry was used')
+  assert.ok(messages.filter(m => m.type === 'resize').every(m => m.cols === before.cols && m.rows === before.rows), 'the recorded size is never sent to the session')
   assert.ok(!messages.some(m => m.type === 'repaint'), 'no artificial shrink/restore requested')
   const final = messages.find(m => m.type === 'replayed')
   assert.equal(final.cols, before.cols); assert.equal(final.rows, before.rows)
@@ -29,6 +29,7 @@ try {
   await page.waitForFunction(() => window.messages.some(m => m.type === 'input' && /^\x1b\[\d+;\d+R$/.test(m.data)))
   const cursor = await page.evaluate(() => window.messages.find(m => m.type === 'input' && /^\x1b\[\d+;\d+R$/.test(m.data)).data)
   const position = /^\x1b\[(\d+);(\d+)R$/.exec(cursor)
+  // At the viewport's own 80-odd columns the 99 letters would have taken two rows and the prompt another place.
   assert.equal(Number(position[2]), 20, 'next typed character lands immediately after the replayed prompt and queued suffix')
   await page.locator('.xterm-helper-textarea').focus(); await page.keyboard.type('z')
   await page.waitForFunction(() => window.messages.some(m => m.type === 'input' && m.data === 'z'))

@@ -39,7 +39,7 @@ public sealed partial class RemoteService
       relay?.RefreshLinkDevices([], Trust.List().Select(device => device.Id).ToArray());
       Trust.Pairing.Cancel(); webLaunch.Cancel();
     }
-    pairingStop?.Cancel(); relayRun?.Cancel();
+    relayRun?.Cancel();
     var keepLocal = preserveLocal && localWeb is not null;
     if (!keepLocal && localWeb is not null) { await localWeb.DisposeAsync(); localWeb = null; }
     if (!keepLocal) transportHub = null;
@@ -54,7 +54,7 @@ public sealed partial class RemoteService
     if (keepLocal) transportHub?.SetPublisher(null);
     else { (application as IDisposable)?.Dispose(); application = null; }
     identity?.Dispose(); identity = null;
-    relayRun?.Dispose(); relayRun = null; pairingStop?.Dispose(); pairingStop = null;
+    relayRun?.Dispose(); relayRun = null;
     lock (hostSecretGate) { if (hostSecret is not null) CryptographicOperations.ZeroMemory(hostSecret); hostSecret = null; }
     tasks.Clear(); relayStarted = null; if (!keepLocal) phonesEnabled = false;
     State = RelayConnectionState.Stopped; Changed?.Invoke();

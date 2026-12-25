@@ -30,7 +30,7 @@ public sealed partial class ShellWindow
     var prior = Model.Page;
     ShowDevicesPopup(); await Task.Delay(200);
     check(width + " " + theme + " Devices opens a popup without navigation", devicesPopupOpen && Model.Page == prior && devicesPopupPane?.PopupPresentation == true);
-    check(width + " " + theme + " Devices includes pairing and preserves its content", devicesPopupPane is not null && ProofTree(devicesPopupPane).OfType<Button>().Any(b => b.Content as string == "Show code"));
+    check(width + " " + theme + " Devices says devices join by signing in and shows no pairing code", devicesPopupPane is not null && ProofTree(devicesPopupPane).OfType<TextBlock>().Any(t => t.Text.StartsWith("Devices join by signing in", StringComparison.Ordinal)) && !ProofTree(devicesPopupPane).OfType<Button>().Any(b => b.Content as string == "Show code"));
     if (devicesPopupPane is not null)
       await Verification.W10Proof.CaptureAsync(devicesPopupPane, output, "devices-" + width, theme.ToString().ToLowerInvariant(), "Real Devices popup with fresh synthetic empty trust; no code or network pairing requested", _ => { });
     devicesWindow?.Close();

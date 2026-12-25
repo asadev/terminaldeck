@@ -322,9 +322,10 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
               if (wasQuiet) await PublishAsync(channel, Json(new JsonObject { ["t"] = "status", ["id"] = id, ["status"] = host.Terminals().FirstOrDefault(s => s.Definition.Id == id) is { } observed ? host.ObservedStatus(observed) ?? "working" : "working", ["lastActivityAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }));
               break;
             case "reset":
-              // A device's terminal starts clean from `attached` each time.
+              // It has the session open: the web version writes under what it shows, so the screen begins with a
+              // full reset, which every terminal follows (the Mac does the same).
               await PublishAsync(channel, Json(new JsonObject { ["t"] = "attached", ["id"] = id }));
-              foreach (var chunk in PhoneWire.OutputChunks(change.Text ?? "")) await PublishAsync(channel, Json(new JsonObject { ["t"] = "output", ["id"] = id, ["data"] = chunk, ["replay"] = true }));
+              foreach (var chunk in PhoneWire.OutputChunks("\u001bc" + change.Text)) await PublishAsync(channel, Json(new JsonObject { ["t"] = "output", ["id"] = id, ["data"] = chunk, ["replay"] = true }));
               break;
             case "exit":
               await PublishAsync(channel, Json(new JsonObject { ["t"] = "exit", ["id"] = id, ["exitCode"] = change.ExitCode ?? 0 }));

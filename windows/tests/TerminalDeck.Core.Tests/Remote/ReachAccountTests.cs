@@ -598,14 +598,14 @@ public sealed class ReachAccountTests : IDisposable
     var coordinator = Coordinator(Folder(), service, rig);
     await coordinator.SyncAsync();
     var before = rig.Trust.Pairing.Create();
-    Assert.True(new ReachPage(await coordinator.StatusAsync()).OffersPairing);
+    Assert.Equal(ReachPage.JoinSwitchOff, new ReachPage(await coordinator.StatusAsync()).JoinLine);
     await coordinator.SetEnabledAsync(true);
     Assert.True(rig.Trust.PairingLockedByReach);
     Assert.False(rig.Trust.Pairing.IsOpen); // a code shown before is withdrawn
     using var phone = NoiseIdentity.Generate();
     Assert.Throws<ProtocolException>(() => rig.Trust.Redeem(before.Code, "Phone", "ios", phone.PublicKey));
     var page = new ReachPage(await coordinator.StatusAsync());
-    Assert.True(page.Mode == ReachPage.PageMode.On && !page.OffersPairing && !page.AsksFolders);
+    Assert.True(page.Mode == ReachPage.PageMode.On && page.JoinLine is null && !page.AsksFolders);
     await coordinator.SetEnabledAsync(false);
     Assert.False(rig.Trust.PairingLockedByReach);
     var code = rig.Trust.Pairing.Create();
@@ -635,12 +635,12 @@ public sealed class ReachAccountTests : IDisposable
     Assert.Equal(ReachPage.PageMode.Hidden, new ReachPage(new ReachStatus(false, null, false, ReachPresenceStatus.SignedOut, false, [], []), now).Mode);
     var noPlan = new ReachPage(new ReachStatus(true, false, true, ReachPresenceStatus.NotEntitled, false, [], []), now);
     Assert.Equal(ReachPage.PageMode.Hidden, noPlan.Mode);
-    Assert.True(noPlan.OffersPairing); // without the plan, pairing stays
+    Assert.Equal(ReachPage.JoinSignedIn, noPlan.JoinLine);
     var device = new ReachStatus.Device(PhoneId, "Asad's iPhone", "ios", false, false, now - 86_400_000 * 3, now - 3_600_000);
     var gone = new ReachStatus.Device(OtherId, "Old tablet", "android", false, true, null, null);
     var off = new ReachStatus(true, true, false, ReachPresenceStatus.Off, false, [device], []);
     var offPage = new ReachPage(off, now);
-    Assert.True(offPage.Mode == ReachPage.PageMode.Off && ReachPage.SwitchTitle == "Let my signed-in devices open this PC" && offPage.OffersPairing);
+    Assert.True(offPage.Mode == ReachPage.PageMode.Off && ReachPage.SwitchTitle == "Let my signed-in devices open this PC" && offPage.JoinLine == ReachPage.JoinSwitchOff);
     var on = new ReachStatus(true, true, true, ReachPresenceStatus.Published, true, [device, gone],
       [new(PhoneId, "Asad's iPhone", "ios", now - 3_600_000, null)]);
     var page = new ReachPage(on, now);

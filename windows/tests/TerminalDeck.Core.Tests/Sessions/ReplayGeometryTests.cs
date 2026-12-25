@@ -15,6 +15,9 @@ public sealed class ReplayGeometryTests
     Assert.Empty(processes.Sizes);
     await keeper.ResizeAsync(row.Definition.Id, keeper.Instance, new(82, 24));
     Assert.Equal(new[] { new TerminalSize(82, 24) }, processes.Sizes);
+    // Asked for is not given: the session's worker says when its console has the size.
+    Assert.Equal(new TerminalSize(100, 30), keeper.Get(row.Definition.Id).ReplaySize);
+    await keeper.RecordWorkerSizeAsync(row.Definition.Id, "lease", new(82, 24));
     Assert.Equal(new TerminalSize(82, 24), keeper.Get(row.Definition.Id).ReplaySize);
   }
   [Fact] public async Task UnknownWorkerConnectionIsHeldAndRecoversSameLeaseWithoutRestart()

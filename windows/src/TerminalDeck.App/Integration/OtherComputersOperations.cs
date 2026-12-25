@@ -124,6 +124,12 @@ public sealed partial class OtherComputersService
     attached[(id, session)] = (cols, rows);
     await SendAsync(id, new { t = "attach", id = session, cols, rows }, ct);
   }
+  // The newest size is also the one a new connection attaches with.
+  public async ValueTask ResizeAsync(string id, string session, int cols, int rows, CancellationToken ct)
+  {
+    if (attached.ContainsKey((id, session))) attached[(id, session)] = (cols, rows);
+    await SendAsync(id, new { t = "resize", id = session, cols, rows }, ct);
+  }
   public async Task DetachAsync(string id, string session)
   {
     attached.TryRemove((id, session), out _);

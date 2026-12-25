@@ -74,10 +74,8 @@ internal static class IntegrationProof
         window.Settings.SelectSection(3); await window.Settings.RenderAsync();
         Check("MCP Settings lists the real saved configuration", (await runtime.Mcp.ListAsync()).Any(s => s.Name == "w4-configured"));
         await SnapshotAsync(directory, "08-mcp-servers");
-        window.Settings.SelectSection(2); await window.Settings.ShowCodeAsync();
-        Check("Devices generates a real six-digit pairing window", runtime.Remote.Trust.Pairing.IsOpen && window.Settings.ActiveCode?.Length == 6);
-        // Credentials stay in the private scratch folder, never test logs/results.
-        await File.WriteAllTextAsync(Path.Combine(directory, "pair-code.txt"), window.Settings.ActiveCode);
+        window.Settings.SelectSection(2); await window.Settings.RenderAsync();
+        Check("Devices opens without a pairing code", !runtime.Remote.Trust.Pairing.IsOpen);
         await File.WriteAllTextAsync(Path.Combine(directory, "phone-ready"), "ready");
       }
       if (phase == "w4b")
@@ -135,10 +133,8 @@ internal static class IntegrationProof
         window.Settings.SelectSection(3); await window.Settings.RenderAsync();
         Check("Main MCP page lists the saved server", (await runtime.Mcp.ListAsync()).Any(s => s.Name == "w4b-configured"));
         await SnapshotAsync(directory, "08-mcp-servers");
-        window.Settings.SelectSection(2); await window.Settings.ShowCodeAsync();
-        Check("Main Devices creates a six-digit pairing offer", runtime.Remote.Trust.Pairing.IsOpen && window.Settings.ActiveCode?.Length == 6);
-        // The code stays in the private scratch state. Expire it before capture.
-        runtime.Remote.Trust.Pairing.Cancel(); window.Settings.ActiveCodeForProofClear(); await window.Settings.RenderAsync();
+        window.Settings.SelectSection(2); await window.Settings.RenderAsync();
+        Check("Main Devices opens without a pairing code", !runtime.Remote.Trust.Pairing.IsOpen);
         await SnapshotAsync(directory, "09-devices");
         await runtime.SetRemoteToolsAsync(true);
         await File.WriteAllTextAsync(Path.Combine(directory, "remote-ready"), "ready");
@@ -198,9 +194,8 @@ internal static class IntegrationProof
       {
         window.Model.Page = ShellPage.Settings; window.Settings.SelectSection(3); await window.Settings.RenderAsync();
         await SnapshotAsync(directory, "08-mcp-servers");
-        window.Settings.SelectSection(2); await window.Settings.ShowCodeAsync();
-        Check("Devices generates a real six-digit pairing window", runtime.Remote.Trust.Pairing.IsOpen && window.Settings.ActiveCode?.Length == 6);
-        await File.WriteAllTextAsync(Path.Combine(directory, "pair-code.txt"), window.Settings.ActiveCode);
+        window.Settings.SelectSection(2); await window.Settings.RenderAsync();
+        Check("Devices opens without a pairing code", !runtime.Remote.Trust.Pairing.IsOpen);
         await File.WriteAllTextAsync(Path.Combine(directory, "phone-ready"), "ready");
       }
       if (phase is "restart" or "recovery" or "settings")
@@ -210,11 +205,6 @@ internal static class IntegrationProof
         var until = DateTimeOffset.UtcNow.AddMinutes(30);
         while (!File.Exists(Path.Combine(directory, "phone-finish")) && DateTimeOffset.UtcNow < until)
         {
-          if (File.Exists(Path.Combine(directory, "new-code.request")))
-          {
-            File.Delete(Path.Combine(directory, "new-code.request")); await window.Settings.ShowCodeAsync();
-            await File.WriteAllTextAsync(Path.Combine(directory, "pair-code.txt"), window.Settings.ActiveCode);
-          }
           if (File.Exists(Path.Combine(directory, "approve.request")))
           {
             File.Delete(Path.Combine(directory, "approve.request"));
@@ -224,9 +214,8 @@ internal static class IntegrationProof
           }
           await Task.Delay(250);
         }
-        runtime.Remote.Trust.Pairing.Cancel(); window.Settings.ActiveCodeForProofClear(); await window.Settings.RenderAsync();
+        await window.Settings.RenderAsync();
         await SnapshotAsync(directory, "09-devices");
-        if (File.Exists(Path.Combine(directory, "pair-code.txt"))) File.Delete(Path.Combine(directory, "pair-code.txt"));
       }
     }
     catch (Exception ex) when (ex is not OutOfMemoryException)

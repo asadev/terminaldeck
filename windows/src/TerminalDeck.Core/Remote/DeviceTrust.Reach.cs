@@ -16,7 +16,7 @@ public sealed partial class DeviceTrust
   private bool pairingLockedByReach;
 
   /// While reach by account is live on this PC, no pairing code can be made or redeemed (owner, 13 Nov: devices join by
-  /// signing in). Off, pairing is exactly as before. Devices paired earlier keep working either way.
+  /// signing in). The app shows no code in either state. Devices paired earlier keep working either way.
   public bool PairingLockedByReach { get { lock (gate) return pairingLockedByReach; } }
   public void SetPairingLockedByReach(bool on)
   {

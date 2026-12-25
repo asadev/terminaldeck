@@ -7,6 +7,8 @@ using TerminalDeck.App.Integration;
 using System.Text;
 using System.Text.Json;
 using TerminalDeck.App.Shell;
+using TerminalSize = TerminalDeck.Core.Platform.TerminalSize;
+using TerminalSizeDelivery = TerminalDeck.Core.Sessions.TerminalSizeDelivery;
 
 namespace TerminalDeck.App.Views;
 
@@ -22,6 +24,9 @@ public sealed partial class SessionPane : Grid
   private bool initialized;
   private bool replayReady;
   private (int Cols, int Rows)? lastSize;
+  private readonly TerminalSizeDelivery sizes;
+  // The size the session last said it has, and the one asked for that it has not said yet.
+  private TerminalSize? heard, unheard;
   private readonly TaskCompletionSource ready = new();
   public Task Ready => ready.Task;
   public SessionDraft Draft => draft;
@@ -30,6 +35,7 @@ public sealed partial class SessionPane : Grid
   public SessionPane(SessionDraft session, AppDataRoot dataRoot, Action<string> showNotice, Action close, AppRuntime? services = null)
   {
     draft = session; root = dataRoot; notice = ShowSessionNotice; runtime = services;
+    sizes = new(async (size, ct) => await runtime!.Keeper.ResizeAsync(draft.Id, size, ct), TerminalSizeDelivery.LogIn(root.DirectoryPath));
     RowSpacing = 0;
     RowDefinitions.Add(new() { Height = GridLength.Auto });
     RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
@@ -66,9 +72,10 @@ public sealed partial class SessionPane : Grid
       ActualThemeChanged += async (_, _) => await ApplyTerminalThemeAsync();
       terminal = new WebView2 { DefaultBackgroundColor = Microsoft.UI.Colors.Transparent }; BuildTerminalActions(area); area.Children.Add(terminal); InitializeSessionNotices(area);
       if (session.IsLive) { session.PropertyChanged += DraftStateChanged; ShowEnded(IsEnded); }
+      GotFocus += (_, _) => Looked();
       Loaded += async (_, _) =>
       {
-        if (initialized || disposed) return;
+        if (initialized || disposed) { Looked(); return; }
         initialized = true;
         try
         {
@@ -101,6 +108,7 @@ public sealed partial class SessionPane : Grid
                 case "contextMenu": ShowTerminalMenu(); break;
                 case "ready":
                   PostTerminalTheme();
+                  PostSizing();
                   ApplyCopyOnSelect();
                   // Focused while the page was still loading (a new tab): put the cursor in it now.
                   if (terminal is { FocusState: not FocusState.Unfocused }) Post(new { type = "focus" });
@@ -116,10 +124,10 @@ public sealed partial class SessionPane : Grid
                   var cols = Math.Clamp(body.GetProperty("cols").GetInt32(), 20, 500);
                   var rows = Math.Clamp(body.GetProperty("rows").GetInt32(), 5, 200);
                   lastSize = (cols, rows);
-                  if (replayReady) await runtime.Keeper.ResizeAsync(draft.Id, new(cols, rows)); break;
+                  if (replayReady) AskSize(new(cols, rows)); break;
                 case "replayed" when runtime is not null && draft.IsLive:
                   replayReady = true;
-                  await ApplyReplaySizeAsync(Math.Clamp(body.GetProperty("cols").GetInt32(), 20, 500), Math.Clamp(body.GetProperty("rows").GetInt32(), 5, 200)); break;
+                  ApplyReplaySize(Math.Clamp(body.GetProperty("cols").GetInt32(), 20, 500), Math.Clamp(body.GetProperty("rows").GetInt32(), 5, 200)); break;
               }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException) { TerminalActionFailed(ex); }
@@ -184,6 +192,11 @@ public sealed partial class SessionPane : Grid
       foreground = $"#{foreground.Color.R:X2}{foreground.Color.G:X2}{foreground.Color.B:X2}" });
   }
   private void Post(object message) => terminal?.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(message));
+  // A running Claude Code session answers a new size with a whole clean screen; the old picture stands until then.
+  private void PostSizing()
+  {
+    Post(new { type = "sizing", mode = draft.IsLive && !ended && !IsEnded && TerminalDeck.Core.Sessions.TerminalRedraw.Applies(draft.Provider) ? "screen" : "now" });
+  }
   private async Task FollowAsync()
   {
     while (!stop.IsCancellationRequested)
@@ -192,14 +205,18 @@ public sealed partial class SessionPane : Grid
       try
       {
         await using var attachment = await runtime!.Keeper.AttachAsync(draft.Id, stop.Token);
-        replayReady = false;
+        replayReady = false; Heard(attachment.Snapshot.Session.ReplaySize);
         Post(new { type = "replay", data = attachment.Snapshot.Replay, cols = attachment.Snapshot.Session.ReplaySize?.Columns, rows = attachment.Snapshot.Session.ReplaySize?.Rows });
         ready.TrySetResult();
         ShowSessionNotice(""); ShowEnded(attachment.Snapshot.Session.State == TerminalDeck.Core.Sessions.SessionState.Exited);
         await foreach (var change in attachment.Events(stop.Token))
         {
+          if (change.Kind is "geometry" or "reset") Heard(change.ReplaySize);
           if (change.Kind == "data") Post(new { type = "data", data = change.Text });
-          if (change.Kind == "reset") { replayReady = false; Post(new { type = "replay", data = change.Text ?? "", cols = change.ReplaySize?.Columns, rows = change.ReplaySize?.Rows }); }
+          // The finished screen of a new size: the session has that size already.
+          if (change.Kind == "reset" && change.Redrawn) Post(new { type = "replay", redrawn = true, data = change.Text ?? "", cols = change.ReplaySize?.Columns, rows = change.ReplaySize?.Rows });
+          else if (change.Kind == "reset") { replayReady = false; Post(new { type = "replay", data = change.Text ?? "", cols = change.ReplaySize?.Columns, rows = change.ReplaySize?.Rows }); }
+          if (change.Kind == "geometry" && change.ReplaySize is { } given) Post(new { type = "size", cols = given.Columns, rows = given.Rows });
           if (change.Kind is "exit" or "status" or "reset") await runtime.RefreshSessionsAsync();
         }
       }
@@ -216,11 +233,15 @@ public sealed partial class SessionPane : Grid
   }
   // Rebuild at the source's recorded grid, then apply only the viewport's
   // actual fitted grid. No temporary shrink/restore can scramble a prompt.
-  private async Task ApplyReplaySizeAsync(int cols, int rows)
+  private void ApplyReplaySize(int cols, int rows)
   {
     var (finalCols, finalRows) = lastSize ?? (cols, rows);
-    if (!stop.IsCancellationRequested) await runtime!.Keeper.ResizeAsync(draft.Id, new(finalCols, finalRows));
+    if (!stop.IsCancellationRequested) AskSize(new(finalCols, finalRows));
   }
+  private void AskSize(TerminalSize size) { unheard = size == heard ? null : size; sizes.Ask(size); }
+  private void Heard(TerminalSize? size) { heard = size ?? heard; if (unheard == heard) unheard = null; }
+  // A size that has not arrived is asked for again at once when somebody looks at the session.
+  private void Looked() { if (replayReady && unheard is { } size) sizes.Ask(size); }
   internal async Task<string> ScreenForProofAsync()
   {
     if (terminal?.CoreWebView2 is not { } core) throw new IOException();
@@ -234,6 +255,6 @@ public sealed partial class SessionPane : Grid
     await core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"Enter\",\"code\":\"Enter\",\"windowsVirtualKeyCode\":13}");
     await core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":\"Enter\",\"code\":\"Enter\",\"windowsVirtualKeyCode\":13}");
   }
-  public void DisposeView() { TerminalAppearanceBridge.Changed -= TerminalAppearanceChanged; if (runtime is not null) runtime.General.Changed -= ApplyCopyOnSelect; draft.PropertyChanged -= DraftStateChanged; disposed = true; stop.Cancel(); terminal?.Close(); }
+  public void DisposeView() { TerminalAppearanceBridge.Changed -= TerminalAppearanceChanged; if (runtime is not null) runtime.General.Changed -= ApplyCopyOnSelect; draft.PropertyChanged -= DraftStateChanged; disposed = true; stop.Cancel(); sizes.End(); terminal?.Close(); }
 
 }
