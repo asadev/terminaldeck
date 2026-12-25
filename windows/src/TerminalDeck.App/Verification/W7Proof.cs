@@ -25,8 +25,6 @@ internal static class W7Proof
   {
     if (phase == "fix2") { await Fix2Proof.RunAsync(window, directory); return; }
     if (phase == "w9-theme") { await W9ThemeProof.RunAsync(window, directory); return; }
-    if (phase == "w9-hoot") { await W9PhoneProof.RunAsync(window, directory, hootOnly: true); return; }
-    if (phase == "w9-phone") { await W9PhoneProof.RunAsync(window, directory); return; }
     if (phase == "w9") { await W9Proof.RunAsync(window, directory); return; }
     if (phase.StartsWith("review-", StringComparison.Ordinal)) { await ReviewFixProof.RunAsync(window, directory, phase); return; }
     var passed = new List<string>(); var failed = new List<string>();
@@ -38,9 +36,9 @@ internal static class W7Proof
       var folder = Path.Combine(Directory.GetParent(runtime.Root.DirectoryPath)!.FullName, "sample-project"); Directory.CreateDirectory(folder);
       if (phase == "create")
       {
-        window.Model.Page = ShellPage.Settings; window.Settings.SelectSection(2); await window.Settings.ShowCodeAsync();
-        Check("Pairing shows an active code without signing in", window.Settings.ActiveCode?.Length == 6 && runtime.Remote.Trust.Pairing.IsOpen);
-        await SnapshotAsync(directory, "01-pairing-code"); runtime.Remote.Trust.Pairing.Cancel();
+        window.Model.Page = ShellPage.Settings; window.Settings.SelectSection(2); await window.Settings.RenderAsync();
+        Check("Devices opens without a pairing code", !runtime.Remote.Trust.Pairing.IsOpen);
+        await SnapshotAsync(directory, "01-devices");
         var row = await runtime.StartAsync("shell", folder, title: "W7 PowerShell"); window.OpenSession(row.Definition.Id);
         await UntilAsync(() => Task.FromResult(window.Model.Selected?.Id == row.Definition.Id));
         await window.WaitForTerminalsAsync().WaitAsync(TimeSpan.FromSeconds(40));
@@ -95,12 +93,10 @@ internal static class W7Proof
         foreach (var section in phase == "pages" ? new[] { 3 } : new[] { 0, 1, 2, 3 })
         {
           window.Model.Page = ShellPage.Settings; window.Settings.SelectSection(section);
-          if (section == 2) await window.Settings.ShowCodeAsync();
           if (section == 3 && (await runtime.Mcp.ListAsync()).Count == 0) await runtime.Mcp.AddAsync(new() { Name = "final-saved-server", Scope = "user", Transport = "http", Url = "http://127.0.0.1:1/mcp" });
           await window.Settings.RenderAsync(); await SnapshotAsync(directory, "09-settings-" + section);
         }
         Check("All accounts stay signed out", runtime.Accounts.List().All(a => !a.SignedIn));
-        runtime.Remote.Trust.Pairing.Cancel(); window.Settings.ActiveCodeForProofClear();
         var project = runtime.Projects.List().FirstOrDefault(p => p.Name == "Windows sample") ?? runtime.Projects.Create("Windows sample", folder);
         var agent = runtime.Agents.List().FirstOrDefault(a => a.Name == "Sample reviewer") ?? runtime.Agents.Save(new("sample-reviewer", "Sample reviewer", "codex", "Reviews project changes", ProjectId: project.Id));
         window.ShowProjectsForProof(); await SnapshotAsync(directory, "10-projects-list-light");
@@ -198,7 +194,6 @@ internal static class W7Proof
       if (phase == "cleanup")
       {
         foreach (var row in runtime.Sessions.Where(s => s.State != TerminalDeck.Core.Sessions.SessionState.Exited)) await runtime.StopAsync(row.Definition.Id);
-        runtime.Remote.Trust.Pairing.Cancel();
         foreach (var dataRoot in new[] { runtime.Root, AppDataRoot.Explicit(Path.Combine(runtime.Root.DirectoryPath, "fake-chat")) })
         {
           var vault = new WindowsCredentialStore(dataRoot);

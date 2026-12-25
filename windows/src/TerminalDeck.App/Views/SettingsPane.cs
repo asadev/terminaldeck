@@ -19,7 +19,6 @@ public sealed partial class SettingsPane : Grid
   private CancellationTokenSource? renderCancellation;
   public event Action? RenderCompleted;
   public string SelectedSection => (string?)destinations.SelectedItem ?? "Coding AIs";
-  public string? ActiveCode { get; private set; }
   public SettingsPane(ShellViewModel shell, AppRuntime services, int initialSection = 0, bool popupPresentation = false)
   {
     model = shell; runtime = services; PopupPresentation = popupPresentation;
@@ -46,18 +45,6 @@ public sealed partial class SettingsPane : Grid
     SelectIndex(index); DispatcherQueue.TryEnqueueHandled(async () => await RenderAsync());
   }
   public Task SelectSectionAsync(int index) { if (index == 0) installations.Clear(); SelectIndex(index); return RenderAsync(); }
-  internal void ActiveCodeForProofClear() => ActiveCode = null;
-  public async Task ShowCodeAsync()
-  {
-    var offer = await runtime.Remote.ShowCodeAsync(); ActiveCode = offer.Code;
-    await RenderAsync();
-    _ = ExpireAsync(offer.Code, offer.ExpiresAt);
-  }
-  private async Task ExpireAsync(string code, DateTimeOffset expires)
-  {
-    await Task.Delay(expires - DateTimeOffset.UtcNow > TimeSpan.Zero ? expires - DateTimeOffset.UtcNow : TimeSpan.Zero);
-    if (ActiveCode == code) { ActiveCode = null; await RenderAsync(); }
-  }
   public Task RenderAsync()
   {
     renderRequest++; renderCancellation?.Cancel();

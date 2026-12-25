@@ -39,8 +39,12 @@ public sealed record ReachPage
   public const string RemoveTitle = "Remove";
   /// One Remove means one thing.
   public const string RemoveMeans = "Remove does both: the device can no longer reach this PC, and this PC stops taking its synced changes.";
-  /// What every place that used to start the old way says while reach is on.
+  /// What every place that used to start the old way says.
   public const string JoinBySigningIn = "Devices now join by signing in to your Terminal Deck account on that device. There is nothing to set up on this PC.";
+  /// The Devices page's line where the pairing card stood, by what this PC still needs.
+  public const string JoinSignedOut = "Devices join by signing in. Sign in to your Terminal Deck account on this PC and on the other device.";
+  public const string JoinSignedIn = "Devices join by signing in to your Terminal Deck account.";
+  public const string JoinSwitchOff = "Devices join by signing in to your Terminal Deck account. Turn this on first.";
   public const string PairingLocked = "This PC is opened by signing in to your Terminal Deck account. Sign in on the other device instead.";
   public const string OldTitle = "Connected before accounts";
   public const string OldLine = "These were connected before you signed in. They keep working until you remove them; new devices join by signing in.";
@@ -49,13 +53,14 @@ public sealed record ReachPage
   public string Explanation { get; } = "";
   public IReadOnlyList<Row> Rows { get; } = [];
   public IReadOnlyList<string> Recent { get; } = [];
-  /// Whether any view may offer a pairing code (Devices page, its dialog, the empty state).
-  public bool OffersPairing => Mode != PageMode.On;
+  /// How a device joins; null while the switch is on, because its own line says it. No view offers a pairing code.
+  public string? JoinLine { get; }
   /// Whether any view may ask which folders or logins a device gets.
   public bool AsksFolders => Mode != PageMode.On;
 
   public ReachPage(ReachStatus status, double? nowMs = null)
   {
+    JoinLine = !status.SignedIn ? JoinSignedOut : status.Entitled != true ? JoinSignedIn : status.Enabled ? null : JoinSwitchOff;
     if (!status.SignedIn || status.Entitled != true) { Mode = PageMode.Hidden; return; }
     Mode = status.Enabled ? PageMode.On : PageMode.Off;
     Explanation = status.Enabled ? OnDetail : OffDetail;

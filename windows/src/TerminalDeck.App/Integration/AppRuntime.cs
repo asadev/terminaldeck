@@ -378,7 +378,7 @@ public sealed partial class AppRuntime : IAsyncDisposable
           if (c.Grant.DeviceId is not null) throw new McpRefusal("Open the web version from this computer.");
           await Remote.OpenWebAsync(!a.TryGetProperty("openBrowser", out var browserOpen) || browserOpen.GetBoolean()); break;
         case "start": await Remote.StartAsync(); break;
-        case "show-code": var offer = await Remote.ShowCodeAsync(); return JsonSerializer.SerializeToElement(new { code = offer.Code, expiresAt = offer.ExpiresAt });
+        case "show-code": throw new McpRefusal(TerminalDeck.Core.Remote.ReachPage.JoinBySigningIn);
         case "cancel-code": Remote.Trust.Pairing.Cancel(); break;
         case "approve": case "revoke":
           var id = a.GetProperty("deviceId").GetString()!; c.Require("devices", id);

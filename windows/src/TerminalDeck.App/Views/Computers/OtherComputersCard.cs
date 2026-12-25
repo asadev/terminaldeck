@@ -29,7 +29,7 @@ public sealed class OtherComputersCard : StackPanel
       finally { busy = false; pair.Content = "Pair"; pair.IsEnabled = PairingCode.Normalize(code.Text) is not null; }
     };
     var entry = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center }; entry.Children.Add(code); entry.Children.Add(pair);
-    Children.Add(Settings.SettingsPanel.SettingRow("Pair another computer", "Enter the code shown on the other computer to use its sessions, Hoot, services and screens. That computer chooses your access.", entry));
+    Children.Add(Settings.SettingsPanel.SettingRow("Pair another computer", "Your computers join by signing in. For a Linux server, enter the code it shows. That server chooses your access.", entry));
     notice.Margin = new Thickness(12, 0, 12, 0); rows.Margin = new Thickness(12, 0, 12, 0);
     Children.Add(notice); Children.Add(rows);
     Loaded += (_, _) => { service.Changed += Changed; Render(); };

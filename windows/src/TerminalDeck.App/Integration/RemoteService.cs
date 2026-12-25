@@ -47,7 +47,6 @@ public sealed partial class RemoteService : IAsyncDisposable
   private NoiseIdentity? identity;
   private RelayHostClient? relay;
   private CancellationTokenSource? relayRun;
-  private CancellationTokenSource? pairingStop;
   public IRelayReceiverApplication? ReceiverApplication { get; set; }
   public IRelayMcpApplication? McpBridge { get; set; }
   // stream step 2 (dc2): the WebRTC stack for the direct link; null = every link fails with the reason (direct only).
@@ -145,32 +144,6 @@ public sealed partial class RemoteService : IAsyncDisposable
     if (value is { Length: 32 }) return value;
     if (value is not null) CryptographicOperations.ZeroMemory(value);
     value = RandomNumberGenerator.GetBytes(32); await secrets.WriteAsync(name, value); return value;
-  }
-  public async Task<PairingOffer> ShowCodeAsync()
-  {
-    // Reach by account live: devices join by signing in; the code stays only behind the switch being off.
-    if (Trust.PairingLockedByReach) throw new InvalidOperationException(ReachPage.PairingLocked);
-    cloudLifecycle.RequireAllowed(); await StartAsync();
-    await lifecycleGate.WaitAsync(stop.Token);
-    try
-    {
-      cloudLifecycle.RequireAllowed();
-      pairingStop?.Cancel();
-      var offer = Trust.Pairing.Create();
-      pairingStop = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-      pairingStop.CancelAfter(TimeSpan.FromSeconds(60));
-      var token = pairingStop.Token;
-      var rendezvous = PairingCode.Derive(offer.Code);
-      var beacon = new RendezvousBeacon(new(RelayEndpoint.Default, PairingCode.HostId(hostSecret!), identity!.PublicKey, Environment.MachineName, "win32"), offer.ExpiresAt, TimeProvider.System);
-      tasks.Add(RunBeaconAsync(rendezvous, beacon, token));
-      Changed?.Invoke(); return offer;
-    }
-    finally { lifecycleGate.Release(); }
-  }
-  private static async Task RunBeaconAsync(RendezvousIdentity identity, RendezvousBeacon beacon, CancellationToken ct)
-  {
-    using (identity)
-    using (var client = RelayHostClient.ForRendezvous(RelayEndpoint.Default, identity, beacon)) await client.RunAsync(ct);
   }
   // Approving a phone (and the sessions it sees) is AppRuntime.ApprovePhone / SetPhoneWorkspace: one writer.
   public async ValueTask DisposeAsync()
