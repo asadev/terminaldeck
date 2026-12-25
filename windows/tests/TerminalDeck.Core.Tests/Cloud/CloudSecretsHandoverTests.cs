@@ -205,6 +205,22 @@ public sealed class CloudSecretsHandoverTests
   }
 
   [Fact]
+  public async Task A_key_change_that_stopped_after_the_Cloud_took_it_is_finished_from_this_PCs_own_copy()
+  {
+    var (service, a, _, _) = await Three();
+    var old = a.Root;
+    service.FailEnvelopeReads = true;
+    await Assert.ThrowsAsync<CloudFailure>(() => a.Handover.KeyChangeAsync());
+    Assert.Equal(2, service.Epoch);
+    Assert.Equal(old, a.Root);
+    service.FailEnvelopeReads = false;
+    Assert.Equal(CloudSecretsKeyChange.TookCopy, await a.Handover.KeyChangeAsync());
+    Assert.Equal(2, a.Local.Read()!.Epoch);
+    Assert.NotEqual(old, a.Root);
+    Assert.Equal(old, a.Local.Archived(1)!.Root);
+  }
+
+  [Fact]
   public async Task A_copy_from_an_author_this_PC_does_not_list_is_never_taken()
   {
     var (service, a, b, _) = await Three();

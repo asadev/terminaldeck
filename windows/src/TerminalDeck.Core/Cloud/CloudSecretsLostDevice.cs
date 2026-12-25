@@ -139,6 +139,8 @@ public sealed partial class CloudSecretsHandover
   /// A copy of the NEW generation another of his devices sealed for this PC at a key change. Taken only when this PC
   /// holds an older key, the copy is addressed to this PC at the Cloud's current generation, and its author is a
   /// COMPUTER on this PC's own trusted list with exactly that signing key (never the service's word alone).
+  /// Also the copy THIS PC sealed for itself, when its own key change stopped between the Cloud's yes and the save here:
+  /// signed by this PC's own key from the local registration, exactly as `ReopenOwnCopyAsync`.
   public async Task<bool> TakeKeyChangeCopyAsync()
   {
     using var _ = await EnterAsync();
@@ -149,20 +151,25 @@ public sealed partial class CloudSecretsHandover
     CloudSecretsEnvelopeReceipt? receipt = null;
     try { receipt = await control.EnvelopeAsync(); } catch (Exception) { }
     if (status.State != CloudSecretsStatus.Ready || held!.Epoch >= status.Epoch || receipt is null || receipt.Epoch != status.Epoch || receipt.Version != status.Version
-      || receipt.DeviceEnvelope.TargetDeviceId != Device.DeviceId || receipt.DeviceEnvelope.AuthorDeviceId == Device.DeviceId || receipt.DeviceEnvelope.AuthorDeviceId == "recovery")
+      || receipt.DeviceEnvelope.TargetDeviceId != Device.DeviceId || receipt.DeviceEnvelope.AuthorDeviceId == "recovery")
       return false;
     if (HighestEpochSeen() is not { } highest || receipt.Epoch < highest) return false;
-    var author = await control.RegisteredDeviceAsync(receipt.DeviceEnvelope.AuthorDeviceId);
-    if (automatic?.Pinned(author.DeviceId) is not { } pinned || !pinned.SameKey(author.SignPublicJwk) || !pinned.IsComputer || !CloudSecretsKinds.SameKind(pinned.Platform, author.Platform))
+    var (authorId, authorKey, source) = (Device.DeviceId, Device.SignPublicJwk, "this PC's own copy");
+    if (receipt.DeviceEnvelope.AuthorDeviceId != Device.DeviceId)
     {
-      log("saved passwords: a new key copy was not taken: its author is not one of your computers listed on this PC");
-      return false;
+      var author = await control.RegisteredDeviceAsync(receipt.DeviceEnvelope.AuthorDeviceId);
+      if (automatic?.Pinned(author.DeviceId) is not { } pinned || !pinned.SameKey(author.SignPublicJwk) || !pinned.IsComputer || !CloudSecretsKinds.SameKind(pinned.Platform, author.Platform))
+      {
+        log("saved passwords: a new key copy was not taken: its author is not one of your computers listed on this PC");
+        return false;
+      }
+      (authorId, authorKey, source) = (author.DeviceId, pinned.SignKey, pinned.Name);
     }
     var recovery = await control.RecoveryChallengeAsync(KeyHash);
     if (recovery.Epoch != receipt.Epoch || recovery.Version != receipt.Version) throw new CloudFailure("version_changed");
-    var body = CloudKeyWrap.Unwrap(receipt.DeviceEnvelope, subject, Device.DeviceId, receipt.Epoch, recovery.RecoveryEnvelope.Version, author.DeviceId, pinned.SignKey, shared);
+    var body = CloudKeyWrap.Unwrap(receipt.DeviceEnvelope, subject, Device.DeviceId, receipt.Epoch, recovery.RecoveryEnvelope.Version, authorId, authorKey, shared);
     await KeepOpenedAsync(body, receipt, recovery);
-    log("saved passwords: took the new key from " + pinned.Name + " after a key change");
+    log("saved passwords: took the new key from " + source + " after a key change");
     return true;
   }
 

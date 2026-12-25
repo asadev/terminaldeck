@@ -42,6 +42,8 @@ internal sealed class CloudSecretsFakeService
   /// Rotate: copies the service cannot take, by target id (its code).
   public readonly Dictionary<string, string> RefuseCopyFor = new(StringComparer.OrdinalIgnoreCase);
   public readonly List<string> Calls = [];
+  /// The read of a device's own copy gets no answer (a dropped line).
+  public bool FailEnvelopeReads { get; set; }
 
   public void Add(CloudDeviceRegistration registration) => Devices[registration.DeviceId] = new Device { Registration = registration };
   private static void Check(bool ok, string code = "invalid_request", int status = 400) { if (!ok) throw new CloudFailure(code, status); }
@@ -96,6 +98,7 @@ internal sealed class CloudSecretsFakeService
             ("removedName", CloudJson.From(due.RemovedName)), ("holders", CloudJson.Arr(Devices.Values.Where(d => d.Status == "active" && IsApproved(d)
               && d.Registration.DeviceId != due.RemovedDeviceId).Select(d => CloudJson.From(d.Registration.DeviceId))))) : null));
       case "GET /secrets/envelope":
+        Check(!FailEnvelopeReads, "unavailable", 503);
         Check(State == "ready", "secrets_locked", 403);
         Check(c.Envelope?.Epoch == Epoch, "secrets_locked", 403);
         return CloudJson.Obj(("epoch", CloudJson.From(Epoch)), ("version", CloudJson.From(V)), ("deviceEnvelope", c.Envelope!.ToJson()));
