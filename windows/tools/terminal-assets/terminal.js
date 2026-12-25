@@ -89,10 +89,22 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 term.onData(data => send({ type: 'input', data }))
 term.onTitleChange(title => send({ type: 'title', title }))
 term.onBell(() => send({ type: 'bell' }))
+// Copy gives what was highlighted, not what the program has printed over it since,
+// and also after xterm dropped the highlight itself (full-screen view, reset, mouse
+// reports). The text is taken when the button is released or a search selects a
+// match, and forgotten when the person clicks, selects again, types or pastes.
+let highlighted = ''
+let pressed = false
+const forgetHighlighted = () => { highlighted = '' }
+const selectedText = () => highlighted || term.getSelection()
+term.element.addEventListener('mousedown', event => { if (event.button === 0) { pressed = true; forgetHighlighted() } }, true)
+window.addEventListener('mouseup', event => { if (event.button === 0 && pressed) { pressed = false; highlighted = term.getSelection() } }, true)
+term.onKey(forgetHighlighted)
+for (const name of ['input', 'paste']) term.textarea.addEventListener(name, forgetHighlighted)
 term.attachCustomKeyEventHandler(event => {
-  if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && event.code === 'KeyC' && term.hasSelection()) {
+  if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && event.code === 'KeyC' && selectedText()) {
     event.preventDefault()
-    send({ type: 'copy', text: term.getSelection() })
+    send({ type: 'copy', text: selectedText() })
     return false
   }
   if (event.type === 'keydown' && event.ctrlKey && event.code === 'KeyV') { event.preventDefault(); send({ type: 'pasteRequest' }); return false }
@@ -101,8 +113,8 @@ term.attachCustomKeyEventHandler(event => {
   return true
 })
 let copyOnSelect = false
-term.element.addEventListener('pointerup', () => {
-  if (copyOnSelect && term.hasSelection()) send({ type: 'copy', text: term.getSelection() })
+term.element.addEventListener('pointerup', event => {
+  if (event.button === 0 && copyOnSelect && term.hasSelection()) send({ type: 'copy', text: term.getSelection() })
 })
 term.element.addEventListener('contextmenu', event => { event.preventDefault(); send({ type: 'contextMenu' }) })
 search.onDidChangeResults(result => send({ type: 'findResult', index: result.resultIndex, count: result.resultCount }))
@@ -188,6 +200,21 @@ function returnTo(place) {
   for (let after = 0; row > 0 && after < place;) after += letters(--row)
   term.scrollToLine(row)
 }
+// The browser can report the emptied screen's scroll place after the new screen stands, and xterm then
+// goes there: to the top. So the place is kept for a few frames, unless the person scrolls meanwhile.
+let holding = 0
+function holdPlace(end) {
+  const turn = ++holding, row = term.buffer.active.viewportY, cols = term.cols
+  let frames = 4
+  const hold = () => {
+    if (turn !== holding || replaying || (!end && term.cols !== cols)) return
+    if (end) term.scrollToBottom()
+    else if (term.buffer.active.viewportY !== row) term.scrollToLine(row)
+    if (--frames) requestAnimationFrame(hold)
+  }
+  requestAnimationFrame(hold)
+}
+for (const name of ['wheel', 'pointerdown', 'keydown']) screen.addEventListener(name, () => { holding++ }, { capture: true, passive: true })
 new ResizeObserver(scheduleFit).observe(screen)
 // A DPI change (moving between 100/125/150% displays) can keep the CSS size
 // while changing the cell size; refit so rows still fit the visible area.
@@ -241,6 +268,7 @@ window.chrome?.webview?.addEventListener('message', event => {
           if (replayPending.length) { const pending = replayPending.join(''); replayPending = []; term.write(pending, finished); return }
           replaying = false
           returnTo(place)
+          holdPlace(!place)
           if (message.redrawn === true) {
             // It is the answer, unless the box has moved on since.
             if (asked && asked.cols === term.cols && asked.rows === term.rows) { clearTimeout(asked.timer); asked = null }
@@ -271,8 +299,8 @@ window.chrome?.webview?.addEventListener('message', event => {
       if (Number.isFinite(message.size)) term.options.fontSize = Math.max(9, Math.min(24, message.size))
       scheduleFit(); break
     case 'clear': term.clear(); break
-    case 'paste': if (typeof message.text === 'string') term.paste(message.text); break
-    case 'copy': if (term.hasSelection()) send({ type: 'copy', text: term.getSelection() }); break
+    case 'paste': if (typeof message.text === 'string') { forgetHighlighted(); term.paste(message.text) } break
+    case 'copy': if (selectedText()) send({ type: 'copy', text: selectedText() }); break
     case 'copyOnSelect': copyOnSelect = message.enabled === true; break
     case 'focus': term.focus(); break
     case 'find':
@@ -280,6 +308,7 @@ window.chrome?.webview?.addEventListener('message', event => {
         if (!message.query) search.clearDecorations()
         else if (message.direction === 'previous') search.findPrevious(message.query, { decorations: {} })
         else search.findNext(message.query, { decorations: {} })
+        if (message.query) highlighted = term.getSelection()
       }
       break
   }

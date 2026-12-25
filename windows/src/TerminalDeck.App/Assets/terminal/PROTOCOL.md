@@ -31,7 +31,7 @@ Selection uses the usual mouse gestures. Ctrl+Shift+C copies selected text; ordi
 W12 explicit view actions:
 
 - Host `paste` with `text` uses xterm paste semantics and adds no Return.
-- Host `copy` requests the actual selection; host `focus` returns terminal focus.
+- Host `copy` requests the text as it was highlighted, also after the program printed over it or changed the screen, until the person clicks, selects again, types or pastes; host `focus` returns terminal focus.
 - Host `copyOnSelect` with `enabled` affects user pointer selection only.
 - Page `copy` with `text` is sent after Copy or opted-in pointer selection.
 - Page `pasteRequest`, `findRequest`, `findNext` (`previous` boolean), and `contextMenu` ask the owning native view to act.
