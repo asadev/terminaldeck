@@ -1,0 +1,275 @@
+using System.Text.RegularExpressions;
+using TerminalDeck.Core.Platform;
+using TerminalDeck.Core.Sessions;
+
+namespace TerminalDeck.Core.Tests.Sessions;
+
+// 26 Dec: Claude Code had made its conversation shorter by itself, and the next new size of the terminal took away everything
+// from before that. A redraw only takes away rows that the fresh drawing has. The Mac's tests (TerminalRedrawKeepsTextTests),
+// here behind both kinds of console host: one that paints its own cut screen first, and one that passes the marks on.
+public sealed partial class TerminalRedrawTests
+{
+  // A made-up conversation, printed as Claude Code prints one.
+  private static readonly string[] Header = ["▐▛███▜▌   Claude Code v2.1.355", "▝▜█████▛▘  Opus with medium effort · Max", "  ▘▘ ▝▝    ~/Projects/A Shop With A Long Name", ""];
+  private static readonly string[] Note = ["✻ Conversation compacted (ctrl+o for history)", ""];
+  private static string[] TextBox(int cols) => [new('─', cols), "❯ ", new('─', cols), "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"];
+  private static string[] Wrapped(string text, int cols)
+  {
+    var rows = new List<string> { "" };
+    foreach (var word in text.Split(' '))
+    {
+      if (rows[^1].Length + word.Length + 1 > cols - 4) rows.Add(" ");
+      rows[^1] += (rows[^1].Length == 0 ? "" : " ") + word;
+    }
+    return [.. rows, ""];
+  }
+  private static string[] Tool(string name, int number, int cols) => Wrapped($"● Bash(S=/private/tmp/work/a-folder-with-a-long-name/scratchpad; python3 -I \"$S/step.py\" {name}-{number})", cols)[..^1];
+  // Tool rows that all begin alike, a sentence now and then, one long answer with a table.
+  private static string[] Talk(string name, int count, int cols) => Enumerable.Range(0, count).SelectMany(number => (string[])[.. Tool(name, number, cols), "  ⎿  (No output)", "     … +23 lines (ctrl+o to expand)", "",
+    .. number % 4 == 1 ? (string[])["  Calling deck-control 3 times… (ctrl+o to expand)", ""] : [],
+    .. number % 5 == 2 ? Wrapped($"● Sentence {name}-{number} says what was found in this step and what is done about it, long enough to be cut in two rows at a narrow width.", cols) : []]).ToArray();
+  private static string[] Answer(int cols)
+  {
+    var wide = cols - 24; string Edge(char a, char b, char c) => a + new string('─', 12) + b + new string('─', wide) + c;
+    var rows = new List<string>([.. Wrapped("● The long answer above the cut: everything that was found, in one table, with the next step at its end.", cols), Edge('┌', '┬', '┐')]);
+    for (var number = 1; number <= 8; number++)
+    {
+      var parts = Wrapped($"Finding number {number} of the long answer, told in a whole sentence so that a narrow table needs several rows for it.", wide)[..^1];
+      for (var at = 0; at < parts.Length; at++) rows.Add("│ " + (at == 0 ? $"Finding{number}" : "").PadRight(11) + "│ " + parts[at].Trim().PadRight(wide - 1) + "│");
+      rows.Add(number < 8 ? Edge('├', '┼', '┤') : Edge('└', '┴', '┘'));
+    }
+    return [.. rows, "", .. Wrapped("The last sentence of the long answer.", cols)];
+  }
+
+  // A program that draws it, and the console host between it and the session.
+  private const string BackUp = "\r\n\u001b[2C\u001b[3A";
+  // The rest of the row is wiped, but not behind its last column: that would wipe the last letter.
+  private static string Wiped(string row, int cols) => row.Length < cols ? row + "\u001b[K" : row;
+  private static string Drawn(IEnumerable<string> rows, int cols, int height, bool marks) => (marks ? "\u001b[?2026h" : "") + "\u001b[H" + string.Join("\r\n", rows.TakeLast(height - 1).Select(r => Wiped(r, cols))) + "\u001b[J" + BackUp + (marks ? "\u001b[?2026l" : "");
+  // Rows that are printed above the text box.
+  private static string More(IEnumerable<string> rows, int cols) => "\u001b[1A\r\u001b[J" + string.Join("\r\n", rows.Concat(TextBox(cols))) + BackUp;
+  private static TerminalRedraw.Piece Printed(IEnumerable<string> rows, int cols) => new(string.Join("\r\n", rows.Concat(TextBox(cols))) + BackUp, new(cols, 40));
+  private static TerminalRedraw.Piece Add(TerminalRedraw.Piece kept, string text) => kept with { Text = kept.Text + text };
+  private static string[] Texts(TerminalRedraw.Piece kept) => Shown(kept.Text, kept.Size);
+  // What the console host has of it: the screen, never the history.
+  private static string[] Screen(TerminalRedraw.Piece kept) { var sheet = new TerminalSheet(kept.Size); sheet.Feed(kept.Text); return [.. sheet.Filled.Skip(sheet.Past).Select(r => r.Text)]; }
+  // The console host's own painting: the rows of its screen, cut where the new width ends. A row written up to its last
+  // column runs on into the next one, so on a wider screen both stand in one row.
+  private static string Painted(IEnumerable<string> screen, int from, int cols, int height)
+  {
+    var lines = new List<string>(); var runs = false;
+    foreach (var row in screen) { if (runs) lines[^1] += row; else lines.Add(row); runs = row.Length == from; }
+    // The cursor is behind the box's mark again.
+    var rows = lines.SelectMany(r => r.Length == 0 ? [""] : r.Chunk(cols).Select(c => new string(c))).TakeLast(height - 1).ToList(); var at = rows.FindLastIndex(r => r.Contains('❯'));
+    return "\u001b[H" + string.Join("\r\n", rows.Select(r => Wiped(r, cols))) + "\u001b[J" + $"\u001b[{at + 1};{rows[at].LastIndexOf('❯') + 3}H";
+  }
+  // early: printed before the console host paints for the new size. between: after that, before the program draws.
+  private static (TerminalRedraw.Piece Kept, TerminalRedraw.Measure Measure) Redraw(TerminalRedraw.Piece kept, int cols, Func<int, IEnumerable<string>> tree, bool marks = false, string early = "", string between = "", IReadOnlyList<TerminalRedraw.Piece>? overtaken = null)
+  {
+    var size = new TerminalSize(cols, 40); var tall = TerminalRedraw.TallRows(size)!.Value; string[] rows = [.. Header, .. tree(cols), .. TextBox(cols)];
+    var onTall = early + (marks ? "" : Painted(Screen(Add(kept, early)), kept.Size.Columns, cols, tall)) + between + Drawn(rows, cols, tall, marks);
+    var onReal = (marks ? "" : Painted(rows.TakeLast(39), cols, cols, 40)) + Drawn(rows, cols, 40, marks);
+    var text = TerminalRedraw.Compose(TerminalRedraw.Before.Read([kept])!, size, tall, onTall, true, onReal, "", out var rest, out var measure, overtaken);
+    Assert.Equal("", rest); return (new(Assert.IsType<string>(text), size), measure);
+  }
+  // How often each step's own words are there.
+  private static int[] Times(string name, int count, string[] rows) { var all = string.Concat(rows).Replace(" ", ""); return Enumerable.Range(0, count).Select(n => all.Split($"{name}-{n})").Length - 1).ToArray(); }
+  private static int Rows(string words, string[] rows) => rows.Count(r => r.Contains(words));
+  private static void EachOnce(string name, int count, string[] rows, string what) => Assert.True(Times(name, count, rows).All(n => n == 1), $"{what}, {name}: {string.Join(' ', Times(name, count, rows))}");
+  private static readonly bool[] Both = [false, true];
+
+  // A session drawn before (its header at the top), a long answer, a shortening, the newest part. again: the header is
+  // printed once more at the shortening.
+  private static TerminalRedraw.Piece Shortened(bool again) => Add(Add(Printed([.. Header, .. Note, .. Talk("early", 40, 160), .. Answer(160), .. Talk("late", 6, 160)], 160),
+    More([.. again ? Header : [], .. Note], 160)), More(Talk("new", 30, 160), 160));
+  private static string[] Newest(int cols) => [.. Note, .. Talk("new", 30, cols)];
+  private static void AllThere(TerminalRedraw.Piece kept, string what)
+  {
+    var rows = Texts(kept); EachOnce("early", 40, rows, what); EachOnce("late", 6, rows, what); EachOnce("new", 30, rows, what);
+    Assert.Equal(1, Rows("The long answer above the cut", rows)); Assert.Equal(1, Rows("The last sentence of the long answer", rows));
+    for (var number = 1; number <= 8; number++) Assert.Equal(1, Rows($"Finding{number}", rows));
+    var places = new[] { "early-0)", "The long answer above", "late-0)", "new-0)", "new-29)" }.Select(w => Array.FindIndex(rows, r => r.Contains(w))).ToArray();
+    Assert.Equal(places.Order(), places); Assert.Equal(1, Rows("⏵⏵ auto mode", rows)); Assert.Equal(1, rows.Count(r => r.Trim() == "❯"));
+  }
+
+  [Fact] public void TextFromBeforeAShorteningStays()
+  {
+    foreach (var marks in Both) foreach (var again in Both)
+    {
+      var (kept, measure) = Redraw(Shortened(again), 160, Newest, marks); AllThere(kept, $"marks {marks}, header again {again}");
+      Assert.True(measure.Found); Assert.True(measure.Kept > 200); Assert.Equal(0, measure.Copies);
+      AllThere(Redraw(Shortened(again), 200, Newest, marks).Kept, $"wider, marks {marks}, header again {again}");
+      // Narrower the old rows are cut by the terminal; their words are all there.
+      var rows = Texts(Redraw(Shortened(again), 90, Newest, marks).Kept);
+      EachOnce("early", 40, rows, "narrow"); EachOnce("late", 6, rows, "narrow"); EachOnce("new", 30, rows, "narrow"); Assert.Equal(8, Regex.Count(string.Concat(rows), @"Finding\d"));
+    }
+  }
+  // Narrow and wide again, more text and one more; and a panel that is opened and closed all day adds nothing.
+  [Fact] public void ManyRedrawsAfterAShorteningKeepItAndAddNothing()
+  {
+    foreach (var marks in Both) foreach (var again in Both)
+    {
+      var kept = Redraw(Redraw(Shortened(again), 90, Newest, marks).Kept, 160, Newest, marks).Kept; AllThere(kept, "narrow and wide");
+      kept = Add(kept, More(Talk("after", 5, 160), 160)); string[] Tree(int cols) => [.. Newest(cols), .. Talk("after", 5, cols)];
+      kept = Redraw(kept, 160, Tree, marks).Kept; AllThere(kept, "and once more"); var rows = Texts(kept).Length;
+      for (var turn = 0; turn < 4; turn++) { kept = Redraw(Redraw(kept, 90, Tree, marks).Kept, 160, Tree, marks).Kept; Assert.Equal(rows, Texts(kept).Length); }
+      AllThere(kept, "a panel opened and closed"); EachOnce("after", 5, Texts(kept), "a panel opened and closed");
+    }
+  }
+  [Fact] public void SeveralShorteningsKeepEveryPart()
+  {
+    foreach (var marks in Both) foreach (var between in Both)
+    {
+      var kept = Shortened(false); if (between) kept = Redraw(kept, 160, Newest, marks).Kept;
+      kept = Redraw(Add(kept, More([.. Note, .. Talk("third", 7, 160)], 160)), 160, cols => [.. Note, .. Talk("third", 7, cols)], marks).Kept;
+      AllThere(kept, $"a redraw between {between}"); EachOnce("third", 7, Texts(kept), $"a redraw between {between}");
+    }
+  }
+  // A few short words of his own just before the shortening, all of which stand somewhere in the newest part too.
+  [Fact] public void AShortMessageBeforeAShorteningStays()
+  {
+    var kept = Add(Printed([.. Header, .. Note, "❯ do this step", "", "❯ what", ""], 160), More([.. Note, .. Talk("new", 30, 160)], 160));
+    foreach (var marks in Both) foreach (var cols in new[] { 160, 90 })
+    {
+      var rows = Texts(Redraw(kept, cols, Newest, marks).Kept);
+      Assert.Equal(1, Rows("❯ do this step", rows)); Assert.Equal(1, Rows("❯ what", rows)); EachOnce("new", 30, rows, $"{cols}");
+    }
+  }
+  // The drawing's words are nowhere on the old screen: nothing is known of what it replaces, so nothing goes.
+  [Fact] public void ADrawingWithOtherWordsTakesNothingAway()
+  {
+    foreach (var marks in Both) { var kept = Redraw(Shortened(false), 160, cols => Talk("other", 30, cols), marks).Kept; AllThere(kept, "other words"); EachOnce("other", 30, Texts(kept), "other words"); }
+  }
+
+  // Tools whose rows begin alike, of whose output another number of rows is shown at every width.
+  private static string[] Tools(string name, int count, int cols) => Enumerable.Range(0, count).SelectMany(number =>
+  {
+    var shown = cols < 120 ? 1 + number % 2 : 3;
+    return (string[])[.. Tool(name, number, cols), .. Enumerable.Range(0, shown).Select(at => (at == 0 ? "  ⎿  " : "     ") + $"output {at} of {name} number {number}"), $"     … +{30 + number % 3 - shown} lines (ctrl+o to expand)", ""];
+  }).ToArray();
+  [Fact] public void OutputShownShorterAtAnotherWidthAddsNothing()
+  {
+    foreach (var marks in Both)
+    {
+      string[] Tree(int cols) => [.. Note, .. Tools("now", 25, cols)];
+      var kept = Redraw(Add(Printed([.. Header, .. Tools("old", 12, 160)], 160), More(Tree(160), 160)), 160, Tree, marks).Kept; var first = Texts(kept).Length;
+      for (var turn = 1; turn <= 4; turn++)
+      {
+        var narrow = Redraw(kept, 90, Tree, marks).Kept; EachOnce("now", 25, Texts(narrow), $"narrow {turn}");
+        kept = Redraw(narrow, 160, Tree, marks).Kept; Assert.Equal(first, Texts(kept).Length);
+      }
+      var rows = Texts(kept); Assert.Equal(37, Rows("lines (ctrl+o", rows));
+      foreach (var (name, count) in new[] { ("old", 12), ("now", 25) })
+      {
+        EachOnce(name, count, rows, "wide");
+        for (var number = 0; number < count; number++) for (var at = 0; at < 3; at++) Assert.Equal(1, rows.Count(r => r.EndsWith($"output {at} of {name} number {number}", StringComparison.Ordinal)));
+      }
+    }
+  }
+
+  // The same few commands before and after the shortening, each with its own output: one from before it is not taken for the
+  // newer one with the same title, whose output the drawing has. Also in a long session.
+  [Fact] public void CommandsWithTheSameTitleKeepTheirOwnOutput()
+  {
+    string[] titles = ["git status", "ls -la", "python3 -I check.py", "swift build 2>&1 | tail -5"];
+    string[] Commands(string name, int count) => Enumerable.Range(0, count).SelectMany(n => (string[])[$"● Bash({titles[(n * 7_919 + n / 3 * 104_729) / 7 % titles.Length]})", $"  ⎿  value ({name}-{n})", $"     and ({name}-more-{n})", "",
+      .. n % 3 == 1 ? (string[])[$"● Then ({name}-said-{n}) was clear, {name.Length * 1_000 + n}{n * 62_710_561L}.", ""] : []]).ToArray();
+    var news = More(Note, 160) + More(Commands("now", 9), 160);
+    foreach (var (earlier, cols) in new[] { (0, 160), (0, 200), (900, 160) })
+    {
+      var kept = Printed([.. Header, .. Commands("first", earlier), .. Commands("old", 14)], 160);
+      foreach (var marks in Both) foreach (var (what, saved, early, between) in new[] { ("before", Add(kept, news), "", ""), ("while it waits", kept, news, ""), ("after the console host painted", kept, "", news) })
+      {
+        var (after, measure) = Redraw(saved, cols, _ => [.. Note, .. Commands("now", 9)], marks, early, between); var rows = Texts(after); var here = $"{what}, {cols}, {earlier} before, marks {marks}";
+        foreach (var (name, count) in new[] { ("old", 14), ("now", 9), ("first", earlier) })
+        {
+          EachOnce(name, count, rows, here); EachOnce(name + "-more", count, rows, here);
+          Assert.Equal(Enumerable.Range(0, count).Select(n => n % 3 == 1 ? 1 : 0), Times(name + "-said", count, rows));
+        }
+        Assert.Equal(earlier + 23, Rows("● Bash(", rows)); Assert.True(measure.Found, here);
+      }
+    }
+  }
+  // Text and a shortening while a redraw waits, before and after the console host painted.
+  [Fact] public void TextPrintedWhileARedrawWaitsStays()
+  {
+    var kept = Printed([.. Header, .. Talk("early", 40, 160), .. Answer(160)], 160); var late = More(Talk("late", 6, 160), 160); var rest = More(Note, 160) + More(Talk("new", 30, 160), 160);
+    foreach (var marks in Both) foreach (var cols in new[] { 160, 200, 90 }) foreach (var (early, between) in new[] { (late + rest, ""), ("", late + rest), (late, rest) })
+    {
+      var (after, measure) = Redraw(kept, cols, Newest, marks, early, between); var here = $"{cols}, marks {marks}, early {early.Length}";
+      if (cols >= 160) AllThere(after, here);
+      foreach (var (name, count) in new[] { ("early", 40), ("late", 6), ("new", 30) }) EachOnce(name, count, Texts(after), here);
+      Assert.True(measure.Old > Texts(kept).Length); Assert.True(measure.Kept > 200);
+    }
+  }
+  // Another size came before the first was finished: what was printed for the first one is asked too.
+  [Fact] public void TextPrintedForAnOvertakenSizeStays()
+  {
+    var kept = Printed([.. Header, .. Talk("early", 40, 160), .. Answer(160)], 160); var rest = More(Talk("late", 6, 160), 160) + More(Note, 160) + More(Talk("new", 30, 160), 160);
+    foreach (var painted in Both)
+    {
+      var tall = Painted(Screen(kept), 160, 200, 1000); var text = painted ? tall + rest : rest + tall;
+      AllThere(Redraw(kept, 160, Newest, overtaken: [new(text, new(200, 1000))]).Kept, $"painted {painted}");
+    }
+  }
+  // Without a shortening the drawing has all of it: nothing stands twice.
+  [Fact] public void TextFromInBetweenThatIsDrawnStandsOnce()
+  {
+    var kept = Printed([.. Header, .. Talk("early", 10, 160)], 160);
+    foreach (var marks in Both) foreach (var cols in new[] { 160, 90 }) foreach (var painted in Both)
+    {
+      var news = More(Talk("late", 6, 160), 160) + More(Talk("new", 4, 160), 160);
+      var rows = Texts(Redraw(kept, cols, c => [.. Talk("early", 10, c), .. Talk("late", 6, c), .. Talk("new", 4, c)], marks, painted ? "" : news, painted ? news : "").Kept);
+      foreach (var (name, count) in new[] { ("early", 10), ("late", 6), ("new", 4) }) EachOnce(name, count, rows, $"{cols}, marks {marks}, painted {painted}");
+      Assert.Equal(1, Rows("⏵⏵ auto mode", rows)); Assert.Equal(1, Rows("Claude Code v", rows)); Assert.Equal(1, rows.Count(r => r.Trim() == "❯"));
+    }
+  }
+
+  // The same text a second and a third time, at two widths, as older versions left it.
+  [Fact] public void RealCopiesStillGo()
+  {
+    string[] Tree(int cols) => [.. Talk("new", 30, cols), .. Answer(cols)];
+    foreach (var marks in Both) foreach (var widths in new int[][] { [160, 160], [90, 160], [160, 90, 160] })
+    {
+      var (kept, measure) = Redraw(Printed(widths.SelectMany(w => (string[])[.. Header, .. Tree(w)]), 160), 160, Tree, marks); var rows = Texts(kept);
+      EachOnce("new", 30, rows, string.Join(' ', widths)); Assert.Equal(1, Rows("Claude Code v", rows)); Assert.Equal(1, Rows("Finding1 ", rows)); Assert.True(measure.Copies > 100);
+    }
+  }
+  // A counter and a tool's line that changed since are not kept as text.
+  [Fact] public void ALineThatOnlyToldHowFarItIsGoes()
+  {
+    var kept = Add(Printed([.. Header, .. Talk("new", 30, 160)], 160), More(["  Calling some-tool 3 times… (ctrl+o to expand)", "", "✻ Working… (12s · ↓ 2.3k tokens)", "  ⎿  Tip: a word of advice", ""], 160));
+    foreach (var marks in Both)
+    {
+      var (after, measure) = Redraw(kept, 160, cols => [.. Talk("new", 30, cols), "  Called some-tool 5 times (ctrl+o to expand)", "", "✻ Working… (13s · ↓ 2.4k tokens)", ""], marks); var rows = Texts(after);
+      Assert.Equal(0, measure.Kept); Assert.Equal(1, Rows("some-tool", rows)); Assert.Equal(1, Rows("Working…", rows)); Assert.Equal(0, Rows("Tip:", rows));
+    }
+  }
+  // He cleared the conversation himself, before a redraw or while one waits, in both orders of the two codes.
+  [Fact] public void HisClearStillClears()
+  {
+    foreach (var marks in Both) foreach (var codes in new[] { "\u001b[2J\u001b[3J\u001b[H", "\u001b[H\u001b[3J\u001b[2J" })
+    {
+      var clear = codes + string.Join("\r\n", Header.Concat(TextBox(160))) + BackUp; var kept = Shortened(false);
+      foreach (var (saved, early, between) in new[] { (Add(kept, clear), "", ""), (kept, clear, ""), (kept, "", clear), (kept, More(Talk("late", 6, 160), 160) + clear, "") }) foreach (var cols in new[] { 160, 90 })
+      {
+        var (after, measure) = Redraw(saved, cols, _ => [], marks, early, between); var rows = Texts(after);
+        Assert.DoesNotContain(rows, r => r.Contains("early-") || r.Contains("new-") || r.Contains("late-") || r.Contains("Finding")); Assert.Equal(1, Rows("Claude Code v", rows)); Assert.Equal(0, measure.Kept);
+      }
+    }
+  }
+  // The program wiped the screen for its own drawing: that is no /clear.
+  [Fact] public void AWipeForADrawingTakesNothingAway()
+  {
+    foreach (var marks in Both) AllThere(Redraw(Shortened(false), 160, Newest, marks, between: "\u001b[2J\u001b[3J\u001b[H").Kept, $"marks {marks}");
+  }
+  [Fact] public void ARedrawIsOneLineOfNumbers()
+  {
+    var line = Redraw(Shortened(false), 160, Newest).Measure.Line;
+    Assert.Matches(@"^old rows \d+, drawing \d+, kept above it \d+, taken away as copies 0, its words found$", line);
+    // Real recordings through the console host: its own painting is not taken for new text.
+    var before = TerminalRedraw.Before.Read([new(Recorded["before"], Wide)])!;
+    TerminalRedraw.Compose(before, Narrow, 1000, Recorded["narrowTall"], true, Recorded["narrow"], "", out _, out var measure);
+    Assert.Equal(0, measure.Kept); Assert.Equal(0, measure.Copies); Assert.Equal(Shown(Recorded["before"], Wide).Length, measure.Old);
+  }
+}
