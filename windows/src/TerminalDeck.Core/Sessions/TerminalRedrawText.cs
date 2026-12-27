@@ -39,15 +39,18 @@ public static partial class TerminalRedraw
     foreach (var range in Stays(later, fresh).Rows) for (var row = range.From; row < range.To; row++) stays[row] = news[row];
     return (rows, Ranges(stays, later));
   }
-  // "… +23 lines" is no text of its own: it stays only under a row that stays.
+  // "… +23 lines" is no text of its own: it stays only under a row that stays. Where a stretch goes, one of the blank rows
+  // around it goes with it, or there would be more of them at every new size.
   private static List<Span> Ranges(bool[] rows, Letters old)
   {
-    var ranges = new List<Span>(); var above = true;
+    var ranges = new List<Span>(); var above = true; var gone = false;
     for (var row = 0; row < rows.Length; row++)
     {
       var stays = rows[row];
       if (!old.Empty(row)) { if (old.IsMore(row) && !above) stays = false; above = stays; }
-      if (!stays) continue;
+      if (stays && gone && old.Blank(row) && ranges.Count > 0 && old.Blank(ranges[^1].To - 1)) stays = false;
+      if (!stays) { gone |= !old.Blank(row); continue; }
+      gone = false;
       if (ranges.Count > 0 && ranges[^1].To == row) ranges[^1] = ranges[^1] with { To = row + 1 }; else ranges.Add(new(row, row + 1));
     }
     return ranges;
@@ -58,14 +61,34 @@ public static partial class TerminalRedraw
   {
     private const int Piece = 5;
     private readonly HashSet<ulong> whole = [], pieces = [];
+    private readonly Letters drawn; private readonly int first, end;
+    private Dictionary<ulong, List<Span>>? after;
     public Words(Letters rows, int from, int to)
     {
-      for (var row = from; row < to; row++) foreach (var word in rows.Words(row)) { whole.Add(Hash(rows.All, word)); pieces.UnionWith(Hashes(rows.All, word, Piece)); }
+      drawn = rows; first = from; end = to;
+      for (var row = from; row < to; row++) foreach (var word in rows.Words(row)) { whole.Add(Hash(rows.All, Plain(rows, word))); pieces.UnionWith(Hashes(rows.All, word, Piece)); }
+    }
+    // In a narrow terminal a table is a list: its column's name "What" is "What:" there.
+    private static Span Plain(Letters rows, Span word) => word.Count > 1 && rows.All[word.To - 1] == ':' ? word with { To = word.To - 1 } : word;
+    // A row's words; also one that is cut at the edge in one of the two ("xhigh effort", "xhigh eff…"), known by the word
+    // before it, and the dot between two parts that stand in two rows in the other.
+    public int Has(Letters rows, List<Span> row) => row.Where((word, at) => Has(rows, word) || word.Count == 1 && rows.All[word.From] == 0xb7 || at > 0 && HasCut(rows, row[at - 1], word)).Count();
+    private bool HasCut(Letters rows, Span before, Span word)
+    {
+      if (after is null)
+      {
+        after = [];
+        for (var row = first; row < end; row++)
+          if (drawn.Words(row) is { Count: > 1 } own)
+            for (var at = 1; at < own.Count; at++) { var key = Hash(drawn.All, own[at - 1]); if (!after.TryGetValue(key, out var here)) after[key] = here = []; here.Add(own[at]); }
+      }
+      static bool Begins(ReadOnlySpan<int> cut, ReadOnlySpan<int> whole) => cut.Length > 1 && cut[^1] == 0x2026 && whole.StartsWith(cut[..^1]);
+      return after.TryGetValue(Hash(rows.All, before), out var next) && next.Exists(other => Begins(rows.Part(word), drawn.Part(other)) || Begins(drawn.Part(other), rows.Part(word)));
     }
     // A long word can be broken in two in a narrow table: half of its pieces are enough.
     public bool Has(Letters rows, Span word)
     {
-      if (whole.Contains(Hash(rows.All, word))) return true;
+      if (whole.Contains(Hash(rows.All, Plain(rows, word)))) return true;
       var own = Hashes(rows.All, word, Piece); return own.Length > 0 && own.Count(pieces.Contains) * 2 >= own.Length;
     }
   }
@@ -205,7 +228,7 @@ public static partial class TerminalRedraw
       foreach (var row in between)
       {
         if (old.IsStatus(row) || old.IsMore(row)) continue;
-        var own = old.Words(row); var has = own.Count(word => words.Has(old, word));
+        var own = old.Words(row); var has = words.Has(old, own);
         // One short line in place of another: its newer wording ("Calling a tool 3 times", "Called ... 5 times").
         if (has < own.Count && !(replaced && old.Of(row).Count <= 60 && has * 2 >= own.Count)) left.Add(row);
       }
@@ -296,10 +319,10 @@ public static partial class TerminalRedraw
     public readonly bool[] Barred;
     // The letter begins a word; the row is a line across the screen, or begins with one; how many empty cells the row
     // begins with.
-    private readonly bool[] begins, ruled, lined; private readonly int[] indents;
+    private readonly bool[] begins, ruled, lined, blank; private readonly int[] indents;
     public Letters(IReadOnlyList<TerminalSheet.Row> rows)
     {
-      Starts = new int[rows.Count]; Barred = new bool[rows.Count]; ruled = new bool[rows.Count]; lined = new bool[rows.Count]; indents = new int[rows.Count];
+      Starts = new int[rows.Count]; Barred = new bool[rows.Count]; ruled = new bool[rows.Count]; lined = new bool[rows.Count]; blank = new bool[rows.Count]; indents = new int[rows.Count];
       var all = new List<int>(); var first = new List<bool>();
       for (var r = 0; r < rows.Count; r++)
       {
@@ -316,7 +339,7 @@ public static partial class TerminalRedraw
           if (across >= 20 && upright == 0 && all.Count == Starts[r]) lined[r] = true;
           all.Add(code); first.Add(!word); word = true;
         }
-        ruled[r] = across >= 10 && upright == 0 && all.Count == Starts[r]; Barred[r] = upright > 1;
+        blank[r] = indents[r] == cells.Length; ruled[r] = across >= 10 && upright == 0 && all.Count == Starts[r]; Barred[r] = upright > 1;
       }
       All = [.. all]; begins = [.. first];
     }
@@ -326,6 +349,8 @@ public static partial class TerminalRedraw
     public Span Of(int row) => new(Starts[row], End(row));
     public ReadOnlySpan<int> Part(Span part) => All.AsSpan(part.From, part.Count);
     public bool Empty(int row) => End(row) == Starts[row];
+    // Not even a line of a table.
+    public bool Blank(int row) => blank[row];
     public int FirstWritten { get { for (var row = 0; row < Count; row++) if (!Empty(row)) return row; return -1; } }
     public bool Holds(int[] other, int from, int count) => All.AsSpan().IndexOf(other.AsSpan(from, count)) >= 0;
     public bool Same(int at, int[] other, int from, int count) => at >= 0 && at + count <= All.Length && All.AsSpan(at, count).SequenceEqual(other.AsSpan(from, count));

@@ -165,10 +165,11 @@ public static partial class TerminalRedraw
   private static bool Wipes(string text) => text.Contains("\u001b[3J", StringComparison.Ordinal);
   // He cleared the conversation (/clear) while it waited: the history was wiped, and nothing of the last text is drawn
   // again. When some of it is, the program only wiped the screen for its own drawing; the console host does not always
-  // pass on the marks that would tell.
+  // pass on the marks that would tell. Nor is it a clear when the screen is full: what is left after one is short, and a
+  // program that prints a lot meanwhile, or in a low pane, has nothing of the last text on its screen either.
   private static bool Cleared(Before before, IReadOnlyList<TerminalSheet.Row> real, string[] printed)
   {
-    if (!printed.Any(Wipes)) return false;
+    if (!printed.Any(Wipes) || real.Skip(Math.Max(0, real.Count - 3)).Any(r => r.Written > 0)) return false;
     var old = new Letters(before.Rows); var fresh = new Letters(real); var asked = 0;
     for (var row = old.Box - 1; row >= 0 && asked < 10; row--)
     {

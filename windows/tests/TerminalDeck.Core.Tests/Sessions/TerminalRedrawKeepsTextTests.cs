@@ -263,6 +263,49 @@ public sealed partial class TerminalRedrawTests
   {
     foreach (var marks in Both) AllThere(Redraw(Shortened(false), 160, Newest, marks, between: "\u001b[2J\u001b[3J\u001b[H").Kept, $"marks {marks}");
   }
+  // A program that wipes the history for every drawing of its own, and prints a lot (or stands in a low pane) meanwhile: nothing
+  // of the last text is on the real screen any more, but that is no /clear.
+  [Fact] public void AWipeForADrawingIsNoClearWhenMuchIsPrintedMeanwhile()
+  {
+    const string wipe = "\u001b[2J\u001b[3J\u001b[H";
+    foreach (var height in new[] { 40, 9 }) foreach (var cols in new[] { 160, 90 }) foreach (var lots in new[] { 3, 20 }) foreach (var overtaken in Both)
+    {
+      var size = new TerminalSize(cols, height); var tall = TerminalRedraw.TallRows(size)!.Value;
+      string[] tree = [.. Header, .. Newest(cols), .. Talk("lots", lots, cols), .. TextBox(cols)];
+      string Draw(int rows) => "\u001b[?2026h" + wipe + string.Join("\r\n", tree.TakeLast(rows - 1)) + BackUp + "\u001b[?2026l";
+      var text = TerminalRedraw.Compose(TerminalRedraw.Before.Read([Shortened(false)])!, size, tall, Draw(tall), true, Draw(height), "", out _, out var measure, overtaken ? [new(Draw(tall), new(cols + 40, tall))] : null);
+      var rows = Shown(Assert.IsType<string>(text), size); var here = $"{cols}x{height}, {lots} more, overtaken {overtaken}";
+      EachOnce("early", 40, rows, here); EachOnce("late", 6, rows, here); EachOnce("new", 30, rows, here); EachOnce("lots", lots, rows, here); Assert.True(measure.Kept > 200, here);
+    }
+  }
+  // In a narrow pane Claude Code writes a table as a list and cuts its header's rows: seen on Windows 10 with Claude Code
+  // 2.1.358, where every way there and back left the table's names once more.
+  [Fact] public void ATableThatIsAListWhenNarrowStandsOnce()
+  {
+    string[] Lamps(string name, int count, int cols) => Enumerable.Range(1, count).SelectMany(number => (string[])[.. Wrapped($"● Step {number} of {name} came before the lamps ({name}-{number - 1})", cols), $"● Bash(look at {name} {number})", $"  ⎿  value {number * 31 + 7}", $"     … +{(cols < 100 ? 9 : 7)} lines (ctrl+o to expand)", "", .. cols >= 60
+      ? (string[])["  ┌─────────┬" + new string('─', cols - 20) + "┐", "  │ What    │ " + $"Told in {name}".PadRight(cols - 21) + "│", "  ├─────────┼" + new string('─', cols - 20) + "┤",
+        "  │ Lamp " + $"{number}".PadRight(3) + "│ " + $"It hung by the path all night and was looked at twice before the rain came down on it ({name}-lamp-{number - 1})".PadRight(cols - 21) + "│", "  └─────────┴" + new string('─', cols - 20) + "┘", ""]
+      : [$"  What: Lamp {number}", .. Wrapped($"  Told in {name}: It hung by the path all night and was looked at twice before the rain came down on it ({name}-lamp-{number - 1})", cols)]]).ToArray();
+    // What the header's second row still shows, and what stands in a row of its own then.
+    string[] Head(int cols) => cols >= 60 ? ["▐▛███▛█   Claude Code v2.1.358", "▝▜██████▀  Opus 5.5 with xhigh effort · Usage Billing", ""] : ["           Claude Code v2.1.358", " ▐▛███▛█   Opus 5.5 with xhigh e…", "▝▜██████▀  Usage Billing", ""];
+    var saved = Add(Printed([.. Head(137), .. Lamps("old", 6, 137)], 137), More([.. Head(137), .. Note, .. Lamps("now", 6, 137)], 137));
+    foreach (var marks in Both) foreach (var narrow in new[] { 37, 48 })
+    {
+      TerminalRedraw.Piece To(TerminalRedraw.Piece from, int cols)
+      {
+        var size = new TerminalSize(cols, 40); var tall = TerminalRedraw.TallRows(size)!.Value; string[] rows = [.. Head(cols), .. Note, .. Lamps("now", 6, cols), .. TextBox(cols)];
+        var onTall = (marks ? "" : Painted(Screen(from), from.Size.Columns, cols, tall)) + Drawn(rows, cols, tall, marks); var onReal = (marks ? "" : Painted(rows.TakeLast(39), cols, cols, 40)) + Drawn(rows, cols, 40, marks);
+        return new(TerminalRedraw.Compose(TerminalRedraw.Before.Read([from])!, size, tall, onTall, true, onReal, "", out _, out _)!, size);
+      }
+      var kept = To(To(saved, narrow), 137); var first = Texts(kept).Length; Assert.True(first <= Texts(saved).Length + 3); // the narrow header's own rows, once
+      for (var turn = 0; turn < 3; turn++)
+      {
+        kept = To(To(kept, narrow), 137); var rows = Texts(kept); var here = $"{narrow}, turn {turn}, marks {marks}"; Assert.Equal(first, rows.Length);
+        foreach (var name in new[] { "old", "now", "old-lamp", "now-lamp" }) EachOnce(name, 6, rows, here);
+        Assert.Equal(6, Rows("Told in now", rows)); Assert.Equal(0, Rows("What:", rows));
+      }
+    }
+  }
   [Fact] public void ARedrawIsOneLineOfNumbers()
   {
     var line = Redraw(Shortened(false), 160, Newest).Measure.Line;

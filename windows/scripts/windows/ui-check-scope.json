@@ -7,10 +7,8 @@
         "TerminalDeck.Core.Tests.Sessions.TerminalRedrawTests",
         "TerminalDeck.Core.Tests.Sessions.TerminalSizeDeliveryTests",
         "TerminalDeck.Core.Tests.Sessions.ReplayGeometryTests",
-        "TerminalDeck.Core.Tests.Cloud.CloudComputerRefusalTests",
-        "TerminalDeck.Core.Tests.Cloud.CloudSecretsHandoverTests",
-        "TerminalDeck.Core.Tests.Cloud.S26WindowsPairingTests",
-        "TerminalDeck.Core.Tests.Remote.ReachAccountTests"
+        "TerminalDeck.Core.Tests.Sessions.ReplayBufferTests",
+        "TerminalDeck.Core.Tests.Sessions.RetainedTerminalResizeTests"
       ]
     },
     {
