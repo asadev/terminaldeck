@@ -258,6 +258,33 @@ public sealed partial class TerminalRedrawTests
       }
     }
   }
+  // The same in a low pane: the header and the text box fill it. And in a short conversation, whose last rows are not far
+  // from the header.
+  [Fact] public void HisClearInALowPaneStillClears()
+  {
+    foreach (var kept in new[] { Shortened(false), Printed([.. Header, .. Talk("new", 1, 160)], 160) }) foreach (var marks in Both) foreach (var height in new[] { 40, 14, 11, 9 }) foreach (var inDrawing in Both)
+    {
+      const string wipe = "\u001b[2J\u001b[3J\u001b[H"; var size = new TerminalSize(160, height); var tall = TerminalRedraw.TallRows(size)!.Value; string[] rows = [.. Header, .. TextBox(160)];
+      string Draw(int high) => (inDrawing ? wipe : "") + Drawn(rows, 160, high, marks);
+      var text = TerminalRedraw.Compose(TerminalRedraw.Before.Read([kept])!, size, tall, (inDrawing ? "" : wipe) + Draw(tall), true, Draw(height), "", out _, out var measure);
+      var after = Shown(Assert.IsType<string>(text), size); var here = $"{height} rows, marks {marks}, in the drawing {inDrawing}";
+      Assert.True(!after.Any(r => r.Contains("early-") || r.Contains("new-") || r.Contains("Finding")), here); Assert.Equal(1, Rows("Claude Code v", after)); Assert.Equal(0, measure.Kept);
+    }
+  }
+  // A narrow drawing holds rows cut at the edge. Such a row does not tell which of the old ones it is: they stay.
+  [Fact] public void ARowCutAtTheEdgeTakesNoOtherRowAway()
+  {
+    string[] names = ["shop-alpha", "shop-beta"];
+    foreach (var marks in Both) foreach (var (cols, height) in new[] { (29, 40), (29, 9), (48, 40) })
+    {
+      var kept = Printed([.. Header, .. Talk("early", 5, 120), .. names.SelectMany(name => (string[])[$"● Wrote the report {name}", ""]), .. Talk("late", 2, 120)], 120);
+      string[] rows = [.. Header, .. Talk("early", 5, cols), "● Wrote the report shop-…", "", .. Talk("late", 2, cols), .. TextBox(cols)];
+      var size = new TerminalSize(cols, height); var tall = TerminalRedraw.TallRows(size)!.Value;
+      var onTall = (marks ? "" : Painted(Screen(kept), 120, cols, tall)) + Drawn(rows, cols, tall, marks); var onReal = (marks ? "" : Painted(rows.TakeLast(height - 1), cols, cols, height)) + Drawn(rows, cols, height, marks);
+      var after = string.Concat(Shown(Assert.IsType<string>(TerminalRedraw.Compose(TerminalRedraw.Before.Read([kept])!, size, tall, onTall, true, onReal, "", out _, out _)), size)).Replace(" ", "");
+      foreach (var name in names) Assert.True(after.Contains("Wrotethereport" + name), $"{cols}x{height}, marks {marks}: {name}");
+    }
+  }
   // The program wiped the screen for its own drawing: that is no /clear.
   [Fact] public void AWipeForADrawingTakesNothingAway()
   {

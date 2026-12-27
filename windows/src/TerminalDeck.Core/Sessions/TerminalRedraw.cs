@@ -166,16 +166,35 @@ public static partial class TerminalRedraw
   // He cleared the conversation (/clear) while it waited: the history was wiped, and nothing of the last text is drawn
   // again. When some of it is, the program only wiped the screen for its own drawing; the console host does not always
   // pass on the marks that would tell. Nor is it a clear when the screen is full: what is left after one is short, and a
-  // program that prints a lot meanwhile, or in a low pane, has nothing of the last text on its screen either.
+  // program that prints a lot meanwhile, or in a low pane, has nothing of the last text on its screen either. A low pane is
+  // full after a clear too: there it is one when only the session's own first rows and the text box are left.
   private static bool Cleared(Before before, IReadOnlyList<TerminalSheet.Row> real, string[] printed)
   {
-    if (!printed.Any(Wipes) || real.Skip(Math.Max(0, real.Count - 3)).Any(r => r.Written > 0)) return false;
+    if (!printed.Any(Wipes)) return false;
     var old = new Letters(before.Rows); var fresh = new Letters(real); var asked = 0;
+    if (real.Skip(Math.Max(0, real.Count - 3)).Any(r => r.Written > 0) && !OnlyBegins(old, fresh)) return false;
+    // The session's own first rows are drawn again after a clear too, and are no text of the conversation.
+    var shown = fresh.All.AsSpan(fresh.Start(BeginsAs(old, fresh)));
     for (var row = old.Box - 1; row >= 0 && asked < 10; row--)
     {
       if (old.Of(row).Count < Known.Least || old.IsStatus(row)) continue;
-      asked++; if (fresh.Holds(old.All, old.Starts[row], old.Of(row).Count)) return false;
+      asked++; if (shown.IndexOf(old.Part(old.Of(row))) >= 0) return false;
     }
+    return true;
+  }
+  // The screen begins as the session does: the row after those first ones (at most four, no row of a conversation). Else 0.
+  private static int BeginsAs(Letters old, Letters fresh)
+  {
+    int top = fresh.FirstWritten, first = old.FirstWritten, end = top;
+    if (top < 0 || first < 0 || first >= old.Box || !fresh.Part(fresh.Of(top)).SequenceEqual(old.Part(old.Of(first)))) return 0;
+    while (end < Math.Min(fresh.Box, top + 4) && !fresh.Empty(end) && fresh.All[fresh.Starts[end]] is not (0x23fa or 0x25cf or 0x276f or 0x273b)) end++;
+    return end;
+  }
+  // And nothing else stands on it but the text box.
+  private static bool OnlyBegins(Letters old, Letters fresh)
+  {
+    var end = BeginsAs(old, fresh); if (end == 0 || fresh.Box == fresh.Count) return false;
+    for (var row = end; row < fresh.Box; row++) if (!fresh.Empty(row)) return false;
     return true;
   }
   private static int Bytes(string line) => Encoding.UTF8.GetByteCount(line) + 2;

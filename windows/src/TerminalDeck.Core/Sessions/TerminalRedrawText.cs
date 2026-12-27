@@ -61,34 +61,37 @@ public static partial class TerminalRedraw
   {
     private const int Piece = 5;
     private readonly HashSet<ulong> whole = [], pieces = [];
-    private readonly Letters drawn; private readonly int first, end;
-    private Dictionary<ulong, List<Span>>? after;
+    // The words of a table's rows, and what has a colon behind it, without that.
+    private readonly HashSet<ulong> cells = [], names = [];
     public Words(Letters rows, int from, int to)
     {
-      drawn = rows; first = from; end = to;
-      for (var row = from; row < to; row++) foreach (var word in rows.Words(row)) { whole.Add(Hash(rows.All, Plain(rows, word))); pieces.UnionWith(Hashes(rows.All, word, Piece)); }
-    }
-    // In a narrow terminal a table is a list: its column's name "What" is "What:" there.
-    private static Span Plain(Letters rows, Span word) => word.Count > 1 && rows.All[word.To - 1] == ':' ? word with { To = word.To - 1 } : word;
-    // A row's words; also one that is cut at the edge in one of the two ("xhigh effort", "xhigh eff…"), known by the word
-    // before it, and the dot between two parts that stand in two rows in the other.
-    public int Has(Letters rows, List<Span> row) => row.Where((word, at) => Has(rows, word) || word.Count == 1 && rows.All[word.From] == 0xb7 || at > 0 && HasCut(rows, row[at - 1], word)).Count();
-    private bool HasCut(Letters rows, Span before, Span word)
-    {
-      if (after is null)
+      for (var row = from; row < to; row++) foreach (var word in rows.Words(row))
       {
-        after = [];
-        for (var row = first; row < end; row++)
-          if (drawn.Words(row) is { Count: > 1 } own)
-            for (var at = 1; at < own.Count; at++) { var key = Hash(drawn.All, own[at - 1]); if (!after.TryGetValue(key, out var here)) after[key] = here = []; here.Add(own[at]); }
+        var key = Hash(rows.All, word); whole.Add(key); if (rows.Barred[row]) cells.Add(key);
+        if (Name(rows, word) is { } name) names.Add(Hash(rows.All, name));
+        pieces.UnionWith(Hashes(rows.All, word, Piece));
       }
-      static bool Begins(ReadOnlySpan<int> cut, ReadOnlySpan<int> whole) => cut.Length > 1 && cut[^1] == 0x2026 && whole.StartsWith(cut[..^1]);
-      return after.TryGetValue(Hash(rows.All, before), out var next) && next.Exists(other => Begins(rows.Part(word), drawn.Part(other)) || Begins(drawn.Part(other), rows.Part(word)));
+    }
+    private static Span? Name(Letters rows, Span word) => word.Count > 1 && rows.All[word.To - 1] == ':' ? word with { To = word.To - 1 } : null;
+    // In a narrow terminal a table is a list: its column's name "What" is "What:" there. And the dot between two parts of a
+    // row is gone where they stand in two rows. All: the row's words are here as they are, but for that; a word that is cut
+    // or only alike does not count. Outside of `part` both texts are the same. Other: it has a word in its other form.
+    public (bool All, bool Other) Shows(Letters rows, int row, Span part)
+    {
+      var own = rows.Words(row); var other = false;
+      foreach (var word in own)
+      {
+        if (word.To <= part.From || word.From >= part.To || whole.Contains(Hash(rows.All, word))) continue;
+        var isDot = own.Count > 1 && word.Count == 1 && rows.All[word.From] == 0xb7;
+        if (!isDot && !(rows.Barred[row] && names.Contains(Hash(rows.All, word))) && !(Name(rows, word) is { } name && cells.Contains(Hash(rows.All, name)))) return (false, false);
+        other = true;
+      }
+      return (true, other);
     }
     // A long word can be broken in two in a narrow table: half of its pieces are enough.
     public bool Has(Letters rows, Span word)
     {
-      if (whole.Contains(Hash(rows.All, Plain(rows, word)))) return true;
+      if (whole.Contains(Hash(rows.All, word))) return true;
       var own = Hashes(rows.All, word, Piece); return own.Length > 0 && own.Count(pieces.Contains) * 2 >= own.Length;
     }
   }
@@ -228,31 +231,47 @@ public static partial class TerminalRedraw
       foreach (var row in between)
       {
         if (old.IsStatus(row) || old.IsMore(row)) continue;
-        var own = old.Words(row); var has = words.Has(old, own);
+        var own = old.Words(row); var has = own.Count(word => words.Has(old, word));
         // One short line in place of another: its newer wording ("Calling a tool 3 times", "Called ... 5 times").
         if (has < own.Count && !(replaced && old.Of(row).Count <= 60 && has * 2 >= own.Count)) left.Add(row);
       }
       if (left.Count == 0) return;
-      // Another copy of what the drawing has elsewhere.
-      if (text.NotCopied(old, between.FindAll(row => !old.IsStatus(row))) is { } copied) { found.AddRange(copied.Where(left.Contains)); return; }
-      // A tool's output goes or stays with the tool's row: how much of it is shown is another matter at every width.
-      foreach (var block in blocks)
+      var before = found.Count; Stretch();
+      // A table that is a list there: of what stays here, the rows that the drawing shows in that form go.
+      var forms = between.ConvertAll(row => (Row: row, Shown: words.Shows(old, row, new(a, c)))); if (!forms.Exists(form => form.Shown.Other)) return;
+      var stay = found.Skip(before).Where(row => !old.Empty(row)).ToHashSet(); stay.ExceptWith(forms.Where(form => form.Shown.All).Select(form => form.Row));
+      // A table's edge or a blank row goes with the rows on both its sides.
+      bool Stay(int row)
       {
-        if (!block.IsTool || block.Rows.From > bottom || block.Rows.To <= top || !Enumerable.Range(block.Rows.From, block.Rows.Count).Any(left.Contains)) continue;
-        var isDrawn = drawnBlocks.Exists(other => other.IsTool && other.Letters.To > b && other.Letters.From < d && Letters.IsCut(old.Part(block.Title), fresh.Part(other.Title)));
-        for (var row = block.Rows.From; row < block.Rows.To; row++)
-          if (old.Empty(row)) continue; else if (isDrawn) left.Remove(row); else if (!old.IsStatus(row)) left.Add(row);
+        if (!old.Empty(row)) return stay.Contains(row);
+        int above = row, below = row; while (above >= rows.From && old.Empty(above)) above--; while (below < rows.To && old.Empty(below)) below++;
+        return stay.Contains(above) || stay.Contains(below);
       }
-      if (left.Count == 0) return;
-      // A stretch of its own stays whole, with its blank rows and edges, but for whole rows at its ends that the drawing
-      // has right here; else only what the drawing has not.
-      found.AddRange(left); if (left.Count * 2 < lines) return;
-      bool Here(int row) => !left.Contains(row) && old.Of(row) is { Count: >= Known.Least } own && start.Fresh + own.Count <= freshEnd && fresh.Part(new(start.Fresh, freshEnd)).IndexOf(old.Part(own)) >= 0;
-      var first = between.FindIndex(row => !Here(row)) is >= 0 and var one ? between[one] : top;
-      var last = (between.FindLastIndex(row => !Here(row)) is >= 0 and var other ? between[other] : bottom) + 1;
-      while (first > rows.From && old.Empty(first - 1)) first--;
-      while (last < rows.To && old.Empty(last)) last++;
-      for (var row = first; row < last; row++) found.Add(row);
+      var kept = found.Skip(before).Where(Stay).ToList(); found.RemoveRange(before, found.Count - before); found.AddRange(kept);
+
+      void Stretch()
+      {
+        // Another copy of what the drawing has elsewhere.
+        if (text.NotCopied(old, between.FindAll(row => !old.IsStatus(row))) is { } copied) { found.AddRange(copied.Where(left.Contains)); return; }
+        // A tool's output goes or stays with the tool's row: how much of it is shown is another matter at every width.
+        foreach (var block in blocks)
+        {
+          if (!block.IsTool || block.Rows.From > bottom || block.Rows.To <= top || !Enumerable.Range(block.Rows.From, block.Rows.Count).Any(left.Contains)) continue;
+          var isDrawn = drawnBlocks.Exists(other => other.IsTool && other.Letters.To > b && other.Letters.From < d && Letters.IsCut(old.Part(block.Title), fresh.Part(other.Title)));
+          for (var row = block.Rows.From; row < block.Rows.To; row++)
+            if (old.Empty(row)) continue; else if (isDrawn) left.Remove(row); else if (!old.IsStatus(row)) left.Add(row);
+        }
+        if (left.Count == 0) return;
+        // A stretch of its own stays whole, with its blank rows and edges, but for whole rows at its ends that the drawing
+        // has right here; else only what the drawing has not.
+        found.AddRange(left); if (left.Count * 2 < lines) return;
+        bool Here(int row) => !left.Contains(row) && old.Of(row) is { Count: >= Known.Least } own && start.Fresh + own.Count <= freshEnd && fresh.Part(new(start.Fresh, freshEnd)).IndexOf(old.Part(own)) >= 0;
+        var first = between.FindIndex(row => !Here(row)) is >= 0 and var one ? between[one] : top;
+        var last = (between.FindLastIndex(row => !Here(row)) is >= 0 and var other ? between[other] : bottom) + 1;
+        while (first > rows.From && old.Empty(first - 1)) first--;
+        while (last < rows.To && old.Empty(last)) last++;
+        for (var row = first; row < last; row++) found.Add(row);
+      }
     }
   }
   // The blocks that both have, in order: first those each has once, then between them as many letters as possible, the
