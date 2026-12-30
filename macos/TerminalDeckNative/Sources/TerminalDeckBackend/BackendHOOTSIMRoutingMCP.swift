@@ -26,7 +26,7 @@ public enum BackendHOOTSIMRoutingMCP {
                         throw NativeRPCError(code: "not-granted", message: "This caller cannot use this routing tool.")
                     }
                     try BackendDeckCoreCatalogueSchema.check(schema: spec.inputSchema, arguments: args)
-                    guard try await access.caller(caller).kind == .local else { throw NativeRPCError(code: "not-granted", message: "These routing cards belong to Hoot and the person on this Mac.") }
+                    guard try await access.caller(caller).reachesLikeHoot else { throw NativeRPCError(code: "not-granted", message: "These routing cards belong to Hoot and the person on this Mac.") }
                     // The actor dispatch's dedicated callback asks at .alter with
                     // ownerMustAnswer=true. Read/propose/dismiss are bookkeeping.
                     if action != "dispatch" { try await access.authorize(caller, id, args, .read, description, false) }

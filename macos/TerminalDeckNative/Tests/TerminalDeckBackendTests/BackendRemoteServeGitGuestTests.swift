@@ -28,6 +28,27 @@ final class BackendRemoteServeGitGuestTests: XCTestCase {
         for name in env.remove { XCTAssertNil(env.set[name]) }
         for name in env.paths { XCTAssertNotNil(env.set[name]) }
     }
+    /// An argument is in the process list for every user of the Mac: the key reaches curl through its standard input.
+    func testTheHelperNeverPassesItsKeyAsAnArgument() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("td-git-key-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let seen = root.appendingPathComponent("seen"), curl = root.appendingPathComponent("curl"), helper = root.appendingPathComponent("askpass.sh")
+        try Data("#!/bin/sh\nprintf 'args:%s\\n' \"$*\" > '\(seen.path)'\nsed 's/^/stdin:/' >> '\(seen.path)'\nprintf 'username=u\\npassword=p\\n'\n".utf8).write(to: curl)
+        try Data(BackendRemoteServeGitGuest.askpassScript().replacingOccurrences(of: "CURL=/usr/bin/curl", with: "CURL='\(curl.path)'").utf8).write(to: helper)
+        for file in [curl, helper] { try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path) }
+        let child = Process(), stdin = Pipe(), stdout = Pipe()
+        child.executableURL = helper; child.arguments = ["get"]; child.standardInput = stdin; child.standardOutput = stdout
+        child.environment = ["PATH": "/usr/bin:/bin", "TERMINALDECK_CREDENTIAL_URL": "http://127.0.0.1:1/credential", "TERMINALDECK_CREDENTIAL_KEY": "the-key"]
+        try child.run()
+        try stdin.fileHandleForWriting.write(contentsOf: Data("protocol=https\nhost=github.com\n\n".utf8)); try stdin.fileHandleForWriting.close()
+        let answer = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self); child.waitUntilExit()
+        XCTAssertEqual(answer, "username=u\npassword=p\n")
+        let lines = try String(contentsOf: seen, encoding: .utf8).components(separatedBy: "\n")
+        XCTAssertFalse(lines.contains { !$0.hasPrefix("stdin:") && $0.contains("the-key") }, "never an argument")
+        XCTAssertTrue(lines.contains("stdin:header = \"x-terminaldeck-credential: the-key\""))
+        XCTAssertTrue(lines.contains { $0.contains("host=github.com") }, "the request still travels")
+    }
     func testGuestOwnsConfigButGeneratedHelperIsRefreshed() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("td-git-guest-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -26,7 +26,7 @@ enum BackendUsageIO {
         return Int(number)
     }
     static func matches(_ pattern: String, _ text: String, insensitive: Bool = false) -> [NSTextCheckingResult] {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: insensitive ? [.caseInsensitive] : []) else { return [] }
+        guard let regex = BackendKeptPatterns.regex(pattern, insensitive ? [.caseInsensitive] : []) else { return [] }
         return regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
     }
     static func group(_ match: NSTextCheckingResult, _ index: Int, _ text: String) -> String? {

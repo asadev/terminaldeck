@@ -254,6 +254,26 @@ struct Fix29aMacReachTests {
         func now() -> Double { lock.withLock { value } }
         func advance(_ seconds: Double) { lock.withLock { value += seconds } }
     }
+    private actor SlowOpen {
+        let id = UUID()
+        private(set) var asked: [(command: String, viewer: String?)] = []
+        func request(_ command: String, _ value: NativeRPCValue) throws -> Data {
+            if command == "open" || command == "close" { asked.append((command, value["viewer"].string)) }
+            // The first open times out at the caller while the helper is still starting the capture.
+            if command == "open", asked.filter({ $0.command == "open" }).count == 1 { throw NativeRPCError(code: "helper-timeout", message: "late") }
+            return Data()
+        }
+    }
+    @Test func anOpenAskedAgainAfterATimeoutIsTheSameViewer() async throws {
+        let helper = SlowOpen()
+        let agent = BackendMacReachScreenAgent(id: helper.id) { command, value, _ in try await helper.request(command, value) }
+        let stream = BackendMacReachStream(display: "mac:main", agent: { agent })
+        _ = await stream.pixels(within: 0); _ = await stream.pixels(within: 0)
+        await stream.stop()
+        let asked = await helper.asked
+        #expect(asked.map { $0.command } == ["open", "open", "close"])
+        #expect(asked.first?.viewer?.isEmpty == false && Set(asked.map { $0.viewer }).count == 1)
+    }
     @Test func missingCaptureAgentHasABoundedStartingInterval() async throws {
         let clock = Clock()
         let stream = BackendMacReachStream(display: "mac:main", agent: { nil }, clock: { clock.now() })

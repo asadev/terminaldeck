@@ -115,7 +115,7 @@ final class Sidebar21Tests: XCTestCase {
         XCTAssertFalse(pageRows.contains("pins.toggle"))
         XCTAssertFalse(source.contains("header(\"Machines\")"))
         XCTAssertFalse(source.contains("header(\"Integrations\")"))
-        XCTAssertTrue(source.contains("header(\"Running\")"))
+        XCTAssertTrue(source.contains("header(\"Sessions\")")) // 12 Dec: the running sessions stand under "Sessions".
         XCTAssertTrue(source.contains("identified(sessions)")) // R51: stable rail identity during switches.
         XCTAssertTrue(source.contains("SidebarSettingsLine(model: model)"))
         XCTAssertFalse(source.contains("requestDevicesWindow"), "no Devices window: the bottom bar is profile + gear (owner, 14 Nov)")

@@ -57,6 +57,15 @@ public struct BackendDeckCoreSecurityCaller: Sendable {
     /// Hoot and this Mac's window (`.local`), or a key that stands in for Hoot.
     public var reachesLikeHoot: Bool { kind == .local || standsInForHoot }
     public var actsAsOwner: Bool { kind == .local || kind == .key }
+    /// The owner's other computers (their sessions, screens and folders). A key's folders name folders of this Mac, so a
+    /// key limited to folders has none there and may not look at or act on another computer at all.
+    public var reachesOtherComputers: Bool { actsAsOwner && folders == nil }
+    public func requireOtherComputers() throws {
+        guard actsAsOwner else { throw NativeRPCError(code: "access-denied", message: "This operation belongs to the desktop's machine owner.") }
+        guard reachesOtherComputers else {
+            throw NativeRPCError(code: "access-denied", message: "This access key is limited to folders on this computer, so it cannot use the owner's other computers.")
+        }
+    }
     public var starter: String { kind == .key && keyID != nil ? "key:\(keyID!)" : "copilot" }
     public var sessionOrigin: NativeRPCValue {
         kind == .key ? .object([.init("origin", .string("app")), .init("originApp", .string(keyName ?? "An AI app"))]) : .object([.init("origin", .string("copilot"))])
@@ -96,6 +105,10 @@ public struct BackendDeckCoreSecurityCallContext: Sendable {
     public let startedByCopilot: @Sendable (String) -> Bool
     public let noteStarted: @Sendable (String) -> Void
     public var relaySessionProof: BackendDeckCoreRelaySessionProof? = nil
+    /// Which work an access key says this call is for, in its own few words (its `for` argument).
+    public var label: String? = nil
+    /// Sends a piece of news to the calling access key (`notifications_wait`); nil for every other caller.
+    public var news: (@Sendable (NativeRPCValue) async -> Void)? = nil
     public var cancellation: BackendMCPCancellation { native.cancellation }
 }
 /// Accepted entry into one running deck-control call (`prepareEffect`). It
@@ -160,7 +173,7 @@ public struct BackendDeckCoreSecurityToolPolicy: Sendable {
     }
     public func visible(to granted: Set<String>?, caller: BackendDeckCoreSecurityCaller) -> Bool {
         let grant = tool.effectiveKeyGrant
-        if (grant == "agent-door" || grant == "owner-only") && !tool.permitsKeyGrant(caller) { return false }
+        if (grant == "agent-door" || grant == "owner-only" || grant == "full-control") && !tool.permitsKeyGrant(caller) { return false }
         return (granted == nil || granted!.contains(tool.id) || granted!.contains(tool.wireName) || aliases.contains { granted!.contains($0) }) &&
         !(audience == "keys" && caller.kind != .key) && !(audience == "copilot" && caller.kind == .key && !caller.standsInForHoot) &&
         !(caller.kind == .key && (keyRequiresTasks || tool.id.hasPrefix("tasks.") || tool.id == "crm.task" || tool.id == "hoot.island") && !caller.tasks)
@@ -176,6 +189,8 @@ public struct BackendDeckCoreSecurityCallOptions: Sendable {
     /// Why the caller wants this (tools_run `reason`), shown to the owner.
     public let reason: String?
     public let relaySessionProof: BackendDeckCoreRelaySessionProof?
+    /// tools_look: the call runs only while it reads; whatever would change something is refused.
+    public private(set) var lookOnly = false
     public init(caller: BackendDeckCoreSecurityCaller = .local, attended: Bool = true, granted: Set<String>? = nil,
                 cancellation: BackendMCPCancellation = BackendMCPCancellation(), sessionLimits: NativeRPCValue = .missing,
                 reason: String? = nil,
@@ -184,8 +199,10 @@ public struct BackendDeckCoreSecurityCallOptions: Sendable {
         self.cancellation = cancellation; self.sessionLimits = sessionLimits; self.reason = reason
         self.relaySessionProof = relaySessionProof
     }
-    func with(reason: String?) -> Self {
-        .init(caller: caller, attended: attended, granted: granted, cancellation: cancellation, sessionLimits: sessionLimits, reason: reason ?? self.reason, relaySessionProof: relaySessionProof)
+    func with(reason: String?, lookOnly: Bool = false) -> Self {
+        var next = Self(caller: caller, attended: attended, granted: granted, cancellation: cancellation, sessionLimits: sessionLimits, reason: reason ?? self.reason, relaySessionProof: relaySessionProof)
+        next.lookOnly = lookOnly || self.lookOnly
+        return next
     }
 }
 public protocol BackendDeckCoreSecurityEvents: Sendable {

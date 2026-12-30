@@ -348,6 +348,22 @@ struct BackendFoundationTestsHooksInstallation {
         let statuses = try await f.installation.sync(context: f.owner)
         #expect(statuses.first { $0.id == "claude" }?.state == "stale"); #expect(try f.text() == before)
     }
+    // 30 Dec: hooks that came with another Mac's file name that Mac's home folder, which is not on this Mac. No copy of
+    // the app here owns them, so the start repairs them; another tool's hook that names such a folder is not touched.
+    @Test func syncRepairsHooksWithAnotherMacsHomeFolder() async throws {
+        let f = try F(); try f.write("gemini"); _ = try await f.installation.install("gemini", context: f.owner)
+        let right = try f.text("gemini"), gone = "/Users/td-fixture-other-mac/Library/terminaldeck/hook/hook-endpoint.conf"
+        let own = f.endpoint.configPath
+        let wrong = right.replacingOccurrences(of: own, with: gone).replacingOccurrences(of: own.replacingOccurrences(of: "/", with: "\\/"), with: gone)
+        #expect(wrong != right)
+        try wrong.write(to: f.file("gemini"), atomically: true, encoding: .utf8)
+        #expect(try await f.installation.sync(context: f.owner).first { $0.id == "gemini" }?.state == "complete")
+        let repaired = try f.text("gemini")
+        #expect(!repaired.contains("td-fixture-other-mac"))
+        #expect(repaired.contains("vibeyard-hook"))
+        #expect(repaired.replacingOccurrences(of: "\\/", with: "/").components(separatedBy: own).count
+            == right.replacingOccurrences(of: "\\/", with: "/").components(separatedBy: own).count)
+    }
     // TS hooks.test.ts:929
     @Test func syncMigratesOwnLegacyTokenCommand() async throws {
         let f = try F(), command = NativeRPCValue.object([.init("type", .string("command")), .init("command", .string("curl -s http://127.0.0.1:51234/hook # terminaldeck-hook"))])

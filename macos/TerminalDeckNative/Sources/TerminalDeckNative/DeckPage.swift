@@ -57,6 +57,19 @@ extension DeckPage {
             content: AnyView(content()))))
     }
 
+    /// A page that sometimes has a way back before its title.
+    init<Content: View, Actions: View>(
+        title: String, scrolls: Bool? = nil,
+        leading: AnyView?,
+        @ViewBuilder actions: () -> Actions,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(deckContent: AnyView(DeckPageContainer(
+            title: title, subtitle: nil, paper: false,
+            scrolls: scrolls, leading: leading, switcher: nil, actions: AnyView(actions()),
+            content: AnyView(content()))))
+    }
+
     init<Content: View, Leading: View, Switcher: View, Actions: View>(
         title: String, subtitle: String? = nil,
         paper: Bool = false, scrolls: Bool? = nil,

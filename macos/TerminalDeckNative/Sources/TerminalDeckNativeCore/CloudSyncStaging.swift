@@ -5,6 +5,8 @@ import Foundation
 public struct CloudSyncStaging: Sendable {
   /// Hard bound on sealed bytes staged at any moment (setup pages, live files, inventory objects).
   public var maximumStagedBytes: Int64
+  /// d24: what a Code backup handover leaves free of `maximumStagedBytes`: it goes up last, so its files could fill the bound for hours and stop arriving files and his chats' files.
+  public var backupHeadroomBytes: Int64 = 64 * 1024 * 1024
   /// No staging while the volume holding sync.sqlite has less free space than this; setup pauses.
   public var minimumFreeBytes: Int64
   /// How long a paused setup waits before looking at free space again.
@@ -81,9 +83,14 @@ extension CloudSyncStore {
       .filter { !referenced.contains($0) && !keep.contains($0) }
     try transaction { for id in orphans { try execute("DELETE FROM objects WHERE blobId=?", [Data(id.utf8)]) } }
   }
+  /// s54 (26 Dec, measured on the Mac mini: 6.9 s and 76,867 pages from the disk, with the store locked, after every step of
+  /// a send or a fetch): asked the other way round, it took each of the 125,819 packs ever applied and read its row here to
+  /// find that the content is gone. The index holds only the packs that still have theirs; each is looked up in `applied`.
+  static let unstrippedSegmentsQuery = "SELECT segmentId,bytes FROM segments INDEXED BY segments_unstripped WHERE receipt IS NOT NULL AND length(bytes)>4096 AND EXISTS (SELECT 1 FROM applied a WHERE a.segmentId=segments.segmentId)"
   /// A pack this Mac committed, read back and applied back keeps its descriptor and receipt, not its ciphertext.
   func stripSettledSegments() throws {
-    let settled = try rows("SELECT segmentId,bytes FROM segments WHERE receipt IS NOT NULL AND length(bytes)>4096 AND segmentId IN (SELECT segmentId FROM applied)")
+    let settled = try rows(Self.unstrippedSegmentsQuery)
+    guard !settled.isEmpty else { return }
     try transaction {
       for row in settled {
         let segment = try JSONDecoder().decode(CloudSegment.self, from: row[1])

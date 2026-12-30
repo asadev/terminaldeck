@@ -14,7 +14,7 @@ final class ReleasedBrowserArrivalTests: XCTestCase {
   private let subject = "8c5261a0-4030-4ad0-a942-f50b76697f71"
   private let aID = "e80f7eac-e769-446b-9fd4-536a3fdde314"
   private let bID = "b7f49436-b10c-4864-8cc6-e7c92b7cfc44"
-  private let clock: Int64 = 1_800_000_000_000
+  private var clock: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
   private let profileID = "ac31647d-9985-4d1d-adcd-6555ebdf8f3c"
   private let origin = "https://browser-sync.example.test:8443"
   private var roots: [URL] = []
@@ -35,10 +35,12 @@ final class ReleasedBrowserArrivalTests: XCTestCase {
     try await made.open(); rigs.append(made); return made
   }
   private func content(device: String) async throws -> (CloudSecretsContent, CloudSecretsPolicy) {
-    let now = clock
+    // The local service fixture renews its five-minute permission on each read.
+    // A large transfer can take longer; the policy still checks the real clock.
     let policy = CloudSecretsPolicy(capabilities: {
-      .init(features: ["cloud"], storageEntitled: true, aiSubscriptionsEnabled: false, expiresAt: now + 300_000)
-    }, now: { now })
+      .init(features: ["cloud"], storageEntitled: true, aiSubscriptionsEnabled: false,
+        expiresAt: Int64(Date().timeIntervalSince1970 * 1000) + 300_000)
+    }, now: { Int64(Date().timeIntervalSince1970 * 1000) })
     let account = CloudSubject(issuer: CloudWire.issuer, sub: subject)
     let recovery = try CloudRecoveryKeys(entropy: Data(repeating: 45, count: 32), sub: subject).publicKey
     let slot = KeySlot(.init(subject: account, deviceId: device, epoch: 1, version: .init(1),
@@ -101,6 +103,8 @@ final class ReleasedBrowserArrivalTests: XCTestCase {
   func testFreshMacSignsInAndBrowserDataArrivesWithSourceOffline() async throws {
     let a = try await rig(), b = try await rig()
     let bytes = try await seed(a)
+    check(try a.tabs.cloudMergeTab(.init(id: "saved-work-tab", url: origin + "/tab", title: "Saved tab", profile: profileID)) == .applied)
+    _ = a.tabs.create(isolated: true, profile: profileID, show: false)
     let serverRoot = try scratch()
     var server = try CloudSyncFixtureServer(root: serverRoot, device: aID)
     let (adapterA, contentA) = try await adapter(a, device: aID)
@@ -151,6 +155,94 @@ final class ReleasedBrowserArrivalTests: XCTestCase {
     check(try await page.run("return localStorage.getItem('other-port')") == "separate origin")
     check(try await page.run("return String(localStorage.getItem('value'))") == "null")
     check(try await b.profiles.state().activeID == "default")
+    // 22 Dec (Stage A): open tabs travel in the browser-tabs source, never as items of browser data (a 0.23.7 Mac
+    // cannot decode a "tab" item and its saved-password feed would stop).
+    check(!b.tabs.cloudCurrentTabs().contains { $0.id == "saved-work-tab" })
+    check(!b.tabs.tabs.contains(where: \.isolated))
+  }
+
+  func testRealSizeCookieProfileTravelsWithDatedSessionsAndSourceOffline() async throws {
+    let a = try await rig(), b = try await rig()
+    let expiry = Date().addingTimeInterval(86_400.25)
+    let migration = NativeBrowserCookieMigration()
+    let dated = CloudBrowserCookie(profileId: "default", domain: "shape.example.test", path: "/", name: "dated-session",
+      value: "synthetic-dated-session", hostOnly: true, httpOnly: true, secure: true, sameSite: .lax,
+      expires: expiry.timeIntervalSince1970, session: true)
+    let nativeDated = try migration.cloudCookie(dated)
+    check(!nativeDated.isSessionOnly && nativeDated.expiresDate != nil)
+    check(abs(nativeDated.expiresDate!.timeIntervalSince(expiry)) < 1)
+    let undated = CloudBrowserCookie(profileId: "default", domain: "shape.example.test", path: "/", name: "undated",
+      value: "synthetic-undated", hostOnly: true, httpOnly: true, secure: true, sameSite: .lax,
+      expires: nil, session: true)
+    let nativeUndated = try migration.cloudCookie(undated)
+    check(nativeUndated.isSessionOnly && nativeUndated.expiresDate == nil)
+    let store = a.webStore("default").httpCookieStore
+    // A busy browser profile: a few hundred cookies over about a hundred sites. Match that size
+    // and variety with synthetic values, never read or copy a person's sign-ins here.
+    for n in 0..<360 {
+      var properties: [HTTPCookiePropertyKey: Any] = [
+        .originURL: URL(string: "https://shape-\(n % 114).example.test/")!, .path: "/",
+        .name: "shape-\(n)", .value: String(repeating: "x", count: 190) + String(n),
+        .secure: "TRUE", .expires: expiry, .sameSitePolicy: "lax"
+      ]
+      if n % 3 == 0 { properties[.discard] = "TRUE" }
+      if n % 2 == 0 { properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+      let cookie = try XCTUnwrap(HTTPCookie(properties: properties))
+      await withCheckedContinuation { done in store.setCookie(cookie) { done.resume() } }
+    }
+    let native = try await a.bridge.cloudCookies(profileID: "default")
+    check(native.count == 360)
+    check(native.allSatisfy { $0.session == ($0.expires == nil) })
+    let serverRoot = try scratch()
+    var server = try CloudSyncFixtureServer(root: serverRoot, device: aID)
+    let (source, contentA) = try await adapter(a, device: aID)
+    let sender = try await engine(root: scratch(), device: aID, server: server, adapter: source, protected: contentA)
+    let saved = try await source.snapshot(cut: .init(snapshotId: UUID().uuidString.lowercased(), at: clock, watermarks: [:]))
+    check(saved.coverage.allSatisfy(\.complete))
+    check(saved.operations.count == 360)
+    _ = try await sender.enqueue(saved.operations, files: [])
+    check(!(try await sender.flush()).isEmpty)
+    await a.close()
+    try FileManager.default.removeItem(at: a.root)
+    server = try CloudSyncFixtureServer(root: serverRoot, device: bID)
+    let (destination, contentB) = try await adapter(b, device: bID)
+    let receiver = try await engine(root: scratch(), device: bID, server: server, adapter: destination, protected: contentB)
+    // Like the app scheduler, continue the protected feed after each ten-second slice.
+    var found: [CloudBrowserCookie] = []
+    for _ in 0..<8 {
+      let landed = try await receiver.pull()
+      check(landed.flatMap(\.results).allSatisfy { $0.status != .blocked })
+      found = try await b.bridge.cloudCookies(profileID: "default")
+      if found.count == native.count || landed.isEmpty { break }
+    }
+    XCTAssertEqual(found.count, 360)
+    check(native.allSatisfy { expected in found.contains { $0.sameAttributes(as: expected) } })
+    print("Browser scratch proof: 360 synthetic cookies saved and placed; real clock; source offline")
+  }
+
+  func testTabArrivalPreservesLocalTabSelectionAndExcludesIsolatedPages() async throws {
+    let a = try await rig(), b = try await rig()
+    let incoming = BrowserTabRecord(id: "shared-tab", url: origin + "/incoming", title: "Remote", profile: "default")
+    check(try a.tabs.cloudMergeTab(incoming) == .applied)
+    _ = a.tabs.create(isolated: true, show: false)
+    let local = BrowserTabRecord(id: "shared-tab", url: origin + "/local", title: "Local", profile: "default")
+    check(try b.tabs.cloudMergeTab(local) == .applied)
+    let selected = b.tabs.selectedID
+    let (source, _) = try await adapter(a, device: aID)
+    let records = try await source.exportRecords()
+    // 22 Dec (Stage A): no "tab" items in browser data; tabs travel in the browser-tabs source.
+    check(!records.contains { $0.payload.raw["value"]["kind"].string == "tab" })
+    check(b.tabs.cloudVerifyTab(local))
+    check(b.tabs.selectedID == selected)
+    check(b.tabs.tab(local.id)?.webView == nil)
+    // A tab save has a stream of its own; no visit/cookie change or polling is needed.
+    var changes = b.tabs.cloudTabChanges().makeAsyncIterator()
+    let another = BrowserTabRecord(id: "another-tab", url: origin + "/other", profile: "default")
+    check(try b.tabs.cloudMergeTab(another) == .applied)
+    check(await changes.next() != nil)
+    check(b.tabs.selectedID == selected)
+    check(b.tabs.cloudVerifyTab(another))
+    check(b.tabs.tab(another.id)?.webView == nil)
   }
 
   func testReversedPartsSurviveReceiverRestartAndPublishOnlyCompleteDownload() async throws {
@@ -603,7 +695,7 @@ final class ReleasedBrowserArrivalTests: XCTestCase {
     lazy var owner = NativeCloudBrowserData(access: { [self] in
       .init(profiles: profiles, bookmarks: bookmarks, dataBridge: bridge, downloads: downloads, context: context,
         store: { self.webStore($0) }, requireWriter: {}, refresh: { try await self.refresh() },
-        reserve: { _, _, operation in try await operation() })
+        reserve: { _, _, operation in try await operation() }, tabs: tabs)
     }, quiet: joinQuiet)
     lazy var sync = owner.store(root: root.appendingPathComponent("sync-parts"), requireWriter: {})
     init(root: URL) throws {

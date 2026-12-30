@@ -110,6 +110,9 @@ private struct BackendAGSState: Codable, Sendable, Equatable {
     var arrivalFieldOriginals: [String: [String: BackendAGSArrivalFieldOriginals]]?
     var arrivalDocuments: [String: [String: BackendAGSArrivalDocument]]?
     var arrivalAccepted: [String: [String: [String: BackendAGSArrivalAcceptance]]]?
+    /// fix11 D10: when the person last changed these settings on this Mac (ms), never an arrival's time. It dates
+    /// this Mac's first Cloud version, so a Mac coming back cannot pass old settings off as the newest.
+    var localEditedAt: Int64?
 }
 /// Private, typed proposal for TAG's combined transaction; never a wire value.
 public struct BackendAGSProfileTransaction: Sendable {
@@ -233,19 +236,19 @@ public actor BackendAGSStore {
         try requireNoTransaction()
         try requireStarted(); try profileID(id); try BackendAGSValidation.check(settings); try checkRevision(expectedRevision)
         var next = state
-        next.profiles[id] = settings; try commit(next); await changed()
+        next.profiles[id] = settings; next.localEditedAt = CloudSyncBytes.now(); try commit(next); await changed()
     }
     public func saveDefaults(_ defaults: AGSDefaults, expectedRevision: UInt64) async throws {
         try requireNoTransaction()
         try requirePublishedEvents(defaults)
         try requireStarted(); try BackendAGSValidation.check(defaults); try checkRevision(expectedRevision)
-        var next = state; next.defaults = defaults; try commit(next); await changed()
+        var next = state; next.defaults = defaults; next.localEditedAt = CloudSyncBytes.now(); try commit(next); await changed()
     }
     /// Used by TAG import/owner delete while holding the existing profile transaction.
     public func removeProfile(_ id: String, expectedRevision: UInt64) async throws {
         try requireNoTransaction()
         try requireStarted(); try profileID(id); try checkRevision(expectedRevision)
-        var next = state; next.profiles[id] = nil; try commit(next); await changed()
+        var next = state; next.profiles[id] = nil; next.localEditedAt = CloudSyncBytes.now(); try commit(next); await changed()
     }
     public func prepareProfileTransaction(_ id: String, settings: AGSAgentSettings, expectedRevision: UInt64) throws -> BackendAGSProfileTransaction {
         try prepareProfilesTransaction([id: settings], expectedRevision: expectedRevision)
@@ -260,6 +263,7 @@ public actor BackendAGSStore {
         for (id, settings) in profiles {
             try profileID(id); try BackendAGSValidation.check(settings); next.profiles[id] = settings
         }
+        next.localEditedAt = CloudSyncBytes.now()
         let before = try persistence.readOwnedBytes("ags-settings.json")
         guard persistence.ownership == .memory || before == persistedBytes else { throw CloudFailure.versionChanged }
         let plain = String(decoding: try JSONEncoder().encode(next), as: UTF8.self)
@@ -305,6 +309,70 @@ public actor BackendAGSStore {
     private func arrivalDidChange() {
         for observer in arrivalObservers.values { observer.yield(.sourceChanged("ai-settings")) }
     }
+    /// Only the person's settings travel. Arrival journals belong to this Mac.
+    public struct CloudSettings: Codable, Sendable, Equatable {
+        public var defaults: AGSDefaults
+        public var profiles: [String: AGSAgentSettings]
+    }
+    public func cloudSettingsNeverSaved() throws -> Bool {
+        try requireStarted()
+        return persistedBytes == nil && state.defaults == AGSDefaults() && state.profiles.isEmpty
+    }
+    /// fix11 D10: when this Mac's own settings were last changed here, for dating its first Cloud version. Settings
+    /// saved before this was recorded fall back to this Mac's newest own agent-options change; nil when neither is known.
+    public func cloudSettingsEditedAt() throws -> Int64? {
+        try requireStarted()
+        if let at = state.localEditedAt { return at }
+        return (try? cloudArchive?.ownOperations())?.map(\.createdAt).max()
+    }
+    public func cloudSettingsBytes() throws -> Data {
+        try requireStarted()
+        guard transaction == nil, cipher.available() else { throw unavailable() }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return try CloudSecretsCanonical.encode(Self.homes(CloudSettings(defaults: state.defaults, profiles: state.profiles)) {
+            BackendCloudPortableIntent.export($0, home: home)
+        })
+    }
+    /// Working folders, environment values and hook commands below the person's home travel
+    /// home-relative, so each Mac starts its agents in its own folders.
+    static func homes(_ settings: CloudSettings, _ map: (String) -> String) -> CloudSettings {
+        func agent(_ value: AGSAgentSettings) -> AGSAgentSettings {
+            var value = value
+            value.workingFolder = value.workingFolder.map(map)
+            value.environment = value.environment.mapValues(map)
+            value.hooks = value.hooks.map { hook in var hook = hook; hook.command = map(hook.command); hook.matcher = hook.matcher.map(map); return hook }
+            return value
+        }
+        var result = settings
+        result.defaults.providers = settings.defaults.providers.mapValues(agent)
+        result.defaults.hooks = settings.defaults.hooks.map { hook in var hook = hook; hook.command = hook.command.map(map); return hook }
+        result.profiles = settings.profiles.mapValues(agent)
+        return result
+    }
+    /// True when everything in the arrived document is already here (local-only profiles may sit beside it).
+    public func cloudSettingsContain(_ bytes: Data) throws -> Bool {
+        guard let incoming = try? JSONDecoder().decode(CloudSettings.self, from: bytes) else { return false }
+        let current = try JSONDecoder().decode(CloudSettings.self, from: cloudSettingsBytes())
+        return incoming.defaults == current.defaults && incoming.profiles.allSatisfy { current.profiles[$0.key] == $0.value }
+    }
+    public func cloudSettingsApply(_ bytes: Data, expecting: String?) async throws -> CloudApplyStatus {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let incoming = Self.homes(try JSONDecoder().decode(CloudSettings.self, from: bytes)) { BackendCloudPortableIntent.place($0, home: home) }
+        try BackendAGSValidation.check(incoming.defaults)
+        try requirePublishedEvents(incoming.defaults)
+        for (id, settings) in incoming.profiles { try profileID(id); try BackendAGSValidation.check(settings) }
+        let current = try cloudSettingsBytes()
+        if current == bytes { return .alreadyPresent }
+        guard try cloudSettingsNeverSaved() || expecting == CloudSyncBytes.hash(current) else { return .keptBoth }
+        var next = state
+        // An agent profile only this Mac has is never removed because the other Mac lacks it.
+        next.defaults = incoming.defaults; next.profiles = state.profiles.merging(incoming.profiles) { _, arrived in arrived }
+        if next == state { return .alreadyPresent }
+        try commit(next)
+        await changed()
+        return .applied
+    }
+
     // MARK: Cloud (lane A2). Options travel without environment, hooks or working folder (those are secrets or this
     // Mac's paths). They are written only through this vault's own commit: no side file is merged at start, so a
     // deleted option stays deleted (finding 3), and a locked vault starts nothing and launches nothing (finding 4).

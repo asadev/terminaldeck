@@ -8,6 +8,9 @@ final class BackendCloudBrainFilesDatabase {
     private var handle: OpaquePointer?
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private var depth = 0
+    /// s31: this open file has the delete rule's two tables (`CloudDeleteState` asked for them before every read).
+    var hasDeleteRuleTables = false
+    var insideTransaction: Bool { depth > 0 }
     /// 13 Dec: kept only to name a damaged file in the log (`CloudStateDamaged`).
     private let path: String
 
@@ -45,6 +48,12 @@ final class BackendCloudBrainFilesDatabase {
         CREATE TABLE IF NOT EXISTS receipt_resources(preparation TEXT NOT NULL, store_id TEXT NOT NULL, key TEXT NOT NULL, version TEXT NOT NULL,
             PRIMARY KEY(preparation, store_id, key, version));
         CREATE TABLE IF NOT EXISTS cursors(scope TEXT PRIMARY KEY, value TEXT NOT NULL);
+        -- Arrival reads and releases one resource's parts. Without this index every pack walks all
+        -- earlier part bodies (43,205 on the migration Mac), mostly waiting for disk reads.
+        CREATE INDEX IF NOT EXISTS parts_resource_version ON parts(store_id,key,version,part);
+        CREATE INDEX IF NOT EXISTS resources_path_version ON resources(source_id,relative,version,created_at);
+        CREATE INDEX IF NOT EXISTS journal_path_version ON journal(source_id,path,version,created_at);
+        CREATE INDEX IF NOT EXISTS resources_waiting ON resources(status) WHERE status='waiting';
         """)
     }
     deinit { close() }

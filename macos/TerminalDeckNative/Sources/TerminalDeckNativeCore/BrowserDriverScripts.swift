@@ -979,8 +979,14 @@ public enum BrowserDriverScripts {
     var args = /*__DECK_ARGS__*/null || {};
     var action = String(args.action || '');
     var el = args.selector ? qs(String(args.selector)) : null;
+    // A step at a point of the visible page (26 Dec): what lies there takes it.
+    var spot = args.at ? { x: Number(args.at.x) || 0, y: Number(args.at.y) || 0 } : null;
+    if (spot) {
+      var under = null; try { under = document.elementFromPoint(spot.x, spot.y) } catch (e) {}
+      el = under || el || document.body;
+    }
     if (!el && action !== 'scroll') return { ok: false, reason: 'no element matched that selector' };
-    var at = function (node) { var c = center(node); return { x: c.x, y: c.y } };
+    var at = function (node) { if (spot) return spot; var c = center(node); return { x: c.x, y: c.y } };
     var mouse = function (node, type, p, extra) {
       var init = Object.assign({ bubbles: true, cancelable: true, composed: true, clientX: p.x, clientY: p.y, view: winOf(node), button: 0, buttons: 0 }, extra || {});
       var ev;
@@ -989,6 +995,12 @@ public enum BrowserDriverScripts {
       node.dispatchEvent(ev);
       return ev;
     };
+    if (action === 'click') {
+      var k = args.modifiers || {}, w = at(el);
+      var held = { detail: 1, shiftKey: !!k.shift, ctrlKey: !!k.control, altKey: !!k.alt, metaKey: !!k.meta };
+      ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function (t) { mouse(el, t, w, Object.assign({ buttons: t.indexOf('down') !== -1 ? 1 : 0 }, held)) });
+      return { ok: true };
+    }
     if (action === 'hover') {
       var p = at(el);
       ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove'].forEach(function (t) { mouse(el, t, p, t.indexOf('enter') !== -1 ? { bubbles: false } : null) });

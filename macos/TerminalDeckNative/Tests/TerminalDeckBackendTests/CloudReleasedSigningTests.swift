@@ -176,6 +176,63 @@ private final class RestrictedSigningExports: BackendNativeSigningOwner.Operatio
 }
 
 final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
+  @MainActor
+  func testSeventeenChainedSigningIdentitiesArriveAutomaticallyWithARealClock() async throws {
+    let started = Date()
+    let f = try CloudReleasedCredentialsFixture()
+    var fixtures: [CloudReleasedCredentialsFixture] = []
+    var sources: [CloudReleasedCredentialsFixture.Source] = []
+    defer {
+      for source in sources { source.close() }
+      for fixture in fixtures { fixture.close() }
+      f.close()
+    }
+    // Seventeen distinct private keys and local issuer chains, with ordinary names that
+    // have no relationship to the app. Every keychain and destination is scratch-only.
+    for _ in 0..<17 {
+      let fixture = try CloudReleasedCredentialsFixture()
+      fixtures.append(fixture)
+      sources.append(try fixture.nativeSource(withIssuer: true))
+    }
+    let roots = sources.map { $0.keychain.path }
+    let native = BackendNativeSigningOwner.SecurityOperations()
+    let searchList = try native.sourceKeychains()
+    let a = BackendCloudSigningStore(dataRoot: try f.folder("A"), roots: .init { .init(keychains: roots) },
+      cipher: CloudReleasedCredentialsFixture.cipher(11), requireWriter: {})
+    let b = try f.signing("B")
+    defer { CloudReleasedCredentialsFixture.removeKeychain(b.keychain) }
+    let clock: @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000) }
+    let sourceOwner = a.deleteRuleStore(stateRoot: try f.folder("A/project-secret-files"), gate: { true },
+      macName: { _ in nil }, serviceClock: clock, now: clock)
+    let destinationOwner = b.deleteRuleStore(stateRoot: try f.folder("B/project-secret-files"), gate: { true },
+      macName: { _ in nil }, serviceClock: clock, now: clock)
+    let server = CloudSecretsFixtureServer(), feed = CloudUpgradeFixtureService(device: "fixture")
+    let sourceMac = try await f.mac("A", server: server, feed: feed, stores: [sourceOwner])
+    await feed.switchDevice(sourceMac.client.device.deviceId)
+    // No manual retry request: the ordinary graph seals and publishes the captured identities.
+    await sourceMac.graph.catchUp()
+    _ = try await sourceMac.engine.flush()
+    let uploaded = await feed.segmentCount()
+    XCTAssertGreaterThan(uploaded, 0)
+    let destinationMac = try await f.mac("B", server: server, feed: feed, stores: [destinationOwner])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: b.keychain.path))
+    try await CloudReleasedCredentialsFixture.signInB(destinationMac, with: sourceMac, feed: feed)
+    let destination = try BackendNativeSigningOwner.SecurityOperations(managedDestination: b.keychain.path).inspect(at: b.keychain.path)
+    XCTAssertEqual(Set(destination.identityCertificateDER), Set(sources.map(\.der)))
+    for source in sources {
+      XCTAssertEqual(source.chainDER.count, 2)
+      XCTAssertTrue(source.chainDER.allSatisfy(destination.certificateDER.contains))
+      XCTAssertTrue(try source.native.inspect(at: source.keychain.path).identityCertificateDER.contains(source.der))
+    }
+    let reopened = try f.signing("B")
+    let diskRecords = try await reopened.capture()
+    XCTAssertEqual(diskRecords.count, 17, "A new owner reads the destination's saved identities")
+    XCTAssertEqual(try native.sourceKeychains(), searchList)
+    XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0)
+    await sourceMac.graph.seal()
+    await destinationMac.graph.seal()
+  }
+
   func testSamePassSavesTrustedCopyAfterRefusedOrUnavailableExport() async throws {
     for status in [errSecAuthFailed, errSecNotAvailable] {
       let f = try CloudReleasedCredentialsFixture()
@@ -229,7 +286,7 @@ final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
       let rows = try await store.capture()
       let problems = await store.captureProblems()
       XCTAssertTrue(rows.isEmpty)
-      XCTAssertEqual(problems, [BackendCloudSigningStore.waitingForOK, "A signing identity could not be saved from this Mac."])
+      XCTAssertEqual(problems, [BackendCloudSigningStore.waitingForOK])
     }
   }
 
@@ -322,31 +379,21 @@ final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
     }
   }
 
-  func testSyncNowMayAskOnceForEachUnavailableIdentityAndRemembersTheAnswers() async throws {
+  func testSyncNowRetriesEveryIdentityWithoutEverRequestingInteraction() async throws {
     let f = try CloudReleasedCredentialsFixture()
     defer { f.close() }
     let ops = RestrictedSigningExports([1, 2, 3])
     let store = try f.signing("A", source: ops.source, operations: ops)
     _ = try await store.capture()
-    for id: UInt8 in [1, 2, 3] { XCTAssertEqual(ops.attempts(for: id), [false]) }
-
     let request = BackendCloudSigningStore.RetryRequest()
     for _ in 0..<2 {
       let rows = try await BackendCloudSigningStore.$retryRequest.withValue(request) { try await store.capture() }
-      XCTAssertEqual(rows.count, 1)
+      XCTAssertTrue(rows.isEmpty)
     }
     _ = try await store.capture()
-    for id: UInt8 in [1, 2, 3] { XCTAssertEqual(ops.attempts(for: id), [false, true]) }
-    let problems = await store.captureProblems()
-    XCTAssertEqual(problems, [
-      BackendCloudSigningStore.waitingForOK,
-      BackendCloudSigningStore.exportProblem(BackendNativeSigningOwner.Failure.nativeStatus(errSecNotAvailable))
-    ])
-
+    for id: UInt8 in [1, 2, 3] { XCTAssertEqual(ops.attempts(for: id), [false, false]) }
     _ = try await BackendCloudSigningStore.$retryRequest.withValue(.init()) { try await store.capture() }
-    XCTAssertEqual(ops.attempts(for: 1), [false, true, true])
-    XCTAssertEqual(ops.attempts(for: 2), [false, true, true])
-    XCTAssertEqual(ops.attempts(for: 3), [false, true])
+    for id: UInt8 in [1, 2, 3] { XCTAssertEqual(ops.attempts(for: id), [false, false, false]) }
   }
 
   func testSyncNowRetriesDeniedLoginExportWithIssuerWithoutInteraction() async throws {
@@ -354,7 +401,7 @@ final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
     defer { f.close() }
     let ops = RestrictedSigningExports([3], withIssuer: 3)
     let store = try f.signing("A", source: ops.source, operations: ops)
-    let expected = BackendCloudSigningStore.exportProblem(BackendNativeSigningOwner.Failure.nativeStatus(errSecAuthFailed))
+    let expected = BackendCloudSigningStore.waitingForOK
 
     for _ in 0..<2 {
       let rows = try await BackendCloudSigningStore.$retryRequest.withValue(.init()) { try await store.capture() }
@@ -365,7 +412,7 @@ final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(ops.attempts(for: 3), [false, false])
   }
 
-  func testFirstSyncReportsLockedKeychainsInOneLineAndOnlyLoginMayAsk() async throws {
+  func testFirstSyncReportsLockedKeychainsWithoutAskingAnywhere() async throws {
     let f = try CloudReleasedCredentialsFixture()
     defer { f.close() }
     let ops = RestrictedSigningExports([3])
@@ -375,16 +422,17 @@ final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
     }, cipher: CloudReleasedCredentialsFixture.cipher(11), operations: ops, requireWriter: {})
 
     let first = try await BackendCloudSigningStore.$retryRequest.withValue(.init()) { try await store.capture() }
-    XCTAssertEqual(first.count, 1)
-    XCTAssertEqual(ops.attempts(for: 3), [false, true])
+    XCTAssertEqual(first.count, 0)
+    XCTAssertEqual(ops.attempts(for: 3), [false])
     XCTAssertTrue(ops.auxiliaryAttempts.isEmpty)
     let locked = await store.captureProblems()
-    XCTAssertEqual(locked, ["Signing certificates are waiting because these keychains are locked: orchard-build, orchard-signing."])
+    XCTAssertEqual(locked, [BackendCloudSigningStore.exportProblem(BackendNativeSigningOwner.Failure.nativeStatus(errSecNotAvailable)),
+      "Signing certificates are waiting because these keychains are locked: orchard-build, orchard-signing."])
 
     ops.setLockedSources([])
     let second = try await BackendCloudSigningStore.$retryRequest.withValue(.init()) { try await store.capture() }
-    XCTAssertEqual(second.count, 2)
-    XCTAssertEqual(ops.attempts(for: 3), [false, true], "The login export is already saved")
+    XCTAssertEqual(second.count, 1)
+    XCTAssertEqual(ops.attempts(for: 3), [false, false], "An explicit retry stays quiet")
     XCTAssertEqual(ops.auxiliaryAttempts, [false, false])
     let problems = await store.captureProblems()
     XCTAssertEqual(problems, [BackendCloudSigningStore.exportProblem(BackendNativeSigningOwner.Failure.nativeStatus(errSecNotAvailable))])
@@ -422,7 +470,7 @@ final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
     XCTAssertFalse(BackendNativeSigningOwner.SecurityOperations.matchingKeyAttributes([:], [:]))
   }
 
-  func testPKCS12ExportPreservesDetachedIssuerWithoutChangingSource() throws {
+  func testLegacyInteractiveFlagStillExportsIssuerChainQuietlyWithoutChangingSource() throws {
     let f = try CloudReleasedCredentialsFixture()
     defer { f.close() }
     let source = try f.nativeSource(withIssuer: true)
@@ -443,8 +491,7 @@ final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
 
     let before = try source.native.inspect(at: source.keychain.path)
     let searchList = try source.native.sourceKeychains()
-    let exported = try source.native.exportPKCS12(unsafeBitCast(ref, to: SecIdentity.self),
-      identity: identity, password: source.password)
+    let exported = try source.native.export(identity, password: source.password, allowInteraction: true)
     let readback = try source.native.inspectExport(exported, password: source.password)
     XCTAssertEqual(readback.identityCertificateDER, [source.der])
     XCTAssertEqual(readback.chainDER, source.chainDER)
@@ -452,6 +499,41 @@ final class CloudReleasedSigningTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(Set(after.certificateDER), Set(before.certificateDER))
     XCTAssertEqual(after.identityCertificateDER, before.identityCertificateDER)
     XCTAssertEqual(try source.native.sourceKeychains(), searchList)
+  }
+
+  func testScratchIssuerIdentityWhoseAccessExcludesTheAppRefusesWithoutAWindow() throws {
+    let f = try CloudReleasedCredentialsFixture(), source = try f.nativeSource(withIssuer: true)
+    defer { source.close(); f.close() }
+    let before = try source.native.sourceKeychains()
+    let path = try f.folder("restricted/Signing").appendingPathComponent("arrival-signing.keychain-db")
+    let native = BackendNativeSigningOwner.SecurityOperations(managedDestination: path.path)
+    try native.createIsolated(at: path.path, password: source.password)
+    defer { CloudReleasedCredentialsFixture.removeKeychain(path) }
+    try native.unlock(at: path.path, password: source.password)
+    var chain: SecKeychain?
+    XCTAssertEqual(SecKeychainOpen(path.path, &chain), errSecSuccess)
+    var trusted: SecTrustedApplication?
+    XCTAssertEqual(SecTrustedApplicationCreateFromPath("/usr/bin/codesign", &trusted), errSecSuccess)
+    var restricted: SecAccess?
+    XCTAssertEqual(SecAccessCreate("Scratch signing permission" as CFString,
+      [try XCTUnwrap(trusted)] as CFArray, &restricted), errSecSuccess)
+    var previous = DarwinBoolean(false)
+    XCTAssertEqual(SecKeychainGetUserInteractionAllowed(&previous), errSecSuccess)
+    XCTAssertEqual(SecKeychainSetUserInteractionAllowed(false), errSecSuccess)
+    defer { SecKeychainSetUserInteractionAllowed(previous.boolValue) }
+    // Set the scratch key's restrictive permission when importing it. Changing an existing
+    // key's permission can itself require a window, so that is deliberately not attempted.
+    let options: [String: Any] = [kSecImportExportPassphrase as String: String(decoding: source.password, as: UTF8.self),
+      kSecImportExportKeychain as String: try XCTUnwrap(chain), kSecImportExportAccess as String: try XCTUnwrap(restricted)]
+    let bytes = try Data(contentsOf: source.keychain.deletingLastPathComponent().appendingPathComponent("identity.p12"))
+    var imported: CFArray?
+    XCTAssertEqual(SecPKCS12Import(bytes as CFData, options as CFDictionary, &imported), errSecSuccess)
+    let candidate = BackendNativeSigningOwner.LogicalIdentity(source: path.path,
+      certificateDER: source.der, chainDER: source.chainDER, purpose: .codeSigning)
+    XCTAssertThrowsError(try native.export(candidate, password: source.password, allowInteraction: true)) { error in
+      XCTAssertTrue(BackendCloudSigningStore.refusal(error), "A protected OS permission remains a refusal")
+    }
+    XCTAssertEqual(try source.native.sourceKeychains(), before)
   }
 
   func testSigningProblemsSayWhenAKeyIsMissingOrCannotTravel() {

@@ -30,6 +30,8 @@ public final class BackendBrowserService {
     private var touchedAt: [String: Double] = [:]
     private var ownerEpochs: [String: UInt64] = [:]
     private var closed = false
+    /// 26 Dec: news for one access key, through the queue `notifications_wait` answers. Set by the app once that queue is there.
+    public var news: (@Sendable (String, NativeRPCValue) async -> Void)?
     public init(runtime: any BackendBrowserRuntime, bindings: BackendBrowserBindings,
                 resolve: @escaping Resolve, resolveSession: @escaping ResolveSession, resolveProfile: @escaping ResolveProfile,
                 resolveCreationProfile: @escaping ResolveProfile,
@@ -65,7 +67,8 @@ public final class BackendBrowserService {
     /// (lane BR, walk 4). A session's calls share one slot per session.
     nonisolated static let ownSlot = "own"
     nonisolated static func slot(_ who: BackendBrowserPrincipal) -> String {
-        who.session.map { "session:" + BrowserBindings.key($0) } ?? ownSlot
+        // 26 Dec: every connected agent (access key) has its own; Hoot keeps the one it always had.
+        who.session.map { "session:" + BrowserBindings.key($0) } ?? who.keyID.map(slot(key:)) ?? ownSlot
     }
     public func bindingsView(_ context: NativeRPCContext) async throws -> NativeRPCValue {
         let who = try await principal(context)
@@ -90,6 +93,9 @@ public final class BackendBrowserService {
                 if let owner = bindings.owner(of: window.tabID), let bound = bindings.bindings(for: who).of(owner).first(where: { $0.tabID == window.tabID }) {
                     row = row.setting("attachedTo", .object([.init("sessionId", .string(owner.sessionId)), .init("as", .string(bound.name))]))
                 } else { row = row.setting("attachedTo", .null) }
+                if let holder = bindings.agents.holder(of: window.tabID) {
+                    row = row.setting("openedBy", .string(holder.name)).setting("yours", .bool(who.keyID == holder.keyID))
+                }
                 return row.removing("tabId").removing("browserTabId").removing("viewId")
             }))])
         }
@@ -160,12 +166,8 @@ public final class BackendBrowserService {
             try await authorize(.init(tool: tool, principal: who, tier: verb == .read || verb == .screenshot ? .read : .act))
             return try await forward(who, tool, arguments)
         }
-        // browser-tools.ts refuseAPathOnTheWrongComputer (L707-716), run in the
-        // screenshot precheck (L1142) before the window is resolved: a session
-        // on another computer would be handed a path to a file on this Mac.
-        if verb == .screenshot, !who.machineID.isEmpty {
-            throw NativeRPCError(code: "not-permitted", message: "browser.screenshot writes the picture on the computer the browser window is on, so the path it answers with is not a file you can open. Use browser.read: the outline is what tells you what to click, and a picture is not.")
-        }
+        // 26 Dec: a session on another computer is no longer refused a screenshot. The MCP door puts the picture itself
+        // into its answer (BackendDeckCoreAnswerPicture), so the path on this Mac is not all it gets.
         let selectedSession = try await commandSession(who, verb: verb, arguments: arguments)
         guard let command = BrowserDriverCommand.decode([["id": context.requestID.uuidString, "verb": verb.rawValue,
             "args": arguments.foundation ?? [:], "session": selectedSession.map { ["sessionId": $0.sessionId, "machineId": $0.machineId] } as Any? ?? NSNull()]]) else {
@@ -176,7 +178,11 @@ public final class BackendBrowserService {
         switch target {
         case .own: tabID = bindings.ownTab(Self.slot(who))
         case .window(let bound, _): tabID = bound.tabID
-        case .newWindow: tabID = nil
+        case .agentWindow(_, let id): tabID = id
+        case .newWindow, .newAgentWindow: tabID = nil
+        }
+        if tabID == nil, verb != .open, let agent = bindings.bindings(for: who).agent {
+            throw NativeRPCError(code: "not-permitted", message: agent.noneNamed)
         }
         if let tabID, let window = bindings.window(tabID), !window.hostMachineID.isEmpty {
             guard let forward else { throw NativeRPCError(code: "unavailable", message: "This window needs the authorized remote browser transport.") }
@@ -189,6 +195,9 @@ public final class BackendBrowserService {
         defer { scheduleUpdates() }
         let state = tabID.flatMap { try? runtime.pageState($0) }
         if verb != .handover, let tabID, runtime.handoverPrompt(tabID) != nil {
+            if who.keyID != nil {
+                throw NativeRPCError(code: "not-permitted", message: "The person has \(bindings.displayName(tabID) ?? "this page") right now. Do not ask again: notifications_wait tells you when they are done. Another window (browser_open with newWindow) works meanwhile.")
+            }
             throw NativeRPCError(code: "not-permitted", message: "The person has this page right now. Wait for Done or Stop.")
         }
         let uploadDocument = tabID.flatMap { runtime.uploadDocument($0) }
@@ -204,22 +213,40 @@ public final class BackendBrowserService {
             }
         }
         let targetSession: BrowserDriverSession?
-        switch target { case .newWindow(let session), .window(_, let session): targetSession = session; case .own: targetSession = nil }
+        switch target {
+        case .newWindow(let session), .window(_, let session): targetSession = session
+        // A window attached to a session is that session's, also under its W name: the key's folders still decide.
+        case .agentWindow(_, let id): targetSession = bindings.owner(of: id)
+        case .own, .newAgentWindow: targetSession = nil
+        }
         try await authorize(.init(tool: tool, principal: who, tabID: tabID, profileID: state?["profileId"].string, origin: origin, tier: tier, targetSession: targetSession, arguments: arguments))
         try Task.checkCancellation()
         guard !closed, epoch == ownerEpochs[who.ownerID, default: 0] else { throw NativeRPCError(code: "not-permitted", message: "This browser call's grant was revoked.") }
-        if let tabID { currentTabs[Self.slot(who)] = tabID; touchedAt[tabID] = Date().timeIntervalSince1970 * 1000 }
+        let slot = Self.slot(who), shownName = Self.displayName(who)
+        if let tabID {
+            currentTabs[slot] = tabID; touchedAt[tabID] = Date().timeIntervalSince1970 * 1000
+            bindings.agents.using(tabID, slot: slot, name: shownName)
+        }
+        // Noted before he is asked, so that his Done, Stop or closing the tab reaches the agent's key at any moment.
+        if verb == .handover, let tabID, let key = who.keyID, let window = bindings.displayName(tabID) {
+            bindings.agents.handOver(tabID, keyID: key, window: window)
+        }
+        defer { if verb == .handover, let tabID, runtime.handoverPrompt(tabID) == nil { _ = bindings.agents.takeHanded(tabID) } }
         scheduleUpdates()
         let host = BackendBrowserCallHost(runtime: runtime, bindings: bindings, principal: who, origin: origin, uploadDocument: uploadDocument, authority: { [weak self] in
             guard let self else { return false }; return !self.closed && self.ownerEpochs[who.ownerID, default: 0] == epoch
         }) { [weak self] id in
-            self?.currentTabs[Self.slot(who)] = id; self?.touchedAt[id] = Date().timeIntervalSince1970 * 1000; self?.scheduleUpdates()
+            self?.currentTabs[slot] = id; self?.touchedAt[id] = Date().timeIntervalSince1970 * 1000
+            self?.bindings.agents.using(id, slot: slot, name: shownName); self?.scheduleUpdates()
         }
         let result = try NativeRPCValue.fromFoundation(await BrowserDriverEngine(host: host).answer(command))
         try Task.checkCancellation()
         guard !closed, epoch == ownerEpochs[who.ownerID, default: 0] else { throw NativeRPCError(code: "not-permitted", message: "This browser call disconnected before its result could be returned.") }
         if let error = result["error"].string { throw NativeRPCError(code: "browser-refused", message: error) }
         if verb == .step, let tabID { stepCounts[tabID, default: 0] += 1 }
+        if let used = host.createdTab ?? tabID {
+            bindings.agents.did(used, result["summary"]["action"].string ?? BrowserAgentWords.verb(verb))
+        }
         if let id = host.ownTabID, let state = try? runtime.pageState(id) {
             bindings.observe(.init(tabID: id, viewID: id, url: state["url"].string ?? "", title: state["title"].string ?? ""))
         }
@@ -244,14 +271,15 @@ public final class BackendBrowserService {
             switch try Self.resolveTarget(command, bindings: bindings.bindings(for: who)) {
             case .own: guard let own = bindings.ownTab(Self.slot(who)) else { return nil }; id = own
             case .window(let window, _): id = window.tabID
-            case .newWindow: return nil
+            case .agentWindow(_, let tab): id = tab
+            case .newWindow, .newAgentWindow: return nil
             }
         }
         guard runtime.handoverPrompt(id) == nil else { throw NativeRPCError(code: "not-permitted", message: "The person has this page right now.") }
         guard bindings.window(id)?.hostMachineID.isEmpty != false else { return nil }
         let url = runtime.pageURL(id); return url.isEmpty ? nil : url
     }
-    public func page(_ context: NativeRPCContext, operation: String, arguments: NativeRPCValue, frame: Bool = false, sessionReader: Bool = false) async throws -> NativeRPCValue {
+    public func page(_ context: NativeRPCContext, operation: String, arguments: NativeRPCValue, frame: Bool = false, sessionReader: Bool = false, agentTool: Bool = false) async throws -> NativeRPCValue {
         let who = try await principal(context)
         guard context.caller != .pairedDevice else { throw NativeRPCError(code: "not-permitted", message: "A paired device may not drive this Mac's browser.") }
         guard who.managesWindows || sessionReader && operation == "extract" || frame && context.capabilities.contains("browser.frames")
@@ -267,7 +295,10 @@ public final class BackendBrowserService {
             return try await forward(who, frame ? "browser.frames" : "browser.page", arguments.setting("action", .string(operation)))
         }
         let id: String
-        if who.managesWindows, let named = arguments["window"].string, named.uppercased().hasPrefix("W") {
+        // `agentTool`: the call is the browser_page tool itself, where a connected agent names only windows of its own (or
+        // attached to a session), as in the other browser tools.
+        let ownNamesOnly = agentTool && who.keyID != nil
+        if who.managesWindows, !ownNamesOnly, let named = arguments["window"].string, named.uppercased().hasPrefix("W") {
             guard let window = bindings.named(named) else { throw NativeRPCError(code: "not-permitted", message: "No browser window by that name is available.") }
             id = window.tabID
         } else {
@@ -277,37 +308,49 @@ public final class BackendBrowserService {
             guard let command = BrowserDriverCommand.decode([envelope]) else { throw NativeRPCError.invalidArguments("Invalid target.") }
             let target = try Self.resolveTarget(command, bindings: bindings.bindings(for: who))
             switch target {
-            case .own: guard let own = bindings.ownTab(Self.slot(who)) else { throw NativeRPCError(code: "not-permitted", message: "Open a page first.") }; id = own
+            case .own: guard let own = bindings.ownTab(Self.slot(who)) else { throw NativeRPCError(code: "not-permitted", message: bindings.bindings(for: who).agent?.noneNamed ?? "Open a page first.") }; id = own
             case .window(let window, _): id = window.tabID
-            case .newWindow: throw NativeRPCError.invalidArguments("Open the window first.")
+            case .agentWindow(_, let tab): id = tab
+            case .newWindow, .newAgentWindow: throw NativeRPCError.invalidArguments("Open the window first.")
             }
         }
-        guard runtime.handoverPrompt(id) == nil else { throw NativeRPCError(code: "not-permitted", message: "The person has this page right now.") }
+        guard runtime.handoverPrompt(id) == nil else {
+            throw NativeRPCError(code: "not-permitted", message: "The person has this page right now." + (who.keyID == nil ? "" : " notifications_wait tells you when they are done."))
+        }
         guard bindings.window(id)?.hostMachineID.isEmpty != false else {
             guard let forward else { throw NativeRPCError(code: "unavailable", message: "Remote browser transport is unavailable.") }
             try await authorize(.init(tool: frame ? "browser.frames" : "browser.page", principal: who, tabID: id, tier: .act))
-            return try await forward(who, frame ? "browser.frames" : "browser.page", arguments.setting("action", .string(operation)))
+            return BackendDeckCoreAnsweredPaths.download(try await forward(who, frame ? "browser.frames" : "browser.page", arguments.setting("action", .string(operation))), onOwnPage: false)
         }
         guard !active.contains(id) else { throw NativeRPCError(code: "busy", message: "Another operation is using this page.") }
         active.insert(id); defer { active.remove(id) }
         let origin = BackendBrowserOrigin.exact(runtime.pageURL(id))
         let effectiveTier = Self.pageTier(operation, arguments: arguments, origin: origin, frame: frame)
-        if let why = BrowserAutomationPolicy.refusal(operation: operation, arguments: arguments, isolated: runtime.isIsolated(id)) {
+        // Only the agent that opened the window gets the page's questions, console and size there without isolation.
+        let agentWindow = who.keyID != nil && bindings.agents.holder(of: id)?.keyID == who.keyID
+        if let why = BrowserAutomationPolicy.refusal(operation: operation, arguments: arguments, isolated: runtime.isIsolated(id),
+                                                     agentWindow: agentWindow, thisMac: BackendBrowserOrigin.isThisMac(runtime.pageURL(id))) {
             throw NativeRPCError(code: "not-permitted", message: why)
         }
         let readOnly = effectiveTier == .read
         try await authorize(.init(tool: frame ? "browser.frames" : "browser.page", principal: who, tabID: id,
             profileID: try runtime.pageState(id)["profileId"].string, origin: origin,
-            tier: effectiveTier, arguments: arguments))
+            tier: effectiveTier, targetSession: ownNamesOnly && !agentWindow ? bindings.owner(of: id) : nil, arguments: arguments))
         guard (who.session == nil || bindings.owner(of: id) == who.session), runtime.handoverPrompt(id) == nil else {
             throw NativeRPCError(code: "not-permitted", message: "This page's grant changed while approval was pending.")
         }
-        if let why = BrowserAutomationPolicy.refusal(operation: operation, arguments: arguments, isolated: runtime.isIsolated(id)) {
+        if let why = BrowserAutomationPolicy.refusal(operation: operation, arguments: arguments, isolated: runtime.isIsolated(id),
+                                                     agentWindow: agentWindow, thisMac: BackendBrowserOrigin.isThisMac(runtime.pageURL(id))) {
             throw NativeRPCError(code: "not-permitted", message: why)
         }
         if frame, operation != "frames" {
             let state = try await runtime.frameCommand(id, operation: "state", arguments: arguments)
             guard let frameOrigin = state["url"].string.flatMap(BackendBrowserOrigin.exact) else { throw NativeRPCError(code: "not-permitted", message: "This frame has no allowed web origin.") }
+            // A page of this Mac can hold a frame of another site: the frame's own address decides.
+            if let why = BrowserAutomationPolicy.refusal(operation: operation, arguments: arguments, isolated: runtime.isIsolated(id),
+                                                         agentWindow: agentWindow, thisMac: BackendBrowserOrigin.isThisMac(frameOrigin)) {
+                throw NativeRPCError(code: "not-permitted", message: why)
+            }
             try await authorize(.init(tool: "browser.frames", principal: who, tabID: id,
                 profileID: try runtime.pageState(id)["profileId"].string, origin: frameOrigin,
                 tier: readOnly ? .read : operation == "evaluate" || operation == "step" && !BackendBrowserOrigin.isPrivate(frameOrigin) ? .alter : .act, arguments: arguments))
@@ -325,7 +368,16 @@ public final class BackendBrowserService {
         guard (who.session == nil || bindings.owner(of: id) == who.session), runtime.handoverPrompt(id) == nil else {
             throw NativeRPCError(code: "not-permitted", message: "This page's grant changed while the operation was running.")
         }
-        return answer
+        if agentTool, let words = BrowserAgentWords.page(operation, answered: !arguments["policy"].isNullish) {
+            bindings.agents.using(id, slot: Self.slot(who), name: Self.displayName(who))
+            bindings.agents.did(id, words); scheduleUpdates()
+        }
+        // Join of the browser windows and the files lanes: a download counts as the caller's own on its unnamed page
+        // and on a window its own key opened, nowhere else.
+        let own = bindings.ownTab(Self.slot(who)) == id || (who.keyID.map { bindings.agents.holder(of: id)?.keyID == $0 } ?? false)
+        let marked = operation == "wait" ? BackendDeckCoreAnsweredPaths.download(answer, onOwnPage: own) : answer
+        guard who.keyID != nil, agentTool, marked["window"].isNullish, marked.fields != nil, let name = bindings.displayName(id) else { return marked }
+        return marked.setting("window", .string(name))
     }
     public func nativePage(_ context: NativeRPCContext, id: String, operation: String, arguments: NativeRPCValue) async throws -> NativeRPCValue {
         let who = try await principal(context)
@@ -376,6 +428,7 @@ public final class BackendBrowserService {
             }
         }
         let id = runtime.createProfileTab(url: url, isolated: isolationKey != nil || arguments["isolated"].bool == true, profileID: profile.id)
+        if let key = who.keyID { bindings.agents.claim(id, for: .init(keyID: key, name: Self.displayName(who))) }
         if let isolationKey {
             do { _ = try await runtime.dataCommand("browser-data:bind-isolated", arguments: .object([.init("partition", .string(isolationKey)), .init("tabId", .string(id))])) }
             catch { runtime.closeTab(id); bindings.closed(id); throw error }
@@ -491,6 +544,8 @@ public final class BackendBrowserService {
             return current
         }
         guard let named = arguments["sessionId"].string, !named.isEmpty else { return nil }
+        // A W name says the window by itself; a session named beside it adds nothing.
+        if who.keyID != nil, let window = arguments["window"].string, BrowserAgentWindows.isName(window) { return nil }
         guard arguments["window"].string != nil || verb == .open && arguments["newWindow"].bool == true else {
             throw NativeRPCError.invalidArguments("Name sessionId and window together, or use sessionId with newWindow.")
         }
@@ -512,7 +567,7 @@ public final class BackendBrowserService {
     private func pruneClosedTabs() {
         let ids = Set(stepCounts.keys).union(touchedAt.keys).union(currentTabs.values)
         for id in ids where !runtime.tabExists(id) { tabClosed(id) }
-        currentTabs = currentTabs.filter { bindings.ownTab($0.key) == $0.value || bindings.owner(of: $0.value) != nil }
+        currentTabs = currentTabs.filter { holds($0.value, slot: $0.key) }
     }
     public func shutdown() { closed = true; updateTask?.cancel(); updateTask = nil; listeners.removeAll(); currentTabs.removeAll(); callerSlots.removeAll(); stepCounts.removeAll(); touchedAt.removeAll(); bindings.changed = nil }
     public func refreshEvents() { scheduleUpdates() }
@@ -521,7 +576,7 @@ public final class BackendBrowserService {
     /// else the one touched last; idle when none. `driveChipText` reads it.
     func showingStatusValue() -> NativeRPCValue {
         let held = Set(currentTabs.compactMap { owner, tab -> String? in
-            guard runtime.tabExists(tab), bindings.ownTab(owner) == tab || bindings.owner(of: tab) != nil else { return nil }
+            guard runtime.tabExists(tab), holds(tab, slot: owner) else { return nil }
             return tab
         })
         let asking = held.filter { runtime.handoverPrompt($0) != nil }.sorted().first
@@ -533,11 +588,12 @@ public final class BackendBrowserService {
         let step: String = id.map { active.contains($0) && asking == nil ? "working on the page" : "" } ?? ""
         let steps: Int = id.flatMap { stepCounts[$0] } ?? 0
         return .object([.init("state", .string(state)), .init("tabId", tabID), .init("url", .string(url)),
-            .init("prompt", .string(prompt)), .init("step", .string(step)), .init("stepCount", .number(Double(steps)))])
+            .init("prompt", .string(prompt)), .init("step", .string(step)), .init("stepCount", .number(Double(steps))),
+            .init("pages", pagesInUse())])
     }
     public func agentHolds(_ tabID: String) -> Bool {
-        currentTabs.contains { owner, tab in tab == tabID && runtime.tabExists(tabID) &&
-            (bindings.owner(of: tabID) != nil || bindings.ownTab(owner) == tabID) }
+        if bindings.agents.holder(of: tabID) != nil { return runtime.tabExists(tabID) }
+        return currentTabs.contains { owner, tab in tab == tabID && runtime.tabExists(tabID) && holds(tabID, slot: owner) }
     }
     private func scheduleUpdates() {
         updateRequested = true
@@ -598,6 +654,7 @@ private final class BackendBrowserCallHost: BrowserDriverHost {
     let grantedOrigin: String?
     let grantedUploadDocument: String?
     let created: @MainActor (String) -> Void
+    private(set) var createdTab: String?
     let authority: @MainActor () -> Bool
     init(runtime: any BackendBrowserRuntime, bindings: BackendBrowserBindings, principal: BackendBrowserPrincipal, origin: String?, uploadDocument: String?,
          authority: @escaping @MainActor () -> Bool, created: @escaping @MainActor (String) -> Void) {
@@ -611,12 +668,15 @@ private final class BackendBrowserCallHost: BrowserDriverHost {
     func permittedTab(_ id: String) -> Bool {
         guard authority() else { return false }
         if let session = who.session { return map.owner(of: id) == session }
+        if let key = who.keyID, map.agents.holder(of: id)?.keyID == key { return true }
         return map.ownTab(BackendBrowserService.slot(who)) == id || who.managesWindows && map.owner(of: id) != nil
     }
     func tabExists(_ id: String) -> Bool { !Task.isCancelled && permittedTab(id) && runtime.tabExists(id) }
     func createTab(url: URL, isolated: Bool) -> String {
         guard authority(), !Task.isCancelled else { return "" }
         let id = runtime.createTab(url: url, isolated: isolated)
+        createdTab = id
+        if let key = who.keyID { map.agents.claim(id, for: .init(keyID: key, name: BackendBrowserService.displayName(who))) }
         map.observe(.init(tabID: id, viewID: id, url: url.absoluteString)); created(id); return id
     }
     func attach(_ id: String, to session: BrowserDriverSession) async -> String? { try? map.attach(id, to: session).name }
@@ -671,7 +731,14 @@ private final class BackendBrowserCallHost: BrowserDriverHost {
         return shot
     }
     func handoverPrompt(_ id: String) -> String? { runtime.handoverPrompt(id) }
-    func otherHandover(than id: String) -> String? { runtime.otherHandover(than: id) }
+    /// 26 Dec: one waiting page per connected agent. Hoot and the sessions keep one among themselves, as before; an
+    /// agent's waiting page is not in their way.
+    func otherHandover(than id: String) -> String? {
+        let waiting = runtime.handoverTabs()
+        guard !waiting.isEmpty else { return who.keyID == nil ? runtime.otherHandover(than: id) : nil }
+        return waiting.first { $0 != id && map.agents.holder(of: $0)?.keyID == who.keyID }.map(runtime.displayTitle)
+    }
+    func agentWindowName(_ id: String) -> String? { who.keyID == nil ? nil : map.displayName(id) }
     func handOver(_ id: String, prompt: String, windowMs: Int) async -> String { await runtime.handOver(id, prompt: prompt, windowMs: windowMs) }
     func handoverOpened(_ id: String) -> Bool { permittedTab(id) && runtime.handoverOpened(id) }
     func takePageNotes(_ id: String) -> [[String: Any]] { permittedTab(id) ? runtime.takePageNotes(id) : [] }

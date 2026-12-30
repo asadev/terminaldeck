@@ -17,6 +17,8 @@ extension NativeCompositionProduction {
                                     widgetSnapshot: { [weak self] device in
                                         guard let self else { return nil }
                                         return try? BackendWidgets.wire(await self.widgetSnapshot(deviceID: device))
+                                    }, accountRemoved: { id in
+                                        await NativeReachAccount.shared.coordinator?.gate.snapshot().removedHere.contains(id) ?? false
                                     })
         let owner = "native.phone-push"
         do {

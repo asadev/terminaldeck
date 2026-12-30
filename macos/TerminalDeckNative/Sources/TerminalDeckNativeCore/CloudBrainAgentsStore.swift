@@ -486,6 +486,16 @@ public final class CloudBrainAgentsStore: @unchecked Sendable {
         .compactMap { (row: [Value]) -> String? in Self.text(row.first) }
     }
   }
+  /// Records of one domain that arrived (a version is here) but were never placed on this Mac: no record row at all.
+  public func unplacedEntities(domain: String) throws -> [String] {
+    try lock.withLock {
+      try run("""
+        SELECT DISTINCT n.entity FROM node n WHERE n.domain=?
+          AND NOT EXISTS (SELECT 1 FROM record r WHERE r.domain=n.domain AND r.entity=n.entity) ORDER BY n.entity
+        """, [.text(domain)])
+        .compactMap { (row: [Value]) -> String? in Self.text(row.first) }
+    }
+  }
   /// Records of one domain with fields this Mac deliberately does not show (the hold set), by record.
   public func heldEntities(domain: String) throws -> [String: Set<String>] {
     try lock.withLock {

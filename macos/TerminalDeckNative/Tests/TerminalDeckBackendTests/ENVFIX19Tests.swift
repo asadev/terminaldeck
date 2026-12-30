@@ -30,6 +30,19 @@ final class ENVFIX19Tests: XCTestCase, @unchecked Sendable {
         let decoded = try JSONDecoder().decode(BackendHOSTProtocol.Launch.self, from: JSONEncoder().encode(launch))
         assertClean(decoded.environment)
     }
+    func testNamedCodexAccountFolderReachesTheProgram() throws {
+        func environment(_ profile: BackendAccountIdentity?, folder: String) throws -> [String: String] {
+            var env = launcher; env["CODEX_HOME"] = folder
+            let spec = BackendSpawnSpec(provider: "codex", command: "/usr/bin/true", args: [], path: "/usr/bin:/bin", env: env, profile: profile)
+            return try BackendSessionEnvironment.forSession(id: "envfix", inherited: launcher, spawn: spec)
+        }
+        let named = try environment(.init(id: "work", name: "Work"), folder: "/deck/profiles/work")
+        XCTAssertEqual(named["CODEX_HOME"], "/deck/profiles/work")
+        XCTAssertNil(named["CODEX_THREAD_ID"]); XCTAssertNil(named["CODEX_CI"])
+        // The Mac's own login, or none, never takes over the folder of whatever started the app.
+        XCTAssertNil(try environment(.init(id: BackendAccountProfile.systemID("codex"), name: "Codex"), folder: "launcher")["CODEX_HOME"])
+        XCTAssertNil(try environment(nil, folder: "launcher")["CODEX_HOME"])
+    }
     func testLoginShellSettingsKeptButTermAndCodexRemainAppOwned() throws {
         var spec = spawn()
         spec.loginShellEnvironment = ["NO_COLOR": "", "PAGER": "less -R", "FORCE_COLOR": "2", "CLICOLOR": "1",

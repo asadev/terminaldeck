@@ -66,6 +66,8 @@ extension BackendMacReachTrust {
               let data = try? handle.read(upToCount: 4_194_305), data.count <= 4_194_304,
               let raw = try? NativeRPCValue.parseJSON(data, maximumBytes: 4_194_304) else { return false }
         let values = raw["values"].fields != nil ? raw["values"] : raw
+        // Remote access switched off closes this way in too, as the app itself then takes no device (afterSeal).
+        guard values[BackendCompositionRemoteChannels.enabledKey].bool != false else { return false }
         return values["remote.macScreenAllowed"].bool ?? true
     }
 }

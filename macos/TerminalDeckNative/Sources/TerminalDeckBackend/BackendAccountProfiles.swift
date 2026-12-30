@@ -165,6 +165,10 @@ public actor BackendAccountProfileStore {
                   let directory = value["configDir"].string, directory.hasPrefix("/"), !directory.contains("\0") else { continue }
             let candidate = BackendAccountProfile(id: id, name: name, provider: provider, configDir: directory, system: false, color: "", createdAt: 0)
             guard BackendAccountStrategies.supportsAccounts(provider) || BackendAPIAccountRecord.isOwnedAPIProfile(candidate, configuration: configuration) else { continue }
+            // An empty account an earlier version made from another Mac's choice under an API account's id: it can never be
+            // used, and it holds the id the real API account needs. Its choices go with it (read below).
+            if BackendAPIAccountRecord.isAPIAccountID(id), URL(fileURLWithPath: directory).standardizedFileURL.path
+                == configuration.profilesRoot.appendingPathComponent(id).standardizedFileURL.path { continue }
             seen.insert(id)
             var slots: [String] = []
             for slot in (value["keptSlots"].elements ?? []).compactMap(\.string) where BackendAccountProfile.validSlot(slot) && !slots.contains(slot) { slots.append(slot) }
@@ -291,8 +295,58 @@ public actor BackendAccountProfileStore {
         case .seat(let key): levels.seats[key]?[provider]
         }
     }
+    /// fix9 join C23: when each level's choice for one AI was last made (ms, "choiceEditedAt" in profiles.json), so the
+    /// newer choice wins between his Macs and a cleared choice travels too. A choice made before this has no time.
+    nonisolated static func choiceKey(_ level: BackendAccountLevel, provider: String) -> String {
+        switch level {
+        case .app: return "app|" + provider
+        case .project(let path): return "project|" + projectKey(path) + "|" + provider
+        case .seat(let key): return "seat|" + key + "|" + provider
+        }
+    }
+    public func choiceEditedAt(_ level: BackendAccountLevel, provider: String) -> Int64? {
+        refreshIfChanged()
+        return raw["choiceEditedAt"][Self.choiceKey(level, provider: provider)].number.map { Int64($0) }
+    }
+    /// Every edit time of one AI's choices, by key (see `choiceKey`).
+    func choiceEdits(provider: String) -> [String: Int64] {
+        refreshIfChanged()
+        var out: [String: Int64] = [:]
+        for field in raw["choiceEditedAt"].fields ?? [] where field.key.hasSuffix("|" + provider) {
+            if let value = field.value.number { out[field.key] = Int64(value) }
+        }
+        return out
+    }
+    /// Stamps every level whose choice differs between `before` and now (into `raw`; the next persist writes it).
+    private func stampChanges(from before: BackendAccountLevelsSnapshot, at: Int64) {
+        var keys: [String] = []
+        for provider in Set(before.app.keys).union(levels.app.keys) where before.app[provider] != levels.app[provider] {
+            keys.append(Self.choiceKey(.app, provider: provider))
+        }
+        for path in Set(before.projects.keys).union(levels.projects.keys) {
+            let old = before.projects[path] ?? [:], new = levels.projects[path] ?? [:]
+            for provider in Set(old.keys).union(new.keys) where old[provider] != new[provider] {
+                keys.append(Self.choiceKey(.project(path: path), provider: provider))
+            }
+        }
+        for seat in Set(before.seats.keys).union(levels.seats.keys) {
+            let old = before.seats[seat] ?? [:], new = levels.seats[seat] ?? [:]
+            for provider in Set(old.keys).union(new.keys) where old[provider] != new[provider] {
+                keys.append(Self.choiceKey(.seat(key: seat), provider: provider))
+            }
+        }
+        stamp(keys, at: at)
+    }
+    private func stamp(_ keys: [String], at: Int64) {
+        guard !keys.isEmpty else { return }
+        var fields = (raw["choiceEditedAt"].fields ?? []).filter { !keys.contains($0.key) }
+        for key in keys { fields.append(.init(key, .number(Double(at)))) }
+        raw = raw.setting("choiceEditedAt", .object(fields.sorted { $0.key < $1.key }))
+    }
+    private static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
     /// Sets one level for one AI. `id` nil (or that AI's own "system" id) means "Same as above".
-    public func setLevel(_ level: BackendAccountLevel, provider: String, id: String?) throws {
+    /// `editedAt`: the time of a choice that arrived from another Mac (it keeps its own time); nil = made here now.
+    public func setLevel(_ level: BackendAccountLevel, provider: String, id: String?, editedAt: Int64? = nil) throws {
         refreshIfChanged() // a write starts from what is on disk now, never putting back a choice changed elsewhere
         try writable()
         let selected = try id.flatMap { try find($0) }
@@ -317,7 +371,9 @@ public actor BackendAccountProfileStore {
             levels.seats[key, default: [:]][provider] = chosen
             if levels.seats[key]?.isEmpty == true { levels.seats[key] = nil }
         }
-        do { try persist() } catch { levels = before; throw error }
+        let previousRaw = raw
+        if let editedAt { stamp([Self.choiceKey(level, provider: provider)], at: editedAt) } else { stampChanges(from: before, at: Self.nowMs()) }
+        do { try persist() } catch { levels = before; raw = previousRaw; throw error }
     }
     public func managed(_ profile: BackendAccountProfile) -> Bool {
         !profile.system && (BackendAccountFiles.descendant(profile.configDir, root: configuration.profilesRoot.path)
@@ -500,7 +556,9 @@ public actor BackendAccountProfileStore {
             // "system" has always meant "no default"; another AI's own login is remembered as named.
             namedSystemDefault = found.flatMap { $0.system && $0.id != "system" ? $0.id : nil }
         }
-        do { try persist() } catch { levels = before; throw error }
+        let previousRaw = raw
+        stampChanges(from: before, at: Self.nowMs())
+        do { try persist() } catch { levels = before; raw = previousRaw; throw error }
     }
     public func removeMetadata(id: String) throws -> BackendAccountProfile {
         refreshIfChanged() // a write starts from what is on disk now, never putting back a choice changed elsewhere
@@ -515,19 +573,26 @@ public actor BackendAccountProfileStore {
         levels.app = levels.app.filter { $0.value != id }
         levels.projects = levels.projects.compactMapValues { let kept = $0.filter { $0.value != id }; return kept.isEmpty ? nil : kept }
         levels.seats = levels.seats.compactMapValues { let kept = $0.filter { $0.value != id }; return kept.isEmpty ? nil : kept }
+        let previousRaw = raw
+        stampChanges(from: previousLevels, at: Self.nowMs())
         do { try persist() }
-        catch { profiles = previousProfiles; levels = previousLevels; throw error }
+        catch { profiles = previousProfiles; levels = previousLevels; raw = previousRaw; throw error }
         return profile
     }
-    public func deleteManagedDirectory(_ profile: BackendAccountProfile) throws -> Bool {
+    public struct RemovedFolder: Sendable, Equatable { public let deleted: Bool; public let backup: String? }
+    /// The account's folder goes, but never for good: it moves to account-backups without its login, as Remove copy
+    /// does. A folder that cannot be kept that way is refused and stays. An empty one leaves no backup.
+    public func deleteManagedDirectory(_ profile: BackendAccountProfile) throws -> RemovedFolder {
         try writable()
-        guard managed(profile), !isProtected(profile.configDir) else { return false }
+        guard managed(profile), !isProtected(profile.configDir) else { return .init(deleted: false, backup: nil) }
         return try arrivalRootExclusion.withExclusive {
             arrivalRootsState.invalidate()
             let reservation = try BackendArrivalB1FileAuthority.Locks().reserve([URL(fileURLWithPath: profile.configDir)], arrival: false)
             return try withExtendedLifetime(reservation) {
-                if FileManager.default.fileExists(atPath: profile.configDir) { try FileManager.default.removeItem(atPath: profile.configDir) }
-                return true
+                if (try? BackendAccountEmptyFolders.removeDraft(profile.configDir, configuration: configuration)) == true { return RemovedFolder(deleted: true, backup: nil) }
+                try BackendAccountCopyBackup.validate(profile, configuration: configuration)
+                try BackendAccountCopyBackup.stripLogin(profile.provider, in: URL(fileURLWithPath: profile.configDir))
+                return RemovedFolder(deleted: true, backup: try BackendAccountCopyBackup.archive(profile, configuration: configuration)?.path)
             }
         }
     }
@@ -765,6 +830,11 @@ extension BackendAccountProfileStore {
             guard current.provider == portable.provider else { throw CloudFailure.idReused }
             if current.system, current.name != portable.name { return try rename(id: current.id, name: portable.name) }
             return current
+        }
+        // An API account is made only by its own owner, with its settings and key. Until it is here the record is kept
+        // and tried again, and then its "who uses what" applies.
+        guard !BackendAPIAccountRecord.isAPIAccountID(portable.id) else {
+            throw CloudRecordRefusal(reason: "Waiting for this API account, which is not on this Mac.")
         }
         guard !portable.system, !portable.id.isEmpty, portable.id.count <= 80,
             PortablePath.validSegment(portable.id), ["claude", "codex", "gemini"].contains(portable.provider) else { throw CloudFailure.invalidRequest }

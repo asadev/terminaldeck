@@ -2,6 +2,13 @@ import Foundation
 import Darwin
 import TerminalDeckNativeCore
 
+/// The program and login PATH of the launch whose account is being resolved, given by the app with the launch. They let
+/// the helper's own signed-out check run then: no account request of the app is open that it could ask through.
+struct BackendHOSTLaunchProgram: Sendable {
+    let provider: String, command: String, path: String
+    @TaskLocal static var current: BackendHOSTLaunchProgram?
+}
+
 /// The existing account actors live in the helper. App attachment is only a
 /// client; detaching it cannot close the broker, shim, vault or Codex leases.
 public actor BackendHOSTAccountService {
@@ -149,7 +156,9 @@ public actor BackendHOSTAccountService {
             rememberTab: scope?.rememberTab ?? true, environmentOverrides: environmentOverrides,
             removeEnvironment: removeEnvironment, isAppComposed: scope?.isAppComposed ?? false,
             fromWindow: scope?.fromWindow ?? false)
-        let account = try await accounts.resolve(input, provider: provider, loginPath: loginPath, context: context)
+        let account = try await BackendHOSTLaunchProgram.$current.withValue(.init(provider: provider.id, command: provider.command, path: loginPath)) {
+            try await accounts.resolve(input, provider: provider, loginPath: loginPath, context: context)
+        }
         guard !stopped else { await accounts.abandon(account); throw BackendSessionFailure.closed }
         let handle = UUID().uuidString.lowercased()
         let expiry = Task { [weak self] in

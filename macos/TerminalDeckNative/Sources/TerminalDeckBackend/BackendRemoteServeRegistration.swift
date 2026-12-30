@@ -50,6 +50,10 @@ public enum BackendRemoteServeRegistration {
         public let browser: BackendRemoteHostFeature?
         public let hostLifecycle: (any BackendRemoteServeHostLifecycle)?
         public let hidden: BackendRemoteServeSessionHidden
+        /// Who may read, and who may change, what devices may open: the app window, or a call the authority accepted
+        /// (the remote.* tools), as BackendCompositionRemoteChannels does for the rest of the Remote settings.
+        public let authorizeRead: NativeChannelRegistry.Policy
+        public let authorizeChange: NativeChannelRegistry.Policy
         public let offeredFolders: @Sendable (String) async throws -> [String]
         public let spawn: Spawn?
         public let observeGitHub: ObserveGitHub?
@@ -70,6 +74,8 @@ public enum BackendRemoteServeRegistration {
                     observeGitHub: ObserveGitHub? = nil, enrollment: BackendRemoteServeEnrollment? = nil,
                     browser: BackendRemoteHostFeature? = nil, hostLifecycle: (any BackendRemoteServeHostLifecycle)? = nil,
                     hidden: BackendRemoteServeSessionHidden = .shared,
+                    authorizeRead: @escaping NativeChannelRegistry.Policy = BackendCompositionRoot.requireLocalUI,
+                    authorizeChange: @escaping NativeChannelRegistry.Policy = BackendCompositionRoot.requireLocalUI,
                     report: @escaping @Sendable (String) -> Void = { _ in }) {
             self.host = host; self.trust = trust; self.lifecycle = lifecycle; self.accounts = accounts
             self.usage = usage; self.credentials = credentials; self.windowGrants = windowGrants; self.windowAsks = windowAsks
@@ -81,6 +87,7 @@ public enum BackendRemoteServeRegistration {
             self.enrollment = enrollment ?? BackendRemoteServeEnrollment(trust: trust,
                 verifier: BackendRemoteServeSSHVerifier(transport: BackendNodelessSSHAuthTransport()),
                 environment: ProcessInfo.processInfo.environment)
+            self.authorizeRead = authorizeRead; self.authorizeChange = authorizeChange
             self.browser = browser; self.hostLifecycle = hostLifecycle; self.hidden = hidden; self.report = report
         }
     }
@@ -135,6 +142,16 @@ public enum BackendRemoteServeRegistration {
             return try await feature.handle(message, context)
         }
     }
+    static func policy(_ channel: String, read: @escaping NativeChannelRegistry.Policy, change: @escaping NativeChannelRegistry.Policy) -> NativeChannelRegistry.Policy {
+        channel.hasSuffix(":set") ? change : read
+    }
+    /// The folders a device's New session may start in. A guest's are the folders it was given, as its welcome lists them
+    /// (BackendRemoteTrustStore.reach), first, and this Mac's own projects inside them; any other folder stays refused.
+    static func startFolders(_ device: String, trust: BackendRemoteTrustStore, offered: [String]) async -> [String] {
+        guard await trust.kindOf(device) == .guest else { return offered }
+        let given = await trust.grantedFolders(device) ?? []
+        return given + offered.filter { project in given.contains { BackendRemoteTrustStore.within($0, project) } }
+    }
     public static func register(in composition: BackendCompositionRoot, dependencies d: Dependencies) async throws -> Installed {
         let registry = composition.registry
         guard !(await composition.domains()).contains("remote-serve") else {
@@ -177,7 +194,8 @@ public enum BackendRemoteServeRegistration {
             BackendRemoteServeSessionCreate(folders: { device in
                 let offered = try await d.offeredFolders(device)
                 let sessions = d.lifecycle.manager.list()
-                return BackendRemoteServeSessionPolicy.offeredFolders(offered, sessions: sessions, hidden: { d.hidden.contains($0) })
+                return await startFolders(device, trust: d.trust, offered:
+                    BackendRemoteServeSessionPolicy.offeredFolders(offered, sessions: sessions, hidden: { d.hidden.contains($0) }))
             }, unrestricted: { await d.trust.kindOf($0) == .mine }, spawn: { request in
                 try await runtime.requireStarted()
                 let grant = try await d.credentials.openGuestSession(deviceID: request.deviceID)
@@ -203,13 +221,13 @@ public enum BackendRemoteServeRegistration {
             let channels = BackendRemoteServeAccountChannels(trust: d.trust, lifecycle: d.lifecycle, hidden: d.hidden,
                 foldersChanged: { await d.host.foldersChanged($0) }, sessionsChanged: { await d.host.endpoint.sessionsChanged() })
             for channel in BackendRemoteServeAccountChannels.channels.sorted() {
-                try await registry.register(channel, ownerID: owner, policy: BackendCompositionRoot.requireLocalUI) { _, args in
-                    try await runtime.requireStarted(); return try await channels.invoke(channel, arguments: args)
+                try await registry.register(channel, ownerID: owner, policy: policy(channel, read: d.authorizeRead, change: d.authorizeChange)) { _, args in
+                    try await runtime.settingsReady(); return try await channels.invoke(channel, arguments: args)
                 }
             }
             for channel in ["remote:windows", "remote:windows:set"] {
-                try await registry.register(channel, ownerID: owner, policy: BackendCompositionRoot.requireLocalUI) { context, args in
-                    try await runtime.requireStarted()
+                try await registry.register(channel, ownerID: owner, policy: policy(channel, read: d.authorizeRead, change: d.authorizeChange)) { context, args in
+                    try await runtime.settingsReady()
                     if channel == "remote:windows:set" {
                         _ = try await d.windowGrants.set(context.argument(0, in: args), drives: context.argument(1, in: args))
                         await d.host.endpoint.refreshGrants()
@@ -229,7 +247,8 @@ public enum BackendRemoteServeRegistration {
             let lease = try await d.host.install(ownerID: owner, features: features, suppliers: suppliers, hooks: hooks)
             await runtime.retain(lease)
             let fanout = BackendRemoteServeSessionFanout(lifecycle: d.lifecycle, host: d.host.endpoint, trust: d.trust, report: d.report)
-            let lifecycleObserver = await d.lifecycle.observe { event in
+            // Without output: phones get it on the host's own path, and here every chunk would only be dropped.
+            let lifecycleObserver = await d.lifecycle.observe(output: false) { event in
                 guard await runtime.started() else { return }
                 switch event { case .exit(let id, _), .removed(let id, _): await d.credentials.sessionEnded(id); default: break }
                 await fanout.note(event)
@@ -270,6 +289,14 @@ public enum BackendRemoteServeRegistration {
         func ownConsumers() { ownsConsumers = true }
         func started() -> Bool { active && !stopped }
         func requireStarted() throws { guard started() else { throw NativeRPCError(code: "unavailable", message: "The native remote-serve area is not started.") } }
+        /// What a device may open is read and changed on the saved lists, also while remote access is off: a guest can be
+        /// tightened before access is switched on. Device traffic itself keeps `requireStarted`.
+        func settingsReady() async throws {
+            guard !stopped else { throw NativeRPCError(code: "unavailable", message: "The native remote-serve registration has stopped.") }
+            if active { return }
+            try await d.trust.open()   // no-op while open
+            await d.windowGrants.open()
+        }
         func start() async throws {
             guard !stopped else { throw NativeRPCError(code: "unavailable", message: "The native remote-serve registration has stopped.") }
             if active { return }
@@ -317,6 +344,7 @@ public enum BackendRemoteServeRegistration {
             _ = try await d.trust.remoteServeForgetAccountGrants(id)
             _ = try await d.trust.remoteServeForgetSessionGrants(id)
             _ = try await d.windowGrants.forget(id)
+            try await d.trust.remoteServeForgetKind(id)
             try await d.forgetAdditionalDeviceState(id)
         }
         func accountDeleted(_ id: String) async {

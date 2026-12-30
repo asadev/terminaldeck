@@ -63,6 +63,42 @@ final class BackendSharedRedactTests: XCTestCase {
         XCTAssertFalse(first.isEmpty); XCTAssertEqual(first.count, second.count)
         XCTAssertTrue(zip(first, second).allSatisfy { $0 === $1 })
     }
+    // What may travel to the Cloud: ordinary words are no secret, a value that looks like a key still is.
+    func testOrdinaryProseIsNoKnownSecret() {
+        for text in ["This page gives basic information about token validation and bearer authentication.", "Send Authorization: Bearer <your-token> with each call.",
+                     "Authorization: Bearer YOUR_ACCESS_TOKEN_HERE", "{\"password\": \"Password\", \"tokenType\": \"Bearer\"}", "const tokenType = 'Bearer'",
+                     "\"oauth2_access_token_label\": \"Your token\"", "\"password\": \"At least 8 characters\"", "resetPassword: '/reset/2'", "\"api_key\": \"${API_KEY_1}\"", "Cookie: the browser sends it by itself."] {
+            XCTAssertFalse(BackendSharedRedact.containsKnownSecret(text), text)
+        }
+        let key = "a1b2c3d4" + "e5f6g7h8"
+        for text in ["Authorization: Bearer " + key, "{\"Authorization\": \"Basic " + key + "\"}", "API_KEY = \"" + key + "\"", "Use token " + key + " here",
+                     "Basic information first, then token validation, then Bearer " + key, "Bearer abcdefghijkl" + "mnopqrstuv", "Log in with password: hunter2" + "secret9",
+                     "{\"password\": \"hunter" + "2!\"}", "DB_PASSWORD='hunter" + "2x'", "{\"clientSecret\":\"x9!kd83\"}",
+                     "https://asad:hunter2@github.com/acme/repo.git", "-----BEGIN PRIVATE KEY-----x-----END PRIVATE KEY-----"] {
+            XCTAssertTrue(BackendSharedRedact.containsKnownSecret(text), text)
+        }
+    }
+    func testOrdinaryWordsAndCodeStayReadable() {
+        let keep = BackendSharedRedactOptions(home: "/Users/testuser", username: "testuser", keepIdentity: true)
+        for text in ["We use basic authentication here.", "Token validation comes first, bearer validation.", "max_tokens: 4096, tokens = 120", "const token = await getToken()",
+                     "secret: true", "PWD=/Users/testuser/Projects/app2 ls"] {
+            XCTAssertEqual(BackendSharedRedact.redact(text, options: keep), text)
+        }
+        let mixed = "QWxhZGRp" + "bjpvcGVu"
+        for (text, secret) in [("Basic " + mixed, mixed), ("bearer swordfish99", "swordfish99"), ("password=trueblue", "trueblue"), ("token=12345678", "12345678"),
+                               ("pwd=/Users/x", "/Users/x"), ("tokens: abc123def456", "abc123def456"), ("secret = awaiting", "awaiting")] {
+            XCTAssertFalse(BackendSharedRedact.redact(text, options: keep).contains(secret), text)
+        }
+    }
+    func testOneLongDashedStringIsReadInReasonableTime() {
+        let long = String(repeating: "ab-", count: 100_000)
+        let started = Date()
+        let output = BackendSharedRedact.redact(long + " MY_APP.api_token.value=hunter2", options: options)
+        XCTAssertFalse(BackendSharedRedact.containsKnownSecret(long))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 30)
+        XCTAssertFalse(output.contains("hunter2")); XCTAssertTrue(output.hasPrefix("ab-ab-"))
+        XCTAssertTrue(BackendSharedRedact.isSecretKey(String(repeating: "A", count: 200) + "_TOKEN"), "a whole name of any length still counts")
+    }
     func testEnvironmentAndNestedSecretValues() {
         XCTAssertEqual(BackendSharedRedact.secretsFromEnv(["MY_API_TOKEN": "swordfish99xyz", "PATH": "/usr/bin", "DEBUG_TOKEN": "1"]), ["swordfish99xyz"])
         XCTAssertEqual(BackendSharedRedact.secretEnvNames(["GITHUB_TOKEN": "x", "PATH": "/usr/bin"]), ["GITHUB_TOKEN"])

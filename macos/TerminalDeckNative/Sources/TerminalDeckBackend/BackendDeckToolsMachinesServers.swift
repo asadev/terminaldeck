@@ -14,9 +14,11 @@ public actor BackendDeckToolsMachinesServers {
     public static let about = ["setup", "host", "ports", "folder", "start-in", "grant", "keys", "preview", "shells", "shell", "ssh-aliases", "access"]
     public static let portVerbs = ["open-here", "close-here", "disconnect", "cancel-setup", "cancel-host"]
     public static let shellVerbs = ["open", "type", "keys", "set", "close"]
-    public static let manageVerbs = ["add", "rename", "forget", "revoke", "set-start-in", "allow-windows", "set-access", "upload", "install-agent", "sign-in-agent", "sign-out-agent", "remove-agent", "install-host", "pair-host", "link-host", "remove-host"]
+    public static let manageVerbs = ["add", "rename", "forget", "revoke", "set-start-in", "allow-windows", "set-access", "upload", "install-agent", "sign-in-agent", "sign-out-agent", "remove-agent", "install-host", "link-host", "remove-host"]
+    /// Devices join by signing in: no tool shows a server's pairing code.
+    private static let retired = ["pair-host"]
     private static let agentVerbs = ["install-agent", "sign-in-agent", "sign-out-agent", "remove-agent"]
-    private static let needsShell = ["install-agent", "sign-in-agent", "sign-out-agent", "install-host", "pair-host", "link-host"]
+    private static let needsShell = ["install-agent", "sign-in-agent", "sign-out-agent", "install-host", "link-host"]
     private let channels: any BackendDeckToolsMachinesChannels
     private let shells: any BackendDeckToolsMachinesServerShells
     private let dataRoot: URL
@@ -78,6 +80,7 @@ public actor BackendDeckToolsMachinesServers {
                 if verb == "set" { _ = try A.oneOf(args, "control", ["model", "effort", "fast", "permission"]); _ = try A.str(args, "value") }
             }
         } else {
+            if Self.retired.contains(verb) { throw S.refused(DevicesPage.joinBySigningIn) }
             _ = try A.oneOf(args, "do", Self.manageVerbs)
             if verb == "add" {
                 _ = try A.optStr(args, "projectId")
@@ -129,7 +132,6 @@ public actor BackendDeckToolsMachinesServers {
         case "sign-out-agent": return "Sign \(agent) out on \(server)"
         case "remove-agent": return "Remove \(agent) from \(server)"
         case "install-host": return "Install this app’s host program on \(server), so its sessions can be reached from here and from paired devices"
-        case "pair-host": return "Show a code on \(server)’s host for a phone or another computer to pair with it"
         case "link-host": return "Link this computer to the host on \(server), so it appears in this app’s machines"
         case "remove-host": return args["alsoData"].bool == true ? "Remove the host program from \(server), and delete its data" : "Remove the host program from \(server), keeping its data"
         default: return "Change \(server)"
@@ -137,6 +139,7 @@ public actor BackendDeckToolsMachinesServers {
     }
     public func run(_ id: String, _ arguments: V, _ context: BackendDeckToolsMachinesContext) async throws -> BackendDeckToolsMachinesOutput {
         let args = arguments
+        if id == "servers.manage", Self.retired.contains(args["do"].string ?? "") { throw S.refused(DevicesPage.joinBySigningIn) }
         if id == "servers.manage", args["do"].string == "add", let alias = args["sshAlias"].string {
             // ssh reads the person's own config and key files at connect time.
             // No key file is listed, read, copied or saved by this app.
@@ -225,7 +228,7 @@ public actor BackendDeckToolsMachinesServers {
         if verb == "remove-agent" || verb == "remove-host" { let channel = verb == "remove-agent" ? "servers:setup:remove" : "servers:host:remove", value = verb == "remove-agent" ? V.string(try A.oneOf(args, "agent", ["claude", "codex", "gemini"])) : .bool(try A.optBool(args, "alsoData", false)), answer = try S.ok(await call(channel, [.string(serverID), value], context), key: "sentence")["state"]; return .init(summary.setting("state", answer), summary.setting("step", answer["step"])) }
         let named = try A.optStr(args, "shellId"), shellID: String
         if let named { shellID = named } else { shellID = try S.ok(await call("servers:shell:open", [.string(serverID), .number(120), .number(30), .string("")], context), key: "sentence")["shellId"].requireString("opened shell id") }
-        let channel = ["install-agent": "servers:setup:install", "sign-in-agent": "servers:setup:signin", "sign-out-agent": "servers:setup:signout", "install-host": "servers:host:install", "pair-host": "servers:host:pair", "link-host": "servers:host:link"][verb]
+        let channel = ["install-agent": "servers:setup:install", "sign-in-agent": "servers:setup:signin", "sign-out-agent": "servers:setup:signout", "install-host": "servers:host:install", "link-host": "servers:host:link"][verb]
         guard let channel else { throw A.bad("Unknown server verb") }
         var params: [V] = [.string(serverID)]; if Self.agentVerbs.contains(verb) { params.append(.string(try A.oneOf(args, "agent", ["claude", "codex", "gemini"]))) }; params.append(.string(shellID))
         let state = try S.ok(await call(channel, params, context), key: "sentence")["state"], finished = ["done", "failed", "idle"].contains(state["step"].string ?? "")

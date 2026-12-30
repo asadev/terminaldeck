@@ -182,6 +182,24 @@ final class ArrivalSenderTests: XCTestCase, @unchecked Sendable {
     XCTAssertLessThanOrEqual(peak, 8)
   }
 
+  func testPartsCutByTheirTimeHalveHowManyRunAtOnce() async throws {
+    let pump = ArrivalTransferPump()
+    do {
+      try await pump.withSlot(priority: .firstUse) { throw URLError(.timedOut) }
+      XCTFail("Expected the cut")
+    } catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
+    let gate = SenderGate()
+    let tasks = (0..<8).map { index in Task { try await pump.withSlot(priority: .firstUse) { await gate.enter("part-\(index)") } } }
+    await gate.waitFor(4)
+    try await Task.sleep(for: .milliseconds(50))
+    let together = await gate.labels.count
+    XCTAssertEqual(together, 4)
+    await gate.open()
+    for task in tasks { try await task.value }
+    let all = await gate.labels.count
+    XCTAssertEqual(all, 8)
+  }
+
   func testCancelledTransferDoesNotLeakSlot() async throws {
     let pump = ArrivalTransferPump()
     let gate = SenderGate()

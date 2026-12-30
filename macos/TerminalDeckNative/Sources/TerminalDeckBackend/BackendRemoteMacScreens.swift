@@ -192,7 +192,11 @@ public actor BackendRemoteMacScreens {
             guard let display = frame["id"].string, let viewer = viewers[Key(machine: machine, display: display)] else { return }
             viewer.onEvent(.state(frame["state"].string ?? "", note: frame["note"].string ?? ""))
         case "error":
-            guard let rid = frame["rid"].string, let key = asks.removeValue(forKey: rid), let viewer = viewers[key] else { return }
+            // Every Mac counts its own requests the same way: a refusal belongs to the Mac that sent it, never to a view
+            // of another one that happens to wait on the same number.
+            guard let rid = frame["rid"].string, let key = asks[rid], key.machine == machine else { return }
+            asks[rid] = nil
+            guard let viewer = viewers[key] else { return }
             let words = frame["message"].string ?? "That Mac refused."
             if rid.hasPrefix("m2m-watch") { viewer.onEvent(.state("ended", note: words)) } else { viewer.onEvent(.refused(words)) }
         default:

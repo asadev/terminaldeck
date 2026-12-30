@@ -113,6 +113,8 @@ public protocol DeckMemoryFlowStore: Sendable {
     /// The current notes of this seat most like `text` (words and meaning), best first. No AI.
     func similarNotes(owner: DeckMemoryOwner, text: String, limit: Int) async throws -> [DeckMemoryNote]
     func archiveNote(id: String, reason: String, replacedBy: String?) async throws
+    /// s67: see `DeckMemoryStoring.cloudCapturesTogether`.
+    func cloudCapturesTogether(_ on: Bool) async
     /// The seat's card as delivered: the category template plus the seat's own additions.
     func assembledCard(_ owner: DeckMemoryOwner) async throws -> DeckMemoryAssembledCard
     /// The category's one template: checklist, helper AI and model, which parts the category gets.
@@ -134,6 +136,7 @@ public protocol DeckMemoryFlowStore: Sendable {
 }
 
 public extension DeckMemoryFlowStore {
+    func cloudCapturesTogether(_ on: Bool) async {}
     /// One by one, for a store without its own batch (the checks' small in-memory store).
     func writeBoard(_ updates: [DeckMemoryBoardUpdate], archive: [String]) async throws {
         var refused: Error?
@@ -167,6 +170,7 @@ public struct DeckMemoryFlowStoreAdapter: DeckMemoryFlowStore {
     public func archiveNote(id: String, reason: String, replacedBy: String?) async throws {
         _ = try await base.archiveNote(id: id, reason: reason, replacedBy: replacedBy)
     }
+    public func cloudCapturesTogether(_ on: Bool) async { await base.cloudCapturesTogether(on) }
     public func assembledCard(_ owner: DeckMemoryOwner) async throws -> DeckMemoryAssembledCard { try await base.assembledCard(owner) }
     public func template(_ category: DeckMemoryCategory) async throws -> DeckMemoryTemplate { try await base.template(category) }
     public func saveTemplate(_ template: DeckMemoryTemplate) async throws { _ = try await base.saveTemplate(template) }

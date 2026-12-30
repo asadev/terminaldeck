@@ -12,6 +12,8 @@ enum TerminalDeckNativeMain {
         if arguments.count > 1, arguments[1] == BackendHOSTService.launchArgument {
             BackendHOSTService.handOver(BackendHOSTService.launch(arguments: arguments))
         }
+        // macOS starts an app with 256 open files; every kept terminal and every request to the keeper needs some.
+        BackendHOSTOpenFiles.raise()
         TerminalDeckNativeApp.main()
     }
 }

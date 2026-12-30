@@ -317,6 +317,7 @@ public actor BackendTaskConfiguration {
         let id = cleaned["id"].string ?? "", index = agents.firstIndex { $0["id"].string == id }
         let existing = index.map { agents[$0] }
         var row = cleaned.setting("status", existing?["status"] ?? .string("active")).setting("statusAt", existing?["statusAt"] ?? .null)
+        for field in ["cloudLaunchHash", "cloudLaunchAt"] { if let value = existing?[field], !value.isNullish { row = row.setting(field, value) } }
         try Self.checkSupported(row)
         let before = agents
         if persistence.ownership != .memory {
@@ -918,6 +919,7 @@ public actor BackendTaskConfiguration {
         [Int(info.st_dev), Int(truncatingIfNeeded: info.st_ino), Int(info.st_size), info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec, info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
     }
     private func view(_ agent: NativeRPCValue) throws -> NativeRPCValue {
+        let agent = agent.removing("cloudLaunchAt").removing("cloudLaunchHash")
         guard persistence.ownership != .memory, let id = agent["id"].string else { return agent.setting("instructionsFile", .null) }
         let path = try instructions.file(id + ".md")
         guard FileManager.default.fileExists(atPath: path.path) else { instructionsRead[id] = nil; return agent.setting("instructionsFile", .null) }
@@ -1586,6 +1588,38 @@ public actor BackendTaskConfiguration {
         do { try flush() } catch { (agents, connections) = before; throw error }
         }
     }
+    private var cloudLaunchHome = NSHomeDirectory()
+    public func cloudLaunchRecords(home: String) throws -> [String: NativeRPCValue] {
+        try started(); cloudLaunchHome = home
+        var result: [String: NativeRPCValue] = [:]
+        for row in agents {
+            guard let id = row["id"].string else { continue }
+            let value = BackendCloudAgentLaunchSettings.value(row, home: home)
+            guard value.fields?.isEmpty == false else { continue }
+            result[id] = BackendCloudPortableRecords.entry(value, at: row["cloudLaunchAt"].number ?? 0)
+        }
+        return result
+    }
+    public func cloudLaunchWrite(id: String, value: NativeRPCValue, expecting: NativeRPCValue?, at: Double, home: String,
+        requiringWriter: @Sendable () throws -> Void = {}) async throws {
+        try await waitForAGS(); try started(); try requiringWriter(); cloudLaunchHome = home
+        guard let index = agents.firstIndex(where: { $0["id"].string == id }) else { throw CloudFailure.unavailable }
+        let current = BackendCloudAgentLaunchSettings.value(agents[index], home: home)
+        guard (current.fields?.isEmpty == true ? nil : current) == expecting else { throw CloudFailure.versionChanged }
+        var row = agents[index]
+        for key in BackendCloudAgentLaunchSettings.fields {
+            let incoming = value[key]
+            if incoming.isNullish { row = row.removing(key) }
+            else if BackendCloudAgentLaunchSettings.paths.contains(key), let path = incoming.string {
+                row = row.setting(key, .string(BackendCloudPortableIntent.place(path, home: home)))
+            } else { row = row.setting(key, incoming) }
+        }
+        row = row.setting("cloudLaunchAt", .number(at)).setting("cloudLaunchHash", .string(try BackendCloudAgentLaunchSettings.hash(row, home: home)))
+        let cleaned = try cloudLeanClean(row)
+        try BackendArrivalW3Keys.withCurrentOwnerMutation {
+            try requiringWriter(); try cloudLeanWriteReady(row: cleaned, instructionsFor: nil, text: "")
+        }
+    }
     /// One agent row cleaned and checked exactly as a save would store it. Writes nothing.
     public func cloudLeanClean(_ row: NativeRPCValue) throws -> NativeRPCValue {
         try started()
@@ -1655,8 +1689,18 @@ public actor BackendTaskConfiguration {
     private func savable() throws { try arrivalRequireAgentWriter(); if let configBlocked { throw NativeRPCError(code: "task-config-unreadable", message: configBlocked) } }
     private func flush() throws {
         try savable()
+        var launchChanged = false
+        for index in agents.indices {
+            let hash = try BackendCloudAgentLaunchSettings.hash(agents[index], home: cloudLaunchHome)
+            if agents[index]["cloudLaunchHash"].string != hash {
+                launchChanged = true
+                agents[index] = agents[index].setting("cloudLaunchHash", .string(hash))
+                    .setting("cloudLaunchAt", .number(Date().timeIntervalSince1970 * 1000))
+            }
+        }
         try persistence.write("task-config.json", value: BackendTaskValues.object([("v", .number(1)), ("agents", .array(agents.map { $0.removing("instructionsFile") })), ("connections", .array(connections)), ("agentImportSelections", importSelectionsWire), ("profileChangePlans", .array(profileChangePlans.keys.sorted().compactMap { profileChangePlans[$0] }))]))
         cloudCaptureAgents()
+        if launchChanged { BackendCloudPortableChanges.changed("agent-launch-settings") }
     }
 }
 

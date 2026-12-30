@@ -46,7 +46,7 @@ enum SHELLRoutes {
     /// A place this file draws (kept as the sidebar selection).
     static func owns(_ id: String?) -> Bool {
         guard let id else { return false }
-        if id == servers || id == NativeLanding.pageID || id == Sidebar21Pages.projectsID || id == Sidebar21Pages.codeID || id == Sidebar21Pages.cloudID { return true }
+        if id == servers || id == NativeLanding.pageID || id == Sidebar21Pages.projectsID || id == Sidebar21Pages.codeID || id == Sidebar21Pages.cloudID || id == Sidebar21Pages.screensID { return true }
         // Sessions in the Cloud: another machine's session (read-only) and a project's Earlier chats.
         if id.hasPrefix(SIDEBARCloudRows.sessionPrefix) || id.hasPrefix(SIDEBARCloudRows.earlierPrefix) { return true }
         return id.hasPrefix(projectPrefix) && !id.hasSuffix(settingsSuffix) && id.count > projectPrefix.count
@@ -134,6 +134,8 @@ enum SHELLRoutes {
             return AnyView(Sidebar21ProjectsScreen())
         case Sidebar21Pages.codeID:
             return AnyView(NativeCodeBackupPage())
+        case Sidebar21Pages.screensID:
+            return AnyView(NativeScreensPage())
         case servers:
             let add = asked("servers:add")
             return AnyView(NativeMachinesScreen(initialRoute: add ? .add : .list).id("servers-\(actionNonce)"))

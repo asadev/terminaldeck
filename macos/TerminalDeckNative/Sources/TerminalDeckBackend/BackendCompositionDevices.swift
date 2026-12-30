@@ -7,8 +7,9 @@ import TerminalDeckNativeCore
 /// authority's mutation check, as BackendAppDeviceChannels asks.
 public enum BackendCompositionDevices {
     public static let ownerID = "native-composition:devices"
-    /// ipc.ts "Pushed to the window": `devices:frame` (id, bytes), `devices:closed` (id, reason).
-    public static let events: Set<String> = ["devices:frame", "devices:closed"]
+    /// ipc.ts "Pushed to the window": `devices:frame` (id, bytes, the screen's token), `devices:closed` (id, reason).
+    /// Screens page: `devices:changed` (read the list once) and `devices:used` (who did what on a device just now).
+    public static let events: Set<String> = ["devices:frame", "devices:closed", "devices:changed", "devices:used"]
 
     public struct Installed: Sendable {
         public let manager: BackendAppDeviceManager
@@ -79,6 +80,12 @@ public enum BackendCompositionDevices {
             sink.yield(Push(channel: channel, arguments: arguments))
         }, isDestroyed: gone)
 
+        await manager.observe { news in
+            guard !gone() else { return }
+            let push = news.push
+            sink.yield(Push(channel: push.channel, arguments: push.arguments))
+        }
+
         let channels = BackendAppDeviceChannels(manager: manager, authorizeMutation: { try authority.authorizeMutation($0) })
         do {
             for channel in BackendAppDeviceChannels.channels.sorted() {
@@ -96,6 +103,7 @@ public enum BackendCompositionDevices {
             pageGone: { await manager.forgetViewer(BackendCompositionRoot.appOwnerID) },
             stop: {
                 lifetime.stop()
+                await manager.observe(nil)
                 await manager.closeAll()
                 sink.finish(); pump.cancel()
             })

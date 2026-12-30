@@ -39,7 +39,7 @@ final class CloudRecoverySheetTests: XCTestCase {
         XCTAssertTrue(text.hasPrefix("1. w1 2. w2"))
         XCTAssertTrue(text.hasSuffix("24. w24"))
         // The plan file's own key is read, and only as true.
-        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112")
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112")
             .resolvingSymlinksInPath().appendingPathComponent("a-words-plan-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }

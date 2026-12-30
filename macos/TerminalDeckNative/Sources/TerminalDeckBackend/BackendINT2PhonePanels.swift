@@ -159,7 +159,8 @@ public extension BackendINT2PhonePanels {
             let value = try await scope.call("devices.list", arguments: .object([]), rpc: rpc, domain: "simulators")
             let canWork = try await scope.level(rpc, domain: "simulators") != .look
             let rows = (value["devices"].elements ?? []).compactMap { device -> V? in
-                guard let id = device["id"].string, let name = device["name"].string else { return nil }
+                // Windows of this Mac's apps are for Hoot's tools, not phones to open.
+                guard let id = device["id"].string, let name = device["name"].string, !id.hasPrefix(BackendMacAppTarget.windowPrefix) else { return nil }
                 let usable = device["usable"].bool == true || device["canStart"].bool == true
                 return object([("id", .string(id)), ("title", .string(name)), ("detail", device["runtime"]),
                     ("value", device["state"]),

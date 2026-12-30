@@ -25,10 +25,13 @@ struct NativeCloudSecretsLive: Sendable {
     let known: BackendCloudSecretsKnown
     /// Starts routing the owners' own change events (by source id); the result removes the observers again.
     let changes: @Sendable (_ changed: @escaping @Sendable (_ sourceId: String) -> Void) -> @Sendable () -> Void
+    /// The 10-minute look at the kinds without a change signal: every kind of one round together (n4). nil: no such kinds.
+    var looks: (@Sendable (_ look: @escaping @Sendable (_ sourceIds: [String]) -> Void) -> @Sendable () -> Void)? = nil
     /// Invoked only by the enabled Arrival attachment, never by legacy account assembly.
     /// The returned keeper must join that account's existing graph before W3 takes its owner cut.
     var arrivalSources: ArrivalSources? = nil
-    var releasedAISettings: (@Sendable (_ subjectHash: String, _ deviceId: String) -> any CloudSecretsLogicalStore)? = nil
+    var releasedFileSettings: (@Sendable (_ subjectHash: String, _ deviceId: String) -> [any CloudSecretsLogicalStore])? = nil
+    var releasedAISettings: (@Sendable (_ subjectHash: String, _ deviceId: String, _ sync: CloudSyncStore) -> any CloudSecretsLogicalStore)? = nil
 
     /// The app's key place: the login Keychain, service "<appName> Cloud Secrets", one item per account AND device id,
     /// never a file. Refused in a test process, so no fixture can reach the real Keychain.
@@ -74,7 +77,7 @@ enum NativeCloudSecretsAssembly {
     }
     static func attach(_ live: NativeCloudSecretsLive, subject: CloudSubject, registration: CloudDeviceRegistration,
                        identity: BackendCloudAccountIdentity, control: BackendCloudSecretsControl, gate: BackendCloudSecretsGate,
-                       now: @escaping @Sendable () -> Int64, outbox: any CloudOutboxPort, dataRoot: URL,
+                       now: @escaping @Sendable () -> Int64, outbox: any CloudOutboxPort, sync: CloudSyncStore, dataRoot: URL,
                        engine: BackendCloudSecretsEngineParts, sink: BackendCloudSecretsEventSink,
                        automatic: CloudSecretsAutoTrust? = nil) async -> BackendCloudSecretsGraph? {
         let local = live.keyStore(subject, registration.deviceId)
@@ -106,7 +109,10 @@ enum NativeCloudSecretsAssembly {
         let migration = live.localStores(policy)
         try? await migration.resume()
         guard var offered = try? await live.stores({ item in await interaction.confirmMCPAdd(item) }) else { return nil }
-        if let settings = live.releasedAISettings { offered.append(settings(NativeCloudApplication.subjectHash(issuer: subject.issuer, userId: subject.sub), registration.deviceId)) }
+        if let settings = live.releasedAISettings { offered.append(settings(NativeCloudApplication.subjectHash(issuer: subject.issuer, userId: subject.sub), registration.deviceId, sync)) }
+        if let files = live.releasedFileSettings {
+            offered.append(contentsOf: files(NativeCloudApplication.subjectHash(issuer: subject.issuer, userId: subject.sub), registration.deviceId))
+        }
         // The browser owner contributes one account-bound profile router. Admission folds raw
         // per-profile stores too, before the sync core's one-adapter-per-domain rule.
         let kept = BackendCloudSecretsLean.admitted(offered)
@@ -132,7 +138,8 @@ enum NativeCloudSecretsAssembly {
         engine.set(domains: BackendCloudSecretsLean.domains(kept).union([CloudSecretsDomain.browserPassword.rawValue]), content: made.content)
         sink.listen { event in Task { await graph.event(event) } }
         let stop = live.changes { sourceId in Task { await graph.sourceChanged(sourceId) } }
-        await graph.observing(stop)
+        let stopLooks = live.looks?({ ids in Task { await graph.look(ids) } })
+        await graph.observing { stop(); stopLooks?() }
         let statusCache = sink.statusCache
         statusCache.use(log: log)
         await MainActor.run { NativeCloudSecrets.shared.statusCache = statusCache; NativeCloudSecrets.shared.attach(graph) }
@@ -309,9 +316,14 @@ final class NativeCloudSecrets {
         return await graph.keyHeld()
     }
     /// Design B4: this Mac was signed out by another device; its saved-passwords keys go (never his data).
-    nonisolated static func forgetKeysAfterRemoteSignOut() async {
-        guard let graph = await MainActor.run(body: { NativeCloudSecrets.shared.graph }) else { return }
-        await graph.forgetKeysAfterRemoteSignOut()
+    /// With saved passwords switched off here nothing is wired, but the key may still lie in this Mac's Keychain.
+    nonisolated static func forgetKeysAfterRemoteSignOut(sub: String, deviceId: String) async {
+        if let graph = await MainActor.run(body: { NativeCloudSecrets.shared.graph }) { return await graph.forgetKeysAfterRemoteSignOut() }
+        guard let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String,
+              let store = try? NativeCloudSecretsLive.keychain(appName: appName),
+              let port = store(CloudSubject(issuer: CloudWire.issuer, sub: sub), deviceId) as? any CloudSecretsLocalKeyForgetPort else { return }
+        do { try await port.forgetAfterRemoteSignOut() }
+        catch { CloudSyncDiagnostics.shared.info("signed out from another device: this Mac's Cloud keys could not all be removed") }
     }
     /// The sign-out guard's question (R5). No saved passwords wired for this identity: not confirmed.
     nonisolated static func recoveryWordsConfirmed() async throws -> Bool {
@@ -336,7 +348,7 @@ struct NativeCloudSecretsSection: View {
     /// must act on stays as a line (a problem in orange, items closed without being applied, an approval, a waiting item).
     static func savedPasswordsInfo(_ page: BackendCloudSecretsPage) -> String? {
         // 18 Nov: each kind that is not in the Cloud yet says so HERE (with its reason), never as a line on the page.
-        let lines = page.gaps + page.notSaved + page.openedOn + [page.spareMade, page.spareNote, page.spareReplaced].compactMap { $0 }
+        let lines = NativeCloudCalm.plainGaps(page.gaps) + page.notSaved + page.openedOn + [page.spareMade, page.spareNote, page.spareReplaced].compactMap { $0 }
         return lines.isEmpty ? nil : lines.joined(separator: "\n\n")
     }
     static func askInfo(_ page: BackendCloudSecretsPage) -> String? {
@@ -622,6 +634,7 @@ enum NativeCloudSecretsOwners {
             known: BackendCloudSecretsKnown(dataRoot: dataRoot, requireWriter: requireWriter),
             changes: { changed in
                 let stopReleased = released.observe(changed)
+                let stopPortable = BackendCloudPortableChanges.observe(changed)
                 // The Servers owner tells after each saved or forgotten sign-in. The voice key has no signal of its
                 // own: it is captured at start, on "Sync now" and whenever the sync core reconnects.
                 port.observe { changed("servers") }
@@ -633,26 +646,31 @@ enum NativeCloudSecretsOwners {
                 if let connected { Task { await connected.setTokenSaved { changed("tasks") } } }
                 // A WhatsApp key added or replaced here is taken at once.
                 NativeWhatsAppEngineBox.shared.setKeysChanged { changed(BackendWhatsAppKeysStore.source) }
-                // Project secret files have no change signal: a look every 10 minutes (plus start and Sync now).
-                let looks = NativeProjectSecretFiles.looks(changed)
-                // Keys travel: API keys, Receiver secrets and MCP servers have no change signal here either; the same
-                // 10-minute look (plus start, Sync now and every reconnect) takes them.
-                let keyLooks = Task.detached(priority: .utility) {
-                    while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 600 * 1_000_000_000)
-                        guard !Task.isCancelled else { return }
-                        for source in ["api", "receiver", "mcp-user", "ssh", "key-files", "github", "provider-logins", "ai-settings", BackendWhatsAppKeysStore.source, BackendCloudSigningStore.source] { changed(source) }
-                    }
-                }
                 return {
                     stopReleased()
-                    port.observe(nil); looks.cancel(); keyLooks.cancel()
+                    stopPortable()
+                    port.observe(nil)
                     stopBrowserPasswords()
                     stopBrowserData()
                     NativeWhatsAppEngineBox.shared.setKeysChanged(nil)
                     if let connected { Task { await connected.setTokenSaved(nil) } }
                 }
+            },
+            looks: { look in
+                // Project secret files' own 10-minute rhythm tells his phones and Code page; its look at the files is in the round below.
+                let looks = NativeProjectSecretFiles.looks { _ in }
+                // Project secret files, API keys, Receiver secrets and MCP servers have no change signal: one look at all
+                // of them every 10 minutes (plus start, Sync now and every reconnect).
+                let keyLooks = Task.detached(priority: .utility) {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 600 * 1_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        look([BackendProjectSecretFilesRules.sourceId, "api", "receiver", "mcp-user", "ssh", "key-files", "github", "provider-logins", "ai-settings", "instruction-secrets", "agent-settings", "ai-app-settings", "browser-tabs", "agent-launch-settings", "custom-cli-agents", "dashboard-layouts", "routine-report-history", "deployment-history", BackendWhatsAppKeysStore.source, BackendCloudSigningStore.source])
+                    }
+                }
+                return { looks.cancel(); keyLooks.cancel() }
             })
+        live.releasedFileSettings = NativeCloudFileSettings.factory(production: production, requireWriter: requireWriter)
         live.releasedAISettings = NativeCloudAISettings.factory(production: production, requireWriter: requireWriter)
         if released.hasGitHub { live.arrivalSources = { try await released.arrivalSources($0) } }
         return live

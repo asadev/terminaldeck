@@ -777,7 +777,7 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
         if !tab.isolated { try await profiles.requireProfile(profileID(tab)) }
         try arrivalProfileGate.requireOrdinaryAccess(profileID(tab))
         requestedURLs[tab.id] = url
-        if let lifecycle = lifecycles[tab.id] { try await lifecycle.start(); try await lifecycle.prepareNavigation(url, canvasHex: nil) }
+        await lifecycles[tab.id]?.prepareNavigation(url, canvasHex: nil)
     }
     func committed(_ tab: NativeBrowserTab) {
         captures[tab.id]?.navigationCommitted()
@@ -786,7 +786,7 @@ final class NativeCompositionBrowser: BackendRemoteServeBrowserDocumentPicking {
         runtime.note(tab)
         retainLifecycle { [weak self] in
             guard let self else { return }
-            try await self.lifecycles[tab.id]?.committed()
+            await self.lifecycles[tab.id]?.committed()
             if !tab.isolated, !self.runtime.isTransientPopup(tab.id), let url = view.url {
                 try await self.profiles.remember(profileID: self.profileID(tab), url: url.absoluteString, title: tab.title)
                 _ = try await self.liftAdapter.applyQueuedSeed(tabID: tab.id)

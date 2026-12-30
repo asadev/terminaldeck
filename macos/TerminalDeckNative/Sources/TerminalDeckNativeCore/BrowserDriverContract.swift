@@ -146,9 +146,13 @@ public enum BrowserWindowName {
 /// The engine's `browser:bindings` view: which windows each session has.
 public struct BrowserBindings: Equatable, Sendable {
     public private(set) var windows: [String: [BrowserBoundWindow]] = [:]
+    /// 26 Dec: set for a connected agent (an access key), which has browser windows of its own by their W names.
+    /// Nil for a session and for Hoot.
+    public let agent: BrowserAgentWindows?
 
-    public init(windows: [String: [BrowserBoundWindow]] = [:]) {
+    public init(windows: [String: [BrowserBoundWindow]] = [:], agent: BrowserAgentWindows? = nil) {
         self.windows = windows
+        self.agent = agent
     }
 
     public static func key(_ session: BrowserDriverSession) -> String { "\(session.sessionId)\u{0}\(session.machineId)" }
@@ -183,6 +187,10 @@ public enum BrowserDriverTarget: Equatable, Sendable {
     case window(BrowserBoundWindow, BrowserDriverSession)
     /// `browser_open` that makes a new window for this session.
     case newWindow(BrowserDriverSession)
+    /// A connected agent's window by its W name (its own, a pop-up of one, or one attached to a session).
+    case agentWindow(name: String, tabID: String)
+    /// `browser_open` that makes another window for a connected agent.
+    case newAgentWindow
 }
 
 /// The engine's `boundOf` rules, in its own words.
@@ -218,6 +226,9 @@ public enum BrowserDriverTargeting {
             guard let window = find(named, in: bindings.of(caller)) else { throw BrowserDriverRefusal(noSuchWindowOfItsOwn) }
             return .window(window, caller)
         }
+
+        if let agent = bindings.agent,
+           let target = try agentTarget(command, named: named, namedSession: namedSession, agent: agent) { return target }
 
         if isOpen, command.flag("isolate"), named != nil || command.flag("newWindow") {
             throw BrowserDriverRefusal("isolate only applies to your own tab. A session’s window is a page the person opened, and it keeps the partition it was built with.")

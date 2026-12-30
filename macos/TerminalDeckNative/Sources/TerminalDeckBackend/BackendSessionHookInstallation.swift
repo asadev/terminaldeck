@@ -699,7 +699,9 @@ public actor BackendSessionHookInstallation {
         var found: [String] = []
         for (_, entries) in ourEntriesByEvent(hooks) {
             for entry in entries {
-                guard let command = entry["command"].string else { continue }
+                guard let written = entry["command"].string else { continue }
+                // A command that came through the Cloud as a shell line may say this Mac's home folder as ${HOME}.
+                let command = written.replacingOccurrences(of: "'\"${HOME}\"'", with: configuration.homeDirectory.path)
                 for match in quoted.matches(in: command, range: NSRange(command.startIndex..., in: command)) {
                     if let range = Range(match.range(at: 1), in: command), !found.contains(String(command[range])) { found.append(String(command[range])) }
                 }
@@ -716,8 +718,12 @@ public actor BackendSessionHookInstallation {
         do { named = endpointConfigsNamed(in: try Self.hooksObject(try loadSettings(provider).data)) } catch { return true }
         // No config path at all is a command from before the token moved out of line: ours to migrate.
         if named.isEmpty { return false }
-        return named.contains { $0 != ownConfig }
+        // A path in the home folder of someone who is not on this Mac came with a file from another Mac. No copy of the
+        // app can own it here, so these are this app's hooks with a wrong address: ours to repair.
+        let homes = BackendCloudAISettingsHomes(own: configuration.homeDirectory.path)
+        return named.contains { $0 != ownConfig && homes.foreign(in: $0).isEmpty }
     }
+    /// Run once at every app start (`NativeCompositionProduction.repairInstalledHooks`), and by the AI tool.
     public func sync(context: NativeRPCContext) throws -> [Status] {
         try authorize(context)
         // The flag belongs to no copy of this app, so it is repaired even when the hooks already read complete.

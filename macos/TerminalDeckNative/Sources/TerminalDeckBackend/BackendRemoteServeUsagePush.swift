@@ -12,7 +12,9 @@ public actor BackendRemoteServeUsagePush {
     public typealias Send = @Sendable (UUID, BackendRemoteServerMessage) async throws -> Void
     public static let rid = "push:context"
     public static let spacing: TimeInterval = 2
-    private struct Follower { var sessionID: String; var caller: NativeRPCContext }
+    /// Whether that phone may still read that session now (its level, the session's sharing), asked before each push.
+    public typealias Allowed = @Sendable () async -> Bool
+    private struct Follower { var sessionID: String; var caller: NativeRPCContext; var allowed: Allowed }
     private var followers: [UUID: Follower] = [:]
     private var lastPush: [String: Double] = [:]
     private var scheduled: Set<String> = []
@@ -29,8 +31,8 @@ public actor BackendRemoteServeUsagePush {
     public func bind(read: @escaping Read, send: @escaping Send) { self.read = read; self.send = send }
 
     /// A phone asked for this session's context: its bar follows it (one session per connection).
-    public func follow(connection: UUID, sessionID: String, caller: NativeRPCContext) {
-        followers[connection] = Follower(sessionID: sessionID, caller: caller)
+    public func follow(connection: UUID, sessionID: String, caller: NativeRPCContext, allowed: @escaping Allowed = { true }) {
+        followers[connection] = Follower(sessionID: sessionID, caller: caller, allowed: allowed)
     }
     public func disconnected(_ connection: UUID) { followers[connection] = nil }
     public func followerCount(_ sessionID: String) -> Int { followers.values.filter { $0.sessionID == sessionID }.count }
@@ -50,6 +52,8 @@ public actor BackendRemoteServeUsagePush {
         guard let read, let send else { return }
         var reading: NativeRPCValue?
         for (connection, follower) in followers where follower.sessionID == sessionID {
+            // Access lowered or the session withdrawn since it asked: nothing is read or sent for it.
+            guard await follower.allowed() else { continue }
             if reading == nil { reading = try? await read(sessionID, follower.caller) }
             guard let reading else { return }
             do {

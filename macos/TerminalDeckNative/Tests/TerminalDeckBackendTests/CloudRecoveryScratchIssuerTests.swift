@@ -4,7 +4,7 @@ import XCTest
 
 /// Blocker 1 of the lean first version: saved passwords accept production's issuer only. The TEST issuer is
 /// admitted in a debug build alone, and only through a permit that re-checks lane A's scratch-plan conditions.
-/// Fixture service and fixture key store only; folders only under ~/Deck Dev/notes/cloud-test-20261112/v/.
+/// Fixture service and fixture key store only; folders only under ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/v/.
 @MainActor
 final class CloudRecoveryScratchIssuerTests: XCTestCase {
     var assertions = 0
@@ -98,7 +98,7 @@ final class CloudRecoveryScratchIssuerTests: XCTestCase {
 
     #if DEBUG
     private func folder() throws -> URL {
-        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/v").resolvingSymlinksInPath()
+        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/v").resolvingSymlinksInPath()
         let made = approved.appendingPathComponent("scratch-issuer-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
         return made

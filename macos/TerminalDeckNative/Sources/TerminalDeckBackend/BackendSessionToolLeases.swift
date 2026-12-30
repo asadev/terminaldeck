@@ -6,6 +6,7 @@ import TerminalDeckNativeCore
 /// Positive grant copied from session-tools.ts, with Chrome extension controls
 /// removed for the user's Safari migration. It is intersected with the actual
 /// serving catalogue; unsupported/unregistered tools never get advertised.
+/// The running session helper keeps the list it was built with: a new name also goes in BackendHOSTNewerSessionTools.
 public enum BackendOrdinarySessionToolGrant {
     public static let names: Set<String> = Set([
         "browser.open", "browser.read", "browser.step", "browser.screenshot", "browser.handover", "browser.close",
@@ -15,7 +16,7 @@ public enum BackendOrdinarySessionToolGrant {
         "browser.workers", "browser.worker", "browser.lift_request", "browser.network", "browser.extract",
         "assets.rendition", "assets.ledger", "assets.fetch", "assets.coverage", "assets.blocks",
         "devices.list", "devices.open", "devices.screenshot", "devices.tree", "devices.find", "devices.tap",
-        "devices.swipe", "devices.type", "devices.button", "devices.annotations",
+        "devices.swipe", "devices.type", "devices.button", "devices.steps", "devices.log", "devices.set", "devices.annotations",
         "devices.open_app", "devices.attached", "devices.record", "devices.recording", // ANDROID: phones in this session's own panel
         "memory.search", "memory.read", "knowledge.note", "tools.describe",
         // 11 Oct (real app, MEM 4a-c): a session's client can only call LISTED tools, and most of this grant is held

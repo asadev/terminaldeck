@@ -129,11 +129,20 @@ public actor BackendRemoteTrustStore {
             let loaded = try BackendRemoteTrustStorage.identity(directory: directory)
             try loadDevices()
             loadGrants()
+            try? forgetGoneDevices() // tried again when the list is full
             decoySalt = try BackendRemoteTrustStorage.random(16)
             identity = loaded; lease = held
         } catch { throw error }
     }
-    public func close() { localWebPairing.cancel(); cancelPairing(); lease = nil; identity = nil; devices = []; attempts = [:]; decoySalt = Data(); phoneAccessLevels = [:]; reachAdmitted = [:]; resumeTickets = [:]; invalidatePhoneGrants() }
+    /// Remote access was switched off: nothing handed out while it was on is good any more. The list of devices stays
+    /// open, as after a start with access off: the Devices page still shows them and Remove still works.
+    public func endRun() {
+        localWebPairing.cancel(); cancelPairing(); attempts = [:]; reachAdmitted = [:]; resumeTickets = [:]
+        for grant in phoneListGrants.values { grant.2.cancel() }
+        for grant in phoneContinuationGrants.values { grant.cancel() }
+        phoneListGrants = [:]; phoneContinuationGrants = [:]
+    }
+    public func close() { endRun(); lease = nil; identity = nil; devices = []; decoySalt = Data(); phoneAccessLevels = [:] }
     public func hostIdentity() throws -> BackendRemoteHostIdentity { try requireOpen(); guard let identity else { throw BackendRemoteTrustFailure.closed }; return identity }
     public func listDevices() -> [BackendRemoteDevice] { devices.map(\.publicDevice) }
     public func device(_ id: String) -> BackendRemoteDevice? { devices.first { $0.id == id }?.publicDevice }
@@ -259,8 +268,16 @@ public actor BackendRemoteTrustStore {
         guard text.utf16.count <= 512, let dot = text.firstIndex(of: "."), dot != text.startIndex else { throw BackendRemoteTrustFailure.denied("This device is not allowed in.") }
         let id = String(text[..<dot]), encoded = String(text[text.index(after: dot)...])
         guard BackendRemoteTrustStorage.decodeURL(id) != nil, let secret = BackendRemoteTrustStorage.decodeURL(encoded), !secret.isEmpty else { throw BackendRemoteTrustFailure.denied("This device is not allowed in.") }
-        let now = clock(), limits = ["device:" + id, addressKey(address)]
+        // Every direct connection comes from this Mac's own address (the listener is on the loopback only), so a count for
+        // that address would lock everybody out for one stale sign-in: there it counts for the named device, and for the
+        // address only among devices this Mac does not know.
+        let shared = peerKey == nil && Self.loopback(address), known = devices.contains { $0.id == id }
+        let now = clock(), limits = ["device:" + id] + (!shared ? [addressKey(address)] : known ? [] : ["unknown:" + addressKey(address)])
         guard blocked(limits, now: now) == 0 else { throw BackendRemoteTrustFailure.denied("Too many failed attempts. Try again later.") }
+        // Over the relay the device's key is already proven: a caller without this device's own key is refused here, before
+        // the costly password check, and counts against itself only, so it cannot lock the named device out. The answer is
+        // the same for a device id that does not exist.
+        if let peerKey, !deviceHoldsKey(id, key: peerKey) { failed([addressKey(address)], now: now); throw BackendRemoteTrustFailure.denied("This device is not allowed in.") }
         let captured = devices.first { $0.id == id }
         let params = captured?.credential ?? Credential(n: 16384, r: 8, p: 1, keylen: 32, salt: decoySalt.base64EncodedString(), hash: "")
         let salt = BackendRemoteTrustStorage.base64(params.salt) ?? Data()
@@ -282,8 +299,14 @@ public actor BackendRemoteTrustStore {
         }
         return devices[index].publicDevice
     }
-    public func enrollmentAllowed(address: String) -> Bool { blocked(["enroll:" + addressKey(address)], now: clock()) == 0 }
-    public func noteEnrollmentFailure(address: String) { failed(["enroll:" + addressKey(address)], now: clock()) }
+    /// Counted for the whole Mac too: over the relay the address is the device's own key, which a stranger can change
+    /// for every try. Only the app's own account can sign in, so this is also the count for that user name.
+    private static let everySignIn = "enroll-mac", everySignInLimit = 20
+    public func enrollmentAllowed(address: String) -> Bool { blocked(["enroll:" + addressKey(address), Self.everySignIn], now: clock()) == 0 }
+    public func noteEnrollmentFailure(address: String) {
+        failed(["enroll:" + addressKey(address)], now: clock())
+        failed([Self.everySignIn], now: clock(), limit: Self.everySignInLimit)
+    }
     /// Call only after the supplied system-login verifier proves the login.
     public func enrollVerifiedDevice(name: String, address: String, publicKey: Data) async throws -> BackendRemoteCredential {
         try requireOpen()
@@ -380,18 +403,19 @@ public actor BackendRemoteTrustStore {
         if next.count >= 64, let index = next.enumerated().filter({ $0.element.revoked }).min(by: { $0.element.addedAt < $1.element.addedAt })?.offset { next.remove(at: index) }
         return next
     }
+    private static func loopback(_ address: String) -> Bool { address.hasPrefix("127.") || address.hasPrefix("::1") }
     private func addressKey(_ address: String) -> String { "addr:" + String(address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(64)) }
     private func blocked(_ keys: [String], now: Double) -> Double { keys.map { max(0, (attempts[$0]?.blockedUntil ?? 0) - now) }.max() ?? 0 }
-    private func failed(_ keys: [String], now: Double) {
+    private func failed(_ keys: [String], now: Double, limit: Int = 5) {
         for key in keys {
             var attempt = attempts[key] ?? Attempt()
             if now >= attempt.blockedUntil && (attempt.blockedUntil != 0 || now - attempt.updatedAt > 900000) { attempt.failures = 0; attempt.blockedUntil = 0 }
             attempt.failures += 1; attempt.updatedAt = now
-            if attempt.failures >= 5 { attempt.blockedUntil = now + 900000 }
+            if attempt.failures >= limit { attempt.blockedUntil = now + 900000 }
             attempts[key] = attempt
         }
         attempts = attempts.filter { now - $0.value.updatedAt <= 900000 || $0.value.blockedUntil > now }
-        if attempts.count > 1024 { for key in attempts.sorted(by: { $0.value.updatedAt < $1.value.updatedAt }).prefix(attempts.count - 1024).map(\.key) { attempts[key] = nil } }
+        if attempts.count > 1024 { for key in attempts.filter({ $0.key != Self.everySignIn }).sorted(by: { $0.value.updatedAt < $1.value.updatedAt }).prefix(attempts.count - 1024).map(\.key) { attempts[key] = nil } }
     }
     private func clearFailures(_ keys: [String]) { for key in keys { attempts[key] = nil } }
     private func commit(_ next: [StoredDevice]) throws { try persist(next); devices = next; changed() }

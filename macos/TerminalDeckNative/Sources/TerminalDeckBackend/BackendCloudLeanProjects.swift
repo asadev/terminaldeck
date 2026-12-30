@@ -15,7 +15,7 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
     public static let kind = CloudBrainRecordKind(prefix: "project:", table: CloudBrainMergeTables.recordsDeleteRule(CloudBrainMergeTables.project), listedValues: ["name"])
     public static let exclusions = [
         "Project folders are chosen on each device and are never sent.",
-        "Project logo pictures, dashboards and a lead that is a live session stay on this Mac in this version.",
+        "A lead that is a live session stays on its Mac.",
     ]
     /// A project on this Mac that has no folder here yet. "Choose a folder on this Mac" is the one thing offered for it
     /// in this version: the row carries its id and name, and nothing to fetch it from.
@@ -105,7 +105,7 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
     /// What travels of a project. A folder is never in it; a lead that is a live session of this Mac is not either.
     static func record(_ project: PROJProject) -> NativeRPCValue {
         var fields: [NativeRPCValue.Field] = [.init("id", .string(project.id)), .init("name", .string(project.name)),
-            .init("icon", .string(project.icon)), .init("colour", .string(project.colour))]
+            .init("icon", .string(project.icon)), .init("colour", .string(project.colour)), .init("logo", .string(project.logo))]
         if !project.lead.hasPrefix("session:") {
             fields.append(.init("lead", .string(project.lead)))
             fields.append(.init("leadName", .string(project.leadName)))
@@ -118,7 +118,7 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
     /// The Independent project as shipped exists on every Mac; only a changed one is a record (design v2 Appendix B).
     private static func isSeed(_ project: PROJProject) -> Bool {
         let seed = PROJProjects.independent
-        return project.id == seed.id && project.name == seed.name && project.icon == seed.icon && project.colour == seed.colour && project.lead.isEmpty
+        return project.id == seed.id && project.name == seed.name && project.icon == seed.icon && project.colour == seed.colour && project.logo.isEmpty && project.lead.isEmpty
     }
     /// What this Mac holds of a project as a record: nothing for a project it does not have, or for the shipped seed.
     private static func kept(_ project: PROJProject?) -> NativeRPCValue? {
@@ -207,6 +207,11 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         if cloud.has("colour") {
             if let colour = line("colour", maximum: 64, optional: true) { project.colour = colour } else { held["colour"] = "The colour set on another device is not one this Mac can show." }
         }
+        if cloud.has("logo") {
+            if let logo = cloud["logo"].string, logo.isEmpty || BackendPROJLogos.isSafe(logo) && !logo.contains("\\") && !logo.contains("\0") {
+                project.logo = logo
+            } else { held["logo"] = "The project picture name cannot be used on this Mac." }
+        }
         // The lead decides which agent may direct the project's agents. With full access (Y2, the default setting) the
         // lead chosen on the account's own device is taken; with "Ask me for each new device" only "no lead" (narrower)
         // is taken and another lead waits. A lead that is a live session of this Mac is this Mac's own.
@@ -246,6 +251,7 @@ public actor BackendCloudLeanProjects: CloudBrainRecordOwner, CloudDeleteOwning 
         project.name = name
         if let icon = value["icon"].string { project.icon = icon }
         if let colour = value["colour"].string { project.colour = colour }
+        if let logo = value["logo"].string { project.logo = logo }
         if value.has("lead") {
             project.lead = value["lead"].string ?? ""
             project.leadName = value["leadName"].string ?? ""

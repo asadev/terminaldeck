@@ -12,6 +12,8 @@ public struct BackendFilesystemTransfers: Sendable {
     public init(authority: BackendFilesystemAuthority, uploadsDirectory: @escaping @Sendable () async throws -> URL) {
         self.authority = authority; uploads = uploadsDirectory
     }
+    /// Where `stage` saves.
+    func uploadsFolder() async throws -> URL { try await uploads() }
     public func stage(name: String, bytes: Data) async -> NativeRPCValue {
         guard !bytes.isEmpty else { return Self.failure("There was nothing to send.") }
         guard bytes.count <= Self.maximumBytes else { return Self.failure("That is too big to send — the limit is 512 MB.") }
@@ -24,6 +26,7 @@ public struct BackendFilesystemTransfers: Sendable {
     }
     public func bringIn(source: String, folder: String, context: NativeRPCContext, refuseCredentials: Bool = false) async throws -> String {
         let sourceURL = try await authority.authorize(source, context: context)
+        try await authority.refuseClosedToKey([source, sourceURL.path], context: context)
         if refuseCredentials && (BackendFilesystemIgnore.credentialPath(source) || BackendFilesystemIgnore.credentialPath(sourceURL.path)) {
             throw NativeRPCError(code: "access-denied", message: "Credential-shaped files are not handed to sessions through tools")
         }

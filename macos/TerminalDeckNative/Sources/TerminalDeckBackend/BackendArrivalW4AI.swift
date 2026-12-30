@@ -89,6 +89,9 @@ public enum BackendArrivalW4AI {
       // rel-chats (27 Nov): task and WhatsApp conversations are Hoot's own kept folders; native drafts are the app's.
       case "hoot-chat", "hoot-tasks", "hoot-lasting": add(source, owner: .hoot)
       case "session-chats", "drafts/delivery", "drafts/outgoing", "legacy-copilot", "native-drafts": add(source, owner: .app)
+      // These original files travel through the released file owner. They have no
+      // conversation identity and must not close the typed chat owner's roots.
+      case "project-logos", "browser-screenshots": continue
       default: throw Failure.ownerBindingUnavailable
       }
     }

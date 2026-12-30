@@ -83,7 +83,8 @@ enum NativeCloudDeleteToolDoor {
             }
         }
         if let graph = await MainActor.run(body: { NativeCloudSecrets.shared.graph }) {
-            for source in await MainActor.run(body: { NativeCloudDeleteOwners.secretSources }) {
+            // fix11 C08: every saved-password kind with a sealed Bin (project secret files are listed above).
+            for source in await graph.deleteSourceIds() where source != BackendProjectSecretFilesRules.sourceId {
                 guard let owner = await graph.deleteOwner(sourceId: source) as? BackendProjectSecretFilesSavedDeleteOwner else { continue }
                 for item in (try? await owner.items()) ?? [] { all.append(.init(item: item)) }
             }

@@ -7,6 +7,8 @@ public enum BackendDefaultClaudeLogin {
     public static let chooseMarker = "Choose a saved Claude login in Switch before starting."
     @TaskLocal static var asksForChoice = false
     @TaskLocal public static var environmentOverrides: [String: String] = [:]
+    /// The folder the session starts in: its own Claude settings can name another way in.
+    @TaskLocal static var sessionFolder: String? = nil
 
     public static func email(_ profile: BackendAccountProfile, home: URL) -> String? {
         let folder = URL(fileURLWithPath: profile.configDir)
@@ -59,11 +61,7 @@ public enum BackendDefaultClaudeLogin {
                                configuration: BackendAccountConfiguration, check: BackendAccountLaunchAdapter.SignInCheck, identity: IdentityCheck? = nil) async throws -> BackendAccountProfile {
         guard login.system, login.provider == "claude" else { return login }
         let seen = configuration.inheritedEnvironment.merging(environmentOverrides) { _, new in new }
-        let settings = [login.configDir + "/settings.json", "/Library/Application Support/ClaudeCode/managed-settings.json"].map { path -> NativeRPCValue in
-            guard let data = try? BackendAccountFiles.boundedRead(URL(fileURLWithPath: path), maximum: 1_048_576),
-                  let value = try? NativeRPCValue.parseJSON(data) else { return .object([]) }
-            return value
-        }
+        let settings = BackendAccountLaunchAdapter.claudeSettings(folder: login.configDir, project: sessionFolder)
         guard await BackendAccountLaunchAdapter.refusal(login, check: check, environment: seen, settings: settings) != nil else { return login }
         var ready: [BackendAccountProfile] = [], emails: [String: String] = [:]
         for account in saved where !account.system && account.provider == "claude" && !BackendAPIAccountRecord.isAPIAccountID(account.id) {

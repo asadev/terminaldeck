@@ -149,7 +149,7 @@ public struct TerminalHeader: Equatable, Sendable {
 public struct TerminalControlReading: Equatable, Sendable {
     public let value: String?
     public let label: String?
-    /// Where it was read: "screen", "transcript", "settings" or "env".
+    /// Where it was read: "screen", "transcript", "launch", "settings" or "env".
     public let source: String?
     public let unavailableReason: String?
 
@@ -167,7 +167,9 @@ public struct TerminalControlReading: Equatable, Sendable {
 
     static func decode(_ raw: Any?) -> TerminalControlReading {
         guard let record = raw as? [String: Any] else { return .unread }
-        let source = (record["source"] as? String).flatMap { ["screen", "transcript", "settings", "env"].contains($0) ? $0 : nil }
+        // C22 (23 Dec): "launch" (the level the session was started with, agent:controls:read) was dropped here, so the
+        // chip's hover said "not known" for an effort the app knew.
+        let source = (record["source"] as? String).flatMap { ["screen", "transcript", "launch", "settings", "env"].contains($0) ? $0 : nil }
         return TerminalControlReading(value: record["value"] as? String, label: record["label"] as? String,
                                       source: source, unavailableReason: record["unavailableReason"] as? String)
     }

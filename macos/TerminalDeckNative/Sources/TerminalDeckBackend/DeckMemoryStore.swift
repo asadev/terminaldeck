@@ -71,7 +71,7 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     var cloudResolverGeneration = 0
     var cloudReadinessKept: (stamp: DeckMemoryCloudCheckStamp, value: CloudVerification)?
     var cloudReleaseKept: (stamp: DeckMemoryCloudCheckStamp, value: DeckMemoryCloudRelease)?
-    var cloudReadinessPasses = 0, cloudPlacementPasses = 0
+    var cloudReadinessPasses = 0, cloudPlacementPasses = 0, cloudHeadWalks = 0
     /// Y1 (13 Nov): one release of waiting project memory at a time; a call that lands while one runs makes it go
     /// round once more instead of starting a second one. Parked rows are tried again once per opening.
     var cloudReleaseRunning = false
@@ -95,6 +95,8 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     var cloudSnapshotReaders: [String: DeckMemoryDatabase] = [:]
     /// How many files the last capture pass looked at (tests prove a save looks at its own folder only).
     var cloudFilesExamined = 0
+    /// How many times folders were looked at after a save (tests).
+    var cloudFolderLooks = 0
     /// Files a running look found unchanged, with the moment each was seen; written together when the look ends
     /// (`cloudLookAtFiles`). `cloudLooksRunning` = 0: no look runs and a mark is written at once.
     var cloudSeenWaiting: [(path: String, at: Int64)] = []
@@ -107,6 +109,10 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     var cloudReconcileList: [String]?
     /// True while the folder watcher's own reindex runs: its paths were already captured (M9).
     var cloudCaptureFromWatcher = false
+    /// s67: jobs that change several notes and look at their folders once at the end (`cloudCapturesTogether`), and the
+    /// seats whose notes they changed so far.
+    var cloudTogether = 0
+    var cloudTogetherOwners: Set<DeckMemoryOwner> = []
     /// The one rule (lane memory-one-rule): the 30-day keeper of kept texts and the Bin, this Mac's device id (set by
     /// the activation step) and the list of second copies the one-time settling still has to look at.
     var cloudKeeperMade: BackendCloudVersionKeeper?
@@ -114,6 +120,8 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     var cloudOneRuleList: [String]?
     /// The account's Macs that keep memory (nil = not known yet) and a test override of the phase switch.
     var cloudAccountMacs: Set<String>?
+    /// 22 Dec (Stage A): when the service last saw each of those Macs (ms; lowercased id). A Mac missing here counts as seen.
+    var cloudAccountMacsSeen: [String: Int64] = [:]
     var cloudOneRuleSendingForced: Bool?
     /// Phase 2 review, point 6: the newest account status wins; a list published earlier never overwrites a later one.
     var cloudAccountMacsGeneration: UInt64 = 0

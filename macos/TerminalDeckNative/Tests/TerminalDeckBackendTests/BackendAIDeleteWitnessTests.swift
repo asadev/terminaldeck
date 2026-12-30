@@ -302,6 +302,55 @@ struct BackendAIDeleteWitnessTests {
         #expect(verdict(plain, project + "/notes.md", 0, 1).removedEverywhere)
     }
 
+    // 25 Dec: `find -name P -exec rm` claims what the pattern names (a matching folder with its contents), nothing else.
+    @Test func findNamePatternHandedToRmDoesNotClaimOtherFiles() {
+        let w = witness()
+        w.accept(claude("PreToolUse", input: ["command": "find . -name '*.pyc' -exec rm {} +"]), session: row, at: at(0))
+        #expect(verdict(w, project + "/notes.md", 0, 1) == .byHand)
+        #expect(verdict(w, project + "/src/x.pyc", 0, 1).removedEverywhere)
+        let folders = witness()
+        folders.accept(claude("PreToolUse", input: ["command": "find . -name node_modules -exec rm -rf {} \\;"]), session: row, at: at(0))
+        #expect(verdict(folders, project + "/app/node_modules/x/index.js", 0, 1).removedEverywhere)
+        #expect(verdict(folders, project + "/app/index.js", 0, 1) == .byHand)
+    }
+
+    // 25 Dec: an age, a size or -o picks files the text does not show, so a file he deleted in that minute stays his.
+    @Test(arguments: ["find . -type f -mtime +7 -delete", "find . -name a -o -name b -delete", "find . -size +1M -exec rm {} +"])
+    func findWithOtherTestsClaimsOnlyWhileItRuns(_ command: String) {
+        let input = ["command": command], w = witness()
+        w.accept(claude("PreToolUse", input: input), session: row, at: at(20))
+        w.accept(claude("PostToolUse", input: input), session: row, at: at(20.2))
+        #expect(verdict(w, project + "/notes.md", 0, 60) == .cannotKnow)
+        #expect(verdict(w, project + "/notes.md", 19, 21).removedEverywhere)
+    }
+
+    // 25 Dec: a plain `rm {}` cannot take a folder, so what lies in a folder of that name is not claimed.
+    @Test func findNameHandedToAPlainRmDoesNotReachIntoAFolderOfThatName() {
+        let w = witness()
+        w.accept(claude("PreToolUse", input: ["command": "find . -name build -print -exec rm {} \\;"]), session: row, at: at(0))
+        #expect(verdict(w, project + "/build/notes.md", 0, 1) == .byHand)
+        #expect(verdict(w, project + "/app/build", 0, 1).removedEverywhere)
+    }
+
+    // 25 Dec: "it ran in this folder" never claims a file over a span longer than the command, or from the background.
+    @Test func hiddenTargetsNeverClaimAFileHeDeletedInTheSameMinute() {
+        let input: [String: Any] = ["command": "rm -f \"$TMPFILE\""]
+        let w = witness()
+        w.accept(claude("PreToolUse", input: input), session: row, at: at(20))
+        w.accept(claude("PostToolUse", input: input), session: row, at: at(20.2))
+        // The folder engine looks once a minute; he deleted the file in Finder in between.
+        #expect(verdict(w, project + "/notes.md", 0, 60) == .cannotKnow)
+        #expect(verdict(w, project + "/notes.md", 19, 21).removedEverywhere)
+        let background = witness()
+        background.accept(claude("PreToolUse", input: input.merging(["run_in_background": true]) { $1 }), session: row, at: at(0))
+        #expect(verdict(background, project + "/notes.md", 600, 660) == .cannotKnow)
+        // A target written out still counts over any span.
+        let named = witness()
+        named.accept(claude("PreToolUse", input: ["command": "rm notes.md"]), session: row, at: at(20))
+        named.accept(claude("PostToolUse", input: ["command": "rm notes.md"]), session: row, at: at(20.2))
+        #expect(verdict(named, project + "/notes.md", 0, 60).removedEverywhere)
+    }
+
     // Decision 4: refused before it ran, and an end without a start.
     @Test func deniedCommandNeverCounts() {
         let w = witness()

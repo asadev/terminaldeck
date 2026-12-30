@@ -35,7 +35,8 @@ public actor BackendRemoteServeTailnet {
         let found = result.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
         if result.code == 0, let found, FileManager.default.isExecutableFile(atPath: found) { binary = found }
         else { binary = Self.candidates.first { FileManager.default.isExecutableFile(atPath: $0) } }
-        lookedUp = true; return binary
+        // "Not installed" is never remembered: the person is told to install it and try again.
+        lookedUp = binary != nil; return binary
     }
     public func execute(_ arguments: [String], timeout: Int, stopWhen: (@Sendable (String, String) -> Bool)? = nil) async -> BackendRemoteServeCommandResult {
         guard let executable = await find() else { return .init(code: -1, spawnError: "ENOENT") }

@@ -11,8 +11,13 @@ public struct BackendBrowserPrincipal: Sendable {
     /// A session launched by a paired device must always serve browser verbs
     /// on that originating device, even if this Mac happens to hold a window.
     public let routesToOriginatingDevice: Bool
+    /// 26 Dec: the access key of a connected agent and the key's name. Each key has browser windows of its own.
+    public let keyID: String?
+    public let agentName: String?
     public init(ownerID: String, sessionID: String? = nil, machineID: String = "",
-                managesWindows: Bool = false, evaluatesScripts: Bool = false, routesToOriginatingDevice: Bool = false) {
+                managesWindows: Bool = false, evaluatesScripts: Bool = false, routesToOriginatingDevice: Bool = false,
+                keyID: String? = nil, agentName: String? = nil) {
+        self.keyID = sessionID == nil ? keyID : nil; self.agentName = agentName
         self.ownerID = ownerID; self.sessionID = sessionID; self.machineID = machineID
         self.managesWindows = managesWindows; self.evaluatesScripts = evaluatesScripts
         self.routesToOriginatingDevice = routesToOriginatingDevice
@@ -56,6 +61,8 @@ public protocol BackendBrowserRuntime: BrowserDriverHost {
     func dataCommand(_ operation: String, arguments: NativeRPCValue) async throws -> NativeRPCValue
     func revealScreenshot(_ path: String) throws
     func createProfileTab(url: URL, isolated: Bool, profileID: String) -> String
+    /// The tabs that wait for the person now (browser_handover).
+    func handoverTabs() -> [String]
     /// Select and show a tab: ONLY for the person's own menu choice (the Session menu's new window). No tool path
     /// calls it (NativeBackgroundToolsPolicy); tools use `readyForInput`, which never moves the person.
     func showForPerson(_ id: String) async -> Bool // person-ok: the declaration; its one caller is marked
@@ -66,6 +73,7 @@ public extension BackendBrowserRuntime {
 }
 
 public extension BackendBrowserRuntime {
+    func handoverTabs() -> [String] { [] }
     func uploadDocument(_ tabID: String) -> String? { nil }
     func upload(_ id: String, selector: String, files: [String], probe: [String: Any],
                 authority: @escaping @MainActor () -> Bool) async throws -> [String: Any] {
@@ -81,6 +89,13 @@ public enum BackendBrowserOrigin {
               url.user == nil, url.password == nil else { return nil }
         let safeHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
         return "\(scheme)://\(safeHost):\(url.port ?? (scheme == "https" ? 443 : 80))"
+    }
+    /// A page this Mac itself serves (localhost, 127.x, ::1), not one of the local network.
+    public static func isThisMac(_ text: String) -> Bool {
+        guard let host = URL(string: text)?.host?.lowercased() else { return false }
+        if host == "localhost" || host.hasSuffix(".localhost") || ["::1", "[::1]"].contains(host) { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { Int($0).map { (0...255).contains($0) } == true }
     }
     public static func isPrivate(_ text: String) -> Bool {
         guard let host = URL(string: text)?.host?.lowercased() else { return false }

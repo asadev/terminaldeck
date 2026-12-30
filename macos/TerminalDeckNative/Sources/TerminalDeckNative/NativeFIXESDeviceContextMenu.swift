@@ -237,6 +237,13 @@ struct NativeFIXESDeviceContextMenu: ViewModifier {
     var forceEllipsis = false
     /// Another set of actions (the phone panel's device list uses `pickerSections`); nil = the Simulators page's.
     var sections: [[FIXESDeviceContextAction]]? = nil
+    /// row: right click and a "…" that comes with the pointer. rightClick: only that. button: the view itself opens the
+    /// menu, in the app's own look (the Screens page's "…").
+    enum Look { case row, rightClick, button }
+    var look = Look.row
+    /// The page's own way to shut down, so it can say so meanwhile; nil: straight to the device.
+    var shutDown: (() -> Void)? = nil
+    @State private var opened = false
     @State private var interaction = FIXESDeviceMenuInteraction()
     @State private var working = false
     @State private var hovered = false
@@ -244,6 +251,37 @@ struct NativeFIXESDeviceContextMenu: ViewModifier {
     private var pending: FIXESDeviceContextAction? { interaction.pending }
 
     func body(content: Content) -> some View {
+        looked(content)
+        .alert(alertTitle, isPresented: Binding(get: { pending != nil }, set: { if !$0 { interaction.cancel() } })) {
+            if pending == .rename { NativeSessionTextField("Device name", text: $interaction.name) }
+            NativeSessionButton("Cancel", role: .cancel) { interaction.cancel() }
+            NativeSessionButton(confirmTitle, role: pending?.destructive == true ? .destructive : nil) {
+                if let command = interaction.confirm() { execute(command.action, deviceID: command.deviceID, name: command.name) }
+            }
+            .disabled(pending == .rename && interaction.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            if pending == .reset { Text("This clears the apps, accounts and settings on \(entry.name). It is shut down first.") }
+            else if pending == .delete { Text("This removes \(entry.name) and its data from this Mac. This cannot be undone.") }
+        }
+    }
+    @ViewBuilder private func looked(_ content: Content) -> some View {
+        switch look {
+        case .row: row(content)
+        case .rightClick: content.contextMenu { menu }
+        case .button:
+            Button { opened.toggle() } label: { content }.buttonStyle(.plain)
+                .deckMenu(isPresented: $opened, alignment: .trailing) {
+                    ForEach(Array((sections ?? []).enumerated()), id: \.offset) { section in
+                        if section.offset > 0 { DeckMenuDivider() }
+                        ForEach(section.element, id: \.self) { action in
+                            DeckMenuRow(action.title(for: entry), symbol: action.symbol, role: action == .delete ? .destructive : .normal,
+                                        enabled: action.available(for: entry, working: busy)) { choose(action) }
+                        }
+                    }
+                }
+        }
+    }
+    private func row(_ content: Content) -> some View {
         content
         .onHover { hovered = $0 }
         .onAppear { if readsEnabled { NativeFIXESDeviceSessionUsage.shared.retain(usageOwner, sessions: model.sessions) } }
@@ -261,17 +299,6 @@ struct NativeFIXESDeviceContextMenu: ViewModifier {
             .opacity(shown ? 1 : 0).allowsHitTesting(shown)
             .accessibilityLabel("Actions for \(entry.name)")
             .padding(.trailing, 6)
-        }
-        .alert(alertTitle, isPresented: Binding(get: { pending != nil }, set: { if !$0 { interaction.cancel() } })) {
-            if pending == .rename { NativeSessionTextField("Device name", text: $interaction.name) }
-            NativeSessionButton("Cancel", role: .cancel) { interaction.cancel() }
-            NativeSessionButton(confirmTitle, role: pending?.destructive == true ? .destructive : nil) {
-                if let command = interaction.confirm() { execute(command.action, deviceID: command.deviceID, name: command.name) }
-            }
-            .disabled(pending == .rename && interaction.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        } message: {
-            if pending == .reset { Text("This clears the apps, accounts and settings on \(entry.name). It is shut down first.") }
-            else if pending == .delete { Text("This removes \(entry.name) and its data from this Mac. This cannot be undone.") }
         }
     }
     private var alertTitle: String {
@@ -342,6 +369,7 @@ struct NativeFIXESDeviceContextMenu: ViewModifier {
     }
     private func execute(_ action: FIXESDeviceContextAction, deviceID: String? = nil, name: String? = nil) {
         guard deviceID == nil || deviceID == entry.id else { model.problem = "That device changed. Choose it again."; return }
+        if action == .shutDown, let shutDown { shutDown(); return }
         switch action {
         case .start: start()
         case .newTab: NativeFIXESDeviceTabs.shared.open(entry)
@@ -413,9 +441,10 @@ struct NativeFIXESDeviceScreen: View {
     /// Set only in a window of its own: then the window is the phone and a strip (NativeDeviceFloatingWindow).
     @Environment(\.popoutReturn) private var popout
     var body: some View {
-        if let popout {
+        if popout != nil {
+            // Opened from no session's panel: nothing to move back to, so only the X.
             content(floating: true)
-                .background(NativeDeviceFloatingWindow(model: model, moveBack: popout.moveBack))
+                .background(NativeDeviceFloatingWindow(model: model))
         } else { content(floating: false) }
     }
     @ViewBuilder private func content(floating: Bool) -> some View {

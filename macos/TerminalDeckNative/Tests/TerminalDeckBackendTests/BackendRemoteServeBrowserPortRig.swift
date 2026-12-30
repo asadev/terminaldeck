@@ -54,6 +54,7 @@ final class BackendRemoteServeBrowserPortRig: BackendRemoteServeBrowserOperation
     }
     func recordedSteps(id: String, context: NativeRPCContext) async throws -> [BrowserRecordedStep] { try guardOperation("recorder"); did.append("steps \(id)"); return steps }
     func capture(id: String, context: NativeRPCContext) async throws -> BackendRemoteServeBrowserCapture { try guardOperation("capture"); did.append("capture \(id)"); return shot }
+    func picture(id: String, context: NativeRPCContext) async throws -> Data { try guardOperation("capture"); did.append("picture \(id)"); return shot.preview }
     func pick(id: String, x: Double, y: Double, up: Int, context: NativeRPCContext) async throws -> BackendRemoteServeBrowserPicked {
         try guardOperation("pick"); pickedAt.append(.init(id: id, x: x, y: y, up: up)); return picked
     }

@@ -11,7 +11,7 @@ import Foundation
 /// - The emulators' running folder (`~/Library/Caches/TemporaryItems/avd/running`, or its parent while it does not
 ///   exist yet): an emulator starting or ending.
 /// A cable phone has no event; the list's own `listFresh` covers it.
-final class BackendAppDeviceListWatch: @unchecked Sendable {
+public final class BackendAppDeviceListWatch: @unchecked Sendable {
     struct Roots: Sendable, Equatable {
         var simulators: String
         var avds: String
@@ -22,6 +22,15 @@ final class BackendAppDeviceListWatch: @unchecked Sendable {
             avds = base.appendingPathComponent(".android/avd").path
             running = base.appendingPathComponent("Library/Caches/TemporaryItems/avd/running").path
         }
+    }
+
+    /// Whether this Mac has a simulator or an emulator at all, from the folders alone (no command): the Screens page's
+    /// place in the side panel. A cable phone does not count.
+    public static func macHasDevices(home: String = NSHomeDirectory()) -> Bool {
+        let roots = Roots(home: home), files = FileManager.default
+        let simulators = (try? files.contentsOfDirectory(atPath: roots.simulators)) ?? []
+        if simulators.contains(where: { files.fileExists(atPath: roots.simulators + "/" + $0 + "/device.plist") }) { return true }
+        return ((try? files.contentsOfDirectory(atPath: roots.avds)) ?? []).contains { $0.hasSuffix(".ini") }
     }
 
     /// Whether a file event at `path` (a folder whose entries changed) is a device change.

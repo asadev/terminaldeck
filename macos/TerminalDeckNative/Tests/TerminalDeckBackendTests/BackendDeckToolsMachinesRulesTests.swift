@@ -14,10 +14,10 @@ final class BackendDeckToolsMachinesRulesTests: XCTestCase {
     private func node(_ name: String, id: String = "", x: Double = 0.1, y: Double = 0.2) -> DeviceNode {
         DeviceNode(ref: id, role: "AXButton", label: name, identifier: id, frame: .init(x: x, y: y, width: 0.2, height: 0.1))
     }
-    func testCatalogueContainsExact25IDsAndWireNames() throws {
+    func testCatalogueContainsExact28IDsAndWireNames() throws {
         let rows = try BackendDeckToolsMachinesCatalogue.rows()
-        XCTAssertEqual(rows.count, 25)
-        XCTAssertEqual(Set(rows.compactMap { $0["id"].string }).count, 25)
+        XCTAssertEqual(rows.count, 28) // 26 Dec: + devices.steps, devices.log, devices.set
+        XCTAssertEqual(Set(rows.compactMap { $0["id"].string }).count, 28)
         for row in rows { XCTAssertEqual(row["wire"].string, row["id"].string?.replacingOccurrences(of: ".", with: "_")); XCTAssertEqual(row["inputSchema"]["additionalProperties"], .bool(false)) }
         XCTAssertEqual(rows.first { $0["id"].string == "servers.shell" }?["tier"], .string("alter"))
         XCTAssertFalse(rows.contains { ["browser.lift", "browser.inject"].contains($0["id"].string ?? "") })

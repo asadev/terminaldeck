@@ -64,6 +64,9 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
             environment["CLAUDE_CODE_TMPDIR"] = home.appendingPathComponent("tmp").path
             for (name, folder) in accountFolders { environment[name] = folder }
             var removals = context.removeEnvironment.union(BackendSessionEnvironment.vaultVariables)
+            // Every fenced start (a phone's chat, a restore, a tool call, not only its terminal) loses this Mac's SSH
+            // agent, GitHub tokens and SSH commands; only the stand-in git setup this launch itself brought stays.
+            removals.formUnion(BackendRemoteServeGitGuest.ownerLoginVariables.filter { context.environmentOverrides[$0] == nil })
             // A named account runs in the device's own folder for it (above); a system account uses this device's own HOME.
             for name in Self.accountFolderVariables where accountFolders[name] == nil {
                 removals.insert(name)
@@ -130,12 +133,15 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
         switch variable {
         case "CLAUDE_CONFIG_DIR":
             try replaceFile(in: folderFD, "settings.json", seedJSON(owner.appendingPathComponent("settings.json"), keep: claudeSeedKeys))
+            Darwin.close(try ownDirectory(in: folderFD, "projects"))
         case "CODEX_HOME":
             try replaceFile(in: folderFD, "config.toml", seedCodexTOML(owner.appendingPathComponent("config.toml")))
+            Darwin.close(try ownDirectory(in: folderFD, "sessions"))
         case "GEMINI_CLI_HOME":
             let geminiFD = try ownDirectory(in: folderFD, ".gemini")
             defer { Darwin.close(geminiFD) }
             try replaceFile(in: geminiFD, "settings.json", seedJSON(owner.appendingPathComponent(".gemini/settings.json"), keep: geminiSeedKeys))
+            Darwin.close(try ownDirectory(in: geminiFD, "tmp"))
         default: break
         }
         return path
@@ -176,20 +182,20 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
 
     /// A directory this app owns inside the device home. A link or a plain file the device planted in its place is
     /// removed (never followed), then the directory is made again.
-    private static func ownDirectory(in parent: Int32, _ name: String) throws -> Int32 {
+    static func ownDirectory(in parent: Int32, _ name: String) throws -> Int32 {
         for _ in 0..<2 {
             if mkdirat(parent, name, 0o700) != 0, errno != EEXIST { break }
             let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             if fd >= 0 { return fd }
             guard errno == ELOOP || errno == ENOTDIR, unlinkat(parent, name, 0) == 0 else { break }
         }
-        throw BackendSessionFailure.invalidInput("A device's own account folder could not be prepared.")
+        throw BackendSessionFailure.invalidInput("A device's own folder could not be prepared.")
     }
 
     /// Writes a new file beside `name` and renames it over: a planted link at `name` is replaced, not followed.
-    private static func replaceFile(in directory: Int32, _ name: String, _ data: Data) throws {
+    static func replaceFile(in directory: Int32, _ name: String, _ data: Data, mode: mode_t = 0o600) throws {
         let temporary = ".td-seed-" + UUID().uuidString
-        let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
         guard fd >= 0 else { throw BackendSessionFailure.invalidInput("A device's own account settings could not be written.") }
         var written = true
         data.withUnsafeBytes { raw in
@@ -250,7 +256,9 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
             // whole parent: ~/.docker and ~/.cargo keep logins next to bin.
             if URL(fileURLWithPath: directory).lastPathComponent == "bin" {
                 let prefix = URL(fileURLWithPath: directory).deletingLastPathComponent()
-                if prefix.path != "/", prefix.path != owner {
+                if prefix.path == real(owner + "/.local") {
+                    candidates += homeToolFolders(bin: directory, prefix: prefix.path, path: path)
+                } else if prefix.path != "/", prefix.path != owner {
                     candidates += ["lib", "share"].map { prefix.appendingPathComponent($0).path }.filter(isDirectory).map(real)
                 }
             }
@@ -264,6 +272,24 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
         })).sorted()
         return Plan(folder: folder, home: home, writable: writable, readable: readable,
             readableFiles: readableFiles, readOnlyProjects: projects, toolRoots: toolRoots)
+    }
+
+    /// `~/.local` is no tool's own folder: its `share` and `lib` also hold shell histories and other tools' logins, so
+    /// they are never opened whole. Opened are only the folders in them that the commands in `~/.local/bin` lead to
+    /// (`share/claude`, `share/uv`), the ones that hold a folder of the PATH (`share/mise`), and what the app's own
+    /// Gemini launcher, a script and not a link, starts (BackendAIToolInstall).
+    private static func homeToolFolders(bin: String, prefix: String, path: String) -> [String] {
+        var found = [prefix + "/lib/node_modules", prefix + "/share/terminaldeck/gemini-node"]
+        let commands = ((try? FileManager.default.contentsOfDirectory(atPath: bin)) ?? []).map { real(bin + "/" + $0) }
+        let folders = path.components(separatedBy: ":").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.hasPrefix("/") }.map(real)
+        for base in ["lib", "share"].map({ real(prefix + "/" + $0) + "/" }) {
+            for target in commands + folders where target.hasPrefix(base) {
+                guard let name = target.dropFirst(base.count).split(separator: "/").first else { continue }
+                found.append(base + String(name))
+            }
+        }
+        return found.filter(isDirectory).map(real)
     }
 
     public static func profile(_ plan: Plan) -> String {
@@ -292,19 +318,29 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
     }
 
     private func prepareDeviceHome(_ key: String) throws -> URL {
-        let root = storageRoot.resolvingSymlinksInPath().appendingPathComponent("device-home", isDirectory: true)
-        let home = root.appendingPathComponent(key, isDirectory: true)
-        guard home.resolvingSymlinksInPath().path.hasPrefix(root.path + "/") else {
+        guard !key.isEmpty, key != ".", key != "..", !key.contains("/") else {
             throw BackendSessionFailure.invalidInput("A device home must remain in the app's own device-home directory.")
         }
-        for directory in [home, home.appendingPathComponent("tmp"), home.appendingPathComponent(".claude/projects")] {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let root = storageRoot.resolvingSymlinksInPath().appendingPathComponent("device-home", isDirectory: true)
+        let home = root.appendingPathComponent(key, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Everything below `root` is the device's to change, the home folder itself included. As for its account folders:
+        // each step works on an open handle and a link the device planted is removed, never followed, so `.claude/projects`
+        // can never be the owner's history or another device's home.
+        let rootFD = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else {
+            throw BackendSessionFailure.invalidInput("A device home must remain in the app's own device-home directory.")
         }
-        let hush = home.appendingPathComponent(".hushlogin")
-        if !FileManager.default.fileExists(atPath: hush.path) {
-            guard FileManager.default.createFile(atPath: hush.path, contents: Data(), attributes: [.posixPermissions: 0o600]) else {
-                throw BackendSessionFailure.invalidInput("The device home could not be prepared.")
-            }
+        defer { Darwin.close(rootFD) }
+        let homeFD = try Self.ownDirectory(in: rootFD, key)
+        defer { Darwin.close(homeFD) }
+        Darwin.close(try Self.ownDirectory(in: homeFD, "tmp"))
+        let claudeFD = try Self.ownDirectory(in: homeFD, ".claude")
+        defer { Darwin.close(claudeFD) }
+        Darwin.close(try Self.ownDirectory(in: claudeFD, "projects"))
+        var hush = stat()
+        if fstatat(homeFD, ".hushlogin", &hush, AT_SYMLINK_NOFOLLOW) != 0 || (hush.st_mode & S_IFMT) == S_IFLNK {
+            try Self.replaceFile(in: homeFD, ".hushlogin", Data())
         }
         return home.resolvingSymlinksInPath()
     }
@@ -385,7 +421,20 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
             let selector = index == 0 || index == 2 ? "subpath" : "literal"
             lines.append("(deny \(operations) (\(selector) \(seatbeltString(path))))")
         }
+        // A rule names a path, so moving a folder above it, or giving the file a second name, would lead around it: none
+        // of those folders may be renamed or removed, and nothing protected may be hard linked.
+        let fenced = paths.enumerated().filter { fencedIndices.contains($0.offset) }.map(\.element)
+        let above = Set(fenced.flatMap { foldersAbove($0) }).sorted().map { "(literal " + seatbeltString($0) + ")" }
+        lines.append("(deny file-write-unlink " + above.joined(separator: " ") + ")")
+        lines.append("(deny file-link " + fenced.map { "(subpath " + seatbeltString($0) + ")" }.joined(separator: " ") + ")")
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Every folder above `path`, without the root.
+    private static func foldersAbove(_ path: String) -> [String] {
+        var folder = URL(fileURLWithPath: path).deletingLastPathComponent(), found: [String] = []
+        while folder.path != "/" { found.append(folder.path); folder.deleteLastPathComponent() }
+        return found
     }
 
     /// J-5: appended after EVERY grant/exception in the two existing Seatbelt profiles. It is a silent
@@ -401,6 +450,8 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
         // folders hold memory/boot/folder/artifacts keepers, the folder Bin and the migration safety copies.
         let cloud = pathRegex(kernelPath(root.appendingPathComponent("cloud").path))
         lines.append("(deny file-read* file-write* (regex #\"^\(cloud)/[^/]+/(archive|memory/versions|[^/]+/safety|[^/]+/sealed-bin)(/.*)?$\"))")
+        // The folders above those: a renamed one would no longer match the rule.
+        lines.append("(deny file-write-unlink (regex #\"^\(cloud)(/[^/]+(/[^/]+)?)?$\"))")
         return lines.joined(separator: "\n") + "\n"
     }
 
@@ -486,7 +537,7 @@ public struct BackendMacConfinement: BackendConfinementLaunchResolver, Sendable 
         for path in paths.sorted(by: { $0.count < $1.count }) where !kept.contains(where: { within(path, $0) }) { kept.append(path) }
         return kept
     }
-    private static func validDeviceKey(_ key: String) -> Bool {
+    static func validDeviceKey(_ key: String) -> Bool {
         !key.isEmpty && key != "." && key != ".." && !key.contains("/") && !key.contains("\\") &&
         key.utf8.count <= 256 && key.rangeOfCharacter(from: .controlCharacters) == nil
     }

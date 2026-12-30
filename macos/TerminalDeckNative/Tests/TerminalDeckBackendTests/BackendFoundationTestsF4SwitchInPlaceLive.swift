@@ -156,6 +156,8 @@ final class BackendFoundationTestsF4SwitchInPlaceLive: XCTestCase, @unchecked Se
             XCTAssertNil(plan.refusal); XCTAssertEqual(plan.mode, .inPlace); XCTAssertEqual(plan.conversation, "same")
             let switched = try await c.switches.perform(sessionID: meta.id, accountID: work.id)
             XCTAssertEqual(switched.session.id, meta.id)
+            // Chosen while the switch waits for the agent's next lookup: it must outlive the confirmation.
+            try await c.r.state.ledgerUpdate(meta.id, patch: .object([.init("model", .string("chosen-later")), .init("title", .string("New name"))]))
 
             let after = try await c.ask(meta.id)
             XCTAssertEqual(after.token, "sk-ant-oat01-WORK")
@@ -167,6 +169,7 @@ final class BackendFoundationTestsF4SwitchInPlaceLive: XCTestCase, @unchecked Se
             XCTAssertEqual(c.manager.list().filter { $0.exitCode == nil }.map(\.id), [meta.id])
             let ledger = try await c.r.state.ledgerGet(meta.id)
             XCTAssertEqual(ledger["profileId"].string, work.id); XCTAssertEqual(ledger["homeProfileId"].string, home.id)
+            XCTAssertEqual(ledger["model"].string, "chosen-later"); XCTAssertEqual(ledger["title"].string, "New name")
 
             let back = try await c.switches.perform(sessionID: meta.id, accountID: home.id)
             XCTAssertEqual(back.session.id, meta.id)

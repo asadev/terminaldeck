@@ -21,7 +21,7 @@ public enum BackendAGSMCP {
         let test = try NativeRPCValue.parseJSON(Data(#"{"type":"object","properties":{"hook":{"type":"string"},"revision":{"type":"integer","minimum":0}},"required":["hook","revision"],"additionalProperties":false}"#.utf8))
         let specs: [(String, String, BackendMCPTier, NativeRPCValue, String)] = [
             (toolIDs[0], "agents_settings_read", .read, read, "Read agent settings, CLI hooks or app defaults. Environment values and webhook addresses are masked. Reads run freely within your existing TAG scope. For a profile, effective shows inherited public controls for planning; the editable settings and revision stay unchanged."),
-            (toolIDs[1], "agents_settings_change", .alter, change, "Change agent settings or hooks. Runs at once when the calling AI's permission mode allows it; the action is logged. Read the current revision first. Keys can only narrow an existing profile; they cannot change app defaults, hooks or environment. No global CLI settings are edited."),
+            (toolIDs[1], "agents_settings_change", .alter, change, "Change agent settings or hooks. Runs at once when the calling AI's permission mode allows it; the action is logged. Read the current revision first. A key that can do everything Hoot can changes them as Hoot does; any other key can only narrow an existing profile and cannot change app defaults, hooks or environment. No global CLI settings are edited."),
             (toolIDs[2], "agents_hook_test", .act, test, "Run one saved Terminal Deck hook, even when disabled; it runs when the calling AI's permission mode allows it. Commands and webhooks really run; no output or secrets are returned. The revision pins the configuration you read.")
         ]
         return try specs.map { id, wire, tier, schema, description in
@@ -35,7 +35,9 @@ public enum BackendAGSMCP {
                     guard let fields = args.fields, fields.allSatisfy({ allowed.contains($0.key) }) else { throw BackendAGSValidation.bad("Use only the documented settings fields.") }
                     try await scope.require(context, profile, tier != .read)
                     let caller = try await access.caller(context)
-                    if profile == nil, caller.kind == .key { throw refusal() }
+                    // A key that stands in for Hoot changes these as Hoot does; every other key only narrows a profile.
+                    let ordinaryKey = caller.kind == .key && !caller.standsInForHoot
+                    if profile == nil, ordinaryKey { throw refusal() }
                     if id == toolIDs[0] {
                         if let profile {
                             let base = try await scope.baseProfile(profile)
@@ -58,7 +60,7 @@ public enum BackendAGSMCP {
                             next.environment = try BackendAGSCodec.preserveMaskedEnvironment(next.environment, previous: current.environment)
                             next.hooks = try BackendAGSCodec.restoreMaskedHooks(next.hooks, previous: current)
                             try BackendAGSValidation.check(next)
-                            if caller.kind == .key { try BackendAGSPolicy.requireNarrowing(next, owner: current) }
+                            if ordinaryKey { try BackendAGSPolicy.requireNarrowing(next, owner: current) }
                             settings = next
                         } else {
                             guard args["settings"].isNullish else { throw BackendAGSValidation.bad("Use defaults or a hook for app settings.") }
@@ -87,7 +89,7 @@ public enum BackendAGSMCP {
                             try BackendAGSValidation.check(next); defaults = next
                         }
                     } else {
-                        guard caller.kind != .key, let hookID = args["hook"].string,
+                        guard !ordinaryKey, let hookID = args["hook"].string,
                               let saved = try await store.defaults().hooks.first(where: { $0.id == hookID }) else { throw BackendAGSValidation.bad("Choose a saved app hook.") }
                         hook = saved
                     }
@@ -103,11 +105,11 @@ public enum BackendAGSMCP {
                     guard !context.cancellation.isCancelled else { throw CancellationError() }
                     try await scope.require(context, profile, true)
                     let currentCaller = try await access.caller(context)
-                    guard currentCaller.kind == caller.kind else { throw refusal() }
+                    guard currentCaller.kind == caller.kind, currentCaller.standsInForHoot == caller.standsInForHoot else { throw refusal() }
                     guard try await store.currentRevision() == revision else { throw changed() }
                     if let profile, let settings {
                         let base = try await scope.baseProfile(profile)
-                        if currentCaller.kind == .key { try BackendAGSPolicy.requireNarrowing(settings, owner: try await store.profile(profile) ?? base) }
+                        if ordinaryKey { try BackendAGSPolicy.requireNarrowing(settings, owner: try await store.profile(profile) ?? base) }
                         guard let save = scope.saveProfile else { throw NativeRPCError(code: "unavailable", message: "The combined task profile save is not installed.") }
                         try await save(context, profile, settings, revision)
                     } else if let defaults { try await store.saveDefaults(defaults, expectedRevision: revision) }

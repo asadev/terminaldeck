@@ -128,11 +128,13 @@ final class AGTTeamChatHistory {
         pending = false
         do {
             let raw = try await invoke("session:team:list")
-            rows = try NativeRPCValue.fromFoundation(raw).elements ?? []
+            let read = try NativeRPCValue.fromFoundation(raw).elements ?? []
+            if read != rows { rows = read }
             let ownerValues = try NativeRPCValue.fromFoundation(await invoke("session:agent-owners"))
-            explicitOwners = Dictionary((ownerValues.fields ?? []).compactMap { field in field.value.string.map { (field.key, $0) } }, uniquingKeysWith: { first, _ in first })
+            let owners = Dictionary((ownerValues.fields ?? []).compactMap { field in field.value.string.map { (field.key, $0) } }, uniquingKeysWith: { first, _ in first })
+            if owners != explicitOwners { explicitOwners = owners }
             ownersLoaded = true
-            problem = nil
+            if problem != nil { problem = nil }
             reconcileSelection()
         } catch { problem = error.localizedDescription }
         } while pending

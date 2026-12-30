@@ -4,7 +4,7 @@ import TerminalDeckNativeCore
 
 /// Fixture-only. Never resolves the installed data folder, provider homes, Keychain, session host or a URL.
 struct CloudBrainMemoryFixture: Sendable {
-    static var approvedRoot: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112", isDirectory: true).resolvingSymlinksInPath() }
+    static var approvedRoot: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112", isDirectory: true).resolvingSymlinksInPath() }
     let base: URL
     let root: URL
     let store: DeckMemoryStore

@@ -15,10 +15,11 @@ public final class BackendHOSTAppRelayClient: @unchecked Sendable {
     private var controlHandler: ControlHandler?
     private var work: [UUID: Work] = [:]
     private var stopped = false
+    private var lost: (@Sendable () -> Void)?
 
     public init(paths: BackendHOSTPaths, host: BackendHOSTProtocol.Hello, handler: @escaping Handler) throws {
         self.host = host; self.handler = handler
-        let base = BackendHOSTConnection(fd: try BackendHOSTSocket.connect(paths.directory.appendingPathComponent("app-relay.sock").path))
+        let base = BackendHOSTConnection(fd: try BackendHOSTSocket.connect(paths.relaySocket))
         do {
             guard try BackendHOSTAppRelayPeer.pid(base.fd) == host.hostPID else { throw BackendHOSTFailure.authentication }
             var attach = BackendHOSTAppRelayProtocol.Frame(.attach, instance: host.instance)
@@ -45,6 +46,15 @@ public final class BackendHOSTAppRelayClient: @unchecked Sendable {
         let retiring = lock.withLock { () -> [Work] in controlHandler = handler; return handler == nil ? work.values.filter(\.control) : [] }
         for call in retiring { call.scope.cancel(); call.task?.cancel() }
     }
+    /// Told once when the connection ends by itself, never after `detach()`, so the app can attach a new relay.
+    public func onLost(_ handler: @escaping @Sendable () -> Void) {
+        let gone = lock.withLock { () -> Bool in if stopped { return true }; lost = handler; return false }
+        if gone { handler() }
+    }
+    private func lose() {
+        let told = lock.withLock { () -> (@Sendable () -> Void)? in defer { lost = nil }; return stopped ? nil : lost }
+        detach(); told?()
+    }
     private func readLoop() {
         do {
             while !lock.withLock({ stopped }) {
@@ -55,17 +65,17 @@ public final class BackendHOSTAppRelayClient: @unchecked Sendable {
                 switch frame.operation {
                 case .call:
                     guard let payload = frame.call else { throw BackendHOSTFailure.invalid("Missing original MCP call.") }
-                    try receive(id: id, payload: payload)
+                    receive(id: id, payload: payload)
                 case .control:
                     guard let payload = frame.control else { throw BackendHOSTFailure.invalid("Missing private host control.") }
-                    try receiveControl(id: id, payload: payload)
+                    receiveControl(id: id, payload: payload)
                 case .cancel:
                     let old = lock.withLock { work[id] }
                     old?.scope.cancel(); old?.task?.cancel()
                 default: throw BackendHOSTFailure.invalid("Invalid app relay request.")
                 }
             }
-        } catch { detach() }
+        } catch { lose() }
     }
     private enum Admission { case accepted, duplicate, full, stopped }
     /// 18 Oct (#109): the host forgets a cancelled call at once, this side only once its
@@ -81,11 +91,15 @@ public final class BackendHOSTAppRelayClient: @unchecked Sendable {
     }
     private func reply(_ id: UUID, _ answer: BackendMCPToolReply) {
         var frame = BackendHOSTAppRelayProtocol.Frame(.reply, instance: host.instance, attachment: target.attachment, id: id)
-        do { frame.reply = try .init(answer); target.send(frame) { [weak self] in self?.detach() } }
-        catch { detach() }
+        // An answer the host cannot take fails its one call; the relay stays for every other session.
+        do { frame.reply = try .init(answer) }
+        catch { frame.reply = try? BackendHOSTAppRelayProtocol.Reply(.failure(BackendHOSTAppRelayProtocol.tooLargeAnswer)) }
+        target.send(frame) { [weak self] in self?.lose() }
     }
-    private func receiveControl(id: UUID, payload: BackendHOSTAppRelayProtocol.Control) throws {
-        let scope = BackendMCPCancellation(), call = try payload.decode(id: id, cancellation: scope)
+    private func receiveControl(id: UUID, payload: BackendHOSTAppRelayProtocol.Control) {
+        let scope = BackendMCPCancellation(), call: BackendHOSTAppRelayControl
+        do { call = try payload.decode(id: id, cancellation: scope) }
+        catch { reply(id, .failure(BackendHOSTAppRelayProtocol.unreadable)); return }
         switch admit(id, Work(scope: scope, task: nil, control: true)) {
         case .accepted: break
         case .full: reply(id, .failure(BackendHOSTAppRelayProtocol.busy)); return
@@ -119,9 +133,12 @@ public final class BackendHOSTAppRelayClient: @unchecked Sendable {
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return said.isEmpty ? nil : String(said.prefix(1_000))
     }
-    private func receive(id: UUID, payload: BackendHOSTAppRelayProtocol.Call) throws {
+    private func receive(id: UUID, payload: BackendHOSTAppRelayProtocol.Call) {
         let scope = BackendMCPCancellation()
-        let call = try payload.decode(id: id, cancellation: scope)
+        // A call this app cannot read (too large, or a scope it does not know) is refused alone, and never run.
+        let call: BackendHOSTAppRelayCall
+        do { call = try payload.decode(id: id, cancellation: scope) }
+        catch { reply(id, .failure(BackendHOSTAppRelayProtocol.unreadable)); return }
         switch admit(id, Work(scope: scope, task: nil)) {
         case .accepted: break
         case .full: reply(id, .failure(BackendHOSTAppRelayProtocol.busy)); return
@@ -155,7 +172,7 @@ public final class BackendHOSTAppRelayClient: @unchecked Sendable {
     }
     public func detach() {
         let tasks = lock.withLock { () -> [Work] in
-            guard !stopped else { return [] }; stopped = true; handler = nil; controlHandler = nil
+            guard !stopped else { return [] }; stopped = true; handler = nil; controlHandler = nil; lost = nil
             let tasks = Array(work.values); work.removeAll(); return tasks
         }
         target.shutdown()

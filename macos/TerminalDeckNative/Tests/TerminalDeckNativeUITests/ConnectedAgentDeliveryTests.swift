@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import XCTest
 import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
@@ -114,7 +115,9 @@ import TerminalDeckNativeCore
     }
 
     func key(_ name: String) async throws -> BackendDeckCoreSecurityCaller {
-      let made = try await keys.create(.object([.init("name", .string(name)), .init("level", .string("full"))]))
+      // Since 16 Dec only the key of the person's connected agent writes in Hoot's chat; another full key is refused there.
+      let made = try await keys.create(.object([.init("name", .string(name)), .init("level", .string("full")),
+        .init("askFirst", .bool(false))]), agentDoor: true)
       let found = await keys.match(made["key"].string)
       let matched = try XCTUnwrap(found)
       return await keys.caller(id: try XCTUnwrap(matched["id"].string), nameAtArrival: "not the authenticated name")
@@ -192,6 +195,57 @@ import TerminalDeckNativeCore
     }
     XCTAssertEqual(sent["attachments"].elements?.count, attachment ? 1 : 0, file: file, line: line)
     XCTAssertNoThrow(try BackendHOOTSIMChatContext(wire: sent["context"]), file: file, line: line)
+  }
+
+  func testAISettingsArriveOnTheFirstTryWithInstructionFilesOffThroughTheProductionFactory() async throws {
+    let priorRegistry = BackendPROJRegistry.installed
+    defer { BackendPROJRegistry.installed = priorRegistry }
+    let projectID = "aaaaaaaa-0000-4000-8000-000000000001"
+    func side(incoming: CloudSecretRecord?) async throws -> CloudSecretRecord {
+      let rig = try await Rig()
+      do {
+        try await rig.start()
+        let project = rig.directory.appendingPathComponent("home/project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let registry = BackendPROJRegistry(fileURL: rig.directory.appendingPathComponent("projects.json"))
+        _ = try await registry.save(.init(id: projectID, name: "Fixture project", folders: [project.path]))
+        BackendPROJRegistry.installed = registry
+        try CloudSyncChoices(off: [.instructionFiles]).save(NativeCloudSyncChoices.file(dataRoot: rig.root.dataRoot))
+        XCTAssertFalse(NativeCloudBrainRegistration.rowsHere(rig.root.dataRoot).contains(CloudBootFilesFormat.inventoryRow))
+        XCTAssertTrue(NativeCloudSyncChoices.isOn(.secrets, dataRoot: rig.root.dataRoot))
+        let settings = project.appendingPathComponent(".claude/settings.json")
+        if incoming == nil {
+          try FileManager.default.createDirectory(at: settings.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try Data(#"{"model":"fixture-model","apiKey":"fixture-only"}"#.utf8).write(to: settings)
+        }
+        let factory = NativeCloudAISettings.factory(production: rig.production, requireWriter: {})
+        let sync = try CloudSyncStore(root: rig.directory.appendingPathComponent("sync"),
+          subject: .init(issuer: "https://fixture.example.test", sub: "fixture"))
+        let owner = factory(String(repeating: "c", count: 64), UUID().uuidString.lowercased(), sync)
+        let keyed = try XCTUnwrap(owner as? any CloudSecretsKeyedStore)
+        await keyed.use(keys: .init(epoch: 1, sharedKey: SymmetricKey(data: Data(repeating: 1, count: 32)),
+          local: SymmetricKey(data: Data(repeating: 2, count: 32))))
+        let record: CloudSecretRecord
+        if let incoming {
+          record = incoming
+          try await owner.validate(incoming)
+          let outcome = try await owner.merge(incoming)
+          XCTAssertEqual(outcome, .applied)
+          let verified = try await owner.verify(incoming, outcome: outcome)
+          XCTAssertTrue(verified)
+          let restored = try NativeRPCValue.parseJSON(Data(contentsOf: settings))
+          XCTAssertEqual(restored["model"].string, "fixture-model")
+        } else {
+          let records = try await owner.capture()
+          record = try XCTUnwrap(records.first { $0.recordId.hasSuffix("settings.json") })
+        }
+        await keyed.use(keys: nil)
+        try await rig.close()
+        return record
+      } catch { try? await rig.close(); throw error }
+    }
+    let record = try await side(incoming: nil)
+    _ = try await side(incoming: record)
   }
 
   func testCaptureAttachmentHandlerDeliversAuthenticatedKeyAndUnmarkedPerson() async throws {

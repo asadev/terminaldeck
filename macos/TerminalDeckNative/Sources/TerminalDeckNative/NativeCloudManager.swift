@@ -114,7 +114,7 @@ extension NativeCloudContentsModel {
     var crumbs: [NativeCloudCrumb] {
         if showingBin { return [.init(id: 0, title: BackendCloudFilesWords.bin, place: place)] }
         if showingCode { return [.init(id: 0, title: BackendCodeBackupWords.title, place: place)] }
-        var made = [NativeCloudCrumb(id: 0, title: kind.title, place: .init(kind: kind, bin: false, code: false, path: []))]
+        var made = [NativeCloudCrumb(id: 0, title: kind.pageTitle, place: .init(kind: kind, bin: false, code: false, path: []))]
         for index in path.indices {
             made.append(.init(id: index + 1, title: path[index], place: .init(kind: kind, bin: false, code: false, path: Array(path[...index]))))
         }
@@ -236,6 +236,10 @@ extension NativeCloudContentsModel {
         let scopes = BackendCloudDeletePage.scopes(for: usable.isEmpty ? [kind] : usable.map(\.kind), gateOpen: deleteGateOpen)
         guard !scopes.isEmpty else { return nil }
         if usable.flatMap(\.deleteItems).contains(where: { deleteRefusedRoutes.contains(BackendCloudDeletePage.route($0)) }) { return nil }
+        // fix11 C08: no button for a kind whose owner this Mac does not have (it could only say it failed).
+        if let routes = deleteOwnerRoutes, usable.flatMap(\.deleteItems).contains(where: { !routes.contains(BackendCloudDeletePage.route($0)) }) { return nil }
+        // fix11 C09: "Other" holds only kinds the app has no delete button for: no greyed buttons that can never act.
+        if usable.isEmpty, kind == .other { return nil }
         return (scopes, !usable.isEmpty && !usable.contains { pendingWhat(for: $0) != nil })
     }
     /// One press, one removal: every usable selected row (folders included) as one group, with the 10-second Undo.
@@ -246,7 +250,8 @@ extension NativeCloudContentsModel {
     }
     /// The rows with a mark, by mark ("Bring back" for Not on this Mac, "Put in Cloud again" for Only on this Mac).
     func marked(_ rows: [BackendCloudContents.Item], _ mark: CloudLocalMark) -> [BackendCloudContents.Item] {
-        rows.filter { $0.localMark == mark }
+        // The last known page names no record to bring back: the action comes with the real read.
+        showingLast ? [] : rows.filter { $0.localMark == mark }
     }
     /// A saved password's value, only on his own press of Show, only for the open item.
     func reveal(_ item: BackendCloudContents.Item) {
@@ -339,7 +344,7 @@ struct NativeCloudPlaces: View {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Self.order + (BackendCloudManagerTree.count(contents, kind: .other) > 0 ? [BackendCloudContents.Kind.other] : [])) { kind in
                         // The number is the rows the place lists, from the same listing (never a separate count).
-                        place(kind.title, symbol: kind.symbol, count: BackendCloudManagerTree.count(contents, kind: kind),
+                        place(kind.pageTitle, symbol: kind.symbol, count: BackendCloudManagerTree.count(contents, kind: kind),
                               chosen: !model.showingBin && !model.showingCode && model.kind == kind) { model.chooseShelf(kind: kind) }
                     }
                     // Mac tidy (Owner, 15 Nov): code backup, where he looks for backups. Its number counts projects.
@@ -883,7 +888,7 @@ struct NativeCloudStatusBar: View {
                 Text(picked > 0 ? "\(picked) of \(BackendCloudManagerWords.items(shown)) selected" : BackendCloudManagerWords.items(shown))
                     .foregroundStyle(DeckTokens.textSecondary)
             }
-            if let line = model.deleteReadProblem ?? model.actionLine {
+            if let line = model.deleteReadProblem ?? model.actionLine ?? (model.showingLast ? "Updating…" : nil) {
                 Text(line).foregroundStyle(DeckTokens.textSecondary).lineLimit(1)
             }
             Spacer(minLength: DeckTokens.Spacing.s8)
@@ -970,7 +975,7 @@ struct NativeCloudContentsDetail: View {
             // CLOUD-FILES-6: with an earlier version chosen, the header is THAT version's: its own title, Mac and time.
             let chosen = model.chosenVersion
             Text(chosen?.title ?? item.name).font(DeckTokens.Typography.section).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            Text(([item.kind.title] + item.folder).joined(separator: " › "))
+            Text(([item.kind.pageTitle] + item.folder).joined(separator: " › "))
                 .font(DeckTokens.Typography.callout).foregroundStyle(DeckTokens.textSecondary).fixedSize(horizontal: false, vertical: true)
             if let file = item.fileName, file != item.name {
                 Text(file).font(DeckTokens.Typography.caption).foregroundStyle(DeckTokens.textTertiary).textSelection(.enabled)
@@ -1097,7 +1102,8 @@ struct NativeCloudBinRows: View {
     }
     var body: some View {
         if groups.isEmpty {
-            Text(model.binGroups.isEmpty ? BackendCloudFilesWords.binEmpty : BackendCloudManagerWords.nothingMatches)
+            // fix11 D02: a Bin that could not be read is never called empty.
+            Text(model.binGroups.isEmpty ? (model.deleteReadProblem ?? BackendCloudFilesWords.binEmpty) : BackendCloudManagerWords.nothingMatches)
                 .foregroundStyle(DeckTokens.textSecondary).frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {

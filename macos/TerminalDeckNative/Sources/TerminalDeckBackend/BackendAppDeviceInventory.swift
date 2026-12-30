@@ -320,6 +320,21 @@ public struct BackendAppDevicePlatform: Sendable {
         for found in await adbEmulators() where found.avd == avd { return found.serial }
         return nil
     }
+    /// Waits, in one adb command, until a starting emulator answers adb (the moment the list calls it running). False
+    /// when it is not known which one it is, or it did not start within four minutes.
+    func emulatorAnswers(_ id: String) async -> Bool {
+        guard let adb = tool("platform-tools/adb") else { return false }
+        let serial: String?
+        if id.hasPrefix("android:emulator-") { serial = String(id.dropFirst("android:".count)) }
+        else {
+            let folder = URL(fileURLWithPath: BackendAppDeviceListWatch.Roots(home: home).running)
+            let files = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".ini") }
+            serial = BackendAppDeviceRunningEmulators.serial(avd: String(id.dropFirst(4)),
+                records: files.compactMap { try? String(contentsOf: folder.appendingPathComponent($0), encoding: .utf8) })
+        }
+        guard let serial else { return false }
+        return await run(adb, ["-s", serial, "wait-for-device"], 240_000).ok
+    }
     public func sources(engine: BackendAppDeviceEngine) -> BackendAppDeviceInventorySources {
         .init(engineDevices: {
             // Terminal Deck's own listing: Android devices as adb sees them (iOS Simulators come from CoreSimulator's

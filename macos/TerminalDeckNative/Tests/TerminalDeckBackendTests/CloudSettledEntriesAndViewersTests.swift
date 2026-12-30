@@ -107,6 +107,25 @@ struct CloudSettledEntriesAndViewersTests {
         }
     }
 
+    // Two real Macs of one name, used by day and in the evening: where the service says they are two machines, neither
+    // is ever an earlier sign-in of the other. Two rows of one machine still are, and so is a row that says nothing.
+    @Test func twoMacsOfOneNameAreNotOneWhenTheServiceTellsThemApart() throws {
+        let w = try Self.world()
+        let now = Self.t1826, day = Self.stale[0]
+        func listed(_ dayGroup: String?, _ eveningGroup: String?, dayMacSeen: Int64) -> [CloudDevice] {
+            var evening = w.device(Self.book, added: now - 5 * Self.hour, seen: now), other = w.device(day, added: 10, seen: dayMacSeen)
+            evening.machineGroup = eveningGroup; other.machineGroup = dayGroup
+            return [evening, other]
+        }
+        // Quiet for three hours, and also not seen since the evening Mac joined (both parts of the rule).
+        for seen in [now - 3 * Self.hour, now - 9 * Self.hour] {
+            #expect(BackendCloudTrustRows.stale(devices: listed(day, Self.book, dayMacSeen: seen), thisDeviceId: Self.book, now: now).isEmpty)
+            #expect(BackendCloudTrustRows.stale(devices: listed(day, nil, dayMacSeen: seen), thisDeviceId: Self.book, now: now).isEmpty)
+            #expect(BackendCloudTrustRows.stale(devices: listed(day, day, dayMacSeen: seen), thisDeviceId: Self.book, now: now) == [day])
+            #expect(BackendCloudTrustRows.stale(devices: listed(nil, Self.book, dayMacSeen: seen), thisDeviceId: Self.book, now: now) == [day])
+        }
+    }
+
     // The entry the older build trusted again (no stop reason left) is settled again on the next launch by itself.
     @Test func theWronglyRestoredEntryIsSettledAgain() async throws {
         let w = try Self.world()

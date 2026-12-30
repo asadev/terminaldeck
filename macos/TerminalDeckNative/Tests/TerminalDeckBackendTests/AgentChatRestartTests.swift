@@ -182,6 +182,36 @@ struct AgentChatRestartTests {
         #expect(try !lost.requests().contains { $0["method"].string == "turn/start" })
     }
 
+    /// A start writes back only the job records it changed: a finished job's file stays as it is.
+    @Test func aStartLeavesTheRecordOfAFinishedJobUntouched() async throws {
+        let finished = try fixture(completed: true), cut = try fixture()
+        defer { Task { await finished.clean(); await cut.clean() } }
+        func file(_ f: Fixture) -> URL { f.root.appendingPathComponent("chats/" + f.record.session.id + "/job.json") }
+        let old = Date(timeIntervalSince1970: 1_000_000)
+        for f in [finished, cut] { try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: file(f).path) }
+        try await finished.chats.restoreJobHistory(); try await cut.chats.restoreJobHistory()
+        #expect(try FileManager.default.attributesOfItem(atPath: file(finished).path)[.modificationDate] as? Date == old)
+        #expect(await finished.chats.conversation(finished.record.session.id)?.result == "Already finished")
+        // The one the restart cut off is written, so its Resume is still offered after the next start.
+        let written = try JSONDecoder().decode(BackendTeamChatRecord.self, from: Data(contentsOf: file(cut)))
+        #expect(written.canResume)
+    }
+
+    /// A Resume refused before the new session has a job record leaves no copy of the history that no list shows.
+    @Test func aResumeThatFailsBeforeItsRecordLeavesNoCopyOfTheHistory() async throws {
+        let f = try fixture()
+        defer { Task { await f.clean() } }
+        try await f.chats.restoreJobHistory()
+        let input = try await f.chats.jobResumeInput(f.record.session.id)
+        // An unexpected folder-boundary launch is refused after the history was copied.
+        let refused = BackendSpawnSpec(provider: f.spawn.provider, command: "/usr/bin/sandbox-exec", args: ["--unexpected"], path: f.spawn.path, env: f.spawn.env)
+        await #expect(throws: (any Error).self) { try await f.chats.launch(input, spawn: refused) }
+        let folders = try FileManager.default.contentsOfDirectory(atPath: f.root.appendingPathComponent("chats").path)
+        #expect(folders == [f.record.session.id])
+        #expect(await f.chats.conversation(f.record.session.id)?.canResume == true)
+        #expect(try f.requests().isEmpty)
+    }
+
     @Test func starterEventsReportRestartAndCurrentPermissionWithAnswerHandleAndExcludeAnotherSeat() async throws {
         let f = try fixture()
         defer { Task { await f.clean() } }

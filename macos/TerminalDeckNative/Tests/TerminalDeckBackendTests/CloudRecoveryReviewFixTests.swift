@@ -4,7 +4,7 @@ import Testing
 @testable import TerminalDeckBackend
 
 /// Review "saved passwords switched on", part A (lane V): A-M1, A-M2, S-A1, S-A2, S-A3. Fixture bytes only; no
-/// Security calls; folders only under ~/Deck Dev/notes/cloud-test-20261112/v/, removed at the end.
+/// Security calls; folders only under ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/v/, removed at the end.
 private struct CloudRecoveryReviewFixCipher: BackendAccountVaultCipher {
     let password: Data
     func available() -> Bool { true }
@@ -71,7 +71,7 @@ private actor CloudRecoveryReviewFixPort: CloudSecretsPort {
 @Suite(.serialized)
 struct CloudRecoveryReviewFixTests {
     private static func folder() throws -> URL {
-        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/v")
+        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/v")
         let made = approved.appendingPathComponent("review-fix-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
         return made

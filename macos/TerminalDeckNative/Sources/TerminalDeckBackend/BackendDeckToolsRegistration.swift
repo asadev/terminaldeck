@@ -89,7 +89,7 @@ public enum BackendDeckToolsRegistration {
         guard libraryTools.isEmpty || chatIDs.isSubset(of: supplied) else {
             throw NativeRPCError.invalidArguments("Native Chat extensions require the shared Chat tools.")
         }
-        let chatTools: Set<String> = (supplied.isDisjoint(with: chatIDs) ? [] : chatIDs).union(supplied.contains("sessions.conversations") ? ["sessions.conversations"] : []).union(supplied.contains("developer.session_host_restart") ? ["developer.session_host_restart"] : [])
+        let chatTools: Set<String> = (supplied.isDisjoint(with: chatIDs) ? [] : chatIDs).union(supplied.contains("sessions.conversations") ? ["sessions.conversations"] : []).union(supplied.intersection([BackendCommandTools.id])).union(supplied.contains("developer.session_host_restart") ? ["developer.session_host_restart"] : [])
         // Native side-panel actions are an optional, complete family too.
         let sidebarIDs: Set<String> = ["sidebar.pages.list", "sidebar.page.open", "sidebar.page.pin", "sidebar.pages.reorder"]
         let sidebarTools: Set<String> = supplied.isDisjoint(with: sidebarIDs) ? [] : sidebarIDs

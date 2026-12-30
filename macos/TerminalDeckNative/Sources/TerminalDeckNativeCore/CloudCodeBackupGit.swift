@@ -15,6 +15,9 @@ public enum CloudCodeBackupGit {
     public let remotes: [String: String]
     public let packHash: String
     public let lfs: [String: String]
+    /// fix11 D15: the later history packs, `history-1.pack` on, oldest first (their hashes). Each holds only what the
+    /// packs before it do not; absent when `history.pack` holds the whole history (every copy before this version).
+    public let layers: [String]?
   }
 
   /// Linked worktrees keep their index/refs outside the working folder. Include
@@ -34,11 +37,17 @@ public enum CloudCodeBackupGit {
     return digest.finalize().map { String(format: "%02x", $0) }.joined()
   }
 
-  public static func capture(source: URL, package: URL, scratch: URL, allowedRoot: URL? = nil) async throws -> Facts {
+  /// `history`: this Mac's own folder for the packs of this repository's earlier copies (fix11 D15). With it, a copy
+  /// carries those packs unchanged and packs only what is new since them; without it, the whole history is packed.
+  public static func capture(source: URL, package: URL, scratch: URL, allowedRoot: URL? = nil, history: URL? = nil) async throws -> Facts {
     let parent = try CloudBackupDirectory(path: package.deletingLastPathComponent().path)
     let output = try parent.createDirectory(package.lastPathComponent)
     let sourceDirectory = try CloudBackupDirectory(path: source.path)
     guard try !parent.isWithin(sourceDirectory) else { throw CloudBackupError.unsafePath }
+    if let history {
+      try FileManager.default.createDirectory(at: history, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      guard try !CloudBackupDirectory(path: history.path).isWithin(sourceDirectory) else { throw CloudBackupError.unsafePath }
+    }
     let git = ArrivalGitRestoreNativeGit(scratch: scratch)
     func command(_ arguments: [String], absent: Set<Int32> = []) async throws -> Data {
       let result = try await git.run(at: source, gitDirectory: nil, arguments: arguments, input: Data())
@@ -91,8 +100,29 @@ public enum CloudCodeBackupGit {
     guard roots.allSatisfy({ oid($0, format: format) }) else { throw CloudBackupError.invalidManifest }
     let pack = package.appendingPathComponent("history.pack")
     let capture = ArrivalGitCaptureNativeGit(scratch: scratch)
-    try await capture.pack(at: source, roots: roots.sorted(), prerequisites: [], output: pack)
-    let packHash = try hash(pack)
+    let packHash: String, layers: [String]?
+    if let history {
+      // fix11 D15: the same packs, byte for byte, as the copies before (the Cloud already holds their parts), plus
+      // one of only what is new. Before, every copy packed the whole history anew and sent all of it again.
+      let kept = try await layered(capture, source: source, roots: roots, history: history, present: { ids in
+        guard !ids.isEmpty else { return [] }
+        let result = try await git.run(at: source, gitDirectory: nil, arguments: ["cat-file", "--batch-check"], input: Data(ids.map { $0 + "\n" }.joined().utf8))
+        guard result.status == 0 else { throw CloudBackupError.incomplete }
+        // "<id> <type> <size>" for an object it holds, "<id> missing" for one it does not.
+        return String(decoding: result.bytes, as: UTF8.self).split(separator: "\n").compactMap { row in
+          let fields = row.split(separator: " ")
+          return fields.count == 3 ? String(fields[0]) : nil
+        }
+      })
+      for (index, item) in kept.enumerated() {
+        try place(history.appendingPathComponent(item.file), at: index == 0 ? pack : package.appendingPathComponent("history-\(index).pack"))
+      }
+      packHash = kept[0].hash
+      layers = kept.count > 1 ? kept.dropFirst().map(\.hash) : nil
+    } else {
+      try await capture.pack(at: source, roots: roots.sorted(), prerequisites: [], output: pack)
+      packHash = try hash(pack); layers = nil
+    }
     // Reuse the V2 historical-pointer reader, including index-only blobs. A missing
     // payload is a real failure, never a pointer presented as the restored large file.
     let pointers = try await capture.lfsPointers(at: source, roots: roots.sorted())
@@ -126,9 +156,103 @@ public enum CloudCodeBackupGit {
       try await command(["reflog", "show", "--format=%H", "refs/stash"], absent: [1, 128]) == stashes,
       try await line(["rev-parse", "--verify", "HEAD"], absent: [128]) == rawHead else { throw CloudBackupError.changedDuringRead }
     let facts = Facts(format: format, head: rawHead.isEmpty ? nil : rawHead, branch: rawBranch.isEmpty ? nil : rawBranch,
-      refs: refs, index: index, stashes: stashes, remotes: remotes, packHash: packHash, lfs: lfs)
+      refs: refs, index: index, stashes: stashes, remotes: remotes, packHash: packHash, lfs: lfs, layers: layers)
     try output.writeNew("facts.json", bytes: CloudWire.canonical(facts))
     return facts
+  }
+
+  /// fix11 D15: the history packs this Mac put into the copies of one repository, oldest first, kept on this Mac
+  /// (never in the project folder) so the next copy carries them unchanged. `roots` is what all of them together hold
+  /// (with everything those reach); `baseRoots` what the first one alone holds.
+  struct Layers: Codable, Equatable {
+    struct Pack: Codable, Equatable {
+      let file: String
+      let hash: String
+      /// Device, file number, size and modify time: a pack that is not exactly the one written is never trusted.
+      let stamp: String
+      let bytes: Int64
+    }
+    var packs: [Pack] = []
+    var roots: [String] = []
+    var baseRoots: [String] = []
+  }
+  /// More later packs than this are folded into one, made from the first pack's roots. Later packs larger than the
+  /// first one together start over with one whole pack (one full send, only after the history has doubled).
+  static let maximumLayers = 24
+
+  static func layerStamp(_ url: URL) -> String? {
+    var info = stat()
+    guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+    return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec)"
+  }
+  /// The number of objects a pack says it holds (its header: "PACK", version, count).
+  static func objectCount(_ url: URL) throws -> UInt32 {
+    let handle = try FileHandle(forReadingFrom: url)
+    defer { try? handle.close() }
+    let head = try handle.read(upToCount: 12) ?? Data()
+    guard head.count == 12, head.prefix(4) == Data("PACK".utf8) else { throw CloudBackupError.readbackFailed }
+    return head.suffix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+  }
+
+  /// The packs of this copy, oldest first: the kept ones, and one of what is new since them when there is anything.
+  /// `present`: which of the given objects the repository still holds, in the same order.
+  static func layered(_ capture: ArrivalGitCaptureNativeGit, source: URL, roots: Set<String>, history: URL,
+                      present: ([String]) async throws -> [String]) async throws -> [Layers.Pack] {
+    let index = history.appendingPathComponent("layers.json")
+    var layers = (try? JSONDecoder().decode(Layers.self, from: Data(contentsOf: index))) ?? Layers()
+    // A kept pack that changed or went away starts over with one whole pack.
+    if !layers.packs.allSatisfy({ layerStamp(history.appendingPathComponent($0.file)) == $0.stamp }) { layers = Layers() }
+    let known = Set(layers.roots)
+    if !layers.packs.isEmpty, roots.isSubset(of: known) { return layers.packs }
+    func write(_ positive: [String], _ negative: [String]) async throws -> Layers.Pack? {
+      let name = UUID().uuidString.lowercased() + ".pack", file = history.appendingPathComponent(name)
+      do { try await capture.pack(at: source, roots: positive, prerequisites: negative, output: file) }
+      catch { try? FileManager.default.removeItem(at: file); throw error }
+      if !negative.isEmpty, try objectCount(file) == 0 { try? FileManager.default.removeItem(at: file); return nil }
+      guard let stamp = layerStamp(file) else { throw CloudBackupError.readbackFailed }
+      var info = stat()
+      guard lstat(file.path, &info) == 0 else { throw CloudBackupError.readbackFailed }
+      return .init(file: name, hash: try hash(file), stamp: stamp, bytes: Int64(info.st_size))
+    }
+    func whole() async throws -> Layers {
+      guard let base = try await write(roots.sorted(), []) else { throw CloudBackupError.readbackFailed }
+      return Layers(packs: [base], roots: roots.sorted(), baseRoots: roots.sorted())
+    }
+    var next: Layers
+    if layers.packs.isEmpty { next = try await whole() }
+    else {
+      do {
+        next = layers
+        if layers.packs.count > maximumLayers {
+          // Fold the later packs into one; the first stays byte for byte. Roots Git has cleaned away since are not needed.
+          let base = try await present(layers.baseRoots)
+          let later = try await present(known.union(roots).subtracting(layers.baseRoots).sorted())
+          let folded = try await write(later, base)
+          next.packs = [layers.packs[0]] + (folded.map { [$0] } ?? [])
+          next.roots = Set(layers.baseRoots).union(later).sorted()
+        } else {
+          // Only what the kept packs do not hold. An earlier root Git has cleaned away is not left out by name.
+          let negative = try await present(layers.roots)
+          if let added = try await write(roots.subtracting(known).sorted(), negative) { next.packs.append(added) }
+          next.roots = known.union(roots).sorted()
+        }
+        if next.packs.dropFirst().reduce(Int64(0), { $0 + $1.bytes }) > next.packs[0].bytes { next = try await whole() }
+      } catch is CancellationError { throw CancellationError() }
+      // Git could not leave out what an earlier root holds (part of it was cleaned away): start over with one whole pack.
+      catch { next = try await whole() }
+    }
+    try CloudWire.canonical(next).write(to: index, options: .atomic)
+    // Only the packs listed stay (a crash may leave one that never got listed).
+    let listed = Set(next.packs.map(\.file))
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: history.path)) ?? [] where name.hasSuffix(".pack") && !listed.contains(name) {
+      try? FileManager.default.removeItem(at: history.appendingPathComponent(name))
+    }
+    return next.packs
+  }
+  /// A kept pack into a copy: a clone on the same disk (no room taken, nothing written), else a plain copy.
+  static func place(_ kept: URL, at target: URL) throws {
+    if clonefile(kept.path, target.path, UInt32(CLONE_NOFOLLOW)) == 0 { return }
+    try FileManager.default.copyItem(at: kept, to: target)
   }
 
   public static func restore(package: URL, destination: URL, scratch: URL) async throws {
@@ -138,6 +262,11 @@ public enum CloudCodeBackupGit {
     let facts = try CloudWire.decode(Facts.self, from: CloudBackupDirectory.readChunk(fd, maximum: CloudWire.maximumPlainChunkBytes), maximumBytes: CloudWire.maximumPlainChunkBytes)
     guard ["sha1", "sha256"].contains(facts.format), facts.head.map({ oid($0, format: facts.format) }) ?? true,
       try hash(package.appendingPathComponent("history.pack")) == facts.packHash else { throw CloudBackupError.readbackFailed }
+    let later = facts.layers ?? []
+    guard later.count <= maximumLayers + 1, later.allSatisfy({ oid($0, format: "sha256") }) else { throw CloudBackupError.invalidManifest }
+    for (index, expected) in later.enumerated() {
+      guard try hash(package.appendingPathComponent("history-\(index + 1).pack")) == expected else { throw CloudBackupError.readbackFailed }
+    }
     let root = try CloudBackupDirectory(path: destination.path)
     guard try root.infoIfPresent(".git") == nil else { throw CloudBackupError.alreadyExists }
     let git = ArrivalGitRestoreNativeGit(scratch: scratch)
@@ -153,6 +282,8 @@ public enum CloudCodeBackupGit {
     _ = try await command(["init", "--template=" + template.path, "--object-format=" + facts.format])
     _ = try await command(["config", "--local", "core.hooksPath", "/dev/null"])
     try await git.importPack(at: destination, pack: package.appendingPathComponent("history.pack"))
+    // fix11 D15: the later packs in their order; each one's links are in the packs before it.
+    for index in later.indices { try await git.importPack(at: destination, pack: package.appendingPathComponent("history-\(index + 1).pack")) }
     var symbolic: [(String, String)] = []
     for row in String(decoding: facts.refs, as: UTF8.self).split(separator: "\n") {
       let fields = row.split(separator: " ", maxSplits: 2).map(String.init)
@@ -199,7 +330,26 @@ public enum CloudCodeBackupGit {
     defer { close(fd) }
     var before = stat()
     guard fstat(fd, &before) == 0 else { throw CloudBackupError.unavailable }
-    let output = openat(target.fd, targetName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, before.st_mode & 0o111 == 0 ? 0o600 : 0o700)
+    let mode: mode_t = before.st_mode & 0o111 == 0 ? 0o600 : 0o700
+    // fix11 D15: on the same disk a copy is a clone (no room taken, nothing written), so a large project folder
+    // costs no second copy of itself at each look; the same checks prove the source did not move meanwhile.
+    // A locked file (Finder "Locked", chflags uchg) is never cloned: the clone keeps the lock, so it could be neither
+    // set to its mode nor removed, and the whole project's copy stopped. It takes the plain copy below, as before.
+    let locked = before.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) != 0
+    if !locked, fclonefileat(fd, target.fd, targetName, 0) == 0 {
+      var after = stat()
+      guard fchmodat(target.fd, targetName, mode, 0) == 0, fstat(fd, &after) == 0,
+        CloudBackupDirectory.fingerprint(before) == CloudBackupDirectory.fingerprint(after),
+        try CloudBackupDirectory.fingerprint(source.info(name)) == CloudBackupDirectory.fingerprint(before) else {
+        unlinkat(target.fd, targetName, 0)
+        throw CloudBackupError.changedDuringRead
+      }
+      return
+    } else if !locked, errno != EEXIST {
+      // Another disk (or no clones there): nothing half made stays behind the plain copy below.
+      unlinkat(target.fd, targetName, 0)
+    }
+    let output = openat(target.fd, targetName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
     guard output >= 0 else { throw CloudBackupError.alreadyExists }
     defer { close(output) }
     while true {

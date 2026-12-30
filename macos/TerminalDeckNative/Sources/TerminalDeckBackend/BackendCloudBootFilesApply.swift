@@ -267,7 +267,13 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         defer { leave() }
         inArrival = true
         defer { inArrival = false }
+        // What came in may have to wait for a later look: no place counts as at rest until it was looked at again.
+        looked = looked.mapValues { .init(place: $0.place, at: $0.at, rest: false, left: $0.left) }
         let engine = try core()
+        // fix9 D03: read ONCE per arrival. A second read that differed (a store read fault answers nil) left a history-only
+        // version neither placed nor held.
+        let backlog = await backlogWaits?(origin.sequence)
+        let historyOnly = backlog != nil
         // Review 15 Nov (MUST 4, 5): this pack's about-records are saved first, each against the VERIFIED signer.
         try CloudFileDeleteRecords.takeAbouts(prepared.operations, signer: origin.deviceId, domain: CloudBootFilesFormat.domain, in: state())
         await finishBootArrivals(engine: engine)
@@ -284,7 +290,7 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         for item in incoming where places[item.sourceId] != nil {
             if touched[item.sourceId]?.contains(item.relative) != true { touched[item.sourceId, default: []].append(item.relative) }
         }
-        for (sourceId, paths) in touched {
+        for (sourceId, paths) in touched where !historyOnly {
             guard let place = places[sourceId] else { continue }
             // Review 15 Nov (MUST 3): a disk stop on a person's file (a link, a twin, a folder that cannot be written) is a
             // refusal of this place's records in the sync core's own terms, never a plain error that replays the pack.
@@ -295,13 +301,13 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
             }
         }
         let receipt: CloudImportReceipt
-        do { receipt = try await CloudFileDeleteRecords.apply(prepared, origin: origin, engine: engine, db: state(), row: CloudBootFilesFormat.inventoryRow) }
+        do { receipt = try await CloudFileDeleteRecords.apply(prepared, origin: origin, engine: engine, db: state(), row: CloudBootFilesFormat.inventoryRow, retainingOnly: historyOnly) }
         catch let failure as CloudFailure {
             if let refusal = Self.refusal(failure) { throw refusal }
             throw failure
         }
-        try await note(incoming, receipt: receipt, origin: origin, engine: engine, travels: travels)
-        for (sourceId, paths) in touched {
+        try await note(incoming, receipt: receipt, origin: origin, engine: engine, travels: travels, backlog: backlog)
+        for (sourceId, paths) in touched where !historyOnly {
             guard let place = places[sourceId] else { continue }
             // The records are kept either way; a write that fails now is tried again at the next look.
             do { try await settlePaths(place, paths, engine: engine) } catch {}
@@ -325,7 +331,7 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
     /// Who sent what (the VERIFIED signer, never a field inside the record), and what now waits.
     static let diskStopRefusal = "Waiting: an instruction file here could not be read or written safely. It is tried again later."
     func note(_ incoming: [Incoming], receipt: CloudImportReceipt, origin: CloudImportOrigin, engine: BackendCloudBrainFiles,
-              travels: [String: CloudDeleteTravelRemoval] = [:]) async throws {
+              travels: [String: CloudDeleteTravelRemoval] = [:], backlog: Bool?) async throws {
         let db = try state(), at = now()
         var kept: Set<String> = []
         for result in receipt.results where result.status == .keptBoth { kept.insert(result.entityId) }
@@ -336,7 +342,6 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         })
         // B (14 Dec, SYNC-UPLOADER.md): nil = an ordinary arrival; true = this pack waited for its kind and a later one of
         // this kind still waits; false = it is the last one.
-        let backlog = await backlogWaits?(origin.sequence)
         // 15 Dec (SYNC-WRITES.md, part 15): the pack's versions and senders in ONE transaction. One synced commit per record
         // and table was 17-20% of the 2.1 GB the MacBook wrote (0.23.6.12 disk reports), in packs of up to 256 records.
         try db.transaction {
@@ -350,6 +355,7 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
             }
         }
         var backlogError: (any Error)?
+        if backlog != nil { try crashPointForTests?("backlog:beforeHold") }
         for item in incoming {
             let mapped = places[item.sourceId]
             let identity = mapped?.identity ?? item.operation.projectId ?? BackendCloudBrainFilesNames.untoken(item.token)
@@ -487,6 +493,12 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
         let version = BackendCloudBrainFiles.VersionInfo(version: row.text(2), parents: row.text(3).split(separator: "\n").map(String.init),
                                                          createdAt: row.int(4), rawHash: hash, originDevice: row.text(6))
         let bytes = try await verifiedVersionBytes(engine, hash: hash)
+        if let place = places[sourceId] {
+            // Record this Mac's own file once before the final decision. Intermediate versions
+            // never touch its mirror and never trigger a whole-folder reconciliation.
+            try await settlePaths(place, [relative], engine: engine)
+            try await engine.projectRetainedVersion(sourceId: sourceId, relative: relative, version: version.version, signer: origin, bytes: bytes)
+        }
         // 15 Dec (part 12): the engine already took it into this Mac's copy as the next version. The look's one rule decides it
         // now, by the times, once: written only when it is newer than his file.
         if let place = places[sourceId], case .file(let copied) = BackendCloudBootFilesDisk.read(root: copy(sourceId), relative: relative),

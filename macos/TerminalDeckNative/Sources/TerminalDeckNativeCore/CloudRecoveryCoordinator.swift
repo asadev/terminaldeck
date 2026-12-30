@@ -38,6 +38,10 @@ public actor CloudRecoveryCoordinator {
     private var automatic: CloudSecretsAutoTrust?
     /// This Mac's current request was signed for the automatic hand-over (no code was shown).
     private var signedRequest = false
+    /// Publication and local signing are separate: a lost reply must not make a valid answer need a code.
+    private var requestSignaturePublished = false
+    /// Retain the exact idempotent publication while its reply is uncertain.
+    private var pendingRequestSignature: (approval: String, epoch: Int, requestId: String, signature: String)?
     /// Whether this account has recovery words, once known (the recovery copy is a placeholder after a silent set-up).
     private var wordsKnown: Bool?
     private var wordsAsked = false
@@ -496,23 +500,45 @@ public actor CloudRecoveryCoordinator {
         let hash = try CloudSecretsCrypto.keyHash(device)
         // Note any envelope left by an earlier attempt before asking again.
         // "Nothing there" and a failed read both leave this empty.
-        let leftover = try? await control.envelope().deviceEnvelope
-        let approval = try await control.requestApproval(.init(requestId: UUID().uuidString.lowercased(), targetDeviceId: device.deviceId, targetKeyHash: hash))
+        let approval: CloudApproval
+        if await automaticOn(), let pending = requestedApproval, !requestSignaturePublished, pending.expiresAt > policy.now() {
+            // A failed signature publication retries THIS request, rather than waiting ten minutes or asking again.
+            approval = pending
+        } else {
+            staleEnvelope = try? await control.envelope().deviceEnvelope
+            approval = try await control.requestApproval(.init(requestId: UUID().uuidString.lowercased(), targetDeviceId: device.deviceId, targetKeyHash: hash))
+            signedRequest = false
+            requestSignaturePublished = false
+            pendingRequestSignature = nil
+        }
         guard approval.targetDeviceId == device.deviceId, approval.targetKeyHash == hash,
               approval.expiresAt > policy.now(), approval.expiresAt <= policy.now() + 600_000 else { throw CloudFailure.invalidRequest }
-        requestedApproval = approval; staleEnvelope = leftover; possessionUnconfirmed = false
-        // Automatic hand-over: this device signs its own request (review point 2) and shows no code. If the signature
-        // cannot be handed to the service, the request falls back to the person's path with its code (never a dead end).
+        requestedApproval = approval; possessionUnconfirmed = false
+        // Automatic hand-over keeps a failed signature publication pending for the same request. Never silently
+        // treat a temporary service failure as an unsigned older app that needs the person's click.
         var signed = false
         if await automaticOn(), let signing = control as? any CloudSecretsRequestSigningPort {
-            do {
-                let epoch = try await control.status().epoch
+            let epoch = try await control.status().epoch
+            if pendingRequestSignature?.approval != approval.approvalId || pendingRequestSignature?.epoch != epoch {
                 let proof = try await keys.signDevicePayload(CloudSecretsProof.request(sub: subject.sub, approval: approval,
                     wrapPublicJwk: device.wrapPublicJwk, epoch: epoch))
-                try await signing.signRequest(requestId: UUID().uuidString.lowercased(), approvalId: approval.approvalId,
-                                              signature: CloudSecretsCrypto.encode(proof))
-                signed = true
-            } catch {}
+                pendingRequestSignature = (approval.approvalId, epoch, UUID().uuidString.lowercased(), CloudSecretsCrypto.encode(proof))
+            }
+            guard let publication = pendingRequestSignature else { throw CloudFailure.unavailable }
+            // The proof is already made for this exact request. Even when its publication reply is lost, an arriving
+            // answer must still pass the same pinned-author and envelope checks, without a needless comparison code.
+            signedRequest = true
+            do {
+                try await signing.signRequest(requestId: publication.requestId, approvalId: approval.approvalId,
+                                              signature: publication.signature)
+            } catch {
+                if error is CancellationError { throw error }
+                try Task.checkCancellation()
+                // A lost reply is not a failed write. An exact read-back finishes the same publication.
+                guard (try? await signing.requestSignatures())?[approval.approvalId] == publication.signature else { throw error }
+            }
+            requestSignaturePublished = true
+            signed = true
         }
         signedRequest = signed
         // Review blocker 3: under his stricter setting the answering Mac always shows the code, so this device shows
@@ -522,6 +548,8 @@ public actor CloudRecoveryCoordinator {
         try await interaction.showMatchingCode(.init(deviceName: device.label, platform: device.platform, matchingCode: CloudSecretsCrypto.matchingCode(approval)))
         return approval
     }
+    /// The graph uses its existing request timer to finish publication, without creating a second approval.
+    public func requestNeedsSignatureRetry() -> Bool { requestedApproval != nil && !requestSignaturePublished }
     public func approve(id: String) async throws {
         try enter(); defer { busy = false }
         let key = try await currentKey()
@@ -901,27 +929,65 @@ public actor CloudRecoveryCoordinator {
     /// A copy of the NEW generation that another of his Macs sealed for this Mac at a key change. Taken only when this Mac
     /// holds an older key, the copy is addressed to this Mac at the Cloud's current generation, and its author is a
     /// COMPUTER on this Mac's own trusted list with exactly that signing key (never the service's word alone). No new trust.
+    /// Also the copy THIS Mac sealed for itself, when its own key change stopped between the Cloud's yes and the save here
+    /// (quit, network, Keychain, the hourly read limit): signed by this Mac's own key from the local registration, exactly
+    /// as `reopenOwnCopy`. Without it the only Mac left could never use the key it made.
     @discardableResult
     public func takeKeyChangeCopy() async throws -> Bool {
         try enter(); defer { busy = false }
         try await permitted()
         guard let held = try await local.read(), held.subject == subject, held.deviceId == device.deviceId else { return false }
+        guard let name = try await takeListedCopy(newerThan: held.epoch) else { return false }
+        log.say("took the new saved-passwords key from " + name + " after a key change")
+        return true
+    }
+    /// A Mac with NO key yet: the answer already waiting in Cloud for it, when the one notice about it was missed (lid
+    /// closed, network gone, the app opened again). Only while the automatic hand-over signs its requests, so an unsigned
+    /// request still ends in comparing codes; the same checks as a key change's copy. Under the stricter setting such a
+    /// copy exists only after his click on the other Mac.
+    @discardableResult
+    public func takeWaitingAnswer() async throws -> Bool {
+        try enter(); defer { busy = false }
+        try await permitted()
+        guard await automaticOn(), control is any CloudSecretsRequestSigningPort, try await local.read() == nil,
+              let name = try await takeListedCopy(newerThan: 0) else { return false }
+        requestedApproval = nil; staleEnvelope = nil; possessionUnconfirmed = false
+        await interaction.finishApproval()
+        log.say("opened by itself: took the answer that was waiting from " + name)
+        return true
+    }
+    /// A Mac with no key yet: opens only after his click on another device. That is the stricter setting, or an earlier
+    /// answer this Mac could not take: each device answers by itself once per key generation, then waits for his click.
+    public func waitsForClick() async -> Bool {
+        if requestedApproval != nil, let left = staleEnvelope, left.authorDeviceId != device.deviceId, left.authorDeviceId != "recovery" { return true }
+        return await askHint()
+    }
+    /// The one place that takes a copy sealed for this Mac without a live request. Returns the author's name; nil = none.
+    private func takeListedCopy(newerThan heldEpoch: Int) async throws -> String? {
         let status = try await control.status()
-        guard status.state == .ready, held.epoch < status.epoch,
+        guard status.state == .ready, heldEpoch < status.epoch,
               let receipt = try? await control.envelope(), receipt.epoch == status.epoch, receipt.version == status.version,
               receipt.deviceEnvelope.targetDeviceId == device.deviceId,
-              receipt.deviceEnvelope.authorDeviceId != device.deviceId, receipt.deviceEnvelope.authorDeviceId != "recovery" else { return false }
-        guard let highest = await highestEpochSeen(), receipt.epoch >= highest else { return false }
-        let author = try await control.registeredDevice(receipt.deviceEnvelope.authorDeviceId)
-        guard let automatic, let pinned = await automatic.pinned(author.deviceId), pinned.signKey == author.signPublicJwk,
-              CloudSecretsAutoTrust.isComputer(pinned.platform), CloudSecretsAutoTrust.sameKind(pinned.platform, author.platform) else {
-            log.say("a new key copy was not taken: its author is not one of your computers listed on this Mac")
-            return false
+              receipt.deviceEnvelope.authorDeviceId != "recovery" else { return nil }
+        guard let highest = await highestEpochSeen(), receipt.epoch >= highest else { return nil }
+        let authorId: String, authorKey: CloudPublicJWK, from: String
+        if receipt.deviceEnvelope.authorDeviceId == device.deviceId {
+            // Only to finish a key change of its own: a Mac with no key at all never opens by itself from its own old copy.
+            guard heldEpoch > 0 else { return nil }
+            authorId = device.deviceId; authorKey = device.signPublicJwk; from = "this Mac's own copy"
+        } else {
+            let author = try await control.registeredDevice(receipt.deviceEnvelope.authorDeviceId)
+            guard let automatic, let pinned = await automatic.pinned(author.deviceId), pinned.signKey == author.signPublicJwk,
+                  CloudSecretsAutoTrust.isComputer(pinned.platform), CloudSecretsAutoTrust.sameKind(pinned.platform, author.platform) else {
+                log.say("a new key copy was not taken: its author is not one of your computers listed on this Mac")
+                return nil
+            }
+            authorId = author.deviceId; authorKey = pinned.signKey; from = CloudSecretsLog.name(pinned.name)
         }
         let recovery = try await control.recoveryChallenge(.init(requestId: UUID().uuidString.lowercased(), targetKeyHash: CloudSecretsCrypto.keyHash(device)))
         guard recovery.epoch == receipt.epoch, recovery.version == receipt.version else { throw CloudFailure.versionChanged }
         let body = try await CloudSecretsCrypto.unwrapDevice(receipt.deviceEnvelope, sub: subject.sub, targetDeviceId: device.deviceId,
-            epoch: receipt.epoch, version: recovery.recoveryEnvelope.version, author: author.deviceId, authorKey: pinned.signKey, keys: keys)
+            epoch: receipt.epoch, version: recovery.recoveryEnvelope.version, author: authorId, authorKey: authorKey, keys: keys)
         var root = try CloudSecretsCrypto.decode(body.rootKey, count: 32)
         defer { root.resetBytes(in: 0..<root.count) }
         let words = !recovery.recoveryEnvelope.isPlaceholder
@@ -931,8 +997,7 @@ public actor CloudRecoveryCoordinator {
         do { try await possess(body, version: receipt.version) }
         catch CloudFailure.remote(let detail) where detail.code == "secrets_locked" {}
         try await markAcknowledged()
-        log.say("took the new saved-passwords key from " + CloudSecretsLog.name(pinned.name) + " after a key change")
-        return true
+        return from
     }
     /// The refusals of `/secrets/rotate` that can be about one copy (not about the caller or the race).
     nonisolated static func refusesACopy(_ code: String) -> Bool { ["not_approved", "phones_off", "bad_signature", "invalid_request"].contains(code) }

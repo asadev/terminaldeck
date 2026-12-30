@@ -3,7 +3,7 @@ import TerminalDeckNativeCore
 
 /// The Remote settings page's own channels, natively (server.ts
 /// registerRemoteIpc L9396-9600 with index.ts deps), over the real owners: the
-/// host service (start/stop/status/pairing code), its endpoint (connection
+/// host service (start/stop/status), its endpoint (connection
 /// rows) and the trust store (devices, kinds, approval). The channels
 /// BackendRemoteServeRegistration owns — remote:folders(:set),
 /// remote:accounts(:set), remote:sessions(:running|:set), remote:windows(:set),
@@ -25,12 +25,15 @@ public enum BackendCompositionRemoteChannels {
     /// `dropConnection` is the endpoint's own per-connection close (server.ts
     /// dropConnection L7813-7821: close 1001 "disconnected from the desktop", the
     /// device stays paired); false when that connection had already gone.
+    /// `rosterChanged` tells the owner's own connected devices the new list after an approval or a rename, as the
+    /// removal does (BackendRemoteServeRegistration.Installed.rosterChanged).
     /// `directPort` is the port the host service was built with (TS DEFAULT_PORT).
     public static func register(registry: NativeChannelRegistry, ownerID: String,
                                 authority: BackendCompositionAuthority,
                                 service: BackendRemoteHostService,
                                 settings: any BackendCompositionSettingsWriting,
                                 dropConnection: @escaping @Sendable (UUID) async -> Bool,
+                                rosterChanged: @escaping @Sendable () async -> Void,
                                 directPort: Int = 8443) async throws -> [String] {
         for channel in Self.channels {
             if await registry.has(channel) { throw NativeRPCError(code: "duplicate-handler", message: "Remote channel is already registered: " + channel) }
@@ -70,9 +73,8 @@ public enum BackendCompositionRemoteChannels {
             return .object([.init("url", .string(url))])
         }))
         handlers.append(("remote:pair", { _, _ in
-            // The code and whether a phone can find it (L9470-9473).
-            let shown = try await service.showPairingCode()
-            return .object([.init("token", .string(shown.code.token)), .init("expiresAt", .number(shown.code.expiresAt)), .init("findable", .bool(shown.findable))])
+            // Retired: the code alone named its meeting place on the relay, so a stranger could find it. No code is made.
+            throw NativeRPCError(code: "retired", message: DevicesPage.joinBySigningIn)
         }))
         handlers.append(("remote:pair:cancel", { _, _ in
             await service.cancelPairing()
@@ -86,6 +88,7 @@ public enum BackendCompositionRemoteChannels {
             if try await trust.compositionApprove(id, kind: kind, folders: context.argument(2, in: args).elements ?? [],
                 accountMode: context.argument(3, in: args), accounts: context.argument(4, in: args).elements ?? []) {
                 await endpoint.phoneAccessChanged(id)
+                await rosterChanged()
             }
             return await devices()
         }))
@@ -101,6 +104,7 @@ public enum BackendCompositionRemoteChannels {
             }
             try await trust.approveWithPhoneAccess(id, level: level)
             await endpoint.phoneAccessChanged(id)
+            await rosterChanged()
             return await trust.phoneAccessRows()
         }))
         handlers.append(("remote:device:rename", { context, args in
@@ -109,6 +113,7 @@ public enum BackendCompositionRemoteChannels {
                 throw NativeRPCError.invalidArguments("Choose the device and its new name.")
             }
             try await trust.rename(id, to: name)
+            await rosterChanged()
             return await devices()
         }))
         handlers.append(("remote:connection:disconnect", { context, args in

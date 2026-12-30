@@ -13,7 +13,7 @@ public enum BackendCloudAccountSessionChange: Sendable, Equatable {
 }
 
 /// Sign-out removes THIS device from the account at the service (two-Mac proof, 13 Nov). The real transport has it;
-/// a transport without it signs out locally only.
+/// with a transport without it the leave note does that work.
 public protocol BackendCloudDeviceSelfRemoval: Sendable {
     /// `expectedVaultVersion` is sent when known; a device removing itself does not need it (proof 2).
     func removeOwnDevice(expectedVaultVersion: CloudSequence?) async throws
@@ -60,7 +60,7 @@ public struct BackendCloudSignedOutElsewhere: Sendable, Equatable {
     /// Cloud said "this device was removed" (device_revoked), not only "this sign-in ended" (the Store's refusal).
     public let revoked: Bool
     public init(sub: String, deviceId: String, byName: String?, at: Int64, revoked: Bool = true) {
-        self.sub = sub; self.deviceId = deviceId; self.byName = byName; self.at = at; self.revoked = revoked
+        self.sub = sub; self.deviceId = deviceId; self.byName = byName.flatMap { Self.plain($0) }; self.at = at; self.revoked = revoked
     }
     /// One plain line for Profile (no ids, no codes).
     public var line: String {
@@ -70,9 +70,11 @@ public struct BackendCloudSignedOutElsewhere: Sendable, Equatable {
         if let byName { return "Signed out from \(byName) on \(when). " + kept }
         return (revoked ? "Signed out from another of your devices on \(when). " : "Your Cloud sign-in ended on \(when). ") + kept
     }
+    /// The other device chose this text: the one form every screen shows (one short line of plain words, nothing that
+    /// reads like a code). nil: nothing readable is left, and the line says "another of your devices".
     static func plain(_ raw: String) -> String? {
-        let name = String(raw.filter { !$0.isNewline }.prefix(80)).trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? nil : name
+        let name = BackendCloudTrustRows.plainName(raw)
+        return name == BackendCloudTrustRows.unnamed ? nil : name
     }
 }
 
@@ -109,6 +111,13 @@ public actor BackendCloudAccount {
         if let deviceDoor { transport = try await deviceDoor() } else { transport = try await ports().transport }
         door = (subject, transport)
         return transport
+    }
+    /// An account without Cloud storage here (closed, or a free plan): it may change its devices, never read `/state`.
+    private var withoutStorage: Bool { current.phase == .dormant || !subscription.allowsCloudServices }
+    /// Where a request about the account's devices goes: the device door alone when nothing syncs, else the sync ports.
+    private func devicesTransport() async throws -> any CloudTransportPort {
+        guard withoutStorage else { return try await ports().transport }
+        return try await freeDoor(subject: try await identity.credentials().user.id)
     }
     private var lastPorts: BackendCloudAccountPorts?
     private let clock: @Sendable () -> Int64
@@ -148,12 +157,19 @@ public actor BackendCloudAccount {
     private var flow: Flow?
     private var generation = 0
     private var userPaused = false
+    /// The person's pause is kept with the sign-in and read once per run, before the engine is told anything.
+    private var pauseRead = false
     private var refreshing: Task<Void, Never>?
     /// Cloud's own refusals (round 4): one fresh token or one re-registration first, then a repeat is a refused session.
     private var triedFreshToken = false
     private var triedReRegistration = false
     private var triedClock = false
-    static let clockProblem = "Cloud could not check this Mac's request. Check this Mac's date and time; your local work is kept."
+    public static let clockProblem = "Cloud could not check this Mac's request. Check this Mac's date and time; your local work is kept."
+    /// Cloud's two answers that a wrong date or time on this Mac causes.
+    public static func clockRefused(_ error: any Error) -> Bool {
+        guard case .remote(let detail)? = error as? CloudFailure else { return false }
+        return ["clock_skew", "bad_device_proof"].contains(detail.code)
+    }
     /// A refusal that cannot be cured by waiting on our side but must never sign the Mac out (clock, repeated proof):
     /// the last decision holds, the person is told what to check, and it is retried with back-off (round 5).
     private func noAnswer(problem: String) {
@@ -186,7 +202,15 @@ public actor BackendCloudAccount {
     /// ("account") and the composition sets it here at activation; an account nobody set stays on the stricter
     /// "ask" (the earlier behaviour exactly). No tool reaches it.
     private var trustMode: BackendCloudTrustMode = .ask
-    public func setTrustMode(_ mode: BackendCloudTrustMode) { trustMode = mode }
+    private var trustChoiceVersion = 0
+    public func setTrustMode(_ mode: BackendCloudTrustMode) async {
+        if trustMode != mode { trustChoiceVersion += 1; historicalLookedFor = [] }
+        trustMode = mode
+        if mode == .ask {
+            await lastPorts?.trust?.clearHistoricalDevices()
+            historicalLookedFor = []
+        }
+    }
     public func currentTrustMode() -> BackendCloudTrustMode { trustMode }
     /// One Remove means one thing (item 4, 13 Nov): after "Remove" stops trusting a device here, reach by account is
     /// told too (the app hands in a link that removes the device's reach only while reach's switch is on).
@@ -336,9 +360,11 @@ public actor BackendCloudAccount {
         guard let progress = try? await bound.outbox.restoreProgress() else { return false }
         let baseline = try? await bound.outbox.baselineProgress()
         let placement = await bound.outbox.placementProgress()
+        // fix11 C05: file pieces are not changes (the line says "and your files"); not known = every row is a change.
+        let fileParts = (try? await bound.outbox.queuedFileParts()) ?? 0
         guard generation == version, [.signedIn, .paused].contains(current.phase), refreshing == nil else { return false }
         let fresh = current.withLocalProgress(coverage: progress.coverage, waitingRecords: progress.queued, blockedRecords: progress.blocked,
-                                              baseline: baseline, fetched: progress.brainSeq, placement: placement)
+                                              baseline: baseline, fetched: progress.brainSeq, placement: placement, waitingFileParts: fileParts)
         if fresh != current { publish(fresh) }
         return true
     }
@@ -403,7 +429,8 @@ public actor BackendCloudAccount {
     /// What makes the account's device list "changed" for `refreshDevicesIfChanged`; the last-seen time does not.
     nonisolated static func deviceFingerprint(_ devices: [CloudDevice]) -> [String] {
         devices.map { [$0.deviceId, $0.status.rawValue, BackendCloudDeviceCode.keyId($0.signPublicJwk) ?? "-", $0.label,
-                       String($0.secretsApproved)].joined(separator: "|") }.sorted()
+                       String($0.secretsApproved), $0.supersededBy ?? "-", $0.removedAt.map(String.init) ?? "-",
+                       $0.registeredAt.map(String.init) ?? "-"].joined(separator: "|") }.sorted()
     }
     /// The system reports the network path is usable again: retry a failed check now instead of waiting for back-off.
     public func networkReturned() {
@@ -442,9 +469,10 @@ public actor BackendCloudAccount {
             case .deviceRevoked: return true
             case .remote(let detail):
                 guard !detail.retryable else { return false }
-                // The Store's real answers (auth.ts): refresh_token_not_found, session_not_found, user_not_found. Not
-                // refresh_token_already_used on its own: two refreshes can race and the winner's pair is already saved.
-                return ["session_not_found", "refresh_token_not_found", "user_not_found",
+                // The Store's real answers (auth.ts): refresh_token_not_found, session_not_found, user_not_found, and
+                // refresh_token_already_used: `credentials` has then already looked for a newer saved pair and found
+                // none, so this token can never work again and only a new sign-in helps.
+                return ["session_not_found", "refresh_token_not_found", "refresh_token_already_used", "user_not_found",
                         "invalid_grant", "session_revoked", "session_invalid", "invalid_session", "device_revoked", "user_banned"].contains(detail.code)
             default: return false
             }
@@ -482,7 +510,9 @@ public actor BackendCloudAccount {
     /// `terminaldeck://cloud/return/<token>?code&state`; no port and no listener. Same token (22), state (43) and PKCE.
     public func beginAppSignIn(provider: String? = nil, platform: String = "macos") async throws -> URL {
         guard provider == nil || ["google", "github"].contains(provider!) else { throw CloudFailure.invalidRequest }
-        guard try await identity.existing() == nil else { throw CloudFailure.idReused }
+        // An earlier saved session must not prevent a fresh website sign-in. Keep it until the authenticated return
+        // is checked; finish still refuses another account, and install retains this account's device keys.
+        _ = try await identity.existing()
         generation += 1
         let callback = CloudHandoffCallback.app(platform: platform, pathToken: Self.random(bytes: Self.callbackCodeBytes))
         let verifier = Self.random(bytes: Self.verifierBytes), state = Self.random(bytes: Self.stateBytes)
@@ -549,6 +579,8 @@ public actor BackendCloudAccount {
     private func finish(_ flow: Flow, code: String) async throws {
         let callback = flow.callback
         let version = generation
+        let before = current
+        var installedSession = false, restoredPrevious = false
         do {
             await reach("code exchange")
             let exchange = CloudHandoffExchange(code: code, verifier: flow.verifier, callback: callback)
@@ -565,7 +597,10 @@ public actor BackendCloudAccount {
                 throw CancellationError()
             }
             await reach("save sign-in")
+            // C53: the sign-in and device keys saved here before this one; a failure below puts them back.
+            let previous = try await identity.savedSignIn()
             try await identity.install(session)
+            installedSession = true
             do {
                 await refreshSubscriptionIfDue()
                 if !subscription.allowsCloudServices {
@@ -614,8 +649,15 @@ public actor BackendCloudAccount {
                 lastFinishFailure = failed
                 await stageLog?("cloud sign-in: \(failed) failed: \(Self.kind(error))")
                 // A half-finished sign-in keeps no session (finding 24): the next launch is a no-account launch.
-                try? await identity.clear()
-                await sessionHook?(.signedOut)
+                // C53: over a sign-in saved before, only what this flow made goes: the saved sign-in and this Mac's
+                // device keys come back. Cloud's own deviceRevoked answer still clears them, as before.
+                if let previous, (error as? CloudFailure) != .deviceRevoked, (try? await identity.existing()) != nil {
+                    restoredPrevious = (try? await identity.restore(previous)) != nil
+                }
+                if !restoredPrevious {
+                    try? await identity.clear()
+                    await sessionHook?(.signedOut)
+                }
                 throw error
             }
             // Signed in, but the server does not allow Cloud for this account: kept, dormant, and the person is told (N7).
@@ -627,7 +669,8 @@ public actor BackendCloudAccount {
                 await stageLog?("cloud sign-in: \(stage) failed: \(Self.kind(error))")
             }
             guard generation == version else { throw CancellationError() }
-            if current.phase != .dormant { publish(.init(phase: .needsSignIn, gate: .closed, problem: "Could not sign in. Try again.")) }
+            if !installedSession || restoredPrevious, before.visible(at: clock()) { publish(before) }
+            else if current.phase != .dormant { publish(.init(phase: .needsSignIn, gate: .closed, problem: Self.clockRefused(error) ? Self.clockProblem : "Could not sign in. Try again.")) }
             throw error
         }
     }
@@ -698,6 +741,7 @@ public actor BackendCloudAccount {
             refreshStage = "sync start"
             let progress = try await bound.outbox.restoreProgress()
             guard generation == version else { throw CancellationError() }
+            if pauseRead { try? await identity.keepSyncPaused(userPaused) } else { userPaused = try await identity.syncPaused(); pauseRead = true }
             try await bound.outbox.setPaused(userPaused)
             // What waits for trust and what was refused, as the sync core holds them. Waiting packs are no gap.
             let held = (try? await bound.outbox.heldDevices()) ?? []
@@ -717,6 +761,8 @@ public actor BackendCloudAccount {
                           heldChanges: held.reduce(0) { $0 + $1.operations }, refusedPacks: refused.count + refusedBeyond, trustNotice: trustNotice, baseline: baseline,
                           cloudHead: [remote.headSeq, devices.headSeq].compactMap { $0 }.max(), fetched: progress.brainSeq)
             signedIn.placement = placement
+            // fix11 C05: file pieces are not changes; not known = every row is a change.
+            signedIn.waitingFileParts = min((try? await bound.outbox.queuedFileParts()) ?? 0, max(0, progress.queued))
             publish(signedIn)
             if !wasOpen { await sessionHook?(.signedIn) }
             startBackgroundCheck()
@@ -803,10 +849,10 @@ public actor BackendCloudAccount {
         // Proof 3 (13 Nov): a Pause press did not show on one Mac. The page now says it at once, and a status read that
         // cannot finish afterwards (the service, a busy sync core) no longer undoes what the press already did.
         case "pause", "resume":
-            let pause = action == "pause", before = current.phase
-            userPaused = pause; publish(current.carried(phase: pause ? .paused : .signedIn, problem: current.problem))
-            do { try await bound.outbox.setPaused(pause) } catch {
-                userPaused = !pause
+            let pause = action == "pause", before = current.phase, was = userPaused
+            userPaused = pause; pauseRead = true; publish(current.carried(phase: pause ? .paused : .signedIn, problem: current.problem))
+            do { try await identity.keepSyncPaused(pause); try await bound.outbox.setPaused(pause) } catch {
+                userPaused = was; try? await identity.keepSyncPaused(was)
                 if [.signedIn, .paused].contains(current.phase) { publish(current.carried(phase: before, problem: current.problem)) }
                 throw error
             }
@@ -818,6 +864,7 @@ public actor BackendCloudAccount {
         // Status-line lane (14 Nov): a press while a pass runs (twice, or a press and a tool) joins that pass; one
         // pass, one status read, never two.
         case "now":
+            historicalLookedFor = []
             try await syncNowGate.run { [weak self] in
                 try await bound.outbox.syncNow()
                 try await self?.refresh()
@@ -825,15 +872,57 @@ public actor BackendCloudAccount {
             return
         // "Check again": every refused pack is read and judged afresh under this Mac's trusted list. It can only
         // use what a trusted device really signed; it gives no trust.
-        case "check": _ = try await bound.outbox.checkRefusedAgain(sequence: nil)
+        case "check":
+            historicalLookedFor = []
+            _ = try await bound.outbox.checkRefusedAgain(sequence: nil)
         default: throw CloudFailure.invalidRequest
         }
         try await refresh()
+    }
+    private var historicalSubject: CloudSubject?
+    private var historicalStoreID: ObjectIdentifier?
+    private var historicalLookedFor: Set<String> = []
+    private var historicalRoster: [String] = []
+    /// Once per newly held device, obtain its account registration and retirement boundary. No broad device trust.
+    private func recoverMigrationHistory(_ bound: BackendCloudAccountPorts, trust: BackendCloudTrustStore,
+                                         held: [CloudHeldDevice]) async {
+        guard trustMode == .account else { await trust.clearHistoricalDevices(); return }
+        if historicalSubject != trust.subject || historicalStoreID != ObjectIdentifier(trust) {
+            historicalSubject = trust.subject; historicalStoreID = ObjectIdentifier(trust); historicalLookedFor = []
+        }
+        let version = generation, choice = trustChoiceVersion
+        let subject = trust.subject, storeID = ObjectIdentifier(trust)
+        func stillCurrent() -> Bool {
+            generation == version && trustChoiceVersion == choice && trustMode == .account
+                && historicalSubject == subject && historicalStoreID == storeID
+                && lastPorts?.trust === trust
+        }
+        let parked = (try? await bound.outbox.migrationHistoryDeviceIds()) ?? []
+        guard stillCurrent() else { return }
+        let wanted = Set(held.map(\.deviceId)).union(parked).subtracting(historicalLookedFor)
+        guard !wanted.isEmpty, let reader = bound.transport as? any CloudHistoricalDevicesPort else { return }
+        // Failed lookups wait for an explicit retry or a changed device list, never a timer.
+        historicalLookedFor.formUnion(wanted)
+        do {
+            let rows = try await reader.historicalDevices().devices
+            guard stillCurrent() else { return }
+            let recoverable = try await trust.rememberHistoricalDevices(rows)
+            guard stillCurrent() else { await trust.clearHistoricalDevices(); return }
+            if !recoverable.isEmpty {
+                // The existing durable releasing path keeps original order and checks every pack's signature/time.
+                _ = try await bound.outbox.releaseHeld(deviceIds: recoverable)
+            }
+            await stageLog?("cloud devices: history keys available for \(recoverable.count) retired registrations")
+        } catch {
+            await stageLog?("cloud devices: retired registration history unavailable (" + CloudSecretsLog.caseName(error) + ")")
+        }
     }
     /// The Devices section: the service's list seen through this Mac's trusted list. This Mac's own identity joins
     /// its list here, at sign-in and at every later start (design 2.3, `how: self`); nothing else is ever added here.
     private func trustRows(_ bound: BackendCloudAccountPorts, devices: [CloudDevice], held: [CloudHeldDevice]) async -> (rows: [CloudDeviceTrustRow], notice: String?) {
         guard let trust = bound.trust else { return ([], nil) }
+        let roster = Self.deviceFingerprint(devices)
+        if roster != historicalRoster { historicalRoster = roster; historicalLookedFor = [] }
         let registration = try? await identity.deviceRegistration()
         // Security review M2: nothing is swallowed here. A list that cannot be read, or that would not take this
         // Mac's own identity, is said on the page, and then no device can be trusted from a sheet.
@@ -847,6 +936,11 @@ public actor BackendCloudAccount {
             if let id = pack.deviceId { alive[id] = max(alive[id] ?? 0, pack.firstAt) }
         }
         do {
+            // First, so that this Mac itself and new devices find room: entries that ended 30 days ago leave the list.
+            let active = Set(devices.filter { $0.status == .active }.map(\.deviceId))
+            if let pruned = try? await trust.pruneStopped(active: active, thisDeviceId: registration?.deviceId), !pruned.isEmpty {
+                await stageLog?("cloud devices: \(pruned.count) ended devices dropped from this Mac's list")
+            }
             if let registration { try await trust.addSelf(registration) }
             // Two-Mac proof (13 Nov): a device the service reports as removed leaves this Mac's trusted list (it is kept
             // there as stopped, so it never comes back by itself) and is no longer shown.
@@ -854,10 +948,6 @@ public actor BackendCloudAccount {
             if !removed.isEmpty {
                 let stopped = try await trust.stopRemovedByAccount(removed, thisDeviceId: registration?.deviceId)
                 if !stopped.isEmpty { await stageLog?("cloud devices: \(stopped.count) removed from the account, no longer trusted here") }
-            }
-            // 15 Nov (passwords in the browser): browsers removed 30 days ago leave the list (only takes away).
-            if let pruned = try? await trust.pruneRemovedBrowsers(), !pruned.isEmpty {
-                await stageLog?("cloud devices: \(pruned.count) removed browsers dropped from this Mac's list")
             }
             // 13 Nov leftover: earlier entries of a device that signed in again (this Mac's own included) are never
             // trusted, in either trust mode; the page already does not show them.
@@ -912,6 +1002,12 @@ public actor BackendCloudAccount {
                 await stageLog?("cloud sign-in: device trust failed: \(Self.kind(error))")
                 notice = (error as? BackendCloudTrustRefusal)?.words ?? Self.listUnreadable
             }
+        }
+        if notice == nil { await recoverMigrationHistory(bound, trust: trust, held: held) }
+        // A device that could not join because the list is full is said, never skipped in silence.
+        if automatic, notice == nil, let list, list.devices.count >= BackendCloudTrustStore.limit,
+           rows.contains(where: { row in row.canBeTrusted && !list.devices.contains { $0.deviceId == row.deviceId || $0.keyId == row.keyId } }) {
+            notice = BackendCloudTrustRefusal.listFull.words
         }
         return (rows, notice)
     }
@@ -978,22 +1074,22 @@ public actor BackendCloudAccount {
     /// key. "not_found" (DEVICE-SIGNOUT-2, security): judged by the account's device list read now: still listed as
     /// active is a failure (thrown); listed revoked is `alreadyGone`; not listed at all is `notAnAccountDevice` (a
     /// browser's reach key; the caller's reach removal is then the sign-out). Not a trust press: the row's 5-second
-    /// Undo is its protection, the tool's approval is the tool's. An account without Cloud (dormant here: reach only)
+    /// Undo is its protection, the tool's approval is the tool's. An account without Cloud (dormant, or a free plan)
     /// may still call this route but not read `/state`, and the service's version_changed refusal does not carry the
     /// version (common.ts Fault body: code only). It sends the unset "0"; when the account has saved passwords that is
     /// refused with nothing changed, and the refusal is thrown at once (no re-read: the caller says "Could not sign it out").
     @discardableResult
     public func signOutDevice(_ deviceId: String) async throws -> BackendDeviceSignOutOutcome {
         guard [.signedIn, .paused, .dormant].contains(current.phase) else { throw BackendDeviceSignOutRefusal.notSignedIn }
-        let bound = try await ports()
-        guard let remover = bound.transport as? any BackendCloudDeviceSignOut else { throw BackendDeviceSignOutRefusal.notSignedIn }
+        let transport = try await devicesTransport()
+        guard let remover = transport as? any BackendCloudDeviceSignOut else { throw BackendDeviceSignOutRefusal.notSignedIn }
         let mine = try await identity.deviceRegistration().deviceId
         guard !deviceId.isEmpty, deviceId != mine else { throw BackendDeviceSignOutRefusal.thisMac }
-        let dormant = current.phase == .dormant
-        var retried = dormant
+        let unread = withoutStorage
+        var retried = unread
         var outcome = BackendDeviceSignOutOutcome.signedOut
         while true {
-            let version = dormant ? CloudSequence.zero : try await bound.transport.state().vaultVersion
+            let version = unread ? CloudSequence.zero : try await transport.state().vaultVersion
             do {
                 try await remover.removeDevice(deviceId: deviceId, expectedVaultVersion: version)
                 if let counted = remover as? any BackendCloudDeviceSignOutBrowsers, await counted.browsersEndedByLastRemoval() > 0 {
@@ -1005,7 +1101,7 @@ public actor BackendCloudAccount {
             } catch CloudFailure.remote(let detail) where detail.code == "version_changed" && !retried {
                 retried = true
             } catch let failure as CloudFailure where Self.notFound(failure) {
-                let listed = try await bound.transport.devices().devices.filter { $0.deviceId == deviceId }
+                let listed = try await transport.devices().devices.filter { $0.deviceId == deviceId }
                 if listed.contains(where: { $0.status == .active }) { throw failure }
                 outcome = listed.isEmpty ? .notAnAccountDevice : .alreadyGone
                 break
@@ -1020,8 +1116,7 @@ public actor BackendCloudAccount {
     /// so every page shows the new name. Throws when the Cloud did not say ok (nothing changed).
     public func renameDevice(_ deviceId: String, name: String) async throws {
         guard [.signedIn, .paused, .dormant].contains(current.phase) else { throw BackendDeviceSignOutRefusal.notSignedIn }
-        let bound = try await ports()
-        guard let renamer = bound.transport as? any BackendCloudDeviceRename else { throw BackendDeviceSignOutRefusal.notSignedIn }
+        guard let renamer = try await devicesTransport() as? any BackendCloudDeviceRename else { throw BackendDeviceSignOutRefusal.notSignedIn }
         try await renamer.renameDevice(deviceId: deviceId, name: name)
         try? await refresh()
     }
@@ -1098,15 +1193,20 @@ public actor BackendCloudAccount {
     /// itself twice. The person's sign-out first asks the service to remove THIS device (its key is dropped with the
     /// saved sign-in right after). Bounded to a few seconds; a failure (offline, a device that holds the saved-
     /// passwords key) is one log line and the sign-out goes on: the other Macs then tell the old entry apart as stale.
-    /// True when Cloud took the removal (or nothing can be removed here: no transport that can).
+    /// True when Cloud took the removal, or no sign-in is saved here (nothing to remove). Without a sync connection (a
+    /// free or closed account, a start that has not reached Cloud yet) the removal goes through the device door.
     private func removeThisDevice() async -> Bool {
-        guard current.phase != .signedOut, let bound = lastPorts, let remover = bound.transport as? any BackendCloudDeviceSelfRemoval else { return true }
+        guard let session = try? await identity.existing() else { return true }
         // Status reads still under way end quietly instead of reading a device that is about to be removed.
         generation += 1
         do {
+            let open = lastPorts?.transport, unread = withoutStorage
             try await Self.within(seconds: 8) {
+                let transport: any CloudTransportPort
+                if let open { transport = open } else { transport = try await self.freeDoor(subject: session.user.id) }
+                guard let remover = transport as? any BackendCloudDeviceSelfRemoval else { throw CloudFailure.unavailable }
                 // Proof 2: the version is only a courtesy now; a Mac whose saved passwords are locked still leaves.
-                let version = try? await bound.transport.state().vaultVersion
+                let version = unread ? nil : (try? await transport.state().vaultVersion)
                 try await remover.removeOwnDevice(expectedVaultVersion: version)
             }
             await stageLog?("cloud sign-out: this device removed from the account")
@@ -1156,8 +1256,9 @@ public actor BackendCloudAccount {
         guard case .remote(let first)? = error as? CloudFailure, first.code == "device_revoked", let transport = lastPorts?.transport else { return nil }
         do { _ = try await transport.devices(); return nil }
         catch CloudFailure.remote(let again) where again.code == "device_revoked" {
+            // Any name counts here, also one that is not shown (only signs): it proves the "removed by" form.
             guard let at = again.removedAt, at > 0, let name = again.removedByName,
-                  BackendCloudSignedOutElsewhere.plain(name) != nil else { return nil }
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             return again
         }
         catch { return nil }
@@ -1169,13 +1270,14 @@ public actor BackendCloudAccount {
         flow = nil; generation += 1; refreshing?.cancel(); retrying?.cancel(); retrying = nil; checkedAt = nil; failures = 0
         background?.cancel(); background = nil
         trustAlarm = nil
+        historicalLookedFor = []; historicalRoster = []; historicalSubject = nil; historicalStoreID = nil
+        await lastPorts?.trust?.clearHistoricalDevices()
         try? await lastPorts?.outbox.setPaused(true)
         await lastPorts?.transport.stop()
-        await lastPorts?.seal()
-        lastPorts = nil
-        door = nil
         let session = try? await identity.existing()
         var told: BackendCloudSignedOutElsewhere?
+        // Before the ports are sealed: sealing takes the saved passwords away, and the hook could then not find the
+        // key it must remove from this Mac (24 Dec review). Nothing of Cloud can be sent or fetched any more here.
         if let detail, detail.code == "device_revoked", let session, let deviceId = try? await identity.deviceRegistration().deviceId {
             let at = detail.removedAt ?? clock()
             let name = detail.removedByName.flatMap { BackendCloudSignedOutElsewhere.plain($0) }
@@ -1184,6 +1286,9 @@ public actor BackendCloudAccount {
             await signedOutElsewhereHook?(value)
             await stageLog?("cloud sign-out: signed out from another device; this Mac's Cloud keys go, its work stays here")
         }
+        await lastPorts?.seal()
+        lastPorts = nil
+        door = nil
         // Close every tool/UI gate before protected-store or network work can fail.
         publish(told.map { CloudAccountSnapshot(phase: .signedOut, gate: .closed, problem: $0.line) } ?? .signedOut)
         await sessionHook?(.signedOut)

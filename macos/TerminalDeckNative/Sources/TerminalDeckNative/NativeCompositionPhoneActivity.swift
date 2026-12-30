@@ -30,7 +30,7 @@ extension NativeCompositionProduction {
         let owner = "native.phone-activity"
         do {
             let lease = try await endpoint.installFeatures(ownerID: owner, features: [await stream.feature()],
-                connectionClosed: { await stream.disconnected($0) })
+                connectionClosed: { await stream.disconnected($0) }, accessChanged: { await stream.accessChanged($0, level: $1) })
             do {
                 try await root.retain(.init(name: "phone-activity", domains: ["phone-activity"], ownerID: owner, invokes: [], stop: {
                     await stream.stop(); await lease.cancelAndWait()

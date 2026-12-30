@@ -138,12 +138,12 @@ struct CloudSecretsWiringTests {
         let domains = BackendCloudSecretsLean.domains(out + lean + out + lean)
         #expect(domains == ["api-key", "server", "ssh", "mcp", "task-connection", "receiver", "app", "project", "whatsapp", "browser-password", "browser-cookies"])
         let kept = BackendCloudSecretsLean.admitted(out + lean).map { $0.sourceId }.sorted()
-        #expect(kept == ["ai-settings", "api", "browser-data", "browser-passwords", "github", "key-files", "mcp-user", "project-files", "provider-logins",
-                         "receiver", "servers", "signing", "ssh", "tasks", "voice", "whatsapp"])
+        #expect(kept == ["agent-launch-settings", "agent-settings", "ai-app-settings", "ai-settings", "api", "browser-data", "browser-passwords", "browser-tabs", "custom-cli-agents", "dashboard-layouts", "deployment-history", "github", "instruction-secrets", "key-files", "mcp-user", "project-files", "provider-logins",
+                         "receiver", "routine-report-history", "servers", "signing", "ssh", "tasks", "voice", "whatsapp"])
         // App-domain owners deliberately reach assembly unchanged so duplicate sources fail
         // loudly there. Other domains still deduplicate their single registered owner.
         let duplicated = BackendCloudSecretsLean.admitted(lean + lean)
-        #expect(duplicated.filter { $0.domain == .app }.count == 10)
+        #expect(duplicated.filter { $0.domain == .app }.count == 28)
         #expect(duplicated.filter { $0.domain != .app }.count == 13) // project sources (project files, key files) also reach assembly unchanged
         // Nothing handed in: the sync core is built with no saved-password domain and no saved-password content port.
         let parts = BackendCloudSecretsEngineParts()
@@ -392,6 +392,38 @@ struct CloudSecretsWiringTests {
         #expect(!stillNamed)
         #expect(BackendCloudSecretsWords.state(cleared) == BackendCloudSecretsWords.on)
     }
+    /// fix11 D08/C19 (owner, 23 Dec: "this button in the corner is always showing something needs me about cloud"): a
+    /// kind held on purpose (`BackendCloudFilesWaiting`: another Mac still on an older build) or whose part of the app is
+    /// not ready here (`BackendCloudOwnerNotReady`) did not fail: no gap, no "did not finish" line, never "needs you". The
+    /// wait clears an earlier real failure of the same kind; the next good save says "works again" once.
+    @Test func aPlannedWaitIsNeverAFailedSaveAndNeverNeedsHim_fix11() async throws {
+        let mode = WiringWaitMode(), lines = WiringSeen()
+        mode.set(.fails)
+        let w = try await made(stores: [WiringWaitingStore(sourceId: "api", domain: .apiKey, mode: mode)], log: CloudSecretsLog { lines.add($0) })
+        await w.graph.perform(.setup)
+        await w.graph.syncNow()
+        #expect(await w.graph.page().gapKinds == ["API keys"])
+        let level = CloudAccountSnapshot(phase: .signedIn, gate: CloudGate(features: ["cloud"], storageEntitled: true), displayName: "Fixture",
+                                         coverage: [], cloudHead: CloudSequence(4), fetched: CloudSequence(4))
+        for wait in [WiringWaitMode.Mode.filesWaiting, .ownerNotReady] {
+            mode.set(wait)
+            await w.graph.syncNow()
+            let page = await w.graph.page()
+            #expect(page.gaps.isEmpty, "\(wait)")
+            #expect(page.gapKinds.isEmpty, "\(wait)")
+            #expect(BackendCloudSecretsWords.state(page) == BackendCloudSecretsWords.on)
+            let overview = try #require(BackendCloudOverviewBuilder.build(BackendCloudOverviewInput(snapshot: level, passwords: page)))
+            #expect(overview.standing != .needsYou)
+            #expect(BackendCloudStatusLineBuilder.build(.init(snapshot: level, overview: overview)).kind != .needsYou)
+        }
+        #expect(lines.all().filter { $0.contains("saving API keys did not finish") }.count == 1)
+        #expect(lines.all().filter { $0.contains("saving API keys waits: ") }.count == 1)
+        mode.set(.saves)
+        await w.graph.syncNow()
+        #expect(lines.all().filter { $0.contains("saving API keys works again") }.count == 1)
+        #expect(await w.graph.page().gapKinds.isEmpty)
+        #expect(lines.all().allSatisfy(CloudSecretsLog.safe))
+    }
     @Test func oneUnreadableKindDoesNotBlameOrBlockTheOtherEightAndRetriesOnlyTheMissingRegistration() async throws {
         let failing = WiringFlag(), lines = WiringSeen()
         failing.set(true)
@@ -452,7 +484,7 @@ struct CloudSecretsWiringTests {
         // Every source of this version that did not join is named in one plain sentence, on the page and in the tool.
         let expected = BackendCloudSecretsLeanCoverage.notSaved(registered: ["api"])
         #expect(w.graph.notSaved == expected)
-        #expect(expected.count == 15) // every lean source but API keys: keys, key files, AI and GitHub sign-ins, signing, browser data, AI program settings
+        #expect(expected.count == 24) // Every admitted source except API keys, including the seven portable app owners.
         let page = await w.graph.page()
         #expect(page.notSaved == expected)
         #expect(page.skipped.isEmpty)
@@ -504,6 +536,12 @@ struct CloudSecretsWiringTests {
         _ = try await tap.devices()
         #expect(await wire.deviceCalls == 1)
         #expect(try await tap.currentDeviceId() == "fixture-device")
+        // s69: the two lists too (from 22 to 28 Dec the tap did not have them).
+        #expect(try await tap.projectHeads(after: nil, generation: nil) == nil)
+        try await tap.publishProjectHeads([], through: CloudSequence(7))
+        let page = try JSONDecoder().decode(CloudSpaceNames.self, from: Data(#"{"state":"level","list":"l","through":"0","from":"1","packs":[]}"#.utf8))
+        #expect(try await tap.nameSpace(page).named == 3)
+        #expect(await wire.lists == ["read", "files through 7", "packs"])
         await tap.stop()
         #expect(await wire.stopped)
         // Nobody listening (signed out): events still reach the sync core.
@@ -572,6 +610,33 @@ private struct WiringFailingStore: CloudSecretsLogicalStore {
     func validate(_ record: CloudSecretRecord) async throws {}
     func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus { .alreadyPresent }
     func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool { true }
+}
+
+/// fix11 D08: a store that fails for real, waits on purpose (two kinds of planned wait) or saves, as the test says.
+private struct WiringWaitingStore: CloudSecretsLogicalStore {
+    let sourceId: String
+    let inventoryRow = "I13"
+    let domain: CloudSecretsDomain
+    let mode: WiringWaitMode
+    func capture() async throws -> [CloudSecretRecord] {
+        switch mode.get() {
+        case .fails: throw CloudFailure.unavailable
+        case .filesWaiting: throw BackendCloudFilesWaiting()
+        case .ownerNotReady: throw BackendCloudOwnerNotReady()
+        case .saves: return []
+        }
+    }
+    func validate(_ record: CloudSecretRecord) async throws {}
+    func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus { .alreadyPresent }
+    func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool { true }
+}
+
+private final class WiringWaitMode: @unchecked Sendable {
+    enum Mode: Sendable { case fails, filesWaiting, ownerNotReady, saves }
+    private let lock = NSLock()
+    private var value: Mode = .saves
+    func set(_ next: Mode) { lock.withLock { value = next } }
+    func get() -> Mode { lock.withLock { value } }
 }
 
 private final class WiringFlag: @unchecked Sendable {
@@ -661,7 +726,7 @@ private actor WiringPort: CloudSecretsPort {
 }
 
 /// The real transport's place under the event tap: a fixed list of events, and counts of what was passed through.
-private actor WiringWire: CloudTransportPort, CloudSyncWakePort, CloudSyncRegistrationPort {
+private actor WiringWire: CloudSyncEnginePorts {
   /// MAC-NEXT-7 (5): retry back-offs on the fixture clock (100 times faster), never the real one.
   func backoff(milliseconds: Int64) async throws { try await Task.sleep(for: .milliseconds(max(1, milliseconds / 100))) }
     private let stored: [CloudEvent]
@@ -693,4 +758,8 @@ private actor WiringWire: CloudTransportPort, CloudSyncWakePort, CloudSyncRegist
     func stop() async { stopped = true }
     func onWake(_ handler: @escaping @Sendable () async -> Void) async {}
     func currentDeviceId() async throws -> String { "fixture-device" }
+    var lists: [String] = []
+    func projectHeads(after: String?, generation: String?) async throws -> CloudProjectHeadPage? { lists.append("read"); return nil }
+    func publishProjectHeads(_ items: [CloudProjectFileHead], through: CloudSequence) async throws { lists.append("files through " + through.rawValue) }
+    func nameSpace(_ names: CloudSpaceNames) async throws -> CloudSpaceAnswer { lists.append("packs"); return .init(next: nil, named: 3, refused: 0) }
 }

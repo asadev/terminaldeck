@@ -33,7 +33,7 @@ public enum CloudBootFilesRefusal: String, Codable, Sendable, CaseIterable {
         case .path: return "Refused: the file's path is not one plain path inside its folder."
         case .notListed: return "Refused: not a boot file. Only instruction files, agents, skills and commands travel."
         case .hidden: return "Refused: hidden files never travel."
-        case .never: return "Refused: this file belongs to one Mac only, or is a sign-in or key file; it never travels."
+        case .never: return "Refused: this file belongs to one Mac or uses saved passwords; it never travels as an ordinary instruction file."
         case .rebuildable: return "Refused: installed packages, and an AI app's own bin and download cache, are not boot files."
         }
     }
@@ -85,7 +85,7 @@ public enum CloudBootFilesRules {
         switch kind {
         case .project: return ["CLAUDE.md", "AGENTS.md", "GEMINI.md"]
         case .claude: return ["CLAUDE.md"]
-        case .codex: return ["AGENTS.md"]
+        case .codex: return ["AGENTS.md", "transcription-history.jsonl"]
         case .gemini: return ["GEMINI.md"]
         case .agents: return []
         }
@@ -98,8 +98,8 @@ public enum CloudBootFilesRules {
         case .project: return [".claude/agents", ".claude/skills", ".claude/commands", ".claude/hooks", ".claude/rules", ".agents",
                                ".codex/agents", ".codex/skills", ".codex/rules", ".codex/plugins", ".claude/plugins",
                                ".gemini/agents", ".gemini/commands", ".gemini/hooks", ".gemini/skills", ".gemini/extensions"]
-        case .claude: return ["agents", "skills", "commands", "rules", "hooks", "plugins"]
-        case .codex: return ["skills", "agents", "rules", "plugins"]
+        case .claude: return ["agents", "skills", "commands", "rules", "hooks", "plugins", "plans", "tasks", "file-history", "scheduled-tasks", "agent-memory-local", "uploads"]
+        case .codex: return ["skills", "agents", "rules", "plugins", "automations", "plans", "tasks", "file-history", "dictation-history", "visualizations", "pets"]
         case .gemini: return ["skills", "agents", "commands", "hooks", "extensions"]
         case .agents: return ["skills"]
         }
@@ -110,9 +110,20 @@ public enum CloudBootFilesRules {
     public static func setupFiles(_ kind: CloudBootFilesPlaceKind) -> [String] {
         switch kind {
         case .project: return [".claude/settings.json", ".codex/hooks.json", ".codex/config.toml", ".gemini/settings.json"]
-        case .claude, .gemini: return ["settings.json"]
+        case .claude: return ["settings.json", "launch.json"]
+        case .gemini: return ["settings.json"]
         case .codex: return ["config.toml", "hooks.json"]
         case .agents: return []
+        }
+    }
+    /// Saved work can contain original source edits and private prompts. It always
+    /// uses sealed file parts, including files whose names do not mention secrets.
+    public static func privateWork(kind: CloudBootFilesPlaceKind, relative: String) -> Bool {
+        let first = relative.split(separator: "/").first.map(String.init) ?? ""
+        switch kind {
+        case .claude: return ["plans", "tasks", "file-history", "scheduled-tasks", "agent-memory-local", "uploads"].contains(first)
+        case .codex: return ["automations", "plans", "tasks", "file-history", "dictation-history", "visualizations", "pets", "transcription-history.jsonl"].contains(first)
+        case .project, .gemini, .agents: return false
         }
     }
     public static let portableSetupNames: Set<String> = ["settings.json", "hooks.json", "config.toml", "mcp.json", "mcp_config.json", "mcp-config.json", ".mcp.json", "permissions.json", "plugin.json", "gemini-extension.json"]
@@ -206,9 +217,10 @@ public enum CloudBootFilesRules {
     public static let exclusions = [
         "AI settings, guards and plugin configuration travel; passwords and keys use saved passwords, together with MCP servers.",
         "Files named for one Mac only (\"local\" in the name) stay on that Mac.",
-        "Sign-in and credential files never travel.",
-        "The AI's own memory and conversation folders are not boot files.",
-        "Credentials and runtime state stay with their own owners. Skill and plugin assets travel as original bytes."
+        "Sign-ins and credential files use saved passwords.",
+        // fix11 D19: plain words, and no "stays on its Mac" (his rule: every kind of his travels).
+        "Saved plans, tasks and edit history travel with saved passwords.",
+        "Private files travel with saved passwords, exactly as they are."
     ]
 
     // MARK: Paths
@@ -283,11 +295,12 @@ public enum CloudBootFilesRules {
     /// Text: valid UTF-8 with no zero byte.
     public static func isText(_ bytes: Data) -> Bool { !bytes.contains(0) && String(data: bytes, encoding: .utf8) != nil }
 
-    /// Instructions remain text; skill/plugin/extension assets keep their original binary bytes.
+    /// Top-level instructions remain text; files inside instruction folders keep their original bytes.
     public static func acceptsContent(kind: CloudBootFilesPlaceKind, relative: String, bytes: Data) -> Bool {
         if isText(bytes) { return true }
-        let parts = relative.split(separator: "/")
-        return ["skills", "plugins", "extensions"].contains { parts.contains(Substring($0)) }
+        // All files below an instruction folder keep their original bytes. Top-level
+        // instruction documents remain text. Name, cache and link checks still apply.
+        return relative.contains("/") && refusal(kind: kind, relative: relative) == nil
     }
 
     // MARK: The decision

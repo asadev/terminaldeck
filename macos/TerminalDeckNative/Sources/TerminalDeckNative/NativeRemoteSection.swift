@@ -169,25 +169,6 @@ final class RemoteSectionModel {
         }
     }
 
-    func pair() {
-        run("pair", done: nil) { [weak self] in
-            self?.pairing = nil
-            self?.pairingURL = nil
-            if self?.state?.running != true {
-                let started = try await RemoteCall.invoke("remote:start")
-                guard RemoteRead.state(status: started, devices: [])?.running == true else {
-                    throw RemoteError("Could not start device access. Open Device access and try again.")
-                }
-            }
-            let raw = try await RemoteCall.invoke("remote:pair")
-            guard let minted = RemoteRead.pairing(raw) else {
-                throw RemoteError("The main process did not return a pairing code.")
-            }
-            self?.pairing = minted
-            self?.pairingURL = (raw as? [String: Any])?["pairingURL"] as? String
-        }
-    }
-
     func closePairing() {
         pairingURL = nil
         pairing = nil

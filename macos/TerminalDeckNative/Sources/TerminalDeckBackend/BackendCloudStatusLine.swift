@@ -134,6 +134,16 @@ public enum BackendCloudStatusLineWords {
     public static func sending(_ count: Int) -> String {
         count <= 0 ? "Sending changes…" : count == 1 ? "Sending 1 change…" : "Sending " + BackendCloudPageCounts.number(count) + " changes…"
     }
+    /// fix11 C05: a file goes up in 32 KB pieces, one queued row each, so the pieces are never counted as changes:
+    /// "Sending 191 changes and your files…", "Sending your files…" when only files wait.
+    public static func sending(_ count: Int, files: Bool) -> String {
+        guard files else { return sending(count) }
+        if count <= 0 { return "Sending your files…" }
+        return (count == 1 ? "Sending 1 change" : "Sending " + BackendCloudPageCounts.number(count) + " changes") + " and your files…"
+    }
+    /// fix11 C03: saved passwords that are not in the Cloud yet and are tried again by this Mac itself: a calm line,
+    /// never "needs you" (the Cloud page names the kinds).
+    public static let passwordsNotYet = "Some saved passwords are not in your Cloud yet · it tries again by itself"
     public static func getting(_ count: Int?) -> String {
         guard let count, count > 0 else { return "Getting changes…" }
         return count == 1 ? "Getting 1 change…" : "Getting " + BackendCloudPageCounts.number(count) + " changes…"
@@ -181,9 +191,16 @@ public enum BackendCloudStatusLineBuilder {
         let digits = text[range].prefix { !$0.isLetter }.filter(\.isNumber)
         return Int(digits).flatMap { $0 > 0 ? $0 : nil }
     }
+    /// fix11 C03: waiting entries of the Cloud page that clear by themselves (their own words say so).
+    static let quietWaits: Set<String> = ["passwords:gaps", "files:blocked", "files:home"]
     /// What one waiting entry of the Cloud page's summary is, in a few words; nil = not something he must do.
     static func need(_ item: BackendCloudOverview.Waiting) -> String? {
         if isGap(item.id) { return nil }
+        // fix11 C03/C19 (owner, 23 Dec: "this button in the corner is always showing something needs me about cloud"):
+        // saved passwords not in the Cloud yet (a kind held for an older Mac, a save this Mac tries again by itself) and
+        // instruction files that wait for a folder or clear by themselves are nothing he can do. The Cloud page still
+        // lists them; the line never says "needs you" for them.
+        if quietWaits.contains(item.id) { return nil }
         if ["memory:missing", "memory:held", "cloudFolder:missing", "cloudFolder:held", "artifacts:missing", "artifacts:held"].contains(item.id) { return nil }
         if item.id == "choose-devices" || item.id.hasPrefix("device:") || item.id.hasPrefix("key:") { return BackendCloudStatusLineWords.device }
         if item.id.hasPrefix("passwords:approval:") { return BackendCloudStatusLineWords.passwordsRequest }
@@ -238,7 +255,7 @@ public enum BackendCloudStatusLineBuilder {
         if input.progressRead {
             if snapshot.baseline != nil { return .init(kind: .sending, text: W.firstCopy, canSyncNow: true) }
             if snapshot.waitingRecords > 0 || (snapshot.blockedRecords > 0) {
-                return .init(kind: .sending, text: W.sending(snapshot.waitingRecords), canSyncNow: true)
+                return .init(kind: .sending, text: W.sending(snapshot.waitingChanges, files: snapshot.waitingFileParts > 0), canSyncNow: true)
             }
             if snapshot.catchingUp == true { return .init(kind: .getting, text: W.getting(snapshot.behindBy), canSyncNow: true) }
         }
@@ -247,6 +264,10 @@ public enum BackendCloudStatusLineBuilder {
         }
         // 5. A pass he asked for, with nothing moving that has a number yet.
         if input.syncingNow { return .init(kind: .checking, text: W.checkingNow, canSyncNow: true) }
+        // fix11 C03: nothing moves and saved passwords wait to go up by themselves: say so calmly, never "needs you".
+        if input.overview?.waiting.contains(where: { $0.id == "passwords:gaps" }) == true {
+            return .init(kind: .checking, text: W.passwordsNotYet, canSyncNow: true)
+        }
         // 6. Level: the Cloud page's own "Up to date" (every kind complete, nothing queued, held or waiting), and the
         // memory question read since start-up.
         if let notice = W.removedTonight(input.binGroups, now: now) {

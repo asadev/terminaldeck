@@ -319,6 +319,21 @@ final class BackendFoundationTestsS6C1Artifacts: XCTestCase {
         let m = try await mine.value, t = try await theirs.value
         XCTAssertEqual(m["cancelled"].bool, false); XCTAssertEqual(t["cancelled"].bool, false)
     }
+    func testListsReadForDevicesUnderOneIdentityDoNotEndEachOther() async throws {
+        let gate = S6C1Gate(), idx = gated(gate), c = ctx("app")
+        let page = Task { try await idx.list(project: "/tmp", context: c) }
+        let phone = Task { try await idx.list(project: "/tmp", context: c, slot: "phone") }
+        let web = Task { try await idx.list(project: "/tmp", context: c, slot: "web") }
+        await waitStarted(gate, 3); await gate.release()
+        let p = try await page.value, o = try await phone.value, w = try await web.value
+        XCTAssertEqual(p["cancelled"].bool, false); XCTAssertEqual(o["cancelled"].bool, false); XCTAssertEqual(w["cancelled"].bool, false)
+        let again = S6C1Gate(), other = gated(again)
+        let waiting = Task { try await other.list(project: "/tmp", context: c, slot: "phone") }
+        await waitStarted(again, 1)
+        await other.cancel(ownerID: "app")
+        let ended = await throwsCancel(waiting)
+        XCTAssertTrue(ended, "the owner's going still ends them")
+    }
     func testStopsEverythingAWindowAskedForWhenTheWindowGoes() async throws {
         let gate = S6C1Gate(), idx = gated(gate), ownerContext = { @Sendable (o: String) -> NativeRPCContext in NativeRPCContext(caller: .nativeApp, ownerID: o) }
         let list = Task { try await idx.list(project: "/tmp", context: ownerContext("w7")) }

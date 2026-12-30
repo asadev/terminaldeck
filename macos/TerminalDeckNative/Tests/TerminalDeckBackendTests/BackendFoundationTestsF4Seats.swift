@@ -270,6 +270,37 @@ final class BackendFoundationTestsF4Seats: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// `security -i` cuts a line off at 4,096 bytes: a longer login is handed over whole, as arguments.
+    func testALoginTooLongForOneInputLineIsHandedOverWhole() async throws {
+        try await withRig { r in
+            let ticket = r.seated()
+            r.tickets.retarget("s1", to: "system")
+            _ = try await r.run(await r.answer(Self.find(ticket, Self.dirs["a"])))
+            let long = BackendF4ClaudeLogin(String(repeating: "x", count: 5_000))
+            _ = try await r.run(await r.answer(Self.add(ticket, Self.dirs["a"], long)))
+            let last = r.ran.value.last
+            XCTAssertEqual(last?.argv, ["add-generic-password", "-U", "-a", "me", "-s", "Claude Code-credentials", "-X", Self.hex(long)])
+            XCTAssertNil(last?.stdin)
+            // The longest login that still goes over stdin fits the tool's line.
+            for length in 1_900...2_100 {
+                let command = Server.keychainCommand(.add(slot: Self.slot, suffix: nil, value: String(repeating: "y", count: length)), service: "Claude Code-credentials", user: "me")
+                XCTAssertLessThan(command.stdin?.utf8.count ?? 0, 4_096)
+            }
+        }
+    }
+
+    /// A save the keychain refused is "locked": the agent keeps its login and tries again.
+    func testARefusedKeychainSaveIsNotNow() async throws {
+        try await withRig { r in
+            let ticket = r.seated()
+            r.tickets.retarget("s1", to: "system")
+            _ = try await r.run(await r.answer(Self.find(ticket, Self.dirs["a"])))
+            r.keychainAnswer.value = Answer(code: 1, stdout: "", stderr: "refused")
+            let saved = try await r.run(await r.answer(Self.add(ticket, Self.dirs["a"], BackendF4ClaudeLogin("NEW"))))
+            XCTAssertEqual(saved.code, BackendAccountShimParsing.exitLocked)
+        }
+    }
+
     // seats.test.ts:229
     func testPreVaultAccountIsMovedInFromItsOwnItemOnFirstUseThenAnsweredFromTheVault() async throws {
         try await withRig { r in

@@ -61,7 +61,7 @@ public enum BackendSessionSwitchCodexCarry {
         return found.count == 1 ? found.values.first : nil
     }
     /// TS carryCodexThread: the path it was put at, or nil when it could not be
-    /// put there (the switch then starts fresh). Never throws.
+    /// put there (the switch is then refused). Never throws.
     public static func carry(_ thread: Thread, targetHome: String) -> URL? {
         let parts = thread.relative.split(separator: "/").map(String.init)
         guard parts.count == 4, parts.prefix(3).allSatisfy({ $0.range(of: #"^\d{2,4}$"#, options: .regularExpression) != nil }),
@@ -88,5 +88,16 @@ public enum BackendSessionSwitchCodexCarry {
             else { try FileManager.default.moveItem(at: temporary, to: target) }
             return target
         } catch { return nil }
+    }
+    /// Until 25 Dec 2026 a session on a named account really ran on the Mac's own login, so its conversation lies in
+    /// that folder (`macHome`), and `codex resume` in the account's own folder finds nothing or an older copy. It is
+    /// copied over before such a session is continued. A copy there that went another way stays the one that is used.
+    static func bringFromMacLogin(id: String, cwd: String, macHome: String, accountHome: String) {
+        guard NativeTranscriptPaths.canonical(macHome) != NativeTranscriptPaths.canonical(accountHome),
+              let thread = try? find(home: macHome, cwd: cwd, startedAt: 0, knownID: id) else { return }
+        let target = URL(fileURLWithPath: accountHome).appendingPathComponent("sessions", isDirectory: true).appendingPathComponent(thread.relative)
+        guard let existing = try? BackendSessionSwitchCarryTarget.existing(source: thread.file, target: target),
+              existing == .none || existing == .older else { return }
+        _ = carry(thread, targetHome: accountHome)
     }
 }

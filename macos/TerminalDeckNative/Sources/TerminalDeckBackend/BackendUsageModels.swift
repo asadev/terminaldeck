@@ -96,7 +96,8 @@ public enum BackendUsagePlanParser {
         return nil
     }
     public static func parse(screen: String) -> Parsed? {
-        let clean = screen.replacingOccurrences(of: "\u{001B}\\[[0-?]*[ -/]*[@-~]", with: "", options: .regularExpression)
+        let codes = BackendKeptPatterns.regex("\u{001B}\\[[0-?]*[ -/]*[@-~]")
+        let clean = codes?.stringByReplacingMatches(in: screen, range: NSRange(location: 0, length: screen.utf16.count), withTemplate: "") ?? screen
         let lines = clean.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         let heading = "^Current\\s+(session|week)\\b(?:\\s*\\(([^)]*)\\))?\\s*$"
         var limits: [BackendUsagePlanLimit] = [], seen = Set<String>()

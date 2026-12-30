@@ -126,9 +126,13 @@ private actor BackendRemoteHostWebSocket {
     private var sendingBytes = 0
     private var heartbeat: Task<Void, Never>?
     private var awaitingPong = false
+    /// One message (98 KB at most) not taken for this long: the other side stopped reading. The ping waits in the same
+    /// line behind it, so only this ends such a connection; the page connects again when it is back.
+    private static let longestWrite = 15.0
     init(connection: NWConnection, host: BackendRemoteHost, allowedHosts: Set<String>, webRoot: URL?, queue: DispatchQueue) {
         self.connection = connection; self.host = host; hosts = allowedHosts; root = webRoot; self.queue = queue
-        output = .init { data, done in connection.send(content: data, completion: .contentProcessed { done($0) }) }
+        output = .init(write: { data, done in connection.send(content: data, completion: .contentProcessed { done($0) }) },
+                       stuck: { connection.forceCancel() })
     }
     func run() async {
         guard !closed else { return }
@@ -301,7 +305,7 @@ private actor BackendRemoteHostWebSocket {
         guard sendingBytes + frame.count <= 1024 * 1024 else { throw NativeRPCError(code: "backpressure", message: "The remote output queue is full") }
         sendingBytes += frame.count
         defer { sendingBytes -= frame.count }
-        try await output.send(frame, grant: grant)
+        try await output.send(frame, grant: grant, longest: Self.longestWrite)
     }
     private func sendRaw(_ data: Data) async throws { try await output.send(data) }
     private func http(_ status: Int, _ reason: String, _ data: Data, contentType: String = "text/plain", length: Int? = nil) async throws {

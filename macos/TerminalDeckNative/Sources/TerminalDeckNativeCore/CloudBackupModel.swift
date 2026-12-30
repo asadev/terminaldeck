@@ -67,9 +67,15 @@ public struct CloudBackupManifest: Codable, Equatable, Sendable {
   public let blocked: [String]
   public let inventoryDigest: String
 }
+/// The send queue takes no more right now. What went before is kept, and the same call goes on from there later.
+public struct CloudBackupQueueFull: Error {
+  public init() {}
+}
 public struct CloudBackupSnapshot: Sendable {
   public let manifest: CloudBackupManifest
   public let root: CloudBlobRef
+  /// The record as it was handed over (its parent is the last part when the copy went in parts).
+  public let operation: CloudOperation
   public let localReceipt: CloudLocalReceipt
   public let queuedContentChunks: Int
   public let reusedContentChunks: Int

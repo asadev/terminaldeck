@@ -20,7 +20,12 @@ enum NativeSessionEndedLook {
         let action: String?
     }
 
-    static func words(_ end: SessionEnd?, notice: SessionEndNotice) -> Words {
+    /// `continues`: an AI session that something outside ended, whose conversation can go on here (27 Dec).
+    static func words(_ end: SessionEnd?, notice: SessionEndNotice, continues: Bool = false) -> Words {
+        if continues {
+            return Words(tone: .stopped, symbol: "power", title: "This session was stopped",
+                         detail: "Something outside Terminal Deck ended it. Its last screen is still here.", action: "Continue this conversation")
+        }
         if case .exited(let code)? = end {
             let failed = (code ?? 0) != 0
             return Words(tone: failed ? .error : .finished, symbol: failed ? "exclamationmark" : "checkmark",
@@ -44,12 +49,13 @@ struct NativeSessionEndedPage: View {
     let act: ((SessionEndNotice.ActionID) -> Void)?
     /// "Close session"; nil leaves it out.
     var close: (() -> Void)? = nil
+    var continues = false
 
     var body: some View {
         ZStack {
             // The last screen can still be scrolled and copied from: the veil takes no clicks.
             ground.opacity(0.62).allowsHitTesting(false)
-            NativeSessionEndedCard(notice: end.notice, act: act, end: end, close: close)
+            NativeSessionEndedCard(notice: end.notice, act: act, end: end, close: close, continues: continues)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -64,11 +70,13 @@ struct NativeSessionEndedCard: View {
     /// Which ending it is, for the plain words; nil keeps the notice's own.
     var end: SessionEnd? = nil
     var close: (() -> Void)? = nil
+    /// The blue button continues this session's own conversation.
+    var continues = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        let words = NativeSessionEndedLook.words(end, notice: notice)
+        let words = NativeSessionEndedLook.words(end, notice: notice, continues: continues)
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         VStack(spacing: 0) {
             Image(systemName: words.symbol).font(.system(size: 17, weight: .semibold))
@@ -90,7 +98,7 @@ struct NativeSessionEndedCard: View {
             .fixedSize(horizontal: false, vertical: true)
             .padding(.top, 5)
             if let action = notice.action, let act {
-                Button { act(action.id) } label: {
+                Button { act(continues ? .continue : action.id) } label: {
                     Text(words.action ?? action.label)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Color.white)

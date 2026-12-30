@@ -125,11 +125,45 @@ struct DeviceOpenView: View {
     }
 }
 
+/// The Screens page's large phone: the same stage, live and under his hand, inside the page.
+struct NativeDevicePageStage: View {
+    struct Look {
+        let screens: NativeScreensModel
+        /// The device and its shape while it is not open yet.
+        var device: DeviceDetails
+        var shape: CGSize
+        /// Over the live picture: the last picture, or one quiet word. Neither: the live picture alone.
+        var picture: CGImage?
+        var word: String
+        /// A dropped picture is said only for a device that still runs.
+        var showsFailure: Bool
+    }
+    let model: NativeSimulatorModel
+    let look: Look
+    /// DeviceStage keeps this much free around the device.
+    static let inset: CGFloat = 12
+    var body: some View { DeviceStage(model: model, page: look) }
+}
+
+/// The device's own buttons under the large phone in the Screens page: one capsule, and a round one to turn it.
+struct NativeDevicePageBar: View {
+    let model: NativeSimulatorModel
+    static let height: CGFloat = NativeScreensCapsule<EmptyView>.height
+    var body: some View {
+        ZStack {
+            Color.clear.frame(width: 1, height: Self.height) // its room is there before the device opens: nothing moves
+            if model.device != nil { DeviceToolbar(model: model, showsDeviceBack: false, page: true).fixedSize() }
+        }
+        .onExitCommand { model.escapeInspect() }
+    }
+}
+
 /// The floating device window's strip: the device's action buttons on glass, a close and a move-back
 /// button, and (while annotating) the Annotate card under them. Its own small window under the phone.
 struct NativeDeviceControlStrip: View {
     @Bindable var model: NativeSimulatorModel
-    var moveBack: () -> Void
+    /// Nil: this phone came from no panel, so there is none to go back to and the button is not there.
+    var moveBack: (() -> Void)?
     var close: () -> Void
     var resized: () -> Void
 
@@ -142,7 +176,7 @@ struct NativeDeviceControlStrip: View {
                 // hover-revealed window buttons did not appear, so a device in its own window could not be
                 // closed at all (Asad 24 Oct, finding 7). The strip is always on screen, so these always are.
                 Divider().frame(height: 18).padding(.horizontal, 2)
-                stripButton("Move back to the panel", "arrow.down.left.square", moveBack)
+                if let moveBack { stripButton("Move back to the panel", "arrow.down.left.square", moveBack) }
                 stripButton("Close this window", "xmark", close)
             }
             .labelStyle(.iconOnly)
@@ -234,11 +268,50 @@ private struct StatusLine: View {
 private struct DeviceToolbar: View {
     @Bindable var model: NativeSimulatorModel
     var showsDeviceBack = true
+    /// The Screens page: two floating capsules, and only what stands nowhere else on that page.
+    var page = false
     @State private var shotShown = false
 
     var body: some View {
+        Group { if page { capsules } else { bar } }
+            .labelStyle(.iconOnly)
+            .onChange(of: model.shot == nil) { _, gone in if gone { shotShown = false } }
+    }
+
+    private var capsules: some View {
+        HStack(spacing: 9) {
+            if let device = model.device {
+                NativeScreensCapsule {
+                    if device.buttons.contains("back") { NativeScreensButton("Back", "arrow.backward") { model.button("back") } }
+                    if device.buttons.contains("home") { NativeScreensButton("Home", "square.grid.3x3.fill") { model.button("home") } }
+                    NativeScreensButton("Take a picture", "camera.viewfinder", action: shoot)
+                        .popover(isPresented: $shotShown, arrowEdge: .bottom) { ShotPopover(model: model, shown: $shotShown) }
+                    if let recorder = NativeSimRecorder.of(model), recorder.canRecord {
+                        NativeSimRecordControls(recorder: recorder).font(.system(size: 15)).foregroundStyle(.primary).padding(.horizontal, 3)
+                    }
+                    NativeScreensButton("Annotate", "cursorarrow", on: model.inspecting) { model.toggleInspect() }
+                    if NativeSimPanelTools.of(model) == nil { NativeFIXESDeviceSendButton(model: model).padding(.horizontal, 3) }
+                }
+                if device.canRotate {
+                    NativeScreensCapsule { NativeScreensButton("Rotate", "rectangle.portrait.rotate") { Task { await model.rotate() } } }
+                }
+            }
+        }
+    }
+
+    private func shoot() {
+        // A card still open (not sent, not cancelled) comes back as it was.
+        if NativeSimPanelTools.of(model)?.snipBox != nil { return }
+        if model.shot != nil { shotShown = true; return }
+        Task {
+            await model.screenshot()
+            shotShown = model.shot != nil
+        }
+    }
+
+    private var bar: some View {
         let device = model.device
-        HStack(spacing: 6) {
+        return HStack(spacing: 6) {
             if showsDeviceBack {
                 Button {
                     model.back()
@@ -281,15 +354,7 @@ private struct DeviceToolbar: View {
                     if device.canRotate { tool("Rotate", "rotate.right") { Task { await model.rotate() } } }
                 }
 
-                tool("Screenshot", "camera") {
-                    // A card still open (not sent, not cancelled) comes back as it was.
-                    if NativeSimPanelTools.of(model)?.snipBox != nil { return }
-                    if model.shot != nil { shotShown = true; return }
-                    Task {
-                        await model.screenshot()
-                        shotShown = model.shot != nil
-                    }
-                }
+                tool("Screenshot", "camera", action: shoot)
                 .popover(isPresented: $shotShown, arrowEdge: .bottom) {
                     ShotPopover(model: model, shown: $shotShown)
                 }
@@ -331,10 +396,8 @@ private struct DeviceToolbar: View {
                 }
             }
         }
-        .labelStyle(.iconOnly)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .onChange(of: model.shot == nil) { _, gone in if gone { shotShown = false } }
     }
 
     private func tool(_ label: String, _ symbol: String, action: @escaping () -> Void) -> some View {
@@ -353,6 +416,8 @@ private struct DeviceToolbar: View {
 
 private struct DeviceStage: View {
     let model: NativeSimulatorModel
+    /// The Screens page: the shape before the picture arrives, and what lies on the picture meanwhile.
+    var page: NativeDevicePageStage.Look? = nil
     @Environment(\.phoneFrameDragsWindow) private var dragsWindow
 
     var body: some View {
@@ -360,8 +425,9 @@ private struct DeviceStage: View {
             // A frame only once the screen's shape is known (never guessed from the space on offer).
             // One structure with or without it, so the live screen view is never rebuilt (a rebuilt
             // one reports the window hidden as it leaves, and the picture stops).
-            let content = model.frameContent ?? geometry.size
-            let frame = model.frameContent == nil ? nil : NativePhoneFrame.spec(for: model.device, content: content)
+            let known = model.frameContent ?? page?.shape
+            let content = known ?? geometry.size
+            let frame = known == nil ? nil : NativePhoneFrame.spec(for: model.device ?? page?.device, content: content)
             let layout = frame?.layout(content: content, in: geometry.size)
             let hole = layout?.screen ?? CGRect(origin: .zero, size: geometry.size)
             let radius = layout.map { $0.unit * (frame?.screenRadius ?? 0) } ?? 0
@@ -410,6 +476,11 @@ private struct DeviceStage: View {
             DeviceScreenSurface(model: model, cornerRadius: cornerRadius, snipping: tools?.snipping ?? false,
                                 onSnip: tools.map { tools in { box in tools.snipped(box) } })
 
+            // Where an agent just tapped or swiped (the phone's own window only; a session's panel stays as it is).
+            if dragsWindow, let id = model.device?.id {
+                NativeScreensTouchMark(deviceID: id, fitted: fitted)
+            }
+
             // The snip being written about stays marked on the screen until Send or Cancel.
             if let box = tools?.snipBox {
                 let rect = DeviceGeometry.viewRect(NormRect(x: box.minX, y: box.minY, width: box.width, height: box.height), in: fitted)
@@ -426,7 +497,10 @@ private struct DeviceStage: View {
                     .allowsHitTesting(false)
             }
 
-            if model.videoSize == nil {
+            if let page {
+                NativeScreensCover(picture: page.picture, word: page.word)
+                NativeScreensTouchMark(deviceID: page.device.id, model: page.screens, fitted: fitted)
+            } else if model.videoSize == nil {
                 Text("Starting the live picture…")
                     .font(.callout)
                     .foregroundStyle(cornerRadius > 0 ? AnyShapeStyle(Color.white.opacity(0.7)) : AnyShapeStyle(.secondary))
@@ -434,7 +508,7 @@ private struct DeviceStage: View {
                     .allowsHitTesting(false)
             }
 
-            if let failure = model.directFailure {
+            if let failure = model.directFailure, page?.showsFailure ?? true {
                 DirectFailureCard(reason: failure.reason,
                                   retry: { model.retryDirect() },
                                   useStreaming: { model.useStreamingAnyway() })

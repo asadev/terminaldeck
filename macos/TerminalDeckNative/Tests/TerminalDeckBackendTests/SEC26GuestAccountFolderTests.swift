@@ -125,6 +125,72 @@ final class SEC26GuestAccountFolderTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.owner.path).sorted(), [".credentials.json", "settings.json"])
     }
 
+    /// A guest's chat brings no list of its own: the fence itself takes the owner's SSH agent and GitHub tokens out,
+    /// and keeps the stand-in helper a phone's terminal start brings.
+    func testEveryFencedStartLosesTheOwnersSSHAgentAndGitHubTokens() async throws {
+        let f = try fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let chat = try await guestLaunch(f)
+        let inherited = ["SSH_AUTH_SOCK": "/owner/agent", "GH_TOKEN": "owner", "GITHUB_TOKEN": "owner", "GIT_SSH_COMMAND": "ssh -i /owner/key", "KEEP": "yes"]
+        let environment = try BackendSessionEnvironment.forSession(id: "guest-chat", inherited: inherited,
+            spawn: .init(provider: "claude", command: chat.command, args: chat.args, path: "/usr/bin:/bin", env: chat.environment, removeEnv: chat.removeEnvironment))
+        for name in BackendRemoteServeGitGuest.ownerLoginVariables { XCTAssertNil(environment[name], name) }
+        XCTAssertEqual(environment["KEEP"], "yes")
+        let terminal = try await f.confinement.resolve(command: "/bin/sh", args: ["-c", "true"], input: .init(cwd: f.project.path), account: f.account,
+            context: .init(deviceBoundary: .init(deviceKey: "guest-phone", folder: f.project.path), environmentOverrides: ["GIT_ASKPASS": "/stand-in"]))
+        XCTAssertEqual(terminal.environment["GIT_ASKPASS"], "/stand-in"); XCTAssertFalse(terminal.removeEnvironment.contains("GIT_ASKPASS"))
+        XCTAssertTrue(terminal.removeEnvironment.contains("SSH_AUTH_SOCK"))
+        // The person's own start (no fence) keeps them.
+        let own = try await f.confinement.resolve(command: "/bin/sh", args: ["-c", "true"], input: .init(cwd: f.project.path), account: f.account, context: .init())
+        XCTAssertFalse(own.removeEnvironment.contains("SSH_AUTH_SOCK"))
+    }
+
+    /// git ends at once when it may not read its global settings: the stand-in settings and the login helper lie in the
+    /// device's own home, which the fence opens. A link planted there is never followed by the next start.
+    func testGitWorksInsideTheFenceWithItsStandInSettings() async throws {
+        let f = try fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let desk = BackendRemoteServeCredentials(directory: f.data.appendingPathComponent("remote"), bind: { _ in 4321 })
+        let grant = try await desk.openGuestSession(deviceID: "guest-phone")
+        let launch = try await f.confinement.resolve(command: "/bin/sh", args: ["-c", "true"], input: .init(cwd: f.project.path), account: f.account,
+            context: .init(deviceBoundary: .init(deviceKey: "guest-phone", folder: f.project.path),
+                           environmentOverrides: grant.environment.set, removeEnvironment: Set(grant.environment.remove)))
+        let result = try await runAsGuest(f, launch, """
+            git init -q . && git status --porcelain && git config --global user.email guest@example.com \
+              && test -x "$GIT_ASKPASS" && cat "$GIT_ASKPASS" >/dev/null && echo git-works
+            """)
+        XCTAssertTrue(result.output.contains("git-works"), result.output)
+        let config = try XCTUnwrap(grant.environment.set["GIT_CONFIG_GLOBAL"]), folder = URL(fileURLWithPath: config).deletingLastPathComponent().path
+        XCTAssertTrue(try String(contentsOfFile: config, encoding: .utf8).contains("guest@example.com"))
+
+        try await runAsGuest(f, launch, "d=$(dirname \"$GIT_CONFIG_GLOBAL\"); rm -rf \"$d\" && ln -s \"$OWNER\" \"$d\"")
+        XCTAssertTrue(isLink(folder))
+        _ = try await desk.openGuestSession(deviceID: "guest-phone")
+        XCTAssertFalse(isLink(folder))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: f.owner.path).sorted(), [".credentials.json", "settings.json"])
+        await desk.stop()
+    }
+
+    func testAGuestThatLinksItsHistoryToTheOwnersGetsItsOwnHistoryBack() async throws {
+        let f = try fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
+        let owners = f.owner.appendingPathComponent("projects")
+        try FileManager.default.createDirectory(at: owners, withIntermediateDirectories: true)
+        let first = try await guestLaunch(f)
+        let swapped = try await runAsGuest(f, first, """
+            rm -rf "$HOME/.claude/projects" "$CLAUDE_CONFIG_DIR/projects" "$HOME/.hushlogin"
+            ln -s "$OWNER/projects" "$HOME/.claude/projects" && ln -s "$OWNER/projects" "$CLAUDE_CONFIG_DIR/projects" \\
+              && ln -s "$OWNER/planted" "$HOME/.hushlogin" && echo swapped
+            """)
+        XCTAssertTrue(swapped.output.contains("swapped"), "the device home is the guest's to change")
+
+        _ = try await guestLaunch(f)
+        for folder in [f.deviceHome + "/.claude/projects", f.deviceFolder + "/projects"] {
+            XCTAssertFalse(isLink(folder), folder)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder), folder)
+        }
+        XCTAssertFalse(isLink(f.deviceHome + "/.hushlogin"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.owner.appendingPathComponent("planted").path), "nothing is made through the link")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: owners.path), "the owner's history stays")
+    }
+
     func testCodexAndGeminiSeedsKeepOnlyPreferences() throws {
         let f = try fixture(); defer { try? FileManager.default.removeItem(at: f.root) }
         let toml = f.root.appendingPathComponent("config.toml")

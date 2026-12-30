@@ -46,15 +46,20 @@ final class DeviceScreenPlayer {
     /// second, the last one always) for `onSignature`, so a change can be noticed
     /// without ever pausing the video.
     var signing = false {
-        didSet { if !signing && !narrating { signPending = false } }
+        didSet { if !signs { signPending = false } }
     }
     var onSignature: ((ScreenSignature) -> Void)?
     /// Recording with "Talk while recording": the same fingerprints, for the narration's
     /// screen changes (lane NARR). Independent of Inspect, so either can stop alone.
     var narrating = false {
-        didSet { if !signing && !narrating { signPending = false } }
+        didSet { if !signs { signPending = false } }
     }
     var onNarrationSignature: ((ScreenSignature) -> Void)?
+    /// The Screens page reads the same fingerprints: a plain white sheet keeps the last picture (NativeScreensStill).
+    var onScreensSignature: ((ScreenSignature) -> Void)? {
+        didSet { if !signs { signPending = false } }
+    }
+    private var signs: Bool { signing || narrating || onScreensSignature != nil }
 
     private(set) var pictureSize: CGSize?
     private var format: CMVideoFormatDescription?
@@ -453,7 +458,7 @@ final class DeviceScreenPlayer {
 
     private func sign() {
         let forInspect = signing && onSignature != nil, forNarration = narrating && onNarrationSignature != nil
-        guard forInspect || forNarration else { return }
+        guard forInspect || forNarration || onScreensSignature != nil else { return }
         let now = CACurrentMediaTime()
         let wait = signedAt + Self.signEvery - now
         if wait > 0 {
@@ -483,6 +488,7 @@ final class DeviceScreenPlayer {
         if let signature {
             if forInspect { onSignature?(signature) }
             if forNarration { onNarrationSignature?(signature) }
+            onScreensSignature?(signature)
         }
     }
 
@@ -891,7 +897,10 @@ final class DeviceScreenNSView: NSView {
     required init?(coder: NSCoder) { fatalError("not used") }
 
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
+    /// A picture on the Screens page: no click, no key and no focus ever reaches it.
+    var watchOnly = false
+    override var acceptsFirstResponder: Bool { !watchOnly }
+    override func hitTest(_ point: NSPoint) -> NSView? { watchOnly ? nil : super.hitTest(point) }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func attachPlayer() {
@@ -1304,6 +1313,7 @@ struct DeviceScreenSurface: NSViewRepresentable {
     func makeNSView(context: Context) -> DeviceScreenNSView {
         let view = DeviceScreenNSView(frame: .zero)
         view.player = model.player
+        view.watchOnly = model.watchOnly
         view.events = DeviceScreenEvents(
             input: { [weak model] input in model?.sendInput(input) },
             hover: { [weak model] point in model?.hover(at: point) },

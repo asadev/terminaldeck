@@ -159,6 +159,126 @@ struct PhoneDevicesHostTests {
         return (host, installation, wire, engine, id, trust, dir)
     }
 
+    /// A device that is slow to answer (a cable phone's screenshot): its first picture comes only when it is let go, and
+    /// then says that the screen ended.
+    private actor SlowStream: BackendPhoneDeviceStream {
+        let slow: Bool
+        var released = false, asked = false, answered = false
+        init(slow: Bool) { self.slow = slow }
+        func release() { released = true }
+        func pixels(within seconds: Double) async -> BackendPhoneDevicePixelsAnswer {
+            asked = true
+            guard slow else { try? await Task.sleep(for: .milliseconds(20)); return .unchanged }
+            while !released { await Task.detached { try? await Task.sleep(for: .milliseconds(5)) }.value }
+            answered = true
+            return .ended
+        }
+        func endReason() -> String { "gone" }
+        func stop() {}
+    }
+    private actor Streams {
+        var made: [SlowStream] = []
+        func next() -> SlowStream { let stream = SlowStream(slow: made.isEmpty); made.append(stream); return stream }
+    }
+
+    /// A phone opens the same screen again while the closed view's worker still waits for a picture: what that worker says
+    /// afterwards never ends the new view.
+    @Test func aClosedViewsWorkerNeverEndsTheNewView() async throws {
+        let streams = Streams(), wire = Wire(), context = Self.ownPhone()
+        var source = BackendPhoneDevices.Source(list: { Self.rows }, power: { _, _ in .null }, stream: { _, _ in await streams.next() },
+            input: { _, _ in }, shot: { _ in throw CancellationError() }, deliver: { _ in "" }, visibleSessions: { _ in [] },
+            send: { _, message in try await wire.receive(try BackendRemoteProtocol.serialize(message)) })
+        PhoneScreenFixtures.link(&source) { value in await wire.linked(value) }
+        let devices = BackendPhoneDevices(source: source)
+        func say(_ text: String) async throws {
+            guard case .message(let message) = BackendRemoteProtocol.parseClientMessage(text) else { Issue.record("refused: \(text)"); return }
+            _ = try await devices.handle(message, context: context)
+        }
+        try await say(#"{"t":"sims.watch","id":"\#(Self.iphone)","fps":15,"video":["h264"]}"#)
+        try await waitFor { await streams.made.first?.asked == true }
+        try await say(#"{"t":"sims.unwatch","id":"\#(Self.iphone)"}"#)
+        try await say(#"{"t":"sims.watch","id":"\#(Self.iphone)","fps":15,"video":["h264"]}"#)
+        try await waitFor { let made = await streams.made; guard made.count == 2 else { return false }; return await made[1].asked }
+        let old = try #require(await streams.made.first)
+        await old.release()
+        try await waitFor { await old.answered }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await devices.watching().elements?.count == 1, "the new view is still there")
+        #expect(await wire.rows("sims.state").contains { $0["state"].string == "ended" } == false)
+        await devices.stopAll()
+    }
+
+    /// A phone closes a moving screen at the instant its worker asks the link how full it is: the worker ends (it lets go
+    /// of the screen) instead of waiting for an ack nobody will send.
+    @Test func aViewClosedWhileTheLinkIsAskedLeavesNoWorkerBehind() async throws {
+        actor Link {
+            var watching = false, asked = false, open = false
+            /// The first ask is the watch itself; the next is its worker's.
+            func ask() async { guard watching else { watching = true; return }; asked = true; while !open { await Task.detached { try? await Task.sleep(for: .milliseconds(5)) }.value } }
+            func release() { open = true }
+        }
+        final class Kept: @unchecked Sendable { weak var screen: PhoneScreenFixtures.ScriptedScreen? }
+        let link = Link(), kept = Kept(), context = Self.ownPhone()
+        var source = BackendPhoneDevices.Source(list: { Self.rows }, power: { _, _ in .null }, stream: { _, _ in
+                let screen = PhoneScreenFixtures.ScriptedScreen()
+                await screen.set(Self.picture(shade: 1))
+                kept.screen = screen
+                return screen
+            }, input: { _, _ in }, shot: { _ in throw CancellationError() }, deliver: { _ in "" }, visibleSessions: { _ in [] }, send: { _, _ in })
+        source.linkVideo = { _ in await link.ask(); return .init(reliableOnly: false) }
+        let devices = BackendPhoneDevices(source: source)
+        func say(_ text: String) async throws {
+            guard case .message(let message) = BackendRemoteProtocol.parseClientMessage(text) else { Issue.record("refused: \(text)"); return }
+            _ = try await devices.handle(message, context: context)
+        }
+        try await say(#"{"t":"sims.watch","id":"\#(Self.iphone)","fps":15,"video":["h264"]}"#)
+        try await waitFor { await link.asked }
+        try await say(#"{"t":"sims.unwatch","id":"\#(Self.iphone)"}"#)
+        await link.release()
+        try await waitFor { kept.screen == nil }
+    }
+
+    /// A still taken for Annotate leaves the memory when its time is over, without another still.
+    @Test func aStillIsDroppedWhenItsTimeIsOver() async throws {
+        let picture = Self.png(Self.picture(shade: 2))
+        let devices = BackendPhoneDevices(source: .init(list: { Self.rows }, power: { _, _ in .null }, stream: { _, _ in SlowStream(slow: false) },
+            input: { _, _ in }, shot: { _ in .init(png: picture, width: 390, height: 844) }, deliver: { _ in "" }, visibleSessions: { _ in [] },
+            send: { _, _ in }))
+        await devices.keepStills(milliseconds: 300)
+        _ = try await devices.shot(rid: "s1", id: Self.iphone)
+        #expect(await devices.stills.count == 1)
+        try await waitFor { await devices.stills.isEmpty }
+    }
+
+    /// A device that is gone (every screenshot fails) ends the view, also when it is asked in slices too short for three
+    /// tries; one good screenshot in between starts the count again.
+    @Test func screenshotsThatKeepFailingEndTheViewAcrossShortSlices() async throws {
+        actor Shots {
+            var tries = 0
+            func take(goodAt: Int?) throws -> Data {
+                tries += 1
+                if tries == goodAt { return Data([1, 2, 3]) }
+                throw NativeRPCError(code: "gone", message: "The device is gone.")
+            }
+        }
+        func triesUntilEnded(goodAt: Int?) async throws -> Int {
+            let shots = Shots()
+            let stream = BackendPhoneDeviceStillStream(interval: 20) { try await shots.take(goodAt: goodAt) }
+            for _ in 0..<50 {
+                if case .ended = await stream.pixels(within: 0) { return await shots.tries }
+                try await Task.sleep(for: .milliseconds(30))
+            }
+            throw NativeRPCError(code: "fixture-timeout", message: "The view never ended.")
+        }
+        #expect(try await triesUntilEnded(goodAt: nil) == 3)
+        #expect(try await triesUntilEnded(goodAt: 3) == 6)
+    }
+
+    private static func ownPhone(_ connection: UUID = UUID()) -> BackendRemoteHostContext {
+        .init(connectionID: connection, deviceID: "phone-1", kind: .mine, address: "fixture", peerPublicKey: nil, claimedCapabilities: [],
+              reach: .init(kind: .mine, unrestricted: true, folders: [], accounts: nil, drivesWindows: true), phoneAccess: .full)
+    }
+
     /// Item 56: a running emulator is listed under both its running id and its AVD alias, so the phone's row (the
     /// running id) finds the session it is attached to.
     @Test func attachedSessionsAreFoundUnderEveryIdADeviceGoesBy() {
@@ -486,6 +606,24 @@ struct PhoneDevicesHostTests {
         #expect(await engine.inputs.isEmpty)
     }
 
+    /// 25 Dec: lowering a phone's access ends the view of this Mac it has open; a level that still allows it keeps it.
+    @Test func loweringAPhonesAccessEndsItsOpenViewOfThisMac() async throws {
+        let (host, installation, wire, engine, id, trust, dir) = try await connect(level: .full)
+        defer { Task { await installation.stop(); await host.stop(); await trust.close(); try? FileManager.default.removeItem(at: dir) } }
+        let device = try #require(await trust.listDevices().first?.id)
+        await host.receive(id, text: #"{"t":"sims.watch","rid":"w1","id":"mac:1","maxWidth":800,"quality":50,"video":["h264"]}"#)
+        try await waitFor { await !wire.rows("sims.video").isEmpty }
+        try await trust.setPhoneAccess(device, level: .work)
+        await host.phoneAccessChanged(device)
+        #expect(await wire.rows("sims.state").allSatisfy { $0["state"].string != "ended" }, "Work may watch")
+        try await trust.setPhoneAccess(device, level: .hoot)
+        await host.phoneAccessChanged(device)
+        #expect(await wire.rows("sims.state").last?["state"].string == "ended")
+        #expect(await wire.rows("sims.state").last?["note"].string == BackendPhoneDevices.macWatchRefused)
+        #expect(await engine.streamsStopped == 1)
+        #expect(await engine.macViewers.last?.isEmpty == true)
+    }
+
     @Test func relayRetriesSoonAndNeverWaitsMoreThanThirtySeconds() {
         #expect((1...7).map { BackendRemoteRelayClient.retryDelay(attempt: $0, jitter: 1) } == [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000])
         #expect(BackendRemoteRelayClient.retryDelay(attempt: 40, jitter: 1.2) == 30_000)
@@ -530,6 +668,8 @@ struct PhoneDevicesHostTests {
         #expect(!refused(#"{"t":"sims.input","id":"mac:69733382","do":"key","key":"tab","mods":["command","shift"]}"#))
         #expect(refused(#"{"t":"sims.input","id":"mac:1","do":"key","key":"c","mods":["hyper"]}"#), "an unknown modifier")
         #expect(refused(#"{"t":"sims.input","id":"mac:1","do":"key","key":"C;rm"}"#))
+        // Exactly what the Windows app sends (ComputerVideoPipeline.Watch): no `quality`.
+        #expect(!refused(#"{"t":"sims.watch","id":"mac:1","rid":"computers-watch","maxWidth":2560,"fps":60,"cursor":true,"video":["h264"]}"#))
         if case .message(let message) = BackendRemoteProtocol.parseClientMessage(#"{"t":"sims.watch","id":"avd:My.Pixel_8","maxWidth":9000,"quality":5}"#) {
             #expect(message["maxWidth"].number == 2560 && message["quality"].number == 10)
         } else { Issue.record("a watch with out-of-range numbers is clamped, not refused") }

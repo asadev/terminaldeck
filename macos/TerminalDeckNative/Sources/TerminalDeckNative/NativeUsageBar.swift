@@ -11,7 +11,10 @@ import TerminalDeckNativeCore
 final class NativeUsageState {
     let target: SessionTarget
     private(set) var report: UsageReport?
-    private(set) var context: ContextReading?
+    /// The reading, always with the time of the newest read. Only a reading that draws something else publishes.
+    var context: ContextReading? { shownContext.map { $0.reported(at: contextAt) } }
+    private var shownContext: ContextReading?
+    @ObservationIgnored private var contextAt: Double = 0
     private(set) var checking = false
     private(set) var blocked: String?
     private(set) var noLimits = false
@@ -25,6 +28,14 @@ final class NativeUsageState {
     @ObservationIgnored private var shown = 0
     @ObservationIgnored private var readingContext = false
     @ObservationIgnored private var contextAgain = false
+    @ObservationIgnored private var contextTask: Task<Void, Never>?
+    /// Output and usage pushes come several times a second while any session prints: one read in two seconds, the last
+    /// one always (25 Dec). Opening a session still reads at once.
+    @ObservationIgnored private lazy var contextPacer = AGTRefreshPacer(spacing: Self.contextSpacing) { [weak self] in
+        self?.readContextNow()
+        await self?.contextTask?.value
+    }
+    nonisolated static let contextSpacing: Duration = .seconds(2)
     @ObservationIgnored private var cap: Task<Void, Never>?
     @ObservationIgnored private var chatContext = false
     /// The engine's answer to the last usage:watch, still on its way (18 Oct, #651).
@@ -38,8 +49,12 @@ final class NativeUsageState {
     }
     func acceptChatContext(_ snapshot: Any?) {
         guard let row = snapshot as? [String: Any], row.keys.contains("contextReading") else { return }
-        let next = ContextReading.decode(row["contextReading"])
-        if NativeStateChanges.differs(context, next, "usage.context") { context = next }
+        showContext(ContextReading.decode(row["contextReading"]))
+    }
+    private func showContext(_ next: ContextReading?) {
+        let same = ContextReading.showsSame(context, next, now: Date().timeIntervalSince1970 * 1000)
+        contextAt = next?.reportedAt ?? 0
+        if !same, NativeStateChanges.differs(shownContext, next, "usage.context") { shownContext = next }
     }
 
     var withheld: String? {
@@ -61,7 +76,7 @@ final class NativeUsageState {
             subscriptions.append(EngineBridge.shared.on("usage:update") { [weak self] args in
                 guard let self, let next = UsageReport.update(args, sessionID: id) else { return }
                 self.acceptReport(next)
-                self.readContext(force: true)
+                self.readContext(force: false)
             })
             watchCall = Task { [weak self] in
                 let next = UsageReport.decode(try? await EngineBridge.shared.invoke("usage:watch", [id]))
@@ -82,6 +97,7 @@ final class NativeUsageState {
         shown = max(0, shown - 1)
         guard watching, shown == 0 else { return }
         watching = false
+        contextPacer.cancel()
         subscriptions.removeAll()
         if case .local(let id) = target {
             // #651: the unwatch goes only after the watch has answered, so it can never reach the engine first and
@@ -96,16 +112,21 @@ final class NativeUsageState {
         }
     }
 
-    /// Read on existing output, usage and focus events. One request in flight keeps the final event.
+    /// Read on existing output, usage and focus events (paced), or at once (`force`: the session was just opened).
     func readContext(force: Bool) {
         guard withheld == nil else { return }
+        if force { readContextNow() } else { contextPacer.request() }
+    }
+
+    /// One request in flight keeps the final event.
+    private func readContextNow() {
         if readingContext { contextAgain = true; return }
         readingContext = true
-        Task { [weak self] in
+        contextTask = Task { [weak self] in
             guard let self else { return }
             defer {
                 self.readingContext = false
-                if self.contextAgain { self.contextAgain = false; self.readContext(force: true) }
+                if self.contextAgain { self.contextAgain = false; self.readContext(force: false) }
             }
             let raw: Any?
             switch self.target {
@@ -121,8 +142,7 @@ final class NativeUsageState {
             }
             // Only a changed reading redraws the header; a pending event is read once this call returns.
             // 12 Dec (R7): a failed or empty read clears the ring, never keeps an older figure.
-            let next = ContextReading.decode(raw)
-            if NativeStateChanges.differs(self.context, next, "usage.context") { self.context = next }
+            self.showContext(ContextReading.decode(raw))
         }
     }
 

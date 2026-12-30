@@ -45,13 +45,65 @@ public enum BackendArrivalKeys {
     /// Exact machine identity/auth/Bin/keeper roots and current local absence/sync choices from
     /// their owners, excluded before any read. Known Cloud entries are supplied separately.
     public let excluded: @Sendable (PortablePath) -> Bool
+    /// What the last walk learned of each folder; nil: every name is judged again.
+    let folders: Folders?
+    /// 26 Dec: an SSH settings line that cannot be followed (an open quote, a key file that is not there, a place outside
+    /// his folders) is passed over by itself; the files the other lines name are still found. False: it is reported as waiting.
+    var passesOverOddLines = false
     public init(paths: BackendArrivalPaths,
       node: @escaping @Sendable (String) throws -> Node = Disk.node,
       children: @escaping @Sendable (String) throws -> [String] = Disk.children,
       configuration: @escaping @Sendable (String) throws -> Data = Disk.read,
       excluded: @escaping @Sendable (PortablePath) -> Bool) {
+      self.init(paths: paths, node: node, children: children, configuration: configuration, excluded: excluded, folders: nil)
+    }
+    init(paths: BackendArrivalPaths, node: @escaping @Sendable (String) throws -> Node,
+      children: @escaping @Sendable (String) throws -> [String],
+      configuration: @escaping @Sendable (String) throws -> Data,
+      excluded: @escaping @Sendable (PortablePath) -> Bool, folders: Folders?) {
       self.paths = paths; self.node = node; self.children = children
-      self.configuration = configuration; self.excluded = excluded
+      self.configuration = configuration; self.excluded = excluded; self.folders = folders
+    }
+  }
+
+  /// d24 perf (24 Dec): one new file anywhere made the walk judge every name of every project again (measured: 392,000 names,
+  /// 45 s of processor time, about every 10 minutes while his sessions write). What each folder held is kept here with the
+  /// folder's stamp; while the stamp is the same, no name was added, removed, renamed or replaced in it, so its files are not
+  /// judged again. Every folder is still visited and its stamp read, a folder below it is judged by itself, and SSH configs
+  /// are read at every walk. Kept only for a folder in which every name was judged without a doubt and that stood still
+  /// before it was listed. The answers depend on the walk's inputs: the owner starts an empty one when they change, and
+  /// for the whole walk it still makes on its slow round.
+  final class Folders: @unchecked Sendable {
+    struct Held: Sendable {
+      let stamp: Disk.Walk.Stamp, holdsKeys: Bool
+      let folders: [String], found: [Location]
+      let excluded: Int, unportable: Int
+    }
+    private let lock = NSLock()
+    private let disk: Disk.Walk
+    private let settledBefore: Double
+    private let last: [String: Held]
+    private var next: [String: Held] = [:]
+    /// Tests: how many folders had their names judged in this walk.
+    private(set) var judged = 0
+    /// `last`: what the walk before learned; `settledBefore`: seconds since 1970, a folder changed after it is not kept.
+    init(disk: Disk.Walk, last: [String: Held], settledBefore: Double) {
+      self.disk = disk; self.last = last; self.settledBefore = settledBefore
+    }
+    var learned: [String: Held] { lock.withLock { next } }
+    func held(_ local: String, holdsKeys: Bool) -> Held? {
+      guard let held = last[local], held.holdsKeys == holdsKeys, disk.unchanged(local, since: held.stamp) else {
+        lock.withLock { judged += 1 }
+        return nil
+      }
+      lock.withLock { next[local] = held }
+      return held
+    }
+    func learn(_ local: String, holdsKeys: Bool, folders: [String], found: [Location], excluded: Int, unportable: Int) {
+      guard let stamp = disk.stamp(local), !stamp.since(settledBefore) else { return }
+      lock.withLock {
+        next[local] = Held(stamp: stamp, holdsKeys: holdsKeys, folders: folders, found: found, excluded: excluded, unportable: unportable)
+      }
     }
   }
 
@@ -63,11 +115,54 @@ public enum BackendArrivalKeys {
   private static let extensions: Set<String> = ["pem", "p8", "p12", "pfx", "jks", "key", "asc", "keychain-db"]
   private static let credentialNames: Set<String> = [".netrc", "_netrc", ".npmrc", ".pypirc", ".git-credentials", ".token", ".tokens", ".credentials"]
 
+  /// fix9 C38: whether the key-files walk of a project folder takes this file (`relative`: below the project folder), so
+  /// another owner leaves it to key-files instead of keeping a second Cloud copy of it.
+  /// `root`: the project folder, so a checkout named like keys (`codeCheckout`) is judged as the walk judges it.
+  static func keyFilesClaim(relative: String, root: URL? = nil) -> Bool {
+    let lowered = relative.split(separator: "/").map { $0.lowercased() }
+    guard lowered.last != nil, !lowered.contains(where: { skipped.contains($0) || $0.hasPrefix(".td-key-") }) else { return false }
+    let names = relative.split(separator: "/").map(String.init)
+    var keyFolder = false
+    for index in lowered.indices.dropLast() where isKeyFolder(lowered: lowered[index]) {
+      if let root, codeCheckout(lowered[index], at: root.appendingPathComponent(names[0...index].joined(separator: "/")).path) { continue }
+      keyFolder = true; break
+    }
+    let segments = relative.split(separator: "/").map(String.init)
+    guard let path = try? PortablePath(anchor: .home, segments: segments) else { return false }
+    guard let found = classified(path, lowered: lowered, keyFolder: keyFolder) else { return false }
+    return found.format != .managedKeychain
+  }
+  /// fix12 (24 Dec: a git worktree "…keys…" under his project's code/ made 9,407 source files "key files", 25,400 parts
+  /// queued as secrets): a folder that is a key folder only by a word in its name and is a git checkout (it holds .git) is
+  /// a code folder. Its files are judged by their own names (a .pem or .env in it is still a key file); a folder named
+  /// exactly "keys", "credentials", ".ssh" ... stays a key folder whatever it holds.
+  static func codeCheckout(_ lower: String, at local: String, node: (String) throws -> Node = Disk.node) -> Bool {
+    guard !keyFolders.contains(lower), lower != "privatekeys" else { return false }
+    return ((try? node(local + "/.git")) ?? .missing) != .missing
+  }
+  /// fix12 leave-out: a saved key file (`path`, below `base`) that counted ONLY because a folder above it holds a key
+  /// word, where that folder is a git checkout (on disk now), and that is no key file by its own name or extension.
+  static func countsOnlyByCheckoutWord(_ path: PortablePath, base: String, node: (String) throws -> Node = Disk.node) -> Bool {
+    let names = path.segments, lowered = names.map { $0.lowercased() }
+    guard let last = lowered.last, !lowered.contains(where: { skipped.contains($0) || $0.hasPrefix(".td-key-") }) else { return false }
+    var counted = false, stillKey = false, checkout = false
+    for index in lowered.indices.dropLast() where isKeyFolder(lowered: lowered[index]) {
+      counted = true
+      if codeCheckout(lowered[index], at: base + "/" + names[0...index].joined(separator: "/"), node: node) { checkout = true; continue }
+      stillKey = true; break
+    }
+    guard counted, checkout, !stillKey else { return false }
+    return classified(path, lowered: lowered, keyFolder: isKeyFolder(lowered: last)) == nil
+  }
   /// `lower`: one name, lowercased.
   private static func isKeyFolder(lowered lower: String) -> Bool {
     let words = lower.split(whereSeparator: { " ._-".contains($0) }).map(String.init)
-    return keyFolders.contains(lower) || words.contains("credentials") || words.contains("credential")
-      || words.contains("keys") || lower == "privatekeys"
+    if keyFolders.contains(lower) || lower == "privatekeys" { return true }
+    // 26 Dec (143 logs and lists of our own tests in "r14-keys-evidence" folders): a folder of evidence or fixtures ABOUT
+    // keys is not a folder of keys. What is a key file by its own name or extension in it still is one.
+    if !Set(words).isDisjoint(with: ["evidence", "fixture", "fixtures"]) { return false }
+    return words.contains("credentials") || words.contains("credential")
+      || words.contains("keys")
   }
 
   /// Narrow exclusions: safe standalone static/access/session credentials are still portable.
@@ -121,7 +216,10 @@ public enum BackendArrivalKeys {
         skipped.contains($0.lowercased()) || $0.hasPrefix(".td-key-")
       })
     }
-    func walk(_ local: String, inherited: Bool, explicit: Bool, above: Above? = nil) {
+    /// What the walk of one name came to, for the folder that holds it (`Folders`). `.doubt`: that folder is judged again.
+    enum Came { case folder, found(Location), nothing, excluded, doubt }
+    @discardableResult
+    func walk(_ local: String, inherited: Bool, explicit: Bool, above: Above? = nil) -> Came {
       do {
         let path = try ports.paths.export(local)
         // 15 Dec 2026 (CPU-SAMPLE-0.23.6.15): a name in a folder this walk entered is judged by its own name; the folder's
@@ -142,21 +240,34 @@ public enum BackendArrivalKeys {
         let skippedPart = own
           ? skipped.contains(lowered[lowered.count - 1]) || path.segments[path.segments.count - 1].hasPrefix(".td-key-")
           : zip(path.segments, lowered).contains { skipped.contains($0.1) || $0.0.hasPrefix(".td-key-") }
-        if excludedAuthentication(parts: lowered, joined: joined) || ports.excluded(path) || skippedPart { excluded += 1; return }
-        guard visited.insert(local).inserted || explicit else { return }
+        if excludedAuthentication(parts: lowered, joined: joined) || ports.excluded(path) || skippedPart { excluded += 1; return .excluded }
+        guard visited.insert(local).inserted || explicit else { return .doubt }
         // Projection checks every parent; no metadata or bytes are followed through a link.
         _ = try ports.paths.project(path)
         let keyFolder = inherited || (own ? isKeyFolder(lowered: lowered[lowered.count - 1]) : lowered.contains(where: { isKeyFolder(lowered: $0) }))
         switch try ports.node(local) {
         case .directory:
+          // fix12: a checkout named like keys does not make what it holds key files (`codeCheckout`).
+          let holdsKeys = keyFolder && (inherited || !own || !Self.codeCheckout(lowered[lowered.count - 1], at: local, node: ports.node))
           // Home Library is OS/runtime state. Keychains are classified for their logical owner;
           // explicit owner references may still name credentials under Application Support.
           if path.anchor == .home, path.segments == ["Library"], !explicit {
             let keychains = local + "/Keychains"
             if try ports.node(keychains) == .directory { walk(keychains, inherited: false, explicit: false) }
-            return
+            return .doubt
           }
           let here = Above(segments: path.segments, lowered: lowered, joined: joined)
+          if let held = ports.folders?.held(local, holdsKeys: holdsKeys) {
+            excluded += held.excluded; unportable += held.unportable
+            for location in held.found {
+              visited.insert(local + "/" + (location.file.segments.last ?? ""))
+              found[location.file] = location
+              if location.format == .ssh { configurationQueue.append(location) }
+            }
+            for name in held.folders { walk(local + "/" + name, inherited: holdsKeys, explicit: false, above: here) }
+            return .folder
+          }
+          var folders: [String] = [], files: [Location] = [], left = 0, cannotTravel = 0, sure = true
           for name in try ports.children(local).sorted() {
             // 15 Dec 2026 (r12-keys-names): a name that cannot travel is left out by itself, with everything below it.
             // Before, it refused its whole folder (the names after it were never looked at) and, through `waiting`, the
@@ -164,21 +275,39 @@ public enum BackendArrivalKeys {
             // Cloud. The rule stays: such a name never becomes a portable path, is never read, never entered, never sent.
             // '\' is a folder separator and ':' a drive or file-stream mark on Windows, so the name would place as another
             // file there; "." and ".." would climb out of the folder.
-            guard PortablePath.validSegment(name) else { unportable += 1; continue }
-            walk(local + "/" + name, inherited: keyFolder, explicit: false, above: here)
+            guard PortablePath.validSegment(name) else { unportable += 1; cannotTravel += 1; continue }
+            switch walk(local + "/" + name, inherited: holdsKeys, explicit: false, above: here) {
+            case .folder: folders.append(name)
+            case .found(let location): files.append(location)
+            case .excluded: left += 1
+            case .nothing: break
+            case .doubt: sure = false
+            }
           }
+          if sure { ports.folders?.learn(local, holdsKeys: holdsKeys, folders: folders, found: files, excluded: left, unportable: cannotTravel) }
+          return .folder
         case .file:
           if let location = classified(path, lowered: lowered, keyFolder: keyFolder) ?? (explicit ? Location(file: path) : nil) {
             found[path] = location
             if location.format == .ssh { configurationQueue.append(location) }
+            return .found(location)
           }
-        case .symbolicLink: if explicit || classified(path, lowered: lowered, keyFolder: keyFolder) != nil { waiting.append(Waiting(file: path, reason: .unsafePath)) }
-        case .missing: if explicit { waiting.append(Waiting(file: path, reason: .unreadable)) }
-        case .other: break
+          return .nothing
+        case .symbolicLink:
+          if explicit || classified(path, lowered: lowered, keyFolder: keyFolder) != nil {
+            waiting.append(Waiting(file: path, reason: .unsafePath))
+            return .doubt
+          }
+          return .nothing
+        case .missing:
+          if explicit { waiting.append(Waiting(file: path, reason: .unreadable)) }
+          return .doubt
+        case .other: return .nothing
         }
       } catch {
         if let path = try? ports.paths.export(local) { waiting.append(Waiting(file: path, reason: .unreadable)) }
         else { waiting.append(Waiting(file: home.identity, reason: .unsafePath)) }
+        return .doubt
       }
     }
     walk(home.localPath, inherited: false, explicit: false)
@@ -189,8 +318,13 @@ public enum BackendArrivalKeys {
       do {
         let local = try ports.paths.project(configuration.file)
         let bytes = try ports.configuration(local)
-        guard let text = String(data: bytes, encoding: .utf8) else { throw Failure.invalidRecord }
+        guard let text = String(data: bytes, encoding: .utf8) else {
+          if ports.passesOverOddLines { continue }
+          throw Failure.invalidRecord
+        }
         for line in text.components(separatedBy: .newlines) {
+          let known = waiting.count
+          do {
           let words = try BackendArrivalSSH.words(line)
           guard let directive = words.first?.lowercased(), ["identityfile", "include"].contains(directive) else { continue }
           for value in words.dropFirst() where value.lowercased() != "none" {
@@ -208,6 +342,9 @@ public enum BackendArrivalKeys {
               }
             }
           }
+          } catch { guard ports.passesOverOddLines else { throw error } }
+          // What only this line named and could not be reached holds nothing back.
+          if ports.passesOverOddLines, waiting.count > known { waiting.removeSubrange(known...) }
         }
       } catch { waiting.append(Waiting(file: configuration.file, reason: .unresolvedReference)) }
     }
@@ -606,6 +743,14 @@ public enum BackendArrivalKeys {
       /// What this walk listed (each folder as it was just before), the names it was asked about outside those folders,
       /// and whether every listing and look went this way without a failure.
       public var record: (listed: [String: Stamp], asked: [String: Node], whole: Bool) { lock.withLock { (listed, asked, whole) } }
+      /// The folder's stamp as it was just before this walk listed it.
+      func stamp(_ folder: String) -> Stamp? { lock.withLock { listed[folder] } }
+      /// Whether the folder still is what `stamp` says; then it counts as listed by this walk too.
+      func unchanged(_ folder: String, since stamp: Stamp) -> Bool {
+        guard Self.plain(folder), Stamp.now(folder) == stamp else { return false }
+        lock.withLock { listed[folder] = stamp }
+        return true
+      }
       public func node(_ path: String) throws -> Node {
         guard Self.plain(path) else { lock.withLock { whole = false }; return try Disk.node(path) }
         do {

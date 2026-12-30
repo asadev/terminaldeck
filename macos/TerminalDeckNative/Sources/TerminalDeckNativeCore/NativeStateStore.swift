@@ -225,15 +225,25 @@ public actor NativeStateStore {
         let stamps = state[Self.openTabsKey].fields.map { fields in
             Dictionary(fields.compactMap { field in field.value.number.map { (field.key, $0) } }, uniquingKeysWith: { first, _ in first })
         }
-        let next = try NativeOpenSessionLedger(saved: getOpenSessions(), openStamps: stamps)
+        let runs = Dictionary((state[Self.sessionRunsKey].fields ?? []).compactMap { field in NativeSessionRun(field.value).map { (field.key, $0) } },
+                              uniquingKeysWith: { first, _ in first })
+        let next = try NativeOpenSessionLedger(saved: getOpenSessions(), openStamps: stamps, runs: runs)
         try commit(ledgerState(next))
         ledger = next
     }
     /// 10 Nov: state.json's map of saved tab → when it was last open (see NativeOpenSessionLedger.openStamps).
     public static let openTabsKey = "openTabs"
+    /// 27 Dec: state.json's map of saved tab → how its program last ran (NativeSessionRun), for the tabs in the list only.
+    public static let sessionRunsKey = "sessionRuns"
     /// The openSessions list and, once the stamps are ready, the openTabs map, written together in one save.
     private func ledgerState(_ ledger: NativeOpenSessionLedger) -> NativeRPCValue {
-        var next = state.setting("openSessions", .array(ledger.snapshot()))
+        let rows = ledger.snapshot()
+        var next = state.setting("openSessions", .array(rows))
+        let tabs = Set(rows.map(NativeOpenSessionLedger.stampKey))
+        let runs = ledger.runs.filter { tabs.contains($0.key) }
+        if !runs.isEmpty || next.has(Self.sessionRunsKey) {
+            next = next.setting(Self.sessionRunsKey, .object(runs.sorted { $0.key < $1.key }.map { .init($0.key, $0.value.wireValue) }))
+        }
         if let stamps = ledger.openStamps(now: clock()) {
             next = next.setting(Self.openTabsKey, .object(stamps.sorted { $0.key < $1.key }.map { .init($0.key, .number($0.value)) }))
         }
@@ -267,7 +277,14 @@ public actor NativeStateStore {
         if FileManager.default.fileExists(atPath: copy) { return copy }
         do { try FileManager.default.copyItem(atPath: file.path, toPath: copy); return copy } catch { return nil }
     }
-    public func ledgerNote(_ id: String, saved: NativeRPCValue) throws { try changeLedger { try $0.note(id, saved: saved) } }
+    public func ledgerNote(_ id: String, saved: NativeRPCValue, endedWith code: Int? = nil) throws {
+        try changeLedger { try $0.note(id, saved: saved, endedWith: code) }
+    }
+    public func ledgerNoteEnd(_ id: String, code: Int) throws { try changeLedger { $0.noteEnd(id, code: code) } }
+    public func ledgerRun(_ id: String) throws -> NativeSessionRun? { guard let ledger else { throw ledgerUnavailable() }; return ledger.run(id) }
+    public func ledgerSetRun(_ run: NativeSessionRun) throws { try changeLedger { $0.setRun(run) } }
+    public func ledgerUndecidedEnds() throws -> [String] { guard let ledger else { throw ledgerUnavailable() }; return ledger.undecidedEnds() }
+    public func ledgerEndedBefore(_ saved: NativeRPCValue) throws -> Bool { guard let ledger else { throw ledgerUnavailable() }; return ledger.endedBefore(saved) }
     public func ledgerUpdate(_ id: String, patch: NativeRPCValue) throws { try changeLedger { try $0.update(id, patch: patch) } }
     public func ledgerForget(_ id: String) throws { try changeLedger { $0.forget(id) } }
     public func ledgerDropPending() throws { try changeLedger { $0.dropPending() } }
@@ -323,10 +340,14 @@ public actor NativeStateStore {
     private func changeLedger(_ change: (inout NativeOpenSessionLedger) throws -> Void) throws {
         try writable()
         guard var next = ledger else { throw ledgerUnavailable() }
-        let previous = next.snapshot(), previousHeld = next.heldSessions()
+        let previous = next.snapshot(), previousHeld = next.heldSessions(), previousRuns = next.runs
         try change(&next)
         let snapshot = next.snapshot()
-        guard snapshot != previous || next.heldSessions() != previousHeld else { return }
+        guard snapshot != previous || next.heldSessions() != previousHeld || next.runs != previousRuns else {
+            // Nothing to write, but the change still counts: a replaced session shares its tab with the new one, so
+            // forgetting it leaves the snapshot equal. Dropped here, it would bring the tab back once the new one closes.
+            ledger = next; return
+        }
         if !next.isFrozen { try commit(ledgerState(next)) }
         ledger = next
     }

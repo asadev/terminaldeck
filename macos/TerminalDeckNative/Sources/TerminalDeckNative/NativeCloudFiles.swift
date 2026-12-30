@@ -84,6 +84,17 @@ extension NativeCloudContentsModel {
     /// CLOUD-FILES-4: an instruction file whose project folder (or AI settings folder) is not on this Mac.
     static let textNotHere = BackendCloudFilesReadFence.refusedLine
     static let textUnreadable = "Its text could not be read on this Mac."
+    static let someUnchecked = "Some Cloud items could not be checked. Try again."
+    /// fix11 D02: the one line when some kinds' marks or Bin could not be read just now (nil = every kind was read),
+    /// by the kinds' page names, never a route or an id.
+    static func uncheckedLine(_ routes: Set<String>) -> String? {
+        guard !routes.isEmpty else { return nil }
+        let titles = Set(routes.compactMap { route -> String? in
+            let kind = BackendCloudDeletePage.kind(.init(id: "", kind: route.hasPrefix("secrets|") ? "saved-passwords" : route, name: ""))
+            return kind == .other ? nil : kind.title
+        }).sorted()
+        return titles.isEmpty ? someUnchecked : BackendCloudContentsWords.list(titles) + " could not be checked just now. Try again."
+    }
 
     // MARK: Opening and versions
 
@@ -194,6 +205,8 @@ extension NativeCloudContentsModel {
         // the gate is closed), so the page offers none for them.
         guard deleteGateOpen || !targets.contains(where: { BackendCloudDeletePage.kind($0) == .passwords }) else { return }
         guard !targets.contains(where: { deleteRefusedRoutes.contains(BackendCloudDeletePage.route($0)) }) else { return }
+        // fix11 C08: never a press that cannot act (a kind whose owner this Mac does not have answers nothing).
+        guard deleteOwnerRoutes.map({ routes in targets.allSatisfy { routes.contains(BackendCloudDeletePage.route($0)) } }) ?? true else { return }
         let actor = personDeleteActor()
         let what: NativeCloudUndo.What = rows.count == 1 ? .remove(itemId: rows[0].id) : .group(actor.group)
         NativeCloudSheetGuard.shared.pagePress(model: account) {
@@ -262,7 +275,15 @@ extension NativeCloudContentsModel {
         // Capture what he saw. A new group arriving meanwhile is never silently included.
         let items = binGroups.flatMap(\.items)
         guard !items.isEmpty else { return }
-        deleteForGood(items)
+        // fix11 C11: "Empty Bin" cannot be undone, so it waits behind its Undo line like every other press (as before
+        // 15 Nov); no sheet.
+        NativeCloudSheetGuard.shared.pagePress(model: account) {
+            later(.init(what: .emptyBin, line: BackendCloudFilesWords.emptying)) { model in
+                model.actionLine = "Removing from the Bin…"
+                do { try await model.deletions.deleteForGood(items); model.actionLine = "Removed from the Bin." }
+                catch { model.actionLine = Self.couldNotDelete; model.account.say(Self.couldNotDelete) }
+            }
+        }
     }
     func makeRootAgain(_ kind: BackendCloudContents.Kind) {
         NativeCloudSheetGuard.shared.pagePress(model: account) {
@@ -312,18 +333,34 @@ extension NativeCloudContentsModel {
         pendingTasks[what] = nil
         pending[what] = nil
         pendingRows[what] = nil
+        pendingActs[what] = nil
     }
-    /// Cancels every waiting change: when the page is left or the window closes.
+    /// Cancels every waiting change (only his own Undo presses cancel; leaving the page makes them, `finishWaiting`).
     func undoAll() {
         for task in pendingTasks.values { task.cancel() }
         pendingTasks = [:]
         pending = [:]
         pendingRows = [:]
+        pendingActs = [:]
+    }
+    /// fix11 C10: leaving the page or closing the window is not an Undo. Every press still waiting out its 10 seconds is
+    /// made now (each acts only on what it captured at its press). The task holds the model, so a closed window's
+    /// presses still finish and say their line.
+    func finishWaiting() {
+        let waiting = pending.keys.compactMap { what in pendingActs[what] }
+        undoAll()
+        guard !waiting.isEmpty else { return }
+        let id = UUID()
+        pageTasks[id] = Task { @MainActor in
+            for act in waiting { await act(self) }
+            self.pageTasks[id] = nil
+        }
     }
     /// Each change waits on its own: a second one never cancels the first; each has its own Undo.
     private func later(_ change: NativeCloudUndo, _ act: @escaping @MainActor (NativeCloudContentsModel) async -> Void) {
         undo(change.what)
         pending[change.what] = change
+        pendingActs[change.what] = act
         let wait = undoSeconds, waitOut = undoWait
         pendingTasks[change.what] = Task { [weak self] in
             await waitOut(wait)
@@ -331,6 +368,7 @@ extension NativeCloudContentsModel {
             self.pending[change.what] = nil
             self.pendingTasks[change.what] = nil
             self.pendingRows[change.what] = nil
+            self.pendingActs[change.what] = nil
             await act(self)
             if case .remove(let id) = change.what, self.selected == id { self.choose(nil) }
             await self.refresh()
@@ -468,6 +506,12 @@ struct NativeCloudDeleteOps: Sendable {
         var refusedRoutes: Set<String> = []
         /// The sealed Bins' one line (`binNotice`), said once by the page.
         var notices: [String] = []
+        /// fix11 C08: every route that has an owner on this Mac now; nil = not known (a fixture), nothing is hidden by it.
+        var ownerRoutes: Set<String>? = nil
+        /// fix11 D02: routes whose marks or Bin could not be read just now. The others are shown as read.
+        var unchecked: Set<String> = []
+        /// Why each of those could not be read, in fixed words (`CloudSecretsLog.cause`), for the log only.
+        var causes: [String: String] = [:]
     }
     var read: @Sendable (_ includeBin: Bool) async throws -> Read = { _ in Read() }
     var delete: @Sendable ([CloudDeleteItem], CloudDeleteScope, CloudDeleteActor) async throws -> [CloudBinGroup] = { _, _, _ in throw CloudFailure.unavailable }
@@ -481,16 +525,8 @@ struct NativeCloudDeleteOps: Sendable {
 
     static let live = NativeCloudDeleteOps(read: { includeBin in
         let owners = await NativeCloudDeleteOwners.all()
-        var read = Read()
+        var read = await NativeCloudDeleteOps.readOwners(owners, includeBin: includeBin)
         if let store = await NativeCloudFileOps.store() { read.gateOpen = await store.cloudDeleteRuleIsOpen() }
-        for (route, owner) in owners {
-            read.marks += try await owner.notHere()
-            if includeBin { read.groups += try await owner.binGroups() }
-            if !(await owner.canDeleteEverywhere()) { read.refusedRoutes.insert(route) }
-            if let saved = owner as? BackendProjectSecretFilesSavedDeleteOwner, let line = await saved.binNotice() { read.notices.append(line) }
-            if let files = owner as? BackendProjectSecretFilesStore, let line = await files.status()?.binNotice { read.notices.append(line) }
-        }
-        read.groups = BackendCloudDeletePage.merge(read.groups)
         // L2: a row whose press the owner could not do as asked says so on that row (by item id).
         let files: [(String, [String: String]?)] = [
             ("cloudFolder", try? await MainActor.run(body: { NativeCloudFolder.current })?.rowErrors()),
@@ -516,17 +552,16 @@ struct NativeCloudDeleteOps: Sendable {
         return restored
     }, putBackGroup: { group in
         let owners = await NativeCloudDeleteOwners.all()
-        var lines: [String] = []
+        // fix11 C13: every owner's answer is compared with its own part of the removal (no casts: W8 wraps some owners),
+        // so "Put back all" never says it is done while part of the group stays in the Bin.
+        var back: [CloudDeleteItem] = [], notBack: [CloudDeleteItem] = []
         for route in Set(group.items.map(BackendCloudDeletePage.route)).sorted() {
-            guard let owner = owners[route] else { throw CloudFailure.unavailable }
-            // Memory, tasks, agents and projects try every item and say what came back and what did not.
-            if let memory = owner as? DeckMemoryStore { lines.append(try await memory.memoryPutBackGroup(group.id).line) }
-            else if let tasks = owner as? BackendCloudKindsTasks { lines.append(try await tasks.putBackAll(group.id).line) }
-            else if let agents = owner as? BackendCloudLeanAgents { lines.append(try await agents.putBackAll(group.id).line) }
-            else if let projects = owner as? BackendCloudLeanProjects { lines.append(try await projects.putBackAll(group.id).line) }
-            else { _ = try await owner.putBackGroup(group.id) }
+            let part = group.items.filter { BackendCloudDeletePage.route($0) == route }
+            guard let owner = owners[route] else { notBack += part; continue }
+            let answer = await NativeCloudDeleteOps.putBack(part, group: group.id, owner: owner)
+            back += answer.back; notBack += answer.notBack
         }
-        return lines.isEmpty ? nil : lines.joined(separator: " ")
+        return NativeCloudDeleteOps.putBackLine(back: back, notBack: notBack)
     }, putBackItem: { item, group in
         switch item.kind {
         case "memory":
@@ -535,6 +570,10 @@ struct NativeCloudDeleteOps: Sendable {
             guard let owner = await MainActor.run(body: { NativeCloudFolder.current }), try await owner.putBack(path: item.id) else { throw CloudFailure.unavailable }
         case "artifacts":
             guard let owner = await MainActor.run(body: { NativeCloudArtifacts.shared.owner }), try await owner.putBack(path: item.id) else { throw CloudFailure.unavailable }
+        case CloudFileKind.projectFolders.keeperKind:
+            // fix11 C09: a project file an AI removed everywhere comes back from the folder engine's own Bin.
+            guard let running = await MainActor.run(body: { NativeCloudBrainRegistration.current }),
+                  let owner = await running.projectFoldersOwner(), try await owner.putBack(path: item.id) else { throw CloudFailure.unavailable }
         case "boot", "agent", "project":
             // These owners put back by removal only (L0's `putBackGroup`). A row is offered alone only when it is
             // that owner's whole part of the removal (`BackendCloudDeletePage.canPutBackAlone`), so nothing more returns.
@@ -563,15 +602,105 @@ struct NativeCloudDeleteOps: Sendable {
         }
     }, deleteForGood: { items in
         let owners = await NativeCloudDeleteOwners.all()
+        // fix11 C11: one owner that cannot finish never stops the others (Empty Bin goes through every kind); the press
+        // still says it could not be finished, and what is left stays in the Bin.
+        var first: Error?
         for (route, batch) in Dictionary(grouping: items, by: BackendCloudDeletePage.route) {
-            guard let owner = owners[route] else { throw CloudFailure.unavailable }
-            try await owner.deleteForGood(batch)
+            guard let owner = owners[route] else { first = first ?? CloudFailure.unavailable; continue }
+            do { try await owner.deleteForGood(batch) } catch { first = first ?? error }
         }
+        if let first { throw first }
     }, makeRoot: { kind in
         if kind == .cloudFolder, let owner = await MainActor.run(body: { NativeCloudFolder.current }) { try await owner.makeFolderAgain() }
         else if kind == .artifacts, let owner = await MainActor.run(body: { NativeCloudArtifacts.shared.owner }) { try await owner.owner.makeFolderAgain() }
         else { throw CloudFailure.unavailable }
     })
+
+    /// fix11 D02: the owners' marks and Bin, each owner on its own. One that cannot answer (saved passwords not open on
+    /// this Mac yet, an arrival owner that is not ready) never empties the others' marks and Bin; only its own rows show
+    /// no bin buttons, and it is named once on the page unless it is only waiting for saved passwords to open.
+    static func readOwners(_ owners: [String: any CloudDeleteOwning], includeBin: Bool) async -> Read {
+        var read = Read()
+        read.ownerRoutes = Set(owners.keys)
+        for (route, owner) in owners {
+            var marks: [CloudNotHereItem] = [], groups: [CloudBinGroup] = []
+            do {
+                marks = try await owner.notHere()
+                if includeBin { groups = try await owner.binGroups() }
+            } catch {
+                read.refusedRoutes.insert(route)
+                // Saved passwords that are not open on this Mac yet are a state, not a failure: no line for them.
+                if (error as? CloudFailure) != .secretsLocked {
+                    read.unchecked.insert(route)
+                    read.causes[route] = CloudSecretsLog.cause(error)
+                }
+                continue
+            }
+            read.marks += marks
+            read.groups += groups
+            if !(await owner.canDeleteEverywhere()) { read.refusedRoutes.insert(route) }
+            if let saved = owner as? NativeCloudSecretsDeleteRoute, let line = await saved.binNotice() { read.notices.append(line) }
+            if let saved = owner as? BackendProjectSecretFilesSavedDeleteOwner, let line = await saved.binNotice() { read.notices.append(line) }
+            if let files = owner as? BackendProjectSecretFilesStore, let line = await files.status()?.binNotice { read.notices.append(line) }
+        }
+        read.groups = BackendCloudDeletePage.merge(read.groups)
+        return read
+    }
+
+    /// fix11 C13: one owner's "Put back all" against its own part of the removal. An owner that answers lists what came
+    /// back; one that stops with an error (memory says what did not come back that way) is asked its Bin again: what
+    /// is still in it did not come back. A Bin that cannot be read then counts the whole part as not put back.
+    static func putBack(_ part: [CloudDeleteItem], group: String, owner: any CloudDeleteOwning) async -> (back: [CloudDeleteItem], notBack: [CloudDeleteItem]) {
+        let wanted = Set(part.map(BackendCloudDeletePage.key))
+        var came: Set<String>
+        do {
+            let returned = try await owner.putBackGroup(group)
+            came = Set(returned.map(BackendCloudDeletePage.key)).intersection(wanted)
+        } catch {
+            guard let groups = try? await owner.binGroups() else { return ([], part) }
+            let still = Set(groups.first { $0.id == group }?.items.map(BackendCloudDeletePage.key) ?? [])
+            came = wanted.subtracting(still)
+        }
+        return (part.filter { came.contains(BackendCloudDeletePage.key($0)) }, part.filter { !came.contains(BackendCloudDeletePage.key($0)) })
+    }
+    /// The page's one line after "Put back all": names only, at most five, never an id.
+    static func putBackLine(back: [CloudDeleteItem], notBack: [CloudDeleteItem]) -> String {
+        guard !notBack.isEmpty else { return "Put back from the Bin." }
+        let names = notBack.prefix(5).map(\.name).joined(separator: ", ") + (notBack.count > 5 ? " and \(notBack.count - 5) more" : "")
+        let stay = notBack.count == 1 ? "it stays in the Bin." : "they stay in the Bin."
+        return back.isEmpty ? "Not put back: " + names + "; " + stay
+            : "Put back \(back.count) of \(back.count + notBack.count). Not put back: " + names + "; " + stay
+    }
+}
+
+/// fix11 C08: a saved-password kind's owner as the page and the AI door reach it ("secrets|<source>"). Its own sealed
+/// Bin answers every read; a delete, Bring back or Put back is then saved to Cloud at once through the graph's own
+/// source signal (the path the kind's own Remove buttons take), never a second Bin.
+struct NativeCloudSecretsDeleteRoute: CloudDeleteOwning {
+    let graph: BackendCloudSecretsGraph
+    let sourceId: String
+    let owner: any CloudDeleteOwning
+    func deleteItems(_ items: [CloudDeleteItem], scope: CloudDeleteScope, by actor: CloudDeleteActor) async throws -> CloudBinGroup {
+        let group = try await owner.deleteItems(items, scope: scope, by: actor)
+        await graph.sourceChanged(sourceId)
+        return group
+    }
+    func bringBack(_ items: [CloudDeleteItem], to: CloudBringBackDestination) async throws -> [CloudDeleteItem] {
+        let restored = try await owner.bringBack(items, to: to)
+        await graph.sourceChanged(sourceId)
+        return restored
+    }
+    func notHere() async throws -> [CloudNotHereItem] { try await owner.notHere() }
+    func binGroups() async throws -> [CloudBinGroup] { try await owner.binGroups() }
+    func putBackGroup(_ group: String) async throws -> [CloudDeleteItem] {
+        let restored = try await owner.putBackGroup(group)
+        await graph.sourceChanged(sourceId)
+        return restored
+    }
+    func deleteForGood(_ items: [CloudDeleteItem]) async throws { try await owner.deleteForGood(items) }
+    func canDeleteEverywhere() async -> Bool { await owner.canDeleteEverywhere() }
+    /// The sealed Bin's one line (decision 8), nil when it was read whole.
+    func binNotice() async -> String? { await (owner as? BackendProjectSecretFilesSavedDeleteOwner)?.binNotice() }
 }
 
 @MainActor
@@ -590,8 +719,23 @@ enum NativeCloudDeleteOwners {
         offlineProjects = owner
         return owner
     }
-    /// The saved-password sources with a delete owner (L3: servers, voice; MCP once its store is bound).
-    static let secretSources = ["servers", "voice", "mcp-user"]
+    /// fix11 C29: the portable kinds whose by-hand removals show "Not on this Mac · Bring back" (they have no Bin).
+    /// They keep their own route (the kind's name), never "secrets|<source>".
+    static let portableSources = ["custom-cli-agents", "dashboard-layouts"]
+    /// fix11 C08: every saved-password kind that keeps a sealed Bin, by its route ("secrets|<source>"), as the graph has
+    /// them now. 15 Nov listed only servers, voice and MCP servers here; every kind added since (API keys, signing,
+    /// browser logins, WhatsApp keys, task tokens, Receiver keys, SSH keys, AI sign-ins and others) had a Bin no page
+    /// could reach and bin buttons that always failed. Project secret files keep their own route
+    /// ("project-secret-files"), so the same Bin is never read twice; the portable kinds keep theirs (above).
+    static func secretOwners(_ graph: BackendCloudSecretsGraph) async -> [String: any CloudDeleteOwning] {
+        var owners: [String: any CloudDeleteOwning] = [:]
+        for source in await graph.deleteSourceIds()
+        where source != BackendProjectSecretFilesRules.sourceId && !portableSources.contains(source) {
+            guard let owner = await graph.deleteOwner(sourceId: source) else { continue }
+            owners["secrets|" + source] = NativeCloudSecretsDeleteRoute(graph: graph, sourceId: source, owner: owner)
+        }
+        return owners
+    }
     /// Every owner by its route (`BackendCloudDeletePage.route`): one entry per owner, so reads never count twice.
     static func all() async -> [String: any CloudDeleteOwning] {
         var owners: [String: any CloudDeleteOwning] = [:]
@@ -610,9 +754,15 @@ enum NativeCloudDeleteOwners {
         // one owner per source (nil while saved passwords are sealed).
         if let secretFiles = BackendProjectSecretFilesHolder.shared.store { owners["project-secret-files"] = secretFiles }
         if let graph = NativeCloudSecrets.shared.graph {
-            for source in secretSources {
-                if let owner = await graph.deleteOwner(sourceId: source) { owners["secrets|" + source] = owner }
+            for (route, owner) in await secretOwners(graph) { owners[route] = owner }
+            for source in portableSources {
+                if let owner = await graph.deleteOwner(sourceId: source) { owners[source] = owner }
             }
+        }
+        // fix11 C09: project folders (on since 23 Dec): a file removed by hand is "Not on this Mac · Bring back"; one an
+        // AI removed went everywhere into the folder engine's own Bin, listed here for Put back by hand.
+        if let running = NativeCloudBrainRegistration.current, let folders = await running.projectFoldersOwner() {
+            owners[CloudFileKind.projectFolders.keeperKind] = folders
         }
         for (route, owner) in arrivalOwners where route != BackendCloudChatsDeleteOwner.kind {
             owners[route] = owner
@@ -634,12 +784,22 @@ enum NativeCloudDeleteOwners {
         return true
     }
     /// The status line's small read: Bin groups only (no marks), person UI only, never a tool.
-    static func binGroups() async -> [CloudBinGroup]? {
-        var groups: [CloudBinGroup] = []
-        for owner in await all().values {
-            guard let more = try? await owner.binGroups() else { return nil }
+    static func binGroups() async -> [CloudBinGroup]? { await statusBinGroups(all()) }
+    /// fix11 review 2: the status line loops while the side panel is shown, so it never reaches the service: the chats
+    /// owner answers with this Mac's own removals (`GET /v1/chats/bin` is read for the Bin page alone).
+    static func statusBinGroups(_ owners: [String: any CloudDeleteOwning]) async -> [CloudBinGroup]? {
+        var groups: [CloudBinGroup] = [], answered = false
+        // fix11 D02: one owner that cannot answer leaves out only its own groups; nil only when none answered.
+        for owner in owners.values {
+            if let chats = owner as? BackendCloudChatsDeleteOwner {
+                groups += await chats.ownBinGroups()
+                answered = true
+                continue
+            }
+            guard let more = try? await owner.binGroups() else { continue }
             groups += more
+            answered = true
         }
-        return BackendCloudDeletePage.merge(groups)
+        return answered ? BackendCloudDeletePage.merge(groups) : nil
     }
 }

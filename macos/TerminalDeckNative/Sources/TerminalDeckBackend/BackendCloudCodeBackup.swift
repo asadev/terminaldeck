@@ -18,17 +18,69 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     var repositories: [String: [String]] = [:]
     var placed: [String: String] = [:]
     var receipts: [String: CloudImportReceipt] = [:]
+    var problems: [String]? = nil
     /// Bytes a folder held when it was last copied (15 Dec; absent in older files).
     var sizes: [String: Int64]? = nil
+    /// When a folder's last whole copy was handed over (24 Dec; absent in older files).
+    var wholeAt: [String: Int64]? = nil
   }
-  /// A copy includes the project's files and full repository history, uncompressed. The limit applies to growth since
-  /// the last copy, or to the full size for a first copy. If the limit is exceeded, the Cloud page and log report why
-  /// the copy was skipped. The limit is set in this Mac's defaults.
-  public static let limitKey = "cloud.codeBackupLimitMB", limitMegabytes = 150
-  public static func limit(_ defaults: UserDefaults = .standard) -> Int64 {
-    Int64(max(0, defaults.object(forKey: limitKey) as? Int ?? limitMegabytes)) * 1_000_000
+  /// fix11 D15 (his D08, 19 Nov: "do not leave files out to fit our caps"): no limit unless one is set in this Mac's
+  /// defaults, as a stricter choice. A set limit applies to growth since the last copy, or to the full size for a first
+  /// copy, and the Cloud page and log say why a copy was skipped. Was: 150 MB by default, so the code of three of his
+  /// projects never reached the Cloud. A later copy sends only the history that is new (`CloudCodeBackupGit.layered`).
+  public static let limitKey = "cloud.codeBackupLimitMB"
+  public static func limit(_ defaults: UserDefaults = .standard) -> Int64? {
+    guard let megabytes = defaults.object(forKey: limitKey) as? Int else { return nil }
+    return Int64(max(0, megabytes)) * 1_000_000
   }
   struct TooLarge: Error { let megabytes: Int64 }
+  /// fix11 D15: with no cap the one real limit left is this Mac's own disk. d24: a copy goes up in parts, so it never
+  /// needs room for itself whole: only for what the send queue holds at once, and for the history and databases it
+  /// writes here. One that would leave less than 15 GB free waits, said once, and goes on by itself when there is room.
+  /// Small copies always go, as before.
+  struct NoRoom: Error { let bytes: Int64 }
+  static let keepFreeBytes: Int64 = 15_000_000_000, smallCopyBytes: Int64 = 100_000_000
+  static let queueBytes = CloudSyncStaging().maximumStagedBytes
+  /// One part of a large copy, sealed: a few fit in the send queue together, beside what else waits there.
+  public static let partBytes: Int64 = 64 * 1024 * 1024
+  /// d24: this Mac's record of a copy holds about 40,000 files at most, and the whole file list goes up with every copy.
+  /// A folder with more than this is not started; nothing of it is cloned, read or sealed.
+  struct TooManyFiles: Error {}
+  public static let mostItems = 30_000
+  /// d24: a copy larger than the send queue starts only when his project files are up (nearly: his sessions write files
+  /// all the time), because it waits behind them and its package would hold old file versions on the disk meanwhile.
+  struct AfterProjectFiles: Error {}
+  static let projectFilesUpBytes: Int64 = 8_000_000
+  /// d24: one code copy waits in the send queue at a time. It goes up last, for days while his project files go, and a
+  /// second one would be read and sealed at every look only to be refused.
+  struct AfterOtherCopies: Error {}
+  /// d24: a folder whose copy is larger than the send queue rests this long after a whole one: while it changes, every
+  /// look would clone it, read it three times and send its whole file list again.
+  static let restAfterLargeCopy: Int64 = 6 * 3_600_000
+  /// d24: a copy that failed is not made again at every look: each try clones, reads and seals the whole folder.
+  /// A folder that changed while it was being copied (his sessions write in it) rests 30 minutes, any other cause 6 hours.
+  static func pause(after error: any Error) -> Int64 { error as? CloudBackupError == .changedDuringRead ? 30 * 60_000 : 6 * 3_600_000 }
+  /// d24: the copy is not whole in the Cloud yet; the send queue takes the next part later, and it goes on from there.
+  struct StillGoingUp: Error {}
+  /// d24: a version whose sending Mac has not sent all of it yet.
+  struct NotWholeYet: Error {}
+  /// A copy that is going up: its package stays in `captures` (clones: no room taken) until the last part went, so a
+  /// refusal or a restart goes on with the same files instead of starting again.
+  private struct Going: Codable {
+    let fingerprint: String
+    let repositories: [String]
+    let size: Int64
+    let databases: [String: CloudBackupDatabaseProof]
+    /// The last part handed over, and when. The next ones wait until the Cloud has it.
+    var last: String? = nil
+    var lastAt: Int64? = nil
+  }
+  /// The bytes free on the disk that holds `url` (nil: unknown, then nothing waits for room).
+  public static func freeBytes(_ url: URL) -> Int64? {
+    var info = statfs()
+    guard statfs(url.path, &info) == 0 else { return nil }
+    return Int64(clamping: UInt64(info.f_bavail).multipliedReportingOverflow(by: UInt64(info.f_bsize)).partialValue)
+  }
   private let directory: URL
   private let deviceId: String
   private let brain: any CloudContentPort
@@ -40,30 +92,50 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
   private let roots: Roots
   private var hashes: [String: CloudCodeBackupPackage.FileHashes] = [:]
   private let allowed: @Sendable () -> Bool
-  private let limit: @Sendable () -> Int64
+  private let limit: @Sendable () -> Int64?
+  private let freeRoom: @Sendable (URL) -> Int64?
   private var saidTooLarge: Set<String> = []
+  private let partBytes: Int64
+  private let mostItems: Int
+  private let now: @Sendable () -> Int64
+  /// What ended a slot's last copy, and when (this launch only).
+  private var failed: [String: (error: any Error, at: Int64)] = [:]
+  /// Since when a slot's copy waits for the one in the queue (this launch only).
+  private var waitingSince: [String: Int64] = [:]
   private let lifetime: CloudArrivalWriteLifetime
+  private var cleared = false
+  /// Versions found not whole yet, so they are read once per launch.
+  private var notWhole: Set<String> = []
   private var saved: Saved
   private var busy = false
   private var registered = false
   private var ready = false
   private var capturing: Set<String> = []
   private var problems: [String] = []
+  /// fix11 C24: the lines the last arrival pass added, so the next pass replaces them instead of adding them again.
+  private var arrivalLines: Set<String> = []
+  private var arrivalRequested = false
+  private var arrivalTask: Task<Void, Never>?
   private var actions: BackendCodeBackupActions?
   private let bindingId = UUID()
 
   public init(directory: URL, deviceId: String, brain: any CloudContentPort, secrets: any CloudContentPort,
     outbox: any CloudOutboxPort, fetch: @escaping Fetch, projects: @escaping Projects, roots: @escaping Roots,
     recover: @escaping Recover, allowed: @escaping @Sendable () -> Bool = { true },
-    limit: @escaping @Sendable () -> Int64 = { BackendCloudCodeBackup.limit() },
-    lifetime: CloudArrivalWriteLifetime = .init()) throws {
+    limit: @escaping @Sendable () -> Int64? = { BackendCloudCodeBackup.limit() },
+    lifetime: CloudArrivalWriteLifetime = .init(),
+    freeRoom: @escaping @Sendable (URL) -> Int64? = { BackendCloudCodeBackup.freeBytes($0) },
+    partBytes: Int64 = BackendCloudCodeBackup.partBytes, mostItems: Int = BackendCloudCodeBackup.mostItems,
+    now: @escaping @Sendable () -> Int64 = { CloudSyncBytes.now() }) throws {
     guard UUID(uuidString: deviceId) != nil, directory.isFileURL else { throw CloudFailure.invalidRequest }
     self.directory = directory; self.deviceId = deviceId; self.brain = brain; self.secrets = secrets
     self.outbox = outbox; self.fetch = fetch; self.projects = projects; self.roots = roots; self.recover = recover
-    self.allowed = allowed; self.limit = limit; self.lifetime = lifetime
+    self.allowed = allowed; self.limit = limit; self.lifetime = lifetime; self.freeRoom = freeRoom
+    self.partBytes = partBytes; self.mostItems = mostItems; self.now = now
     let file = directory.appendingPathComponent("index.json")
     if FileManager.default.fileExists(atPath: file.path) { saved = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: file)) }
     else { saved = .init() }
+    problems = saved.problems ?? []
   }
 
   /// Safe to call again after a failed start: the adapter registers once (SYNC refuses a
@@ -72,6 +144,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     if ready { await look(); return }
     try check()
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    await clearLeftovers()
     if self.actions == nil, let actions {
       self.actions = actions
       await actions.bindCloudCode(id: bindingId) { [weak self] in await self?.look() }
@@ -82,11 +155,36 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     // 15 Dec: the read waits its turn; refused while sync was busy, nothing was copied from 13 Dec on.
     try await outbox.firstRead(owner: "code backup", domains: declaredDomains)
     ready = true
+    arrivalRequested = false
     await look()
+  }
+
+  /// Once per launch, before anything is copied: working folders of copies that ended leave the disk (the rule is
+  /// `CloudBackupLeftovers`: only what no index, ledger or queue row names; when one cannot be read, nothing goes).
+  private func clearLeftovers() async {
+    guard !cleared else { return }
+    cleared = true
+    let directory = self.directory
+    let result = await Task.detached(priority: .utility) {
+      Result { try CloudBackupLeftovers.clear(snapshots: directory.appendingPathComponent("snapshots", isDirectory: true),
+        ledgers: [directory.appendingPathComponent("index.json")],
+        queue: directory.deletingLastPathComponent().appendingPathComponent("sync.sqlite")) }
+    }.value
+    switch result {
+    case .success(let gone) where gone.folders > 0:
+      CloudSyncDiagnostics.shared.info("code backup: removed \(gone.folders) unfinished copies left on this Mac, "
+        + String(format: "%.1f", Double(gone.bytes) / 1_000_000_000) + " GB given back")
+    case .success: break
+    case .failure(let error):
+      CloudSyncDiagnostics.shared.info("code backup: old unfinished copies were not looked at, nothing removed (" + CloudSyncDiagnostics.kind(error) + ")")
+    }
   }
 
   public func stop() async {
     lifetime.invalidate()
+    arrivalRequested = false
+    arrivalTask?.cancel()
+    arrivalTask = nil
     await actions?.unbindCloudCode(id: bindingId)
     actions = nil
   }
@@ -137,7 +235,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     // (a failed start is retried by the Cloud setup on this Mac).
     guard ready, !busy else { return }
     busy = true
-    defer { busy = false }
+    defer { busy = false; scheduleArrival() }
     do {
       try check()
       problems = []
@@ -146,30 +244,86 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
       let waiting = try waitingSlots()
       let known = try await projects(), folders = try await roots([])
       try adoptOldNames(known, folders)
+      var turns: [(project: PROJProject, rootId: String, root: URL, slot: String)] = []
       for project in known {
-        try check()
         for (rootId, root) in Self.folders(of: project.id, in: folders) {
-          let slot = try CloudBackupDigest.of([project.id, rootId])
-          if waiting.projects.contains(project.id) || waiting.slots.contains(slot) { continue }
-          let path = root.path
-          if BackendProjectFolders.holdsOnlyCloudFiles(path) { continue }
-          if let actions, await actions.cloudCodeIsOff(project.id) { continue }
-          // A folder's deletion is not a new empty backup and never deletes code
-          // on a different Mac. The released deletion/Bin rules are unchanged.
-          guard CloudProjectFoldersRules.realFolder(root) else { continue }
-          do { try await capture(projectId: project.id, rootId: rootId, root: root) }
-          catch is CancellationError { throw CancellationError() }
-          catch let large as TooLarge {
-            problems.append("Code for " + project.id + " is not copied: more than \(large.megabytes) MB would go up at once.")
-            if saidTooLarge.insert(slot).inserted {
-              CloudSyncDiagnostics.shared.info("code backup: " + project.id + " is not copied, more than \(large.megabytes) MB would go up at once (said once per launch)")
-            }
-          }
-          catch { problems.append("Code for " + project.id + " is waiting: " + Self.reason(error)) }
+          turns.append((project, rootId, root, try CloudBackupDigest.of([project.id, rootId])))
         }
       }
+      // One copy waits in the queue at a time, so the one that waited longest goes first; else the usual order.
+      let order = turns.enumerated().sorted { a, b in
+        let first = waitingSince[a.element.slot] ?? .max, second = waitingSince[b.element.slot] ?? .max
+        return first == second ? a.offset < b.offset : first < second
+      }
+      for (project, rootId, root, slot) in order.map(\.element) {
+        try check()
+        if waiting.projects.contains(project.id) || waiting.slots.contains(slot) { continue }
+        let path = root.path
+        if BackendProjectFolders.holdsOnlyCloudFiles(path) { continue }
+        if let actions, await actions.cloudCodeIsOff(project.id) { continue }
+        // A folder's deletion is not a new empty backup and never deletes code
+        // on a different Mac. The released deletion/Bin rules are unchanged.
+        guard CloudProjectFoldersRules.realFolder(root) else { continue }
+        do { try await capture(projectId: project.id, rootId: rootId, root: root) }
+        catch is CancellationError { throw CancellationError() }
+        catch let large as TooLarge {
+          problems.append("Code for " + Self.name(project) + " is not copied: more than \(large.megabytes) MB would go up at once.")
+          if saidTooLarge.insert(slot).inserted {
+            CloudSyncDiagnostics.shared.info("code backup: " + project.id + " is not copied, more than \(large.megabytes) MB would go up at once (said once per launch)")
+          }
+        }
+        catch let room as NoRoom {
+          let gigabytes = max(1, (room.bytes + 999_999_999) / 1_000_000_000)
+          problems.append("Code for " + Self.name(project) + " waits for room on this Mac: about \(gigabytes) GB more free space lets it go up. It goes on by itself.")
+          if saidTooLarge.insert(slot).inserted {
+            CloudSyncDiagnostics.shared.info("code backup: " + project.id + " waits for disk room, \(room.bytes / 1_000_000) MB more needed (said once per launch)")
+          }
+        }
+        catch is TooManyFiles {
+          problems.append("Code for " + Self.name(project) + " has too many files for a copy.")
+          if saidTooLarge.insert(slot).inserted {
+            CloudSyncDiagnostics.shared.info("code backup: " + project.id + " is not copied, more than \(mostItems) files and folders (said once per launch)")
+          }
+        }
+        catch is AfterOtherCopies { problems.append("Code copies go up one at a time, after your project files. They go on by themselves.") }
+        catch is AfterProjectFiles { problems.append("Code for " + Self.name(project) + " waits until your project files are up. It goes on by itself.") }
+        catch is StillGoingUp { problems.append("Code for " + Self.name(project) + " is still going up. It goes on by itself.") }
+        catch { problems.append("Code for " + Self.name(project) + " is waiting: " + Self.reason(error)) }
+      }
     } catch is CancellationError { }
-    catch { problems = ["Code recovery or backup is waiting: " + Self.reason(error)] }
+    catch { problems = ["Code backup is waiting: " + Self.reason(error)] }
+    arrivalLines = []
+    problems = Self.unique(problems)
+    if saved.problems != problems { saved.problems = problems; try? persist() }
+    if let engine = outbox as? CloudSyncEngine { try? await engine.refreshCoverage() }
+  }
+
+  /// The authenticated index is durable before the download queue is released.
+  /// Recovery owns a separate, coalesced pass; its pending slots remain visible
+  /// in sourceInventory until disk publication succeeds. A restart uses that same index.
+  private func scheduleArrival() {
+    guard ready, !busy, arrivalRequested, arrivalTask == nil, lifetime.isActive else { return }
+    arrivalTask = Task { [weak self] in await self?.runArrival() }
+  }
+  private func runArrival() async {
+    defer { arrivalTask = nil; scheduleArrival() }
+    guard !busy else { return }
+    busy = true
+    defer { busy = false }
+    while arrivalRequested, !Task.isCancelled {
+      arrivalRequested = false
+      // fix11 C24: a pass replaces what the pass before it said; before, each failing pass added its line again.
+      problems.removeAll { arrivalLines.contains($0) }
+      let kept = Set(problems)
+      // Incoming old snapshots do not trigger a fresh read/capture of every
+      // local project. The existing first/periodic/event look owns that work.
+      do { try check(); try await placeWaiting() }
+      catch is CancellationError { break }
+      catch { problems.append("Code from your other Mac is waiting: " + Self.reason(error)) }
+      problems = Self.unique(problems)
+      arrivalLines = Set(problems).subtracting(kept)
+      if saved.problems != problems { saved.problems = problems; try? persist() }
+    }
     if let engine = outbox as? CloudSyncEngine { try? await engine.refreshCoverage() }
   }
 
@@ -180,52 +334,132 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     let slot = try CloudBackupDigest.of([projectId, rootId])
     guard capturing.insert(slot).inserted else { throw CloudFailure.versionChanged }
     defer { capturing.remove(slot) }
+    let captures = directory.appendingPathComponent("captures", isDirectory: true)
+    let stablePackage = captures.appendingPathComponent(slot, isDirectory: true)
+    // d24: a copy that is going up is finished first; what changed in the folder since goes with the next one.
+    if let going = goingUp(slot) {
+      if let last = going.last, let at = going.lastAt, CloudSyncBytes.now() - at < 86_400_000,
+        try await outbox.cloudReceipt(operationId: last) == nil { throw StillGoingUp() }
+      // Waiting for room, the package must not hold any: the later copy seals only what did not go yet.
+      do { try waitForRoom(min(Self.sealed(going.size), Self.queueBytes)) } catch { forgetGoing(slot); throw error }
+      if going.last == nil { try await waitForOtherCopies(slot) }
+      try await send(slot, projectId: projectId, rootId: rootId, package: stablePackage, going)
+      return
+    }
+    if let at = saved.wholeAt?[slot], let size = saved.sizes?[slot], Self.sealed(size) > Self.queueBytes,
+      (0..<Self.restAfterLargeCopy).contains(now() - at) { return }
+    // The page keeps saying what ended the last copy until it is tried again.
+    if let last = failed[slot], (0..<Self.pause(after: last.error)).contains(now() - last.at) { throw last.error }
     let scratch = directory.appendingPathComponent("scratch", isDirectory: true)
     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let copied = saved.captured[slot] != nil
     // A folder copied by an earlier version goes on as before: what it holds now counts as copied.
     if copied, saved.sizes?[slot] == nil { try rememberSize(slot, root); try persist() }
     // Never copied: asked before any of its files is read.
-    if !copied { try refuseTooLarge(slot, root) }
+    if !copied { try await refuseTooLarge(slot, root) }
     let looked = try await CloudCodeBackupPackage.fingerprint(source: root, scratch: scratch, known: try fileHashes(slot))
     let fingerprint = looked.digest
     try keepFileHashes(slot, looked.hashes)
-    if saved.captured[slot] == fingerprint { return }
-    if copied { try refuseTooLarge(slot, root) }
+    if saved.captured[slot] == fingerprint { waitingSince[slot] = nil; return }
+    if copied { try await refuseTooLarge(slot, root) }
+    let going: Going
+    do { going = try await makePackage(slot, root: root, package: stablePackage, captures: captures, scratch: scratch, fingerprint: fingerprint) }
+    catch { remember(slot, error); throw error }
+    try await send(slot, projectId: projectId, rootId: rootId, package: stablePackage, going)
+  }
+  /// A cancel, a sign-out or quitting is no failure of the copy.
+  private func remember(_ slot: String, _ error: any Error) {
+    guard !(error is CancellationError), !Task.isCancelled, lifetime.isActive, allowed() else { return }
+    failed[slot] = (error, now())
+  }
+
+  private func makePackage(_ slot: String, root: URL, package stablePackage: URL, captures: URL, scratch: URL, fingerprint: String) async throws -> Going {
     let package = directory.appendingPathComponent("package-" + UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: package) }
+    // fix11 D15: this slot's history packs stay here between copies, so a copy sends only the history that is new.
+    let history = directory.appendingPathComponent("history", isDirectory: true).appendingPathComponent(slot, isDirectory: true)
     let description = try await CloudCodeBackupPackage.capture(source: root, package: package, scratch: scratch,
-      preservingRepositories: saved.repositories[slot] ?? [])
+      preservingRepositories: saved.repositories[slot] ?? [], history: history)
     guard description.sourceDigest == fingerprint else {
       // Changed since the look, or a stale hash: the next look reads every byte of this folder again.
       try keepFileHashes(slot, [:])
       throw CloudBackupError.changedDuringRead
     }
     try check()
-    let captures = directory.appendingPathComponent("captures", isDirectory: true)
     try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let stablePackage = captures.appendingPathComponent(slot, isDirectory: true)
     try lifetime.withMutation {
+      // A note without its package (or the other way round) says nothing about the new one.
+      forgetGoing(slot)
       if FileManager.default.fileExists(atPath: stablePackage.path) { try FileManager.default.removeItem(at: stablePackage) }
       try FileManager.default.moveItem(at: package, to: stablePackage)
     }
-    defer { try? FileManager.default.removeItem(at: stablePackage) }
-    let databases = try Self.exportDatabases(package: stablePackage, source: root)
-    let state = directory.appendingPathComponent("snapshots", isDirectory: true)
-    let engine = CloudBackupEngine(stateDirectory: state, brain: brain, secrets: secrets,
+    do {
+      let databases = try Self.exportDatabases(package: stablePackage, source: root)
+      let going = Going(fingerprint: fingerprint, repositories: description.repositories,
+        size: try CloudCodeBackupPackage.size(source: root, stopAfter: .max), databases: databases.mapValues(\.proof))
+      try keepGoing(slot, going)
+      return going
+    } catch { forgetGoing(slot); throw error }
+  }
+
+  private func goingFile(_ slot: String) -> URL { directory.appendingPathComponent("captures/" + slot + ".json") }
+  private func goingUp(_ slot: String) -> Going? {
+    guard CloudProjectFoldersRules.realFolder(directory.appendingPathComponent("captures/" + slot, isDirectory: true)),
+      let data = try? Data(contentsOf: goingFile(slot)) else { return nil }
+    return try? JSONDecoder().decode(Going.self, from: data)
+  }
+  private func keepGoing(_ slot: String, _ going: Going) throws {
+    try check()
+    try lifetime.withMutation { try CloudWire.canonical(going).write(to: goingFile(slot), options: .atomic) }
+  }
+  private func forgetGoing(_ slot: String) {
+    try? FileManager.default.removeItem(at: goingFile(slot))
+    try? FileManager.default.removeItem(at: directory.appendingPathComponent("captures/" + slot, isDirectory: true))
+  }
+
+  /// Hands the package over, in parts when it is large. The queue being full keeps everything for the next look.
+  private func send(_ slot: String, projectId: String, rootId: String, package: URL, _ going: Going) async throws {
+    let engine = CloudBackupEngine(stateDirectory: directory.appendingPathComponent("snapshots", isDirectory: true), brain: brain, secrets: secrets,
       classify: { path, source in CloudCodeBackupPackage.classification(path: path, sourceId: source) }, outbox: outbox)
-    let snapshot = try await engine.snapshot(.init(projectId: projectId, rootId: rootId, deviceId: deviceId, directory: stablePackage,
-      verifiedDatabases: databases),
-      eventCursor: fingerprint, at: outbox.serviceTime() ?? CloudSyncBytes.now(), requireComplete: true, preserveAbsent: true)
-    guard snapshot.manifest.scanComplete else { throw CloudBackupError.incomplete }
-    let op = try Self.operation(snapshot)
-    saved.operations[op.opId] = op
-    saved.captured[slot] = fingerprint
-    try rememberSize(slot, root)
-    saved.repositories[slot] = description.repositories
-    // This is our existing local tree, not an arrival to reapply to ourselves.
-    saved.placed[slot] = op.opId
+    let databases = Dictionary(uniqueKeysWithValues: going.databases.map { path, proof in
+      (path, CloudBackupDatabaseReceipt(file: package.appendingPathComponent(path), proof: proof))
+    })
+    do {
+      let snapshot = try await engine.snapshot(.init(projectId: projectId, rootId: rootId, deviceId: deviceId, directory: package,
+        verifiedDatabases: databases),
+        eventCursor: going.fingerprint, at: outbox.serviceTime() ?? CloudSyncBytes.now(), requireComplete: true, preserveAbsent: true,
+        partBytes: partBytes, partSaved: { [weak self] part in try await self?.partWent(part, slot: slot, going) })
+      guard snapshot.manifest.scanComplete else { throw CloudBackupError.incomplete }
+      let op = snapshot.operation
+      saved.operations[op.opId] = op
+      saved.captured[slot] = going.fingerprint
+      var sizes = saved.sizes ?? [:]
+      sizes[slot] = going.size
+      saved.sizes = sizes
+      var wholeAt = saved.wholeAt ?? [:]
+      wholeAt[slot] = now()
+      saved.wholeAt = wholeAt
+      saved.repositories[slot] = going.repositories
+      // This is our existing local tree, not an arrival to reapply to ourselves.
+      saved.placed[slot] = op.opId
+      waitingSince[slot] = nil
+      try persist()
+      forgetGoing(slot)
+    }
+    catch is CloudBackupQueueFull { throw StillGoingUp() }
+    catch is CancellationError { throw CancellationError() }
+    // Signed out or quitting is no fault of the package: the next start goes on with it.
+    catch { if lifetime.isActive { forgetGoing(slot) }; remember(slot, error); throw error }
+  }
+  private func partWent(_ part: CloudOperation, slot: String, _ going: Going) throws {
+    saved.operations[part.opId] = part
+    // Our own copy on its way up is never an arrival to place here.
+    if saved.placed[slot] == nil { saved.placed[slot] = part.opId }
+    waitingSince[slot] = nil
     try persist()
+    var next = going
+    next.last = part.opId; next.lastAt = CloudSyncBytes.now()
+    try keepGoing(slot, next)
   }
 
   private func rememberSize(_ slot: String, _ root: URL) throws {
@@ -234,10 +468,47 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     saved.sizes = sizes
   }
   /// Only what came since the last copy counts; a folder never copied counts whole.
-  private func refuseTooLarge(_ slot: String, _ root: URL) throws {
-    let limit = self.limit(), base = saved.captured[slot] == nil ? 0 : saved.sizes?[slot] ?? 0
-    guard try CloudCodeBackupPackage.size(source: root, stopAfter: limit + base) - base > limit else { return }
-    throw TooLarge(megabytes: limit / 1_000_000)
+  private func refuseTooLarge(_ slot: String, _ root: URL) async throws {
+    let base = saved.captured[slot] == nil ? 0 : saved.sizes?[slot] ?? 0
+    // A stricter limit he set on this Mac (none by default, fix11 D15).
+    if let limit = self.limit(), try CloudCodeBackupPackage.size(source: root, stopAfter: limit + base) - base > limit {
+      throw TooLarge(megabytes: limit / 1_000_000)
+    }
+    let holds = try CloudCodeBackupPackage.measure(source: root, stopAfter: .max, stopAfterItems: mostItems)
+    // Remembered like a failed copy, so its files are not counted again at every look.
+    guard holds.items <= mostItems else { remember(slot, TooManyFiles()); throw TooManyFiles() }
+    try await waitForOtherCopies(slot)
+    let growth = max(0, holds.total - base), sealed = Self.sealed(growth)
+    if sealed > Self.queueBytes {
+      let waiting: Int64?
+      do { waiting = try await outbox.queuedBytes(domain: "project-folders", stopAfter: Self.projectFilesUpBytes) }
+      catch is CancellationError { throw CancellationError() }
+      catch { throw AfterProjectFiles() }
+      // nil: this queue is not measured, so nothing is known to wait in it.
+      if let waiting, waiting >= Self.projectFilesUpBytes { throw AfterProjectFiles() }
+    }
+    // This Mac's own free room (see NoRoom).
+    // On this Mac's own disk only new history and the databases are written; a folder on another disk is copied whole.
+    var here = stat(), there = stat()
+    let cloned = lstat(directory.path, &here) == 0 && lstat(root.path, &there) == 0 && here.st_dev == there.st_dev
+    let written = cloned ? min(growth, holds.history) + holds.databases : holds.total
+    try waitForRoom(min(sealed, Self.queueBytes) + written)
+  }
+  private func waitForOtherCopies(_ slot: String) async throws {
+    let queued: Int64?
+    do { queued = try await outbox.queuedBytes(domain: "backup", stopAfter: 0) }
+    catch is CancellationError { throw CancellationError() }
+    catch { queued = 1 }
+    // nil: this queue is not measured, so nothing is known to wait in it.
+    guard let queued, queued > 0 else { return }
+    if waitingSince[slot] == nil { waitingSince[slot] = now() }
+    throw AfterOtherCopies()
+  }
+  /// What these bytes take once sealed: about a third more.
+  private static func sealed(_ bytes: Int64) -> Int64 { bytes / 3 * 4 + bytes % 3 }
+  private func waitForRoom(_ needed: Int64) throws {
+    guard needed >= Self.smallCopyBytes, let free = freeRoom(directory), free - needed < Self.keepFreeBytes else { return }
+    throw NoRoom(bytes: Self.keepFreeBytes - (free - needed))
   }
 
   /// A project's SQLite files travel with its code: each raw copy in the package is replaced by the existing
@@ -274,23 +545,49 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     return receipts
   }
 
-  private static func operation(_ snapshot: CloudBackupSnapshot) throws -> CloudOperation {
-    let m = snapshot.manifest, identity = try CloudBackupDigest.of([m.projectId, m.rootId])
-    let payload = CloudValue(try NativeRPCValue.parseJSON(CloudWire.canonical(snapshot.root)))
-    return .init(v: 1, opId: m.snapshotId, originDevice: m.deviceId, domain: "backup", entityId: identity,
-      revision: m.snapshotId, parents: m.parentSnapshotId.map { [$0] } ?? [], kind: .put,
-      projectId: m.projectId, rootId: m.rootId, source: .init(sourceId: identity, recordId: m.snapshotId), createdAt: m.at,
-      payload: payload, payloadHash: try CloudBackupDigest.of(payload))
-  }
-  /// Which failure, not only its kind (two causes must never read as one). Only payload-free cases are named:
-  /// these lines reach this Mac's Cloud page and coverage, so a path or a service message never goes in.
+  /// Which failure, not only its kind (two causes must never read as one), in plain words. These lines reach this Mac's
+  /// Cloud page and coverage, so a path, a service message or a code name never goes in (fix11 C24: they said
+  /// "CloudBackupError.invalidManifest").
   static func reason(_ error: Error) -> String {
-    if let failure = error as? CloudBackupError { return "CloudBackupError." + String(describing: failure) }
-    if let failure = error as? CloudFailure {
-      if case .remote(_) = failure { return "CloudFailure.remote" }
-      return "CloudFailure." + String(describing: failure)
+    let again = " It is tried again by itself."
+    if let failure = error as? CloudBackupError {
+      switch failure {
+      case .unsafePath: return "a folder in it could not be read safely." + again
+      case .changedDuringRead: return "its files changed while they were being read." + again
+      case .unsupportedFile: return "it holds a kind of file that cannot be copied." + again
+      case .invalidManifest: return "the copy in your Cloud could not be checked." + again
+      case .limitExceeded: return "it is larger than one copy can hold."
+      case .destinationChanged: return "its folder changed while the code was being put in place." + again
+      case .alreadyExists: return "its folder already holds code, so nothing was put over it."
+      case .readbackFailed: return "the copy did not match when it was checked." + again
+      case .unavailable: return "its files could not be opened right now." + again
+      case .incomplete: return "not all of it could be read yet." + again
+      }
     }
-    return String(describing: type(of: error))
+    if let failure = error as? CloudFailure {
+      switch failure {
+      case .secretsLocked: return "it waits for your saved-password key on this Mac."
+      case .storageRequired: return "your Cloud has no room left for it."
+      case .budgetPaused: return "sending is paused for now and goes on by itself."
+      case .deviceRevoked: return "this Mac is no longer one of your devices in your Cloud."
+      case .remote: return "your Cloud did not accept it this time." + again
+      case .unavailable: return "your Cloud cannot be reached right now." + again
+      case .gateClosed: return "your Cloud is not open on this Mac yet." + again
+      case .versionChanged, .idReused: return "it changed while it was being saved." + again
+      case .checksumMismatch: return "a part did not arrive intact." + again
+      case .invalidRequest, .unsupportedFormat, .unsafeConfiguration: return "your Cloud refused its form." + again
+      }
+    }
+    return "something stopped it." + again
+  }
+  /// The project's own name on the page, never its id (fix11 C24).
+  static func name(_ project: PROJProject) -> String {
+    let name = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty ? project.id : name
+  }
+  static func unique(_ lines: [String]) -> [String] {
+    var seen = Set<String>()
+    return lines.filter { seen.insert($0).inserted }
   }
   /// A project's main folder and its other folders, named as the project-folders owner names them on every Mac
   /// (main, or the folder's stable root id). "code-N" is the old name (position in one Mac's sorted list): read, never written.
@@ -382,7 +679,11 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
         folders.merge(found) { _, new in new }
       }
       catch is CancellationError { throw CancellationError() }
-      catch { problems.append("Code for " + project + " is waiting: " + Self.reason(error)) }
+      catch {
+        let listed = (try? await projects()) ?? []
+        let named = listed.first(where: { $0.id == project }).map { Self.name($0) } ?? project
+        problems.append("Code for " + named + " is waiting: " + Self.reason(error))
+      }
     }
     let known = try await projects()
     // Main folders first: another folder of the project may be made inside the main one.
@@ -396,7 +697,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
         let main = try CloudBackupDigest.of([project.id, Self.mainRoot])
         guard oldNames(project.id) == ["code-0"] else {
           if hasNewName(project.id) { saved.placed[slot] = op.opId; try persist() }
-          else { problems.append("Code for " + project.id + " is waiting: saved by an older version with several folders, until that Mac saves it again.") }
+          else { problems.append("Code for " + Self.name(project) + " is waiting: saved by an older version with several folders, until that Mac saves it again.") }
           continue
         }
         if let done = saved.placed[main] { saved.placed[slot] = done; try persist(); continue }
@@ -420,35 +721,51 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
       }
       // One slot that cannot be placed yet never stops the other projects.
       do {
-        try await place(slot: slot, op: op, projectId: project.id, folder: folder)
-        if let also { saved.placed[also] = op.opId; saved.repositories[also] = saved.repositories[slot]; try persist() }
+        // d24: a large copy goes up in parts, each a version that says it is not whole. The newest whole one is placed.
+        let versions = saved.operations.values.filter { $0.entityId == slot && !notWhole.contains($0.opId) }
+          .sorted { $0.createdAt == $1.createdAt ? $0.opId > $1.opId : $0.createdAt > $1.createdAt }
+        var done: String?
+        for version in versions where done == nil {
+          do {
+            try await place(slot: slot, op: version, projectId: project.id, name: Self.name(project), folder: folder)
+            done = version.opId
+          } catch is NotWholeYet { notWhole.insert(version.opId) }
+        }
+        guard let done else {
+          problems.append("Code for " + Self.name(project) + " is still going up from your other computer. It comes by itself.")
+          continue
+        }
+        if let also { saved.placed[also] = done; saved.repositories[also] = saved.repositories[slot]; try persist() }
       }
       catch is CancellationError { throw CancellationError() }
-      catch { problems.append("Code for " + project.id + " is waiting: " + Self.reason(error)) }
+      catch { problems.append("Code for " + Self.name(project) + " is waiting: " + Self.reason(error)) }
     }
   }
 
-  private func place(slot: String, op: CloudOperation, projectId: String, folder: String) async throws {
+  private func place(slot: String, op: CloudOperation, projectId: String, name: String, folder: String) async throws {
       let opened = reader(), ref = try reference(op)
       let manifest = try await opened.manifest(ref)
       guard manifest.projectId == op.projectId, manifest.rootId == op.rootId, manifest.snapshotId == op.opId,
-        manifest.deviceId == op.originDevice, manifest.scanComplete else { throw CloudBackupError.invalidManifest }
+        manifest.deviceId == op.originDevice else { throw CloudBackupError.invalidManifest }
+      guard manifest.scanComplete else { throw NotWholeYet() }
       let staging = directory.appendingPathComponent("restore-" + UUID().uuidString, isDirectory: true)
       defer { try? FileManager.default.removeItem(at: staging) }
-      let planner = CloudRestorePlanner(reader: opened)
+      let planner = CloudRestorePlanner(reader: opened, fetchConcurrency: 6)
       let plan = try await planner.plan(manifest: manifest, sourceManifestHash: ref.sha256, destination: staging)
       let receipt = try await planner.restore(restoreId: plan.restoreId, planDigest: plan.digest)
       guard receipt.ready, receipt.destination == staging.path else { throw CloudBackupError.readbackFailed }
       // A file under a link is left out alone (never written through the link); the rest of the code is placed.
-      for item in plan.refused { problems.append("Code for " + projectId + ": " + item.relativePath + " was not placed: " + item.reason) }
+      for item in plan.refused { problems.append("Code for " + name + ": " + item.relativePath + " was not placed: " + item.reason) }
       let scratch = directory.appendingPathComponent("scratch", isDirectory: true)
       try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       let lifetime = self.lifetime, allowed = self.allowed
-      try await recover(projectId, folder, staging, scratch, {
-        try lifetime.check()
-        try Task.checkCancellation()
-        guard allowed() else { throw CloudFailure.unavailable }
-      })
+      try await CloudArrivalWriteLifetime.$current.withValue(lifetime) {
+        try await recover(projectId, folder, staging, scratch, {
+          try lifetime.check()
+          try Task.checkCancellation()
+          guard allowed() else { throw CloudFailure.unavailable }
+        })
+      }
       try check()
       let captures = directory.appendingPathComponent("captures", isDirectory: true)
       try FileManager.default.createDirectory(at: captures, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -491,23 +808,26 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
   public func applyPrepared(_ prepared: CloudPreparedImport, origin: CloudImportOrigin) async throws -> CloudImportReceipt {
     let checked = try await validateIncoming(prepared.operations, files: prepared.files)
     guard checked.preparationId == prepared.preparationId else { throw CloudFailure.idReused }
-    if let receipt = saved.receipts[prepared.preparationId] { return receipt }
+    // Upgrade an older blocked recovery receipt once. New receipts are stable:
+    // replay does not rewrite the whole index or fetch an already placed tree.
+    if let receipt = saved.receipts[prepared.preparationId], receipt.counts.files == 0,
+      receipt.counts.blocked == 0, receipt.results.allSatisfy({ $0.status == .applied }) {
+      if prepared.operations.contains(where: { saved.placed[$0.entityId] == nil }) { arrivalRequested = true; scheduleArrival() }
+      return receipt
+    }
     for op in prepared.operations { saved.operations[op.opId] = op }
-    try persist()
-    // No reentrant pull/flush here: nested downloads use SYNC's existing sealedFile
-    // route, while the current pack keeps its authenticated signer and journal.
-    do { try await placeWaiting() }
-    catch is CancellationError { throw CancellationError() }
-    catch { problems = ["Code is saved and waiting for recovery on this Mac."] }
+    // The pack imports the authenticated backup index, not its entire old tree.
+    // Do not hold every domain's download queue while restoring these nested objects.
+    // Coverage still reads the durable pending slots, never this metadata receipt's
+    // record count as a count of files already on this Mac.
     let results = prepared.operations.map { op in
-      CloudItemResult(entityId: op.entityId, status: saved.placed[op.entityId] == nil ? .blocked : .applied,
-        reason: saved.placed[op.entityId] == nil ? "waiting_for_code_recovery" : nil)
+      CloudItemResult(entityId: op.entityId, status: .applied)
     }
     let receipt = CloudImportReceipt(preparationId: prepared.preparationId, inventoryRow: "I23", results: results,
-      counts: .init(domains: 1, records: results.count, files: results.filter { $0.status == .applied }.count, bytes: 0,
-        blocked: results.filter { $0.status == .blocked }.count))
+      counts: .init(domains: 1, records: results.count, files: 0, bytes: 0, blocked: 0))
     saved.receipts[receipt.preparationId] = receipt
     try persist()
+    if prepared.operations.contains(where: { saved.placed[$0.entityId] == nil }) { arrivalRequested = true; scheduleArrival() }
     return receipt
   }
   public func verify(_ receipt: CloudImportReceipt) async throws -> CloudVerification {

@@ -169,6 +169,18 @@ public enum BackendAppDeviceRunningEmulators {
             return (words[0], words[1])
         }
     }
+    /// The serial of the emulator running this AVD, from the emulator's own notes on what runs (`avd/running/pid_….ini`).
+    static func serial(avd: String, records: [String]) -> String? {
+        for record in records {
+            var facts: [String: String] = [:]
+            for line in record.components(separatedBy: "\n") {
+                guard let equals = line.firstIndex(of: "=") else { continue }
+                facts[line[..<equals].trimmingCharacters(in: .whitespaces)] = line[line.index(after: equals)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if facts["avd.id"] == avd || facts["avd.name"] == avd, let port = facts["port.serial"].flatMap({ Int($0) }) { return "emulator-\(port)" }
+        }
+        return nil
+    }
     /// A row for an emulator adb sees but the device listing did not answer about (slow or failed listing).
     public static func adoptedRow(serial: String, avd: String) -> NativeRPCValue {
         BackendAppDeviceParsing.object([("id", .string("android:" + serial)), ("platform", .string("android")), ("kind", .string("emulator")), ("state", .string("ready")),

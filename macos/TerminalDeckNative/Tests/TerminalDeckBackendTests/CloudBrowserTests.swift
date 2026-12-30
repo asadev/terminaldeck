@@ -49,6 +49,23 @@ final class CloudBrowserTests: XCTestCase {
         check(coverage.needsSignIn == 2)
         check(await owner.values.count == 1)
     }
+    /// 24 Dec: a site with the same cookie for its exact host and for its subdomains stopped all browser data
+    /// ("a request was used twice").
+    func testOneNameForHostAndSubdomainsIsSavedOnceAndStopsNothing() async throws {
+        let wide = cookie("wide-fixture", hostOnly: false), exact = cookie("exact-fixture"), other = cookie(name: "other")
+        let owner = CloudBrowserFixtureCookies([wide, exact, other])
+        let store = CloudBrowserCookieStore(sourceId: "browser-default", profileId: "default", store: owner, now: { 100 })
+        let records = try await store.capture()
+        check(records.map(\.recordId) == [exact.identity, other.identity])
+        check(records.first?.payload.raw["value"].string == "exact-fixture")
+        check(await owner.values == [wide, exact, other]) // nothing is removed from his browser
+        let chosen = CloudBrowserCookie.onePerIdentity([exact, wide, other], now: 100)
+        check(chosen.kept == [exact, other]); check(chosen.differing == 1)
+        check(CloudBrowserCookie.onePerIdentity([cookie("same"), cookie("same", hostOnly: false)], now: 100).differing == 0)
+        // The one that can travel wins over an expired exact one.
+        let expired = cookie("old", expiry: 10)
+        check(CloudBrowserCookie.onePerIdentity([expired, wide], now: 100).kept == [wide])
+    }
     func testDifferingLocalCookieGetsEncryptedConflictExport() async throws {
         let server = CloudSecretsFixtureServer(), client = try await CloudSecretsFixtureClient(server: server)
         try await client.coordinator.setup()
@@ -97,6 +114,31 @@ final class CloudBrowserTests: XCTestCase {
             let modified = try JSONDecoder().decode(CloudBrowserCookie.self, from: raw.setting(field, value).encodedJSON())
             do { try modified.validate(); check(false) } catch { check(true) }
         }
+    }
+    func testSessionCookieCanAlsoHaveAnExpiryWithoutLosingEitherAttribute() async throws {
+        let expiry = Date().timeIntervalSince1970 + 86_400.25
+        let incoming = CloudBrowserCookie(profileId: "default", domain: "example.invalid", path: "/", name: "dated-session",
+            value: "synthetic-cookie", hostOnly: true, httpOnly: true, secure: true, sameSite: .lax, expires: expiry, session: true)
+        // This valid Foundation shape failed the old equality check and stopped the whole capture.
+        check(incoming.session != (incoming.expires == nil))
+        try incoming.validate()
+        let owner = CloudBrowserFixtureCookies([incoming])
+        let source = CloudBrowserCookieStore(sourceId: "browser-default", profileId: "default", store: owner)
+        let rows = try await source.capture()
+        check(rows.count == 1)
+        let destination = CloudBrowserCookieStore(sourceId: "browser-default", profileId: "default", store: CloudBrowserFixtureCookies())
+        check(try await destination.merge(rows[0]) == .applied)
+        check(try await destination.verify(rows[0], outcome: .applied))
+        let reopened = try JSONDecoder().decode(CloudBrowserCookie.self, from: rows[0].payload.raw.encodedJSON())
+        check(reopened.session && reopened.expires == expiry)
+        // A native destination drops the session flag on dated cookies, including older saved records.
+        let persistent = cookie("synthetic-cookie", name: "dated-session", expiry: expiry)
+        let normalized = CloudBrowserCookieStore(sourceId: "browser-default", profileId: "default",
+            store: CloudBrowserFixtureCookies([persistent]))
+        check(try await normalized.merge(rows[0]) == .alreadyPresent)
+        check(try await normalized.verify(rows[0], outcome: .alreadyPresent))
+        check(!incoming.sameAttributes(as: cookie("different-cookie", name: "dated-session", expiry: expiry)))
+        check(!incoming.sameAttributes(as: cookie("synthetic-cookie", name: "dated-session", expiry: expiry + 10)))
     }
     func passwordStore(_ root: URL) throws -> BackendBrowserPasswords {
         try .init(dataRoot: root,

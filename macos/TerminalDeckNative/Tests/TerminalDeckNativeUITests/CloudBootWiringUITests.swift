@@ -85,7 +85,9 @@ struct CloudBootWiringUITests {
 
     @Test func whatWaitsIsSaidInPlainWordsAndOnlyAnAcceptableFileHasAButton() {
         let items = [item("a", .needsAccept, ".claude/commands/deploy.md", reasons: ["inline-command"]),
-                     item("b", .otherVersion, "CLAUDE.md", reasons: ["local-differs"]),
+                     item("b", .otherVersion, "CLAUDE.md", reasons: ["newer-version", "local-differs"]),
+                     // The app decides this one by itself: it is never said and never counted.
+                     item("own", .otherVersion, "plugins/store/cc-plugin-x_builtin-1.json", reasons: ["local-differs", "script-or-settings"]),
                      item("c", .waitingFolder, "AGENTS.md", identity: "p9"),
                      item("d", .waitingFolder, ".claude/skills/x/SKILL.md", identity: "p9"),
                      item("e", .blocked, "GEMINI.md"),

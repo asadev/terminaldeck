@@ -168,10 +168,18 @@ final class NativeCloudBoot {
     private var loading: Task<Void, Never>?
     private var sessionEnded: EngineSubscription?
     private var becameActive: NSObjectProtocol?
+    private var hourly: Task<Void, Never>?
     init() {}
+
+    private let late = NativeCloudLateOwner()
+    private func builtBoot() async -> BackendCloudBootFiles? {
+        if boot == nil { await late.wait() }
+        return boot
+    }
 
     func attach(_ made: BackendCloudBootFiles, places: [BackendCloudBootFilesPlace], choices: [NativeCloudBootChoice] = [], foldersFile: URL? = nil) {
         boot = made
+        late.arrived()
         Task {
             await made.setDeleteRuleGate(NativeCloudFolder.deleteRuleIsOpen)
             await made.setDeleteRuleAnnounced(NativeCloudFolder.deleteRuleAnnounced)
@@ -194,15 +202,36 @@ final class NativeCloudBoot {
         }
         // Review B-M3: nothing is read yet, so the row says "Checking…", never "nothing waits".
         NativeCloudFeatureParts.shared.bootFiles = .notReadYet
-        // Lane F has no watcher and no timer. This Mac's folders are looked at again when a session of any AI ends
+        // Lane F has no timer. This Mac's folders are looked at again when a session of any AI ends
         // ("stop a session on Mac 1"), when the app comes to the front, when the Cloud page opens, when a project gets
-        // its first folder and (proof 2) when files from another device arrive.
+        // its first folder and (proof 2) when files from another device arrive. 25 Dec: file events say which folders
+        // changed, only those are read (`BackendCloudBootFilesWatch`), and coming to the front asks that first.
+        // 30 Dec: a removal macOS did not report is found by the hourly look at every folder. With nobody at the Mac nothing
+        // asked for that look, so its time is compared every ten minutes; ten minutes after one the ordinary question is
+        // asked once more, because a removal is marked by a second look.
+        if hourly == nil {
+            hourly = Task(priority: .utility) { @MainActor [weak self] in
+                var lookedNow = false
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(600))
+                    guard !Task.isCancelled, let boot = self?.boot else { return }
+                    if await boot.netIsDue() { lookedNow = true }
+                    else if lookedNow { lookedNow = false; guard await boot.lookIsDue() else { continue } }
+                    else { continue }
+                    NativeCloudBrainRegistration.pageOpened()
+                }
+            }
+        }
         if EngineBridge.shared.isReady, sessionEnded == nil {
             sessionEnded = EngineBridge.shared.on("session:exit") { _ in Task { @MainActor in NativeCloudBrainRegistration.pageOpened() } }
         }
         if becameActive == nil {
             becameActive = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-                Task { @MainActor in NativeCloudBrainRegistration.pageOpened() }
+                // At low priority: `pageOpened` goes on at the priority of the task that calls it.
+                Task(priority: .utility) { @MainActor in
+                    guard let boot = NativeCloudBoot.shared.boot, await boot.lookIsDue() else { return }
+                    NativeCloudBrainRegistration.pageOpened()
+                }
             }
         }
         update(places: places)
@@ -213,6 +242,7 @@ final class NativeCloudBoot {
         sessionEnded?.cancel(); sessionEnded = nil
         if let becameActive { NotificationCenter.default.removeObserver(becameActive) }
         becameActive = nil
+        hourly?.cancel(); hourly = nil
         boot = nil
         roots = [:]
         choices = []
@@ -252,7 +282,7 @@ final class NativeCloudBoot {
             let changed = (try? await boot.changedFromOtherDevices(limit: 100)) ?? []
             // The one rule's line names the project, never its id.
             var projectNames: [String: String] = [:]
-            if changed.contains(where: { $0.how == "newer" }), let registry = BackendPROJRegistry.installed, let projects = try? await registry.projects() {
+            if changed.contains(where: { $0.place == .project }), let registry = BackendPROJRegistry.installed, let projects = try? await registry.projects() {
                 for project in projects { projectNames[project.id] = project.name }
             }
             guard !Task.isCancelled, let self, let current = self.boot, current === boot else { return }
@@ -264,19 +294,21 @@ final class NativeCloudBoot {
             let names = Dictionary(NativeCloudAccount.shared.snapshot.trust.map { ($0.deviceId, $0.name) }, uniquingKeysWith: { first, _ in first })
             var records: [String: BackendCloudBootFilesChange] = [:]
             var lines: [NativeCloudChangeLine] = []
-            for change in changed {
+            for change in changed { records[Self.changeId(change)] = change }
+            // 24 Dec: one row for each real file, its newest change; every change stays in `changeRecords`.
+            let listed = Self.listed(changed)
+            for change in listed.files {
                 let id = Self.changeId(change)
-                guard records[id] == nil else { continue }
-                records[id] = change
                 let root = change.identity.flatMap { self.roots[$0] }
                 if change.how == "newer", let line = Self.keptLine(change, from: names[change.originDevice], projects: projectNames, root: root) {
-                    // Shown on its own while this Mac's version is still kept (30 days).
-                    let kept = line.keptUntil > Int64(Date().timeIntervalSince1970 * 1000)
-                    lines.append(NativeCloudChangeLine(id: id, text: line.sentence(), earlierHash: change.previousHash, keptLine: kept))
+                    lines.append(NativeCloudChangeLine(id: id, text: line.sentence(), earlierHash: change.previousHash))
                     continue
                 }
-                lines.append(NativeCloudChangeLine(id: id, text: Self.changeLine(change, root: root, from: names[change.originDevice]), earlierHash: change.previousHash))
+                lines.append(NativeCloudChangeLine(id: id, text: Self.changeLine(change, root: root, from: names[change.originDevice],
+                                                                               name: Self.plainFile(change, projects: projectNames, root: root)),
+                                                   earlierHash: change.previousHash))
             }
+            if listed.ownFiles { lines.append(NativeCloudChangeLine(id: "boot-own-files", text: Self.ownFilesLine, earlierHash: nil)) }
             self.changeRecords = records
             NativeCloudFeatureParts.shared.changes = lines
         }
@@ -305,6 +337,9 @@ final class NativeCloudBoot {
                 review += 1
                 waiting.append(.init(id: "file:" + item.id, text: "A file from your Cloud can run a command or let tools run, and waits for you: " + shown(item.relative),
                                      action: .acceptFile(id: item.id)))
+            // 24 Dec ("Something needs you", again and again): a file both computers keep changing. The app decides it by
+            // itself at a later look (`resolveKeptBeside`); only a newer version that waits for his answer is his to see.
+            case .otherVersion where !item.reasons.contains("newer-version"): break
             case .keptVersion, .otherVersion:
                 review += 1
                 waiting.append(.init(id: "file:" + item.id, text: "Another version of " + shown(item.relative) + " came from another device. This Mac’s file was not changed.",
@@ -354,15 +389,50 @@ final class NativeCloudBoot {
     nonisolated static func changeId(_ change: BackendCloudBootFilesChange) -> String {
         [change.place.rawValue, change.identity ?? "", change.relative, change.hash, String(change.at)].joined(separator: "|")
     }
+    static let ownFilesLine = "Files your AI programs keep for themselves (plugins and their own lists) were updated too."
+    /// The changes as the page lists them: one for each file, its newest (they come newest first), and whether files
+    /// the AI programs keep for themselves changed too (those are one line together, never rows).
+    nonisolated static func listed(_ changes: [BackendCloudBootFilesChange]) -> (files: [BackendCloudBootFilesChange], ownFiles: Bool) {
+        var seen: Set<String> = []
+        var files: [BackendCloudBootFilesChange] = []
+        var ownFiles = false
+        for change in changes {
+            if isOwnFile(change) { ownFiles = true; continue }
+            if seen.insert([change.place.rawValue, change.identity ?? "", change.relative].joined(separator: "|")).inserted { files.append(change) }
+        }
+        return (files, ownFiles)
+    }
+    /// A file an AI program writes for itself inside its own settings folder: installed plugins, the skills it fetches,
+    /// its hidden marks (".in_use", ".last-complete-round"). A project's files are always his.
+    nonisolated static func isOwnFile(_ change: BackendCloudBootFilesChange) -> Bool {
+        guard change.place != .project else { return false }
+        let parts = change.relative.split(separator: "/")
+        return parts.first == "plugins" || parts.starts(with: ["skills", "synced"]) || parts.contains { $0.hasPrefix(".") }
+    }
+    /// The file in plain words: "Claude settings", "Instructions for Claude in Island", "release · Skill"; else its own name.
+    nonisolated static func plainFile(_ change: BackendCloudBootFilesChange, projects: [String: String], root: URL? = nil) -> String {
+        let file = CloudVersionReplacedLine.fileName(change.relative)
+        let program: String? = switch change.place {
+        case .claude: "Claude"
+        case .codex: "Codex"
+        case .gemini: "Gemini"
+        case .agents, .project: nil
+        }
+        if let program, ["settings.json", "settings.local.json", "config.toml"].contains(change.relative) { return program + " settings" }
+        let said = BackendCloudContentsBuilder.instructionName(change.relative, home: change.place == .project ? nil : change.place)
+        let name = said == "File" || said.contains("/") ? BackendCloudTrustRows.plainName(file) : said
+        guard change.place == .project else { return name }
+        return name + " in " + ((change.identity.flatMap { projects[$0] } ?? root?.lastPathComponent).map(BackendCloudTrustRows.plainName) ?? projectNotHere)
+    }
     /// One line of "Changed from your other devices": what changed, where on this Mac, from which device, which day.
-    nonisolated static func changeLine(_ change: BackendCloudBootFilesChange, root: URL?, from: String?) -> String {
+    nonisolated static func changeLine(_ change: BackendCloudBootFilesChange, root: URL?, from: String?, name: String? = nil) -> String {
         let what: String
         switch change.how {
         case "created": what = "Added"
         case "accepted": what = "Accepted by you"
         default: what = "Changed"
         }
-        let place = root.map { shown($0.appendingPathComponent(change.relative).path) } ?? shown(change.relative)
+        let place = name ?? root.map { shown($0.appendingPathComponent(change.relative).path) } ?? shown(change.relative)
         let device = from.map { "“" + BackendCloudTrustRows.plainName($0) + "”" } ?? "another device"
         let day = Date(timeIntervalSince1970: Double(change.at) / 1000).formatted(date: .abbreviated, time: .omitted)
         return what + " " + place + " · from " + device + " · " + day
@@ -377,7 +447,8 @@ final class NativeCloudBoot {
         if change.place == .project {
             project = (change.identity.flatMap { projects[$0] } ?? root.map { $0.lastPathComponent }).map(BackendCloudTrustRows.plainName) ?? projectNotHere
         }
-        return CloudVersionReplacedLine(device: device, name: BackendCloudTrustRows.plainName(CloudVersionReplacedLine.fileName(change.relative)), project: project,
+        let name = change.place == .project ? BackendCloudTrustRows.plainName(CloudVersionReplacedLine.fileName(change.relative)) : plainFile(change, projects: projects)
+        return CloudVersionReplacedLine(device: device, name: name, project: project,
                                         keptUntil: change.at + CloudBootFilesRules.keptFor, itemId: changeId(change))
     }
     static let keptTitle = "This Mac's version"
@@ -560,12 +631,14 @@ final class NativeCloudBoot {
     }
     /// Lane F's one read-only tool (`cloud.boot_files`: paths, sizes and reasons, never a file's text), registered
     /// beside the account's tools only while the row is built.
-    func toolEntries(visible: @escaping @Sendable () async -> Bool) async throws -> [(BackendMCPTool, BackendNativeMCPServer.Handler)] {
-        guard let boot, await visible(), let definition = BackendCloudBootFilesFeature.contribution.tools.first else { return [] }
+    func toolEntries(expected: Bool = false, visible: @escaping @Sendable () async -> Bool) async throws -> [(BackendMCPTool, BackendNativeMCPServer.Handler)] {
+        // 27 Dec: listed before it is built, as `NativeCloudRecords.toolEntries` does.
+        guard boot != nil || expected, await visible(), let definition = BackendCloudBootFilesFeature.contribution.tools.first else { return [] }
         let spec = try BackendMCPTool(id: definition.id, wireName: definition.id.replacingOccurrences(of: ".", with: "_"),
                                       description: definition.description, inputSchema: definition.inputSchema.raw, tier: .read)
         return [(spec, { _, arguments in
             guard await visible() else { throw CloudFailure.gateClosed }
+            guard let boot = await self.builtBoot() else { throw NativeCloudLateOwner.notYet }
             let answer = try await boot.tool(arguments: CloudValue(arguments))
             return .value(answer.raw)
         })]

@@ -37,7 +37,7 @@ extension BackendCloudBootFiles {
             defer { leave() }
             guard pump == nil else { return }
             let engine = try core()
-            let made = try BackendCloudBrainFilesPump(engine: engine, outbox: deleteOutbox(outbox), subjectHash: subjectHash)
+            let made = try filePump(engine: engine, outbox: outbox, subjectHash: subjectHash)
             await made.start()
             pump = made
         } catch {
@@ -45,6 +45,18 @@ extension BackendCloudBootFiles {
             self.subjectHash = nil
             throw error
         }
+    }
+
+    func filePump(engine: BackendCloudBrainFiles, outbox: any CloudOutboxPort, subjectHash: String) throws -> BackendCloudBrainFilesPump {
+        // The compatibility check yields to this owner. Stop may win while the
+        // pump waits, so check again at the actual handover, before queuing bytes.
+        let active = CloudFileDeleteOutbox(base: deleteOutbox(outbox), expand: { [weak self] operations in
+            guard let self, await self.outbox != nil else { throw CancellationError() }
+            return operations
+        })
+        return try BackendCloudBrainFilesPump(engine: engine, outbox: active, subjectHash: subjectHash,
+            bound: .init(domain: CloudBootFilesFormat.domain, checksQueue: false,
+                freeDisk: { CloudSyncStaging.volumeFreeBytes(self.stateRoot) }, gateOpen: { await self.fileKindsGate() }))
     }
 
     private func openBeforeJoining() async throws {
@@ -55,12 +67,14 @@ extension BackendCloudBootFiles {
 
     /// Sign-out or a closed gate: nothing is read, sent or written after this returns. Nothing is deleted.
     public func stop() async {
+        stopDiskBack()
         await enter()
         defer { leave() }
         let running = pump
         pump = nil
         outbox = nil
         subjectHash = nil
+        watch?.stop(); looked = [:]
         await running?.stop()
     }
 

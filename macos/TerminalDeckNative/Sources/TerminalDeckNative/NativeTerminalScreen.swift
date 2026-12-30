@@ -86,6 +86,7 @@ struct NativeSessionBody<Bar: View>: View {
                                 TerminalNoteLine(text: note)
                                     .padding(8)
                                     .allowsHitTesting(false)
+                                    .zIndex(1) // over the ended page's veil: why a conversation could not go on
                             } else if !session.isChat, session.end == nil, session.keyboardInPhone {
                                 // 28 Oct (bug B): his keys are going into the phone beside this session, not here.
                                 NativeTerminalKeyboardElsewhere(session: session)
@@ -94,7 +95,8 @@ struct NativeSessionBody<Bar: View>: View {
                             // Finished chats show their own saved transcript and status.
                             if !session.isChat, !session.movingHere, let end = session.end {
                                 NativeSessionEndedPage(end: end, ground: Color(nsColor: session.ground), act: { session.act($0) },
-                                                       close: { AppModel.shared.closeTab(session.sessionId) })
+                                                       close: { AppModel.shared.closeTab(session.sessionId) },
+                                                       continues: session.continuesConversation)
                                     .transition(.opacity)
                             }
                         }

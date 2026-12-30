@@ -19,6 +19,7 @@ import TerminalDeckBackend
 /// app-side re-send (the first test proves this wait catches it).
 @MainActor
 final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
+    private lazy var scratchTabs = NativeBrowserTabs(persist: false)
     /// His window: key, as when he is typing in it.
     final class HisWindow: NSWindow {
         override var isKeyWindow: Bool { true }
@@ -74,7 +75,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
         // (Foundation's resolvingSymlinksInPath gives /var back; realpath gives the real /private/var.)
         let temp = realpath(FileManager.default.temporaryDirectory.path, nil).map { defer { free($0) }; return String(cString: $0) } ?? NSTemporaryDirectory()
         let scratch = URL(fileURLWithPath: temp).appendingPathComponent("td-typing-\(UUID().uuidString)")
-        return NativeSafariRuntime(tabs: NativeBrowserTabs.shared, bindings: BackendBrowserBindings(), dataRoot: scratch, screenshotDirectory: scratch,
+        return NativeSafariRuntime(tabs: scratchTabs, bindings: BackendBrowserBindings(), dataRoot: scratch, screenshotDirectory: scratch,
                                    browserData: { _, _ in NSNull() }, authorizePopup: { _, _, _ in }, publish: { _, _ in })
     }
 
@@ -142,8 +143,8 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
     /// The removed path: the page made first responder of his window, AppKit key events sent to it, his keyboard given
     /// back. The page has no focused field, so WebKit hands the keys back to the app, and they land in HIS field.
     func testTheRemovedKeyPathHandedThePagesKeysToHisField() async throws {
-        let tab = NativeBrowserTabs.shared.create(isolated: true, show: false)
-        defer { NativeBrowserTabs.shared.close(tab.id) }
+        let tab = scratchTabs.create(isolated: true, show: false)
+        defer { scratchTabs.close(tab.id) }
         let page = try await load(tab)
         let window = hisWindow(page: page)
         defer { window.close() }
@@ -177,7 +178,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
 
     private func typingRound(placement: String, hisPlace: String) async throws {
         let label = "\(placement), his cursor in a \(hisPlace)"
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let page = try await load(tab)
@@ -268,7 +269,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
 
     func testHisKeysDuringAToolsTypingAllLandInHisPlace() async throws {
         for hisPlace in ["text field", "terminal"] {
-            let tabs = NativeBrowserTabs.shared, run = runtime()
+            let tabs = scratchTabs, run = runtime()
             let tab = tabs.create(isolated: true, show: false)
             defer { tabs.close(tab.id) }
             let page = try await load(tab)
@@ -313,8 +314,8 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
     /// The page's own script focusing a field (autofocus, a tool's focus-and-select) never takes his keyboard; his own
     /// click in the page still does.
     func testAPageNeverTakesTheKeyboardButHisClickGivesItToThePage() async throws {
-        let tab = NativeBrowserTabs.shared.create(isolated: true, show: false)
-        defer { NativeBrowserTabs.shared.close(tab.id) }
+        let tab = scratchTabs.create(isolated: true, show: false)
+        defer { scratchTabs.close(tab.id) }
         let page = try await load(tab)
         let window = hisWindow(page: page)
         defer { window.close() }
@@ -539,7 +540,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
     /// Questions raised by a tool remain pending, with his keyboard where it was.
     func testAPagesDialogsNeverTakeHisKeyboard() async throws {
         for placement in ["beside his session", "parked off screen"] {
-            let tabs = NativeBrowserTabs.shared, run = runtime()
+            let tabs = scratchTabs, run = runtime()
             let tab = tabs.create(isolated: true, show: false)
             defer { tabs.close(tab.id) }
             let page = try await loadAsking(tab)
@@ -562,7 +563,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
 
     /// Late questions from a never-shown page still need the person.
     func testANeverShownPagesLateQuestionIsHeldAndReported() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let page = try await loadAsking(tab)
@@ -576,7 +577,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
 
     /// A subsequent tool reports waiting and leaves the original question alone.
     func testAToolStartingToDriveDoesNotCancelAHeldQuestion() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let page = try await loadAsking(tab)
@@ -599,7 +600,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
 
     /// A tool's file-field click waits quietly for the person to review the chooser.
     func testAToolsClickNeverOpensTheFileChooser() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let page = try await loadAsking(tab)
@@ -617,7 +618,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
     /// 3. A new window opened by a tool's click (target=_blank, window.open) becomes a background tab: not selected, not
     /// shown, never focusing an address bar; his view and keyboard stay.
     func testAToolsNewWindowOpensInTheBackground() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let page = try await loadAsking(tab)
@@ -650,7 +651,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
 
     /// 4 and 5: the typing fixes, in a real page.
     func testTypingStopsAtASecretFieldAndHoldsWhatWasSent() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let page = try await loadAsking(tab)
@@ -732,7 +733,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
     """
 
     func testSecretWordsBlockRealSecretsOnly() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         tab.ensurePage()
@@ -759,7 +760,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
     }
 
     func testSecretNamesPrefilledFieldsDatesAndAToolsPrint() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         tab.ensurePage()
@@ -800,7 +801,7 @@ final class TypingNeverTouchesHisKeyboardTests: XCTestCase {
 
     /// A tool's print: a PDF file, never the print sheet on his window.
     func testAToolsPrintMakesAFileAndNoSheet() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let page = try await loadAsking(tab)

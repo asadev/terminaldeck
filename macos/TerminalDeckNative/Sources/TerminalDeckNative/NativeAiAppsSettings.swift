@@ -109,45 +109,24 @@ private struct AiNewKeySheet: View {
 
 // MARK: - Rows
 
-/// A label with its help line and ⓘ (`Row` in the web controls).
-private struct AiLabel: View {
-    let label: String
-    let help: String?
-    var more: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Text(label)
-                if let more { NativeCodingAIInfo(label: label, text: more) }
-            }
-            if let help {
-                Text(help)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .help(help)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-        }
-    }
-}
-
+/// One option of a key: its name with the ⓘ left, its switch at the sheet's right edge, one height for all.
 private struct AiSwitchRow: View {
     let label: String
-    let help: String
+    /// Everything there is to say about it, behind the ⓘ.
     let more: String
     let isOn: Bool
     let disabled: Bool
     let onChange: (Bool) -> Void
 
     var body: some View {
-        Toggle(isOn: Binding(get: { isOn }, set: { onChange($0) })) {
-            AiLabel(label: label, help: help, more: more)
+        HStack(spacing: 4) {
+            Text(label)
+            NativeCodingAIInfo(label: label, text: more)
+            Spacer(minLength: 12)
+            Toggle(label, isOn: Binding(get: { isOn }, set: { onChange($0) }))
+                .labelsHidden().toggleStyle(.switch).disabled(disabled)
         }
-        .toggleStyle(.switch)
-        .disabled(disabled)
+        .frame(height: 28)
     }
 }
 
@@ -222,11 +201,14 @@ struct NativeAIKeySettingsEditor: View {
 
                     AiLevelPicker(level: Binding(get: { key.level }, set: { model.setLevel(key.id, $0) }), disabled: model.busy)
 
-                    AiSwitchRow(label: "Your tasks", help: AiAppsLines.tasksHelp(key.tasks, limited: key.folders != nil),
-                                more: AiAppsLines.tasksMore, isOn: key.tasks, disabled: model.busy) { model.setTasks(key.id, $0) }
+                    if key.offersEverythingHootCan {
+                        AiSwitchRow(label: "Everything Hoot can do", more: "Full control, your tasks and every folder, as Hoot has them.",
+                                    isOn: key.everythingHootCan, disabled: model.busy) { model.setEverythingHootCan(key.id, $0) }
+                    }
 
-                    AiSwitchRow(label: "Compact tool list", help: "Show the everyday tools first.",
-                                more: "All other allowed tools stay available through tools_describe and tools_run.",
+                    AiSwitchRow(label: "Your tasks", more: AiAppsLines.tasksHelp(key.tasks, limited: key.folders != nil) + " " + AiAppsLines.tasksMore, isOn: key.tasks, disabled: model.busy) { model.setTasks(key.id, $0) }
+
+                    AiSwitchRow(label: "Compact tool list", more: "Show the everyday tools first. All other allowed tools stay available through tools_describe and tools_run.",
                                 isOn: key.compact, disabled: model.busy) { model.setCompact(key.id, $0) }
 
                     AiFolderPicker(available: state.folders, chosen: key.folders, busy: model.busy) { model.setFolders(key.id, $0) }
@@ -657,6 +639,7 @@ final class AiAppsSettingsModel {
     func setInternet(_ on: Bool) { if NativeCloudOffers.shows(.aiAppsInternet) { run("ai-apps:internet", [on]) } }
     func rename(_ id: String, _ name: String) { run("ai-apps:rename", [id, name]) }
     func setLevel(_ id: String, _ level: AiAccessLevel) { run("ai-apps:level", [id, level.rawValue]) }
+    func setEverythingHootCan(_ id: String, _ on: Bool) { run("ai-apps:everything", [id, on]) }
     func setCompact(_ id: String, _ on: Bool) { run("ai-apps:compact", [id, on]) }
     func setTasks(_ id: String, _ on: Bool) { run("ai-apps:tasks", [id, on]) }
     func setFolders(_ id: String, _ folders: [String]?) { run("ai-apps:folders", [id, folders.map { $0 as Any } ?? NSNull()]) }

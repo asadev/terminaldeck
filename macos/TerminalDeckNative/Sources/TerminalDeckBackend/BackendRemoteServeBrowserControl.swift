@@ -200,10 +200,11 @@ public final class BackendRemoteServeBrowserControl {
             guard let target else { return await rows("No session by that name is running here.", context: context) }
             if target.ended { return await rows("\(text(target.title)) has exited.", context: context) }
         }
-        let captured: BackendRemoteServeBrowserCapture
-        do { captured = try await operations.capture(id: id, context: context) }
-        catch { return await rows("\(named) could not be photographed: \(BackendRemoteServeBrowserText.why(error)).", context: context) }
+        // A file is saved only for a session, which opens it by its path.
         if let target {
+            let captured: BackendRemoteServeBrowserCapture
+            do { captured = try await operations.capture(id: id, context: context) }
+            catch { return await rows("\(named) could not be photographed: \(BackendRemoteServeBrowserText.why(error)).", context: context) }
             guard !captured.path.isEmpty else { return await rows("\(named) was photographed, but this machine saved no file to send.", context: context) }
             let line = BackendRemoteServeBrowserText.shotLine(captured, url: window.url, note: message["note"].string ?? "")
             let (typed, submit) = BackendRemoteServeBrowserText.replayWrites(line)
@@ -214,11 +215,14 @@ public final class BackendRemoteServeBrowserControl {
             } catch { return await rows("\(text(target.title)) could not be written to: \(BackendRemoteServeBrowserText.why(error)).", context: context) }
             return await rows("Sent \(named) to \(text(target.title)).", context: context)
         }
-        guard !captured.preview.isEmpty else { return await rows("\(named) was photographed, but no picture small enough to send could be made.", context: context) }
-        let png = captured.preview.base64EncodedString()
+        let picture: Data
+        do { picture = try await operations.picture(id: id, context: context) }
+        catch { return await rows("\(named) could not be photographed: \(BackendRemoteServeBrowserText.why(error)).", context: context) }
+        guard !picture.isEmpty else { return await rows("\(named) was photographed, but no picture small enough to send could be made.", context: context) }
+        let png = picture.base64EncodedString()
         guard png.count <= BackendRemoteServeBrowserLimits.shotCharacters else {
-            let kb = Int((Double(captured.preview.count) / 1024).rounded())
-            return await rows("\(named) is \(kb) KB, over the 47 KB this link carries. It is saved at \(captured.path.isEmpty ? "no file on this machine" : captured.path) — send it to a session instead.", context: context)
+            let kb = Int((Double(picture.count) / 1024).rounded())
+            return await rows("\(named) is \(kb) KB, over the 47 KB this link carries — send it to a session instead.", context: context)
         }
         let at = operations.now()
         guard at.isFinite else { return await rows("This machine's browser could not be reached.", context: context) }

@@ -42,7 +42,7 @@ struct CloudLeanProjectsTests {
         let travelled = CloudLeanFixture.text(sent)
         #expect(!travelled.contains("person-a"), "A folder path is never in what travels")
         #expect(!travelled.contains("folders") && !travelled.contains("roots"), "No folder field travels in this version")
-        #expect(!travelled.contains("deck-logo"), "A logo's file name stays on its Mac")
+        #expect(travelled.contains("deck-logo"), "The picture reference travels with its project")
 
         let startedB = try await CloudLeanFixture.start([b.adapter], on: b.mac)
         let noticesBefore = b.notices.count, memoryBefore = b.memory.count

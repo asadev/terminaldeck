@@ -7,6 +7,21 @@ import TerminalDeckNativeCore
 @testable import TerminalDeckNative
 
 @MainActor final class SkillVersionsMCPTests: XCTestCase {
+    /// 26 Dec: a key that can do everything Hoot can reaches the skill folders Hoot reaches (his home skills too).
+    func testAKeyThatStandsInForHootReachesEverySkillFolderAndAnOrdinaryKeyDoesNot() throws {
+        let native = BackendMCPCallContext(sessionID: "", machineID: "", projectRoot: nil, attended: true,
+            allowedTools: ["skills.list"], allowedTiers: [.read, .act, .alter], cancellation: .init())
+        func grant(door: Bool, tasks: Bool = true) throws -> BackendROUTINESSkillsGrant {
+            try ROUTINESSkillsCredentialScope.grant(caller: .init(kind: .key, tiers: [.read, .act, .alter], keyID: "lark", keyName: "Lark",
+                askFirst: false, tasks: tasks, agentDoor: door), original: native, filesystem: .local, toolGrant: nil, approved: true)
+        }
+        let full = try grant(door: true)
+        XCTAssertNoThrow(try full.validate())
+        XCTAssertTrue(full.reads.allows("/fixture/home/.claude/skills/one") && full.writes.allows("/fixture/home/.claude/skills/one"))
+        XCTAssertTrue(full.agentChangesAllowed)
+        XCTAssertFalse(try grant(door: true, tasks: false).agentChangesAllowed)
+        XCTAssertThrowsError(try grant(door: false))
+    }
     func testActualFactoryAndUIChannelsSaveCheckAdoptAndReadBack() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("skill-version-mcp-" + UUID().uuidString).resolvingSymlinksInPath()
         defer { try? FileManager.default.removeItem(at: root) }

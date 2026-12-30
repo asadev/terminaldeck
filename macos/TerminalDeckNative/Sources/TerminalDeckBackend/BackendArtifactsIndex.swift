@@ -130,8 +130,11 @@ public actor BackendArtifactsIndex {
     public init(source: any BackendArtifactsTranscriptSource, authority: BackendFilesystemAuthority, home: String = NSHomeDirectory()) {
         self.source = source; self.authority = authority; self.home = home
     }
-    public func list(project: String, options: BackendArtifactScanOptions = BackendArtifactScanOptions(), context: NativeRPCContext) async throws -> NativeRPCValue {
-        try await begin(project: project, relative: nil, options: options, context: context)
+    /// One caller's newer list retires its older one. `slot`: a caller that asks for others under one identity (the
+    /// devices' panel, which reads as this Mac) names each request, so one device's list never ends another's or the
+    /// Mac's own page's.
+    public func list(project: String, options: BackendArtifactScanOptions = BackendArtifactScanOptions(), context: NativeRPCContext, slot: String = "") async throws -> NativeRPCValue {
+        try await begin(project: project, relative: nil, options: options, context: context, slot: slot)
     }
     public func history(project: String, relative: String, options: BackendArtifactScanOptions = BackendArtifactScanOptions(), context: NativeRPCContext) async throws -> NativeRPCValue {
         // An outside row is named by its recorded absolute path; only an artifact file can be one.
@@ -146,10 +149,10 @@ public actor BackendArtifactsIndex {
         for key in Array(slots.keys) where key.hasPrefix(ownerID + "\0") { slots.removeValue(forKey: key)?.task.cancel() }
     }
     public func stop() { slots.values.forEach { $0.task.cancel() }; slots.removeAll() }
-    private func begin(project: String, relative: String?, options: BackendArtifactScanOptions, context: NativeRPCContext) async throws -> NativeRPCValue {
+    private func begin(project: String, relative: String?, options: BackendArtifactScanOptions, context: NativeRPCContext, slot: String = "") async throws -> NativeRPCValue {
         // The engine owns the whole request's budget, including discovery, grants and identity lookup.
         try await withThrowingTaskGroup(of: NativeRPCValue.self) { group in
-            group.addTask { try await self.read(project: project, relative: relative, options: options, context: context) }
+            group.addTask { try await self.read(project: project, relative: relative, options: options, context: context, slot: slot) }
             group.addTask {
                 try await Task.sleep(for: .milliseconds(min(max(options.timeBudgetMilliseconds, 1), 120_000)))
                 throw NativeRPCError(code: "artifacts-timeout", message: "History reading reached its time limit. Try a smaller scope.")
@@ -158,9 +161,9 @@ public actor BackendArtifactsIndex {
             return try await group.next()!
         }
     }
-    private func read(project: String, relative: String?, options: BackendArtifactScanOptions, context: NativeRPCContext) async throws -> NativeRPCValue {
+    private func read(project: String, relative: String?, options: BackendArtifactScanOptions, context: NativeRPCContext, slot: String) async throws -> NativeRPCValue {
         _ = try await authority.authorize(project, context: context)
-        let key = context.ownerID + "\0" + (relative == nil ? "list" : "changes"), id = UUID()
+        let key = context.ownerID + "\0" + (relative == nil ? "list" : "changes") + "\0" + slot, id = UUID()
         let started = options.clock()
         slots[key]?.task.cancel()
         let source = source, sessionResolver = sessionProjectResolver, home = home

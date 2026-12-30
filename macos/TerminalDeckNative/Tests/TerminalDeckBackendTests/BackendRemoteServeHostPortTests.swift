@@ -79,7 +79,8 @@ final class BackendRemoteServeHostPortTests: XCTestCase {
             defer { try? FileManager.default.removeItem(at: dir) }
             let peer = SSHPeer(.signal(signal)), clock = Clock()
             let access = BackendRemoteServeEnrollment(trust: trust,
-                verifier: .init(transport: peer, sleep: { try await clock.wait($0) }), environment: ["TERMINALDECK_SSHD_PORT":"2222"])
+                verifier: .init(transport: peer, sleep: { try await clock.wait($0) }), environment: ["TERMINALDECK_SSHD_PORT":"2222"],
+                ownAccount: { $0 == "asad" })
             for _ in 0..<5 {
                 do { _ = try await Self.signIn(access); XCTFail("Expected refusal") }
                 catch let error as NativeRPCError { XCTAssertEqual(error.code, code); XCTAssertEqual(error.message, message); XCTAssertFalse(error.message.contains("fixture-secret")) }
@@ -95,7 +96,7 @@ final class BackendRemoteServeHostPortTests: XCTestCase {
         let dir = temporary(), trust = BackendRemoteTrustStore(directory: dir)
         defer { try? FileManager.default.removeItem(at: dir) }
         let peer = SSHPeer(.silent), clock = Clock()
-        let access = BackendRemoteServeEnrollment(trust: trust, verifier: .init(transport: peer, sleep: { try await clock.wait($0) }), environment: [:])
+        let access = BackendRemoteServeEnrollment(trust: trust, verifier: .init(transport: peer, sleep: { try await clock.wait($0) }), environment: [:], ownAccount: { $0 == "asad" })
         let first = Task { try await Self.signIn(access) }, second = Task { try await Self.signIn(access) }
         await peer.connected(2)
         do { _ = try await Self.signIn(access); XCTFail("Third probe must be refused") }
@@ -103,6 +104,31 @@ final class BackendRemoteServeHostPortTests: XCTestCase {
         await peer.failAll(.init(level: "client-authentication"))
         do { _ = try await first.value } catch {}; do { _ = try await second.value } catch {}
         let count = await peer.calls; XCTAssertEqual(count, 2)
+    }
+    func testWrongSignInsAreCountedForTheWholeMacNotOnlyPerDevice() async throws {
+        let dir = temporary(), trust = BackendRemoteTrustStore(directory: dir, clock: { 1_760_000_000_000 })
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for number in 0..<19 { await trust.noteEnrollmentFailure(address: "fresh-key-\(number)") }
+        let still = await trust.enrollmentAllowed(address: "another-fresh-key"); XCTAssertTrue(still)
+        await trust.noteEnrollmentFailure(address: "fresh-key-19")
+        let now = await trust.enrollmentAllowed(address: "another-fresh-key"); XCTAssertFalse(now)
+    }
+    func testAnotherAccountOfThisMacNeverSignsADeviceIn() async throws {
+        XCTAssertTrue(BackendRemoteServeEnrollment.runsAs(NSUserName()))
+        XCTAssertFalse(BackendRemoteServeEnrollment.runsAs("no-such-account-of-this-mac"))
+        XCTAssertFalse(BackendRemoteServeEnrollment.runsAs(""))
+        let dir = temporary(), trust = BackendRemoteTrustStore(directory: dir)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try await trust.open()
+        // This Mac's SSH would accept the login: it is a real account, only not the one the app runs in.
+        let peer = SSHPeer(.ready), clock = Clock()
+        let access = BackendRemoteServeEnrollment(trust: trust, verifier: .init(transport: peer, sleep: { try await clock.wait($0) }),
+            environment: [:], ownAccount: { $0 == "somebody-else" })
+        do { _ = try await Self.signIn(access); XCTFail("Another account of this Mac must be refused") }
+        catch let error as NativeRPCError { XCTAssertEqual(error.message, BackendRemoteServeEnrollment.refused) }
+        let asked = await peer.calls; XCTAssertEqual(asked, 0)
+        let devices = await trust.listDevices(); XCTAssertTrue(devices.isEmpty)
+        await trust.close()
     }
     func testHostLifecycleExactFactProjectionAndNote() {
         let facts = NativeRPCValue.object([.init("version", .string("0.14.0")), .init("address", .string("terminaldeck://slot.relay")),
@@ -117,7 +143,7 @@ final class BackendRemoteServeHostPortTests: XCTestCase {
         let trust = BackendRemoteTrustStore(directory: dir, clock: { 1_760_000_000_000 })
         try await trust.open()
         let peer = SSHPeer(.ready), clock = Clock()
-        let access = BackendRemoteServeEnrollment(trust: trust, verifier: .init(transport: peer, sleep: { try await clock.wait($0) }), environment: [:])
+        let access = BackendRemoteServeEnrollment(trust: trust, verifier: .init(transport: peer, sleep: { try await clock.wait($0) }), environment: [:], ownAccount: { $0 == "asad" })
         let key = Data(repeating: 7, count: 32)
         let first = try await Self.signIn(access)
         XCTAssertTrue(first.device.approved)

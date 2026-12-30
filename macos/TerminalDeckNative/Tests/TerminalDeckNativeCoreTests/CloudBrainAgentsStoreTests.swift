@@ -4,7 +4,7 @@ import XCTest
 
 /// Slice 1b: every slice-1a merge test again, with each Mac's state in its own store (the store's view, image and
 /// revisions are the ones checked, and each step must equal the in-memory result). Files only under
-/// ~/Deck Dev/notes/cloud-test-20261112/a2.
+/// ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2.
 final class CloudBrainAgentsMergeThroughStoreTests: CloudBrainAgentsMergeTests {
   private var root: URL?
   override func setUpWithError() throws {

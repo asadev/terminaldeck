@@ -90,6 +90,38 @@ final class HOSTAccountControlTests: XCTestCase, @unchecked Sendable {
         fixture.app.complete(unrelated.nonce)
     }
 
+    /// Sign in again on a saved login the app keeps: the helper runs it, and asks the app where the AI's program is.
+    func testSigningInAgainCanAskTheAppForTheProgramOfAnAIThatHasASignIn() async throws {
+        let fixture = try await fixture()
+        for (channel, argument) in [("profiles:signin-start", "saved-login"), ("profiles:signin-state", "open-sign-in")] {
+            let request = try fixture.app.begin(channel: channel, arguments: [.string(argument)], context: fixture.authority.localContext())
+            let lookup = BackendHOSTAccountControlProviderRequest(operation: request, kind: .path)
+            await refused { _ = try await fixture.app.resolveProvider(request: lookup, cancellation: .init()) }
+            _ = try await fixture.app.authorize(request: request, cancellation: .init())
+            let path = try await fixture.app.resolveProvider(request: lookup, cancellation: .init())
+            XCTAssertNotNil(path.path)
+            for provider in ["claude", "codex"] {
+                let answer = try await fixture.app.resolveProvider(request: .init(operation: request, kind: .binary, provider: provider, path: path.path, refresh: true), cancellation: .init())
+                XCTAssertEqual(answer.binary?.id, provider)
+            }
+            await refused { _ = try await fixture.app.resolveProvider(request: .init(operation: request, kind: .binary, provider: "gemini", path: path.path), cancellation: .init()) }
+            fixture.app.complete(request.nonce)
+            await refused { _ = try await fixture.app.resolveProvider(request: lookup, cancellation: .init()) }
+        }
+    }
+
+    /// Its state is answered when something changes, after up to 20 quiet seconds: the app has to wait that long.
+    func testTheAppWaitsLongEnoughForTheStateOfAnOpenSignIn() throws {
+        func deadline(_ channel: String) throws -> Int {
+            var request = BackendHOSTProtocol.Request(secret: "test", operation: .resource)
+            request.resourceMethod = "account.facade"
+            request.resourcePayload = try NativeRPCValue.object([.init("channel", .string(channel))]).encodedJSON()
+            return BackendHOSTClient.replyDeadlineMilliseconds(request)
+        }
+        XCTAssertGreaterThan(try deadline("profiles:signin-state"), 30_000)
+        XCTAssertEqual(try deadline("profiles:list"), 10_000)
+    }
+
     func testSameNonceConcurrentMutationExecutesOnlyOneOriginalCreate() async throws {
         let fixture = try await fixture()
         let request = try fixture.app.begin(channel: "profiles:create", arguments: [.string("Once only")], context: fixture.authority.localContext())
@@ -133,6 +165,39 @@ final class HOSTAccountControlTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(selected.profile?.id, saved.id)
             await fixture.service.accounts.abandon(selected)
         }
+    }
+    /// A start reaches the helper outside any account request. Its signed-out check has to answer there too: a definite
+    /// "signed out" is refused in plain words, before a session opens that can only say "Not logged in".
+    func testAStartOnASignedOutLoginIsRefusedInsideTheHelper() async throws {
+        let fixture = try await fixture(), folder = fixture.root.appendingPathComponent("project")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try await Task.sleep(for: .milliseconds(200)) // the check is installed by its own task at start
+        let provider = BackendProviderSpec(id: "claude", command: "/usr/bin/true", args: [], resumeArgs: [])
+        let input = BackendCreateSessionInput(cwd: folder.path, provider: "claude")
+        let scope = BackendHOSTProtocol.Scope(.init(isAppComposed: true))
+        func start(_ input: BackendCreateSessionInput) async throws -> BackendHOSTAccountWire {
+            try await fixture.service.resolve(input: input, provider: provider, loginPath: "/usr/bin:/bin", scope: scope)
+        }
+        // This Mac's own login: asked with the launch's own program.
+        fixture.executor.signedOutSystem = true
+        do { _ = try await start(input); XCTFail("A signed-out login must not start a session.") }
+        catch { XCTAssertTrue(error.localizedDescription.contains(BackendAccountLaunchAdapter.notSignedInMarker), error.localizedDescription) }
+        XCTAssertEqual(fixture.executor.command, provider.command); XCTAssertEqual(fixture.executor.environment?["PATH"], "/usr/bin:/bin")
+        // Another way in counts, as in the app: never refused.
+        let withKey = try await fixture.service.resolve(input: input, provider: provider, loginPath: "/usr/bin:/bin", scope: scope,
+            environmentOverrides: ["CLAUDE_CODE_USE_BEDROCK": "1"])
+        await fixture.service.abandon(withKey.handle)
+        // Signed in again: it starts.
+        fixture.executor.signedOutSystem = false
+        let signedIn = try await start(input)
+        await fixture.service.abandon(signedIn.handle)
+        // A login the app keeps, with nothing kept for it: answered from the helper's own store, no program is run.
+        let kept = try await fixture.service.accounts.createProfile(name: "Scratch kept login")
+        let ran = fixture.executor.count
+        var chosen = input; chosen.profileId = kept.id
+        do { _ = try await start(chosen); XCTFail("A kept login that holds nothing must not start a session.") }
+        catch { XCTAssertTrue(error.localizedDescription.contains(BackendAccountLaunchAdapter.notSignedInMarker), error.localizedDescription) }
+        XCTAssertEqual(fixture.executor.count, ran)
     }
     func testWireCallerAndRequestArgumentsCannotReplaceOriginalRetainedContext() async throws {
         let fixture = try await fixture(), original = NativeRPCContext(caller: .page, ownerID: "unregistered-page", capabilities: ["files.write"])

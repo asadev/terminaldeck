@@ -57,6 +57,9 @@ public actor BackendDeckCoreSecurityActionLog {
                 let smaller = row.setting("args", .object([.init("note", .string("arguments were too large to record"))]))
                     .setting("result", .object([.init("note", .string("result summary was too large to record"))]))
                 bytes = try smaller.encodedJSON() + Data([10])
+                // Every other text of the row can be a caller's too (a tool's name, an error quoting it, a session id):
+                // no row may be larger than the limit, or a few of them push the whole history out.
+                if bytes.count > Self.maximumRowBytes { bytes = try Self.capped(smaller).encodedJSON() + Data([10]) }
             }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             if let rawSink {
@@ -149,8 +152,21 @@ public actor BackendDeckCoreSecurityActionLog {
     public nonisolated static func hideSecrets(_ text: String, keepIdentity: Bool = true) -> String {
         BackendSharedRedact.redact(text, options: .init(home: "", keepIdentity: keepIdentity))
     }
+    /// Every text of an oversized row cut short, and a list or object that is still large replaced by a note: at most
+    /// 2.4 KB for each of a row's fields, however its text is written in JSON.
+    nonisolated static func capped(_ row: NativeRPCValue) -> NativeRPCValue {
+        .object((row.fields ?? []).map { field in
+            switch field.value {
+            case .string(let text): return .init(field.key, .string(cap(text, 300)))
+            case .array, .object:
+                let size = (try? field.value.encodedJSON().count) ?? .max
+                return size <= 2048 ? field : .init(field.key, .object([.init("note", .string("too large to record"))]))
+            default: return field
+            }
+        })
+    }
     private static let secretName = #"(token|secret|password|passwd|api[-_]?key|credential|cookie|authorization|bearer)"#
-    private nonisolated static func cap(_ value: String) -> String {
-        value.utf16.count <= maximumString ? value : BackendDeckCoreSecurityAccessKeys.prefixUTF16(value, maximumString) + "…[\(value.utf16.count) chars]"
+    nonisolated static func cap(_ value: String, _ maximum: Int = BackendDeckCoreSecurityActionLog.maximumString) -> String {
+        value.utf16.count <= maximum ? value : BackendDeckCoreSecurityAccessKeys.prefixUTF16(value, maximum) + "…[\(value.utf16.count) chars]"
     }
 }

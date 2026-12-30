@@ -131,13 +131,16 @@ import TerminalDeckNativeCore
         for name in ["browser_open", "browser_read", "browser_step", "browser_workers", "browser_extract", "tools_describe"] { XCTAssertTrue(elsewhere.contains(name)) }
         XCTAssertTrue(elsewhere.isSubset(of: ordinary))
     }
-    func testSessionToolsL530RemoteScreenshotRefusalProvidesUsableReadAlternative() async throws {
+    func testSessionToolsL530RemoteScreenshotIsTakenAndSaysWhenNoPictureCouldBeSent() async throws {
         try await using { h in
             try h.attach(session: "srv-1 shell-9", machine: "srv-1")
             let leases = BackendDeckToolsSessionsElsewhereLeases(endpoint: h.endpoint, clock: h.clock), prepared = try await self.prepare(leases)
             try await prepared.started("srv-1 shell-9", "srv-1")
-            let refused = try await h.call(token: self.token(prepared), name: "browser_screenshot")
-            XCTAssertEqual(refused["isError"], .bool(true)); XCTAssertTrue(refused.compact.contains("browser.read")); await leases.stop()
+            // 26 Dec: no longer refused, the door sends the picture itself. This fixture's file does not exist, and the answer says so.
+            let shot = try await h.call(token: self.token(prepared), name: "browser_screenshot")
+            XCTAssertNotEqual(shot["isError"], .bool(true)); XCTAssertEqual(shot["structuredContent"]["path"], .string("/fake/x.png"))
+            XCTAssertEqual(shot["content"].elements?.count, 1)
+            XCTAssertTrue(shot["structuredContent"]["note"].string?.contains("could not be put into this answer") == true); await leases.stop()
         }
     }
     func testSessionToolsL558RevokedPermissionRefusesVeryNextCallWithoutReconnect() async throws {
@@ -193,7 +196,7 @@ import TerminalDeckNativeCore
         }
     }
     func testSessionToolsL683OrdinaryMayDriveEveryTestDeviceVerbButCannotShutDown() {
-        for verb in ["list", "open", "screenshot", "tree", "find", "tap", "swipe", "type", "button", "annotations"] {
+        for verb in ["list", "open", "screenshot", "tree", "find", "tap", "swipe", "type", "button", "annotations", "steps", "log", "set"] {
             XCTAssertTrue(BackendDeckToolsSessionsGrants.ordinary.contains("devices." + verb)); XCTAssertTrue(BackendDeckToolsSessionsGrants.ordinary.contains("devices_" + verb))
         }
         XCTAssertFalse(BackendDeckToolsSessionsGrants.ordinary.contains("devices.shutdown")); XCTAssertFalse(BackendDeckToolsSessionsGrants.ordinary.contains("devices_shutdown"))

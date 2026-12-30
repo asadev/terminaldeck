@@ -97,7 +97,7 @@ struct AGTAgentsGapTests {
     }
 
     /// The task tools as the app registers them, with the caller's agent scope chosen by its machine id.
-    private func scopedTools(_ scope: @escaping @Sendable (String) -> BackendTaskAgentScope) async throws -> BackendCrmTaskToolsParityFixture {
+    private func scopedTools(keyID: @escaping @Sendable (String) -> String? = { _ in nil }, _ scope: @escaping @Sendable (String) -> BackendTaskAgentScope) async throws -> BackendCrmTaskToolsParityFixture {
         let io = try await BackendCrmTaskDetailParityNativeIO.make(notify: true)
         let f = io.fixture
         try await f.config.removeAgent("tester")
@@ -109,8 +109,8 @@ struct AGTAgentsGapTests {
         let planning = BackendGoalPlanning(goals: f.goals, tasks: f.store, configuration: f.config, local: f.local, detail: f.detail)
         let server = BackendNativeMCPServer(), audit = BackendCrmTaskToolsParityAudit()
         let authority = BackendTaskToolAuthority(requireTasks: { _ in }, requireHoot: { _ in }, visible: { _, _ in true }, project: { _, _ in },
-            authorize: { _, _, _, tier in await audit.record(tier) }, actorName: { $0.machineID }, agentScope: { scope($0.machineID) },
-            widensAgents: { ["hoot", "alpha-lead"].contains($0.machineID) })
+            authorize: { _, _, _, tier in await audit.record(tier) }, actorName: { $0.machineID }, callerKeyID: { keyID($0.machineID) }, agentScope: { scope($0.machineID) },
+            widensAgents: { ["hoot", "alpha-lead", "full-key"].contains($0.machineID) })
         _ = try await BackendTaskMCP.register(server: server, view: view, local: f.local, engine: engine, detail: f.detail, planning: planning, api: nil, indexed: true, authority: authority)
         return BackendCrmTaskToolsParityFixture(f: f, server: server, engine: engine, planning: planning, audit: audit, io: io, registrations: await server.registrations())
     }
@@ -161,6 +161,24 @@ struct AGTAgentsGapTests {
             let seat = await r.refused("tasks.agents", save([("name", .string("Seat Hire")), ("provider", .string("claude")), ("projectId", .string("alpha"))]), caller: "seat")
             #expect(seat.contains("Only Hoot and a project's lead"), Comment(rawValue: seat))
             #expect(try await r.f.config.agent("seat-hire") == nil)
+        }
+    }
+
+    /// 26 Dec: a key that can do everything Hoot can hires and widens as Hoot does; an ordinary key is still refused.
+    @Test func aKeyThatStandsInForHootHiresAndWidensAsHootAndAnOrdinaryKeyDoesNot() async throws {
+        let clock = BackendCrmTaskClockParityVirtualClock()
+        clock.set(BackendCrmTime.parseInstant("2026-10-11T09:00:00Z")!.timeIntervalSince1970 * 1000)
+        clock.setReadStep(0)
+        try await BackendTaskClockContext.withClock(clock) {
+            let r = try await scopedTools(keyID: { $0.hasSuffix("-key") ? $0 : nil }) { _ in .everything }
+            func save(_ fields: [(String, NativeRPCValue)]) -> NativeRPCValue { value([("do", .string("save")), ("agent", value(fields))]) }
+            _ = try await r.call("tasks.agents", save([("name", .string("Night Worker")), ("provider", .string("claude")), ("maxRunMinutes", .number(45))]), caller: "full-key")
+            let hired = try #require(try await r.f.config.agent("night-worker"))
+            #expect(hired["maxRunMinutes"].number == 45 && hired["creatorKeyId"].isNullish, "saved as Hoot's hire, not as a key's first values")
+            _ = await r.refused("tasks.agents", save([("id", .string("night-worker")), ("maxRunMinutes", .number(0))]), caller: "plain-key")
+            #expect(try await r.f.config.agent("night-worker")?["maxRunMinutes"].number == 45)
+            _ = try await r.call("tasks.agents", save([("id", .string("night-worker")), ("maxRunMinutes", .number(0))]), caller: "full-key")
+            #expect(try await r.f.config.agent("night-worker")?["maxRunMinutes"].number == 0)
         }
     }
 

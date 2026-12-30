@@ -382,19 +382,23 @@ final class ArrivalG46Tests: XCTestCase {
     XCTAssertEqual(f.state.credentialReads, 0)
   }
 
-  func testCorruptOwnedAPIMetadataDoesNotDisappearFromInventory() async throws {
+  // 25 Dec: one damaged account is left out on its own. It is never judged as deleted (identityOnly), and before, it
+  // stopped every other API account's sync and Remove.
+  func testCorruptOwnedAPIMetadataLeavesOnlyThatAccountOut() async throws {
     let f = try G46APIFixture()
     defer { f.cleanup() }
     try Data("broken".utf8).write(to: URL(fileURLWithPath: f.record.reference))
-    do { _ = try await f.service.cloudAccounts(); XCTFail("Corrupt owned record became zero") } catch {}
+    let rows = try await f.service.cloudAccounts()
+    XCTAssertTrue(rows.isEmpty)
     XCTAssertEqual(f.state.credentialReads, 0)
   }
 
-  func testMissingOwnedAPIMetadataIsUnavailableRatherThanZero() async throws {
+  func testMissingOwnedAPIMetadataLeavesOnlyThatAccountOut() async throws {
     let f = try G46APIFixture()
     defer { f.cleanup() }
     try FileManager.default.removeItem(atPath: f.record.reference)
-    do { _ = try await f.service.cloudAccounts(); XCTFail("Missing owned record became zero") } catch {}
+    let rows = try await f.service.cloudAccounts()
+    XCTAssertTrue(rows.isEmpty)
     XCTAssertEqual(f.state.credentialReads, 0)
   }
 

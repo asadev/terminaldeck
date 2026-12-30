@@ -80,7 +80,11 @@ public actor BackendDeckToolsMachinesRemote {
             var result = S.object(["remoteAccess": S.object(["on": remote["running"], "why": remote["reason"], "relay": relay]), "devices": .array(rows), "connections": .array(connections.map { S.object(["id": $0["id"], "deviceId": $0["deviceId"], "device": $0["deviceName"], "platform": $0["platform"], "connectedAt": $0["connectedAt"], "sessions": $0["sessionIds"], "tunnels": $0["tunnels"]]) }), "offeredSessions": running, "keepAwake": keepAwake, "confinement": confine])
             // The account's own devices are on the Devices window and in devices_page; these rows are the old way only.
             result = result.setting("howDevicesJoin", .string(DevicesPage.joinBySigningIn))
-            if try A.optBool(args, "tailscale", false) { result = result.setting("tailscale", S.object(["optional": .bool(true), "status": try await call("tailnet:status", [.bool(false)], context)])) }
+            if try A.optBool(args, "tailscale", false) {
+                // An extra: when it cannot be read, that is said here and the rest of the answer still stands.
+                do { result = result.setting("tailscale", S.object(["optional": .bool(true), "status": try await call("tailnet:status", [.bool(false)], context)])) }
+                catch { result = result.setting("tailscale", S.object(["optional": .bool(true), "status": .null, "why": .string(error.localizedDescription)])) }
+            }
             return .init(result, S.object(["on": remote["running"], "devices": .number(Double(rows.count)), "connected": .number(Double(connections.count))]))
         }
         if let asked = args["do"].string, Self.retired.contains(asked) { throw S.refused(DevicesPage.joinBySigningIn) }

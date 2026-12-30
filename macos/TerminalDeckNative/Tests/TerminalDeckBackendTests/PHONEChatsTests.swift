@@ -51,6 +51,28 @@ final class PHONEChatsTests: XCTestCase {
         XCTAssertLessThan(try frame.value.encodedJSON().count, BackendRemoteProtocol.limits["MAX_MESSAGE_BYTES"] ?? 65_536)
     }
 
+    /// 25 Dec: one tool result larger than a phone's frame cut the chat there; its beginning goes instead.
+    func testALongToolResultNeverHidesWhatCameBeforeIt() async throws {
+        func result(_ sequence: Int, _ value: NativeRPCValue) -> NativeRPCValue {
+            HootChatEvent(conversationID: "conv-1", turnID: "turn-1", sequence: sequence, provider: .claude, record: .init(.toolResult, id: "t\(sequence)", value: value), at: 1).wireValue
+        }
+        let long = String(repeating: "line of a file\n", count: 6_000)
+        let blocks = NativeRPCValue.array((0..<40).map { _ in .object([.init("type", .string("text")), .init("text", .string(String(long.prefix(5_000))))]) })
+        let events = [Self.event(1, .user), result(2, .object([.init("output", .string(long)), .init("isError", .bool(false)), .init("details", .object([.init("file", .string(long))]))])),
+                      result(3, .object([.init("output", blocks)])), result(4, .object([.init("output", .string("short"))])), Self.event(5, .message)]
+        let snapshot = NativeRPCValue.object([.init("conversationId", .string("conv-1")), .init("events", .array(events))])
+        for frame in [try await Self.adapter(Recorder(), snapshot: snapshot).conversation("chat-1"), try BackendINT2HootPhone.page(snapshot, before: nil)] {
+            let sent = frame.value["events"].elements ?? []
+            XCTAssertEqual(sent.map { $0["sequence"].number }, [1, 2, 3, 4, 5])
+            guard sent.count == 5 else { return }
+            let output = try XCTUnwrap(sent[1]["value"]["output"].string)
+            XCTAssertTrue(output.hasSuffix("…") && long.hasPrefix(String(output.dropLast(2))))
+            XCTAssertEqual(sent[1]["value"]["isError"].bool, false)
+            XCTAssertEqual(sent[3]["value"]["output"].string, "short")
+            XCTAssertLessThanOrEqual(try frame.value.encodedJSON().count, BackendRemoteProtocol.limits["MAX_MESSAGE_BYTES"] ?? 65_536)
+        }
+    }
+
     func testChatFramesParse() throws {
         let watch = try XCTUnwrap(parse(#"{"t":"chats.watch","id":"chat-1"}"#))
         XCTAssertTrue(watch["id"].string == "chat-1")
@@ -231,11 +253,36 @@ final class PHONEChatsTests: XCTestCase {
         XCTAssertTrue(BackendRemoteReconnectThrottle.key(token: "123456", address: "relay:abc") == "address:relay:abc", "a pairing code by its address")
         for second in 0 ..< 10 { XCTAssertTrue(throttle.admit(key, now: Double(second)) == nil, "ten a minute are fine") }
         XCTAssertTrue(throttle.admit(key, now: 10) == 2, "the eleventh waits")
-        XCTAssertTrue(throttle.admit(key, now: 11) == 4, "a try while waiting doubles the wait")
-        XCTAssertTrue(throttle.admit(key, now: 12) == 8)
+        XCTAssertTrue(throttle.admit(key, now: 11) == 1, "a try while waiting does not make the wait longer")
+        XCTAssertTrue(throttle.admit(key, now: 12) == 4, "still too often after the wait: the next wait is twice as long")
+        XCTAssertTrue(throttle.admit(key, now: 13) == 3)
+        XCTAssertTrue(throttle.admit(key, now: 16) == 8)
         XCTAssertTrue(throttle.admit("device:other", now: 12) == nil, "another device is not held up")
         XCTAssertTrue(throttle.admit(key, now: 200) == nil, "after a quiet minute it is let in again")
         XCTAssertTrue(BackendRemoteReconnectThrottle.slowDown(7.2) == "Slow down: this device is reconnecting too often. Try again in 8 seconds.")
+    }
+
+    func testOverTheRelayAHelloIsCountedByTheProvenKeyNotTheClaimedDevice() {
+        let mine = Data(repeating: 1, count: 32), theirs = Data(repeating: 2, count: 32)
+        func key(_ token: String, _ peer: Data) -> String { BackendRemoteReconnectThrottle.key(token: token, address: "relay:x", peerKey: peer) }
+        XCTAssertEqual(key("made-up-1.AAAA", mine), key("made-up-2.AAAA", mine), "a new device id is not a new count")
+        XCTAssertNotEqual(key("dev-1.AAAA", mine), key("dev-1.AAAA", theirs), "naming another device does not slow that device")
+        var throttle = BackendRemoteReconnectThrottle()
+        for n in 0 ..< 10 { XCTAssertNil(throttle.admit(key("made-up-\(n).AAAA", mine), now: Double(n))) }
+        XCTAssertNotNil(throttle.admit(key("made-up-10.AAAA", mine), now: 10))
+        XCTAssertNil(throttle.admit(key("made-up-10.AAAA", theirs), now: 10))
+    }
+
+    func testAPhoneThatTriesEveryTwentySecondsGetsBackIn() {
+        var throttle = BackendRemoteReconnectThrottle()
+        // A shaky link: a hello a second until it is told to wait, and long enough for the longest wait.
+        var now = 0.0, longest = 0.0
+        while now < 90 { longest = max(longest, throttle.admit("device:dev-1", now: now) ?? 0); now += 1 }
+        XCTAssertGreaterThan(longest, 8, "a phone that hammers still waits longer and longer")
+        // Then what every client does: a try at most every 20 seconds, whatever the answer was.
+        var tries = 0
+        while throttle.admit("device:dev-1", now: now) != nil, tries < 20 { tries += 1; now += 20 }
+        XCTAssertLessThanOrEqual(tries, 4, "it is let in again within about a minute")
     }
 
     func testOtherFolderWalksAnyFolderForTheOwnerAndOnlyGivenOnesForAGuest() throws {
@@ -277,6 +324,32 @@ final class PHONEChatsTests: XCTestCase {
         XCTAssertTrue(outside == nil, "a guest never learns a folder outside its grant")
         let lookalike = try await sent("/Projects/PhoneOther", to: reach(false, ["/Projects/Phone"]))
         XCTAssertTrue(lookalike == nil, "a sibling with the same prefix is outside")
+    }
+
+    func testAGuestHearsOnlyOfTheLoginsAndFoldersSharedWithIt() async throws {
+        func context(_ kind: BackendRemoteDeviceKind, accounts: [String]?) -> BackendRemoteHostContext {
+            .init(connectionID: UUID(), deviceID: "phone-1", kind: kind, address: "relay", peerPublicKey: nil, claimedCapabilities: [],
+                  reach: .init(kind: kind, unrestricted: kind == .mine, folders: ["/Projects/Phone"], accounts: accounts, drivesWindows: false), phoneAccess: .full)
+        }
+        let calls = Recorder(), chats = Self.adapter(calls, logins: ["login-a", "login-b"])
+        func ask(_ folder: String, _ context: BackendRemoteHostContext) async throws -> BackendRemoteServerMessage {
+            let request = try XCTUnwrap(parse(#"{"t":"chats.choices","rid":"c1","cwd":""# + folder + #""}"#))
+            let answers = try await chats.handle(request, context: context)
+            return try XCTUnwrap(answers.first)
+        }
+        func ids(_ frame: BackendRemoteServerMessage) -> [String] { (frame.value["accounts"].elements ?? []).compactMap { $0["id"].string } }
+        let limited = try await ask("/Projects/Phone", context(.guest, accounts: ["login-a"]))
+        XCTAssertEqual(ids(limited), ["login-a"], "only the login shared with it")
+        XCTAssertTrue(limited.value["providers"].elements?.first?["defaultAccount"] == .missing, "a default it was not given is not named")
+        let every = try await ask("/Projects/Phone", context(.guest, accounts: nil))
+        XCTAssertEqual(ids(every), ["login-a", "login-b"], "no list: every login, as before")
+        let mine = try await ask("/Projects/Other", context(.mine, accounts: nil))
+        XCTAssertEqual(ids(mine), ["login-a", "login-b"])
+        XCTAssertTrue(mine.value["providers"].elements?.first?["defaultAccount"].string == "login-b")
+        let outside = try await ask("/Projects/Other", context(.guest, accounts: nil))
+        XCTAssertTrue(outside.kind == .error && outside.value["rid"].string == "c1", "a folder it was not given is refused, by its request")
+        let seen = await calls.log
+        XCTAssertEqual(seen, ["choices for /Projects/Phone", "choices for /Projects/Phone", "choices for /Projects/Other"], "and never read")
     }
 
     func testAGuestWhoseGivenFolderIsALinkWalksItsOwnFolder() throws {
@@ -440,7 +513,31 @@ final class PHONEChatsTests: XCTestCase {
         XCTAssertTrue(!work.permits("hoot.options.set") && fullLevel.permits("hoot.options.set"), "Hoot's own box is Full control")
     }
 
-    private static func adapter(_ calls: Recorder, isChat: Bool = true, defaultFolder: String? = nil,
+    func testAGuestSeesOnlyTheLoginsAndFoldersItWasGiven() async throws {
+        func sent(_ kind: BackendRemoteDeviceKind, _ level: BackendINT2PhoneAccessLevel, accounts: [String]?, cwd: String = "/Projects/Phone") async throws -> BackendRemoteServerMessage {
+            let context = BackendRemoteHostContext(connectionID: UUID(), deviceID: "phone-1", kind: kind, address: "relay", peerPublicKey: nil,
+                claimedCapabilities: [], reach: .init(kind: kind, unrestricted: kind == .mine, folders: ["/Projects/Phone"], accounts: accounts,
+                                                      drivesWindows: false), phoneAccess: level)
+            let ask = try XCTUnwrap(parse(#"{"t":"chats.choices","rid":"c1","cwd":"\#(cwd)"}"#))
+            let frames = try await Self.adapter(Recorder(), logins: ["work", "private"]).handle(ask, context: context)
+            return try XCTUnwrap(frames.first)
+        }
+        func logins(_ frame: BackendRemoteServerMessage) -> [String] { (frame.value["accounts"].elements ?? []).compactMap { $0["id"].string } }
+        let own = try await sent(.mine, .look, accounts: nil, cwd: "/Elsewhere")
+        XCTAssertEqual(logins(own), ["work", "private"], "the owner's own device sees everything, as before")
+        let look = try await sent(.guest, .look, accounts: nil)
+        XCTAssertEqual(logins(look), [], "a guest that may not pick a login is told none")
+        XCTAssertNil(look.value["providers"].elements?.first?["defaultAccount"].string)
+        let full = try await sent(.guest, .full, accounts: ["work"])
+        XCTAssertEqual(logins(full), ["work"])
+        XCTAssertNil(full.value["providers"].elements?.first?["defaultAccount"].string, "the default is a login it was not given")
+        let all = try await sent(.guest, .full, accounts: nil)
+        XCTAssertEqual(logins(all), ["work", "private"])
+        let outside = try await sent(.guest, .full, accounts: nil, cwd: "/Projects/Other")
+        XCTAssertTrue(outside.kind == .error && outside.value["code"].string == "unauthorized")
+    }
+
+    private static func adapter(_ calls: Recorder, isChat: Bool = true, defaultFolder: String? = nil, logins: [String] = [],
                                 snapshot: NativeRPCValue = .object([.init("conversationId", .string("conv-1")), .init("events", .array([]))])) -> BackendPhoneChats {
         BackendPhoneChats(engine: .init(
             read: { _ in snapshot },
@@ -459,8 +556,11 @@ final class PHONEChatsTests: XCTestCase {
             },
             choices: { folder in
                 await calls.note("choices for \(folder ?? "-")")
-                return .object([.init("providers", .array([.object([.init("id", .string("claude")), .init("name", .string("Claude")), .init("chat", .bool(true))])])),
-                                .init("accounts", .array([])), .init("agents", .array([])), .init("defaultProvider", .string("claude"))]
+                var claude: [NativeRPCValue.Field] = [.init("id", .string("claude")), .init("name", .string("Claude")), .init("chat", .bool(true))]
+                if let last = logins.last { claude.append(.init("defaultAccount", .string(last))) }
+                let accounts = logins.map { id in NativeRPCValue.object([.init("id", .string(id)), .init("name", .string(id)), .init("provider", .string("claude"))]) }
+                return .object([.init("providers", .array([.object(claude)])),
+                                .init("accounts", .array(accounts)), .init("agents", .array([])), .init("defaultProvider", .string("claude"))]
                                + (defaultFolder.map { [.init("defaultFolder", .string($0))] } ?? []))
             },
             options: { id in await calls.note("options \(id)"); return Self.box },

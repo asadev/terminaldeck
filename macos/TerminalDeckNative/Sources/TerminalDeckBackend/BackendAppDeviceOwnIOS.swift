@@ -208,23 +208,28 @@ public struct BackendAppDeviceOwnIOS: BackendAppDeviceDriving {
     }
 
     public func foreground() async throws -> NativeRPCValue {
-        let raw = (try? NativeRPCValue.parseJSON(Data(try await helper(["--sim-ax", udid, "front"]).utf8))) ?? .null
+        let raw = try answered(try await look(["front"]))
         return BackendAppDeviceParsing.object([("app", .string(raw["app"]["bundleId"].string ?? "")), ("screen", .string(""))])
     }
 
     public func elementAt(x: Double, y: Double) async throws -> NativeRPCValue? {
-        let text = try await helper(["--sim-ax", udid, "point", String(format: "%.5f", x), String(format: "%.5f", y)])
-        guard let raw = try? NativeRPCValue.parseJSON(Data(text.utf8)) else { return nil }
-        if raw["error"].string != nil, try await lookOnce(raw["app"]) {
-            let again = try await helper(["--sim-ax", udid, "point", String(format: "%.5f", x), String(format: "%.5f", y)])
-            return (try? NativeRPCValue.parseJSON(Data(again.utf8))).flatMap { BackendAppDeviceParsing.readNode($0["element"]) }
+        let point = ["point", String(format: "%.5f", x), String(format: "%.5f", y)]
+        var text = try await look(point)
+        if let raw = try? NativeRPCValue.parseJSON(Data(text.utf8)), raw["error"].string != nil, try await lookOnce(raw["app"]) {
+            text = try await helper(["--sim-ax", udid] + point)
         }
-        return BackendAppDeviceParsing.readNode(raw["element"])
+        return BackendAppDeviceParsing.readNode(try answered(text)["element"])
+    }
+
+    /// The helper's answer, or its own words for why there is none: never an empty screen for one that could not be read.
+    private func answered(_ text: String) throws -> NativeRPCValue {
+        guard let raw = try? NativeRPCValue.parseJSON(Data(text.utf8)), raw.fields != nil else { throw BackendAppSessionError("The simulator's helper gave no answer.") }
+        if let error = raw["error"].string { throw BackendAppSessionError(error) }
+        return raw
     }
 
     public func tree(scope: String) async throws -> NativeRPCValue {
-        await turnAccessibilityOn()
-        var answer = BackendAppDeviceIOSParsing.tree(try await helper(["--sim-ax", udid, "tree", "1500"]))
+        var answer = BackendAppDeviceIOSParsing.tree(try await look(["tree", "1500"]))
         var fallback = ""
         if answer.degraded {
             // The app in front has its accessibility off (it was running before anything asked): Terminal Deck's own
@@ -260,15 +265,32 @@ public struct BackendAppDeviceOwnIOS: BackendAppDeviceDriving {
         return true
     }
 
-    /// Apps this simulator starts from now on start with their accessibility on (iOS's own setting, the one every
-    /// assistive feature turns on), so their trees read at once without the runner. Set the first time a simulator's
-    /// tree is read, and again after the runner: an XCTest session puts the setting back as it found it when it ends
-    /// (measured 28 Oct 2026).
-    private func turnAccessibilityOn(again: Bool = false) async {
-        let first = state.lock.withLock { () -> Bool in defer { state.accessibilityOn = true }; return !state.accessibilityOn }
-        guard first || again else { return }
-        _ = await platform.run("/usr/bin/xcrun", ["simctl", "spawn", udid, "defaults", "write", "com.apple.Accessibility", "ApplicationAccessibilityEnabled", "-bool", "true"], 15_000)
+    /// The helper's `--sim-ax` with the simulator's accessibility on. An answer that names no app at all means that the
+    /// home screen has it off (the simulator was erased or started again since it was told): told once more, asked once more.
+    private func look(_ question: [String]) async throws -> String {
+        let told = await turnAccessibilityOn()
+        let text = try await helper(["--sim-ax", udid] + question)
+        guard !told, let raw = try? NativeRPCValue.parseJSON(Data(text.utf8)), raw["error"].string != nil, raw["app"].fields == nil else { return text }
+        await turnAccessibilityOn(again: true)
+        return try await helper(["--sim-ax", udid] + question)
     }
+
+    /// The simulator's accessibility on (iOS's own setting, the one every assistive feature turns on), so the home screen
+    /// names the app in front and every app's tree reads at once without the runner. The setting alone is read only when
+    /// a process starts: on a simulator started before it was ever written, the home screen kept it off for as long as it
+    /// ran and every question got no answer (26 Dec 2026, its log: "app ax: 0"). iOS's own notice that the setting changed
+    /// reaches the home screen and the apps that run already. Done the first time a simulator is looked at, and again
+    /// after the runner: an XCTest session puts the setting back as it found it when it ends (measured 28 Oct 2026).
+    /// True when it was done now.
+    @discardableResult
+    private func turnAccessibilityOn(again: Bool = false) async -> Bool {
+        let first = state.lock.withLock { () -> Bool in defer { state.accessibilityOn = true }; return !state.accessibilityOn }
+        guard first || again else { return false }
+        _ = await platform.run("/usr/bin/xcrun", ["simctl", "spawn", udid, "defaults", "write", "com.apple.Accessibility", "ApplicationAccessibilityEnabled", "-bool", "true"], 15_000)
+        _ = await platform.run("/usr/bin/xcrun", ["simctl", "spawn", udid, "notifyutil", "-p", Self.accessibilityChanged], 15_000)
+        return true
+    }
+    static let accessibilityChanged = "com.apple.accessibility.cache.ax"
 
     // MARK: Screen size
 

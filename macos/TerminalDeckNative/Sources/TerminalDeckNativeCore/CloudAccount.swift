@@ -121,6 +121,11 @@ public struct CloudAccountSnapshot: Sendable, Equatable {
     public let coverage: [CloudCoverage]
     public var placement: [CloudReleasedProgress.Measurement]? = nil
     public let waitingRecords: Int
+    /// fix11 C05: how many of `waitingRecords` are 32 KB pieces of files (each piece is one queued row). 0 = none, or
+    /// not known (an outbox that does not count them).
+    public var waitingFileParts = 0
+    /// fix11 C05: the waiting changes as he counts them: queued rows that are not pieces of files.
+    public var waitingChanges: Int { max(0, waitingRecords - waitingFileParts) }
     public let blockedRecords: Int
     public let problem: String?
     /// The Devices section: every device the service lists, with this Mac's own view of it.
@@ -177,6 +182,7 @@ public struct CloudAccountSnapshot: Sendable, Equatable {
              trustNotice: trustNotice, baseline: baseline, cloudHead: cloudHead, fetched: fetched)
         copy.subscription = subscription
         copy.placement = placement
+        copy.waitingFileParts = waitingFileParts
         return copy
     }
     /// The same state with the saved sign-in's name, when it had none yet (a launch whose first status read got no
@@ -188,19 +194,21 @@ public struct CloudAccountSnapshot: Sendable, Equatable {
                     trustNotice: trustNotice, baseline: baseline, cloudHead: cloudHead, fetched: fetched)
         copy.subscription = subscription
         copy.placement = placement
+        copy.waitingFileParts = waitingFileParts
         return copy
     }
     /// Proof 3 (13 Nov): the same state with this Mac's own progress read again (no request to the service): what
     /// is queued or held, the first copy's progress and how far this Mac has read the feed. A Mac that read past the
     /// last head it was told is level with what it knows.
     public func withLocalProgress(coverage: [CloudCoverage], waitingRecords: Int, blockedRecords: Int, baseline: CloudBaselineProgress?,
-                                  fetched: CloudSequence, placement: [CloudReleasedProgress.Measurement]? = nil) -> Self {
+                                  fetched: CloudSequence, placement: [CloudReleasedProgress.Measurement]? = nil, waitingFileParts: Int = 0) -> Self {
         let head = cloudHead.map { $0 < fetched ? fetched : $0 }
         var copy = Self(phase: phase, gate: gate, displayName: displayName, devices: devices, coverage: coverage, waitingRecords: waitingRecords,
                     blockedRecords: blockedRecords, problem: problem, trust: trust, heldChanges: heldChanges, refusedPacks: refusedPacks,
                     trustNotice: trustNotice, baseline: baseline, cloudHead: head, fetched: cloudHead == nil ? self.fetched : fetched)
         copy.subscription = subscription
         copy.placement = placement
+        copy.waitingFileParts = min(max(0, waitingFileParts), max(0, waitingRecords))
         return copy
     }
     public static let signedOut = Self(phase: .signedOut, gate: .closed)

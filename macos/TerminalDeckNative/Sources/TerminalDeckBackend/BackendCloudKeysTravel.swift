@@ -55,9 +55,13 @@ public protocol BackendCloudKeysAPIOwner: Sendable {
     /// Make an API account with exactly this id (absent here), these settings and this key. Throws on any refusal.
     func cloudCreate(accountID: String, name: String, value: BackendCloudKeysAPIValue) async throws
     /// Compare-and-remove: removes the account only while its key still equals `expectingKey` and nothing runs as it.
+    /// false = changed here. In use or busy: throws `BackendCloudSecretsWaiting`, here and in `cloudReplaceKey`.
     func cloudRemove(accountID: String, expectingKey: String) async throws -> Bool
     /// Review fix 3: compare-and-swap of the key in place (the account, its settings and name stay). false = changed here.
     func cloudReplaceKey(accountID: String, key: String, expectingKey: String) async throws -> Bool
+    /// The account's name and model in place, while its key still equals `expectingKey` (false = changed here). A name
+    /// already taken here is set apart by the sending Mac, as in `cloudCreate`.
+    func cloudUpdate(accountID: String, name: String, model: String?, from: String?, expectingKey: String) async throws -> Bool
     /// Whether the owner can answer right now (the app's service may come later than saved passwords).
     func cloudReady() async -> Bool
 }
@@ -92,30 +96,44 @@ public struct BackendCloudKeysAPIValue: Codable, Equatable, Sendable {
     func sameValue(_ other: BackendCloudKeysAPIValue) -> Bool {
         provider == other.provider && kind == other.kind && baseURL == other.baseURL && workspaceID == other.workspaceID && key == other.key
     }
+    /// The account's name here is the one that travelled (or that name set apart here, because it was taken).
+    func named(_ here: String) -> Bool { here == name || here == BackendCloudKeysTravel.apart(name, mac: from) }
 }
 
 /// Small plain file of ids only (no name, no value): which local account is the one item another Mac names otherwise.
 /// Two Macs that made the same key into two accounts agree on ONE id (the smaller), so the item is one in Cloud too.
 final class BackendCloudKeysAliases: @unchecked Sendable {
     private let file: URL?
+    /// Asked from the store and, by an app Remove, from another thread (`BackendCloudKeysRemovals`).
+    private let lock = NSLock()
     private var map: [String: String]
     init(file: URL?) {
         self.file = file
         if let file, let data = try? Data(contentsOf: file), let read = try? JSONDecoder().decode([String: String].self, from: data) { map = read } else { map = [:] }
     }
     /// Cloud id -> this Mac's account id.
-    func local(_ cloudId: String) -> String { map[cloudId] ?? cloudId }
+    func local(_ cloudId: String) -> String { lock.withLock { map[cloudId] ?? cloudId } }
     /// The id this Mac uses in Cloud for its account `localId`: the smallest id that names it.
-    func cloud(_ localId: String) -> String { ([localId] + map.filter { $0.value == localId }.map(\.key)).min() ?? localId }
+    func cloud(_ localId: String) -> String { names(localId).min() ?? localId }
     func alias(_ cloudId: String, to localId: String) {
-        guard cloudId != localId, map[cloudId] != localId else { return }
-        map[cloudId] = localId; save()
+        lock.withLock {
+            guard cloudId != localId, map[cloudId] != localId else { return }
+            map[cloudId] = localId; save()
+        }
+    }
+    /// Every Cloud id that names this Mac's account `localId`.
+    func names(_ localId: String) -> [String] { lock.withLock { [localId] + map.filter { $0.value == localId }.map(\.key) } }
+    func unlink(_ cloudId: String) {
+        lock.withLock { if map.removeValue(forKey: cloudId) != nil { save() } }
     }
     func forget(localId: String) {
-        let before = map.count
-        map = map.filter { $0.value != localId && $0.key != localId }
-        if map.count != before { save() }
+        lock.withLock {
+            let before = map.count
+            map = map.filter { $0.value != localId && $0.key != localId }
+            if map.count != before { save() }
+        }
     }
+    /// Only with the lock held.
     private func save() {
         guard let file, let data = try? JSONEncoder().encode(map) else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -146,6 +164,9 @@ public struct BackendCloudKeysLateAPIOwner: BackendCloudKeysAPIOwner {
     }
     public func cloudReplaceKey(accountID: String, key: String, expectingKey: String) async throws -> Bool {
         try await ready().cloudReplaceKey(accountID: accountID, key: key, expectingKey: expectingKey)
+    }
+    public func cloudUpdate(accountID: String, name: String, model: String?, from: String?, expectingKey: String) async throws -> Bool {
+        try await ready().cloudUpdate(accountID: accountID, name: name, model: model, from: from, expectingKey: expectingKey)
     }
 }
 
@@ -184,8 +205,10 @@ public actor BackendCloudKeysAPIStore: CloudSecretsLogicalStore, BackendArrivalB
             let id = aliases.cloud(account.record.accountID)
             let fresh = BackendCloudKeysAPIValue(name: account.name, record: account.record, key: key, from: mac)
             // Review fix 3: the value is still the one last exchanged for this id: send that very record again, so
-            // nothing comes back as an echo with another Mac's name inside it.
-            if let last = await exchanged.last(id), let before = try? value(last), before.sameValue(fresh) { output.append(last); continue }
+            // nothing comes back as an echo with another Mac's name inside it. A new name or model is a change too; the
+            // own name of an account that shares another Mac's id is not (that Mac's account keeps the name he gave it).
+            if let last = await exchanged.last(id), let before = try? value(last), before.sameValue(fresh), before.model == fresh.model,
+               before.named(fresh.name) || id != account.record.accountID { output.append(last); continue }
             output.append(try BackendCloudSecretsRecords.record(sourceId, id, domain, fresh))
         }
         return output
@@ -206,13 +229,24 @@ public actor BackendCloudKeysAPIStore: CloudSecretsLogicalStore, BackendArrivalB
     public func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {
         let incoming = try value(record)
         let here = try await keyed()
-        let localId = aliases.local(record.recordId)
-        if let mine = here.first(where: { $0.account.record.accountID == localId }), incoming.same(mine.account.record, key: mine.key) { return .alreadyPresent }
+        var localId = aliases.local(record.recordId)
+        // Until 24 Dec a second account on the same key was only noted as another name of the first: it is made now.
+        if localId != record.recordId, let mine = here.first(where: { $0.account.record.accountID == localId }),
+           incoming.name != mine.account.name || incoming.model != mine.account.record.model,
+           await isSendersSecond(incoming, record.recordId, beside: localId) {
+            aliases.unlink(record.recordId); localId = record.recordId
+        }
+        if let mine = here.first(where: { $0.account.record.accountID == localId }), incoming.same(mine.account.record, key: mine.key) {
+            return try await takeSettings(incoming, record.recordId, mine: mine.account, key: mine.key)
+        }
         var mineExists = here.contains(where: { $0.account.record.accountID == localId })
         if !mineExists { mineExists = try await owner.cloudAccounts().contains(where: { $0.record.accountID == localId }) }
         // The same key under another account here: one item. Only when this id names nothing else here, the alias keeps
         // the two Macs on one id (a copy named apart never takes over the id of his own account).
-        if let twin = here.first(where: { incoming.same($0.account.record, key: $0.key) }) {
+        // Another model, or a Mac that has both accounts itself, is no twin: two accounts may share one key.
+        for twin in here.filter({ incoming.same($0.account.record, key: $0.key) && incoming.model == $0.account.record.model })
+            .sorted(by: { $0.account.name == incoming.name && $1.account.name != incoming.name }) {
+            if twin.account.name != incoming.name, await isSendersSecond(incoming, record.recordId, beside: twin.account.record.accountID) { continue }
             if !mineExists {
                 let own = twin.account.record.accountID, before = aliases.cloud(own)
                 aliases.alias(record.recordId, to: own)
@@ -225,12 +259,16 @@ public actor BackendCloudKeysAPIStore: CloudSecretsLogicalStore, BackendArrivalB
             // Review fix 3: unchanged here since the last value exchanged for this id: the other Mac's newer key
             // replaces it in place (one account). Both changed: his stays and the other one is added beside it.
             if let mine = here.first(where: { $0.account.record.accountID == localId }), incoming.sameConnection(mine.account.record),
-               let last = await exchanged.last(record.recordId), let before = try? value(last), before.same(mine.account.record, key: mine.key) {
+               let last = await exchanged.unchanged(record.recordId), let before = try? value(last), before.same(mine.account.record, key: mine.key) {
                 let replaced: Bool
                 do { replaced = try await owner.cloudReplaceKey(accountID: localId, key: incoming.key, expectingKey: mine.key) }
                 catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
+                catch let waiting as BackendCloudSecretsWaiting { throw waiting }  // in use here: not a second account
                 catch { throw CloudFailure.unavailable }
-                if replaced { return .applied }
+                if replaced {
+                    _ = try await takeSettings(incoming, record.recordId, mine: mine.account, key: incoming.key)
+                    return .applied
+                }
             }
             let copy = BackendCloudKeysTravel.copyID(record.recordId, from: incoming.from)
             // A copy made earlier: the same key = one item; another = kept both (never a failure on every sync).
@@ -247,6 +285,28 @@ public actor BackendCloudKeysAPIStore: CloudSecretsLogicalStore, BackendArrivalB
         catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
         catch { throw CloudFailure.unavailable }
         return .applied
+    }
+    /// The Mac that sent `incoming` has another account on this same key, and that one is `localId` here.
+    private func isSendersSecond(_ incoming: BackendCloudKeysAPIValue, _ recordId: String, beside localId: String) async -> Bool {
+        guard let from = incoming.from else { return false }
+        for id in aliases.names(localId) where id != recordId {
+            if let last = await exchanged.last(id), let other = try? value(last), other.from == from, other.sameValue(incoming) { return true }
+        }
+        return false
+    }
+    /// The same account with the same key: a name or model changed on the other Mac only is taken in place. Changed here
+    /// too: his stays, and the next look sends it.
+    private func takeSettings(_ incoming: BackendCloudKeysAPIValue, _ recordId: String, mine: BackendCloudKeysAPIAccount, key: String) async throws -> CloudApplyStatus {
+        guard let last = await exchanged.unchanged(recordId), let before = try? value(last) else { return .alreadyPresent }
+        let name = before.named(mine.name) && !incoming.named(mine.name) ? incoming.name : mine.name
+        let model = before.model == mine.record.model ? incoming.model : mine.record.model
+        guard name != mine.name || model != mine.record.model else { return .alreadyPresent }
+        do {
+            return try await owner.cloudUpdate(accountID: mine.record.accountID, name: name, model: model, from: incoming.from, expectingKey: key) ? .applied : .alreadyPresent
+        }
+        catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
+        catch let waiting as BackendCloudSecretsWaiting { throw waiting }
+        catch { throw CloudFailure.unavailable }
     }
     public func arrivalReplace(_ record: CloudSecretRecord, expecting: CloudSecretRecord?) async throws -> CloudApplyStatus {
         guard let expecting else { return try await merge(record) }
@@ -308,7 +368,10 @@ public enum BackendCloudKeysTasks {
         }, remove: { record in
             let value = try BackendCloudSecretsRecords.decode(BackendCloudSecretsTaskStore.Value.self, record, source: record.sourceId, domain: .taskConnection)
             return try await remove(record.recordId, value.token)
-        }, macName: macName, serviceClock: serviceClock, now: now)
+        }, macName: macName, serviceClock: serviceClock, now: now, replaceable: { record in
+            guard let value = try? BackendCloudSecretsRecords.decode(BackendCloudSecretsTaskStore.Value.self, record, source: record.sourceId, domain: .taskConnection) else { return nil }
+            return try? BackendCloudReplaceableSecret(place: [record.recordId], secret: [value.token])
+        })
     }
 }
 
@@ -340,15 +403,24 @@ public actor BackendCloudKeysReceiverStore: CloudSecretsLogicalStore {
     private func live() async throws -> BackendRCVStore {
         // Not started yet on this Mac: "locked right now", so the arrival waits and is taken when it is ready.
         guard let made = await store() else { throw CloudFailure.secretsLocked }
+        // The Receiver opens its store on first real use, often after the first fetch: only its own records and
+        // removals wait until then (never "not available", which closes a removal for good).
+        guard await made.isStarted() else { throw BackendCloudOwnerNotReady() }
         return made
     }
     public func capture() async throws -> [CloudSecretRecord] {
         guard let made = await store() else { return [] }
         guard !(await made.cloudIsAwaitingRestore()) else { return [] }
+        guard await made.isStarted() else { throw BackendCloudOwnerNotReady() }
         let state: BackendRCVState
         do { state = try await made.read() } catch { throw CloudFailure.unavailable }
-        var output = [try BackendCloudSecretsRecords.record(sourceId, Self.keyId, domain, BackendCloudKeysReceiverValue(receiverKey: state.receiverKey))]
-        for source in state.sources {
+        var output: [CloudSecretRecord] = []
+        // A key not saved yet is another one at the next start: sending it only parks a copy on every other Mac.
+        if await made.keepsItsKey() {
+            output.append(try BackendCloudSecretsRecords.record(sourceId, Self.keyId, domain, BackendCloudKeysReceiverValue(receiverKey: state.receiverKey)))
+        }
+        // Every Mac makes the built-in sources itself, with its own time stamp: only his own travel.
+        for source in state.sources where source.origin != .terminalDeck {
             output.append(try BackendCloudSecretsRecords.record(sourceId, Self.prefix + source.id, domain,
                 BackendCloudKeysReceiverValue(source: source, secrets: state.secrets[source.id])))
         }
@@ -369,6 +441,8 @@ public actor BackendCloudKeysReceiverStore: CloudSecretsLogicalStore {
     public func validate(_ record: CloudSecretRecord) async throws { _ = try value(record) }
     public func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {
         let incoming = try value(record)
+        // A built-in source sent by an older version: this Mac has its own, nothing to take or to keep aside.
+        if incoming.source?.origin == .terminalDeck { return .alreadyPresent }
         let made = try await live()
         let outcome: CloudApplyStatus
         do {
@@ -393,8 +467,9 @@ public actor BackendCloudKeysReceiverStore: CloudSecretsLogicalStore {
     }
     public func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {
         let incoming = try value(record)
-        let state: BackendRCVState
-        do { state = try await live().read() } catch { throw CloudFailure.unavailable }
+        if incoming.source?.origin == .terminalDeck { return true }
+        let made = try await live(), state: BackendRCVState
+        do { state = try await made.read() } catch { throw CloudFailure.unavailable }
         if let key = incoming.receiverKey { return outcome == .keptBoth || state.receiverKey == key }
         guard let source = incoming.source else { return false }
         if outcome == .keptBoth { return state.sources.contains { $0.id == source.id } }
@@ -457,4 +532,6 @@ final class BackendCloudKeysExchanged: @unchecked Sendable {
     func set(_ owner: BackendProjectSecretFilesSavedDeleteOwner) { lock.withLock { held = owner } }
     var owner: BackendProjectSecretFilesSavedDeleteOwner? { lock.withLock { held } }
     func last(_ id: String) async -> CloudSecretRecord? { await owner?.lastExchanged(id) }
+    /// The value here, only while nobody changed it here since Cloud and this Mac last agreed on it.
+    func unchanged(_ id: String) async -> CloudSecretRecord? { await owner?.unchangedSinceExchange(id) }
 }

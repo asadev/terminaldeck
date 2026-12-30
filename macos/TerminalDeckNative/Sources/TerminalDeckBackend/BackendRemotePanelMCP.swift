@@ -32,6 +32,34 @@ public enum BackendRemotePanelMCP {
                     disconnect: (@Sendable (String, NativeRPCContext) async throws -> Void)? = nil) {
             self.list = list; self.add = add; self.edit = edit; self.remove = remove; self.status = status; self.connect = connect; self.disconnect = disconnect
         }
+        /// The app's own MCP service, as the panel uses it.
+        public init(mcp: BackendMcpClientService) {
+            self.init(list: { folder, _ in
+                let values = try await mcp.list(.string(folder)).requireArray("MCP rows")
+                // As saved, like every other form that writes a server back: the command with all its arguments, `${VAR}`
+                // as written and never the secret behind it, and the names of the variables an edit has to keep.
+                let project = try BackendMcpClientConfiguration.projectPath(.string(folder))
+                let saved = Dictionary(mcp.configuration.load(project: project, asSaved: true).compactMap { server in
+                    server["id"].string.map { ($0, BackendMcpClientConfiguration.configured(server)) }
+                }, uniquingKeysWith: { first, _ in first })
+                // Arguments can hold keys, so only a device that may also edit is given them; another sees the program.
+                let whole = BackendINT2PhonePanelCaller.current.map { $0.phoneAccess == .full } ?? true
+                return values.compactMap { value in
+                    guard let id = value["id"].string, let name = value["name"].string else { return nil }
+                    let server = saved[id], transport = value["transport"].string ?? "stdio"
+                    return .init(id: id, name: name, scope: value["scope"].string ?? "user", transport: transport,
+                        commandLine: transport != "stdio" ? "" : (whole ? server?.command : nil) ?? value["command"].string ?? "",
+                        url: value["url"].string ?? "", envKeys: server?.envKeys ?? [],
+                        enabled: value["enabled"].bool != false, disabledReason: value["disabledReason"].string, unsupported: value["unsupported"].string)
+                }
+            }, add: { request, _ in await mcp.writer.add(request) }, edit: { server, next, _ in
+                await mcp.writer.edit(.object([.init("name", .string(server.name)), .init("scope", .string(server.scope)),
+                    .init("projectPath", next["projectPath"]), .init("next", next)]))
+            }, remove: { server, folder, _ in
+                await mcp.writer.remove(.object([.init("name", .string(server.name)), .init("scope", .string(server.scope)), .init("projectPath", .string(folder))]))
+            }, connect: { server, _ in try await mcp.inventory(.string(server.id), project: .missing) },
+            disconnect: { id, _ in _ = try await mcp.disconnect(.string(id)) })
+        }
     }
     public static func provider(_ services: Services) -> BackendRemotePanelProvider {
         let read: @Sendable (BackendRemotePanelRequest, NativeRPCContext) async throws -> NativeRPCValue = { request, context in
@@ -68,7 +96,9 @@ public enum BackendRemotePanelMCP {
             else if rows.isEmpty { value = value.setting("note", .string(query.isEmpty ? "Nothing here is saved at \(scope ?? "this") scope." : "No configured server matches “\(request.query ?? "")”.")) }
             return value
         }
-        return .init(read: read, act: { request, context in
+        // Owner's devices only (`.machine`): these servers are this Mac's whole configuration, their addresses can hold a
+        // key, and connecting one starts its command here, outside any granted folder.
+        return .init(scope: .machine, read: read, act: { request, context in
             var notice: String
             do {
                 let command = (request.fields["command"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines), url = (request.fields["url"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

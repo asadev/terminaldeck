@@ -226,10 +226,29 @@ extension CloudSyncStore {
   }
   /// In feed order.
   func kindWaitingRows() throws -> [KindWaitingRow] {
-    try rows("SELECT seq,class,deviceId,domains FROM kind_waiting_packs ORDER BY CAST(seq AS INTEGER)").map { row in
-      KindWaitingRow(seq: try CloudSequence(rawValue: String(decoding: row[0], as: UTF8.self)),
+    // d24: thousands of rows name the same few kinds; each different list is decoded once.
+    var decoded: [Data: [String]] = [:]
+    return try rows("SELECT seq,class,deviceId,domains FROM kind_waiting_packs ORDER BY CAST(seq AS INTEGER)").map { row in
+      let domains = decoded[row[3]] ?? ((try? JSONDecoder().decode([String].self, from: row[3])) ?? [])
+      decoded[row[3]] = domains
+      return KindWaitingRow(seq: try CloudSequence(rawValue: String(decoding: row[0], as: UTF8.self)),
         storageClass: CloudStorageClass(rawValue: String(decoding: row[1], as: UTF8.self)) ?? .brain,
-        deviceId: String(decoding: row[2], as: UTF8.self), domains: (try? JSONDecoder().decode([String].self, from: row[3])) ?? [])
+        deviceId: String(decoding: row[2], as: UTF8.self), domains: domains)
+    }
+  }
+  /// d24: how many packs wait per list of kinds (a few rows, however long the waiting list is).
+  func kindWaitingKinds() throws -> [(domains: [String], packs: Int)] {
+    try rows("SELECT domains,count(*) FROM kind_waiting_packs GROUP BY domains").map { row in
+      ((try? JSONDecoder().decode([String].self, from: row[0])) ?? [], integer(row[1]))
+    }
+  }
+  /// d24 U3: waiting rows of packs this Mac already applied (a release applied them and left the row behind) go.
+  /// Only the note "this pack waits" goes; the pack was taken. Returns how many.
+  func dropAppliedKindWaiting() throws -> Int {
+    try transaction { () throws -> Int in
+      let before = try kindWaitingCount()
+      try execute("DELETE FROM kind_waiting_packs WHERE EXISTS (SELECT 1 FROM applied a WHERE a.seq=kind_waiting_packs.seq)")
+      return before - (try kindWaitingCount())
     }
   }
   /// 14 Dec (SYNC-UPLOADER.md, B): whether pack `seq` waited for its kind (its row goes only after it was applied).
@@ -237,7 +256,7 @@ extension CloudSyncStore {
     try !rows("SELECT 1 FROM kind_waiting_packs WHERE seq=? LIMIT 1", [Data(seq.rawValue.utf8)]).isEmpty
   }
   /// Whether a pack waiting after position `seq` holds `domain` and passes `taken`; read 256 rows at a time, in feed order.
-  func kindWaitingHolds(_ domain: String, after seq: UInt64, taken: ([String]) -> Bool) throws -> Bool {
+  func kindWaitingHolds(_ domain: String, after seq: UInt64, skipping: Set<String> = [], taken: ([String]) -> Bool) throws -> Bool {
     var from = seq
     while true {
       let page = try rows("SELECT seq,domains FROM kind_waiting_packs WHERE CAST(seq AS INTEGER) > CAST(? AS INTEGER) ORDER BY CAST(seq AS INTEGER) LIMIT 256",
@@ -245,6 +264,7 @@ extension CloudSyncStore {
       let before = from
       for row in page {
         if let n = UInt64(String(decoding: row[0], as: UTF8.self)), n > from { from = n }
+        if skipping.contains(String(decoding: row[0], as: UTF8.self)) { continue }
         let domains = (try? JSONDecoder().decode([String].self, from: row[1])) ?? []
         if domains.contains(domain), taken(domains) { return true }
       }

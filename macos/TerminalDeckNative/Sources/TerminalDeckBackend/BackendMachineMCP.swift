@@ -130,7 +130,7 @@ public enum BackendMachineMCP {
                 // His machines that are on are reached by sign-in first (15 Nov), so they are listed beside paired ones.
                 _ = try? await call("machines:reach:open")
                 let fresh = (try? await call("machines:list")) ?? view
-                return .object([.init("thisComputer", fresh["here"]), .init("machines", .array(try await rows(fresh, caller: caller, access: access))), .init("cannotPairNow", fresh["blocked"])]) }
+                return .object([.init("thisComputer", fresh["here"]), .init("machines", .array(try await rows(eachOnce(fresh), caller: caller, access: access))), .init("cannotPairNow", fresh["blocked"])]) }
             if session.isEmpty {
                 var row = try await rows(view, caller: caller, access: access).first { $0["id"].string == machine } ?? .object([])
                 if link?["state"].string == "online" { for (channel, key) in [("machines:host:read", "host"), ("machines:logins:read", "logins"), ("machines:github:read", "github")] { let answer = try await call(channel, [.string(machine)]); row = row.setting(key, answer == .null ? .string("did not answer") : answer) } }
@@ -226,6 +226,24 @@ public enum BackendMachineMCP {
         return answer
     }
     private static func assertOK(_ value: NativeRPCValue) throws { guard value.bool == true || value["ok"].bool == true else { throw NativeRPCError(code: "machine-refused", message: value["message"].string ?? "That machine could not be asked to perform the action") } }
+    /// The list of all computers names each one once: a computer reached by sign-in that is also paired and online here
+    /// is left out when the paired row shows all of it (the same rights, folders, assistant and sessions). Both links stay: the
+    /// session pages trust the sign-in one only, and either id still works.
+    static func eachOnce(_ view: NativeRPCValue) -> NativeRPCValue {
+        let machines = view["machines"].elements ?? [], links = view["links"].elements ?? []
+        func link(_ machine: NativeRPCValue) -> NativeRPCValue? { links.first { $0["id"] == machine["id"] } }
+        func names(_ value: NativeRPCValue?, _ key: String) -> Set<String> { Set((value?[key].elements ?? []).compactMap { $0.string ?? $0["id"].string }) }
+        return view.setting("machines", .array(machines.filter { machine in
+            guard machine["reach"].bool == true, let host = machine["hostId"].string,
+                  let twin = machines.first(where: { $0["reach"].bool != true && $0["hostId"].string == host }),
+                  let paired = link(twin), paired["state"].string == "online" else { return true }
+            let reached = link(machine)
+            guard reached?["state"].string == "online" else { return false }
+            return !(names(reached, "capabilities").isSubset(of: names(paired, "capabilities")) && reached?["folders"] == paired["folders"]
+                && (reached?["hoot"]["granted"].bool != true || paired["hoot"]["granted"].bool == true)
+                && names(reached, "sessions").isSubset(of: names(paired, "sessions")))
+        }))
+    }
     private static func rows(_ view: NativeRPCValue, caller: BackendMCPCallContext, access: BackendMachineMCPAccess) async throws -> [NativeRPCValue] {
         var rows: [NativeRPCValue] = []
         for record in view["machines"].elements ?? [] {

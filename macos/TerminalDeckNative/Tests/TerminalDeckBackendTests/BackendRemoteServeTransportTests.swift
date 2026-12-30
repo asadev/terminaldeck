@@ -170,6 +170,45 @@ struct BackendRemoteServeTransportTests {
         await host.stop()
     }
 
+    @Test func aGuestSeesAndOpensOnlyThePortsOfItsFolders() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("guest-ports-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let trust = BackendRemoteTrustStore(directory: directory)
+        try await trust.open()
+        func pair(_ name: String) async throws -> String {
+            let offer = try await trust.createPairingOffer()
+            return try await trust.redeem(offer.token, name: name, address: "test", publicKey: nil).device.id
+        }
+        let mine = try await pair("My phone"), guest = try await pair("Visitor")
+        try await trust.approve(mine, kind: .mine); try await trust.approve(guest, kind: .guest)
+        try await trust.setPhoneAccess(mine, level: .work); try await trust.setPhoneAccess(guest, level: .work)
+        try await trust.remoteServeSetFolderGrants(guest, folders: [.string("/work/given")])
+        func port(_ number: Int, _ owners: Set<Int32>) -> BackendDevPort {
+            .init(port: number, process: "node", guessed: owners.isEmpty, ours: false, ipv4: true, ipv6: true, pid: owners.min(), parentPID: nil, owners: owners)
+        }
+        // 1 runs in the given folder, 2 in another project. 5000 is held by both, 6000 by nobody knows whom.
+        let found = [port(3000, [1]), port(4000, [2]), port(5000, [1, 2]), port(6000, [])]
+        let ports = BackendRemoteGuestTunnelPortAdapter(ownPorts: .init(), trust: trust, scan: { _ in found },
+            folderOf: { [1: "/work/given/site", 2: "/work/other"][$0] })
+        func who(_ id: String) -> BackendRemoteHostContext {
+            .init(connectionID: connectionID, deviceID: id, kind: .guest, address: "sealed", peerPublicKey: nil, claimedCapabilities: [],
+                  reach: .init(kind: .guest, unrestricted: false, folders: [], accounts: nil, drivesWindows: false))
+        }
+        #expect(try await ports.scan(context: who(mine)).map(\.port) == [3000, 4000, 5000, 6000])
+        #expect(try await ports.scan(context: who(guest)).map(\.port) == [3000])
+        #expect(try await ports.permits(port: 4000, context: who(mine)))
+        #expect(try await ports.permits(port: 3000, context: who(guest)))
+        for refused in [4000, 5000, 6000] { #expect(try await ports.permits(port: refused, context: who(guest)) == false) }
+        // Lowering a device, or taking its folder back, stops what it already has open: this is asked for every piece of data.
+        try await trust.setPhoneAccess(guest, level: .look)
+        #expect(try await ports.permits(port: 3000, context: who(guest)) == false)
+        #expect(try await ports.scan(context: who(guest)).map(\.port) == [3000])
+        try await trust.setPhoneAccess(guest, level: .work)
+        try await trust.remoteServeForgetFolderGrants(guest)
+        #expect(try await ports.permits(port: 3000, context: who(guest)) == false)
+        await trust.close()
+    }
+
     private func context() -> BackendRemoteHostContext {
         .init(connectionID: connectionID, deviceID: "device", kind: .mine, address: "sealed", peerPublicKey: nil, claimedCapabilities: [],
               reach: .init(kind: .mine, unrestricted: true, folders: ["/work"], accounts: nil, drivesWindows: true))

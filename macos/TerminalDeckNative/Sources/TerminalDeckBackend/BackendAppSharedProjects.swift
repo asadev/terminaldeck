@@ -79,15 +79,22 @@ public actor BackendAppSharedProjects {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let own = path(profile)
         var kept = 0; var aside: URL?, journal = Journal()
-        if before.link == "separate" {
-            let merged = try merge(from: own, to: root, journal: &journal); kept = merged.conflicts
-            if kept > 0 {
-                let destination = URL(fileURLWithPath: own.path + ".not-merged-" + String(Int64(now())))
-                try FileManager.default.moveItem(at: own, to: destination); aside = destination
-            } else { try FileManager.default.removeItem(at: own) }
+        do {
+            if before.link == "separate" {
+                let merged = try merge(from: own, to: root, journal: &journal); kept = merged.conflicts
+                if kept > 0 {
+                    let destination = URL(fileURLWithPath: own.path + ".not-merged-" + String(Int64(now())))
+                    try FileManager.default.moveItem(at: own, to: destination); aside = destination
+                } else { try FileManager.default.removeItem(at: own) }
+            }
+            try FileManager.default.createSymbolicLink(at: own, withDestinationURL: root)
+        } catch {
+            // Stopped half way: what was moved goes back, so the account still shows its past chats.
+            if let aside { try? FileManager.default.moveItem(at: aside, to: own) }
+            for relative in journal.moved { try? putBack(relative, into: own, copy: false) }
+            for relative in journal.dropped { try? putBack(relative, into: own, copy: true) }
+            throw error
         }
-        // If the source step fails, its bytes or set-aside folder remain intact.
-        try FileManager.default.createSymbolicLink(at: own, withDestinationURL: root)
         await changed()
         return (JoinChange(profile: profile, before: before.link, moved: journal.moved, dropped: journal.dropped, aside: aside?.path), kept)
     }
@@ -119,15 +126,15 @@ public actor BackendAppSharedProjects {
         guard Darwin.unlink(own.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         if let aside = change.aside { try files.moveItem(at: URL(fileURLWithPath: aside), to: own) }
         else if change.before == "separate" { try files.createDirectory(at: own, withIntermediateDirectories: true) }
-        func back(_ relative: String, copy: Bool) throws {
-            let from = root.appendingPathComponent(relative), to = own.appendingPathComponent(relative)
-            guard files.fileExists(atPath: from.path), !files.fileExists(atPath: to.path) else { return }
-            try files.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if copy { try files.copyItem(at: from, to: to) } else { try files.moveItem(at: from, to: to) }
-        }
-        for relative in change.moved { try back(relative, copy: false) }
-        for relative in change.dropped { try back(relative, copy: true) }
+        for relative in change.moved { try putBack(relative, into: own, copy: false) }
+        for relative in change.dropped { try putBack(relative, into: own, copy: true) }
         await changed()
+    }
+    private func putBack(_ relative: String, into own: URL, copy: Bool) throws {
+        let files = FileManager.default, from = root.appendingPathComponent(relative), to = own.appendingPathComponent(relative)
+        guard files.fileExists(atPath: from.path), !files.fileExists(atPath: to.path) else { return }
+        try files.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if copy { try files.copyItem(at: from, to: to) } else { try files.moveItem(at: from, to: to) }
     }
     public func adopt(_ profiles: [BackendAccountProfile]) async -> NativeRPCValue {
         var joined: [NativeRPCValue] = [], already: [NativeRPCValue] = [], left: [NativeRPCValue] = [], failed: [NativeRPCValue] = []
@@ -189,7 +196,7 @@ public actor BackendAppSharedProjects {
     }
     public static func describeDelete(_ state: State) -> String {
         if state.link == "shared" { return "No conversations are lost: this account's history is shared, so its projects folder is a link into \(state.root) and only the link is removed. Its own settings and permission grants go." }
-        if state.link == "separate" && state.ownProjects > 0 { return "\(state.ownProjects) folder\(state.ownProjects == 1 ? "" : "s") of conversation history belonging to this account will be deleted along with its settings. They are not shared with any other account, so nothing else can read them afterwards." }
+        if state.link == "separate" && state.ownProjects > 0 { return "\(state.ownProjects) folder\(state.ownProjects == 1 ? "" : "s") of conversation history belonging to this account will be deleted along with its settings. They are not shared with any other account. The app keeps a copy of the folder, without the login, in its account-backups folder." }
         return "This account has no conversation history on disk. Its settings and permission grants go."
     }
     public static func register(registry: NativeChannelRegistry, ownerID: String, service: BackendAppSharedProjects, profiles: BackendHOSTAppSharedProjectsProfiles) async throws -> [String] {

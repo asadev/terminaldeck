@@ -241,7 +241,8 @@ struct MacToMacHostTests {
 
     @Test func aRefusedClickDoesNotEndTheMachineLink() async throws {
         // Reviewer, 31 Oct: Mac B's refusal of one click (it carries the click's rid) must not drop Mac A's link, or the
-        // viewer asks again on every reconnect, forever. A refusal without a rid (a revoked device) still ends it.
+        // viewer asks again on every reconnect, forever. After the welcome the same holds without a rid (window.holds
+        // below Full control); a revoked device's connection is closed by the host itself (BackendRemoteHost.disconnect).
         let guest = BackendRemoteGuest(id: "mac-b", secrets: .init(hostID: "host", hostPublicKey: Data(repeating: 1, count: 32), relayURL: "wss://relay.example",
             credential: "x.y", guestIdentity: .generate()), localName: "Office MacBook", onState: { _ in }, onOutput: { _, _, _ in }, onWelcome: { _ in })
         try await guest.feedForTest(#"{"t":"welcome","protocol":1,"deviceId":"d","deviceName":"Office MacBook","token":null,"sessions":[],"capabilities":["sims"]}"#)
@@ -250,9 +251,16 @@ struct MacToMacHostTests {
             try await guest.feedForTest(#"{"t":"error","code":"\#(code)","message":"\#(BackendPhoneDevices.macControlRefused)","rid":"m2m-in-7"}"#)
             #expect(await guest.state().phase == .online, "a refused request (\(code)) leaves the link up")
         }
-        try await guest.feedForTest(#"{"t":"error","code":"unauthorized","message":"This device is no longer approved."}"#)
+        try await guest.feedForTest(#"{"t":"error","code":"unauthorized","message":"This device's current host access does not permit that action."}"#)
+        #expect(await guest.state().phase == .online, "a refused report without a rid (window.holds) leaves the link up")
+        try await guest.feedForTest(#"{"t":"error","code":"unauthenticated","message":"Say hello before opening a session."}"#)
         #expect(await guest.state().phase != .online, "a refusal of the link itself ends it")
         await guest.disconnect()
+        // Before the welcome, "unauthorized" answers the hello: the link ends and says so.
+        let refused = BackendRemoteServeMachinesTestsFixture.guest()
+        try await refused.feedForTest(#"{"t":"error","code":"unauthorized","message":"This device is not approved."}"#)
+        #expect(await refused.state().phase == .awaitingApproval)
+        await refused.disconnect()
     }
 
     @Test func macMouseAndKeyCodesAreCheckedShapes() {

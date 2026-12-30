@@ -96,6 +96,7 @@ private func sources() -> URL {
         ("NativeBrowserTab.swift", "let response = await panel.beginSheetModal(for: window)", "the Mac's file chooser, only when he uses the page and no tool drives it"),
         ("NativeBrowserTab.swift", "alert.window.initialFirstResponder = user.stringValue.isEmpty ? user : password", "a site's sign-in, only while he uses the page"),
         ("NativeBrowserTabs.swift", "if show && url == nil && configuration == nil { tab.focusAddress() }", "his ⌘T: an empty tab shown to him; tools create with an address and show false"),
+        ("NativeBrowserPageRequests.swift", "window.makeFirstResponder(view)", "his own Review of a passkey question: only in the key window of the app in front (canReview)"),
         ("NativeBrowserPanels.swift", "alert.window.initialFirstResponder = field", "his own New profile press"),
         ("NativeBrowserPanels.swift", "alert.beginSheetModal(for: window, completionHandler: finish)", "his own New profile press"),
         ("NativeBrowserPanels.swift", "finish(alert.runModal())", "his own New profile press, no window to sheet over"),
@@ -122,9 +123,12 @@ private func sources() -> URL {
     #expect(stale.isEmpty, Comment(rawValue: "Named calls no longer in the source (remove them here):\n" + stale.joined(separator: "\n")))
     // The routes that keep those sheets and the chooser away from a tool's page.
     let tab = try String(contentsOf: root.appendingPathComponent("NativeBrowserTab.swift"), encoding: .utf8)
-    #expect(tab.contains("BrowserPagePersonRule.fileChooserOpens(") && tab.contains("BrowserPagePersonRule.dialogRoute("))
+    // Since 18 Nov every such question waits on its own tab (NativeBrowserPageRequests) until he is using that page.
+    let requests = try String(contentsOf: root.appendingPathComponent("NativeBrowserPageRequests.swift"), encoding: .utf8)
+    #expect(tab.contains("pageRequests.wait(kind: \"file-chooser\"") && tab.contains("pageRequests.wait(kind: kind"))
+    #expect(requests.contains("NativeBrowserPageDelegate.personUsing(view) { review() }") && requests.contains("guard canReview else { return }"))
     let tabs = try String(contentsOf: root.appendingPathComponent("NativeBrowserTabs.swift"), encoding: .utf8)
-    #expect(tabs.contains("BrowserPagePersonRule.newTabShows("))
+    #expect(tab.contains("BrowserPagePersonRule.newTabShows(") && tabs.contains("NativeBrowserPageDelegate.personUsing) == true && !byTool"))
 }
 
 /// MAC-NEXT-15b: no tool path reads or writes his clipboard. The few pasteboard calls on tool-path files are named one
@@ -135,6 +139,7 @@ private func sources() -> URL {
         ("NativeFIXESDeviceContextMenu.swift", "let clipboard = NSPasteboard.general", "his own right-click Copy ID on a device row"),
         ("NativeSafariPasswords.swift", "NSPasteboard.general.clearContents()", "his own Copy in Passwords settings (native UI only; the passwords tool has no copy)"),
         ("NativeSafariPasswords.swift", "guard NSPasteboard.general.setString(text, forType: .string) else {", "the same Copy"),
+        ("BackendAppDeviceSettings.swift", "[\"simctl\", \"pbcopy\", udid]", "devices_set clipboard: the simulator's own pasteboard, refused while Apple's Simulator app copies it to his Mac (checked below)"),
         ("BackendAppDeviceOwnIOS.swift", "[\"simctl\", \"pbcopy\", udid]", "the simulator's own pasteboard; refused unless the typing is marked as his (BackendSimulatorPasteboard.typingForPerson) when Apple's Simulator app would copy it to his Mac"),
     ]
     var scanned = 0, unnamed: [String] = [], used = Set<Int>()
@@ -161,6 +166,10 @@ private func sources() -> URL {
     // MAC-NEXT-15c: refused by default; only his own marked typing (the panel from the app window, his phone) may use it.
     #expect(ios.contains("!BackendSimulatorPasteboard.typingForPerson, await Self.pasteboardReachesTheMac()"),
             "any typing not marked as his checks Simulator's sync before the pasteboard path")
+    let settings = try String(contentsOf: root.appendingPathComponent("TerminalDeckBackend/BackendAppDeviceSettings.swift"), encoding: .utf8)
+    let checked = try #require(settings.range(of: "if await BackendAppDeviceOwnIOS.pasteboardReachesTheMac() {"))
+    let copied = try #require(settings.range(of: "[\"simctl\", \"pbcopy\", udid]"))
+    #expect(checked.upperBound < copied.lowerBound, "devices_set asks before it copies, and has no exception")
     let channels = try String(contentsOf: root.appendingPathComponent("TerminalDeckBackend/BackendAppDeviceChannels.swift"), encoding: .utf8)
     #expect(channels.contains("$typingForPerson.withValue(Self.fromHisPanel(context))"), "the panel's typing is his only from the app's own window")
     let toolService = try String(contentsOf: root.appendingPathComponent("TerminalDeckBackend/BackendAppDeviceManager.swift"), encoding: .utf8)
@@ -273,7 +282,7 @@ private func sources() -> URL {
 @Test func theRowOpensTheSessionAndTheHandOpensThePage() throws {
     let root = sources()
     let sidebar = try String(contentsOf: root.appendingPathComponent("TerminalDeckNative/SidebarView.swift"), encoding: .utf8)
-    #expect(sidebar.contains("open: { choose(session.id) },"))
+    #expect(sidebar.contains("open: press ?? { choose(session.id) },"))
     #expect(!sidebar.contains("NativeWaitingPages.page(forSession: session.id) { NativeWaitingPages.open"), "the row no longer opens the page")
     #expect(sidebar.contains("Button { choose(item.id) } label:"), "Hoot's line opens Hoot; its hand opens the page")
     #expect(sidebar.contains("onScrollVisibilityChange") && sidebar.contains("SIDEBARWaitingLine(page: page)"))

@@ -54,6 +54,11 @@ final class BackendProjectSecretFilesDeleteState {
         var wireHeads: [String: String]? = [:]
         var safety: [String: Safety]? = [:]
         var newest: [String: CloudSecretRecord] = [:]
+        /// Per item, the digest of the value this Mac last took from Cloud or that Cloud confirmed from it. `newest` is
+        /// what the last look here found and moves with every local change, so it cannot say who changed (24 Dec review).
+        var exchanged: [String: String]? = [:]
+        /// When that value was changed: queued here, or on the Mac it came from (none when that is not known).
+        var exchangedAt: [String: Int64]? = [:]
         var removals: [String: CloudSecretRemoval] = [:]
         var republications: [String: String]? = [:]
         var localRemovals: [String: CloudDeleteScope]? = [:]
@@ -85,7 +90,7 @@ final class BackendProjectSecretFilesDeleteState {
         /// Entries skipped while reading (not stored).
         var skipped = 0
         enum CodingKeys: String, CodingKey {
-            case history, wireHeads, safety, newest, removals, republications, localRemovals, sendable, bin, deliberate, unplaced, byHand, arrivalOriginals, arrivalHeads, arrivalPublications, arrivalLegacyOperations, arrivalLegacyReceipts, arrivalTransactions, arrivalReceipts, arrivalReceived, arrivalVerifiedRemovals, arrivalVerifiedEntries, arrivalAcceptedPending, arrivalUntil, arrivalCatalogEntries, localMarks, arrivalMigratedEpochs, arrivalMigrationPending
+            case history, wireHeads, safety, newest, exchanged, exchangedAt, removals, republications, localRemovals, sendable, bin, deliberate, unplaced, byHand, arrivalOriginals, arrivalHeads, arrivalPublications, arrivalLegacyOperations, arrivalLegacyReceipts, arrivalTransactions, arrivalReceipts, arrivalReceived, arrivalVerifiedRemovals, arrivalVerifiedEntries, arrivalAcceptedPending, arrivalUntil, arrivalCatalogEntries, localMarks, arrivalMigratedEpochs, arrivalMigrationPending
         }
         init() {}
         init(from decoder: Decoder) throws {
@@ -107,6 +112,9 @@ final class BackendProjectSecretFilesDeleteState {
             wireHeads = map(.wireHeads, String.self)
             safety = map(.safety, Safety.self)
             newest = map(.newest, CloudSecretRecord.self)
+            exchangedAt = map(.exchangedAt, Int64.self)
+            // A holding of before 24 Dec: its last look stands in once, as it did until then.
+            exchanged = c.contains(.exchanged) ? map(.exchanged, String.self) : newest.compactMapValues { try? BackendProjectSecretFilesDeleteState.valueDigest($0) }
             removals = map(.removals, CloudSecretRemoval.self)
             republications = map(.republications, String.self)
             localRemovals = map(.localRemovals, CloudDeleteScope.self)
@@ -147,7 +155,11 @@ final class BackendProjectSecretFilesDeleteState {
     private(set) var notice: String?
     /// Tests only: makes the next sealed saves fail (decision 2's failing case).
     var failSaves = false
-    init(root: URL, source: String) { self.root = root; self.source = source }
+    /// The two records hold the same secret for the same thing; only what rides beside it (a name) differs.
+    private let sameSecret: ((CloudSecretRecord, CloudSecretRecord) -> Bool)?
+    init(root: URL, source: String, sameSecret: ((CloudSecretRecord, CloudSecretRecord) -> Bool)? = nil) {
+        self.root = root; self.source = source; self.sameSecret = sameSecret
+    }
 
     func use(_ keys: CloudSecretsStoreKeys?) {
         guard let keys else {
@@ -260,6 +272,8 @@ final class BackendProjectSecretFilesDeleteState {
         merged.wireHeads = union(merged.wireHeads, before.wireHeads)
         merged.safety = union(merged.safety, before.safety)
         merged.newest = union(merged.newest, before.newest)
+        merged.exchanged = union(merged.exchanged, before.exchanged)
+        merged.exchangedAt = union(merged.exchangedAt, before.exchangedAt)
         merged.removals = union(merged.removals, before.removals)
         merged.republications = union(merged.republications, before.republications)
         merged.localRemovals = union(merged.localRemovals, before.localRemovals)
@@ -454,8 +468,33 @@ final class BackendProjectSecretFilesDeleteState {
         guard let db else { throw CloudFailure.unavailable }
         return try CloudDeleteState(files: db)
     }
+    /// 22 Dec (0.23.7.8 write storm): inside `batched` a save only marks the holding changed; the outermost scope writes it
+    /// ONCE. A capture of 33,420 parts had re-sealed and rewritten the whole (200 MB) holding per part.
+    private var batchDepth = 0
+    /// Changed in memory and not yet written (deferred inside a batch, or its write failed). The next save writes it.
+    private var unsaved = false
     func save() throws {
+        if batchDepth > 0 { try ready(); unsaved = true; return }
+        try saveNow()
+    }
+    /// Runs `body` with every save in it deferred to one sealed save at the end. Also saves on the error path when
+    /// anything changed, so nothing remembered is lost; the body's own error is the one thrown.
+    func batched<T>(_ body: () throws -> T) throws -> T {
+        batchDepth += 1
+        let result: T
+        do { result = try body() } catch {
+            batchDepth -= 1
+            if batchDepth == 0, unsaved { try? saveNow() }
+            throw error
+        }
+        batchDepth -= 1
+        if batchDepth == 0, unsaved { try saveNow() }
+        return result
+    }
+    /// Writes now, even inside a batch (a step whose next step must find it on disk first).
+    func saveNow() throws {
         try ready()
+        unsaved = true
         guard !failSaves else { throw CloudFailure.unavailable }
         guard let keys, let file, let combined = try AES.GCM.seal(JSONEncoder().encode(held), using: keys.local).combined else { throw CloudFailure.secretsLocked }
         try BackendArrivalW3Keys.withCurrentOwnerMutation {
@@ -464,10 +503,25 @@ final class BackendProjectSecretFilesDeleteState {
             let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw CloudFailure.unavailable }
             defer { close(fd) }
-            guard fsync(fd) == 0, try Data(contentsOf: file) == combined else { throw CloudFailure.checksumMismatch }
+            guard fsync(fd) == 0, Self.readBackMatches(fd, SHA256.hash(data: combined), count: combined.count) else { throw CloudFailure.checksumMismatch }
             try BackendCloudBrainMemoryHash.synchronizeDirectory(root)
         }
+        unsaved = false
         saves += 1
+    }
+    /// Read-back check by hash, in pieces: no second full copy of the holding in memory.
+    private static func readBackMatches(_ fd: Int32, _ expected: SHA256.Digest, count: Int) -> Bool {
+        guard lseek(fd, 0, SEEK_SET) == 0 else { return false }
+        var hasher = SHA256(), total = 0
+        var buffer = [UInt8](repeating: 0, count: 4 * 1024 * 1024)
+        while true {
+            let read = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if read < 0 { if errno == EINTR { continue }; return false }
+            if read == 0 { break }
+            total += read
+            buffer.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[0..<read])) }
+        }
+        return total == count && hasher.finalize() == expected
     }
     /// Sealed saves made (tests count them).
     private(set) var saves = 0
@@ -776,6 +830,10 @@ final class BackendProjectSecretFilesDeleteState {
             // Changed content is an ordinary edit again: it goes out in the old form (decision 6).
             let before = old.payload.raw["mark"].string, after = record.payload.raw["mark"].string
             if before == nil || before != after { held.deliberate?.remove(id) }
+            // The agreed secret under another name here is still the agreed one.
+            if sameSecret?(old, record) == true, let agreed = held.exchanged?[id], try Self.valueDigest(old) == agreed {
+                held.exchanged?[id] = try Self.valueDigest(record)
+            }
         }
         held.newest[id] = record
         held.wireHeads?[id] = nil
@@ -798,6 +856,39 @@ final class BackendProjectSecretFilesDeleteState {
         try save()
     }
     func newest(_ id: String) -> CloudSecretRecord? { held.newest[id] }
+    /// Not keyed (it must outlive a change of the saved-passwords key); it lies only inside the sealed holding.
+    static func valueDigest(_ record: CloudSecretRecord) throws -> String { CloudSecretsCrypto.hash(try CloudSecretsCanonical.encode(record)) }
+    /// This value is now the same here and in Cloud: taken from there, or read back by it after an upload.
+    func exchanged(_ record: CloudSecretRecord, at: Int64? = nil) throws {
+        try ready()
+        let digest = try Self.valueDigest(record), known = held.exchangedAt?[record.recordId]
+        let same = held.exchanged?[record.recordId] == digest
+        let at = same ? [known, at].compactMap { $0 }.max() : at
+        guard !same || known != at else { return }
+        held.exchanged = (held.exchanged ?? [:]).merging([record.recordId: digest]) { _, new in new }
+        var times = held.exchangedAt ?? [:]
+        times[record.recordId] = at
+        held.exchangedAt = times
+        try save()
+    }
+    /// The value of the last look, only while it still is the one last exchanged with Cloud; nil: changed here since,
+    /// never exchanged, or the arriving record is a change from before the one this Mac sent.
+    func unchangedSinceExchange(_ id: String) -> CloudSecretRecord? {
+        guard let record = held.newest[id], let agreed = held.exchanged?[id], (try? Self.valueDigest(record)) == agreed else { return nil }
+        if let theirs = CloudSecretsArriving.changedAt {
+            // An old value sent again, its time not known: it never replaces a different one.
+            if theirs == CloudSecretsArriving.beforeTimes { return nil }
+            if let mine = held.exchangedAt?[id], theirs < mine { return nil }
+        }
+        return record
+    }
+    func agreedAt(_ record: CloudSecretRecord) -> Int64? {
+        guard let agreed = held.exchanged?[record.recordId], (try? Self.valueDigest(record)) == agreed else { return nil }
+        return held.exchangedAt?[record.recordId] ?? CloudSecretsArriving.beforeTimes
+    }
+    func notYetExchanged() -> [CloudSecretRecord] {
+        held.newest.values.filter { record in (try? Self.valueDigest(record)) != held.exchanged?[record.recordId] }
+    }
     func knownIds() -> [String] { Array(held.newest.keys).sorted() }
     func hasVersion(_ record: CloudSecretRecord) throws -> Bool {
         if held.newest[record.recordId] == record { return true }
@@ -998,7 +1089,8 @@ final class BackendProjectSecretFilesDeleteState {
         held.localRemovals?[id] = nil
         held.unplaced?.remove(id)
         let hand = held.byHand?.remove(id) != nil
-        try save()
+        // On disk before its intent and mark change, also inside a batch.
+        try saveNow()
         try? mutateState { try $0.clearIntent(at: id) }
         if hand && keepHandMark {
             let at = (try mark(id))?.at ?? 0
@@ -1140,7 +1232,20 @@ private final class BackendProjectSecretFilesSavedSignals: @unchecked Sendable {
     private func remove(_ id: UUID) { _ = lock.withLock { listeners.removeValue(forKey: id) } }
 }
 
-public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore, CloudSecretsOriginalStore, CloudSecretsDeletingStore, CloudDeleteOwning {
+/// What a saved secret belongs to (a server's address and user, a connection) and the secret itself, both only as hashes.
+public struct BackendCloudReplaceableSecret: Equatable, Sendable {
+    let place: String
+    let secret: String
+    init(place: [String], secret: [String]) throws {
+        self.place = CloudSecretsCrypto.hash(try JSONEncoder().encode(place))
+        self.secret = CloudSecretsCrypto.hash(try JSONEncoder().encode(secret))
+    }
+}
+public actor BackendProjectSecretFilesSavedDeleteOwner: CloudImportRetryReadiness, CloudSecretsLogicalStore, CloudSecretsExchangedStore, CloudSecretsOriginalStore, CloudSecretsDeletingStore, CloudDeleteOwning, CloudSecretsQueueLeaveOut, CloudSecretsChangeMarking, CloudSecretsRepeatedRecords {
+    /// fix12 leave-out: the key-files owner's checkout-only records (nil for every other kind).
+    public func checkoutOnlyRecords() async throws -> Set<String>? { try await (store as? BackendCloudLooseKeyFiles)?.checkoutOnlyRecords() }
+    /// fix12c: the production start path (`CloudSecretsService.captureChanged`) asks this.
+    public func queueLeaveOut() async throws -> Set<String>? { try await checkoutOnlyRecords() }
     public nonisolated let sourceId: String
     public nonisolated let inventoryRow: String
     public nonisolated let domain: CloudSecretsDomain
@@ -1161,12 +1266,21 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
     /// done by an AI session = everywhere; by his own hand = "Not on this Mac" here, never brought back by sync.
     /// nil = the kind cannot be removed outside the app (nothing is inferred from an absent record).
     private let vanished: BackendCloudKeysVanished?
+    /// Kinds whose own store never overwrites (servers, task tokens, the voice key): what a record's secret belongs to and
+    /// the secret itself, so a newer one from another Mac can take the place of the agreed one here. nil = never replaced.
+    private let replaceable: (@Sendable (CloudSecretRecord) -> BackendCloudReplaceableSecret?)?
     private let hasAuxiliaryMaterial: Bool
     private let auxiliaryParent: @Sendable (CloudSecretRecord) -> String?
     private let retainAuxiliary: (@Sendable (CloudSecretRecord) async throws -> CloudApplyStatus)?
     private let locallyMissing: (@Sendable (CloudSecretRecord) async throws -> Bool)?
     /// When this owner last saw each item in a capture (memory only); the witness looks from then to now.
     private var seenAt: [String: Int64] = [:]
+    /// s67: what the last whole capture of a store of files handed over, lent to its next one (`CloudSecretsRepeatingStore`).
+    /// The very records the keeper holds, so they are in memory once. Empty for every other kind of store, and when locked.
+    private var handed: [String: CloudSecretRecord] = [:]
+    public nonisolated let repeatsRecords: Bool
+    /// s67: sealed saves in which a capture wrote down what it had just read itself: no reason to read it all again.
+    private var ownSaves = 0
     let keeper: BackendProjectSecretFilesDeleteState
     private var active = false
     private var activation: String?
@@ -1190,15 +1304,25 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
                 hasAuxiliaryMaterial: Bool = false,
                 auxiliaryParent: @escaping @Sendable (CloudSecretRecord) -> String? = { _ in nil },
                 retainAuxiliary: (@Sendable (CloudSecretRecord) async throws -> CloudApplyStatus)? = nil,
-                locallyMissing: (@Sendable (CloudSecretRecord) async throws -> Bool)? = nil) {
+                locallyMissing: (@Sendable (CloudSecretRecord) async throws -> Bool)? = nil,
+                replaceable: (@Sendable (CloudSecretRecord) -> BackendCloudReplaceableSecret?)? = nil) {
+        self.replaceable = replaceable
         self.hasAuxiliaryMaterial = hasAuxiliaryMaterial
         self.auxiliaryParent = auxiliaryParent; self.retainAuxiliary = retainAuxiliary; self.locallyMissing = locallyMissing
         self.store = store; self.remove = remove; self.name = name; self.gate = gate; self.now = now; self.macName = macName
+        repeatsRecords = store is any CloudSecretsRepeatingStore
         self.serviceClock = serviceClock; self.sameValue = sameValue; self.vanished = vanished
         self.restore = restore ?? { try await store.merge($0) }
         mcpStore = store as? BackendCloudSecretsMCPStore
         sourceId = store.sourceId; inventoryRow = store.inventoryRow; domain = store.domain
-        keeper = .init(root: stateRoot.appendingPathComponent("sealed-bin", isDirectory: true), source: store.sourceId)
+        var sameSecret: ((CloudSecretRecord, CloudSecretRecord) -> Bool)?
+        if let replaceable {
+            sameSecret = { one, other in
+                guard let mine = replaceable(one), let theirs = replaceable(other) else { return false }
+                return mine == theirs
+            }
+        }
+        keeper = .init(root: stateRoot.appendingPathComponent("sealed-bin", isDirectory: true), source: store.sourceId, sameSecret: sameSecret)
     }
     public func use(keys: CloudSecretsStoreKeys?) async {
         if keys != nil {
@@ -1208,6 +1332,7 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
         }
         let token = keys.map { key in key.shared(Data("arrival-activation".utf8)) + key.local.withUnsafeBytes { CloudSecretsCrypto.hash(Data($0)) } }
         if active, token == activation { return }
+        handed = [:]
         if keys == nil {
             activation = nil; active = false; keeper.use(nil)
         } else {
@@ -1267,10 +1392,14 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
     // Store/CLI refusals can contain echoed input. Only fixed errors cross this owner's page/tool boundary.
     private func rawCapture() async throws -> [CloudSecretRecord] {
         do {
-            let records = try await store.capture()
+            let records: [CloudSecretRecord]
+            if let repeating = store as? any CloudSecretsRepeatingStore { records = try await repeating.capture(kept: handed) }
+            else { records = try await store.capture() }
             lastCaptureCause = nil
             return records
-        } catch {
+        } catch let error as CancellationError { throw error }
+        catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
+        catch {
             // 0.23.6 (silent-failure hunt): the refusal that kept API keys out of Cloud for 8 days was said only as "not
             // available just now". Its kind is written once per change (fixed words: a failure case or an error type and
             // code, never its text); the page still gets the fixed error.
@@ -1294,23 +1423,48 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
     }
     private func rawMerge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {
         do { return try await withArrivalScope { try await self.store.merge(record) } }
+        catch let error as CancellationError { throw error }
+        catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
         catch let waiting as any CloudSecretsSourceWaiting { throw waiting }
-        catch { throw CloudFailure.unavailable }
+        catch { throw applyFailure(error, record: record, stage: "apply") }
     }
     /// Decision 9: "locked right now" stays locked (the arrival is retried when it opens); anything else is a refusal.
     private func rawValidate(_ record: CloudSecretRecord) async throws {
         do { try await store.validate(record) }
+        catch let error as CancellationError { throw error }
         catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
-        catch { throw CloudFailure.invalidRequest }
+        catch { throw applyFailure(error, record: record, stage: "check") }
     }
     private func rawVerify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {
-        do { return try await store.verify(record, outcome: outcome) } catch { throw CloudFailure.unavailable }
+        do {
+            let verified = try await store.verify(record, outcome: outcome)
+            if !verified { throw CloudFailure.checksumMismatch }
+            return verified
+        }
+        catch let error as CancellationError { throw error }
+        catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
+        catch let waiting as any CloudSecretsSourceWaiting { throw waiting }
+        catch { throw applyFailure(error, record: record, stage: "verify") }
+    }
+    public func importRetryReadiness() async throws -> String? {
+        guard let owner = store as? any CloudImportRetryReadiness else { return nil }
+        return try await owner.importRetryReadiness()
+    }
+    private func applyFailure(_ error: any Error, record: CloudSecretRecord, stage: String) -> any Error {
+        let reason = BackendCloudSecretApplyFailure.reason(error, record: record, stage: stage)
+        CloudSyncDiagnostics.shared.info(reason)
+        return CloudRecordRefusal(reason: reason)
     }
     private func rawRestore(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {
         do { return try await withArrivalScope { try await self.restore(record) } } catch { throw CloudFailure.unavailable }
     }
     private func rawRemove(_ record: CloudSecretRecord) async throws -> Bool {
-        do { return try await withArrivalScope { try await self.remove(record) } } catch { throw CloudFailure.unavailable }
+        do { return try await withArrivalScope { try await self.remove(record) } }
+        catch let error as CancellationError { throw error }
+        catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
+        catch let waiting as any CloudSecretsSourceWaiting { throw waiting }
+        catch let waiting as BackendCloudSecretsWaiting { throw waiting }
+        catch { throw CloudFailure.unavailable }
     }
     /// One action at a time; a second one waits its turn (it never fails as "busy", so nothing is dropped or stalls).
     private func lock() async {
@@ -1405,40 +1559,61 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
     public func itemCount(_ records: [CloudSecretRecord]) async -> Int {
         await store.itemCount(hasAuxiliaryMaterial ? records.filter { auxiliaryParent($0) == nil } : records)
     }
-    public func capture() async throws -> [CloudSecretRecord] {
+    public func capture() async throws -> [CloudSecretRecord] { try await capture(only: nil) }
+    public func capture(recordIds: Set<String>) async throws -> [CloudSecretRecord] { try await capture(only: recordIds) }
+    private func capture(only recordIds: Set<String>?) async throws -> [CloudSecretRecord] {
         try await enter(); defer { unlock() }
         let all: [CloudSecretRecord]
         let fileFound: Bool?
         if let mcpStore {
             do { let read = try await mcpStore.captureRead(); all = read.records; fileFound = read.fileFound }
+            catch let error as CancellationError { throw error }
+            catch CloudFailure.secretsLocked { throw CloudFailure.secretsLocked }
             catch { throw CloudFailure.unavailable }
-        } else { all = try await rawCapture(); fileFound = nil }
+        } else if let recordIds { all = try await store.capture(recordIds: recordIds); fileFound = nil }
+        else { all = try await rawCapture(); fileFound = nil }
         guard active else { throw CloudFailure.secretsLocked }
         try keeper.expire(now: await serviceClock())
-        if locallyMissing != nil { try await markMissingFiles() }
-        var rows: [CloudSecretRecord] = []
-        for record in all {
-            if let parent = auxiliaryParent(record) {
-                if try keeper.mark(parent) == nil {
-                    try keeper.remember(record)
-                    rows.append(record)
+        // s67: a file this capture just found is not missing; only the others are asked for one by one.
+        if recordIds == nil, locallyMissing != nil { try await markMissingFiles(except: Set(all.map(\.recordId))) }
+        guard active else { throw CloudFailure.secretsLocked }
+        var rows: [CloudSecretRecord] = [], lent: [String: CloudSecretRecord] = [:]
+        let lends = recordIds == nil && repeatsRecords
+        if lends { lent.reserveCapacity(all.count) }
+        let saves = keeper.saves
+        // 22 Dec: one sealed save for the whole pass (written before the rows go back to the engine), never one per record.
+        try keeper.batched {
+            for record in all {
+                if lends { lent[record.recordId] = record }
+                if let parent = auxiliaryParent(record) {
+                    if try keeper.mark(parent) == nil {
+                        try keeper.remember(record)
+                        // The keeper's own copy of the same value goes on, so it is in memory once.
+                        let own = lends ? keeper.newest(record.recordId) ?? record : record
+                        rows.append(own)
+                        if lends { lent[record.recordId] = own }
+                    }
+                    continue
                 }
-                continue
+                if let mark = try keeper.mark(record.recordId) {
+                    if mark.mark == .onlyOnThisMac { continue }
+                    // A value this owner already knows is ALWAYS kept away (lead, 15 Nov): a deleted password can come back
+                    // without anyone saving it (a restore of the data folder, converting sign-ins from the earlier app, the
+                    // store adopting a restored copy) and must never undo his Everywhere delete. A password comes back only by
+                    // Put back from the Bin (it travels) or by saving a NEW value. Decision 10 holds for project files only.
+                    if try keeper.hasVersion(record) { continue }
+                    // A value made anew by its owner wins.
+                    try keeper.restored(record.recordId, keepHandMark: false)
+                }
+                try keeper.remember(record)
+                let own = lends ? keeper.newest(record.recordId) ?? record : record
+                rows.append(own)
+                if lends { lent[record.recordId] = own }
             }
-            if let mark = try keeper.mark(record.recordId) {
-                if mark.mark == .onlyOnThisMac { continue }
-                // A value this owner already knows is ALWAYS kept away (lead, 15 Nov): a deleted password can come back
-                // without anyone saving it (a restore of the data folder, converting sign-ins from the earlier app, the
-                // store adopting a restored copy) and must never undo his Everywhere delete. A password comes back only by
-                // Put back from the Bin (it travels) or by saving a NEW value. Decision 10 holds for project files only.
-                if try keeper.hasVersion(record) { continue }
-                // A value made anew by its owner wins.
-                try keeper.restored(record.recordId, keepHandMark: false)
-            }
-            try keeper.remember(record); rows.append(record)
         }
-        try await settleVanished(present: all, fileFound: fileFound)
-        return rows
+        if lends { handed = lent; ownSaves += keeper.saves - saves }
+        if recordIds == nil { try await settleVanished(present: all, fileFound: fileFound) }
+        return recordIds.map { ids in rows.filter { ids.contains($0.recordId) } } ?? rows
     }
     /// Review fix 1: known items missing from this capture, never marked yet and not in the middle of an app delete.
     /// `fileFound`: whether the source file was there (nil = this kind cannot say; an empty read then judges nothing).
@@ -1461,10 +1636,10 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
     }
     /// File owners can prove an individual original vanished, including many files at once.
     /// Unknown inventories still use the conservative logical-store rule above.
-    private func markMissingFiles() async throws {
+    private func markMissingFiles(only ids: Set<String>? = nil, except found: Set<String> = []) async throws {
         guard let locallyMissing else { return }
         var gone: [(id: String, record: CloudSecretRecord)] = []
-        for id in keeper.knownIds() {
+        for id in ids.map({ $0.sorted() }) ?? keeper.knownIds() where !found.contains(id) {
             guard try keeper.mark(id) == nil, !keeper.isDeleted(id), try keeper.intent(id) == nil,
                 let record = keeper.newest(id), auxiliaryParent(record) == nil else { continue }
             if try await locallyMissing(record) { gone.append((id, record)) }
@@ -1496,10 +1671,33 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
         }
         try keeper.mark(byHand, .notOnThisMac, at: at)
     }
+    /// n4: the wrapped store's own mark, and every change of this owner's sealed holding (marks, Bin, versions) and gate.
+    /// nil while an action is under way, or for a store that cannot say.
+    public func changeMark() async throws -> String? {
+        guard active, !busy, let marking = store as? any CloudSecretsChangeMarking, let below = try await marking.changeMark() else { return nil }
+        let open = await gate()
+        guard active, !busy else { return nil }
+        return below + "\n" + String(keeper.saves - ownSaves) + (open ? " open" : " closed")
+    }
+    /// The mark was the same: every item last seen is still there, so the witness looks from now on, as after a capture.
+    public func foundUnchanged() {
+        let at = now()
+        seenAt = seenAt.mapValues { _ in at }
+    }
     /// The sealed saves made so far (tests).
     func keeperSavesForTests() -> Int { keeper.saves }
-    /// Review fix 3: the value this Mac last took from or sent to Cloud for `id` (sealed state; nil when none).
+    /// Review fix 3: the newest value seen here for `id` (sealed state; nil when none), so an unchanged item is sent as
+    /// the very record it came as. It moves with every look here: whether HE changed it is `unchangedSinceExchange`.
     public func lastExchanged(_ id: String) -> CloudSecretRecord? { keeper.newest(id) }
+    public func unchangedSinceExchange(_ id: String) -> CloudSecretRecord? { keeper.unchangedSinceExchange(id) }
+    /// Only the kinds that replace a value in place use it; the others (thousands of browser passwords) do no work.
+    private var tellsWhoChanged: Bool { domain == .apiKey || domain == .mcp || domain == .whatsapp || replaceable != nil }
+    public func notYetExchanged() -> [CloudSecretRecord] { tellsWhoChanged ? keeper.notYetExchanged() : [] }
+    public func exchanged(_ uploads: [(record: CloudSecretRecord, at: Int64)]) {
+        // Not saved (locked, signed out): the next upload or arrival says it again; until then both values are kept.
+        try? keeper.batched { for upload in uploads { try keeper.exchanged(upload.record, at: upload.at) } }
+    }
+    public func agreedAt(_ record: CloudSecretRecord) -> Int64? { tellsWhoChanged ? keeper.agreedAt(record) : nil }
     /// Review fix 3: an id this Mac no longer uses in Cloud (two Macs agreed on the other one) leaves Cloud only. Called
     /// from inside this owner's own merge, so it takes no turn of its own. No Bin row (nothing of his went away).
     public func retireFromCloud(_ id: String) async {
@@ -1534,20 +1732,43 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
             try keeper.remember(record)
             return outcome
         }
-        if locallyMissing != nil, auxiliaryParent(record) == nil { try await markMissingFiles() }
+        // Only this file can be replaced by this arrival. A full capture still judges every known file.
+        if locallyMissing != nil, auxiliaryParent(record) == nil { try await markMissingFiles(only: [record.recordId]) }
         let mark = try keeper.mark(record.recordId)
         // A cloud-only tombstone is superseded only by a new put; record equality alone never supersedes it.
         if mark?.mark == .notOnThisMac, !keeper.isDeleted(record.recordId) { try keeper.remember(record); return .alreadyPresent }
         if mark != nil, try keeper.hasVersion(record) { return .alreadyPresent }
-        let outcome = try await rawMerge(record)
+        var outcome = try await rawMerge(record)
+        if outcome == .keptBoth { outcome = try await replaceAgreed(with: record) }
         guard active else { throw CloudFailure.secretsLocked }
-        if outcome != .keptBoth { try keeper.remember(record); try keeper.restored(record.recordId) }
+        if outcome != .keptBoth {
+            try keeper.batched { try keeper.remember(record); if tellsWhoChanged { try keeper.exchanged(record, at: CloudSecretsArriving.changedAt) } }
+            try keeper.restored(record.recordId)
+        }
         if locallyMissing != nil { seenAt[auxiliaryParent(record) ?? record.recordId] = now() }
         return outcome
     }
+    /// Decision 7: the secret here is still the one last agreed with Cloud, so the newer one from his other Mac takes its
+    /// place (compare-and-remove, then add; the replaced one stays in the sealed safety copies). Changed here too: both kept.
+    private func replaceAgreed(with record: CloudSecretRecord) async throws -> CloudApplyStatus {
+        guard active, let replaceable, let mine = keeper.unchangedSinceExchange(record.recordId),
+              let old = replaceable(mine), let new = replaceable(record), old.place == new.place, old.secret != new.secret else { return .keptBoth }
+        try keeper.keepSafety(mine, at: now())
+        guard try await rawRemove(mine) else { return .keptBoth }
+        do {
+            let outcome = try await rawMerge(record)
+            if outcome != .keptBoth { return outcome }
+        } catch {
+            _ = try? await rawMerge(mine)
+            throw error
+        }
+        _ = try? await rawMerge(mine)
+        return .keptBoth
+    }
     public func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) async throws -> Bool {
         if try keeper.mark(record.recordId) != nil { return true }
-        if outcome == .alreadyPresent, try keeper.hasVersion(record) { return true }
+        // Any owner can have remembered a record before a failed verification. Replays ask it again;
+        // the saved version alone is never proof of placement.
         return try await rawVerify(record, outcome: outcome)
     }
     /// Decision 6: nil (the old form) for every ordinary upload, also while the gate is open.
@@ -1609,9 +1830,15 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudSecretsLogicalStore
         _ = try keeper.prepare(local, item: item(local), scope: intent.scope, actor: actor, travel: false, binnedAt: await serviceClock())
         if intent.scope == .everywhere, found != nil {
             // Compare-and-remove by the owner's own writer. Changed meanwhile or refused: his value stays,
-            // the removal is closed as not applied, and nothing of it is left behind.
+            // the removal is closed as not applied, and nothing of it is left behind. Only "not now" (locked, in use,
+            // its command failed) keeps the removal waiting: the same value must not stay here for good.
             let removed: Bool
-            do { removed = try await rawRemove(local) } catch { removed = false }
+            do { removed = try await whileWaiting { try await rawRemove(local) } }
+            catch let waiting as BackendCloudSecretsWaiting { try? keeper.cancel(undo); throw CloudRecordRefusal(reason: waiting.reason) }
+            catch let error where error is CancellationError || error is CloudRecordRefusal || (error as? CloudFailure) == .secretsLocked {
+                try? keeper.cancel(undo); throw error
+            }
+            catch { removed = false }
             guard removed else { try? keeper.cancel(undo); return .keptBoth }
         }
         guard active else { throw CloudFailure.secretsLocked }

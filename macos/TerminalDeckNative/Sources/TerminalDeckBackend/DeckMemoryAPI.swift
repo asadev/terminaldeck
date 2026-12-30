@@ -71,6 +71,9 @@ public protocol DeckMemoryStoring: Sendable {
     @discardableResult func updateNote(id: String, title: String?, body: String?, type: DeckMemoryNoteType?) async throws -> DeckMemoryNote
     /// Moves the note into `archive/`. `replacedBy`: the id of the note that replaced it, when one did.
     @discardableResult func archiveNote(id: String, reason: String, replacedBy: String?) async throws -> DeckMemoryNote
+    /// s67: true before several notes of one job are changed, false after the last: the Cloud looks at their folders once,
+    /// at the end, not once a note. Always in pairs.
+    func cloudCapturesTogether(_ on: Bool) async
     /// Brings an archived note back to where it was.
     @discardableResult func restoreNote(id: String) async throws -> DeckMemoryNote
     /// Sets the note's very short title (3 to 6 words) and who made it; nothing else about the note changes.
@@ -187,6 +190,8 @@ public protocol DeckMemoryStoring: Sendable {
 
 public extension DeckMemoryStoring {
     func cloudArrivedNoteIDs(_ ids: [String]) async -> Set<String> { [] }
+    /// A store without a Cloud has nothing to put together.
+    func cloudCapturesTogether(_ on: Bool) async {}
     func archiveNote(id: String, reason: String = "archived") async throws -> DeckMemoryNote { try await archiveNote(id: id, reason: reason, replacedBy: nil) }
     func updateNote(id: String, title: String? = nil, body: String? = nil) async throws -> DeckMemoryNote { try await updateNote(id: id, title: title, body: body, type: nil) }
     func topics(_ owner: DeckMemoryOwner) async throws -> [DeckMemoryTopic] { try await topics(owner, job: nil, includeClosed: false) }

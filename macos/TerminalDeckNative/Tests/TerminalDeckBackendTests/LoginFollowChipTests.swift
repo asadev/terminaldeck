@@ -50,6 +50,22 @@ struct LoginFollowChipTests {
             _ = await runtime.dispose(removeRoot: true)
         } catch { _ = await runtime.dispose(removeRoot: true); throw error }
     }
+    /// 25 Dec: the project's own .claude settings name the way in, so a signed-out Mac login does not stop the session.
+    @Test func aProjectsOwnKeyHelperStartsTheSessionOnTheSignedOutMacLogin() async throws {
+        for name in ["settings.json", "settings.local.json"] {
+            let runtime = try await BackendF4Runtime.wire()
+            do {
+                await runtime.adapter.setSignInCheck { profile, _ in profile.system ? "signed-out" : "signed-in" }
+                let folder = runtime.root.appendingPathComponent(".claude")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data(#"{"apiKeyHelper":"/usr/local/bin/key"}"#.utf8).write(to: folder.appendingPathComponent(name))
+                let account = try await launch(runtime)
+                #expect(account.profile?.id == "system")
+                await runtime.adapter.abandon(account)
+                _ = await runtime.dispose(removeRoot: true)
+            } catch { _ = await runtime.dispose(removeRoot: true); throw error }
+        }
+    }
     @Test func staleSavedEmailCannotPickADifferentSignedInEmail() async throws {
         let runtime = try await BackendF4Runtime.wire()
         do {

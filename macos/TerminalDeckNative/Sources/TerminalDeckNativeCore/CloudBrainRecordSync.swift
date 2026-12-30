@@ -68,6 +68,10 @@ public protocol CloudBrainRecordOwner: Sendable {
   /// Mac, whether its trusted list can be read). When it changes, records that wait are looked at again at the next
   /// capture pass, so a record waiting for something outside its own row is never stuck. Read only.
   func cloudContext() async -> String
+  /// C83 (22 Dec 2026): may a record of this kind that arrived here but was never placed (no image, not waiting) be
+  /// looked at again, at the first capture pass of a run and whenever `cloudContext` changes? Only for kinds whose
+  /// plans once dropped a record without a waiting line. Read only.
+  func cloudLooksAgainIfUnplaced(entity: String) async -> Bool
   func cloudMissing(entity: String, last: NativeRPCValue) async throws -> CloudBrainRecordMissing
   func cloudPendingRemovals() async throws -> [String]
   func cloudRemovalBase(entity: String) async throws -> NativeRPCValue?
@@ -82,6 +86,7 @@ public protocol CloudBrainRecordOwner: Sendable {
 extension CloudBrainRecordOwner {
   /// Owners whose plans depend on their own records only.
   public func cloudContext() async -> String { "" }
+  public func cloudLooksAgainIfUnplaced(entity: String) async -> Bool { false }
   public func cloudMissing(entity: String, last: NativeRPCValue) async throws -> CloudBrainRecordMissing { .keep }
   public func cloudPendingRemovals() async throws -> [String] { [] }
   public func cloudRemovalBase(entity: String) async throws -> NativeRPCValue? { nil }
@@ -391,15 +396,23 @@ public actor CloudBrainRecordAdapter: CloudDomainAdapter {
     let context = await owner.cloudContext()
     try live()
     if changed || !reconsidered || context != lastContext {
+      // C83: records that arrived but were never placed (an older plan dropped them silently) are swept in too, once
+      // per run and whenever the context changed, never on every local edit.
+      let sweep = !reconsidered || context != lastContext
       reconsidered = true; lastContext = context
-      try await reconsider(records)
+      try await reconsider(records, sweep: sweep)
     }
     return changed
   }
   /// Records that wait on this Mac, or hold fields back, are looked at again: the cause may have ended.
-  private func reconsider(_ given: [String: NativeRPCValue]) async throws {
+  private func reconsider(_ given: [String: NativeRPCValue], sweep: Bool = false) async throws {
     let holding = try store.heldEntities(domain: domain)
-    let entities = Set(state.waiting.keys).union(holding.keys)
+    var entities = Set(state.waiting.keys).union(holding.keys)
+    if sweep {
+      for entity in try store.unplacedEntities(domain: domain) {
+        if await owner.cloudLooksAgainIfUnplaced(entity: entity) { entities.insert(entity) }
+      }
+    }
     var written: [String] = [], records = given
     for entity in entities.sorted() {
       guard let found = kindOf(entity) else { continue }

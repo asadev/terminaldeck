@@ -14,13 +14,17 @@ public actor BackendRemoteGuestReach {
     private let queue = DispatchQueue(label: "native.machine.localhost", qos: .userInitiated)
     private var tunnels: [String: Tunnel] = [:]
     private var streams: [String: Stream] = [:]
-    private var lingering: [UUID: NWConnection] = [:]
+    /// Closed streams whose last bytes the local program still takes; `limit` ends one whose program hangs.
+    private var lingering: [UUID: (connection: NWConnection, limit: Task<Void, Never>)] = [:]
+    private static let lingerLimit: Duration = .seconds(60)
     private var opening: [Int: Task<Opened, Error>] = [:]
     private struct Tunnel { let remoteID: String; let listener: NWListener; let address: Opened }
     private struct Stream {
         let connection: NWConnection
         let tunnel: String
         var unacknowledged = 0
+        /// Given to the local program, not taken by it yet.
+        var undelivered = 0
         var credit: [CheckedContinuation<Void, Error>] = []
         var task: Task<Void, Never>?
     }
@@ -59,7 +63,7 @@ public actor BackendRemoteGuestReach {
         opening.removeValue(forKey: port)?.cancel()
         if let pair = tunnels.first(where: { $0.value.address.port == port }) { await closeTunnel(pair.key) }
     }
-    public func stop() async { for task in opening.values { task.cancel() }; opening = [:]; for id in Array(tunnels.keys) { await closeTunnel(id) }; for connection in lingering.values { connection.cancel() }; lingering = [:] }
+    public func stop() async { for task in opening.values { task.cancel() }; opening = [:]; for id in Array(tunnels.keys) { await closeTunnel(id) }; for held in lingering.values { held.limit.cancel(); held.connection.cancel() }; lingering = [:] }
     private func accepted(_ connection: NWConnection, tunnel: String) async {
         guard tunnels[tunnel] != nil, streams.count + lingering.count < 64 else { connection.cancel(); return }
         let id = UUID().uuidString.lowercased()
@@ -94,12 +98,13 @@ public actor BackendRemoteGuestReach {
         switch type {
         case "net.data":
             guard let encoded = frame["data"].string, encoded.utf16.count <= 32768, let bytes = Data(base64Encoded: encoded), bytes.count <= 24576 else { await closeStream(id, tellPeer: true); return }
-            do {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    stream.connection.send(content: bytes, completion: .contentProcessed { error in if let error { continuation.resume(throwing: error) } else { continuation.resume() } })
-                }
-                if !bytes.isEmpty { try await guest.send(type: "net.ack", fields: [.init("ch", .string(id)), .init("bytes", .number(Double(bytes.count)))], capability: "localhost") }
-            } catch { await closeStream(id, tellPeer: true) }
+            // Queued in order, never waited for here: the link's messages are handled one by one, and a local program that
+            // reads slowly would hold up everything else. The peer sends on only after the ack (262144 bytes at most).
+            guard stream.undelivered + bytes.count <= 1_048_576 else { await closeStream(id, tellPeer: true); return }
+            streams[id]?.undelivered += bytes.count
+            stream.connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
+                Task { await self?.delivered(id, bytes: bytes.count, failed: error != nil) }
+            })
         case "net.ack":
             guard let amount = frame["bytes"].number, amount.rounded() == amount, amount > 0, amount <= Double(stream.unacknowledged) else { await closeStream(id, tellPeer: true); return }
             streams[id]?.unacknowledged -= Int(amount)
@@ -110,6 +115,15 @@ public actor BackendRemoteGuestReach {
         default: break
         }
     }
+    /// The local program took (or refused) bytes of the stream.
+    private func delivered(_ id: String, bytes: Int, failed: Bool) async {
+        guard streams[id] != nil else { return }
+        streams[id]?.undelivered -= bytes
+        if failed { await closeStream(id, tellPeer: true); return }
+        guard bytes > 0 else { return }
+        do { try await guest.send(type: "net.ack", fields: [.init("ch", .string(id)), .init("bytes", .number(Double(bytes)))], capability: "localhost") }
+        catch { await closeStream(id, tellPeer: true) }
+    }
     private func waitCredit(_ id: String) async throws {
         guard streams[id] != nil else { throw CancellationError() }
         try await withCheckedThrowingContinuation { continuation in streams[id]?.credit.append(continuation) }
@@ -118,14 +132,25 @@ public actor BackendRemoteGuestReach {
         guard let stream = streams.removeValue(forKey: id) else { return }
         stream.task?.cancel()
         if flush {
-            let token = UUID(); lingering[token] = stream.connection
-            stream.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in if error != nil { stream.connection.cancel() } })
-            Task { [weak self] in try? await Task.sleep(for: .seconds(5)); await self?.finishLinger(token) }
+            let token = UUID()
+            // A program that hangs never takes the rest: its place among the 64 is freed after a minute all the same.
+            lingering[token] = (stream.connection, Task { [weak self] in
+                guard (try? await Task.sleep(for: Self.lingerLimit)) != nil else { return }
+                await self?.finishLinger(token)
+            })
+            stream.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] error in
+                if error != nil { stream.connection.cancel() }
+                // Only once everything queued before it was taken: the end of a download is never cut off.
+                Task { try? await Task.sleep(for: .seconds(5)); await self?.finishLinger(token) }
+            })
         } else { stream.connection.cancel() }
         for waiter in stream.credit { waiter.resume(throwing: CancellationError()) }
         if tellPeer { try? await guest.send(type: "net.close", fields: [.init("ch", .string(id))], capability: "localhost") }
     }
-    private func finishLinger(_ id: UUID) { lingering.removeValue(forKey: id)?.cancel() }
+    private func finishLinger(_ id: UUID) {
+        guard let held = lingering.removeValue(forKey: id) else { return }
+        held.limit.cancel(); held.connection.cancel()
+    }
     private func closeTunnel(_ id: String) async {
         guard let tunnel = tunnels.removeValue(forKey: id) else { return }
         tunnel.listener.cancel()

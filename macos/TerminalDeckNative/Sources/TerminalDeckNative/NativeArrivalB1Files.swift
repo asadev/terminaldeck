@@ -102,7 +102,10 @@ enum NativeArrivalB1Files {
     var hosted: [(BackendHOSTClient, UUID)] = []
     #if TD_HOST_ACCOUNT_BRIDGE && TD_HOST_INTEGRATED
     guard let managed = production.hostManaged, let core = managed.coreClient, let agents = managed.managedClient else { throw Missing.hostedFileAuthority }
-    for client in [core, agents] {
+    // Only the agents keeper is given these services. The core keeper is asked only while it still holds a running
+    // session (it leaves by itself when it holds none): without one there is no writer in it to lock.
+    let coreHolds = core.isConnected && core.cachedSessions().contains { $0.exitCode == nil }
+    for client in coreHolds ? [core, agents] : [agents] {
       let instance = client.hello.instance
       let answer = try await client.resource("mcp.projection", arguments: .object([]))
       try requireHostedFileAuthority(answer)

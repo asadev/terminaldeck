@@ -49,10 +49,11 @@ extension NativeCompositionProduction {
     func installRemoteSettings(endpoint: BackendRemoteHost) async throws {
         guard let remoteHost else { throw NativeRPCError(code: "composition-incomplete", message: "Remote settings need the host service.") }
         let owner = "native-composition:remote-settings", authority = try wired(self.authority, "authority")
-        let channels = try await BackendCompositionRemoteChannels.register(registry: root.registry, ownerID: owner, authority: authority,
-            service: remoteHost, settings: state, dropConnection: { await endpoint.dropConnection($0) })
-        // TS server.ts remote:device:revoke: the roster's one cascade, then the device list.
         guard let registration = remoteRegistration else { throw NativeRPCError(code: "composition-incomplete", message: "Remote serving is not registered.") }
+        let channels = try await BackendCompositionRemoteChannels.register(registry: root.registry, ownerID: owner, authority: authority,
+            service: remoteHost, settings: state, dropConnection: { await endpoint.dropConnection($0) },
+            rosterChanged: { await registration.rosterChanged() })
+        // TS server.ts remote:device:revoke: the roster's one cascade, then the device list.
         guard let trust = remoteTrust else { throw NativeRPCError(code: "composition-incomplete", message: "Remote trust is not open.") }
         try await root.registry.register("remote:device:revoke", ownerID: owner, policy: { try authority.authorizeMutation($0) }) { context, args in
             if let id = context.argument(0, in: args).string, !id.isEmpty { _ = try await registration.revoke(id) }

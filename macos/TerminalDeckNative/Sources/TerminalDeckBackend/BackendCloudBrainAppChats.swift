@@ -40,7 +40,7 @@ public enum BackendCloudBrainAppChats {
                           "*/chat*.json.pre-media", "*/new-engine/chat*.json.pre-media"],
                 exclude: ["delivery-requests/**"] + BackendCloudBrainFilesNames.locks, projection: .createOnly(transform: neutral)),
             BackendCloudBrainFilesSource(
-                sourceId: "hoot-chat", root: hootRoot, include: ["chat.json", "chat-*.json", "chat*.json.pre-media", "media/**"], exclude: BackendCloudBrainFilesNames.locks,
+                sourceId: "hoot-chat", root: hootRoot, include: ["chat.json", "chat-*.json", "chat*.json.pre-media", "media/**", "screenshots/**"], exclude: BackendCloudBrainFilesNames.locks, localOnlyRemovals: ["screenshots/**"], leanParts: ["screenshots/**"],
                 projection: .createOnly(transform: neutral)),
             BackendCloudBrainFilesSource(
                 sourceId: "drafts/delivery", root: chats.appendingPathComponent("delivery-requests", isDirectory: true), include: ["**"],
@@ -54,6 +54,12 @@ public enum BackendCloudBrainAppChats {
         ]
         // Task and WhatsApp conversations have their own kept folders (BackendHootJoinAssembly).
         return sources + [
+            .init(sourceId: "project-logos", root: dataRoot.appendingPathComponent("project-logos"),
+                include: ["*"], exclude: BackendCloudBrainFilesNames.locks, localOnlyRemovals: ["*"], leanParts: ["*"],
+                projection: .createOnly(transform: nil)),
+            .init(sourceId: "browser-screenshots", root: dataRoot.appendingPathComponent("browser-screenshots"),
+                include: ["**"], exclude: BackendCloudBrainFilesNames.locks, localOnlyRemovals: ["**"], leanParts: ["**"],
+                projection: .createOnly(transform: nil)),
             .init(sourceId: "hoot-tasks", root: dataRoot.appendingPathComponent("hoot-tasks"),
                 include: ["*/chat*.json", "*/chat*.json.pre-media", "*/media/**"],
                 exclude: BackendCloudBrainFilesNames.locks, projection: .createOnly(transform: neutral)),
@@ -179,7 +185,7 @@ extension BackendCloudBrainAppChats {
   /// existing parent is an explicit true zero; an unreachable parent or unreadable root stays incomplete.
   /// Absence never supplies delete intent (BackendArrivalAppChats.capture keeps known heads).
   static func arrivalRequiredSource(_ source: BackendCloudBrainFilesSource) -> BackendCloudBrainFilesSource {
-    .init(sourceId: source.sourceId, root: source.root, include: source.include, exclude: source.exclude,
+    .init(sourceId: source.sourceId, root: source.root, include: source.include, exclude: source.exclude, localOnlyRemovals: source.localOnlyRemovals,
       excludeExecutables: false, binaryBlockedReason: source.binaryBlockedReason, optional: source.optional,
       projection: source.projection, project: source.project, modifiedAt: source.modifiedAt)
   }

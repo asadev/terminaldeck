@@ -46,6 +46,7 @@ import TerminalDeckNativeCore
         BackendAppDeviceDirectInput.shared.install { id, input, modifiers in
             await DeviceDirectInputs.shared.send(id, input, modifiers: modifiers)
         }
+        installMore()
     }
 
     // MARK: Panels
@@ -74,14 +75,22 @@ import TerminalDeckNativeCore
         guard id.hasPrefix("ios:") else { return .engine }
         let udid = String(id.dropFirst(4))
         guard UUID(uuidString: udid) != nil else { return .engine }
+        return await through(udid, miss: { self.noHelper(udid, input) }) { source, ready in
+            await self.deliver(input, modifiers: modifiers, through: source, ready: ready)
+        }
+    }
+
+    /// Something played through this simulator's helper: a panel's own, or an input-only one started for it.
+    func through(_ udid: String, miss: () -> DeviceToolDirect.Answer,
+                 _ work: (SimDirectSource, SimDirectLine.Ready) async -> DeviceToolDirect.Answer) async -> DeviceToolDirect.Answer {
         // Twice at most: an input-only helper can close under the wait when a panel takes the simulator over.
         for _ in 0..<2 {
             let lent = panelSource(udid)
-            guard let source = lent ?? ownSource(udid) else { return noHelper(udid, input) }
+            guard let source = lent ?? ownSource(udid) else { return miss() }
             if lent == nil { hold(udid) }
             let ready = await source.whenReady(within: Self.readyWithin)
             if let ready, !source.isStopped {
-                let answer = await deliver(input, modifiers: modifiers, through: source, ready: ready)
+                let answer = await work(source, ready)
                 if lent == nil { release(udid) }
                 return answer
             }
@@ -93,9 +102,9 @@ import TerminalDeckNativeCore
                 if own[udid] === source { closeOwn(udid, why: "it did not get ready") }
                 failures[udid] = Date()
             }
-            return noHelper(udid, input)
+            return miss()
         }
-        return noHelper(udid, input)
+        return miss()
     }
 
     /// No helper can take it now: the device engine answers (typing through the pasteboard, anything else in words),

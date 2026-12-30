@@ -70,15 +70,26 @@ public enum BackendAndroidScreenRecord {
         var written = 0
         while let sample = output.copyNextSampleBuffer() {
             guard sample.presentationTimeStamp.isNumeric, sample.numSamples > 0, sample.totalSampleSize > 0 else { continue }
-            while !input.isReadyForMoreMediaData { try? await Task.sleep(for: .milliseconds(2)) }
-            guard input.append(sample) else { break }
+            guard await ready(input, writer), input.append(sample) else { reader.cancelReading(); break }
             written += 1
         }
-        input.markAsFinished()
-        writer.endSession(atSourceTime: CMTime(seconds: wall, preferredTimescale: 600))
-        await writer.finishWriting()
+        // A writer that failed (a full disk) takes no more calls: the video stays as it was.
+        if writer.status == .writing {
+            input.markAsFinished()
+            writer.endSession(atSourceTime: CMTime(seconds: wall, preferredTimescale: 600))
+            await writer.finishWriting()
+        }
         guard written > 0, writer.status == .completed, reader.status == .completed else { try? FileManager.default.removeItem(at: held); return }
         if (try? FileManager.default.replaceItemAt(file, withItemAt: held)) == nil { try? FileManager.default.removeItem(at: held) }
+    }
+
+    /// Waits until the writer takes the next picture; false when it failed or the work was cancelled (it never will).
+    private static func ready(_ input: AVAssetWriterInput, _ writer: AVAssetWriter) async -> Bool {
+        while !input.isReadyForMoreMediaData {
+            guard writer.status == .writing, !Task.isCancelled else { return false }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return writer.status == .writing
     }
 
     /// The video holds at least one picture (screenrecord on a screen that never changed writes none).
@@ -118,11 +129,12 @@ public enum BackendAndroidScreenRecord {
         context?.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         CVPixelBufferUnlockBaseAddress(buffer, [])
         writer.startSession(atSourceTime: .zero)
-        while !input.isReadyForMoreMediaData { try? await Task.sleep(for: .milliseconds(2)) }
-        let appended = adaptor.append(buffer, withPresentationTime: .zero)
-        input.markAsFinished()
-        writer.endSession(atSourceTime: CMTime(seconds: seconds, preferredTimescale: 600))
-        await writer.finishWriting()
+        let appended = await ready(input, writer) && adaptor.append(buffer, withPresentationTime: .zero)
+        if writer.status == .writing {
+            input.markAsFinished()
+            writer.endSession(atSourceTime: CMTime(seconds: seconds, preferredTimescale: 600))
+            await writer.finishWriting()
+        }
         guard appended, writer.status == .completed else { try? FileManager.default.removeItem(at: made); return false }
         if (try? FileManager.default.replaceItemAt(file, withItemAt: made)) == nil {
             try? FileManager.default.removeItem(at: file)
@@ -185,6 +197,7 @@ public final class BackendAndroidScreenRecordProcess: BackendUIGSessionSimulator
     /// When recording began and when Stop was pressed: the video's true length.
     private let began = Date()
     private var stoppedAt: Date?
+    private var lacking: String?
     /// When each segment started: a segment whose screen stood still at its end is held to the next one's start,
     /// so frame times stay true across the joins (26 Oct 2026: a still tail was lost, and later frames came early).
     private var segmentStarts: [Date] = []
@@ -203,41 +216,64 @@ public final class BackendAndroidScreenRecordProcess: BackendUIGSessionSimulator
         segmentStarts = [began]
         work = Task { [self] in
             var remotes = [firstRemote], segment: any BackendUIGSessionSimulatorRecordingProcess = first
+            // A part leaves the device as soon as it is on this Mac, so a long recording does not fill the phone.
+            let copy: @Sendable (Int, String, Double?) async -> URL? = { index, remote, held in
+                let local = parts.appendingPathComponent("part-\(index).mp4")
+                guard await run(BackendAndroidScreenRecord.pull(serial: serial, remote: remote, local: local.path)) == 0,
+                      FileManager.default.fileExists(atPath: local.path) else { return nil }
+                _ = await run(BackendAndroidScreenRecord.remove(serial: serial, remotes: [remote]))
+                if let held { await extend(local, held) }
+                return local
+            }
+            // The finished parts, copied one after another while the next one records.
+            var copies: [Task<URL?, Never>] = []
             while true {
                 let status = await segment.finished()
                 // screenrecord ends by itself at its time limit (status 0): chain the next segment.
                 guard status == 0, !isStopping else { break }
                 let remote = BackendAndroidScreenRecord.remotePath(token: token, segment: remotes.count)
                 guard let next = try? start(BackendAndroidScreenRecord.record(serial: serial, remote: remote)) else { break }
+                let done = remotes.count - 1, finished = remotes[done], before = copies.last
                 remotes.append(remote); segment = next; setCurrent(next, startedAt: Date())
+                // Every part but the last is held to the next one's start (the last is held to Stop below).
+                let held = lock.withLock { segmentStarts[done + 1].timeIntervalSince(segmentStarts[done]) }
+                copies.append(Task { _ = await before?.value; return await copy(done, finished, held) })
                 if isStopping { next.interrupt(); _ = await run(BackendAndroidScreenRecord.stop(serial: serial)) }
             }
             var locals: [URL] = []
             let starts = lock.withLock { segmentStarts }
             for (index, remote) in remotes.enumerated() {
-                let local = parts.appendingPathComponent("part-\(index).mp4")
-                if await run(BackendAndroidScreenRecord.pull(serial: serial, remote: remote, local: local.path)) == 0,
-                   FileManager.default.fileExists(atPath: local.path) {
-                    // Every segment but the last is held to the next one's start (the last is held to Stop below).
-                    if index + 1 < remotes.count, index + 1 < starts.count {
-                        await extend(local, starts[index + 1].timeIntervalSince(starts[index]))
-                    }
-                    locals.append(local)
-                }
+                if index < copies.count, let local = await copies[index].value { locals.append(local); continue }
+                // The last part, or one that could not be copied while recording: tried (again) now. One that cannot
+                // be copied stays on the device.
+                let held = index + 1 < starts.count ? starts[index + 1].timeIntervalSince(starts[index]) : nil
+                if let local = await copy(index, remote, held) { locals.append(local) }
             }
-            _ = await run(BackendAndroidScreenRecord.remove(serial: serial, remotes: remotes))
-            var result: Int32 = 1
+            let whole = locals.count == remotes.count
+            if !whole {
+                setMissing("\(remotes.count - locals.count) of \(remotes.count) parts could not be copied and are still on the device.")
+            }
+            var result: Int32 = 1, leftBehind = false
             if !locals.isEmpty, (try? await stitch(locals, file)) != nil, FileManager.default.fileExists(atPath: file.path) {
                 let wall = lock.withLock { stoppedAt ?? Date() }.timeIntervalSince(began)
                 // A screen that never changed gives a video with no picture: then the screen as it is, for that long.
-                if await BackendAndroidScreenRecord.hasFrames(file) { await extend(file, wall) } else { await still(file, wall) }
+                if await BackendAndroidScreenRecord.hasFrames(file) { if whole { await extend(file, wall) } } else { await still(file, wall) }
                 result = 0
             } else if let longest = await BackendAndroidScreenRecord.longest(locals) {
-                // The parts could not be joined: the longest one is kept as the video rather than nothing.
+                // The parts could not be joined: the longest one is the video, the others are kept beside it.
                 try? FileManager.default.removeItem(at: file)
                 if (try? FileManager.default.moveItem(at: longest, to: file)) != nil { result = 0 }
+                let name = file.deletingPathExtension().lastPathComponent
+                for local in locals where FileManager.default.fileExists(atPath: local.path) {
+                    let beside = file.deletingLastPathComponent().appendingPathComponent(name + "-" + local.lastPathComponent)
+                    if (try? FileManager.default.moveItem(at: local, to: beside)) == nil { leftBehind = true }
+                }
+                if locals.count > 1 {
+                    let apart = "The parts could not be joined: this is the longest, the others are in the same folder."
+                    setMissing(whole ? apart : apart + " " + (missing ?? ""))
+                }
             }
-            try? FileManager.default.removeItem(at: parts)
+            if !leftBehind { try? FileManager.default.removeItem(at: parts) }
             finish()
             return result
         }
@@ -248,6 +284,8 @@ public final class BackendAndroidScreenRecordProcess: BackendUIGSessionSimulator
     private func setCurrent(_ process: any BackendUIGSessionSimulatorRecordingProcess, startedAt: Date) {
         lock.withLock { current = process; segmentStarts.append(startedAt) }
     }
+    public var missing: String? { lock.withLock { lacking } }
+    private func setMissing(_ words: String) { lock.withLock { lacking = words } }
     private func finish() { lock.withLock { isRunning = false } }
 
     /// Stop: screenrecord is told on the device (so its file is finished), then the local adb ends with it.

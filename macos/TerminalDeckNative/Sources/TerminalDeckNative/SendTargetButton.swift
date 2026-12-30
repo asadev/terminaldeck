@@ -6,25 +6,15 @@ import TerminalDeckNativeCore
 /// One send control for browser and phone feedback. The chevron changes its destination;
 /// it never sends a message. A click on the main half sends to the current destination.
 struct SendTargetButton: View {
+    // A macOS menu takes a row's raw picture and ignores its frame (24 Dec: every logo about 500 pt high), so both
+    // rows go through the app's menu helper, which draws the picture small first.
     struct HootRow: View {
-        var body: some View {
-            HStack {
-                HootMark(size: 14, animated: false)
-                Text("Hoot").foregroundStyle(.primary)
-                Spacer()
-                Text("finds the right agent").foregroundStyle(.secondary)
-            }
-        }
+        var body: some View { DeckRowLabel("Hoot", image: DeckRowIcon.hoot) }
     }
     struct SessionRow: View {
         let session: Session
         var body: some View {
-            HStack {
-                NativeSessionRowIdentity(id: session.id, project: session.projectRecord).picture(size: 22)
-                Text(session.name).foregroundStyle(.primary)
-                Spacer()
-                Text(session.project).foregroundStyle(.secondary)
-            }
+            DeckRowLabel(session.rowTitle, image: DeckRowIcon.session(id: session.id, project: session.projectRecord))
         }
     }
     struct Session: Identifiable {
@@ -42,7 +32,7 @@ struct SendTargetButton: View {
 
         @MainActor init(id: String, name: String, folder: String) {
             self.id = id
-            self.name = NativeBRBindings.sessionName(id) ?? name
+            self.name = NativeBRBindings.sessionName(id, orLabel: name)
             let projects = SIDEBARProjectStore.shared.projects
             let projectID = PROJProjects.resolve(projectID: nil, folder: folder, projects: projects)
             let record = projects.first { $0.id == projectID }
@@ -50,6 +40,13 @@ struct SendTargetButton: View {
             self.project = record?.name ?? (folder.isEmpty ? "Independent" : URL(fileURLWithPath: folder).lastPathComponent)
             let hex = SIDEBARLayout.colour(path: folder, projects: AppModel.shared.sidebar?.projects ?? [], registry: projects)
             self.colour = SIDEBARChrome.dot(hex)
+        }
+
+        /// The name, and the project only when it says something the name does not (never "Island · Island").
+        var rowTitle: String {
+            let place = project.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !place.isEmpty, place != "Independent", name.range(of: place, options: .caseInsensitive) == nil else { return name }
+            return name + " · " + place
         }
     }
 
@@ -64,6 +61,10 @@ struct SendTargetButton: View {
 
     private var targetName: String {
         targetID == NativeHOOTSIMFeedback.targetID ? "Hoot" : sessions.first { $0.id == targetID }?.name ?? "session"
+    }
+
+    private func chosen(_ id: String) -> Binding<Bool> {
+        Binding(get: { targetID == id }, set: { _ in targetID = id })
     }
 
     var body: some View {
@@ -83,15 +84,12 @@ struct SendTargetButton: View {
             .accessibilityLabel("Send to \(targetName)")
             Rectangle().fill(Color.white.opacity(0.24)).frame(width: 1, height: 18)
             Menu {
-                Button { targetID = NativeHOOTSIMFeedback.targetID } label: {
-                    HootRow()
-                }
+                // A Toggle in a menu is a row with a tick: the destination chosen now.
+                Toggle(isOn: chosen(NativeHOOTSIMFeedback.targetID)) { HootRow() }
                 Divider()
                 Section("A session") {
                     ForEach(sessions) { session in
-                        Button { targetID = session.id } label: {
-                            SessionRow(session: session)
-                        }
+                        Toggle(isOn: chosen(session.id)) { SessionRow(session: session) }
                     }
                 }
                 Divider()

@@ -58,6 +58,15 @@ enum TabStripLayout {
     static let plusWidth: CGFloat = 30
     /// How far right of its expected start a reading of the strip's own position may be and still count.
     static let anchorTolerance: CGFloat = 40
+    /// D12 (23 Dec): kept past the lights and the sidebar toggle, so a strip whose own start cannot be read (not placed
+    /// yet, or in the overflow "»") is never wider than the toolbar gives: the toolbar places it about 5 pt right of
+    /// them (131 against 126 in his window, side panel hidden).
+    static let floorMargin: CGFloat = 8
+    /// D12: where the strip starts before the window has been read (126 measured in his window, plus the margin, plus
+    /// air for a Mac whose lights sit further right). With 0 there, the first strip of a launch with the side panel
+    /// hidden was about 125 pt too wide, the toolbar moved it (and the Cloud word) into its overflow "»", and his
+    /// sessions were hidden behind it.
+    static let unmeasuredLeadingFloor: CGFloat = 140
 
     /// Where the strip starts in the window. Never left of the page column (4 pt in from it) nor of `leadingFloor`
     /// (right of the traffic lights and the sidebar toggle when the side panel is hidden). The strip's own reading
@@ -84,19 +93,28 @@ enum TabStripLayout {
 final class StripAnchorBox {
     var minX: CGFloat?
     @ObservationIgnored weak var view: NSView?
+    /// D12: the strip's window, read from the window's own content (`StripWindowReader`). While the strip sits in the
+    /// toolbar's overflow "»" its own view has no window, so the room was never read again and the strip never came back.
+    @ObservationIgnored weak var window: NSWindow?
 
     /// Where the window's traffic lights and the sidebar toggle end: the strip never starts left of this.
-    var leadingFloor: CGFloat = 0
-    /// The window's own width, read from the window (nil until the strip is in one).
+    var leadingFloor: CGFloat = TabStripLayout.unmeasuredLeadingFloor
+    /// The window's own width, read from the window (nil until the window has been read).
     var windowWidth: CGFloat?
     /// Space between the strip's foot and the top of the page (the toolbar is taller than the
     /// strip). The selected tab reaches down across it, so it meets the page with no line.
     var footGap: CGFloat = 0
 
     func remeasure() {
-        guard let view, let window = view.window else { return }
-        let x = view.convert(view.bounds, to: nil).minX.rounded()
-        if x != minX { minX = x }
+        guard let window = self.window ?? view?.window else { return }
+        // The strip's own place only while it is in this window's toolbar (not in the overflow menu).
+        if let view, view.window === window {
+            let strip = view.convert(view.bounds, to: nil)
+            let x = strip.minX.rounded()
+            if x != minX { minX = x }
+            let gap = min(12, max(0, (strip.minY - window.contentLayoutRect.maxY).rounded()))
+            if gap != footGap { footGap = gap }
+        }
         let width = window.frame.width.rounded()
         if width != windowWidth { windowWidth = width }
         // The three lights (not there in full screen), then the system's sidebar toggle (~34 pt) and a little air.
@@ -104,11 +122,8 @@ final class StripAnchorBox {
         if !window.styleMask.contains(.fullScreen), let zoom = window.standardWindowButton(.zoomButton) {
             floor = zoom.convert(zoom.bounds, to: nil).maxX + 12
         }
-        let next = (floor + 34 + 8).rounded()
+        let next = (floor + 34 + 8 + TabStripLayout.floorMargin).rounded()
         if next != leadingFloor { leadingFloor = next }
-        let strip = view.convert(view.bounds, to: nil)
-        let gap = min(12, max(0, (strip.minY - window.contentLayoutRect.maxY).rounded()))
-        if gap != footGap { footGap = gap }
     }
 
     /// Now, and again once a sidebar animation has settled.
@@ -158,6 +173,44 @@ private struct StripAnchor: NSViewRepresentable {
     func updateNSView(_ nsView: AnchorView, context: Context) {
         box.view = nsView
     }
+}
+
+/// D12 (23 Dec): reads the strip's window from the window's own content, where it always has one, so the room is
+/// measured before the first tabs arrive and again when the window moves to another screen, also while the strip sits
+/// in the toolbar's overflow "»" (its own view then has no window), so a strip once too wide comes back.
+struct StripWindowReader: NSViewRepresentable {
+    let box: StripAnchorBox
+
+    final class ReaderView: NSView {
+        var onWindow: (() -> Void)?
+        private var observers: [any NSObjectProtocol] = []
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindow?()
+            observers.forEach(NotificationCenter.default.removeObserver); observers = []
+            guard let window else { return }
+            for name in [NSWindow.didChangeScreenNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
+                observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.onWindow?() }
+                })
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.onWindow = { [weak box, weak view] in
+            MainActor.assumeIsolated {
+                guard let box else { return }
+                if let window = view?.window { box.window = window }
+                box.remeasureSoon()
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ReaderView, context: Context) {}
 }
 
 struct TabStrip: View {

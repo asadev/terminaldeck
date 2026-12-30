@@ -32,13 +32,18 @@ public actor ArrivalTransferPump {
   private var lowerActive = 0
   private let capacity: Int
   private let reserved: Int
+  /// How many run at once now. On a slow line eight big parts together all outlive their tickets and start again
+  /// from zero, so a part cut by its time halves this; a part done within a minute adds one again.
+  private var width: Int
   public init() {
     capacity = 8
     reserved = 2
+    width = 8
   }
   fileprivate init(objectLimit: Int) {
     capacity = objectLimit
     reserved = 2
+    width = objectLimit
   }
 
   public func withSlot<T: Sendable>(priority: ArrivalPriority,
@@ -53,7 +58,20 @@ public actor ArrivalTransferPump {
     } onCancel: { Task { await self.cancel(id) } }
     defer { release(priority) }
     try Task.checkCancellation()
-    return try await operation()
+    let startedWidth = width, started = DispatchTime.now().uptimeNanoseconds
+    do {
+      let result = try await operation()
+      if width < capacity, DispatchTime.now().uptimeNanoseconds - started < 60_000_000_000 { width += 1 }
+      return result
+    } catch {
+      // Parts that started together are cut together: they halve it once.
+      if width == startedWidth, Self.cutByTime(error) { width = max(1, width / 2) }
+      throw error
+    }
+  }
+  private static func cutByTime(_ error: any Error) -> Bool {
+    if case ArrivalFailure.remote(_, let detail) = error { return detail.code == "ticket_expired" }
+    return (error as? URLError)?.code == .timedOut
   }
   private func cancel(_ id: UUID) {
     guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
@@ -65,8 +83,8 @@ public actor ArrivalTransferPump {
     drain()
   }
   private func drain() {
-    while active < capacity {
-      let candidates = waiters.indices.filter { waiters[$0].priority == .firstUse || lowerActive < capacity - reserved }
+    while active < width {
+      let candidates = waiters.indices.filter { waiters[$0].priority == .firstUse || lowerActive < max(1, width - reserved) }
       guard let index = candidates.min(by: { waiters[$0].priority < waiters[$1].priority }) else { return }
       let waiter = waiters.remove(at: index)
       active += 1

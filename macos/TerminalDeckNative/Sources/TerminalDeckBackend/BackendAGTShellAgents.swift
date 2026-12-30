@@ -18,11 +18,13 @@ public final class BackendAGTShellAgents: @unchecked Sendable {
     private var records: [String: AGTShellAgent] = [:]
     private var cloudArchive: BackendCloudBrainAgentsArchive?
     private var lastScan: [String: Date] = [:]
+    private let rootPID: @Sendable (String) -> Int32?
     private let changed: @Sendable () -> Void
 
-    public init(dataRoot: URL, home: String = NSHomeDirectory(), changed: @escaping @Sendable () -> Void = {}) {
+    public init(dataRoot: URL, home: String = NSHomeDirectory(), rootPID: @escaping @Sendable (String) -> Int32? = { _ in nil },
+                changed: @escaping @Sendable () -> Void = {}) {
         file = dataRoot.appendingPathComponent("agt-shell-agents.json")
-        self.home = home; self.changed = changed
+        self.home = home; self.rootPID = rootPID; self.changed = changed
         if let data = try? Data(contentsOf: file), data.count < 2 * 1024 * 1024,
            let value = try? NativeRPCValue.parseJSON(data, maximumBytes: 2 * 1024 * 1024) {
             let cutoff = (Date().timeIntervalSince1970 - Self.keepDays * 86_400) * 1000
@@ -115,6 +117,18 @@ public final class BackendAGTShellAgents: @unchecked Sendable {
                   let key = session["tabKey"].string ?? session["id"].string, let record = known[key] else { return session }
             return session.setting("innerAgent", record.wireValue)
         }
+    }
+
+    /// Whether an AI runs inside this shell tab now: its live process tree answers, also for an AI whose
+    /// conversation is not known yet; the remembered record answers only when the process is not known.
+    public func runsAgent(_ session: NativeRPCValue, snapshot: () -> [AGTProcess] = { BackendAGTProcessTable.snapshot() }) -> Bool {
+        if let id = session["id"].string, let root = rootPID(id) {
+            let processes = snapshot()
+            if processes.contains(where: { $0.pid == root }) {
+                return AGTShellAgents.innerAgent(root: root, processes: processes, files: BackendAGTDeviceScanner.files(home: home), now: Date().timeIntervalSince1970) != nil
+            }
+        }
+        return record(tabKey: session["tabKey"].string ?? session["id"].string) != nil
     }
 
     // MARK: Changing

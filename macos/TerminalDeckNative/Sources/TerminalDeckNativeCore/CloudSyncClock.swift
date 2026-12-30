@@ -12,26 +12,52 @@ enum CloudSyncServiceClock {
   static func observe(_ store: CloudSyncStore, serverTime: Int64, sentAt: Int64, receivedAt: Int64) throws {
     guard serverTime > 0, receivedAt >= sentAt, receivedAt - sentAt < 120_000 else { return }
     let sample = serverTime - (sentAt + (receivedAt - sentAt) / 2)
-    try store.transaction {
+    try store.clockMemory.learn { try store.transaction { () throws -> Int64? in
       guard let current: Int64 = try store.value("serviceClockOffset") else {
         try store.set("serviceClockOffset", sample)
-        return
+        return sample
       }
       if abs(sample - current) <= implausibleJump {
         try store.set("serviceClockOffset", sample)
         try store.execute("DELETE FROM metadata WHERE key=?", [Data("serviceClockCandidate".utf8)])
-        return
+        return sample
       }
       if let candidate: Int64 = try store.value("serviceClockCandidate"), abs(sample - candidate) <= agreement {
         try store.set("serviceClockOffset", sample)
         try store.execute("DELETE FROM metadata WHERE key=?", [Data("serviceClockCandidate".utf8)])
-      } else {
-        try store.set("serviceClockCandidate", sample)
+        return sample
       }
-    }
+      try store.set("serviceClockCandidate", sample)
+      return current
+    } }
   }
   static func serviceTime(_ store: CloudSyncStore, now: Int64 = CloudSyncBytes.now()) -> Int64? {
-    guard let offset = try? store.value("serviceClockOffset") as Int64? else { return nil }
-    return now + offset
+    store.clockMemory.offset.map { now + $0 }
+  }
+}
+
+/// The offset last committed to one `sync.sqlite`, shared by every store of this process that has the file open (the
+/// sync's own and the device door's). Read under its own lock, held for one assignment only, so the time never waits
+/// behind the store (s64, 27 Dec: the memory tools and the delete rule waited minutes for it).
+final class CloudSyncServiceClockMemory: @unchecked Sendable {
+  private static let table = NSLock()
+  nonisolated(unsafe) private static var open: [String: CloudSyncServiceClockMemory] = [:]
+  static func at(_ root: URL) -> CloudSyncServiceClockMemory {
+    let path = root.standardizedFileURL.path
+    return table.withLock {
+      if let known = open[path] { return known }
+      let new = CloudSyncServiceClockMemory(); open[path] = new; return new
+    }
+  }
+  private let learning = NSLock(), lock = NSLock()
+  private var current: Int64?
+  var offset: Int64? { lock.withLock { current } }
+  /// One learner at a time, so memory and file agree on the last one; a failed commit throws and changes nothing here.
+  /// Never called inside a transaction of the store.
+  func learn(_ read: () throws -> Int64?) rethrows {
+    try learning.withLock {
+      let value = try read()
+      lock.withLock { current = value }
+    }
   }
 }

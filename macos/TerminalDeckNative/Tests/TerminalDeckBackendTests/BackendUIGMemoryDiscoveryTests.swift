@@ -22,7 +22,7 @@ final class BackendUIGMemoryDiscoveryTests: XCTestCase {
         XCTAssertTrue(text.contains("knowledge_search"))
         XCTAssertFalse(text.contains("memory_read"))
         XCTAssertFalse(text.contains("Read memory notes"))
-        XCTAssertEqual(rows.count, 4, "The registered source metadata is retained.")
+        XCTAssertEqual(rows.count, 5, "The registered source metadata is retained (26 Dec: tools.look beside tools.describe and tools.run).")
     }
 
     /// Deck Memory (11 Oct 2026): its own tools are part of the product and are listed, memory.search among them

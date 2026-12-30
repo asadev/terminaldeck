@@ -23,17 +23,28 @@ enum NativeUIGSessionSimulatorRelease { static let enabled = true }
         let entry = NativeUIGSessionSimulatorController(session: session, slot: slot, defaults: defaults, lifecycleEnabled: lifecycleEnabled)
         // U143 (#195): panels of sessions that ended or were removed, and are not on screen, are let go
         // (with their device view, recorder and tools); a panel shown again starts from its saved layout.
-        entries = entries.filter { $0.value.showing || !($0.value.session.ended || $0.value.session.removed) }
+        // Never the other panel of the session being asked for (27 Dec): making slot 1 of an ended session threw
+        // its slot 0 away and the reverse, so its page drew itself for ever and the app had to be force-quit.
+        entries = entries.filter { $0.value.session === session || $0.value.showing || !($0.value.session.ended || $0.value.session.removed) }
         entries[key] = entry; return entry
+    }
+    /// What a session's page draws beside it: both panels of a running session, and for one that ended only the
+    /// panels it still has. An ended session can show no device, so nothing is built for it (27 Dec).
+    func panels(for session: any NativeUIGSimulatorOwner) -> [NativeUIGSessionSimulatorController] {
+        guard session.ended || session.removed else { return [0, 1].map { entry(session, slot: $0) } }
+        return existing(session)
+    }
+    private func existing(_ session: any NativeUIGSimulatorOwner) -> [NativeUIGSessionSimulatorController] {
+        [0, 1].compactMap { slot in
+            guard let entry = entries[NativePaneArrangement.panelKey(session.sessionId, slot: slot)], entry.session === session else { return nil }
+            return entry
+        }
     }
     /// The panels showing now, first slot first. Reads only: a panel is made when the person opens one (toggle,
     /// addSecond) or the session's host shows it, never by a button drawing itself (21 Oct: with a hundred finished
     /// chats on the bar, every redraw built two video renderers per chat and froze the app).
     func openEntries(_ session: any NativeUIGSimulatorOwner) -> [NativeUIGSessionSimulatorController] {
-        [0, 1].compactMap { slot -> NativeUIGSessionSimulatorController? in
-            guard let entry = entries[NativePaneArrangement.panelKey(session.sessionId, slot: slot)], entry.session === session else { return nil }
-            return entry
-        }.filter { $0.layout.isOpen }
+        existing(session).filter { $0.layout.isOpen }
     }
     /// Whether a session holds a phone in either of its panels, shown or not (the row's quiet phone mark).
     func holdsDevice(_ sessionID: String) -> Bool {
@@ -146,7 +157,7 @@ struct NativeUIGSessionSimulatorHost<Content: View>: View {
     @State private var store = NativeUIGSessionSimulatorStore.shared
     var body: some View {
         if NativeUIGSessionSimulatorRelease.enabled, !session.isRemote {
-            let entries = panels ?? [0, 1].map { store.entry(session, slot: $0) }
+            let entries = panels ?? store.panels(for: session)
             let docks = entries.map { entry -> NativeUIGSessionSimulatorSplit<Content>.Dock in
                 return .init(slot: entry.slot, state: Binding(get: { entry.layout }, set: { entry.layout = $0; entry.saveLayout() }),
                              detached: entry.inOwnWindow, title: entry.title, view: AnyView(NativeUIGSessionSimulatorPanel(entry: entry)))

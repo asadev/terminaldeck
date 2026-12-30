@@ -220,10 +220,11 @@ final class BackendRemoteServeBrowserPortTests: XCTestCase {
         XCTAssertEqual(rig.typed[0].data, "the header is wrong here [browser screenshot of https://stripe.com/pricing: /Pictures/Terminal Deck/example.com-20260823-120000.png (1280 x 800)]")
         XCTAssertEqual(rig.waited, [50]); XCTAssertFalse(answer.has("png"))
     }
-    func testOversizeScreenshotNamesSizeCeilingPathAndAlternateRoute() async {
+    func testOversizeScreenshotNamesSizeCeilingAndAlternateRoute() async {
         let rig = rig(); rig.shot = .init(path: BackendRemoteServeBrowserPortRig.shotPath, width: 1280, height: 800, preview: Data(repeating: 0, count: BackendRemoteServeBrowserLimits.shotBytes + 1024))
         let answer = await rig.answer("browser.window.shot", [.init("id", .string("w1"))]); XCTAssertEqual(answer["t"].string, "browser.window.rows")
-        XCTAssertTrue(notice(answer).contains("48 KB, over the 47 KB this link carries")); XCTAssertTrue(notice(answer).contains("example.com-20260823-120000.png")); XCTAssertTrue(notice(answer).contains("send it to a session instead"))
+        XCTAssertTrue(notice(answer).contains("48 KB, over the 47 KB this link carries")); XCTAssertTrue(notice(answer).contains("send it to a session instead"))
+        XCTAssertEqual(rig.did, ["picture w1"], "no file is saved for it")
     }
     func testUnknownScreenshotSessionIsRefusedBeforeCapture() async {
         let rig = rig(), answer = await rig.answer("browser.window.shot", [.init("id", .string("w1")), .init("session", .string("from-an-old-transcript"))])

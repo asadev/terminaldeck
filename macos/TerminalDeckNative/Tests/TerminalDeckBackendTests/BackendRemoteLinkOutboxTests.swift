@@ -277,10 +277,11 @@ struct BackendRemoteLinkOutboxTests {
         let slow = try await chats.conversation("chat-1", budget: BackendRemoteHost.slowPageBytes)
         #expect(try BackendRemoteProtocol.serialize(slow).utf8.count <= BackendRemoteHost.slowPageBytes)
         #expect((slow.value["events"].elements?.count ?? 0) >= 1 && (slow.value["first"].number ?? 0) > 0, "newest kept; older ones paged")
-        // Every chat page is already at most MAX_MESSAGE_BYTES (64 KB) on any link, so the slow budget changes nothing.
+        // Every chat page is at most MAX_MESSAGE_BYTES (64 KB) on any link; a slow one carries fewer of the newest events.
         let usual = try await chats.conversation("chat-1")
         #expect(try BackendRemoteProtocol.serialize(usual).utf8.count <= 64 * 1024)
-        #expect(usual.value["events"] == slow.value["events"], "a fast link keeps today's page")
+        let whole = usual.value["events"].elements ?? [], few = slow.value["events"].elements ?? []
+        #expect(few.count < whole.count && Array(whole.suffix(few.count)) == few, "a slow link's page is really smaller")
     }
 
     /// A slow link (20 KB a second) and a session writing 1 MB, for a minute: the heartbeat answer is handed to the channel
@@ -327,17 +328,50 @@ struct BackendRemoteLinkOutboxTests {
         // 2 + 0.1 + 0.8 = 2.9 s, so 3 s. Once that backlog is gone (2 s after the burst, plus a second for the channel),
         // an echo reaches the phone within a second. (15 Nov: on a slower run, most likely with the burst still pouring then, echo-0..2
         // came in 2.5, 1.9 and 1.4 s, inside the bound; the later ones in under 0.1 s.)
+        // An echo put while a fresh screen is still leaving counts from when that screen has left: up to `lowMark` in front
+        // of the screen, 0.8 s more, so 4 s while the burst waits.
         let calm = (burstEnded ?? .infinity) + BackendRemoteLinkOutbox.mostSessionBacklogMs + 1_000
         for (n, echo) in echoes.enumerated() {
             // The exact frame, never a substring ("echo-1" is inside "echo-10": a dropped echo-1 was timed by echo-10).
             guard let index = texts.firstIndex(of: Self.output("s1", echo)) else { continue } // dropped: inside a fresh screen
-            let limit: Double = echoPuts[n] >= calm ? 1_000 : 3_000
+            let limit: Double = echoPuts[n] >= calm ? 1_000 : 4_000
             #expect(channel.arrival(of: index) - echoPuts[n] < limit, "\(echo) reached the phone within \(Int(limit)) ms")
         }
         #expect(!resyncs.all.isEmpty, "the backlog was replaced by the session afresh")
         #expect(most <= BackendRemoteLinkOutbox.mostSessionBacklogBytes + 64 * 1024, "the outbox stayed bounded: \(most)")
         #expect(texts.contains(#"{"t":"attached","id":"s1"}"#))
         box.stop()
+    }
+
+    /// A saved screen that needs longer than the two seconds to travel, while the session keeps printing: what was printed
+    /// meanwhile follows the screen. Before the fix it was too old by then, was dropped, and the screen went again, for ever.
+    /// The clock and the channel are stepped by hand: 20 KB a second, a 160 KB screen, 2 KB printed a second.
+    @Test func aScreenSlowerThanTheLimitIsSentOnceAndThenLive() {
+        final class Slow: @unchecked Sendable {
+            private let lock = NSLock()
+            private var at: Double = 1_000, buffered: Double = 0, sent: [String] = []
+            func step(ms: Double, bytes: Double) { lock.withLock { at += ms; buffered = max(0, buffered - bytes) } }
+            func send(_ data: Data) -> Bool { lock.withLock { sent.append(String(decoding: data, as: UTF8.self)); buffered += Double(data.count) }; return true }
+            func now() -> Double { lock.withLock { at } }
+            func queued() -> UInt64 { lock.withLock { UInt64(buffered) } }
+            var texts: [String] { lock.withLock { sent } }
+        }
+        let slow = Slow(), resyncs = Resyncs()
+        let box = BackendRemoteLinkOutbox(send: { slow.send($0) }, queued: { slow.queued() }, now: { slow.now() },
+                                          failed: { _ in }, resync: { resyncs.add($0) })
+        box.put(#"{"t":"attached","id":"s1"}"#)
+        for _ in 0..<10 { box.put(#"{"t":"output","id":"s1","data":""# + String(repeating: "s", count: 16_000) + #"","replay":true}"#) }
+        box.put(#"{"t":"status","id":"s1","status":"working"}"#)
+        var printed: [String] = []
+        for n in 0..<200 { // 20 seconds, a tenth at a time
+            slow.step(ms: 100, bytes: 2_000)
+            let line = Self.output("s1", "line-\(n)-" + String(repeating: "x", count: 190))
+            printed.append(line); box.put(line)
+        }
+        box.stop()
+        #expect(resyncs.all.isEmpty, "the screen was asked for again: \(resyncs.all.count) times")
+        #expect(slow.texts.filter { $0.contains(#""t":"attached""#) }.count == 1)
+        #expect(slow.texts.filter { $0.contains("line-") } == printed, "all that was printed followed, in order, and it is live again")
     }
 
     /// A fast link: nothing skipped, nothing reordered, the bytes exactly as handed in.
@@ -355,6 +389,25 @@ struct BackendRemoteLinkOutboxTests {
         try await Task.sleep(for: .milliseconds(50))
         #expect(channel.texts == sent, "identical to today's bytes, in today's order")
         #expect(resyncs.all.isEmpty && box.waitingBytes == 0)
+    }
+
+    /// 25 Dec: an answer being written sends its chat's whole page again and again; only the newest waits, in its place.
+    @Test func aNewerChatPageReplacesAWaitingOneInItsPlace() async throws {
+        let channel = FakeChannel(rate: 1_000)
+        channel.hold = true // the channel takes nothing, and no time passes for the outbox: only what waits is looked at
+        let box = BackendRemoteLinkOutbox(send: { channel.send($0) }, queued: { channel.queued() }, now: { 0 }, failed: { _ in }, resync: { _ in })
+        let words = String(repeating: "w", count: 60_000)
+        for n in 0..<50 { // 3 MB in all, more than may wait
+            #expect(box.put(#"{"t":"chats.events","id":"c1","reset":true,"n":"page-\#(n)","text":"\#(words)"}"#), "the link never ends over it")
+            if n == 0 {
+                box.put(#"{"t":"chats.events","id":"c2","reset":true}"#)
+                box.put(#"{"t":"chats.events","id":"c1","reset":false,"older":true}"#)
+            }
+        }
+        let waiting = (box.takeAll() ?? []).map(\.text).filter { $0.contains("chats.events") }
+        #expect(waiting.count == 3)
+        #expect(waiting.first?.contains("page-49") == true, "the newest page, in the first one's place")
+        #expect(waiting.last?.contains("older") == true, "a page from before is never replaced")
     }
 
     /// A newer picture of the same browser window replaces an older one still waiting; other windows keep theirs.

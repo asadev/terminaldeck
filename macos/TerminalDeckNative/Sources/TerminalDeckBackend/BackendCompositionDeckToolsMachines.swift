@@ -19,9 +19,12 @@ public enum BackendCompositionDeckToolsMachines {
         case .session: kind = .session
         case .remote: kind = .remote
         }
-        return .init(kind: kind, attended: core.attended, sessionID: core.caller.sessionID, machineID: core.caller.machineID ?? "",
-                     keyID: core.caller.keyID, deviceID: core.caller.deviceID, folders: core.caller.folders, rpc: rpc,
+        var context = BackendDeckToolsMachinesContext(kind: kind, attended: core.attended, sessionID: core.caller.sessionID, machineID: core.caller.machineID ?? "",
+                     keyID: core.caller.keyID, keyName: core.caller.keyName, deviceID: core.caller.deviceID, folders: core.caller.folders,
+                     standsInForHoot: core.caller.standsInForHoot, rpc: rpc,
                      startedByCopilot: { core.startedByCopilot($0) }, noteStarted: { core.noteStarted($0) })
+        context.label = core.label; context.news = core.news
+        return context
     }
 
     /// The machines environment over the deck-tools gate. deck-core has already
@@ -88,7 +91,7 @@ public enum BackendCompositionDeckToolsMachines {
         if let sessionAttachments {
             definitions += try BackendUIGSessionSimulatorMCP(service: devices, attachments: sessionAttachments, recording: sessionRecording, macPictures: macPictures).definitions(environment: environment)
             // ANDROID: one call to open an app on a phone shown in the calling session's panel.
-            definitions += try BackendANDROIDPhoneOpenApp(service: devices, attachments: sessionAttachments).definitions(environment: environment)
+            definitions += try BackendANDROIDPhoneOpenApp(service: devices, attachments: sessionAttachments, macPictures: macPictures).definitions(environment: environment)
         } else {
             definitions += try BackendDeckToolsMachinesDevices(service: devices).definitions(environment: environment)
         }

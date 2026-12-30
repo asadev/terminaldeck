@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import Observation
 @preconcurrency import SwiftTerm
+import TerminalDeckBackend
 import TerminalDeckNativeCore
 
 /// One session's native terminal and everything its screen shows about it —
@@ -29,6 +30,7 @@ final class NativeTerminalSession {
 
     // What the header and the overlays draw.
     private(set) var info: TerminalSessionInfo?
+    @ObservationIgnored private var continuing = false
     private(set) var status: TerminalStatus?
     /// Why the screen is a photograph, or nil while it is a session.
     private(set) var end: SessionEnd?
@@ -51,6 +53,17 @@ final class NativeTerminalSession {
     @ObservationIgnored private var noteTimer: Task<Void, Never>?
     @ObservationIgnored private var remoteChain: Task<Void, Never>?
     @ObservationIgnored private var lastSentSize: (cols: Int, rows: Int)?
+    /// 24 Dec (Asad: a panel opened or closed beside a session garbled it): the terminal keeps its size while its
+    /// place on screen is still changing, then gets the last one, once. `waitingFrame` is that place.
+    @ObservationIgnored private var waitingFrame: NSRect?
+    @ObservationIgnored private var settleTimer: Task<Void, Never>?
+    /// The size a Claude Code session was given; its finished screen for it is on the way (`BackendTerminalRedraw`).
+    @ObservationIgnored private var awaitedSize: (cols: Int, rows: Int)?
+    /// The session's finished screen that arrived while its history was being read.
+    @ObservationIgnored private var arrivedScreen: String?
+    static let sizeSettle: Duration = .milliseconds(120)
+    /// Longer than the app's own redraw ever takes (two drawings of at most a second).
+    static let screenLimit: Duration = .milliseconds(2_600)
     /// 28 Oct (Asad: the session follows the device where it was chosen last): who has this session's size now.
     /// While it is not this Mac, this terminal is frozen at the last frame drawn for it (what the program prints
     /// meanwhile is drawn for another screen and is not written here); it is redrawn from the session when it comes
@@ -167,11 +180,11 @@ final class NativeTerminalSession {
         let bridge = EngineBridge.shared
         subscriptions.append(bridge.on("session:data") { [weak self] args in
             guard let self, Self.string(args, 0) == id, let chunk = Self.text(args, 1) else { return }
-            self.receive(chunk)
+            self.receive(chunk, sequence: args.count > 2 ? Self.sequence(args[2]) : nil)
         })
         subscriptions.append(bridge.on("session:exit") { [weak self] args in
             guard let self, Self.string(args, 0) == id else { return }
-            self.receive(TerminalEndNotice.exitLine)
+            self.receive(TerminalEndNotice.exitLine, sequence: .max) // the app's own line: in no history
             self.setEnd(.exited(code: args.count > 1 ? TerminalJSON.int(args[1]) : nil))
         })
         subscriptions.append(bridge.on("session:status") { [weak self] args in
@@ -206,8 +219,8 @@ final class NativeTerminalSession {
             // Who has it first (28 Oct): a screen drawn for another device is never shown here.
             let owner = try? await bridge.invoke("session:owner", [id])
             self?.ownerSaid(TerminalOwner.parse(owner) ?? .mac)
-            let history = try? await bridge.invoke("session:scrollback", [id])
-            self?.release(history.flatMap { Self.decodeText($0) })
+            let history = Self.history(try? await bridge.invoke("session:scrollback", [id, true]))
+            self?.release(history?.text, through: history?.through)
         }
         refreshInfo()
     }
@@ -398,11 +411,12 @@ final class NativeTerminalSession {
         }
     }
 
-    private func receive(_ chunk: String) {
+    private func receive(_ chunk: String, sequence: UInt64?) {
+        if let mark = BackendTerminalRedraw.readMark(chunk) { newSize(mark); return }
         // Drawn for another device's screen (28 Oct): this terminal keeps its last frame; it is redrawn from the
         // session when the session comes back here.
         if frozen, !backfill.isHolding { return }
-        guard let now = backfill.push(chunk) else { scheduleControlsRead(); return }
+        guard let now = backfill.push(chunk, sequence: sequence) else { scheduleControlsRead(); return }
         // PERF: output arrives as many small chunks (one engine event each). Chunks that arrive
         // together are written to the terminal in one go on the next turn of the main queue, so the
         // terminal parses, schedules its redraw and the session bar re-arms its read once per batch,
@@ -422,9 +436,13 @@ final class NativeTerminalSession {
         scheduleControlsRead()
     }
 
-    private func release(_ history: String?) {
+    /// `through`: the number of the last output in what was read, when it came with one.
+    private func release(_ read: String?, through: UInt64? = nil) {
         flushOutput()
-        guard let released = backfill.release(backlog: history) else { return }
+        // A finished screen that came meanwhile is newer than what was read, and all that is held came after it.
+        let history = arrivedScreen ?? read
+        guard let released = backfill.release(backlog: history, through: arrivedScreen == nil ? through : nil) else { return }
+        arrivedScreen = nil
         holdTimer?.cancel()
         holdTimer = nil
         quietTimer?.cancel()
@@ -519,7 +537,8 @@ final class NativeTerminalSession {
         reconsider()
         if announceSize, terminal.bounds.width > 0, terminal.bounds.height > 0 {
             announceSize = false
-            sendSize(force: true)
+            // On its way to another size: that one is told, and no size in between.
+            if waitingFrame != nil || awaitedSize != nil { lastSentSize = nil } else { sendSize(force: true) }
         }
         if wantsFocus { focus() }
     }
@@ -544,6 +563,7 @@ final class NativeTerminalSession {
     /// session on another machine: dial it (`connectMachine`, as `RemoteTerminal`).
     func act(_ action: SessionEndNotice.ActionID) {
         if action == .relaunch { restart(); return }
+        if action == .continue { continueConversation(); return }
         switch target {
         case .machine(let machineId, _):
             Task { _ = try? await EngineBridge.shared.invoke("machines:connect", [machineId]) }
@@ -560,6 +580,24 @@ final class NativeTerminalSession {
             } else {
                 model.newSession()
             }
+        }
+    }
+
+    /// 27 Dec: this Mac's own AI session was ended by something outside, and its conversation can go on in this tab.
+    var continuesConversation: Bool {
+        guard case .local = target, case .exited(let code)? = end, NativeSessionReturn.endedFromOutside(code), let info else { return false }
+        return NativeSessionReturn.continues(provider: info.provider, conversation: info.agentSessionId, chat: info.chat)
+    }
+    /// "Continue this conversation": the same tab, conversation, name and account. The new session takes the tab over
+    /// when it is up (`session:switched`); if it cannot, the reason is said here and the page stays.
+    private func continueConversation() {
+        guard case .local(let id) = target, !continuing else { return }
+        continuing = true
+        say("Continuing this conversation…", sticky: true)
+        Task {
+            defer { continuing = false }
+            do { _ = try await EngineBridge.shared.invoke("session:continue", [id]); say(nil) }
+            catch { say(error.localizedDescription, sticky: true) }
         }
     }
 
@@ -598,6 +636,7 @@ final class NativeTerminalSession {
         guard next != end else { return }
         if end != nil, next == nil, target.machineId == nil { return }
         end = next
+        if next != nil { placeFrame() }
         terminal.freeze(next != nil)
         refreshKeyboardPlace()
         if !backfill.isHolding { terminal.alphaValue = next == nil ? 1 : Self.endedAlpha }
@@ -763,6 +802,82 @@ final class NativeTerminalSession {
         }
     }
 
+    // MARK: A new size (24 Dec)
+
+    /// The container has another place for the terminal. True: take it now, nothing in it changes for that.
+    func takesFrameNow(_ frame: NSRect) -> Bool {
+        guard !removed, !backfill.isHolding, frame.width > 0, frame.height > 0 else { return true }
+        let grid = terminal.gridSize(for: frame.size), now = terminal.getTerminal()
+        guard grid.cols > 0, grid.rows > 0 else { return false } // squeezed away for a moment: the text stays as it is
+        if grid == (now.cols, now.rows), awaitedSize == nil {
+            waitingFrame = nil; settleTimer?.cancel()
+            return true
+        }
+        guard waitingFrame != frame else { return false }
+        waitingFrame = frame
+        settleTimer?.cancel()
+        // Just come on screen: nothing is moving, so there is nothing to wait for.
+        let delay: Duration = announceSize ? .zero : Self.sizeSettle
+        settleTimer = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.frameSettled()
+        }
+        return false
+    }
+
+    /// Its place stopped changing. A Claude Code session breaks its own lines, so this terminal keeps the old text
+    /// until the session's finished screen for the new size is here; any other program gets its size right away.
+    private func frameSettled() {
+        guard let frame = waitingFrame else { return }
+        let grid = terminal.gridSize(for: frame.size)
+        guard case .local(let id) = target, info?.provider == "claude", !isChat, end == nil, !removed, !movingHere, !frozen, !takingBack,
+              owner?.here != false, terminal.window != nil, !terminal.getTerminal().isCurrentBufferAlternate else { placeFrame(); return }
+        awaitedSize = grid
+        lastSentSize = grid
+        EngineBridge.shared.send("session:resize", [id, grid.cols, grid.rows, true]) // true: answered in any case
+        settleTimer = Task { [weak self] in
+            try? await Task.sleep(for: Self.screenLimit)
+            guard !Task.isCancelled else { return }
+            self?.placeFrame()
+        }
+    }
+
+    /// The terminal takes the place that waits for it, with the text it has.
+    private func placeFrame() {
+        settleTimer?.cancel(); settleTimer = nil
+        awaitedSize = nil
+        guard let frame = waitingFrame else { return }
+        waitingFrame = nil
+        terminal.frame = frame
+    }
+
+    /// The session has this size from here on; with `screen`, all of its text follows, drawn for it.
+    private func newSize(_ mark: (cols: Int, rows: Int, screen: Bool, rest: String)) {
+        if backfill.isHolding {
+            if mark.screen { arrivedScreen = mark.rest; backfill.forgetHeld() }
+            return
+        }
+        if frozen { return }
+        flushOutput()
+        // For a size it has left already, or another device's: the one for its own size is on its way.
+        let now = terminal.getTerminal()
+        let wanted = waitingFrame.map { terminal.gridSize(for: $0.size) } ?? (now.cols, now.rows)
+        guard wanted == (mark.cols, mark.rows) else { return }
+        guard mark.screen else { if awaitedSize != nil { placeFrame() }; return }
+        let shown = now
+        let reading = terminal.canScroll && terminal.scrollPosition < 1
+        let place = reading ? BackendTerminalRedraw.rows(of: shown).lettersAfter(row: shown.buffer.yDisp) : 0
+        // Open for long, this terminal can hold more history than the session's own saved screen.
+        let older = shown.getScrollInvariantLine(row: shown.buffer.totalLinesTrimmed + shown.rows + 4_000) != nil ? BackendTerminalRedraw.older(in: shown, than: mark.rest, cols: mark.cols, rows: mark.rows) : ""
+        terminal.feed(text: BackendTerminalRedraw.clear)
+        placeFrame()
+        terminal.feed(text: BackendTerminalRedraw.text(of: mark.rest, under: older, rows: mark.rows))
+        if reading { terminal.scrollTo(row: BackendTerminalRedraw.rows(of: shown).row(lettersAfter: place)) }
+        else { terminal.scroll(toPosition: 1) }
+        scheduleControlsRead()
+    }
+
     // MARK: Where the session is used (28 Oct)
 
     /// The session said who has its size (an answer or an event; a later turn wins).
@@ -825,6 +940,7 @@ final class NativeTerminalSession {
     /// meanwhile is the panel, or the frozen last frame when he chose the session here.
     private func takeBack() {
         guard case .local(let id) = target, !takingBack else { return }
+        placeFrame()
         takingBack = true
         let size = terminal.getTerminal()
         lastSentSize = (size.cols, size.rows)
@@ -841,9 +957,9 @@ final class NativeTerminalSession {
             self.backfill = TerminalBackfill()
             self.frozen = false
             self.startHoldClock()
-            let history = try? await EngineBridge.shared.invoke("session:scrollback", [id])
+            let history = Self.history(try? await EngineBridge.shared.invoke("session:scrollback", [id, true]))
             // A full reset first: what this terminal held was drawn for the other screen.
-            self.release(history.flatMap { Self.decodeText($0) }.map { "\u{1b}c" + $0 })
+            self.release(history.map { "\u{1b}c" + $0.text }, through: history?.through)
             self.takingBack = false
             // Another device chose it again while it was coming here: it stays with that one.
             if self.owner?.here == false {
@@ -984,6 +1100,7 @@ final class NativeTerminalSession {
         holdTimer?.cancel()
         quietTimer?.cancel()
         noteTimer?.cancel()
+        settleTimer?.cancel()
         remoteChat.close()
         removed = true
         switch target {
@@ -1009,6 +1126,14 @@ final class NativeTerminalSession {
     private static func text(_ args: [Any], _ index: Int) -> String? {
         args.count > index ? decodeText(args[index]) : nil
     }
+
+    /// The answer of `session:scrollback`: the text, and the number of the last output in it when there is one.
+    private static func history(_ answer: Any?) -> (text: String, through: UInt64?)? {
+        guard let answer else { return nil }
+        guard let fields = answer as? [String: Any] else { return decodeText(answer).map { ($0, nil) } }
+        return fields["text"].flatMap(decodeText).map { ($0, sequence(fields["through"])) }
+    }
+    private static func sequence(_ value: Any?) -> UInt64? { TerminalJSON.number(value).flatMap { UInt64(exactly: $0) } }
 
     /// Output arrives as a string; bytes (should the engine ever send them) are UTF-8.
     private static func decodeText(_ value: Any) -> String? {
@@ -1191,8 +1316,8 @@ final class NativeMachineLinks {
     }
 
     private func update(_ view: MachinesSnapshot) {
-        snapshot = view
-        loaded = true
+        if snapshot != view { snapshot = view }
+        if !loaded { loaded = true }
         for terminal in terminals.allObjects { terminal.machineLinksChanged() }
     }
 }

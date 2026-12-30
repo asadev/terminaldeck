@@ -42,8 +42,11 @@ extension CloudSyncTests {
     XCTAssertEqual(try store.kindWaitingRows().count, 3)
     XCTAssertEqual(try store.value("brainSeq") as CloudSequence?, position)
 
-    // Nothing queued: a send step reads no pack and no queued record.
+    // Nothing queued: a send step reads no pack and no queued record, and requests no idle network turn.
+    await engine.debugClearPullRequested()
     _ = try await engine.flush()
+    let needsRead = await engine.debugPullRequested
+    XCTAssertFalse(needsRead, "An empty flush must not add periodic Cloud requests")
     let empty = await engine.quietReads
     XCTAssertEqual(empty.queue, quiet.queue)
     // A record queued: it is read and goes up as before.

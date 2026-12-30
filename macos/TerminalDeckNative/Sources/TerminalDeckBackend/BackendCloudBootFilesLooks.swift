@@ -51,7 +51,8 @@ final class BackendCloudBootFilesLooks {
             // The same conditions as a read (`BackendCloudBootFilesDisk.read`): a plain file with one name, never a link.
             guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
                   Stamp(info) == held.stamp else { return nil }
-            if held.accepted, held.secret == nil, CloudBootFilesRules.secretChecked(kind: kind, relative: relative) { return nil }
+            if held.accepted, held.secret == nil, CloudBootFilesRules.secretChecked(kind: kind, relative: relative)
+                || CloudBootFilesRules.privateWork(kind: kind, relative: relative) { return nil }
             after[relative] = held
             return held
         }
@@ -72,7 +73,7 @@ final class BackendCloudBootFilesLooks {
     static let rules: String = {
         let app = ["CFBundleShortVersionString", "CFBundleVersion"].map { Bundle.main.infoDictionary?[$0] as? String ?? "" }
         let patterns = BackendSharedRedact.compiledRules.map { String($0.options.rawValue) + " " + $0.pattern }
-        return BackendCloudBrainMemoryHash.bytes(Data((["looks-1"] + app + patterns).joined(separator: "\n").utf8))
+        return BackendCloudBrainMemoryHash.bytes(Data((["looks-5-values-that-look-like-keys"] + app + patterns).joined(separator: "\n").utf8))
     }()
 
     init(database: BackendCloudBrainFilesDatabase, rules: String = BackendCloudBootFilesLooks.rules) throws {

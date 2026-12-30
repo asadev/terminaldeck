@@ -62,8 +62,10 @@ public actor CloudRestorePlanner {
   private struct Stages: Codable { let current: Stage; let prior: [Stage] }
   private let reader: CloudRestoreReader
   private let journal: CloudRestoreJournal?
-  public init(reader: CloudRestoreReader, journalDirectory: URL? = nil) {
+  private let fetchConcurrency: Int
+  public init(reader: CloudRestoreReader, journalDirectory: URL? = nil, fetchConcurrency: Int = 1) {
     self.reader = reader; journal = journalDirectory.map { CloudRestoreJournal(directory: $0) }
+    self.fetchConcurrency = max(1, min(8, fetchConcurrency))
   }
 
   public func plan(manifest: CloudBackupManifest, sourceManifestHash: String, destination: URL) throws -> CloudRestorePlan {
@@ -220,6 +222,27 @@ public actor CloudRestorePlanner {
     try journal?.write(stageRecord, id: restoreId, kind: "stage")
     stageStates[restoreId] = stageRecord
     let indexed = Dictionary(uniqueKeysWithValues: prepared.manifest.entries.map { (CloudBackupPaths.key($0.relativePath), $0) })
+    // The code owner opts into bounded object prefetch. Do not turn a backup with
+    // thousands of small files into thousands of sequential network round trips.
+    // Other restore callers keep their existing serial/resume behavior.
+    var prefetched: [String: String] = [:]
+    let cacheName = ".cloud-restore-chunks-" + UUID().uuidString.lowercased()
+    let cacheURL = requested.deletingLastPathComponent().appendingPathComponent(cacheName)
+    var cache: CloudBackupDirectory?
+    defer { if cache != nil { try? FileManager.default.removeItem(at: cacheURL) } }
+    if fetchConcurrency > 1 {
+      cache = try parent.createDirectory(cacheName)
+      var missing: [CloudBlobRef] = []
+      for member in plan.members {
+        guard let entry = indexed[CloudBackupPaths.key(member.relativePath)] else { throw CloudBackupError.invalidManifest }
+        var offset: Int64 = 0
+        for chunk in entry.chunks {
+          if Self.reusableChunk(reusable, path: member.restoredPath, offset: offset, chunk: chunk) == nil { missing.append(chunk.blob) }
+          offset += Int64(chunk.length)
+        }
+      }
+      prefetched = try await reader.prefetch(missing, into: cacheURL, concurrency: fetchConcurrency, reservingBytes: plan.bytes)
+    }
     // Files/directories first; link creation is deliberately last, after every parent was pinned without following links.
     for member in plan.members {
       guard let entry = indexed[CloudBackupPaths.key(member.relativePath)] else { throw CloudBackupError.invalidManifest }
@@ -235,9 +258,17 @@ public actor CloudRestorePlanner {
           let slice: Data
           if let cached = Self.reusableChunk(reusable, path: member.restoredPath, offset: offset, chunk: chunk) { slice = cached }
           else {
-            let bytes = try await reader.bytes(chunk.blob)
-            guard chunk.offset <= bytes.count, chunk.length <= bytes.count - chunk.offset else { throw CloudBackupError.limitExceeded }
-            slice = bytes.subdata(in: chunk.offset..<(chunk.offset + chunk.length))
+            if let cache, let name = prefetched[chunk.blob.blobId] {
+              let file = try cache.file(name)
+              defer { close(file) }
+              guard lseek(file, off_t(chunk.offset), SEEK_SET) == off_t(chunk.offset) else { throw CloudBackupError.unavailable }
+              slice = try CloudBackupDirectory.readChunk(file, maximum: chunk.length)
+              guard slice.count == chunk.length else { throw CloudBackupError.readbackFailed }
+            } else {
+              let bytes = try await reader.bytes(chunk.blob)
+              guard chunk.offset <= bytes.count, chunk.length <= bytes.count - chunk.offset else { throw CloudBackupError.limitExceeded }
+              slice = bytes.subdata(in: chunk.offset..<(chunk.offset + chunk.length))
+            }
           }
           guard CloudBackupDigest.sha256(slice) == chunk.plainHash else { throw CloudBackupError.readbackFailed }
           try CloudBackupDirectory.writeAll(fd, slice)

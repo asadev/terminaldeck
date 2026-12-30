@@ -34,7 +34,26 @@ final class NativeCloudAccount {
         Self.log("cloud sign-in: \(failure.step) failed: \(failure.kind)")
         notice = "Could not open sign-in: " + Self.words(step: failure.step) + ". Try again."
     }
-    private(set) var snapshot: CloudAccountSnapshot = .signedOut
+    private(set) var snapshot: CloudAccountSnapshot = .signedOut {
+        didSet {
+            if snapshot.phase != phase { phase = snapshot.phase }
+            if snapshot.subscription != subscription { subscription = snapshot.subscription }
+        }
+    }
+    /// The two parts of the snapshot the window frame draws from, published by themselves: the snapshot's counters move
+    /// with every sync step, and reading the whole of it redrew the side panel each time.
+    private(set) var phase = CloudAccountSnapshot.signedOut.phase
+    private(set) var subscription = CloudAccountSnapshot.signedOut.subscription
+    /// The Cloud page's gate as the frame last heard it (the gate itself publishes nothing, and it opens after the
+    /// snapshot is in): one redraw when it opens or closes.
+    private var gateShows = false
+    /// The window frame has something to say about Cloud.
+    var frameOffersCloud: Bool { cloudPageShows || phase != .signedOut }
+    var cloudPageShows: Bool { _ = gateShows; return NativeCloudDisplayGate.shared.shows }
+    private func gateSet() {
+        let next = NativeCloudDisplayGate.shared.shows
+        if gateShows != next { gateShows = next }
+    }
     /// Memory seat (one rule, phase 2 review point 6): how many account statuses were published; the newest wins.
     @ObservationIgnored private(set) var oneRuleMacsGeneration: UInt64 = 0
     private(set) var busy = false
@@ -461,6 +480,7 @@ final class NativeCloudAccount {
         stopDeviceWatch()
         NativeCloudDisplayGate.shared.subscription(.init())
         NativeCloudDisplayGate.shared.set(false)
+        gateSet()
     }
     /// How often the device list is asked while signed in: about once a minute with the Cloud page open, every five
     /// minutes otherwise.
@@ -625,9 +645,9 @@ final class NativeCloudAccount {
                 oneRuleMacsGeneration &+= 1
                 if DeckMemoryCenter.shared.isReady, let store = DeckMemoryCenter.shared.store as? DeckMemoryStore {
                     let macs = DeckMemoryStore.oneRuleAccountMacs(value), generation = oneRuleMacsGeneration
-                    let devices = value.devices
+                    let devices = value.devices, seen = DeckMemoryStore.oneRuleAccountMacsSeen(value)
                     Task {
-                        await store.cloudOneRuleSetAccountMacs(macs, generation: generation)
+                        await store.cloudOneRuleSetAccountMacs(macs, generation: generation, seen: seen)
                         try? await store.cloudDeleteSetDevices(devices)
                     }
                 }
@@ -635,6 +655,7 @@ final class NativeCloudAccount {
                 if !progressRead { progressRead = true }
                 NativeCloudDisplayGate.shared.subscription(value.subscription)
                 NativeCloudDisplayGate.shared.set(snapshot.visible(at: 0))
+                gateSet()
                 // R1: a trust sheet closes when the device list it was drawn from changes.
                 NativeCloudTrustSheets.shared.deviceListChanged(value.trust)
                 // Profile edit in place: the side panel's name and picture are the account's from the first status on.
@@ -702,6 +723,7 @@ final class NativeCloudAccount {
                 await offerSetup()
             } catch is CancellationError { finishNotice(nil); await service.abandonSignIn() }
             catch CloudFailure.gateClosed { finishNotice(NativeCloudSignInPage.notOpen(nil)) }
+            catch where BackendCloudAccount.clockRefused(error) { finishNotice(BackendCloudAccount.clockProblem) }
             catch {
                 // The page names the stage the finish stopped at (the app's log has one line per stage).
                 let stage = await service.lastFinishFailure
@@ -1015,7 +1037,7 @@ final class NativeCloudAccount {
         return false
     }
     #if DEBUG
-    func fixture(_ snapshot: CloudAccountSnapshot) { self.snapshot = snapshot; NativeCloudDisplayGate.shared.subscription(snapshot.subscription); NativeCloudDisplayGate.shared.set(snapshot.visible(at: 0)) }
+    func fixture(_ snapshot: CloudAccountSnapshot) { self.snapshot = snapshot; NativeCloudDisplayGate.shared.subscription(snapshot.subscription); NativeCloudDisplayGate.shared.set(snapshot.visible(at: 0)); gateSet() }
     /// A model of a fixture's own: its state only, without opening the app-wide Cloud page gate.
     func fixtureSnapshot(_ snapshot: CloudAccountSnapshot, memoryIncluded: Bool? = nil) { self.snapshot = snapshot; self.memoryIncluded = memoryIncluded }
     func fixtureUser(_ user: CloudUserIdentity?) { signedInUser = user }

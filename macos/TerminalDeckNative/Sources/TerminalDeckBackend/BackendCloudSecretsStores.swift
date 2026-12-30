@@ -87,8 +87,11 @@ public enum BackendCloudSecretsRecords {
     public static func record<T: Encodable>(_ source: String, _ id: String, _ domain: CloudSecretsDomain, _ value: T) throws -> CloudSecretRecord {
         .init(sourceId: source, recordId: id, domain: domain.rawValue, payload: .init(try NativeRPCValue.parseJSON(JSONEncoder().encode(value))))
     }
+    /// Tests count the records opened within one task.
+    @TaskLocal static var opened: (@Sendable () -> Void)?
     public static func decode<T: Codable>(_ type: T.Type, _ record: CloudSecretRecord, source: String, domain: CloudSecretsDomain) throws -> T {
         guard record.sourceId == source, record.domain == domain.rawValue, !record.recordId.isEmpty else { throw CloudFailure.invalidRequest }
+        opened?()
         let result = try CloudWire.decode(type, from: CloudSecretsCanonical.encode(record.payload), maximumBytes: CloudWire.maximumPlainChunkBytes)
         guard try CloudSecretsCanonical.encode(result) == CloudSecretsCanonical.encode(record.payload) else { throw CloudFailure.invalidRequest }
         return result

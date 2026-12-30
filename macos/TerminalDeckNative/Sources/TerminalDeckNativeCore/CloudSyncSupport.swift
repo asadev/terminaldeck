@@ -3,11 +3,37 @@ import CryptoKit
 
 public enum CloudSyncBytes {
   public static func md5(_ bytes: Data) -> String { Data(Insecure.MD5.hash(data: bytes)).base64EncodedString() }
-  public static func hash(_ bytes: Data) -> String { SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined() }
-  public static func base64(_ bytes: Data) -> String { bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "") }
+  private static let hex = Array("0123456789abcdef".utf8)
+  public static func hash(_ bytes: Data) -> String {
+    var text: [UInt8] = []; text.reserveCapacity(64)
+    for byte in SHA256.hash(data: bytes) {
+      text.append(hex[Int(byte >> 4)]); text.append(hex[Int(byte & 15)])
+    }
+    return String(decoding: text, as: UTF8.self)
+  }
+  public static func base64(_ bytes: Data) -> String {
+    var encoded = Array(bytes.base64EncodedData())
+    for index in encoded.indices {
+      if encoded[index] == 43 { encoded[index] = 45 }
+      else if encoded[index] == 47 { encoded[index] = 95 }
+    }
+    while encoded.last == 61 { encoded.removeLast() }
+    return String(decoding: encoded, as: UTF8.self)
+  }
   public static func unbase64(_ string: String) throws -> Data {
-    guard string.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }), string.count % 4 != 1,
-      let bytes = Data(base64Encoded: string.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") + String(repeating: "=", count: (4 - string.count % 4) % 4)), base64(bytes) == string else { throw CloudFailure.invalidRequest }
+    // These strings contain ASCII only. Work on those bytes once rather than repeatedly
+    // bridging and walking a potentially large String for replacements and character counts.
+    var encoded = Array(string.utf8)
+    guard encoded.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }),
+      encoded.count % 4 != 1 else { throw CloudFailure.invalidRequest }
+    for index in encoded.indices {
+      if encoded[index] == 45 { encoded[index] = 43 }
+      else if encoded[index] == 95 { encoded[index] = 47 }
+    }
+    encoded.append(contentsOf: repeatElement(UInt8(61), count: (4 - encoded.count % 4) % 4))
+    let padded = Data(encoded)
+    // Exact canonical read-back also rejects nonzero unused bits in the final group.
+    guard let bytes = Data(base64Encoded: padded), bytes.base64EncodedData() == padded else { throw CloudFailure.invalidRequest }
     return bytes
   }
   public static func uuid(_ value: String) throws -> Data {
@@ -78,8 +104,11 @@ public enum CloudSyncPack {
         !op.source.sourceId.isEmpty, !op.source.recordId.isEmpty,
         op.source.offset.map({ $0 >= 0 }) ?? true else { throw CloudFailure.invalidRequest }
       for parent in op.parents { try CloudSyncBytes.transportID(parent) }
-      guard try CloudSyncCanonical.encode(op.payload).count <= 65_536 else { throw CloudFailure.unsupportedFormat }
-      guard CloudSyncBytes.hash(try CloudSyncCanonical.encode(op.payload)) == op.payloadHash else { throw CloudFailure.checksumMismatch }
+      // The immutable payload has the same canonical bytes for both checks. Encode it once;
+      // retain both the size boundary and the independent SHA-256 comparison.
+      let payloadBytes = try CloudSyncCanonical.encode(op.payload)
+      guard payloadBytes.count <= 65_536 else { throw CloudFailure.unsupportedFormat }
+      guard CloudSyncBytes.hash(payloadBytes) == op.payloadHash else { throw CloudFailure.checksumMismatch }
       let bytes = try CloudSyncCanonical.encode(op)
       if let old = ids[op.opId], old != bytes { throw CloudFailure.idReused }
       ids[op.opId] = bytes

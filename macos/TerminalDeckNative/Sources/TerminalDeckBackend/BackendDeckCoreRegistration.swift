@@ -22,6 +22,8 @@ public enum BackendDeckCoreRegistration {
         public let authenticatedExchange: BackendDeckCoreSecurityServer.AuthenticatedExchange?
         /// Root: `{ try await clients.refreshPluginTools() }`.
         public let beforeListing: BackendDeckCoreSecurityServer.BeforeListing?
+        /// Root: its own gate, which says when every tool of this start is registered.
+        public let toolSet: BackendDeckCoreToolSetGate?
 
         /// Required services have no fake defaults. Optional services retain
         /// source absence semantics, including a genuinely absent helper path.
@@ -39,12 +41,13 @@ public enum BackendDeckCoreRegistration {
                     mcpPolicies: [BackendDeckCoreSecurityToolPolicy]? = nil,
                     channelBridge: @escaping @Sendable () async throws -> String?,
                     authenticatedExchange: BackendDeckCoreSecurityServer.AuthenticatedExchange? = nil,
-                    beforeListing: BackendDeckCoreSecurityServer.BeforeListing? = nil) {
+                    beforeListing: BackendDeckCoreSecurityServer.BeforeListing? = nil,
+                    toolSet: BackendDeckCoreToolSetGate? = nil) {
             self.surface = surface; self.window = window; self.whereDependencies = whereDependencies
             self.mcp = mcp; self.mcpPolicies = mcpPolicies; self.features = features; self.contributions = contributions
             self.tours = tours; self.relay = relay; self.taskHTTP = taskHTTP
             self.livePolicies = livePolicies; self.liveMetadata = liveMetadata; self.channelBridge = channelBridge
-            self.authenticatedExchange = authenticatedExchange; self.beforeListing = beforeListing
+            self.authenticatedExchange = authenticatedExchange; self.beforeListing = beforeListing; self.toolSet = toolSet
         }
     }
 
@@ -98,6 +101,6 @@ public enum BackendDeckCoreRegistration {
             budgets: options.budgets, ownerID: options.ownerID, report: options.report,
             listenerFactory: options.listenerFactory, consentClock: options.consentClock,
             notificationClock: options.notificationClock, suppliedMCPPolicies: providers.mcpPolicies, typingClock: options.typingClock,
-            authenticatedExchange: providers.authenticatedExchange, beforeListing: providers.beforeListing)
+            authenticatedExchange: providers.authenticatedExchange, beforeListing: providers.beforeListing, toolSet: providers.toolSet)
     }
 }

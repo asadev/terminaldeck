@@ -84,6 +84,7 @@ public actor BackendCompositionSessions {
             self.environment = environment
             let events = BackendCompositionSessionsEventPump(); self.events = events
             manager = BackendPTYManager(inheritedEnvironment: environment) { events.submit($0) }
+            manager.enableCleanRedraws()
         }
         fileprivate func claim(environment: [String: String]) throws {
             try lock.withLock {
@@ -210,6 +211,8 @@ public actor BackendCompositionSessions {
     #else
     public nonisolated let hookInstallation: BackendSessionHookInstallation
     #endif
+    /// Sessions ended by something outside the app come back by themselves (27 Dec).
+    public nonisolated let returns: BackendSessionReturns
     public nonisolated let sessionRPC: BackendSessionLifecycleRPC
     #if TD_HOST_ACCOUNT_BRIDGE
     public nonisolated let accountRPC: any BackendHOSTAccountChannelInvoking
@@ -301,7 +304,11 @@ public actor BackendCompositionSessions {
             let hookCoordinator = BackendSessionHookCoordinator(lifecycle: lifecycle, attribution: attribution, ledger: ledger)
             let hooks = try BackendSessionHookServer(configuration: dependencies.accounts,
                 sessionEnvironment: BackendSessionEnvironment.sessionVariable, coordinator: hookCoordinator,
-                additionalContext: dependencies.hookAdditionalContext, openLink: dependencies.hookOpenLink)
+                additionalContext: dependencies.hookAdditionalContext, openLink: dependencies.hookOpenLink,
+                callerBelongs: { [manager] id, lineage in
+                    guard manager.list().contains(where: { $0.id == id }) else { return nil }
+                    return manager.pidOf(id).map { lineage.contains($0) } ?? false
+                })
             hookServer = hooks
             let hookInstallation = try BackendSessionHookInstallation(configuration: dependencies.accounts, endpoint: hooks.endpoint,
                 providerSettingsFiles: dependencies.hookSettingsFiles, offerFile: dependencies.hookOfferFile,
@@ -373,6 +380,7 @@ public actor BackendCompositionSessions {
         self.manager = manager; self.ledger = ledger; self.accounts = accounts; self.profiles = profiles; self.vault = vault
         self.broker = broker; self.attribution = attribution; self.launcher = launcher; self.launch = launch; self.lifecycle = lifecycle
         self.sessionTools = sessionTools; self.projectTools = projectTools; self.planner = planner; self.sharedHistory = sharedHistory; self.restore = restore
+        returns = BackendSessionReturns(restore: restore)
         self.switches = switches; self.deferred = deferred; self.hookCoordinator = hookCoordinator; self.hookServer = hookServer
         self.hookInstallation = hookInstallation; self.sessionRPC = sessionRPC; self.accountRPC = accountRPC; self.hookRPC = hookRPC
         self.signIn = signIn; self.quit = quit; self.dependencies = dependencies; self.events = events; self.eventTask = eventTask
@@ -432,7 +440,7 @@ public actor BackendCompositionSessions {
         vault = nil; broker = nil; legacyAccountOwner = nil; hostedControls = controls
         attribution = hosted.accounts; launcher = hosted.launcher; launch = hosted.launch; lifecycle = hosted.lifecycle
         sessionTools = hosted.sessionTools; projectTools = hosted.projectTools; planner = hosted.planner
-        sharedHistory = hosted.sharedHistory; restore = hosted.restore; switches = controls.switches; deferred = controls.deferred
+        sharedHistory = hosted.sharedHistory; restore = hosted.restore; returns = BackendSessionReturns(restore: hosted.restore); switches = controls.switches; deferred = controls.deferred
         hookCoordinator = controls.hookObservation; hookServer = nil; hookInstallation = nil
         self.sessionRPC = sessionRPC; accountRPC = hosted.accountRPC; hookRPC = controls.hooks; signIn = hosted.signIn
         self.quit = quit; self.dependencies = dependencies; self.events = events; self.eventTask = eventTask
@@ -499,7 +507,15 @@ public actor BackendCompositionSessions {
             let rows = try manager.list().map(Self.wire)
             return .array(try await arrivalRows?.project(rows) ?? rows)
         // 27 Oct: this Mac's terminal joining a session gets it drawn as it is now, not its raw tail (`remount`).
-        case "session:scrollback": return .string(manager.remount(try context.argument(0, in: args).requireString("session id", nonempty: true)))
+        // 24 Dec: once a redraw for a new size is finished.
+        case "session:scrollback":
+            let id = try context.argument(0, in: args).requireString("session id", nonempty: true)
+            await manager.cleanScreen(id)
+            // 25 Dec: [id, true] is this Mac's terminal, told also which output is in it already: {text, through?}.
+            guard case .bool(true) = context.argument(1, in: args) else { return .string(manager.remount(id)) }
+            let read = manager.remountNumbered(id)
+            let history = NativeRPCValue.object([.init("text", .string(read.text))])
+            return read.through.map { history.setting("through", .number(Double($0))) } ?? history
         // 28 Oct (Asad: the session follows the device where it was chosen last): [id, cols, rows] the session was
         // chosen on this Mac at its terminal's size. Answers once the program has redrawn for it: who has it now
         // ({here, name, kind, turn}) and whether it was resized.
@@ -541,6 +557,7 @@ public actor BackendCompositionSessions {
         case "session:resize":
             let cols = try Self.dimension(context.argument(1, in: args))
             let rows = try Self.dimension(context.argument(2, in: args))
+            defer { if args.count > 3, case .bool(true) = args[3] { manager.answerSize(id, cols: cols, rows: rows) } }
             try await lifecycle.resize(sessionID: id, cols: cols, rows: rows)
         default: throw BackendSessionFailure.unsupported("This native session send channel is not registered.")
         }
@@ -558,6 +575,17 @@ public actor BackendCompositionSessions {
         var result = try await restore.restore()
         result.notes = notes + result.notes
         return result
+    }
+    private var returning = false
+    /// Once, after the saved tabs came back: from now on a session ended by something outside the app starts again by
+    /// itself, and so do those that ended that way while the app was closed.
+    public func returnEndedSessions(_ work: BackendSessionReturns.Work) async {
+        guard !stopped, !stopping, !returning else { return }
+        returning = true
+        _ = await lifecycle.observe(output: false) { [returns] event in
+            if case .exit(let id, let code) = event { await returns.ended(id, code: code) }
+        }
+        await returns.begin(work, listed: manager.list())
     }
     private func joinSharedHistory() async -> [String] {
         let live = manager.list().filter { $0.exitCode == nil }

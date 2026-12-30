@@ -43,11 +43,12 @@ public enum BackendDeckToolsAppMemory {
             let about = shared.isEmpty ? "Your own memory for \(cwd)." : "This memory is shared: \(shared.joined(separator: ", ")) read\(shared.count == 1 ? "s" : "") and write\(shared.count == 1 ? "s" : "") the same notes, through a link that already exists on disk."
             return .init(spaces: [own], about: about)
         }
-        if caller.kind == .local {
+        if caller.reachesLikeHoot {
+            let mine = caller.kind == .local ? "Your own memory" : "Hoot's memory"
             let own = try await memory.hootSpace(), spaces = own.map { [$0] } ?? []
-            guard let project else { return .init(spaces: spaces, about: "Your own memory.") }
+            guard let project else { return .init(spaces: spaces, about: mine + ".") }
             let folder = try await access.knownFolder(context, project), theirs = try await memory.spacesForProject(folder)
-            return .init(spaces: spaces + theirs, about: theirs.isEmpty ? "Your own memory; \(folder) has no memory or knowledge kept yet." : "Your own memory, and \(folder)'s memory and knowledge, read-only, for planning.")
+            return .init(spaces: spaces + theirs, about: theirs.isEmpty ? "\(mine); \(folder) has no memory or knowledge kept yet." : "\(mine), and \(folder)'s memory and knowledge, read-only, for planning.")
         }
         throw K.refused("The memory of the agents on this computer is read on this computer only.")
     }

@@ -64,7 +64,7 @@ struct CloudGateUITests {
         #expect(NativeSettingsNavigation.item("cloud")?.id == "cloud") // inside Profile since 15 Nov
         #expect(NativeScreens.registered.filter { $0 == "settings:cloud" }.count == 1)
         // Rendered proof goes under the agreed scratch root whatever launched the tests (no runner environment needed).
-        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112").resolvingSymlinksInPath()
+        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112").resolvingSymlinksInPath()
         let root = approved.appendingPathComponent("a-gate-render-" + UUID().uuidString + "/proof")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         for dark in [false, true] {

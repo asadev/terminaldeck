@@ -43,6 +43,12 @@ public final class BackendHOSTRuntime: @unchecked Sendable {
         } catch { server.stopListening(); throw error }
     }
     public func stopAccepting() { server.stopListening() }
+    /// A terminal a person opened himself: what still runs after its tab was closed (nohup, disown) outlived the hang-up
+    /// on purpose, as in Terminal.app. What an AI's session or a task left behind is still cleaned up.
+    static func leavesJobsRunning(_ launch: BackendHOSTProtocol.Launch) -> Bool {
+        launch.metadata.provider == "shell" && launch.ownerIndependent == true && launch.input.chat != true && launch.input.taskID == nil
+            && (launch.input.origin == nil || launch.input.origin == .user)
+    }
 }
 
 private final class BackendHOSTRuntimeState: @unchecked Sendable {
@@ -60,6 +66,7 @@ private final class BackendHOSTRuntimeState: @unchecked Sendable {
     private var chatLaunches: [String: BackendHOSTProtocol.Launch] = [:]
     private var chatPIDs: [String: Int32] = [:]
     private var launches: [String: BackendHOSTProtocol.Launch] = [:]
+    private var ownTerminals: Set<String> = []
     private let requiredDecisions: BackendPCDecisionRequiredSessions
     init(inventory: BackendHOSTOrphanInventory, manager: BackendPTYManager, factory: BackendHOSTRuntime.ResourceFactory?, paths: BackendHOSTPaths) throws {
         requiredDecisions = try BackendPCDecisionRequiredSessions(directory: paths.directory)
@@ -132,6 +139,7 @@ private final class BackendHOSTRuntimeState: @unchecked Sendable {
         try inventory.record(sessionID: id, hostPID: getpid(), pid: pid,
                              renewalFolder: NativeSignInRenewal.folder(command: launch.command, arguments: launch.arguments, environment: launch.environment))
         try inventory.observeDescendants(sessionID: id)
+        if BackendHOSTRuntime.leavesJobsRunning(launch) { lock.withLock { _ = ownTerminals.insert(id) } }
         if launch.ownerIndependent != true, let owner = lock.withLock({ resources }) {
             try BackendHOSTPreExecAwait.run {
                 try await owner.bindBeforeExec(launch, pid: pid)
@@ -272,9 +280,15 @@ private final class BackendHOSTRuntimeState: @unchecked Sendable {
         }
         var complete = false
         defer { if !complete { lock.withLock { quiescing = false } } }
-        for entry in try inventory.list() {
+        let own = lock.withLock { ownTerminals }, recorded = try inventory.list()
+        for entry in recorded where !own.contains(entry.record.sessionID) {
             let proof = try await inventory.stopOwned(sessionID: entry.record.sessionID)
             guard proof.clean else { throw BackendHOSTFailure.remote("Owned session descendants have not all exited.") }
+        }
+        // Only leaving when idle: no longer tracked, and left running. Stop Everything (`confirmStop`) still ends them.
+        for entry in recorded where own.contains(entry.record.sessionID) {
+            _ = try inventory.abandon(sessionID: entry.record.sessionID)
+            lock.withLock { _ = ownTerminals.remove(entry.record.sessionID) }
         }
         if let owner = lock.withLock({ resources }) {
             #if TD_HOST_ACCOUNT_BRIDGE
@@ -287,6 +301,9 @@ private final class BackendHOSTRuntimeState: @unchecked Sendable {
     func confirmStop() async throws {
         guard !manager.list().contains(where: { $0.exitCode == nil }), await manager.drain() else { throw BackendHOSTFailure.unavailable }
         lock.withLock { quiescing = true }
+        // 25 Dec: also when the stop is not confirmed. The mark left on refused every session, account and chat call,
+        // and every later app, until the Mac was restarted.
+        defer { lock.withLock { quiescing = false } }
         for entry in try inventory.list() {
             let proof = try await inventory.stopOwned(sessionID: entry.record.sessionID)
             guard proof.clean else { throw BackendHOSTFailure.remote("Recorded session descendants still need cleanup.") }
@@ -298,7 +315,6 @@ private final class BackendHOSTRuntimeState: @unchecked Sendable {
             try await owner.stop()
             #endif
         }
-        lock.withLock { quiescing = false }
     }
 }
 

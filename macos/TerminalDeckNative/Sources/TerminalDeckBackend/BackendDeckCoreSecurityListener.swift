@@ -117,7 +117,8 @@ final class BackendDeckCoreSecurityListener: @unchecked Sendable {
     private var peers: [UUID: Peer] = [:]
     private var starting: CheckedContinuation<Int, any Error>?
 
-    init(handler: @escaping Handler) { self.handler = handler }
+    private let maximumConnections: Int
+    init(handler: @escaping Handler, maximumConnections: Int = 128) { self.handler = handler; self.maximumConnections = maximumConnections }
 
     func start(port: Int) async throws -> Int {
         guard (0...65_535).contains(port) else { throw BackendSessionFailure.invalidInput("The requested MCP port is invalid.") }
@@ -148,7 +149,13 @@ final class BackendDeckCoreSecurityListener: @unchecked Sendable {
                     }
                     listener.newConnectionHandler = { [weak self] connection in
                         guard let self else { connection.cancel(); return }
-                        guard self.peers.count < 128 else { connection.cancel(); return }
+                        // Full: a connection that has not sent its whole request yet (nothing has checked its key) makes
+                        // room, the oldest first, so nobody can hold the door shut by connecting and saying nothing.
+                        // A request that is being answered is never cut off for a new one.
+                        if self.peers.count >= self.maximumConnections {
+                            guard let idle = self.peers.values.filter(\.isWaitingForRequest).min(by: { $0.openedAt < $1.openedAt }) else { connection.cancel(); return }
+                            idle.close()
+                        }
                         guard case .hostPort(let host, _) = connection.endpoint,
                               ["127.0.0.1", "::1"].contains(host.debugDescription) else { connection.cancel(); return }
                         let id = UUID()
@@ -187,6 +194,8 @@ final class BackendDeckCoreSecurityListener: @unchecked Sendable {
         private var receivedHeaders = false
         private var closed = false
         private var dispatched = false
+        let openedAt = DispatchTime.now()
+        var isWaitingForRequest: Bool { !dispatched }
         private var task: Task<Void, Never>?
         private var deadline: DispatchWorkItem?
 
@@ -239,7 +248,9 @@ final class BackendDeckCoreSecurityListener: @unchecked Sendable {
             if parser.hasHeaders && !receivedHeaders {
                 receivedHeaders = true; deadline?.cancel()
                 let bodyDeadline = DispatchWorkItem { [weak self] in self?.reply(.empty(408)) }
-                deadline = bodyDeadline; queue.asyncAfter(deadline: .now() + .seconds(300), execute: bodyDeadline)
+                deadline = bodyDeadline
+                // At most 256 KiB from this Mac itself: 30 seconds is ample, 300 only served whoever holds the line.
+                queue.asyncAfter(deadline: .now() + .seconds(30), execute: bodyDeadline)
             }
             guard let request else { return }
             dispatched = true

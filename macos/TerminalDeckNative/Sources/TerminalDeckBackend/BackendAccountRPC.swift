@@ -258,6 +258,7 @@ public actor BackendAccountRPC {
             guard using.isEmpty else { throw BackendAccountFailure(using.refusal("This account")) }
             let removed = try await accounts.deleteProfile(id: id(0), deleteFiles: argument(1)["deleteFiles"].bool == true)
             var value = NativeRPCValue.object([.init("removed", .bool(removed.removed)), .init("filesDeleted", .bool(removed.filesDeleted)), .init("credentialsRetained", .bool(removed.credentialsRetained))])
+            if let backup = removed.backup { value = value.setting("backupPath", .string(backup)) }
             if let warning = removed.warning { value = value.setting("warning", .string(warning)) }
             return value
         case "profiles:remove-copy":

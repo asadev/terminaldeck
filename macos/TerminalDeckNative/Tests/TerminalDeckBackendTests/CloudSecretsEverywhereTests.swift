@@ -276,10 +276,6 @@ struct CloudSecretsEverywhereTests {
         await service.loseNextIndex()
         #expect(await putter.put(try made(["one": "fixture-1c", "two": "fixture-2b"]), epoch: 1, throughSeq: "8") == .later)
         #expect(await putter.put(try made(["one": "fixture-1c", "two": "fixture-2b"]), epoch: 1, throughSeq: "8") == .put(count: 2, pieces: 0))
-        // His phones setting: both kinds leave the shelf, once.
-        #expect(await putter.clear() == .cleared)
-        #expect(await putter.clear() == .unchanged)
-        #expect(await service.stored.isEmpty)
     }
 }
 
@@ -293,6 +289,26 @@ extension CloudSecretsEverywhereTests {
     private func round(_ putter: BackendCloudShelfSealedPutter, _ feed: SealedMaterialBox, _ sealer: CloudSecretsShelfSealer,
                        _ notes: SealedNotes, _ clock: SealedClock) -> BackendCloudShelfSealedRound {
         BackendCloudShelfSealedRound(putter: putter, material: { feed.material(sealer) }, note: { notes.add($0) }, clock: { clock.now })
+    }
+
+    // d24 U6. Saved passwords kept off his phones: the service took the list off itself, so this Mac asks it for nothing
+    // and tries nothing again; when he allows his phones again the whole list goes up, not "unchanged".
+    @Test func keptOffHisPhonesAsksTheServiceForNothingAndTheListReturnsWhole() async throws {
+        let (sealer, service, putter, feed, notes, clock) = try sealedRig()
+        let r = round(putter, feed, sealer, notes, clock)
+        feed.set(records: Self.twoSources(), failed: [:])
+        _ = await r.run(throughSeq: "1", from: nil, atLaunch: true, signal: ["1"])
+        #expect(await service.stored.count == 2)
+        await service.clearItself()                                                // his setting went on: the service's own step
+        let calls = await service.calls
+        let off = BackendCloudShelfSealedRound(putter: putter, material: { .keptOff }, note: { notes.add($0) }, clock: { clock.now })
+        _ = await off.run(throughSeq: "2", from: nil, atLaunch: true, signal: ["2"])
+        #expect(await service.calls == calls)
+        #expect(await off.retryAt == nil)
+        #expect(notes.lines.last == "cloud shelf: sealed: kept off your phones by your setting")
+        let on = round(putter, feed, sealer, notes, clock)                          // allowed again
+        _ = await on.run(throughSeq: "3", from: nil, atLaunch: true, signal: ["3"])
+        #expect(await service.stored.count == 2)
     }
 
     // 11 (review S1). While API keys cannot be read, an entry he removed from a source that reads fine leaves his phones.
@@ -368,6 +384,13 @@ extension CloudSecretsEverywhereTests {
         #expect(failed == ["tasks": "could not be read"])
     }
 
+    /// 24 Dec: ten kinds that only wait for another Mac read as "could not be read" in the log.
+    @Test func aKindThatWaitsIsNotCalledUnreadable() {
+        #expect(BackendCloudShelfSealed.reason(BackendCloudFilesWaiting()) == "waits until your other Macs have the newer app")
+        #expect(BackendCloudShelfSealed.reason(BackendCloudOwnerNotReady()) == "waits for a part of the app that is not ready yet")
+        #expect(BackendCloudShelfSealed.reason(CloudFailure.unavailable) == "could not be read")
+    }
+
     /// Made-up records of two sources: an API key and an MCP server sign-in.
     nonisolated static func twoSources(apiKey: String = "fixture-api-key-31f0") -> [CloudSecretRecord] {
         [CloudSecretRecord(sourceId: "api", recordId: "fixture-api", domain: CloudSecretsDomain.apiKey.rawValue, payload: .init(apiValue("Fixture API", key: apiKey))),
@@ -423,6 +446,100 @@ extension CloudSecretsEverywhereTests {
     }
 }
 
+// d24 (24 Dec): the first long list for his phones held every other Cloud request of the account for 16 minutes.
+extension CloudSecretsEverywhereTests {
+    /// The fake service behind a clock of its own: storing one piece takes `perPiece` ms, a rest takes what it asks.
+    private func pacedRig(perPiece: Int64) -> (FakeSealedShelf, BackendCloudShelfSealedPutter, SealedPace, SealedNotes) {
+        let service = FakeSealedShelf(), pace = SealedPace(), notes = SealedNotes()
+        let putter = BackendCloudShelfSealedPutter(send: { method, path, body in
+            if path == "/shelf/sealed/pieces" {
+                let count = (try NativeRPCValue.parseJSON(body)["pieces"].elements ?? []).count
+                pace.call(pieces: count, ms: Int64(count) * perPiece)
+            }
+            return try await service.handle(method, path, body)
+        }, file: nil, elapsed: { pace.now }, rest: { pace.rest($0) }, note: { notes.add($0) })
+        return (service, putter, pace, notes)
+    }
+    private static func keys(_ count: Int) -> [CloudSecretRecord] {
+        (0..<count).map { CloudSecretRecord(sourceId: "api", recordId: "fixture-" + String($0), domain: CloudSecretsDomain.apiKey.rawValue,
+                                           payload: .init(apiValue("Fixture " + String($0), key: "fixture-key-" + String($0)))) }
+    }
+
+    @Test func aLongListLeavesMostOfTheTimeToSync() async throws {
+        let sealer = try CloudSecretsShelfSealer.make(root: Data(repeating: 4, count: 32), sub: CloudSecretsFixtureServer.sub, epoch: 1)
+        let (service, putter, pace, notes) = pacedRig(perPiece: 500)
+        let made = try BackendCloudShelfSealed.pieces(.savedPasswords, items: BackendCloudShelfSealed.items(Self.keys(42), projectNames: [:])[.savedPasswords] ?? [],
+                                                      sealer: sealer, putId: UUID().uuidString.lowercased(), madeAt: 1, madeBy: "Studio Mac")
+        #expect(await putter.put(made, epoch: 1, throughSeq: "1") == .put(count: 42, pieces: 42))
+        #expect(await service.stored.count == 42)
+        #expect(pace.calls.map { $0.pieces } == Array(repeating: 4, count: 10) + [2])
+        #expect(pace.calls.allSatisfy { $0.ms <= 2_000 })                                  // no call holds the account for long
+        #expect(pace.rests == pace.calls.map { $0.ms * 2 })                                // and sync has twice its time after it
+        #expect(notes.lines.isEmpty)
+    }
+
+    @Test func aLongListGoesUpInSlicesAndNoPieceTwice() async throws {
+        let sealer = try CloudSecretsShelfSealer.make(root: Data(repeating: 4, count: 32), sub: CloudSecretsFixtureServer.sub, epoch: 1)
+        let (service, putter, pace, notes) = pacedRig(perPiece: 500)
+        let feed = SealedMaterialBox(), clock = SealedClock()
+        let r = round(putter, feed, sealer, notes, clock)
+        feed.set(records: Self.keys(300), failed: [:])
+        var rounds = 1
+        _ = await r.run(throughSeq: "1", from: nil, atLaunch: true, signal: ["1"])
+        #expect(await service.index["savedPasswords"] == nil)                                               // the list never goes up before its last piece
+        #expect(notes.lines.last?.contains("saved passwords: 124 sent, 176 left") == true)
+        while await service.index["savedPasswords"] == nil, rounds < 6 {
+            #expect(await r.retryAt == clock.now + BackendCloudShelf.settleMs)
+            clock.now += BackendCloudShelf.settleMs
+            #expect(await r.retryDue())
+            _ = await r.run(throughSeq: "1", from: nil, atLaunch: false, signal: ["1"])
+            rounds += 1
+        }
+        #expect(rounds == 3)
+        #expect(await service.stored.count == 300)
+        #expect(pace.calls.reduce(0) { $0 + $1.pieces } == 300)                            // nothing twice
+        #expect(await putter.state.kinds["savedPasswords"]?.putAt == clock.now)
+    }
+
+    @Test func aSlowCallNamesItsRouteAndNothingElse() async throws {
+        let sealer = try CloudSecretsShelfSealer.make(root: Data(repeating: 4, count: 32), sub: CloudSecretsFixtureServer.sub, epoch: 1)
+        let (_, putter, _, notes) = pacedRig(perPiece: 15_500)
+        let made = try BackendCloudShelfSealed.pieces(.savedPasswords, items: BackendCloudShelfSealed.items(Self.keys(2), projectNames: [:])[.savedPasswords] ?? [],
+                                                      sealer: sealer, putId: UUID().uuidString.lowercased(), madeAt: 1, madeBy: "Studio Mac")
+        #expect(await putter.put(made, epoch: 1, throughSeq: "1") == .put(count: 2, pieces: 2))
+        #expect(notes.lines == ["list for the phones: one Cloud call took 31 s (shelf/sealed/pieces)"])
+    }
+}
+
+extension CloudSecretsEverywhereTests {
+    @Test func aListThisMacWouldNotSendDoesNotLookLikeASilentService() async throws {
+        let sealer = try CloudSecretsShelfSealer.make(root: Data(repeating: 4, count: 32), sub: CloudSecretsFixtureServer.sub, epoch: 1)
+        for (failure, words) in [(CloudFailure.invalidRequest, "not sent: refused on this Mac"), (CloudFailure.unavailable, "no answer")] {
+            let service = FakeSealedShelf()
+            let putter = BackendCloudShelfSealedPutter(send: { method, path, body in
+                if path == "/shelf/sealed/index" { throw failure }
+                return try await service.handle(method, path, body)
+            }, file: nil)
+            let made = try BackendCloudShelfSealed.pieces(.savedPasswords, items: BackendCloudShelfSealed.items(Self.twoSources(), projectNames: [:])[.savedPasswords] ?? [],
+                                                          sealer: sealer, putId: UUID().uuidString.lowercased(), madeAt: 1, madeBy: "Studio Mac")
+            #expect(await putter.put(made, epoch: 1, throughSeq: "1") == .later)
+            #expect(await putter.lastRefusal == words)
+        }
+    }
+}
+
+/// Time that moves only when a call or a rest takes it.
+final class SealedPace: @unchecked Sendable {
+    private let lock = NSLock()
+    private var at: Int64 = 0
+    private var made: [(pieces: Int, ms: Int64)] = []
+    private var rested: [Int64] = []
+    var now: Int64 { lock.withLock { at } }
+    var calls: [(pieces: Int, ms: Int64)] { lock.withLock { made } }
+    var rests: [Int64] { lock.withLock { rested } }
+    func call(pieces: Int, ms: Int64) { lock.withLock { at += ms; made.append((pieces, ms)) } }
+    func rest(_ ms: Int64) { lock.withLock { at += ms; rested.append(ms) } }
+}
 /// A saved-passwords source that cannot be read (fixture).
 final class SealedFailingStore: CloudSecretsLogicalStore, @unchecked Sendable {
     let sourceId = "tasks"
@@ -466,8 +583,12 @@ actor FakeSealedShelf {
     var kindOf: [String: String] = [:]
     var index: [String: Data] = [:]
     var loseIndex = false
+    var calls = 0
     func loseNextIndex() { loseIndex = true }
+    /// What the service does by itself when he keeps saved passwords off his phones.
+    func clearItself() { stored = [:]; kindOf = [:]; index = [:] }
     func handle(_ method: String, _ path: String, _ body: Data) throws -> (status: Int, data: Data) {
+        calls += 1
         let raw = try NativeRPCValue.parseJSON(body)
         switch path {
         case "/shelf/sealed/missing":
@@ -487,9 +608,6 @@ actor FakeSealedShelf {
             stored = stored.filter { named.contains($0.key) || kindOf[$0.key] != kind }
             index[raw["kind"].string ?? ""] = body
             return (200, Data(#"{"accepted":true,"asOf":1}"#.utf8))
-        case "/shelf/sealed/clear":
-            stored = [:]; index[raw["kind"].string ?? ""] = nil
-            return (200, Data("{}".utf8))
         default:
             return (404, Data())
         }

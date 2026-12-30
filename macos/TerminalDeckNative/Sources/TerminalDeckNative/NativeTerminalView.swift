@@ -13,6 +13,8 @@ class DeckTerminalView: TerminalView {
     weak var host: NativeTerminalSession?
     /// Selecting copies, as General → Copy on select says.
     var copyOnSelect = false
+    /// Where Copy puts the text; tests use their own.
+    var clipboard = NSPasteboard.general
     /// The session has ended: no keystroke goes anywhere, and the caret is gone.
     private(set) var frozen = false
     /// Warm screens remain mounted. Being in a window does not mean this prompt is on show.
@@ -207,14 +209,12 @@ class DeckTerminalView: TerminalView {
     }
 
     /// Put the selection on the clipboard, if there is one — never an empty string,
-    /// which would wipe whatever was copied somewhere else.
+    /// which would wipe whatever was copied somewhere else. A program that has printed
+    /// over the selected text since does not matter: what he highlighted is copied.
     func copySelection() {
-        guard selection.active else { return }
-        let text = selection.getSelectedText()
-        guard !text.isEmpty else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        guard let text = selection.textToCopy else { return }
+        clipboard.clearContents()
+        clipboard.setString(text, forType: .string)
     }
 
     override func copy(_ sender: Any) {
@@ -305,6 +305,7 @@ final class DeckTerminalContainer: NSView {
         self.terminal = terminal
         super.init(frame: .zero)
         wantsLayer = true
+        clipsToBounds = true // a terminal waiting for its new size is still as large as it was
         addSubview(terminal)
     }
 
@@ -322,7 +323,13 @@ final class DeckTerminalContainer: NSView {
         let frame = NSRect(x: inset.left, y: inset.top,
                            width: max(0, bounds.width - inset.left - inset.right),
                            height: max(0, bounds.height - inset.top - inset.bottom))
-        if terminal.frame != frame { terminal.frame = frame }
+        if terminal.frame != frame {
+            if terminal.host?.takesFrameNow(frame) ?? true { terminal.frame = frame }
+            else {
+                // Its last lines stay in sight until the text is there for the new size.
+                terminal.setFrameOrigin(NSPoint(x: frame.minX, y: min(frame.minY, frame.maxY - terminal.frame.height)))
+            }
+        }
         if window != nil { terminal.host?.layoutSettled() }
     }
 

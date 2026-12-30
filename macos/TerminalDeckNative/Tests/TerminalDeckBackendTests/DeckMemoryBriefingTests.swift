@@ -423,7 +423,9 @@ final class DeckMemoryBriefingTests: XCTestCase {
     XCTAssertTrue(tool.description.hasPrefix("Call first in any conversation about the person's projects"))
     XCTAssertEqual(tool.advertisedValue["annotations"]["readOnlyHint"], .bool(true))
     XCTAssertTrue(BackendUIGMemoryDiscovery.showsTool(tool))
-    XCTAssertTrue(tool.visible(to: nil, caller: .init(kind: .key, tiers: [.read])))
+    // Since 16 Dec the briefing belongs to a key that stands in for Hoot (release grant "agent-door").
+    XCTAssertFalse(tool.visible(to: nil, caller: .init(kind: .key, tiers: [.read])))
+    XCTAssertTrue(tool.visible(to: nil, caller: .init(kind: .key, tiers: [.read, .act, .alter], keyID: "door", askFirst: false, agentDoor: true)))
     XCTAssertTrue(tool.visible(to: nil, caller: .local))
     XCTAssertTrue(DeckMemoryTools.sessionToolNames.contains(tool.wireName))
     XCTAssertTrue(BackendOrdinarySessionToolGrant.names.contains(tool.wireName))

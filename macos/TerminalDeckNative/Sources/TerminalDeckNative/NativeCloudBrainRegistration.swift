@@ -619,7 +619,9 @@ enum NativeCloudBrainRegistration {
                 stateRoot: NativeCloudLaunch.folder(context.dataRoot).appendingPathComponent(context.subjectHash + "/boot-files", isDirectory: true),
                 now: { engine.serviceTime() ?? Int64(Date().timeIntervalSince1970 * 1000) })
             boot = made
+            await made.watchPlaces()
             await made.setAutoAccept(automatic)
+            await made.setFileKindsGate { await NativeCloudFileKindsGate.open() }
             await NativeCloudAISettings.attachBoot(made, subjectHash: context.subjectHash)
             await made.setHomeResolver { kind, identity in try await NativeCloudBootPlaces.resolveHome(kind, identity: identity, file: foldersFile) }
             await made.setProjectResolver { project, root in try await NativeCloudBootPlaces.resolveProject(project, root: root, file: foldersFile) }
@@ -837,6 +839,9 @@ enum NativeCloudBrainRegistration {
         /// folder's way (read the Cloud first, the every-Mac gate, nothing overwritten without a kept version). Called again
         /// (page opened, a project added or moved), it hands the owner the current project folders.
         private var projectFolders: BackendCloudFolder?
+        /// fix11 C09: the running project folders' owner, for the Your Cloud page's "Not on this Mac · Bring back" and
+        /// its Bin (`NativeCloudDeleteOwners.all`). nil while project folders are not running for this identity.
+        func projectFoldersOwner() -> BackendCloudFolder? { stopped ? nil : projectFolders }
         private func enableProjectFolders(_ context: Context) async throws {
             guard NativeCloudBrainRegistration.rowsHere(context.dataRoot).contains(CloudProjectFoldersRules.inventoryRow), !stopped,
                   CloudProjectFoldersRules.isOn() else { return }
@@ -987,7 +992,7 @@ enum NativeCloudBrainRegistration {
                 try BackendArrivalBackgroundAccountClient(deviceId: device, current: {}, wire: { operation, body in
                     try await transport.background(operation, body: body)
                 })
-            }, claimSupportFile: claimSupport, log: log)
+            }, renewAll: { try await transport.backgroundRenewAll(body: $0) }, claimSupportFile: claimSupport, log: log)
             backgroundClaims = claims
             let routines = routinesOn ? owners.0 : nil, devServers = devOn ? owners.1 : nil
             if let routines { routinesEngine = routines.engine }
@@ -1174,11 +1179,12 @@ enum NativeCloudBrainRegistration {
             await NativeCloudReleasedProgressOwners.bind(memory: store, to: engine, lifetime: accountBinding)
             // Memory seat (one rule, phase 2): the account's Macs as known now (the account wiring keeps it current).
             // Read with its number in one step: a newer status published meanwhile is never replaced by this one.
-            let (macs, generation, devices) = await MainActor.run {
+            let (macs, generation, devices, seen) = await MainActor.run {
                 let snapshot = NativeCloudAccount.shared.snapshot
-                return (DeckMemoryStore.oneRuleAccountMacs(snapshot), NativeCloudAccount.shared.oneRuleMacsGeneration, snapshot.devices)
+                return (DeckMemoryStore.oneRuleAccountMacs(snapshot), NativeCloudAccount.shared.oneRuleMacsGeneration, snapshot.devices,
+                    DeckMemoryStore.oneRuleAccountMacsSeen(snapshot))
             }
-            await store.cloudOneRuleSetAccountMacs(macs, generation: generation)
+            await store.cloudOneRuleSetAccountMacs(macs, generation: generation, seen: seen)
             // Delete rule (L1): the Macs' shown names for the Bin's groups (never an id as a name).
             try? await store.cloudDeleteSetDevices(devices)
             // Memory that waited for a project which now exists on this Mac is placed. MAC-NEXT-7: when projects travel

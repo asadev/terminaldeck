@@ -42,6 +42,9 @@ extension BackendRemoteGuest {
     static let offerWaitMs = 12_000, linkDeadlineMs = 15_000
     /// Messages waiting for the link: at most this many bytes (more means the link failed).
     static let mostWaitingBytes = 4 * 1024 * 1024
+    /// Messages off the link not handled yet, held for the host's marker included (one message is at most 4 MiB): more
+    /// means this Mac cannot keep up, and the link starts again.
+    static let mostInboxBytes = 16 * 1024 * 1024
 }
 
 /// H.264 as the host sends it (`sims.video`: AVCC NAL units, SPS/PPS on keyframes), decoded here into pictures.

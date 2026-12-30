@@ -16,7 +16,7 @@ struct CloudAccountAssemblyUITests {
         #expect(NativeCloudApplication.isTestProcess)
         #expect(throws: CloudFailure.unsafeConfiguration) {
             _ = try NativeCloudApplication.assemble(configuration: config,
-                dataRoot: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/a-forbidden-" + UUID().uuidString), protectedStore: protected,
+                dataRoot: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a-forbidden-" + UUID().uuidString), protectedStore: protected,
                 trustSlot: { _ in calls.read(); return .init(read: { nil }, write: { _ in }) })
         }
         #expect(calls.count == 0)

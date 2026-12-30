@@ -74,7 +74,7 @@ public actor BackendCloudBrowserPasswordStore: CloudSecretsLogicalStore {
 
 /// One logical source/domain for every profile. Profile enumeration is injected and exhaustive;
 /// an unavailable browser owner throws rather than offering an empty successful inventory.
-public actor BackendCloudBrowserPasswordsDomain: CloudSecretsLogicalStore {
+public actor BackendCloudBrowserPasswordsDomain: CloudSecretsLogicalStore, CloudImportRetryReadiness {
   public nonisolated static let source = "browser-passwords"
   public nonisolated let sourceId = BackendCloudBrowserPasswordsDomain.source
   public nonisolated let inventoryRow = "I22"
@@ -112,6 +112,11 @@ public actor BackendCloudBrowserPasswordsDomain: CloudSecretsLogicalStore {
             result.updateValue(store, forKey: store.profileId) == nil else { throw CloudFailure.invalidRequest }
     }
     return result
+  }
+  public func importRetryReadiness() async throws -> String? {
+    // Profile identities only: neither open the password stores nor read a password to notice a new route.
+    let profiles = try await routes().keys.sorted()
+    return CloudSecretsCrypto.hash(try CloudSecretsCanonical.encode(profiles))
   }
   private func logicalValue(_ record: CloudSecretRecord) throws -> BackendCloudBrowserPassword {
     let value = try BackendCloudSecretsRecords.decode(BackendCloudBrowserPassword.self, record, source: sourceId, domain: domain)

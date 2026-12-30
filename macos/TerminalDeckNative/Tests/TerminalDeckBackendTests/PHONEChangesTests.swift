@@ -81,6 +81,38 @@ final class PHONEChangesTests: XCTestCase {
         } catch let error as NativeRPCError { XCTAssertEqual(error.code, "unauthorized") }
     }
 
+    /// 25 Dec: a guest lent a part of a repository, or a folder holding a link out of it, gets nothing of the rest.
+    func testAGuestIsKeptToTheFolderItWasLent() async throws {
+        let (repo, _) = try repository(), changes = changes(), files = FileManager.default
+        let docs = repo.appendingPathComponent("docs"), lent = repo.deletingLastPathComponent().appendingPathComponent("lent")
+        try files.createDirectory(at: docs, withIntermediateDirectories: true)
+        try files.createDirectory(at: lent, withIntermediateDirectories: true)
+        try "kept\n".write(to: docs.appendingPathComponent("d.txt"), atomically: true, encoding: .utf8)
+        try sh(repo, "add", "docs"); try sh(repo, "commit", "-q", "-m", "first docs")
+        try "SECRET\n".write(to: repo.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+        let link = lent.appendingPathComponent("link")
+        try files.createSymbolicLink(at: link, withDestinationURL: repo)
+        for (folder, grant) in [(docs, docs), (link, lent)] {
+            let host = Self.host(level: .full, folders: [grant.path])
+            for frame in [#"{"t":"git.status","path":"\#(folder.path)"}"#, #"{"t":"git.diff","path":"\#(folder.path)","file":".env","untracked":true}"#,
+                          #"{"t":"git.diff","path":"\#(folder.path)","file":"a.txt"}"#] {
+                do { _ = try await changes.read(XCTUnwrap(parse(frame)), host: host); XCTFail("refused: " + frame) }
+                catch let error as NativeRPCError { XCTAssertEqual(error.code, "unauthorized") }
+            }
+            for frame in [#"{"t":"git.commit","path":"\#(folder.path)","message":"x"}"#, #"{"t":"git.push","path":"\#(folder.path)"}"#] {
+                do { _ = try await changes.write(XCTUnwrap(parse(frame)), host: host); XCTFail("refused: " + frame) }
+                catch let error as NativeRPCError { XCTAssertEqual(error.code, "unauthorized") }
+            }
+        }
+        XCTAssertTrue(try sh(repo, "log", "-1", "--format=%s").contains("first"), "nothing was committed")
+        // The owner's own device still sees the repository from a folder inside it, under the path it asked for.
+        let own = try await changes.read(XCTUnwrap(parse(#"{"t":"git.status","path":"\#(docs.path)"}"#)), host: Self.host(level: .look, folders: [], unrestricted: true))
+        XCTAssertEqual(own.value["status"]["repo"].bool, true); XCTAssertEqual(own.value["status"]["cwd"].string, docs.path)
+        // A guest lent a folder above the repository sees it, under the path it asked for.
+        let whole = try await changes.read(XCTUnwrap(parse(#"{"t":"git.status","path":"\#(repo.path)"}"#)), host: Self.host(level: .look, folders: [repo.deletingLastPathComponent().path]))
+        XCTAssertEqual(whole.value["status"]["repo"].bool, true); XCTAssertEqual(whole.value["status"]["cwd"].string, repo.path)
+    }
+
     func testCommitThenPushSetsTheUpstream() async throws {
         let (repo, remote) = try repository(), changes = changes(), host = Self.host(level: .full, folders: [repo.path])
         let refused = try await changes.write(XCTUnwrap(parse(#"{"t":"git.commit","path":"\#(repo.path)","message":"x"}"#)), host: Self.host(level: .work, folders: [repo.path]))

@@ -86,6 +86,33 @@ final class BackendRemoteServeMachinesTestsPanelsMCP: XCTestCase {
         XCTAssertEqual(calls.map { String($0.line.split(separator: " ")[1]) }, ["remove", "add"])
         XCTAssertTrue(calls[1].line.contains("-e API_KEY=secret-value")); XCTAssertTrue(calls[1].line.contains("-- npx -y @me/thing --verbose"))
     }
+    /// The app's own wiring: the real service, its saved file and the real writer. Only starting `claude` is recorded.
+    func testEditThroughTheRealServiceKeepsArgumentsAndVariables() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("panel-mcp-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try Data(#"{"mcpServers":{"mine":{"command":"npx","args":["-y","@me/thing","--key","${MY_KEY}"],"env":{"API_KEY":"secret-value"}}}}"#.utf8)
+            .write(to: home.appendingPathComponent(".claude.json"))
+        let runs = McpParityRuns()
+        let service = BackendMcpClientService(writer: .init(configuration: .init(home: home.path, environment: ["HOME": home.path, "MY_KEY": "expanded-secret"]),
+            loginPath: { "/usr/bin" }, run: { command, args, env, cwd, timeout in try await runs.run(command, args, env, cwd, timeout) }))
+        let panel = BackendRemotePanelMCP.provider(.init(mcp: service)), act = try XCTUnwrap(panel.act)
+        let context = NativeRPCContext(caller: .nativeApp, ownerID: "test")
+        let payload = try await panel.read(.init(path: home.path, scope: nil, query: nil), context)
+        let form = try XCTUnwrap(try row(payload)["actions"].elements?.first { $0["id"].string == "edit" }?["fields"].elements)
+        let command = try XCTUnwrap(form.first { $0["id"].string == "command" }?["value"].string)
+        XCTAssertEqual(command, "npx -y @me/thing --key ${MY_KEY}")
+        XCTAssertFalse(payload.compact.contains("expanded-secret")); XCTAssertFalse(payload.compact.contains("secret-value"))
+        var fields: [String: String] = [:]
+        for field in form { if let id = field["id"].string { fields[id] = field["value"].string ?? "" } }
+        XCTAssertTrue(fields.values.contains("API_KEY="))
+        fields["command"] = command + " --verbose"
+        let done = try await act(.init(panel: .init(path: home.path, scope: nil, query: nil), action: "edit", id: "user:mine", fields: fields), context)
+        XCTAssertEqual(done["notice"].string, "mine was changed.")
+        let calls = await runs.snapshot().filter { $0.command == "claude" }
+        XCTAssertEqual(calls.map { $0.args[1] }, ["remove", "add"])
+        XCTAssertEqual(calls.last?.args, ["mcp", "add", "--scope", "user", "mine", "-e", "API_KEY=secret-value", "--", "npx", "-y", "@me/thing", "--key", "${MY_KEY}", "--verbose"])
+    }
     func testClearedEnvironmentBoxDropsVariableThroughRealMergeAndWriter() async throws {
         let rig = BackendRemoteServeMachinesTestsPanelsMCPRig()
         _ = try await act(rig, "edit", id: "user:mine", fields: ["name": "mine", "command": "npx -y @me/thing", "url": "", "scope": "user", "env.4": ""])

@@ -27,7 +27,7 @@ public final class BackendHOSTAppRelayServer: @unchecked Sendable {
     public init(paths: BackendHOSTPaths, host: BackendHOSTProtocol.Hello) throws {
         guard host.hostPID == getpid(), host.protocolVersion == BackendHOSTProtocol.version else { throw BackendHOSTFailure.authentication }
         self.host = host; secret = try paths.secret(create: false)
-        try paths.prepare(); path = paths.directory.appendingPathComponent("app-relay.sock").path
+        try paths.prepare(); path = paths.relaySocket
         var address = try BackendHOSTSocket.address(path), info = stat()
         if lstat(path, &info) == 0 {
             if let connected = try? BackendHOSTSocket.connect(path) { Darwin.close(connected); throw BackendHOSTFailure.unavailable }
@@ -69,7 +69,7 @@ public final class BackendHOSTAppRelayServer: @unchecked Sendable {
               !context.cancellation.isCancelled else { return .failure("This caller is not permitted to use that tool.") }
         let payload: BackendHOSTAppRelayProtocol.Call
         do { payload = try .init(tool: tool, context: context, taskProject: taskProject, arguments: arguments) }
-        catch { return .failure("The original tool arguments could not be relayed.") }
+        catch { return .failure(BackendHOSTAppRelayClient.refusal(error) ?? "The original tool arguments could not be relayed.") }
         return await exchange(operation: .call, call: payload, control: nil, scope: context.cancellation)
     }
     public func invokeControl(operation: BackendHOSTAppRelayControl.Operation, arguments: NativeRPCValue) async throws -> NativeRPCValue {
@@ -141,6 +141,7 @@ public final class BackendHOSTAppRelayServer: @unchecked Sendable {
                 do {
                     try BackendHOSTSocket.secure(fd)
                     let peer = try BackendHOSTAppRelayPeer.pid(fd)
+                    try BackendHOSTPeer.verify(fd)
                     let frame = try BackendHOSTSocket.read(BackendHOSTAppRelayProtocol.Frame.self, from: fd, maximum: BackendHOSTAppRelayProtocol.maximumHandshake)
                     guard frame.version == BackendHOSTAppRelayProtocol.version, frame.operation == .attach,
                           frame.instance == host.instance, frame.pid == peer,
@@ -163,7 +164,8 @@ public final class BackendHOSTAppRelayServer: @unchecked Sendable {
                               reply.attachment == target.attachment else { throw BackendHOSTFailure.authentication }
                         if reply.operation == .detach { break }
                         guard reply.operation == .reply, let id = reply.id, let answer = reply.reply else { throw BackendHOSTFailure.invalid("Invalid app relay receipt.") }
-                        let decoded = try answer.decode()
+                        // An answer that cannot be read fails its one call, never the app's whole attachment.
+                        let decoded = (try? answer.decode()) ?? .failure(BackendHOSTAppRelayProtocol.tooLargeAnswer)
                         let value = lock.withLock { () -> Pending? in
                             guard binding?.attachment == target.attachment, let value = pending[id], value.attachment == target.attachment else { return nil }
                             pending[id] = nil; return value

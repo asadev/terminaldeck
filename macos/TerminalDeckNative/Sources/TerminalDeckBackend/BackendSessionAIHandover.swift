@@ -186,7 +186,9 @@ public enum BackendSessionAIHandover {
             entries = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { entries = [] }
         let newest = entries.filter { $0.lastPathComponent.hasPrefix("record-") && $0.pathExtension == "json" }.map(\.path).sorted().last
-        if let path = newest ?? saved.raw["handoverRecord"].string, NativeTranscriptPaths.isDescendant(path, of: root.path) {
+        // A pointer whose file is gone is no earlier record: the switch goes on with what this AI has.
+        if let path = newest ?? saved.raw["handoverRecord"].string, NativeTranscriptPaths.isDescendant(path, of: root.path),
+           FileManager.default.fileExists(atPath: path) {
             let bytes = try Data(contentsOf: URL(fileURLWithPath: path))
             if let previous = try? JSONDecoder().decode(Record.self, from: bytes) { record = previous }
             else { record.turns = try JSONDecoder().decode([Turn].self, from: bytes) }
@@ -211,8 +213,13 @@ public enum BackendSessionAIHandover {
         var input = saved.input(resume: false, profileID: target.id, conversationID: nil, replaces: sessionID)
         input.provider = target.provider; input.homeProfileId = nil; input.resumeConversationId = nil
         input.model = nil; input.effort = nil; input.claudeAgent = nil; input.agentDefinitionsFile = nil; input.permissionMode = nil; input.agentSettings = nil
-        let created = try await lifecycle.create(input, context: BackendLaunchContext(rememberTab: rememberTab), holdOnFailure: false, announce: false,
+        // A hand-over that did not happen leaves no record: the next one would count this stretch twice.
+        func dropWritten() { for file in [recordData, recordFile, messageFile] { try? FileManager.default.removeItem(at: file) } }
+        let created: BackendSessionMeta
+        do {
+            created = try await lifecycle.create(input, context: BackendLaunchContext(rememberTab: rememberTab), holdOnFailure: false, announce: false,
                                                  named: saved.title)
+        } catch { dropWritten(); throw error }
         do {
             let readiness = try await BackendSessionReplacementReadiness.awaitReady(sessionID: created.id, manager: lifecycle.manager)
             guard readiness.outcome != .died, readiness.outcome != .signedOut else {
@@ -227,31 +234,48 @@ public enum BackendSessionAIHandover {
             try await store.ledgerNote(created.id, saved: remembered)
             try await lifecycle.close(sessionID: sessionID, reason: .replaced)
             emit(.replaced(oldID: sessionID, session: created, note: note))
-        } catch { try? await lifecycle.close(sessionID: created.id); throw error }
+        } catch { await lifecycle.closeFailedReplacement(created.id); dropWritten(); throw error }
         keepNewest(in: folder, stamp: stamp)
         // The conversation goes in as soon as its prompt takes it (a first-run or trust screen first is answered there).
         let line = pointer(messageFile.path), id = created.id
         Task {
-            for _ in 0..<120 {
-                do {
-                    try await BackendTaskBriefDelivery.deliver(id, line: line, manager: lifecycle.manager, write: { text in try await lifecycle.write(sessionID: id, data: text) })
-                    return
-                } catch {
-                    guard lifecycle.manager.list().contains(where: { $0.id == id && $0.exitCode == nil }) else { return }
-                    try? await Task.sleep(for: .seconds(5))
+            let bell = BackendSessionReplacementReadiness.Bell()
+            let subscription = lifecycle.manager.remoteServeObserve { value in
+                switch value.event {
+                case .data(let from, _), .status(let from, _), .exit(let from, _), .removed(let from, _): if from == id { bell.ring() }
                 }
+            }
+            defer { subscription.cancel() }
+            await untilTaken(alive: { lifecycle.manager.list().contains { $0.id == id && $0.exitCode == nil } },
+                             changed: { _ = await bell.wait(milliseconds: 600_000) }) {
+                try await BackendTaskBriefDelivery.deliver(id, line: line, manager: lifecycle.manager, write: { text in try await lifecycle.write(sessionID: id, data: text) })
             }
         }
         return BackendSessionSwitchCoordinator.Execution(phase: .replaced, session: created, requestedAccount: target.identity)
+    }
+    /// Tries again for as long as the session lives: a sign-in or trust screen may be answered hours later, and the
+    /// switch has already told the person that the new AI has the conversation. A try that throws typed nothing.
+    /// The next try waits until the session said something (`changed`): a screen that stands still is not read again.
+    static func untilTaken(alive: @Sendable () -> Bool, pause: Duration = .seconds(5), changed: @Sendable () async -> Void = {},
+                           attempt: @Sendable () async throws -> Void) async {
+        while !Task.isCancelled {
+            do { try await attempt(); return }
+            catch {
+                guard alive() else { return }
+                try? await Task.sleep(for: pause)
+                await changed()
+                guard alive() else { return }
+            }
+        }
     }
 }
 
 /// Switching a CHAT session (13 Oct; the Sessions seat's chat sessions run their AI in Hoot's structured mode). Hoot's
 /// own switching is the model: nothing to read first, the next turn simply runs on the new account or AI, with the
 /// conversation carried. One code path for both kinds: a chat session (its saved launch has `chat: true`) is switched by
-/// relaunching its tab through the ordinary launcher, whose chat dispatch (BackendSessionChats.launch) closes the tab's
+/// relaunching its tab through the ordinary launcher, whose chat dispatch (BackendSessionChats.launch) stops the tab's
 /// live chat and opens the same tab's conversation store under the new account or AI, which carries the conversation
-/// into its next message. No session-host in-place step and no hand-over file are involved.
+/// into its next message; if the new one does not start, the old chat goes on. No session-host in-place step and no hand-over file are involved.
 public enum BackendSessionChatSwitch {
     static func isChat(_ saved: BackendSessionSaved?) -> Bool { saved?.raw["chat"].bool == true }
 
@@ -295,7 +319,7 @@ public enum BackendSessionChatSwitch {
                 try await lifecycle.close(sessionID: sessionID, reason: .replaced)
                 emit(.replaced(oldID: sessionID, session: created, note: note))
             }
-        } catch { if created.id != sessionID { try? await lifecycle.close(sessionID: created.id) }; throw error }
+        } catch { if created.id != sessionID { await lifecycle.closeFailedReplacement(created.id) }; throw error }
         return BackendSessionSwitchCoordinator.Execution(phase: created.id == sessionID ? .confirmed : .replaced, session: created,
                                                          requestedAccount: target.identity)
     }

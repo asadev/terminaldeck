@@ -153,6 +153,8 @@ public actor BackendCompositionFiles {
             throw NativeRPCError(code: "composition-state", message: "The file graph is stopped or already installed")
         }
         installing = true; defer { installing = false }
+        // Uploads in parts that never finished before the app was last closed.
+        Task.detached(priority: .background) { BackendFileUploadParts.clearLeftovers() }
         let expected = plannedInvokeChannels
         for channel in expected {
             if await registry.has(channel) { throw NativeRPCError(code: "duplicate-handler", message: "The file graph cannot replace another owner of '\(channel)'") }

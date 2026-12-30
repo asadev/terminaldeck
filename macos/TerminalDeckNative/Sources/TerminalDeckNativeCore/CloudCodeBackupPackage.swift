@@ -10,14 +10,16 @@ public enum CloudCodeBackupPackage {
     public let sourceDigest: String
     public let excluded: [String]
   }
-  private static let rebuildable: Set<String> = ["node_modules", ".build", "DerivedData", ".next", ".nuxt", ".turbo", ".cache", "__pycache__", ".venv", "venv"]
+  private static let rebuildable: Set<String> = ["node_modules", ".build", "DerivedData", ".next", ".nuxt", ".turbo", ".cache", "__pycache__", ".venv", "venv", "build-cache"]
   /// The last look's content hash per file, keyed by relative path: "stat stamp" + " " + sha256. A file whose
   /// stamp (device, inode, size, change and modify times) is unchanged is not read again; an empty cache hashes all.
   public typealias FileHashes = [String: String]
 
   /// Both walks hash the real working bytes. Git capture has its own before/after
   /// checks, so an editor or checkout racing the export cannot publish mixed work.
-  public static func capture(source: URL, package: URL, scratch: URL, preservingRepositories: [String] = []) async throws -> Description {
+  /// `history`: this Mac's own folder for the history packs of this folder's earlier copies (fix11 D15), one folder
+  /// per repository in it; a copy then sends only the history that is new.
+  public static func capture(source: URL, package: URL, scratch: URL, preservingRepositories: [String] = [], history: URL? = nil) async throws -> Description {
     let parent = try CloudBackupDirectory(path: package.deletingLastPathComponent().path)
     let root = try CloudBackupDirectory(path: source.path)
     guard try !parent.isWithin(root) else { throw CloudBackupError.unsafePath }
@@ -29,7 +31,8 @@ public enum CloudCodeBackupPackage {
     for relative in first.repositories {
       let repository = relative.isEmpty ? source : source.appendingPathComponent(relative)
       _ = try await CloudCodeBackupGit.capture(source: repository,
-        package: package.appendingPathComponent("repositories/" + repositoryKey(relative)), scratch: scratch, allowedRoot: source)
+        package: package.appendingPathComponent("repositories/" + repositoryKey(relative)), scratch: scratch, allowedRoot: source,
+        history: history?.appendingPathComponent(repositoryKey(relative), isDirectory: true))
     }
     let second = try walk(root, target: nil).walk
     let after = try await fingerprint(second, source: source, scratch: scratch)
@@ -96,10 +99,18 @@ public enum CloudCodeBackupPackage {
     ["SingletonLock", "SingletonSocket", "postmaster.pid", "mongod.lock", "hook-endpoint.conf"].contains(name) || name.hasSuffix(".sock")
   }
   /// 15 Dec 2026 (SYNC-WRITES.md, part 10): how much one copy of this folder holds, by file size only (no file is read): the
-  /// files `walk` takes, and the whole history of each repository in it, because every copy packs that anew. Counting ends
+  /// files `walk` takes, and the whole history of each repository in it (a first copy packs all of it; since fix11 D15 a later
+  /// copy packs only what is new, so this over-counts a later copy, which only an opt-in stricter limit reads). Counting ends
   /// once it is past `stopAfter`, so a very large folder is known to be too large after a moment.
   public static func size(source: URL, stopAfter limit: Int64) throws -> Int64 {
-    var total: Int64 = 0
+    try measure(source: source, stopAfter: limit).total
+  }
+  /// d24: `total` as `size` says it, and of that what a copy really writes on this Mac: the repositories' `history`
+  /// (packed anew) and the `databases` (exported). Every other file is cloned and takes no room. `items`: the files,
+  /// folders and links a copy lists; counting also ends once they are past `stopAfterItems`.
+  public static func measure(source: URL, stopAfter limit: Int64, stopAfterItems most: Int = .max) throws
+    -> (total: Int64, history: Int64, databases: Int64, items: Int) {
+    var total: Int64 = 0, packed: Int64 = 0, databases: Int64 = 0, items = 0
     func history(_ git: URL) {
       var common = git, info = stat()
       // A worktree's `.git` is a file that names its own folder, and that folder names the shared one.
@@ -116,23 +127,31 @@ public enum CloudCodeBackupPackage {
         guard let walker = FileManager.default.enumerator(atPath: common.appendingPathComponent(part).path) else { continue }
         while total <= limit, walker.nextObject() != nil {
           guard let file = walker.fileAttributes, file[.type] as? FileAttributeType == .typeRegular else { continue }
-          total += (file[.size] as? NSNumber)?.int64Value ?? 0
+          let bytes = (file[.size] as? NSNumber)?.int64Value ?? 0
+          total += bytes; packed += bytes
         }
       }
     }
     func visit(_ folder: CloudBackupDirectory, at url: URL, depth: Int) throws {
       guard depth < 128 else { throw CloudBackupError.limitExceeded }
-      for name in try folder.names() where total <= limit {
+      for name in try folder.names() where total <= limit && items <= most {
         try Task.checkCancellation()
         if name == ".git" { history(url.appendingPathComponent(name)); continue }
         let info = try folder.info(name), kind = info.st_mode & S_IFMT
         if isRuntime(name) { continue }
-        if kind == S_IFREG { total += Int64(info.st_size) }
-        else if kind == S_IFDIR, !isRebuildable(name, in: folder) { try visit(folder.directory(name), at: url.appendingPathComponent(name), depth: depth + 1) }
+        if kind == S_IFREG {
+          items += 1
+          total += Int64(info.st_size)
+          if ["db", "sqlite", "sqlite3"].contains((name as NSString).pathExtension.lowercased()) { databases += Int64(info.st_size) }
+        }
+        else if kind == S_IFDIR, !isRebuildable(name, in: folder) {
+          items += 1
+          try visit(folder.directory(name), at: url.appendingPathComponent(name), depth: depth + 1)
+        } else if kind == S_IFLNK { items += 1 }
       }
     }
     try visit(CloudBackupDirectory(path: source.path), at: source, depth: 0)
-    return total
+    return (total, packed, databases, items)
   }
 
   private struct Walk: Equatable {

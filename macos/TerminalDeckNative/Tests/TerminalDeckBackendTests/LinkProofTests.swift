@@ -38,6 +38,30 @@ extension LinkKeepTests {
         #expect(waiting.failure(at: 10_000) == "never proved")
     }
 
+    @Test("a proven link is watched with small probes, one full one a minute, and only for an end that takes them")
+    func aProvenLinkIsWatchedWithSmallProbes() throws {
+        func pads(peerSmall: Bool, probeOnly: Bool = false) throws -> [Int] {
+            var proof = BackendRemoteLinkProof(id: "watch", opened: 0, fast: false, probeOnly: probeOnly)
+            proof.peerSmall = peerSmall
+            return try (0..<60).map { n in
+                if n == 7 { proof.local = true }
+                let next = proof.probe(at: Double(n) * 2_000)
+                let data = try #require(next)
+                let frame = try NativeRPCValue.parseJSON(data)
+                #expect(frame["small"].bool == true, "this Mac says that it takes small ones")
+                return frame["pad"].string?.utf8.count ?? -1
+            }
+        }
+        let watched = try pads(peerSmall: true)
+        #expect(watched.prefix(7).allSatisfy { $0 == 16_384 }, "the proof itself keeps its real payloads")
+        #expect(watched.dropFirst(7).filter { $0 == 0 }.count == 51)
+        #expect(watched[29] == 16_384 && watched[59] == 16_384)
+        #expect(try pads(peerSmall: false).allSatisfy { $0 == 16_384 }, "a phone from before this")
+        #expect(try pads(peerSmall: true, probeOnly: true).allSatisfy { $0 == 16_384 }, "a quiet retest is a proof")
+        let echo = try NativeRPCValue.parseJSON(BackendRemoteLinkProof.frame("link.echo", id: "watch", seq: 1, small: true))
+        #expect(echo["pad"].string == "" && echo["small"].bool == nil)
+    }
+
     @Test("local-only wire accepts its boolean marker and only host candidate SDP")
     func localOnlyWireAndCandidates() throws {
         let text = #"{"t":"link.peer","op":"end","localOnly":true}"#

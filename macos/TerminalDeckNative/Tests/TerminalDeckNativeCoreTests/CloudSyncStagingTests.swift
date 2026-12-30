@@ -52,12 +52,12 @@ private actor CloudSyncStagingReader {
 }
 
 extension CloudSyncTests {
-  func stagingEngine(_ root: URL, server: CloudSyncFixtureServer, staging: CloudSyncStaging, probe: CloudSyncStagingProbe? = nil,
+  func stagingEngine(_ root: URL, server: CloudSyncFixtureServer, staging: CloudSyncStaging, probe: CloudSyncStagingProbe? = nil, domains: Set<String> = ["memory"],
                      fault: @escaping CloudSyncFault = { _ in }) async throws -> (CloudSyncEngine, CloudSyncStore, CloudSyncFixtureAdapter) {
     let store = try makeStore(root), adapter = try CloudSyncFixtureAdapter(root: root.appendingPathComponent("staging-domain"), acceptsFiles: true)
     probe?.store = store
     let client = try CloudSyncEngine(store: store, transport: server, objects: server, content: makeContent(), budget: CloudSyncBudget(store: store),
-      subject: subject, deviceId: device, epoch: 1, brainDomains: ["memory"], signer: { _ in CloudSyncBytes.base64(Data(repeating: 7, count: 64)) },
+      subject: subject, deviceId: device, epoch: 1, brainDomains: domains, signer: { _ in CloudSyncBytes.base64(Data(repeating: 7, count: 64)) },
       verifySignature: { _, _ in }, firstUpload: true, maximumPackBytes: 2048, staging: staging, fault: fault)
     try await client.register(adapter: adapter)
     return (client, store, adapter)

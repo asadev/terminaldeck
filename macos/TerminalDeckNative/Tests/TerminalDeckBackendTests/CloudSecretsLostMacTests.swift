@@ -170,6 +170,30 @@ struct CloudSecretsLostMacTests {
         #expect(try await mini.client.coordinator.keyChange() == .rotated)
     }
 
+    // 5b. The Cloud takes the key change and the read-back after it fails, on the only Mac he has left: the new key is
+    //     only in the copy this Mac sealed for itself. The next look opens that copy; the old key stays archived.
+    @Test func aKeyChangeThatStoppedAfterTheCloudTookItIsFinishedFromItsOwnCopy() async throws {
+        let server = CloudSecretsFixtureServer()
+        await server.useFriendlyNames([:])          // the account's device list: who holds the key
+        let mini = try await mac(server)
+        let first = try #require(await mini.client.local.value)
+        let lost = try await device(server, .macos, name: "MacBook Pro")
+        try await handOver(mini, lost)
+        await server.signOutKeyHolder(lost.registration.deviceId, name: "MacBook Pro")
+        await server.fault("envelope")
+        await #expect(throws: (any Error).self) { try await mini.client.coordinator.keyChange() }
+        #expect(await server.rotations == 1)
+        #expect(await server.epoch == first.epoch + 1)
+        #expect(await mini.client.local.value?.root == first.root, "the new key never reached this Mac's store")
+        await server.fault(nil)
+        #expect(try await mini.client.coordinator.keyChange() == .tookCopy)
+        let now = try #require(await mini.client.local.value)
+        #expect(now.epoch == first.epoch + 1 && now.root != first.root)
+        #expect(await mini.client.local.archived(epoch: first.epoch)?.root == first.root)
+        #expect(await server.rotations == 1, "no second key change")
+        #expect(await mini.client.coordinator.keyBehind() == false)
+    }
+
     // 6. A race lost to another Mac (version moved, or the change is no longer due) is "take its copy", never an error.
     @Test func losingTheRaceIsNotAnError() {
         #expect(CloudRecoveryCoordinator.lostTheRace(.versionChanged))

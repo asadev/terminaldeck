@@ -93,6 +93,7 @@ final class NativeSafariProfileArming {
     private var token: BackendWebKitProfileArming.Token?
     private var starting = false
     private var closed = false
+    private var lastNote: String?
     init(webView: WKWebView, tabID: String, profileID: String, manager: BackendWebKitProfileArming,
          caller: BackendBrowserScrapingCaller, report: @escaping @MainActor (String) -> Void) {
         self.webView = webView; self.tabID = tabID; self.profileID = profileID
@@ -109,21 +110,32 @@ final class NativeSafariProfileArming {
     }
     /// Await from the existing async navigation decision before returning allow.
     /// Compilation after didCommit can miss a page's first subresource requests.
-    func prepareNavigation(_ url: URL, canvasHex: String?) async throws {
-        guard let token, let view = webView else { throw NativeRPCError(code: "profile-not-started", message: "Start this tab's profile lifecycle before navigating.") }
-        NativeSafariProfileArmingBackground.apply(to: view, url: url.absoluteString, canvasHex: canvasHex)
-        _ = try await manager.navigationStarted(token, url: url)
+    /// Rules or capture that cannot be set up leave this tab not armed, with a note: the page itself still loads.
+    func prepareNavigation(_ url: URL, canvasHex: String?) async {
+        do {
+            try await start()
+            guard let token, let view = webView else { return }
+            NativeSafariProfileArmingBackground.apply(to: view, url: url.absoluteString, canvasHex: canvasHex)
+            _ = try await manager.navigationStarted(token, url: url)
+            lastNote = nil
+        } catch { note(error) }
     }
-    func committed() async throws {
+    func committed() async {
         guard let token, let view = webView, let url = view.url else { return }
-        _ = try await manager.navigationCommitted(token, url: url, title: view.title ?? "")
+        do { _ = try await manager.navigationCommitted(token, url: url, title: view.title ?? "") } catch { note(error) }
+    }
+    /// The same reason is said once, not again on every page of the tab.
+    private func note(_ error: any Error) {
+        guard !closed, !(error is CancellationError), lastNote != error.localizedDescription else { return }
+        lastNote = error.localizedDescription
+        report("The browser profile's rules or capture could not be used on this page: " + error.localizedDescription)
     }
     func settled(requestedURL: URL, httpStatus: Int?, error: (any Error)? = nil) async {
         guard let token else { return }
         do {
             let failure = error.map { NativeRPCError.wrapping($0).wireValue } ?? .null
             _ = try await manager.navigationFinished(token, requestedURL: requestedURL, httpStatus: httpStatus, failure: failure)
-        } catch { report(error.localizedDescription) }
+        } catch { note(error) }
     }
     func yieldToDrive() async throws { if let token { _ = try await manager.yieldToDrive(token) } }
     func freedByDrive() async throws { if let token { _ = try await manager.freedByDrive(token) } }

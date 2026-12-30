@@ -19,6 +19,7 @@ public struct CloudBackupDatabaseProof: Codable, Equatable, Sendable {
 public struct CloudBackupDatabaseReceipt: Sendable {
   public let file: URL
   public let proof: CloudBackupDatabaseProof
+  public init(file: URL, proof: CloudBackupDatabaseProof) { self.file = file; self.proof = proof }
 }
 public enum CloudBackupDatabaseOutcome: Sendable {
   case snapshot(CloudBackupDatabaseReceipt)

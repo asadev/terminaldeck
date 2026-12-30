@@ -176,7 +176,9 @@ import UniformTypeIdentifiers
             throw NativeRPCError(code: "unavailable", message: recordingLine)
         }
 
-        let ownWindow = forLocalSession && id == BackendDeckToolsMacPictures.appWindowID
+        // One window of any app, chosen by its id from devices_list (Hoot and a key that stands in for Hoot).
+        let chosen: UInt32? = if forLocalSession, case .window(let number)? = BackendMacAppTarget.parse(id) { number } else { nil }
+        let ownWindow = chosen != nil || forLocalSession && id == BackendDeckToolsMacPictures.appWindowID
         let configuration = SCStreamConfiguration()
         let image: CGImage
         do {
@@ -185,7 +187,7 @@ import UniformTypeIdentifiers
             if forLocalSession { try requireSessionPictureAccess() }
             let filter: SCContentFilter
             if ownWindow {
-                filter = try frontWindowFilter(content)
+                filter = try chosen.map { try NativeMacAppWindows.filter($0, in: content) } ?? frontWindowFilter(content)
                 configuration.width = max(1, Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded()))
                 configuration.height = max(1, Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded()))
                 configuration.ignoreShadowsSingleWindow = true

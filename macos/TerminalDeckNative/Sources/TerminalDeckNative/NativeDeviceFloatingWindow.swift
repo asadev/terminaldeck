@@ -32,7 +32,7 @@ struct NativeDeviceFloatingWindow: NSViewRepresentable {
     let model: NativeSimulatorModel
     var moveBack: (@MainActor () -> Void)?
 
-    func makeNSView(context: Context) -> Host { Host(model: model) }
+    func makeNSView(context: Context) -> Host { Host(model: model, returns: moveBack != nil) }
 
     func updateNSView(_ view: Host, context: Context) {
         view.moveBack = moveBack
@@ -46,6 +46,8 @@ struct NativeDeviceFloatingWindow: NSViewRepresentable {
     @MainActor final class Host: NSView {
         let model: NativeSimulatorModel
         var moveBack: (@MainActor () -> Void)?
+        /// This phone has a panel to go back to (a session's own).
+        let returns: Bool
         private var strip: StripPanel?
         private var observers: [NSObjectProtocol] = []
         private var shapedFor: CGSize?
@@ -59,7 +61,11 @@ struct NativeDeviceFloatingWindow: NSViewRepresentable {
         /// Seen gap between the phone and the strip: the stage's transparent padding plus this.
         static let gap: CGFloat = -4
 
-        init(model: NativeSimulatorModel) { self.model = model; super.init(frame: .zero) }
+        init(model: NativeSimulatorModel, returns: Bool = true) { self.model = model; self.returns = returns; super.init(frame: .zero) }
+
+        /// The X. `performClose` presses the window's red button, which this window does not show, and did nothing at
+        /// all (27 Dec, five clicks): the window is closed itself.
+        func closeWindow() { window?.close() }
         required init?(coder: NSCoder) { nil }
 
         override func viewDidMoveToWindow() {
@@ -97,8 +103,8 @@ struct NativeDeviceFloatingWindow: NSViewRepresentable {
         /// Back to the panel and close, at the window's top right, level with the traffic lights.
         private func addCornerButtons(to window: NSWindow) {
             guard corner == nil else { return }
-            let buttons = NativeDeviceWindowCornerButtons(moveBack: { [weak self] in self?.moveBack?() },
-                                                          close: { [weak self] in self?.window?.performClose(nil) })
+            let buttons = NativeDeviceWindowCornerButtons(moveBack: returns ? { [weak self] in self?.moveBack?() } : nil,
+                                                          close: { [weak self] in self?.closeWindow() })
             let hosting = NSHostingView(rootView: buttons)
             hosting.frame = NSRect(x: 0, y: 0, width: 64, height: 28)
             let accessory = NSTitlebarAccessoryViewController()
@@ -177,8 +183,8 @@ struct NativeDeviceFloatingWindow: NSViewRepresentable {
                 panel.hidesOnDeactivate = false
                 panel.animationBehavior = .none
                 let content = NativeDeviceControlStrip(model: model,
-                    moveBack: { [weak self] in self?.moveBack?() },
-                    close: { [weak self] in self?.window?.performClose(nil) },
+                    moveBack: returns ? { [weak self] in self?.moveBack?() } : nil,
+                    close: { [weak self] in self?.closeWindow() },
                     resized: { [weak self] in self?.placeStrip() })
                 let hosting = NSHostingView(rootView: content)
                 hosting.sizingOptions = [.intrinsicContentSize]
@@ -244,11 +250,11 @@ struct NativeDeviceFloatingWindow: NSViewRepresentable {
             .appendingPathComponent(BackendSharedBrand.name, isDirectory: true)
     }
 
-    /// Gives `model` a Record button (once per model).
-    static func attach(to model: NativeSimulatorModel) {
-        guard NativeSimRecorder.of(model) == nil else { return }
+    /// Gives `model` a Record button (once per model). The button lives as long as the caller keeps what this answers.
+    @discardableResult static func attach(to model: NativeSimulatorModel) -> NativeSimRecorder {
+        if let made = NativeSimRecorder.of(model) { return made }
         let recorder = NativeDeviceDirectRecorder()
-        NativeSimRecorder.attach(to: model) { [weak model] action in
+        return NativeSimRecorder.attach(to: model) { [weak model] action in
             guard let id = model?.device?.id else { throw failure("Open a running simulator or emulator to record it.") }
             return try await recorder.run(action, deviceID: id)
         }
@@ -275,8 +281,8 @@ struct NativeDeviceFloatingWindow: NSViewRepresentable {
             stopping = true
             defer { self.process = nil; self.file = nil; stopping = false }
             let status = await process.stop()
-            guard status == 0, FileManager.default.fileExists(atPath: file.path) else { throw Self.failure("The recorder did not save a finished video.") }
-            return ["path": file.path]
+            guard status == 0, FileManager.default.fileExists(atPath: file.path) else { throw Self.failure("The recorder did not save a finished video." + (process.missing.map { " " + $0 } ?? "")) }
+            return process.missing.map { ["path": file.path, "problem": $0] } ?? ["path": file.path]
         default:
             throw Self.failure("Unknown recording step.")
         }
@@ -289,11 +295,11 @@ struct NativeDeviceFloatingWindow: NSViewRepresentable {
 
 /// The floating phone window's top-right buttons (shown with the traffic lights).
 struct NativeDeviceWindowCornerButtons: View {
-    var moveBack: () -> Void
+    var moveBack: (() -> Void)?
     var close: () -> Void
     var body: some View {
         HStack(spacing: 6) {
-            button("Move back to the panel", "arrow.down.left.square", moveBack)
+            if let moveBack { button("Move back to the panel", "arrow.down.left.square", moveBack) }
             button("Close this window", "xmark", close)
         }
         .padding(.trailing, 8).frame(height: 28)

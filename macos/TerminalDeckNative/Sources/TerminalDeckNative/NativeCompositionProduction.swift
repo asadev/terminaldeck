@@ -59,6 +59,8 @@ final class NativeCompositionProduction {
     var restoreContext: BackendSessionRestoreContext?
     /// Chat sessions' AIs (NativeCompositionSessionChats).
     var sessionChats: BackendSessionChats?
+    /// commands.run: the commands that run and the ended ones that can still be read.
+    var commandRuns: BackendCommandRuns?
     let tourWindow = NativeCompositionLateTourWindow()
     var tourStage: BackendDeckToolsTourStage?
     var machineDefinitions: [BackendDeckToolsDefinition] = []
@@ -69,7 +71,7 @@ final class NativeCompositionProduction {
     var restoreStarted = false
     var finishedJobsSwept = false
     var machineWindowAsks: BackendRemoteServeWindowAsks?
-    let relay = BackendCompositionRelaySwitchboard()
+    let relay: BackendCompositionRelaySwitchboard
     let linkRequests = BackendCompositionLinkRequests()
     let linkTabWindow = NativeCompositionLinkTabWindow()
     var notifications: BackendOSNativeNotifier?
@@ -112,7 +114,7 @@ final class NativeCompositionProduction {
          showProject: @escaping @Sendable (String) async throws -> Bool,
          whereWindow: @escaping @Sendable () async throws -> NativeRPCValue, report: @escaping @Sendable (String) -> Void,
          arrivalConfiguration: BackendAccountConfiguration? = nil) throws {
-        self.root = root; self.state = state; self.engineConfiguration = engineConfiguration
+        self.root = root; self.state = state; self.engineConfiguration = engineConfiguration; relay = .init(toolSet: root.toolSet)
         self.window = window; self.report = report
         self.showProject = showProject; self.whereWindow = whereWindow
         // The person's own projects are the live project list from the first moment, before sessions,
@@ -189,7 +191,7 @@ final class NativeCompositionProduction {
             channelBridge: { [configuration] in configuration.helperExecutable.path + " --notify-channel" },
             authenticatedExchange: { [joins] grant, scope, operation in
                 try await joins.authenticated(grant: grant, cancellation: scope, operation: operation)
-            }, beforeListing: { [joins] in try await joins.beforeListing() }),
+            }, beforeListing: { [joins] in try await joins.beforeListing() }, toolSet: root.toolSet),
             options: .init(ownership: root.state.ownership, report: report))
         guard let core else { throw unwired("core") }
         await core.log.onFailureChanged { failed in

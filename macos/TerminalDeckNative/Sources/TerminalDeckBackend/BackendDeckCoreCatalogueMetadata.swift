@@ -14,6 +14,9 @@ public extension BackendMCPTool {
         switch id {
         case "ai_apps.change":
             return "owner-only"
+        // 26 Dec: a command line and the session host belong to a key that may do everything; lower keys do not see them.
+        case "commands.run", "developer.session_host_restart":
+            return "full-control"
         case "lead.ask", "lead.answer", "inbox.read", "plugins.change", "plugins.manage", "memory.briefing":
             return "agent-door"
         case _ where id.hasPrefix("cloud.arrival.") || id.hasPrefix("cloud.browser.arrival."):
@@ -36,6 +39,7 @@ public extension BackendMCPTool {
         case nil: return true
         case "tasks": return caller.tasks
         case "agent-door": return Self.permitsAgentDoorBranch(caller)
+        case "full-control": return caller.isFullControlKey
         default: return false
         }
     }
@@ -46,8 +50,27 @@ public extension BackendMCPTool {
             ("inputSchema", tool.inputSchema), ("annotations", BackendDeckCoreCatalogueRules.object([
                 ("title", .string(title)), ("readOnlyHint", .bool(tool.tier == .read)),
                 ("destructiveHint", .bool(tool.tier == .alter)), ("openWorldHint", .bool(false))
-            ]))
+            ] + (Self.safeToRepeat.contains(tool.id) ? [("idempotentHint", .bool(true))] : [])))
         ])
+    }
+    /// Tools that change something, where the same call again changes nothing more. Not devices.open: with create it
+    /// makes another simulator every time.
+    static let safeToRepeat: Set<String> = ["devices.shutdown", "sessions.rename", "sessions.stop", "browser.close",
+        "windows.pop_out", "windows.dock", "dev.servers_start", "projects.add", "projects.remove", "git.init", "settings.write", "dashboard.layout_set"]
+    /// Listed as reading, because looking is what they mostly do; other arguments of the same tool change something.
+    static let alsoChanges: Set<String> = ["sessions.chat", "chats.queue", "sessions.conversations", "sessions.chat_organize",
+        "sessions.chat_children", "sessions.chat_diffs", "sessions.chat_provider", "sessions.chat_fork", "sessions.chat_library",
+        "sessions.chat_feature", "sessions.chat_terminal", "sessions.held", "sessions.account", "browser.scraping"]
+    /// What this caller is shown: an access key's own AI decides by these marks whether it asks its person first, so
+    /// they say what a call can do for this key. Only a key is told that the browser reaches the open web: a Codex session
+    /// on this Mac would begin to ask its person before every browser step.
+    func advertisedValue(to caller: BackendDeckCoreSecurityCaller) -> NativeRPCValue {
+        var value = advertisedValue
+        if caller.kind == .key, tool.id.hasPrefix("browser.") { value = value.setting("annotations", value["annotations"].setting("openWorldHint", .bool(true))) }
+        guard id == BackendDeckCoreCatalogueDescribe.runID || caller.kind == .key && tool.tier == .read && Self.alsoChanges.contains(id) else { return value }
+        return value.setting("annotations", value["annotations"]
+            .setting("readOnlyHint", .bool(!caller.tiers.contains(.act) && !caller.tiers.contains(.alter)))
+            .setting("destructiveHint", .bool(id == BackendDeckCoreCatalogueDescribe.runID && caller.tiers.contains(.alter))))
     }
     func visible(to granted: Set<String>?, caller: BackendDeckCoreSecurityCaller) -> Bool {
         if audience == "keys" && caller.kind != .key { return false }
@@ -58,19 +81,25 @@ public extension BackendMCPTool {
     /// `hootLevel`: a Full-control key that stands in for Hoot (Hoot's own tools are shown to it). `compact` (16 Dec,
     /// Duet item 5): only `BackendDeckCoreCatalogueDescribe.compactListed` stays listed; every other tool is held behind
     /// tools_describe + tools_run, where it still runs exactly as before.
-    func asListed(keyCaller: Bool, hootLevel: Bool = false, compact: Bool = false) -> Self? {
+    /// `daily` (26 Dec): a key with Full control, whose client sees the daily tools themselves, each with its own mark.
+    func asListed(keyCaller: Bool, hootLevel: Bool = false, compact: Bool = false, daily: Bool = false) -> Self? {
         guard BackendUIGMemoryDiscovery.showsTool(tool) else { return nil }
+        // Where tools_run itself only looks, or the list is the old one, a second runner would say nothing new.
+        if tool.id == BackendDeckCoreCatalogueDescribe.lookID && !(compact || daily) { return nil }
         if audience == "keys" && !keyCaller || audience == "copilot" && keyCaller && !hootLevel { return nil }
         if keyCaller && tool.id == DeckMemoryBriefing.toolID { return Self(tool: tool, title: title, aliases: aliases, index: nil, audience: audience, keyIndex: nil, keyGrant: keyGrant) }
         var held = index ?? (keyCaller ? keyIndex : nil)
         if compact {
             held = BackendDeckCoreCatalogueDescribe.compactListed(tool.wireName) ? nil : (title.isEmpty ? tool.wireName : title)
-        }
+        } else if daily, BackendDeckCoreCatalogueDescribe.dailyNames.contains(tool.wireName) { held = nil }
         return Self(tool: tool, title: title, aliases: aliases, index: held,
                     audience: audience, keyIndex: keyIndex, keyGrant: keyGrant)
     }
     func advertised(to caller: BackendDeckCoreSecurityCaller) throws -> Self {
-        guard caller.kind == .key, !Self.permitsAgentDoorBranch(caller) else { return self }
+        guard caller.kind == .key else { return self }
+        let schema = BackendDeckCoreKeyArguments.added(to: tool.inputSchema, tool: id)
+        if schema != tool.inputSchema { return try replacing(description, schema: schema) }
+        guard !Self.permitsAgentDoorBranch(caller) else { return self }
         switch id {
         case "notifications.wait":
             return try replacingDescription(description.replacingOccurrences(of: "leads you asked that look stuck (checked when you call); ", with: ""))
@@ -80,9 +109,10 @@ public extension BackendMCPTool {
         }
     }
 
-    func replacingDescription(_ description: String) throws -> Self {
+    func replacingDescription(_ description: String) throws -> Self { try replacing(description, schema: tool.inputSchema) }
+    private func replacing(_ description: String, schema: NativeRPCValue) throws -> Self {
         let replacement = try BackendMCPTool(id: tool.id, wireName: tool.wireName, description: description,
-            inputSchema: tool.inputSchema, tier: tool.tier, advertised: tool.advertised, implementation: tool.implementation)
+            inputSchema: schema, tier: tool.tier, advertised: tool.advertised, implementation: tool.implementation)
         return Self(tool: replacement, title: title, aliases: aliases, index: index, audience: audience, keyIndex: keyIndex, keyGrant: keyGrant)
     }
 }
@@ -121,7 +151,7 @@ public struct BackendDeckCoreCatalogueRegistry: Sendable {
     }
     public func listing(granted: Set<String>? = nil, caller: BackendDeckCoreSecurityCaller = .local) throws -> [BackendDeckCoreCatalogueMetadata] {
         try BackendDeckCoreCatalogueDescribe.advertised(try metadata.filter { $0.visible(to: granted, caller: caller) }.map { try $0.advertised(to: caller) }, run: BackendDeckCoreCatalogueDescribe.needsRunner(caller), keyCaller: caller.kind == .key, runOnlyWithHeld: caller.kind == .session,
-            hootLevel: caller.standsInForHoot, compact: caller.compactList)
+            hootLevel: caller.standsInForHoot, compact: caller.compactList, daily: caller.isFullControlKey)
     }
 }
 
@@ -156,10 +186,13 @@ public enum BackendDeckCoreCatalogueDescribe {
     public static let wire = "tools_describe"
     public static let runID = "tools.run"
     public static let runWire = "tools_run"
+    /// 26 Dec: the same runner for a key's AI that only wants to look; marked read-only, and it refuses every change.
+    public static let lookID = "tools.look"
+    public static let lookWire = "tools_look"
     public static let maxNames = 20
     public static let inlineIndexMax = 12
     public static let areas: [BackendDeckCoreCatalogueToolArea] = [
-        .init(id: "sessions", covers: "sessions beyond the listed tools (wait for an answer, keys, the screen, rename, switch account, held sessions), past conversations, projects, files, git, dev servers, the overview and Stays Fixed checks (what worked still works)", prefixes: ["sessions", "chats", "projects", "files", "git", "dev", "dashboard", "artifacts", "alerts", "log", "tour", "fixed"]),
+        .init(id: "sessions", covers: "command lines run in a folder with their output and exit code, sessions beyond the listed tools (wait for an answer, keys, the screen, rename, switch account, held sessions), past conversations, projects, files, git, dev servers, the overview and Stays Fixed checks (what worked still works)", prefixes: ["sessions", "commands", "chats", "projects", "files", "git", "dev", "dashboard", "artifacts", "alerts", "log", "tour", "fixed"]),
         // Asad retired Chrome imports/extensions; the native index names the Safari features that remain.
         .init(id: "browser", covers: "the built-in browser beyond the listed verbs: windows, toolbar, downloads, history, profiles, saved logins, site data, sign-in help, scraping, worker profiles and downloading files", prefixes: ["browser", "assets"]),
         .init(id: "machines", covers: "other paired computers and their sessions, servers (apps, deploys, addresses, databases, backups, advanced Docker resources, logs and terminals), who can reach this computer, and GitHub", prefixes: ["machines", "servers", "docker", "apps", "remote", "github"]),
@@ -172,9 +205,15 @@ public enum BackendDeckCoreCatalogueDescribe {
     /// 16 Dec 2026 (Duet, item 5): what a key made from now on is listed. A name no tool has yet (other lanes add
     /// lead_ask, lead_answer, inbox_read, memory_briefing) is simply not listed; nothing fails.
     public static let compactNames: Set<String> = ["lead_ask", "lead_answer", "inbox_read", "memory_briefing", "memory_search",
-        "memory_note_add", "sessions_list", "sessions_send", "sessions_wait", "sessions_result", wire, runWire]
+        "memory_note_add", "sessions_list", "sessions_send", "sessions_wait", "sessions_result", "commands_run", wire, runWire]
+    /// 26 Dec 2026 (Asad: "maximum possibilities for MCP connections"): what an AI that works alone uses every day. A
+    /// key with Full control is shown each of them with its own mark instead of behind tools_run, and so is a new key.
+    public static let dailyNames: Set<String> = ["devices_list", "devices_open", "devices_open_app", "devices_tree", "devices_find",
+        "devices_screenshot", "devices_tap", "devices_swipe", "devices_type", "devices_button", "devices_steps", "commands_run", "sessions_keys",
+        "sessions_screen", "sessions_wait", "files_read", "files_find", "files_upload", "browser_page", "browser_open", "browser_read",
+        "browser_step", "browser_screenshot", "browser_handover", "browser_close", "browser_feedback", lookWire]
     public static func compactListed(_ wireName: String) -> Bool {
-        compactNames.contains(wireName) || wireName.hasPrefix("notifications_")
+        compactNames.contains(wireName) || dailyNames.contains(wireName) || wireName.hasPrefix("notifications_")
     }
     public static let description = "Call with no arguments to list tool areas, with an area to list its available tools, or with tool names to get their full arguments. Get the full schema for one of the tools listed below. They are real tools you can call; their arguments are fetched here rather than sent on every turn. Ask for the ones you need, then call them."
     public static let areaDescription = "Most of this server’s tools are held back to keep this list short, grouped into the areas below. Call this with an area to list what it has, then with the tool names you want to get their arguments, then call them."
@@ -196,16 +235,16 @@ public enum BackendDeckCoreCatalogueDescribe {
         }.map { "\($0) — \(covers($0)) (\(counts[$0]!) tools)" }.joined(separator: "\n")
     }
     public static func advertised(_ visible: [BackendDeckCoreCatalogueMetadata], run: Bool = false, keyCaller: Bool? = nil,
-                                  runOnlyWithHeld: Bool = false, hootLevel: Bool = false, compact: Bool = false) throws -> [BackendDeckCoreCatalogueMetadata] {
+                                  runOnlyWithHeld: Bool = false, hootLevel: Bool = false, compact: Bool = false, daily: Bool = false) throws -> [BackendDeckCoreCatalogueMetadata] {
         // Listing the dispatcher does not change caller identity or audience.
-        let mine = visible.compactMap { $0.asListed(keyCaller: keyCaller ?? run, hootLevel: hootLevel, compact: compact) }
+        let mine = visible.compactMap { $0.asListed(keyCaller: keyCaller ?? run, hootLevel: hootLevel, compact: compact, daily: daily) }
         let behind = mine.filter { $0.index != nil }
         // A session is shown the runner only when something of its grant is held (nothing to run otherwise).
         let run = run && !(runOnlyWithHeld && behind.isEmpty)
         let full = mine.filter { $0.index == nil && $0.tool.id != id && ($0.tool.id != runID || run) }
         guard !behind.isEmpty else { return compact ? full + mine.filter { $0.tool.id == id } : full }
         guard let describe = mine.first(where: { $0.tool.id == id }) else { return compact ? full : full + behind }
-        let how = run ? " Your client can only call listed tools, so call these through tools_run." : ""
+        let how = run ? " Your client can only call listed tools, so call these through tools_run\(full.contains { $0.tool.id == lookID } ? ", or through tools_look when you only look" : "")." : ""
         let text = behind.count > inlineIndexMax ? areaDescription + how + "\n\n" + areaIndex(behind) : describe.tool.description + how + "\n\n" + index(behind)
         return full + [try describe.replacingDescription(text)]
     }
@@ -216,14 +255,7 @@ public enum BackendDeckCoreCatalogueDescribe {
         let needsDispatcher = needsRunner(caller)
         return try advertised(try metadata.filter { $0.visible(to: granted, caller: caller) }.map { try $0.advertised(to: caller) }, run: needsDispatcher,
                               keyCaller: caller.kind == .key, runOnlyWithHeld: caller.kind == .session,
-                              hootLevel: caller.standsInForHoot, compact: caller.compactList).map { spec in
-            guard spec.tool.id == runID else { return spec.advertisedValue }
-            let value = spec.advertisedValue
-            let annotations = value["annotations"]
-                .setting("readOnlyHint", .bool(!caller.tiers.contains(.act) && !caller.tiers.contains(.alter)))
-                .setting("destructiveHint", .bool(caller.tiers.contains(.alter)))
-            return value.setting("annotations", annotations)
-        }
+                              hootLevel: caller.standsInForHoot, compact: caller.compactList, daily: caller.isFullControlKey).map { $0.advertisedValue(to: caller) }
     }
     /// Who is shown the runner. AI-app keys, Hoot, and (11 Oct) a session's own client: all three can only call
     /// listed tools, so without it the held tools are named and unreachable. A session's listing still passes
@@ -243,7 +275,7 @@ public enum BackendDeckCoreCatalogueDescribe {
     public static func answer(_ args: NativeRPCValue, catalogue: [BackendDeckCoreCatalogueMetadata], granted: Set<String>?, caller: BackendDeckCoreSecurityCaller) throws -> BackendDeckCoreSecurityToolOutput {
         let names = names(args), area = requestedArea(args)
         if names.isEmpty, area == nil {
-            let available = catalogue.compactMap { $0.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList) }
+            let available = catalogue.compactMap { $0.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList, daily: caller.isFullControlKey) }
                 .filter { $0.tool.id != id && $0.visible(to: granted, caller: caller) }
             let overview = areas.map { area in
                 BackendDeckCoreCatalogueRules.object([
@@ -257,7 +289,7 @@ public enum BackendDeckCoreCatalogueDescribe {
         guard names.count <= maxNames else { throw BackendDeckCoreSecurityRefusal(.notPermitted, "describe at most \(maxNames) tools in one call") }
         var answer = NativeRPCValue.object([]), unknown: [String] = [], described: [NativeRPCValue] = [], heldCount = 0
         if let area {
-            let inside = catalogue.compactMap { $0.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList) }.filter {
+            let inside = catalogue.compactMap { $0.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList, daily: caller.isFullControlKey) }.filter {
                 $0.tool.id != id && areaOf($0.tool.id) == area && $0.visible(to: granted, caller: caller)
             }
             if inside.isEmpty {
@@ -299,10 +331,12 @@ public enum BackendDeckCoreCatalogueDescribe {
         }
         for name in names {
             guard let found = catalogue.first(where: { $0.tool.id == name || $0.tool.wireName == name || $0.aliases.contains(name) }),
-                  let spec = found.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList), spec.visible(to: granted, caller: caller) else {
-                unknown.append("no tool called \(name)"); continue
+                  let spec = found.asListed(keyCaller: caller.kind == .key, hootLevel: caller.standsInForHoot, compact: caller.compactList, daily: caller.isFullControlKey), spec.visible(to: granted, caller: caller) else {
+                unknown.append("no tool called \(name)" + (caller.kind != .key ? "" : BackendDeckCoreToolNames.hint(name, among: catalogue.compactMap {
+                    $0.asListed(keyCaller: true, hootLevel: caller.standsInForHoot, compact: caller.compactList, daily: caller.isFullControlKey)
+                }.filter { $0.visible(to: granted, caller: caller) }.map(\.tool.wireName)))); continue
             }
-            described.append(try spec.advertised(to: caller).advertisedValue)
+            described.append(try spec.advertised(to: caller).advertisedValue(to: caller))
         }
         if !names.isEmpty { answer = answer.setting("tools", .array(described)) }
         if !unknown.isEmpty { answer = answer.setting("unknown", BackendDeckCoreCatalogueRules.strings(unknown)) }
@@ -322,7 +356,11 @@ public enum BackendDeckCoreCatalogueDescribe {
             ("arguments", BackendDeckCoreCatalogueRules.object([("type", .string("object")), ("description", .string("That tool’s arguments, exactly as tools_describe lists them.")), ("additionalProperties", .bool(true))]))
         ])), ("required", BackendDeckCoreCatalogueRules.strings(["name"])), ("additionalProperties", .bool(false))])
         let run = try BackendMCPTool(id: runID, wireName: runWire, description: "Call one of the tools held behind tools_describe, by name. Find it by area and get its arguments there first, then pass them here as `arguments`. It runs with exactly the same permissions, confirmations and limits as calling the tool directly, and answers with that tool’s own result.", inputSchema: runSchema, tier: .read)
-        return try .init(metadata: [.init(tool: tool, title: "Get a tool’s arguments"), .init(tool: run, title: "Run a tool by name")], policies: [
+        let lookSchema = runSchema.removing("required").setting("properties", runSchema["properties"].setting("ticket",
+            BackendDeckCoreCatalogueRules.object([("type", .string("string")), ("description", .string("Instead of name: the ticket of a call that took too long, to get its answer (once, within the hour)."))])))
+        let look = try BackendMCPTool(id: lookID, wireName: lookWire, description: "Call one of the tools held behind tools_describe when you only want to look: the same as tools_run, but it refuses everything that changes something, so nothing can be changed by it. For a change use tools_run. With ticket it gives the answer of an earlier call that was still running.", inputSchema: lookSchema, tier: .read)
+        return try .init(metadata: [.init(tool: tool, title: "Get a tool’s arguments"), .init(tool: run, title: "Run a tool by name"),
+            .init(tool: look, title: "Look with a tool by name", audience: "keys")], policies: [
             .init(tool: tool, summary: { args, _ in
                 let names = names(args), area = requestedArea(args)
                 if let area, names.isEmpty { return "Describe the \(area) tools" }
@@ -330,6 +368,9 @@ public enum BackendDeckCoreCatalogueDescribe {
             }, run: { args, context in try answer(args, catalogue: catalogue(), granted: context.granted, caller: context.caller) }),
             .init(tool: run, summary: { args, _ in (try? BackendDeckCoreCatalogueRunTarget.parse(args)).map { "Run \($0.name)" } ?? "Run a tool" }, run: { _, _ in
                 throw NativeRPCError(code: "internal", message: "deck-control: tools.run must be dispatched by DeckControl.call, never run directly")
+            }),
+            .init(tool: look, audience: "keys", summary: { args, _ in (try? BackendDeckCoreCatalogueRunTarget.parse(args)).map { "Look with \($0.name)" } ?? "Look with a tool" }, run: { _, _ in
+                throw NativeRPCError(code: "internal", message: "deck-control: tools.look must be dispatched by DeckControl.call, never run directly")
             })
         ])
     }

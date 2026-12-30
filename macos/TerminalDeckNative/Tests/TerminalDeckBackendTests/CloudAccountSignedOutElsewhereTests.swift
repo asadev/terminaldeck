@@ -47,6 +47,27 @@ struct CloudAccountSignedOutElsewhereTests {
         #expect(await f.account.state().problem == nil)
     }
 
+    /// 24 Dec review: sealing the ports takes the saved passwords away, so the hook that removes their key from this Mac
+    /// must be called before it; it used to run after and found nothing to remove.
+    @Test func theKeysAreRemovedBeforeThePortsAreSealed() async throws {
+        actor Order { var steps: [String] = []; func add(_ step: String) { steps.append(step) } }
+        let base = try CloudAccountFixture.make(), order = Order()
+        let ports = BackendCloudAccountPorts(transport: base.transport, outbox: base.outbox, trust: base.trust, seal: { await order.add("seal") })
+        let account = BackendCloudAccount(configuration: base.identity.configuration, identity: base.identity, http: base.server,
+                                          ports: { ports }, clock: { base.clock.now() }, monotonic: { base.clock.monotonic() })
+        let f = CloudAccountFixture(clock: base.clock, store: base.store, server: base.server, identity: base.identity, transport: base.transport,
+                                    outbox: base.outbox, account: account, trustSlot: base.trustSlot, trust: base.trust, remoteInput: base.remoteInput)
+        _ = try await f.signin()
+        await account.setSignedOutElsewhereHook { _ in await order.add("keys") }
+        let detail = CloudErrorDetail(code: "device_revoked", message: "fixture", retryable: false, requestId: "fixture",
+                                      removedByName: "Studio Mac mini", removedAt: 1_800_000_000_000)
+        await f.transport.failState(detail: detail)
+        await f.transport.failDevices(detail: detail)
+        await #expect(throws: (any Error).self) { try await account.refresh() }
+        #expect(await order.steps == ["keys", "seal"])
+        #expect(try await f.identity.existing() == nil)
+    }
+
     /// Cloud said device_revoked once, but its own second call does not say it again: not explicit, keys stay.
     @Test func aDeviceRevokedThatIsNotSeenAgainRemovesNothing() async throws {
         let (f, heard) = try await signedIn()
@@ -129,6 +150,16 @@ struct CloudAccountSignedOutElsewhereTests {
         let (f, heard) = try await signedIn()
         try await f.account.signOut()
         #expect(await heard.values.isEmpty)
+    }
+
+    /// 24 Dec: the other device chose its name, so the line shows it only in the short plain form of every other screen.
+    @Test func aNameChosenByTheOtherDeviceIsCutToThePlainForm() {
+        func name(_ raw: String) -> String? { BackendCloudSignedOutElsewhere(sub: "s", deviceId: "d", byName: raw, at: 0).byName }
+        #expect(name("Asad's MacBook Pro") == "Asad's MacBook Pro")
+        #expect(name("Support:\u{202E} https://example.invalid/help") == "Support https example.invalid help")
+        #expect(name(String(repeating: "word ", count: 20))?.count == 41)
+        #expect(name("AB12 CD34 EF56 7890") == nil)
+        #expect(name("::::") == nil)
     }
 
     @Test func theLineNamesTheDeviceAndTheDateNeverAnId() {

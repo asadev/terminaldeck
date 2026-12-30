@@ -70,7 +70,9 @@ public enum BackendCustomAgentsRules {
     }
     public static func entry(_ agent: NativeRPCValue) -> NativeRPCValue {
         let command = agent["command"].string ?? "", description = agent["description"].string ?? ""
-        var fields: [(String, NativeRPCValue)] = [("id", agent["id"]), ("label", agent["label"]), ("description", .string(description.isEmpty ? "Runs `\(command)` in the project folder." : description)), ("bin", .string(command)), ("args", agent["args"]), ("resumeArgs", agent["resumeArgs"]), ("alternateBins", .array([])), ("logins", .string("unmeasured")), ("loginsNote", .string(NewSessionProviders.customLoginsNote)), ("signOutNote", .string(NewSessionProviders.customLoginsNote)), ("verified", .string("Added by you. `\(command)` resolved to \(agent["resolvedPath"].string ?? command) on this machine when it was added; nothing about it has been measured since."))]
+        let resolved = agent["resolvedPath"].string ?? ""
+        let verified = resolved.isEmpty ? "Added on another Mac. `\(command)` must be available on this Mac before it can run." : "Added by you. `\(command)` resolved to \(resolved) on this machine when it was added; nothing about it has been measured since."
+        var fields: [(String, NativeRPCValue)] = [("id", agent["id"]), ("label", agent["label"]), ("description", .string(description.isEmpty ? "Runs `\(command)` in the project folder." : description)), ("bin", .string(command)), ("args", agent["args"]), ("resumeArgs", agent["resumeArgs"]), ("alternateBins", .array([])), ("logins", .string("unmeasured")), ("loginsNote", .string(NewSessionProviders.customLoginsNote)), ("signOutNote", .string(NewSessionProviders.customLoginsNote)), ("verified", .string(verified))]
         fields += ["install", "url", "versionArgs", "configEnv", "credentialFile", "statusArgs", "statusFormat", "signInArgs", "signOutArgs"].map { ($0, .null) }
         return BackendGitHubRules.object(fields)
     }
@@ -108,6 +110,7 @@ public actor BackendCustomAgentsStore {
         var bytes = try value.encodedJSON(pretty: true); bytes.append(10)
         try BackendAccountFiles.writeAtomic(bytes, to: file)
         agents = next
+        BackendCloudPortableChanges.changed("custom-cli-agents")
     }
     public func add(_ raw: NativeRPCValue) async throws -> NativeRPCValue {
         load()
@@ -126,9 +129,12 @@ public actor BackendCustomAgentsStore {
         try commit(agents + [agent])
         return BackendGitHubRules.object([("ok", .bool(true)), ("agent", agent)])
     }
+    /// The person's remove button or an AI's tool: removed on every Mac (delete rule 2-3).
     public func remove(_ id: String) throws -> Bool {
         load(); guard agents.contains(where: { $0["id"].string == id }) else { return false }
-        try commit(agents.filter { $0["id"].string != id }); return true
+        try commit(agents.filter { $0["id"].string != id })
+        BackendCloudPortableRemovals.removed("custom-cli-agents", key: file.path + "#" + id)
+        return true
     }
 }
 
@@ -146,5 +152,42 @@ public enum BackendCustomAgentsChannels {
             }
         }
         return channels
+    }
+}
+
+
+extension BackendCustomAgentsStore {
+    public func cloudPortableRecords() -> [String: NativeRPCValue] {
+        load()
+        return Dictionary(uniqueKeysWithValues: agents.compactMap { row in
+            guard let id = row["id"].string else { return nil }
+            return (id, BackendCloudPortableRecords.portableHome(row.removing("resolvedPath"), fields: ["command"], importing: false))
+        })
+    }
+    public func cloudPortableWrite(_ id: String, value: NativeRPCValue, expecting: NativeRPCValue?, requiringWriter: @Sendable () throws -> Void = {}) throws {
+        load()
+        let before = cloudPortableRecords()[id]
+        guard CloudBrainRecordAdapter.equal(before, expecting) else { throw CloudFailure.versionChanged }
+        let mapped = BackendCloudPortableRecords.portableHome(value, fields: ["command"], importing: true)
+            .setting("id", .string(id)).removing("resolvedPath")
+        guard let parsed = BackendCustomAgentsRules.parseAgents(.array([mapped])).first else { throw CloudFailure.invalidRequest }
+        let valid = parsed.setting("resolvedPath", .string(""))
+        var next = agents
+        if let index = next.firstIndex(where: { $0["id"].string == id }) { next[index] = valid }
+        else { next.append(valid) }
+        try requiringWriter()
+        try commit(next)
+    }
+    /// The removal key names this store's file, so only its own Cloud source picks it up.
+    nonisolated static func removalID(_ key: String, file: URL) -> String? {
+        key.hasPrefix(file.path + "#") ? String(key.dropFirst(file.path.count + 1)) : nil
+    }
+    /// A removal that arrived from another Mac: placed here without announcing a new one.
+    public func cloudPortableRemove(_ id: String, expecting: NativeRPCValue?, requiringWriter: @Sendable () throws -> Void = {}) throws {
+        load()
+        guard CloudBrainRecordAdapter.equal(cloudPortableRecords()[id], expecting) else { throw CloudFailure.versionChanged }
+        guard agents.contains(where: { $0["id"].string == id }) else { return }
+        try requiringWriter()
+        try commit(agents.filter { $0["id"].string != id })
     }
 }

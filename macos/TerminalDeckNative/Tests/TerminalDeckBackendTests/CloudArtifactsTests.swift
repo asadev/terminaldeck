@@ -339,6 +339,21 @@ struct CloudArtifactsLimitTests {
         #expect(lines.contains(CloudArtifactsFormat.secretNameLine(["deploy-notes.md", "server.pem"])))
     }
 
+    /// A page an earlier version took for a secret is read again after a start, and travels when it holds none.
+    @Test func aPageHeldBackByMistakeTravelsAfterTheNextStart() async throws {
+        let f = try CloudArtifactsFixture(); defer { f.close() }
+        let held = try await f.mac("b", device: f.deviceB)
+        let page = try f.make("b", "report.md", "Basic information about token validation.")
+        let stamp = try #require(CloudFolderDisk.stamp(f.project("b"), "report.md"))
+        let path = try #require(CloudArtifactsFormat.storePath(projectId: page.projectId, relPath: page.relPath))
+        let ledger = try BackendCloudBrainFilesDatabase(path: f.base.appendingPathComponent("b/data/cloud/subject/artifacts/feed.db").path, engineTables: false)
+        try ledger.exec(BackendCloudArtifacts.schema)
+        try ledger.run("INSERT INTO artifacts_fed(path,bytes,modified,state,name) VALUES (?,?,?,?,?)",
+                       [.text(path), .int(stamp.bytes), .int(stamp.modified), .text("secret"), .text("report.md")])
+        #expect(try await held.feed([page]) == 1)
+        #expect(try await held.feed([page]) == 0)
+    }
+
     @Test func theFolderAndArtifactsShareOneDailyBudget() async throws {
         let f = try CloudArtifactsFixture(); defer { f.close() }
         let a = try await f.mac("a", device: f.deviceA)

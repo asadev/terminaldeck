@@ -27,7 +27,7 @@ final class BackendFoundationTestsF4UsageIPC: XCTestCase, @unchecked Sendable {
         func resolve(cwd: String, provider: String, loginPath: String) async throws -> BackendProjectMCPDefinition? { nil }
     }
 
-    private struct Wired { let service: BackendUsageService; let calls: BackendF4Box<Int>; let work: BackendAccountProfile; let screens: BackendF4Box<[String: String]> }
+    private struct Wired { let service: BackendUsageService; let calls: BackendF4Box<Int>; let work: BackendAccountProfile; let screens: BackendF4Box<[String: String]>; let pushes: BackendF4Box<[(owner: String, channel: String, value: NativeRPCValue)]> }
 
     /// TS usage-ipc.test.ts `wire(session, { accounts, probe })` with `fakeProbe(answer)`.
     private func wire(_ r: BackendF4Runtime, answer: NativeRPCValue?, name: String = "Work", provider: String = "claude") async throws -> Wired {
@@ -73,9 +73,10 @@ final class BackendFoundationTestsF4UsageIPC: XCTestCase, @unchecked Sendable {
             let reading = BackendAccountSessionReading(provider: work.provider, configDir: work.configDir, profileId: work.id, profileName: work.name, source: "profile", email: nil, reason: nil)
             return (meta: meta, observedProvider: work.provider, account: reading, screen: screens.value[id])
         }
+        let pushes = BackendF4Box<[(owner: String, channel: String, value: NativeRPCValue)]>([])
         let service = BackendUsageService(accounts: r.adapter, lifecycle: lifecycle, store: r.state, cost: cost, providers: providers,
-            modelLabel: { $0 }, push: { _, _, _ in }, probe: { account, cancellation in await probe.run(account: account, cancellation: cancellation) }, sessionLookup: lookup)
-        return Wired(service: service, calls: calls, work: work, screens: screens)
+            modelLabel: { $0 }, push: { owner, channel, value in pushes.update { $0.append((owner, channel, value)) } }, probe: { account, cancellation in await probe.run(account: account, cancellation: cancellation) }, sessionLookup: lookup)
+        return Wired(service: service, calls: calls, work: work, screens: screens, pushes: pushes)
     }
     private func withRuntime(_ body: (BackendF4Runtime) async throws -> Void) async throws {
         let root = try BackendF4Runtime.makeRoot().resolvingSymlinksInPath()
@@ -177,6 +178,48 @@ final class BackendFoundationTestsF4UsageIPC: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(held["billing"].string, "api")
         await w.service.stop()
     } }
+
+    /// 26 Dec: 99 pushes in 15 seconds to every shown session, whenever one of them printed anything.
+    func testTheSameUsageIsNotPushedAgain() async throws { try await withRuntime { r in
+        let w = try await wire(r, answer: .object([.init("subscription_type", .string("max")), .init("rate_limits_available", .bool(false))]))
+        for id in ["one", "two"] { _ = try await w.service.watch(sessionID: id, ownerID: "window") }
+        func told(_ id: String) -> Int { w.pushes.value.filter { $0.channel == "usage:update" && $0.value["sessionId"].string == id }.count }
+        func round() async throws { await w.service.noteStatusReceipt(); try await Task.sleep(for: .milliseconds(450)) }
+        try await round()
+        XCTAssertEqual(told("one"), 1); XCTAssertEqual(told("two"), 1)
+        for _ in 0..<4 { try await round() }
+        XCTAssertEqual(told("one"), 1, "nothing changed: nothing is sent"); XCTAssertEqual(told("two"), 1)
+        // Another figure on one screen reaches the windows of that login.
+        w.screens.value["one"] = "Current session\n42% used\nResets in 3 hours\n"
+        try await round(); try await round()
+        XCTAssertGreaterThan(told("one"), 1)
+        let figures = told("one")
+        try await round(); XCTAssertEqual(told("one"), figures)
+        // A window that opens anew is told again, and a check always answers.
+        await w.service.unwatch(sessionID: "one", ownerID: "window")
+        _ = try await w.service.watch(sessionID: "one", ownerID: "window")
+        try await round(); XCTAssertEqual(told("one"), figures + 1)
+        let two = told("two")
+        _ = try await w.service.refresh(sessionID: "two", force: true)
+        XCTAssertGreaterThan(told("two"), two)
+        await w.service.stop()
+    } }
+    /// 28 Dec: an agent that works for minutes is looked at every two seconds, not two to three times a second.
+    func testOutputThatGoesOnIsLookedAtEveryTwoSeconds() {
+        let now = ContinuousClock().now
+        XCTAssertEqual(BackendUsageService.lookDelay(since: nil, now: now), .milliseconds(250))
+        XCTAssertEqual(BackendUsageService.lookDelay(since: now, now: now), .seconds(2))
+        XCTAssertEqual(BackendUsageService.lookDelay(since: now, now: now + .milliseconds(1_500)), .milliseconds(500))
+        XCTAssertEqual(BackendUsageService.lookDelay(since: now, now: now + .milliseconds(1_900)), .milliseconds(250))
+        XCTAssertEqual(BackendUsageService.lookDelay(since: now, now: now + .seconds(60)), .milliseconds(250))
+    }
+    func testWhatCountsAsTheSameUsage() {
+        func report(_ used: Double, _ time: Double, reported: Double = 5) -> NativeRPCValue { .object([.init("sessionId", .string("a")), .init("assembledAt", .number(time)),
+            .init("readings", .array([.object([.init("used", .number(used)), .init("observedAt", .number(time)), .init("reportedAt", .number(reported))])]))]) }
+        XCTAssertEqual(BackendUsageService.substance(report(42, 10)), BackendUsageService.substance(report(42, 20)))
+        XCTAssertNotEqual(BackendUsageService.substance(report(42, 10)), BackendUsageService.substance(report(43, 10)))
+        XCTAssertNotEqual(BackendUsageService.substance(report(42, 10)), BackendUsageService.substance(report(42, 10, reported: 6)))
+    }
 
     // 18 Oct (#651): a removed session's watch ends with it, even when its unwatch never arrived.
     func testRemovedSessionIsNoLongerWatched() async throws { try await withRuntime { r in

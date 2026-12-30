@@ -315,7 +315,7 @@ public enum SessionEnd: Equatable, Sendable {
 }
 
 public struct SessionEndNotice: Equatable, Sendable {
-    public enum ActionID: String, Sendable { case reopen, connect, redial, relaunch }
+    public enum ActionID: String, Sendable { case reopen, connect, redial, relaunch, `continue` }
     public struct Action: Equatable, Sendable {
         public let id: ActionID
         public let label: String

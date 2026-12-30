@@ -76,6 +76,48 @@ final class HOSTAppRelayBusyTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(BackendHOSTAppRelayClient.refusal(CancellationError()))
     }
 
+    /// A 60 KB request of numbers like 1e20 is over 256 KB once it is written out again: that call alone is refused.
+    func testACallThatGrowsPastTheLimitIsRefusedAloneAndKeepsTheRelay() async throws {
+        let f = try fixture(); f.gate.release()
+        let context = BackendMCPCallContext(sessionID: "scratch-session", machineID: "", projectRoot: nil, attended: false,
+            allowedTools: ["fixture.read"], allowedTiers: [.read], cancellation: BackendMCPCancellation())
+        let many = NativeRPCValue.object([.init("numbers", .array(Array(repeating: .number(1e20), count: 20_000)))])
+        XCTAssertGreaterThan(try many.encodedJSON().count, BackendHOSTAppRelayProtocol.maximumArguments)
+        let refused = await f.relay.invoke(tool: f.tool, context: context, taskProject: nil, arguments: many)
+        XCTAssertTrue(refused.isError)
+        XCTAssertEqual(text(refused), BackendHOSTAppRelayProtocol.tooLargeArguments)
+        XCTAssertEqual(f.gate.count, 0, "it never reached the app")
+        let next = await call(f)
+        XCTAssertFalse(next.isError, "\(next)")
+        XCTAssertTrue(f.app.isAttached); XCTAssertTrue(f.relay.projection().attached)
+    }
+
+    func testAnAnswerThatIsTooLargeFailsItsOneCallAndKeepsTheRelay() async throws {
+        let f = try fixture()
+        f.app.setHandler { _ in .value(.object([.init("text", .string(String(repeating: "a", count: BackendHOSTAppRelayProtocol.maximumReply + 1)))])) }
+        let refused = await call(f)
+        XCTAssertTrue(refused.isError)
+        XCTAssertEqual(text(refused), BackendHOSTAppRelayProtocol.tooLargeAnswer)
+        f.app.setHandler { _ in .value(.object([])) }
+        let next = await call(f)
+        XCTAssertFalse(next.isError, "\(next)")
+        XCTAssertTrue(f.app.isAttached); XCTAssertTrue(f.relay.projection().attached)
+    }
+
+    /// The app attaches again when it is told; it is never told about its own detach.
+    func testALostRelayIsToldOnceAndAnOwnDetachIsNot() async throws {
+        let f = try fixture(), told = expectation(description: "told"), quiet = expectation(description: "not told")
+        quiet.isInverted = true
+        f.app.onLost { told.fulfill() }
+        f.relay.stop()
+        await fulfillment(of: [told], timeout: 5)
+        XCTAssertFalse(f.app.isAttached)
+        let other = try fixture()
+        other.app.onLost { quiet.fulfill() }
+        other.app.detach()
+        await fulfillment(of: [quiet], timeout: 0.5)
+    }
+
     func testCancelledCallsStillUnwindingRefuseOneCallAndKeepTheRelay() async throws {
         let f = try fixture(), limit = BackendHOSTAppRelayProtocol.maximumCalls
         let scopes = (0..<limit).map { _ in BackendMCPCancellation() }

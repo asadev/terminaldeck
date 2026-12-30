@@ -48,6 +48,21 @@ final class BackendRemoteServeCredentialPortTests: XCTestCase {
         XCTAssertFalse(result.contains("ghp_host")); let count = await calls.count; XCTAssertEqual(count, 0)
         await desk.stop()
     }
+    func testTheGitHubLoginIsNeverGivenToAnotherServer() async throws {
+        let dir = temporary(); defer { try? FileManager.default.removeItem(at: dir) }
+        let calls = HostCalls()
+        let desk = BackendRemoteServeCredentials(directory: dir, hostCredential: { await calls.read() }, bind: { _ in 4321 })
+        await desk.serve(ownDevice: { _ in true })
+        let grant = try await desk.openGuestSession(deviceID: "device-1")
+        for (proto, host) in [("https", "gitlab.com"), ("https", "github.com.attacker.example"), ("https", "github.com:8443"), ("https", "x@github.com"), ("http", "github.com"), ("", "github.com")] {
+            let refused = await desk.request(key: grant.key, text: "protocol=\(proto)\nhost=\(host)\npath=o/r.git\n\n")
+            XCTAssertEqual(refused, "!This machine only shares its GitHub login, and only with https://github.com.", proto + " " + host)
+        }
+        let before = await calls.count; XCTAssertEqual(before, 0, "the login is not even read for another server")
+        let allowed = await desk.request(key: grant.key, text: "protocol=https\nhost=GitHub.com\npath=o/r.git\n\n")
+        XCTAssertTrue(allowed.contains("password=ghp_host"))
+        await desk.stop()
+    }
     func testGuestRefusalOwnDeviceAndFailClosedWhileStarting() async throws {
         let dir = temporary(); defer { try? FileManager.default.removeItem(at: dir) }
         let calls = HostCalls()

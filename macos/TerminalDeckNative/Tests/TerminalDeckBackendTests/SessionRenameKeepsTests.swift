@@ -184,6 +184,49 @@ final class SessionRenameLifecycleTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// A switch that fails keeps what belongs to the whole tab; removing the tab itself takes it along.
+    func testAFailedReplacementKeepsTheTabsHandoverRecordAndHistory() async throws {
+        try await withLifecycle { lifecycle, manager, runtime, _ in
+            let folder = runtime.configuration.dataDirectory.appendingPathComponent("session-handover/tab-1")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: folder.appendingPathComponent("record-100.json"))
+            let removed = BackendF4Box<[String]>([])
+            await lifecycle.setChatOwners(typing: { _, _ in }, removal: { meta in removed.update { $0.append(meta.id) } })
+            for id in ["old", "new"] {
+                let input = BackendCreateSessionInput(cwd: runtime.root.path, provider: "codex")
+                let meta = BackendSessionMeta(id: id, input: input, spawn: .init(provider: "codex", command: "/never-run", args: [], path: "/usr/bin", tabKey: "tab-1"))
+                try manager.registerChat(meta, controls: .init(send: { _ in }, stop: {}, text: { "" }, pid: { nil }))
+            }
+            await lifecycle.closeFailedReplacement("new")
+            XCTAssertEqual(manager.list().map(\.id), ["old"])
+            XCTAssertEqual(removed.value, [])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("record-100.json").path))
+            try await lifecycle.close(sessionID: "old")
+            XCTAssertEqual(removed.value, ["old"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        }
+    }
+
+    /// A Codex conversation that cannot be copied to the other account: the switch is refused, no empty session takes its place.
+    func testACodexSwitchThatCannotBringTheConversationIsRefused() async throws {
+        try await withLifecycle { lifecycle, manager, runtime, _ in
+            let input = BackendCreateSessionInput(cwd: runtime.root.path, provider: "codex")
+            let meta = BackendSessionMeta(id: "s1", input: input, spawn: .init(provider: "codex", command: "/never-run", args: [], path: "/usr/bin"))
+            try manager.registerChat(meta, controls: .init(send: { _ in }, stop: {}, text: { "" }, pid: { nil }))
+            let target = S5SwitchFixture.profile("other", name: "Other", provider: "codex", configDir: runtime.root.appendingPathComponent("other").path)
+            let saved = try S5SwitchFixture.saved("codex")
+            let gone = BackendSessionSwitchCodexCarry.Thread(id: "t1", file: runtime.root.appendingPathComponent("gone.jsonl"), relative: "2026/01/02/gone.jsonl")
+            let plan = BackendSessionSwitchPlan(sessionID: "s1", refusal: nil, from: S5SwitchFixture.profile("work", name: "Work", provider: "codex"), to: target,
+                                                conversation: "carried", resume: true, conversationID: "t1", mode: .restart, saved: saved, carried: gone)
+            do {
+                _ = try await BackendSessionSwitchCoordinator.replace(plan, target: target, saved: saved, lifecycle: lifecycle, store: runtime.state,
+                                                                      emit: { _ in }, note: "")
+                XCTFail("The switch went on without the conversation")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("could not be copied to Other"), error.localizedDescription) }
+            XCTAssertEqual(manager.list().map(\.id), ["s1"])
+        }
+    }
+
     func testRenameNamesTheSessionAndItsSavedLaunch() async throws {
         try await withLifecycle { lifecycle, manager, runtime, _ in
             let folder = runtime.root.path
@@ -220,6 +263,32 @@ final class SessionRenameLifecycleTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(announced.created, ["Release notes"], "the first announcement already carries the name")
             let saved = try await runtime.state.ledgerGet(meta.id)
             XCTAssertEqual(saved["title"].string, "Release notes")
+        }
+    }
+
+    /// A replacement that failed to start shares its tab with the session that is still running: closing it leaves
+    /// the tab's chat history and hand-over record alone. Removing the tab still takes both.
+    func testAFailedReplacementLeavesWhatItsTabKeeps() async throws {
+        try await withLifecycle { lifecycle, manager, runtime, _ in
+            let removed = BackendF4Box<[String]>([])
+            await lifecycle.setChatOwners(typing: { _, _ in }, removal: { meta in removed.update { $0.append(meta.id) } })
+            let data = try XCTUnwrap(runtime.state.file).deletingLastPathComponent()
+            let record = data.appendingPathComponent("session-handover/tab-1/record-100.json")
+            try FileManager.default.createDirectory(at: record.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: record)
+            func session() throws -> BackendSessionMeta {
+                try manager.create(.init(cwd: runtime.root.path, provider: "shell"),
+                    spawn: .init(provider: "shell", command: "/bin/sh", args: ["-c", "cat >/dev/null"], path: "/usr/bin:/bin", tabKey: "tab-1"))
+            }
+            let running = try session(), failed = try session()
+            try await lifecycle.close(sessionID: failed.id, reason: .replaced)
+            XCTAssertEqual(removed.value, [])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: record.path))
+            XCTAssertTrue(manager.list().contains { $0.id == running.id && $0.exitCode == nil })
+
+            try await lifecycle.close(sessionID: running.id)
+            XCTAssertEqual(removed.value, [running.id])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: record.path))
         }
     }
 }

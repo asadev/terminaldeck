@@ -57,6 +57,12 @@ public enum FIXESDeviceContextAction: String, CaseIterable, Hashable, Sendable {
             : [[.start, .coldStart, .restart, .shutDown], [.newWindow, .sendToHoot], [.finder, .copyID, .rename], [.reset, .delete]]
         return all.map { $0.filter { $0.available(for: entry) } }.filter { !$0.isEmpty }
     }
+    /// The Screens page's "…" and a row's right click. Never what the page shows itself: Start and "send to Hoot" stand on
+    /// the canvas, the folder and the id in Info. A row that is off offers Start, because the canvas shows another one.
+    public static func screenSections(for entry: DeviceEntry, inRow: Bool) -> [[Self]] {
+        let all: [[Self]] = [(inRow ? [.start] : []) + [.coldStart, .restart, .shutDown], [.newWindow], [.rename], [.reset, .delete]]
+        return all.map { $0.filter { $0.available(for: entry) && ($0 != .coldStart || entry.platform == "android") } }.filter { !$0.isEmpty }
+    }
     public func available(for entry: DeviceEntry, working: Bool = false) -> Bool {
         if self == .copyID { return true }
         guard !working else { return false }

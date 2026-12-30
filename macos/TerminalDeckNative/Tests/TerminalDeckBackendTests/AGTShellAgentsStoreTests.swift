@@ -59,6 +59,25 @@ struct AGTShellAgentsStoreTests {
         #expect(store.record(tabKey: "tab-2") == nil)
     }
 
+    @Test func aShellCountsAsAnAISessionOnlyWhileAnAIRunsInIt() throws {
+        let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+        let zsh = AGTProcess(pid: 10, ppid: 1, name: "zsh", path: "/bin/zsh")
+        let codex = AGTProcess(pid: 11, ppid: 10, name: "codex", path: "/x/codex", args: ["codex"], cwd: "/Users/u/repo", startedAt: 5)
+        let live = BackendAGTShellAgents(dataRoot: root, home: root.path, rootPID: { _ in 10 })
+        #expect(live.runsAgent(shell(), snapshot: { [zsh, codex] })) // no conversation recorded yet
+        live.accept(hook("SessionStart"), session: shell())
+        #expect(!live.runsAgent(shell(), snapshot: { [zsh] })) // a record left behind does not count
+        // The process is not known: the remembered record answers.
+        let recorded = BackendAGTShellAgents(dataRoot: root, home: root.path)
+        #expect(recorded.runsAgent(shell()))
+        #expect(!BackendConnectedAgentDelivery.isPlainShell(shell(), shells: recorded))
+        recorded.accept(hook("SessionEnd"), session: shell())
+        #expect(BackendConnectedAgentDelivery.isPlainShell(shell(), shells: recorded))
+        #expect(BackendConnectedAgentDelivery.isPlainShell(shell(), shells: nil))
+        #expect(!BackendConnectedAgentDelivery.isPlainShell(shell().setting("provider", .string("claude")), shells: nil))
+        #expect(!BackendConnectedAgentDelivery.isPlainShell(shell().setting("chat", .bool(true)), shells: nil))
+    }
+
     @Test func restoreGivesTheShellItsResumeAndOldInputsStillDecode() throws {
         let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
         let store = BackendAGTShellAgents(dataRoot: root)

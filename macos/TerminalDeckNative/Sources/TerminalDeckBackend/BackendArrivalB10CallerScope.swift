@@ -223,10 +223,16 @@ public enum BackendArrivalB10CallerScope {
     return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
   }
 
-  /// Only an already resolved app session supplies names. Keys/Hoot without a captured
-  /// session remain unavailable; neither an id, a path nor the word Hoot fills that gap.
+  /// An already resolved app session supplies names, and a key that stands in for Hoot signs with its own name (it
+  /// has no session, so its name fills both places). Ordinary keys, and Hoot without a captured session, remain unavailable; neither an id, a path nor the word Hoot fills that gap.
   public static func actor(caller: BackendDeckCoreSecurityCaller, session: BackendSessionMeta?,
     deviceID: String, deviceName: String, at: Int64, group: String) throws -> CloudDeleteActor {
+    if caller.standsInForHoot, (caller.sessionID ?? "").isEmpty, (caller.machineID ?? "").isEmpty,
+      let key = BackendCloudContentsWords.plain(caller.keyName),
+      UUID(uuidString: deviceID) != nil, let deviceName = BackendCloudContentsWords.plain(deviceName),
+      at >= 0, UUID(uuidString: group) != nil {
+      return .init(by: .ai, mac: deviceID, macName: deviceName, session: key, agent: key, at: at, group: group)
+    }
     guard caller.kind == .session || caller.kind == .local,
       (caller.machineID ?? "").isEmpty,
       let id = caller.sessionID, !id.isEmpty, let session, session.id == id, session.exitCode == nil,

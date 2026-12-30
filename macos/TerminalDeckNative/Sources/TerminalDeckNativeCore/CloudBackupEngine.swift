@@ -13,6 +13,8 @@ public actor CloudBackupEngine {
     var latest: CloudBackupManifest?
     var files: [String: CachedFile] = [:]
     var chunks: [String: CloudBackupChunk] = [:]
+    /// d24: the last record handed over for this folder, a part of an unfinished copy included (nil: `latest`).
+    var head: String? = nil
   }
   private struct TreePage: Codable {
     let v: Int
@@ -42,6 +44,16 @@ public actor CloudBackupEngine {
   private let classify: Classifier
   private let outbox: any CloudOutboxPort
   private var busy = false
+  /// The working folders of the copies being made now, in the whole app (`CloudBackupLeftovers` never touches these).
+  private final class Making: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids = Set<String>()
+    func begin(_ id: String) { lock.withLock { _ = ids.insert(id) } }
+    func end(_ id: String) { lock.withLock { _ = ids.remove(id) } }
+    func holds(_ id: String) -> Bool { lock.withLock { ids.contains(id) } }
+  }
+  private static let making = Making()
+  static func isBeingMade(_ snapshotId: String) -> Bool { making.holds(snapshotId) }
 
   public init(stateDirectory: URL, brain: any CloudContentPort, secrets: any CloudContentPort,
               classify: @escaping Classifier, outbox: any CloudOutboxPort) {
@@ -49,13 +61,19 @@ public actor CloudBackupEngine {
     self.classify = classify; self.outbox = outbox
   }
 
+  /// `partBytes` (d24): a copy with more sealed bytes than this goes to the send queue in parts, because the queue never
+  /// takes more than its own bound at once (`CloudSyncStaging`). Each part is a record of its own that says it is not
+  /// whole (one blocked item, no entries), so no Mac ever places it; `partSaved` is told of each one. What went is kept
+  /// in the catalogue: a call that ends with `CloudBackupQueueFull` goes on from there the next time.
   public func snapshot(_ root: CloudBackupRoot, eventCursor: String, at: Int64, requireComplete: Bool = false,
-    preserveAbsent: Bool = false) async throws -> CloudBackupSnapshot {
+    preserveAbsent: Bool = false, partBytes: Int64? = nil,
+    partSaved: (@Sendable (CloudOperation) async throws -> Void)? = nil) async throws -> CloudBackupSnapshot {
     guard !busy else { throw CloudBackupError.unavailable }
     busy = true
     defer { busy = false }
     let run = Run(root: root, eventCursor: eventCursor, at: at, stateDirectory: stateDirectory,
-                  brain: brain, secrets: secrets, classify: classify, outbox: outbox, requireComplete: requireComplete, preserveAbsent: preserveAbsent)
+                  brain: brain, secrets: secrets, classify: classify, outbox: outbox, requireComplete: requireComplete, preserveAbsent: preserveAbsent,
+                  partBytes: partBytes, partSaved: partSaved)
     return try await run.execute()
   }
 
@@ -96,6 +114,8 @@ public actor CloudBackupEngine {
     let outbox: any CloudOutboxPort
     let requireComplete: Bool
     let preserveAbsent: Bool
+    let partBytes: Int64?
+    let partSaved: (@Sendable (CloudOperation) async throws -> Void)?
     let snapshotId = UUID().uuidString.lowercased()
     var source: CloudBackupDirectory!
     var state: CloudBackupDirectory!
@@ -110,7 +130,10 @@ public actor CloudBackupEngine {
     var exclusions: [CloudBackupExclusion] = []
     var blocked: [String] = []
     var blockedPaths = Set<String>()
+    /// Sealed and not handed over yet, and how many bytes that is.
     var files: [CloudLocalBlob] = []
+    var fileBytes: Int64 = 0
+    var head: String?
     var uploaded = 0
     var reused = 0
     var totalBytes: Int64 = 0
@@ -120,11 +143,13 @@ public actor CloudBackupEngine {
     var hardlinks: [String: String] = [:]
 
     init(root: CloudBackupRoot, eventCursor: String, at: Int64, stateDirectory: URL,
-         brain: any CloudContentPort, secrets: any CloudContentPort, classify: @escaping Classifier, outbox: any CloudOutboxPort, requireComplete: Bool, preserveAbsent: Bool) {
+         brain: any CloudContentPort, secrets: any CloudContentPort, classify: @escaping Classifier, outbox: any CloudOutboxPort, requireComplete: Bool, preserveAbsent: Bool,
+         partBytes: Int64?, partSaved: (@Sendable (CloudOperation) async throws -> Void)?) {
       self.root = root; self.eventCursor = eventCursor; self.at = at; self.stateDirectory = stateDirectory
       self.brain = brain; self.secrets = secrets; self.classify = classify; self.outbox = outbox
       self.requireComplete = requireComplete
       self.preserveAbsent = preserveAbsent
+      self.partBytes = partBytes; self.partSaved = partSaved
     }
 
     func execute() async throws -> CloudBackupSnapshot {
@@ -173,8 +198,15 @@ public actor CloudBackupEngine {
       brainState = await brain.state(storageClass: .brain)
       secretState = await secrets.state(storageClass: .secrets)
       guard brainState.available else { throw CloudBackupError.unavailable }
+      CloudBackupEngine.making.begin(snapshotId)
+      defer { CloudBackupEngine.making.end(snapshotId) }
       spool = try state.createDirectory(snapshotId)
-      spoolURL = stateDirectory.appendingPathComponent(snapshotId)
+      let spoolURL = stateDirectory.appendingPathComponent(snapshotId)
+      self.spoolURL = spoolURL
+      // d24: the sealed parts are only the way into the send queue, which keeps its own copy of what it accepts. They
+      // leave the disk however this ends; before, every refused copy stayed (47 of one project, 1.8 GB each, 24 Dec).
+      defer { try? FileManager.default.removeItem(at: spoolURL) }
+      head = previous.head ?? previous.latest?.snapshotId
       next = Catalogue(rootPath: root.directory.path)
       next.selectionDigest = selectionDigest
       next.chunks = previous.chunks
@@ -234,22 +266,64 @@ public actor CloudBackupEngine {
         entryCount: entries.count, blockedCount: blocked.count, inventoryDigest: inventoryDigest,
         exclusions: exclusions.map { .init(relativePath: CloudBackupDigest.sha256(Data($0.relativePath.utf8)), rule: $0.rule, count: $0.count, bytes: $0.bytes) },
         markers: markers.map { .init(kind: $0.kind, path: CloudBackupDigest.sha256(Data($0.path.utf8)), previousPath: $0.previousPath.map { CloudBackupDigest.sha256(Data($0.utf8)) }) })), .brain)
-      let payload = CloudValue(try NativeRPCValue.parseJSON(CloudWire.canonical(rootRef)))
-      let operation = CloudOperation(v: 1, opId: snapshotId, originDevice: root.deviceId, domain: "backup",
-        entityId: identity, revision: snapshotId, parents: previous.latest.map { [$0.snapshotId] } ?? [], kind: .put,
-        projectId: root.projectId, rootId: root.rootId, source: .init(sourceId: identity, recordId: snapshotId), createdAt: at,
-        payload: payload, payloadHash: try CloudBackupDigest.of(payload))
       // SYNC must acknowledge the durable sealed bytes before this catalogue can reuse their references.
-      try Task.checkCancellation()
-      let receipt = try await outbox.enqueue([operation], files: files)
-      guard receipt.operationIds.contains(operation.opId), receipt.queued >= 1, receipt.bytes >= files.reduce(0, { $0 + $1.bytes }) else { throw CloudBackupError.incomplete }
+      let operation = try self.operation(snapshotId, rootRef, at: at)
+      let receipt = try await hand(operation)
       next.latest = manifest
-      let journal = try CloudWire.canonical(next)
+      next.head = snapshotId
+      try save(next)
+      return .init(manifest: manifest, root: rootRef, operation: operation, localReceipt: receipt, queuedContentChunks: uploaded, reusedContentChunks: reused)
+    }
+
+    func operation(_ id: String, _ rootRef: CloudBlobRef, at: Int64) throws -> CloudOperation {
+      let payload = CloudValue(try NativeRPCValue.parseJSON(CloudWire.canonical(rootRef)))
+      return CloudOperation(v: 1, opId: id, originDevice: root.deviceId, domain: "backup",
+        entityId: identity, revision: id, parents: head.map { [$0] } ?? [], kind: .put,
+        projectId: root.projectId, rootId: root.rootId, source: .init(sourceId: identity, recordId: id), createdAt: at,
+        payload: payload, payloadHash: try CloudBackupDigest.of(payload))
+    }
+    /// Hands `operation` over with everything sealed so far; the queue holds its own copy then, so these leave the disk.
+    func hand(_ operation: CloudOperation) async throws -> CloudLocalReceipt {
+      try Task.checkCancellation()
+      let receipt: CloudLocalReceipt
+      do { receipt = try await outbox.enqueue([operation], files: files) }
+      catch let failure as CloudFailure where failure == .unavailable { throw CloudBackupQueueFull() }
+      guard receipt.operationIds.contains(operation.opId), receipt.queued >= 1, receipt.bytes >= fileBytes else { throw CloudBackupError.incomplete }
+      for file in files { _ = unlinkat(spool.fd, file.blobId, 0) }
+      files = []; fileBytes = 0
+      return receipt
+    }
+    func save(_ catalogue: Catalogue) throws {
       let temp = identity + "." + UUID().uuidString + ".tmp"
-      try state.writeNew(temp, bytes: journal)
-      guard renameat(state.fd, temp, state.fd, catalogueName) == 0, fsync(state.fd) == 0 else { throw CloudBackupError.unavailable }
-      try spool.writeNew("manifest.local.json", bytes: CloudWire.canonical(manifest))
-      return .init(manifest: manifest, root: rootRef, localReceipt: receipt, queuedContentChunks: uploaded, reusedContentChunks: reused)
+      try state.writeNew(temp, bytes: CloudWire.canonical(catalogue))
+      guard renameat(state.fd, temp, state.fd, identity + ".json") == 0, fsync(state.fd) == 0 else {
+        _ = unlinkat(state.fd, temp, 0)
+        throw CloudBackupError.unavailable
+      }
+    }
+    /// d24: sends what is sealed so far as one part once it is large enough, and keeps what it holds in the catalogue.
+    func partIfLarge() async throws {
+      guard let partBytes, fileBytes >= partBytes else { return }
+      try await flushPack()
+      let id = UUID().uuidString.lowercased()
+      // Older than the whole copy that ends this run, so a Mac that takes the newest version takes the whole one.
+      let rootRef = try await seal(CloudWire.canonical(TreeRoot(v: 1, snapshotId: id, projectId: root.projectId, rootId: root.rootId,
+        deviceId: root.deviceId, eventCursor: eventCursor, parentSnapshotId: previous.latest?.snapshotId, at: at - 1, ordinary: nil, protected: nil,
+        entryCount: 0, blockedCount: 1, inventoryDigest: CloudBackupDigest.of([CloudBackupEntry]()), exclusions: [], markers: [])), .brain)
+      let part = try operation(id, rootRef, at: at - 1)
+      _ = try await hand(part)
+      head = id
+      var kept = next
+      kept.latest = previous.latest
+      kept.head = id
+      // Files of an earlier part this walk has not reached yet stay known.
+      kept.files = previous.files.merging(next.files) { _, new in new }
+      for entry in entries where entry.type == .file {
+        let key = CloudBackupPaths.key(entry.relativePath)
+        if let cached = kept.files[key] { kept.files[key] = .init(stamp: cached.stamp, entry: entry) }
+      }
+      try save(kept)
+      try await partSaved?(part)
     }
 
     func contentKey(_ hash: String, _ storageClass: CloudStorageClass) -> String {
@@ -270,7 +344,7 @@ public actor CloudBackupEngine {
       let hash = CloudBackupDigest.sha256(sealed)
       let local = CloudLocalBlob(blobId: id, sourceId: identity, localURL: spoolURL.appendingPathComponent(id), bytes: Int64(sealed.count), sha256: hash, md5: CloudSyncBytes.md5(sealed), keyEpoch: epoch, storageClass: storageClass, purpose: .backup)
       // SYNC checks the base64 MD5 it makes itself (CloudSyncBytes.verify); a hex MD5 here refused every sealed file.
-      files.append(local)
+      files.append(local); fileBytes += local.bytes
       return local.reference
     }
     func flushPack() async throws {
@@ -401,6 +475,7 @@ public actor CloudBackupEngine {
               let blob = try await seal(data, storageClass)
               let chunk = CloudBackupChunk(blob: blob, offset: 0, length: data.count, plainHash: hash)
               chunks.append(chunk); next.chunks[key] = chunk; uploaded += 1
+              try await partIfLarge()
             }
           }
           if blocked.last == "database-export-required-\(id)" { continue }
@@ -420,6 +495,7 @@ public actor CloudBackupEngine {
             pendingClass = storageClass; pending.append((entries.count - 1, small, contentKey(hash, storageClass))); pendingBytes += small.count
           }
           next.files[CloudBackupPaths.key(path)] = CachedFile(stamp: stamp, entry: entries.last!)
+          try await partIfLarge()
         } else { try exclusion(path, "not-a-regular-work-file", directory: directory, name: name) }
       }
     }

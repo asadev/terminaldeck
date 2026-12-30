@@ -89,7 +89,8 @@ public actor BackendSessionLifecycleCoordinator {
         let context = context.remembering(context.rememberTab && input.teamJob == nil && !context.isAppComposed && context.appFenceID == nil)
         var created: BackendSessionMeta?
         do {
-            let result = try await launch.create(input, context: context)
+            // A chat's AI starts up outside this gate (`BackendSessionStarts`): another start goes on meanwhile.
+            let result = try await launch.create(input, context: context, holding: BackendSessionHeldGates([gate]))
             var session = result.session
             created = session
             launchFacts[session.id] = LaunchFacts(input: input, context: context)
@@ -175,7 +176,37 @@ public actor BackendSessionLifecycleCoordinator {
             try await store.ledgerNote(born.id, saved: remembered)
             try await close(sessionID: oldID, reason: .replaced)
             emit(.replaced(oldID: oldID, session: born)); return born
-        } catch { try? await close(sessionID: born.id); throw error }
+        } catch { await closeFailedReplacement(born.id); throw error }
+    }
+    /// An ended session goes on in its tab (`BackendSessionRestoreCoordinator.continueEnded`): start, see it come up,
+    /// remember it, tell every window, and only then let the ended one go. A replacement that does not come up is
+    /// stopped and forgotten, and the ended session keeps its tab. Remembered from its start (`rememberTab`): the
+    /// session helper keeps that, so the tab is still known at the next app start.
+    public func takeOver(_ oldID: String, saved: BackendSessionSaved, input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> BackendSessionMeta {
+        let born = try await create(input, context: context, holdOnFailure: false, announce: false, named: saved.title)
+        do {
+            let ready = try await BackendSessionReplacementReadiness.awaitReady(sessionID: born.id, manager: manager)
+            guard ready.outcome != .died, ready.outcome != .signedOut else {
+                throw BackendSessionFailure.unsupported(ready.outcome == .signedOut ? "Its account is signed out. Sign in, then continue the conversation."
+                    : "It ended again while it was starting." + (ready.said.map { " It said: " + $0 } ?? ""))
+            }
+            // Closed by the person while it was starting: nothing goes on.
+            guard try await store.ledgerGet(oldID).fields != nil else { throw BackendSessionFailure.missingSession }
+            // What this start wrote down, over what the tab already knew (its name, the conversations it was in before).
+            var remembered = saved.raw.merging(try await store.ledgerGet(born.id))
+                .setting("profileId", born.profileId.map(NativeRPCValue.string) ?? .null)
+                .setting("homeProfileId", born.homeProfileId.map(NativeRPCValue.string) ?? .missing)
+            if remembered[NativeOpenSessionLedger.firstOpenedByKey] == .missing, let first = saved.raw[NativeOpenSessionLedger.openedByKey].string {
+                remembered = remembered.setting(NativeOpenSessionLedger.firstOpenedByKey, .string(first))
+            }
+            try await store.ledgerNote(born.id, saved: remembered)
+            try await store.ledgerForget(oldID)
+            // The windows swap the session in its tab before the ended one is taken off the list: the other way round
+            // the tab would close and the selection jump to its neighbour.
+            emit(.replaced(oldID: oldID, session: born))
+            manager.kill(oldID, reason: .replaced)
+            return born
+        } catch { await closeFailedReplacement(born.id); throw error }
     }
     public func write(sessionID: String, data: String) async throws {
         guard accepting else { throw BackendSessionFailure.closed }
@@ -225,6 +256,9 @@ public actor BackendSessionLifecycleCoordinator {
         if resized { await manager.settle(sessionID) }
         return resized
     }
+    /// `.stopped`: the person removed the tab, and what the tab keeps goes with it. `.replaced`: the tab goes on in
+    /// another session, so its chat history and hand-over record stay. A replacement that failed to start is closed
+    /// with `.replaced` too: the session it was to replace still holds the tab.
     public func close(sessionID: String, reason: BackendRemovalReason = .stopped) async throws {
         let meta = reason == .stopped ? manager.list().first(where: { $0.id == sessionID }) : nil
         if let meta { try await chatRemovalOwner?(meta) }
@@ -235,6 +269,9 @@ public actor BackendSessionLifecycleCoordinator {
         // U144 (#423): a removed tab takes the conversation copies of its AI handovers with it.
         if let meta, let data = store.file?.deletingLastPathComponent() { BackendSessionAIHandover.forget(tab: meta.tabKey ?? meta.id, data: data) }
     }
+    /// A replacement that did not come up is stopped and forgotten. Its tab stays open, so what belongs to the whole
+    /// tab (its chat history, its hand-over record) stays: that goes only when the person removes the tab.
+    func closeFailedReplacement(_ sessionID: String) async { try? await close(sessionID: sessionID, reason: .replaced) }
     /// A name the person gave the session (side panel, session bar, phone, a tool): on the session itself (in the
     /// helper when it runs there; an older helper takes it too) and in its saved launch, so an app restart, a helper
     /// crash or a restore brings it back under the same name. A blank puts the folder's name back and forgets the saved one.
@@ -335,7 +372,8 @@ public actor BackendSessionLifecycleCoordinator {
         return id
     }
     public func removeObserver(_ id: UUID) { observers.removeValue(forKey: id)?.remove(); outputless.remove(id) }
-    public func noteSessionEvent(_ event: BackendSessionEvent) async {
+    public func noteSessionEvent(_ sent: BackendSessionEvent) async {
+        let event = BackendTerminalNumbering.plain(sent) // its number is for this Mac's terminal alone
         switch event {
         case .data(let id, _):
             // A hooked session's turn holds through its screen's redraws (2 Nov: the first chunk after a working
@@ -375,7 +413,7 @@ public actor BackendSessionLifecycleCoordinator {
         case .exit, .removed: for observer in Array(observers.values) { await observer.drained() }
         case .data, .status: break
         }
-        emit(.process(event))
+        emit(.process(sent))
     }
     public func sessionAccount(sessionID: String) async -> BackendAccountSessionReading {
         guard let session = manager.list().first(where: { $0.id == sessionID }) else { return .withheld("That session is not running on this computer.") }

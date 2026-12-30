@@ -130,11 +130,22 @@ public actor BackendAccountCodexLease {
         return await captureNow(profile)
     }
 
+    /// True only when the account's folder is there, can be read, and holds no login file.
+    static func signedOut(_ directory: String) -> Bool {
+        let folder = Darwin.open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard folder >= 0 else { return false }
+        defer { Darwin.close(folder) }
+        var info = stat()
+        return fstatat(folder, authFile, &info, 0) != 0 && errno == ENOENT
+    }
+
     private func captureNow(_ profile: BackendAccountProfile) async -> Capture {
         let path = file(profile).path
         let kept = await vault.readSlot(profile.id, slot: Self.authSlot)
         if !FileManager.default.fileExists(atPath: path) {
             if kept == nil { return .unchanged }
+            // A moved, missing or unreadable account folder is never a sign-out; `settle` places the login again.
+            guard Self.signedOut(profile.configDir) else { return .ignored }
             // Codex removed its own login: `codex logout`. Kept copy goes too.
             _ = await vault.dropSlot(profile.id, slot: Self.authSlot)
             captureEvent(profile.id, "signed-out"); await onKept?(profile.id)

@@ -10,6 +10,10 @@ import TerminalDeckNativeCore
  * in plain words and no owner authority is handed to it.
  */
 public enum BackendRemoteOwnerScope {
+    /// A guest's device set to Full control is still not the owner's: nothing runs with the owner's authority for it.
+    public static let ownDeviceOnly = "Only the owner's own devices can do this on that Mac."
+    /// The sentence for a device `permits` refused.
+    static func refusal(_ context: BackendRemoteHostContext, needsFull: String) -> String { context.kind == .mine ? needsFull : ownDeviceOnly }
     public typealias Owner = @Sendable () throws -> NativeRPCContext
     public static let switchNeedsFull = "Switching a session’s login needs Full control. Change this phone’s access on the Mac."
     public static let usageNeedsFull = "Reading a session’s usage needs Full control. Change this phone’s access on the Mac."
@@ -23,8 +27,8 @@ public enum BackendRemoteOwnerScope {
         level == .full && kind == .mine && drivesWindows && file == nil && browserWindowChecks.contains(operation)
     }
 
-    /// Full control: the level the host issued, or (a Mac without levels) the person's own device.
-    public static func permits(_ context: BackendRemoteHostContext) -> Bool { BackendPhoneChats.fullControl(context) }
+    /// The person's own device at Full control: the level the host issued, or a Mac without levels.
+    public static func permits(_ context: BackendRemoteHostContext) -> Bool { context.kind == .mine && BackendPhoneChats.fullControl(context) }
 
     /// The operation under the owner's context (and its profile scope), or under `fallback` when no owner is supplied.
     public static func run<T: Sendable>(_ owner: Owner?, fallback: NativeRPCContext,

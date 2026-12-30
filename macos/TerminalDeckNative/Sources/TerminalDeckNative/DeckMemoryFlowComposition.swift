@@ -13,7 +13,27 @@ extension NativeCompositionProduction {
         let configuration = sessions.profiles.configuration
         let names = DeckMemoryFlowProjectNames()
         let helperFolder = root.dataRoot.appendingPathComponent("deck-memory/helper", isDirectory: true)
-        let runner = DeckMemoryFlowCLIRunner(providers: root.providers, workFolder: helperFolder)
+        // fix11 D14: the helper runs on the app's default signed-in account for its AI, resolved by the same account
+        // owner as Hoot's routines (app-composed, given back after the run), never on a bare ~/.claude.
+        let providers = root.providers, accounts = sessions.accounts
+        let helperAccount: DeckMemoryFlowHelperAccountSource = { ai, loginPath in
+            var draft = BackendCreateSessionInput(cwd: helperFolder.path, cols: 80, rows: 24, provider: ai)
+            draft.resume = false
+            let input = draft
+            let work: @Sendable () async throws -> DeckMemoryFlowHelperAccount = {
+                let spec = try await providers.resolve(input, loginPath: loginPath)
+                let context = BackendLaunchContext(rememberTab: false, isAppComposed: true, requiresInAppOwner: true)
+                let account = try await accounts.resolve(input, provider: spec, loginPath: loginPath, context: context)
+                return DeckMemoryFlowHelperAccount(environment: account.environment, removeEnvironment: account.removeEnvironment,
+                                                   path: account.path, release: { await accounts.abandon(account) })
+            }
+            #if TD_HOST_ACCOUNT_BRIDGE
+            return try await BackendRoutinesAppProfileScope.withOwner(authority: authority, operation: work)
+            #else
+            return try await work()
+            #endif
+        }
+        let runner = DeckMemoryFlowCLIRunner(providers: root.providers, workFolder: helperFolder, account: helperAccount)
 
         // The same strict record finder the task engine uses: the session's own conversation, never "newest in folder".
         let finder = BackendTaskAgentTranscripts.locator(claude: { [joins] meta, directory in

@@ -87,7 +87,6 @@ public actor BackendSessionSwitchCoordinator {
     private struct Pending: Sendable {
         let target: BackendAccountProfile
         let previousID: String
-        let saved: BackendSessionSaved
         let seat: BackendAccountSeatSnapshot
         let afterSequence: UInt64
         let requested: Date
@@ -246,9 +245,12 @@ public actor BackendSessionSwitchCoordinator {
         // Both accounts on one history (TS D1 fix), described here and joined only when the switch is made (#428):
         // asking what a switch would do never links two histories.
         let source = try await planner.accountFolder(saved)
-        var joining: BackendSessionSwitchHistoryJoin?
+        var joining: BackendSessionSwitchHistoryJoin?, busy = false
         if let sharedHistory, await sharedHistory.wouldJoin(source: source, target: target) {
-            joining = .init(history: sharedHistory, source: source, target: target)
+            // 25 Dec: never moved under a session that writes there; the one conversation is copied over instead.
+            let using = Set(manager.list().filter { $0.exitCode == nil }.flatMap { [$0.profileId, $0.homeProfileId].compactMap { $0 } })
+            busy = await sharedHistory.isBusy(source: source, target: target, using: using)
+            if !busy { joining = .init(history: sharedHistory, source: source, target: target) }
         }
         // The folder whose projects/ the joined history is; the source's own history is merged into it.
         var sharedConfig: String?
@@ -314,7 +316,7 @@ public actor BackendSessionSwitchCoordinator {
         answer.historyJoin = joining
         // 12 Oct, the restart offer only: the conversation on screen comes along even where the two accounts keep
         // separate histories: it is copied into the target's history and resumed there by its id.
-        guard carryClaude, answer.refusal == nil, answer.conversationID == nil, let named, !claimed.contains(named), let configDir,
+        guard carryClaude || busy, answer.refusal == nil, answer.conversationID == nil, let named, !claimed.contains(named), let configDir,
               let carry = BackendSessionSwitchClaudeCarry.find(id: named, cwd: saved.cwd, from: source.configDir, to: configDir) else { return answer }
         return BackendSessionSwitchPlan(sessionID: sessionID, refusal: nil, from: answer.from, to: answer.to, conversation: "carried", resume: true,
                                         conversationID: named, mode: .restart, saved: saved, carried: nil, notice: nil, claudeCarry: carry,
@@ -339,7 +341,7 @@ public actor BackendSessionSwitchCoordinator {
             return try await BackendSessionAIHandover.perform(plan, target: target, saved: saved, lifecycle: lifecycle, store: store, planner: planner,
                                                              emit: emit, note: note, rememberTab: false)
         }
-        if plan.mode == .inPlace { return try await inPlace(plan, target: target, saved: saved) }
+        if plan.mode == .inPlace { return try await inPlace(plan, target: target) }
         return try await Self.replace(plan, target: target, saved: saved, lifecycle: lifecycle, store: store, emit: emit, note: note)
     }
     /// The restart itself (TS perform's restart half): start the replacement on the target account, resuming
@@ -361,26 +363,19 @@ public actor BackendSessionSwitchCoordinator {
                 throw BackendSessionFailure.unsupported("The two accounts' conversation histories could not be joined, so nothing was changed. This session is still running as it was.")
             }
         }
-        // A Codex conversation is put under the other account first; if it
-        // cannot be, the replacement starts fresh rather than resuming nothing.
-        var resume = plan.resume, conversationID = plan.conversationID
-        // A Claude conversation the target cannot read is copied there first; if it cannot be, nothing is changed.
+        // A conversation the target cannot read is copied there first (Claude's or Codex's); if it cannot be, nothing
+        // is changed: the person was told that it carries on, so it is never swapped for an empty session.
+        let notCopied = BackendSessionFailure.unsupported("This conversation could not be copied to \(target.name), so nothing was changed. This session is still running as it was.")
         if let carry = plan.claudeCarry {
             do { try await Task.detached(priority: .utility) { try carry.copy() }.value }
-            catch { throw BackendSessionFailure.unsupported("This conversation could not be copied to \(target.name), so nothing was changed. This session is still running as it was.") }
+            catch { throw notCopied }
         }
         if let thread = plan.carried {
             let carriedTo = await Task.detached(priority: .utility) { BackendSessionSwitchCodexCarry.carry(thread, targetHome: target.configDir) }.value
-            if carriedTo == nil { resume = false; conversationID = nil }
+            guard carriedTo != nil else { throw notCopied }
         }
-        var (created, readiness) = try await launch(saved, target: target, replacing: sessionID, resume: resume, conversationID: conversationID,
+        let (created, readiness) = try await launch(saved, target: target, replacing: sessionID, resume: plan.resume, conversationID: plan.conversationID,
                                                     lifecycle: lifecycle, rememberTab: rememberTab)
-        // A Codex resume that did not take is started once more, fresh.
-        if readiness.outcome == .died, plan.carried != nil, resume {
-            try? await lifecycle.close(sessionID: created.id)
-            (created, readiness) = try await launch(saved, target: target, replacing: sessionID, resume: false, conversationID: nil,
-                                                    lifecycle: lifecycle, rememberTab: rememberTab)
-        }
         do {
             guard readiness.outcome != .died, readiness.outcome != .signedOut else {
                 throw BackendSessionFailure.unsupported(readiness.outcome == .signedOut ? Self.startSignedOutMessage(accountName: target.name)
@@ -393,7 +388,7 @@ public actor BackendSessionSwitchCoordinator {
             try await lifecycle.close(sessionID: sessionID, reason: .replaced)
             emit(.replaced(oldID: sessionID, session: created, note: note))
             return Execution(phase: .replaced, session: created, requestedAccount: target.identity)
-        } catch { try? await lifecycle.close(sessionID: created.id); throw error }
+        } catch { await lifecycle.closeFailedReplacement(created.id); throw error }
     }
     private static func launch(_ saved: BackendSessionSaved, target: BackendAccountProfile, replacing sessionID: String, resume: Bool,
                                conversationID: String?, lifecycle: BackendSessionLifecycleCoordinator,
@@ -405,13 +400,13 @@ public actor BackendSessionSwitchCoordinator {
         let created = try await lifecycle.create(input, context: BackendLaunchContext(rememberTab: rememberTab), holdOnFailure: false, announce: false,
                                                  named: saved.title)
         do { return (created, try await BackendSessionReplacementReadiness.awaitReady(sessionID: created.id, manager: lifecycle.manager)) }
-        catch { try? await lifecycle.close(sessionID: created.id); throw error }
+        catch { await lifecycle.closeFailedReplacement(created.id); throw error }
     }
     /// TS session-switch-run.ts performInPlace over account-vault/switch-in-place.ts
     /// (BackendAccountSwitchInPlace): refuse before anything changes, wait out a
     /// refresh in the session's folder, retarget the seat, nudge. The process is never
     /// signalled; the record catches up when the provider rereads the new login.
-    private func inPlace(_ plan: BackendSessionSwitchPlan, target: BackendAccountProfile, saved: BackendSessionSaved) async throws -> Execution {
+    private func inPlace(_ plan: BackendSessionSwitchPlan, target: BackendAccountProfile) async throws -> Execution {
         let broker = accounts.broker
         guard let seat = await broker.seatSnapshot(sessionID: plan.sessionID), let pid = lifecycle.manager.pidOf(plan.sessionID),
               seat.processPID == pid, let previous = seat.servingAccountID else { throw BackendSessionFailure.unsupported(SwitchAccountRestartOffer.notReady + " Nothing was changed.") }
@@ -425,7 +420,7 @@ public actor BackendSessionSwitchCoordinator {
         let sequence = await broker.credentialSequence()
         let previousChange = pending[plan.sessionID]
         pending[plan.sessionID] = Pending(target: target, previousID: previousChange?.previousID ?? previous,
-            saved: saved, seat: seat, afterSequence: sequence, requested: Date(), createdNudge: previousChange?.createdNudge)
+            seat: seat, afterSequence: sequence, requested: Date(), createdNudge: previousChange?.createdNudge)
         let moved = await BackendAccountSwitchInPlace.switchInPlace(sessionID: plan.sessionID,
             account: .init(id: target.id, name: target.name, configDir: target.configDir), dependencies: broker.switchInPlaceDependencies())
         switch moved {
@@ -453,9 +448,10 @@ public actor BackendSessionSwitchCoordinator {
         pending[event.sessionID] = nil
         if let file = change.createdNudge { BackendAccountSwitchInPlace.clearNudge(file) }
         await attribution.drop(sessionID: event.sessionID)
-        var saved = change.saved.raw.setting("profileId", .string(change.target.id))
-        saved = saved.setting("homeProfileId", meta.homeProfileId.map(NativeRPCValue.string) ?? .missing)
-        do { try await store.ledgerNote(meta.id, saved: saved); try await accounts.profiles.markUsed(id: change.target.id, projectPath: meta.cwd) }
+        // Only the account changes in the tab's record as it is now: a model or name chosen since the switch was asked stays.
+        let account = NativeRPCValue.object([.init("profileId", .string(change.target.id)),
+                                             .init("homeProfileId", meta.homeProfileId.map(NativeRPCValue.string) ?? .missing)])
+        do { try await store.ledgerUpdate(meta.id, patch: account); try await accounts.profiles.markUsed(id: change.target.id, projectPath: meta.cwd) }
         catch { emit(.switchFailed(sessionID: meta.id, message: "The new login is in use, but it could not be remembered for when the app reopens: " + error.localizedDescription)) }
         emit(.accountChanged(meta, event))
     }

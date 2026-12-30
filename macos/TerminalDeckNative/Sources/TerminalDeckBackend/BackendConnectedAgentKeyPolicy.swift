@@ -26,7 +26,7 @@ public enum BackendConnectedAgentKeyPolicy {
                                         cancellation: BackendMCPCancellation,
                                         invoke: () async throws -> NativeRPCValue) async throws -> NativeRPCValue {
         guard BackendDeckCoreCatalogueRules.isHoot(caller) else {
-            throw NativeRPCError(code: "not-permitted", message: "Only the owner’s on-Mac assistant may confirm this connection.")
+            throw NativeRPCError(code: "not-permitted", message: "Only the owner’s on-Mac assistant may give a key everything Hoot can do, or take it back.")
         }
         _ = try confirmationID(request)
         guard !cancellation.isCancelled else { throw CancellationError() }
@@ -42,9 +42,9 @@ public enum BackendConnectedAgentKeyPolicy {
     }
 
     private static func confirmationID(_ request: NativeRPCValue) throws -> String {
-        guard request.fields?.count == 2, request["agentDoor"].bool == true,
+        guard request.fields?.count == 2, request["agentDoor"].bool != nil,
               let id = request["id"].string, !id.isEmpty else {
-            throw NativeRPCError.invalidArguments("To confirm a connected assistant, send only its id and agentDoor: true.")
+            throw NativeRPCError.invalidArguments("To turn everything Hoot can do on or off for a key, send only its id and agentDoor: true or false.")
         }
         return id
     }

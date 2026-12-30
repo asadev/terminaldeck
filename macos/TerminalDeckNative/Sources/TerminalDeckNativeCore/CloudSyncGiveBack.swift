@@ -129,11 +129,13 @@ extension CloudSyncStore {
     var seqs = try listed("refused_packs", max(0, limit))
     seqs += try listed("kind_waiting_packs", limit - seqs.count)
     guard !seqs.isEmpty else { return 0 }
-    // One pass over the receipts for the whole batch: position -> the kept pack that holds a record received there.
-    let marks = seqs.map { _ in "CAST(? AS TEXT)" }.joined(separator: ",")
+    // Position -> the kept pack that holds a record received there. s30 (25 Dec): by the receipts' own index; one pass
+    // over all 531,000 receipts per fetch was a third of the app's work while it sent. The index is made here, at the
+    // first look (0.2 s, once), never while the app starts.
+    if !receiptsIndexed { try execute("CREATE INDEX IF NOT EXISTS op_receipts_seq ON op_receipts(seq)"); receiptsIndexed = true }
+    let marks = seqs.map { _ in "?" }.joined(separator: ",")
     var packAt: [String: String] = [:]
-    for row in try rows("SELECT CAST(r.seq AS TEXT),so.segmentId FROM op_receipts r JOIN segment_ops so ON so.opId=r.opId WHERE CAST(r.seq AS TEXT) IN (" + marks + ")",
-                        seqs.map { Data(String(decoding: $0, as: UTF8.self).utf8) }) {
+    for row in try rows("SELECT CAST(r.seq AS TEXT),so.segmentId FROM op_receipts r JOIN segment_ops so ON so.opId=r.opId WHERE r.seq IN (" + marks + ")", seqs) {
       packAt[String(decoding: row[0], as: UTF8.self)] = String(decoding: row[1], as: UTF8.self)
     }
     var settled = 0, reported = false
@@ -195,6 +197,21 @@ extension CloudSyncStore {
     func number(_ pragma: String) throws -> Int64 { Int64(String(decoding: try rows("PRAGMA " + pragma)[0][0], as: UTF8.self)) ?? 0 }
     let page = try number("page_size"), pages = try number("page_count"), free = try number("freelist_count")
     return (pages * page, free * page)
+  }
+  /// s31 (26 Dec): how much of the file is empty INSIDE pages that are in use, counting only pages more than half empty
+  /// (what a rewrite closes up). A sent piece leaves a stub of 600 bytes alone in a page of 4 KB, which SQLite never
+  /// merges: on the Mac mini 1.9 of 3.8 GB, while whole empty pages (`fileSpace`) were 23 MB, so nothing was ever given
+  /// back. Its own reading connection: no lock of the store is held. nil when it cannot be measured.
+  public static func emptyInsidePages(root: URL) -> Int64? {
+    var opened: OpaquePointer?
+    defer { if let opened { sqlite3_close(opened) } }
+    guard sqlite3_open_v2(root.appendingPathComponent("sync.sqlite").path, &opened, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { return nil }
+    sqlite3_busy_timeout(opened, 5_000)
+    var statement: OpaquePointer?
+    defer { sqlite3_finalize(statement) }
+    guard sqlite3_prepare_v2(opened, "SELECT coalesce(sum(unused),0) FROM dbstat WHERE unused*2>pgsize", -1, &statement, nil) == SQLITE_OK,
+      sqlite3_step(statement) == SQLITE_ROW else { return nil }
+    return sqlite3_column_int64(statement, 0)
   }
   /// Rewrites `sync.sqlite` without its empty pages and gives them back to the disk (VACUUM, then a checkpoint that
   /// empties the write-ahead log). Runs on its OWN connection, so the store's lock (and every reader behind it, the

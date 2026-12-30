@@ -136,3 +136,10 @@ private func setup(_ app: AiApp, where place: AiSetupWhere = .thisMac, internet:
     #expect(AiAppsLines.internetHelp(state) == "On, but this Mac is not connected to the relay right now. Unlike your phone’s connection, this traffic can be read at the relay.")
     #expect(AiAppsLines.tasksHelp(true, limited: true) == "This app can read and change your tasks whose project folder is one of its folders.")
 }
+
+@Test func theSwitchEverythingHootCanDoShowsOnlyForFullControlWithoutAFolderLimit() throws {
+    let raw = #"{"keys":[{"id":"a","name":"A","level":"full","folders":null,"agentDoor":true},{"id":"b","name":"B","level":"full","folders":null},{"id":"c","name":"C","level":"full","folders":["/one"]},{"id":"d","name":"D","level":"work","folders":null}]}"#
+    let state = try #require(AiAppsState.from(CodingAIJSON(try JSONSerialization.jsonObject(with: Data(raw.utf8)))))
+    #expect(state.keys.map(\.offersEverythingHootCan) == [true, true, false, false])
+    #expect(state.keys.map(\.everythingHootCan) == [true, false, false, false])
+}

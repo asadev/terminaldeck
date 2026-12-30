@@ -52,7 +52,7 @@ public actor BackendUIGSessionSimulatorViewer {
     /// [ticket, original devices:* channel, original arguments array]. Inventory belongs to the
     /// local UI picker; every selected-device operation is pinned to a validated ticket.
     public func invoke(ticket: BackendUIGSessionSimulatorTicket, channel: String, args: [NativeRPCValue], context: NativeRPCContext) async throws -> NativeRPCValue {
-        guard BackendAppDeviceChannels.channels.contains(channel), channel != "annotate:sent" else {
+        guard BackendAppDeviceChannels.channels.contains(channel), !BackendAppDeviceChannels.pageChannels.contains(channel), channel != "annotate:sent" else {
             throw BackendUIGSessionSimulatorAttachments.refused("That device operation is unavailable in a session panel.")
         }
         try await attachments.validate(ticket)

@@ -6,6 +6,7 @@ public final class BackendMacReachRequest: NSObject, BackendMacReachRPC, @unchec
     private struct Work {
         let attempt: BackendMacSignInAttempt
         let password: Bool
+        let changesScreen: Bool
         var task: Task<Void, Never>?
     }
     private let lock = NSLock()
@@ -20,9 +21,10 @@ public final class BackendMacReachRequest: NSObject, BackendMacReachRPC, @unchec
         let changesScreen = !["frame", "rows", "status", "cursor", "close"].contains(command)
         let admitted = lock.withLock {
             guard !cancelled.contains(id), work[id] == nil,
-                  !password || work.isEmpty,
+                  // Reads of the picture and the state run beside a password (the watch asks for them all the time).
+                  !password || !work.values.contains(where: { $0.changesScreen }),
                   !changesScreen || !work.values.contains(where: { $0.password }) else { return false }
-            work[id] = Work(attempt: attempt, password: password)
+            work[id] = Work(attempt: attempt, password: password, changesScreen: changesScreen)
             return true
         }
         guard admitted else { answer.send(nil, BackendMacSignInAttempt.failureWords); return }

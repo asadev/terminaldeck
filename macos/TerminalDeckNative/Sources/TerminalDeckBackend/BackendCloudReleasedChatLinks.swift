@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import TerminalDeckNativeCore
 
@@ -16,10 +17,45 @@ public struct BackendCloudReleasedChatCut: Sendable {
   }
   public let relationships: [Relationship]
   public init(relationships: [Relationship]) { self.relationships = relationships }
+
+  /// 26 Dec: every file was compared with every relationship (480 files x 4,400), and each comparison normalised the
+  /// path again. A cut is laid out once by path, so a file costs its own depth: one look for itself and one per parent.
+  struct Index: Sendable {
+    /// Everything said about one path, together (`binned`: every one of them is in the Bin).
+    struct Owners: Sendable, Equatable {
+      var sessions: Set<String> = []
+      var refs: Set<String> = []
+      var binned = true
+      mutating func add(_ other: Owners) {
+        sessions.formUnion(other.sessions); refs.formUnion(other.refs); binned = binned && other.binned
+      }
+    }
+    private var at: [String: Owners] = [:]
+    private var below: [String: Owners] = [:]
+    init(_ relationships: [Relationship] = []) {
+      for relation in relationships {
+        let path = relation.path.standardizedFileURL.path
+        let owner = Owners(sessions: [relation.session], refs: relation.ref.map { [$0] } ?? [], binned: relation.binned)
+        at[path, default: .init()].add(owner)
+        if relation.recursive { below[path, default: .init()].add(owner) }
+      }
+    }
+    /// The relationships of this very path, and the recursive ones of every folder above it. nil: none.
+    func owners(of path: String) -> Owners? {
+      var found = at[path]
+      guard !below.isEmpty else { return found }
+      var index = path.startIndex
+      while let slash = path[index...].firstIndex(of: "/") {
+        if let above = below[String(path[..<slash])] { if found == nil { found = above } else { found?.add(above) } }
+        index = path.index(after: slash)
+      }
+      return found
+    }
+  }
 }
 
 final class BackendCloudReleasedChatLinks: @unchecked Sendable {
-  struct Link: Codable, Sendable {
+  struct Link: Codable, Sendable, Equatable {
     var sessions: Set<String> = []
     var refs: Set<String> = []
     var binned = false
@@ -39,7 +75,9 @@ final class BackendCloudReleasedChatLinks: @unchecked Sendable {
   private let lock = NSLock()
   private var local: [String: Link] = [:]
   private var localLoaded = false
-  private var relationships: [BackendCloudReleasedChatCut.Relationship] = []
+  private var relationships = BackendCloudReleasedChatCut.Index()
+  /// The saved file as it was last written or read back whole: these roots, and the file's own identity, size and time.
+  private var saved: (roots: [String: [String]], stamp: String)?
   private var sourceRoots: [String: URL] = [:]
   private var imported: [String: (String, Saved)] = [:]
   private var declarations: [String: BackendCloudBrainFilesSource] = [:]
@@ -86,13 +124,9 @@ final class BackendCloudReleasedChatLinks: @unchecked Sendable {
   /// All positive associations come from the retained uploader's actual source paths and session IDs.
   /// A missing list/file never authors a delete. The only withholding bit is its existing binned mark.
   private func captureAllowedLocked(key: String, path: String) -> Bool {
-    let related = relationships.filter { relation in
-      let root = relation.path.standardizedFileURL.path
-      return path == root || relation.recursive && path.hasPrefix(root + "/")
-    }
-    if !related.isEmpty {
-      guard let known = local[key], !related.allSatisfy(\.binned) else { return false }
-      return Set(related.map(\.session)).isSubset(of: known.sessions)
+    if let related = relationships.owners(of: path) {
+      guard let known = local[key], !related.binned else { return false }
+      return related.sessions.isSubset(of: known.sessions)
     }
     return local[key]?.binned != true
   }
@@ -108,18 +142,14 @@ final class BackendCloudReleasedChatLinks: @unchecked Sendable {
       lock.withLock { localLoaded = true }
     }
     let old = lock.withLock { local }
+    let index = BackendCloudReleasedChatCut.Index(cut.relationships)
     var made: [String: Link] = [:]
     func admit(key: String, file: URL) {
-      let path = file.standardizedFileURL.path
-      let matches = cut.relationships.filter { relation in
-        let root = relation.path.standardizedFileURL.path
-        return path == root || relation.recursive && path.hasPrefix(root + "/")
-      }
-      guard !matches.isEmpty else { return }
+      guard let owners = index.owners(of: file.standardizedFileURL.path) else { return }
       var link = old[key] ?? Link()
-      link.sessions.formUnion(matches.map(\.session))
-      link.refs.formUnion(matches.compactMap(\.ref))
-      link.binned = matches.allSatisfy(\.binned)
+      link.sessions.formUnion(owners.sessions)
+      link.refs.formUnion(owners.refs)
+      link.binned = owners.binned
       made[key] = link
     }
     // No roots: the raw archive is off, and only the app's own files are linked.
@@ -137,20 +167,33 @@ final class BackendCloudReleasedChatLinks: @unchecked Sendable {
     }
     // A missing file/list is not a deletion and never loses an earlier owner relationship.
     for (key, value) in old where made[key] == nil { made[key] = value }
-    let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
     let roots = Dictionary(sources.map { source in
       (source.sourceId, Array(Set([source.root.standardizedFileURL.path, source.root.resolvingSymlinksInPath().standardizedFileURL.path])).sorted())
     }, uniquingKeysWith: { a, _ in a })
-    let bytes = try encoder.encode(Saved(device: device, links: made, roots: roots))
+    let name = device + ".json", file = exportRoot.appendingPathComponent(name).path
+    // Nothing in it changed, and the file is the one last written or read back here: not encoded or read again.
+    let known = lock.withLock { saved }
+    var bytes: Data?
+    if known == nil || known?.roots != roots || known?.stamp != Self.stamp(file) || made != old {
+      let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+      bytes = try encoder.encode(Saved(device: device, links: made, roots: roots))
+    }
     try gate.current().withMutation {
-      let store = try BackendTaskPersistence(directory: exportRoot, ownership: .exclusive)
-      let name = device + ".json"
-      if try store.readOwnedBytes(name, maximumBytes: 64 * 1024 * 1024) != bytes { try store.writeBytes(name, data: bytes) }
+      if let bytes {
+        let store = try BackendTaskPersistence(directory: exportRoot, ownership: .exclusive)
+        if try store.readOwnedBytes(name, maximumBytes: 64 * 1024 * 1024) != bytes { try store.writeBytes(name, data: bytes) }
+      }
       lock.withLock {
-        local = made; relationships = cut.relationships
+        if bytes != nil { saved = Self.stamp(file).map { (roots, $0) } }
+        local = made; relationships = index
         sourceRoots = Dictionary(sources.map { ($0.sourceId, $0.root) }, uniquingKeysWith: { a, _ in a })
       }
     }
+  }
+  private static func stamp(_ path: String) -> String? {
+    var info = stat()
+    guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+    return [Int64(info.st_ino), Int64(info.st_size), Int64(info.st_mtimespec.tv_sec), Int64(info.st_mtimespec.tv_nsec)].map(String.init).joined(separator: " ")
   }
   func metadataExists(origin: String) -> Bool {
     FileManager.default.fileExists(atPath: (origin == device ? exportRoot : importRoot).appendingPathComponent(origin + ".json").path)

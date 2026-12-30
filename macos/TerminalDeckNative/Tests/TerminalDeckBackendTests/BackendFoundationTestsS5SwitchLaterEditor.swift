@@ -111,7 +111,8 @@ struct BackendFoundationTestsS5SwitchLaterEditor {
     @Test func firstEnterFoundAndNothingElse() {
         var a = Editor(); #expect(a.feed("hello").submit == nil)
         var b = Editor(); let rb = b.feed("hello\r"); #expect(rb.submit != nil); #expect(rb.before == "hello")
-        var c = Editor(); let rc = c.feed("hello\nworld\r"); #expect(rc.before == "hello"); #expect(rc.after == "world\r")
+        // 25 Dec: Ctrl-J is a line break; only Return ends the message.
+        var c = Editor(); let rc = c.feed("hello\nworld\rnext"); #expect(rc.before == "hello\nworld"); #expect(rc.after == "next"); #expect(!c.exact)
     }
     // TS switch-later.test.ts:386
     @Test func accumulatesWhileArmedPassingEveryKeystrokeThrough() {

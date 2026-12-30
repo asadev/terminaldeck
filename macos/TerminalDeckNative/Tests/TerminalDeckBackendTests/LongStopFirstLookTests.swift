@@ -58,7 +58,7 @@ private actor CodeOutbox: CloudOutboxPort {
   func pull() async throws -> [CloudImportReceipt] { [] }
   func setPaused(_ paused: Bool) async throws {}
 }
-private struct BothKeys: CloudContentPort {
+struct BothKeys: CloudContentPort {
   func state(storageClass: CloudStorageClass) async -> CloudContentState { .init(available: true, epoch: 1) }
   func seal(_ bytes: Data, blobId: String, storageClass: CloudStorageClass, purpose: CloudPurpose, epoch: Int,
             codec: CloudContentCodec) async throws -> CloudContentEnvelope {

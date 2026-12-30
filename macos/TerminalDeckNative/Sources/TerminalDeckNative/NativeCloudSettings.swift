@@ -43,7 +43,7 @@ enum NativeCloudCalm {
     }
     /// The saved passwords that are not in the Cloud, as the details say them: ONE sentence naming the kinds whose save
     /// did not get through, then any other line the saved passwords report (a key too large to save) as it is.
-    static func passwordLines(_ page: BackendCloudSecretsPage?) -> [String] {
+    @MainActor static func passwordLines(_ page: BackendCloudSecretsPage?) -> [String] {
         guard let page, !page.gaps.isEmpty else { return [] }
         var kinds: [String] = []
         var others: [String] = []
@@ -60,7 +60,24 @@ enum NativeCloudCalm {
             let joined = named.count == 1 ? named[0] : named.dropLast().joined(separator: ", ") + " and " + named[named.count - 1]
             lines.append("Not in your Cloud yet from this Mac: " + joined + ". " + triedAgain)
         }
-        return lines + others
+        return lines + plainGaps(others)
+    }
+    static let browserNotCarried = "A few websites may ask you to sign in again on your other computers: not everything a website keeps in the browser can be saved in your Cloud."
+    static let browserThisTime = "Some browser tabs or website sign-ins could not be saved this time."
+    static let certificates = "Some app-signing certificates on this Mac could not be saved in your Cloud."
+    /// 24 Dec: the saved passwords' own reports, in plain words and each thing once. The owners name the browser's inner
+    /// storage and this Mac's keychains; he can act on neither. Any line this does not know is said as it is.
+    @MainActor static func plainGaps(_ gaps: [String]) -> [String] {
+        var seen: Set<String> = []
+        return gaps.map { gap in
+            switch gap {
+            case NativeCloudBrowserSiteData.indexedDBProblem, NativeCloudBrowserSiteData.otherStorageProblem: return browserNotCarried
+            case NativeCloudBrowserSiteData.readProblem, NativeCloudBrowserData.cookieProblem, NativeCloudBrowserData.tabProblem:
+                return browserThisTime + " " + triedAgain
+            default:
+                return gap.hasPrefix("A signing identity") || gap.hasPrefix("Signing certificates are waiting") ? certificates : gap
+            }
+        }.filter { seen.insert($0).inserted }
     }
     /// The summary's lines that still need drawing under the row (the saved-passwords sentence is said by
     /// `passwordLines`, never twice).

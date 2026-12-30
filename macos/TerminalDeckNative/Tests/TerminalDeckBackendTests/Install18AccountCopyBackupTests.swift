@@ -44,6 +44,22 @@ final class Install18AccountCopyBackupTests: XCTestCase, @unchecked Sendable {
         await r.dispose(removeRoot: true)
     }
 
+    // 25 Dec: the backup of a removed Codex copy never keeps its readable login file.
+    func testRemoveCopyLeavesNoCodexLoginInTheBackup() async throws {
+        let r = try await BackendF4Runtime.wire()
+        do {
+            let copy = try await r.create("copy@example.com", provider: "codex")
+            let folder = URL(fileURLWithPath: copy.configDir)
+            try Data("{\"tokens\":{\"access_token\":\"fixture\"}}".utf8).write(to: folder.appendingPathComponent("auth.json"))
+            try Data("keep".utf8).write(to: folder.appendingPathComponent("history.jsonl"))
+            let answer = try await r.rpc.invoke("profiles:remove-copy", args: [.string(copy.id)], context: BackendF4Runtime.context)
+            let backup = try XCTUnwrap(answer["backupPath"].string)
+            XCTAssertEqual(try String(contentsOfFile: backup + "/history.jsonl", encoding: .utf8), "keep")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backup + "/auth.json"))
+        } catch { await r.dispose(removeRoot: true); throw error }
+        await r.dispose(removeRoot: true)
+    }
+
     func testRemoveCopyRefusesPendingAndLiveUseWithoutChangingLoginOrHistory() async throws {
         let r = try await BackendF4Runtime.wire()
         do {

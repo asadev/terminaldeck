@@ -67,6 +67,7 @@ public enum BackendHOSTProtocol {
             environment = try BackendSessionEnvironment.forSession(id: id, inherited: inheritedEnvironment, spawn: spawn)
             if let openShim {
                 environment["PATH"] = BackendMacAppHandoffOpenShim.prepend(path: environment["PATH"] ?? "", shim: openShim.directory)
+                BackendMacAppLoginShellScript.apply(to: &environment, shim: openShim.directory)
                 environment["BROWSER"] = openShim.browser
             }
             cwd = spawn.hostCwd ?? input.cwd
@@ -150,7 +151,8 @@ public enum BackendHOSTProtocol {
         var drainTimeout: Int { min(60_000, max(0, drainTimeoutMilliseconds ?? 2_000)) }
         public var watched: Bool?
         /// SCROLL (9 Oct): a snapshot of the visible screen only — no replay, no scrollback.
-        /// Older helpers ignore it and answer the full snapshot.
+        /// Older helpers ignore it and answer the full snapshot. 25 Dec: on a watch, rename, account or conversation it
+        /// asks for the session's facts alone (no output, no screen), because this app reads nothing else from those.
         public var viewportOnly: Bool?
         /// 27 Oct: an attach also wants `Snapshot.remount`. Older helpers ignore it.
         public var remount: Bool?

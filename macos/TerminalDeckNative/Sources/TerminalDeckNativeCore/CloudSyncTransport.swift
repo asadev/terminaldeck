@@ -15,6 +15,12 @@ public protocol CloudSyncWakePort: Sendable {
 public protocol CloudSyncRegistrationPort: Sendable {
   func currentDeviceId() async throws -> String
 }
+/// s69 (28 Dec): every door `CloudSyncEngine` asks its transport for (`transport as? any ...`). Whatever stands around the
+/// real transport has this type, so one that does not pass a door on does not compile. Since 22 Dec the app's event tap
+/// passed neither of the last two, the engine took that for a service without them, and neither list ever went up.
+/// `testListsEveryDoorTheEngineAsksForIsNamedInTheOneType` fails when the engine asks for one that is not named here.
+public typealias CloudSyncEnginePorts = CloudTransportPort & CloudSyncWakePort & CloudSyncRegistrationPort
+  & CloudProjectHeadsPort & CloudSpaceNamesPort
 
 public struct CloudSyncEndpoint: Sendable {
   public enum Environment: Sendable { case production, test }
@@ -56,7 +62,7 @@ private final class CloudSyncNoRedirect: NSObject, URLSessionTaskDelegate, Senda
                   newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
-public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyncRegistrationPort, CloudSyncWakePort {
+public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyncRegistrationPort, CloudSyncWakePort, CloudHistoricalDevicesPort {
   private let endpoint: CloudSyncEndpoint
   private let auth: any CloudAuthenticationPort
   private let signer: CloudSyncSigner
@@ -71,18 +77,63 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
   private let socketRetryBase: Duration
   private var eventGeneration: UUID?
   private var eventTask: Task<Void, Never>?
-  private var transfers = 0
+  private var incomingTransfers = 0, outgoingTransfers = 0
+  private struct TransferWaiter {
+    let id: UUID
+    let incoming: Bool
+    let done: CheckedContinuation<Void, any Error>
+  }
+  private var transferWaiters: [TransferWaiter] = []
+  private func admitTransfer(incoming: Bool) async throws {
+    try Task.checkCancellation()
+    guard !stopped else { throw CloudFailure.unavailable }
+    // fix11 C34: the service holds 2 transfers per device (transfers.ts); an 8th download was refused, not queued.
+    if incoming ? incomingTransfers < 2 : outgoingTransfers < 2 {
+      if incoming { incomingTransfers += 1 } else { outgoingTransfers += 1 }
+      return
+    }
+    let id = UUID()
+    try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, any Error>) in
+        guard !Task.isCancelled else { done.resume(throwing: CancellationError()); return }
+        transferWaiters.append(.init(id: id, incoming: incoming, done: done))
+      }
+    } onCancel: { Task { await self.cancelTransferWaiter(id) } }
+  }
+  private func cancelTransferWaiter(_ id: UUID) {
+    guard let index = transferWaiters.firstIndex(where: { $0.id == id }) else { return }
+    transferWaiters.remove(at: index).done.resume(throwing: CancellationError())
+  }
+  private func finishTransfer(incoming: Bool) {
+    if incoming { incomingTransfers -= 1 } else { outgoingTransfers -= 1 }
+    guard !stopped, let index = transferWaiters.firstIndex(where: { $0.incoming == incoming }) else { return }
+    let next = transferWaiters.remove(at: index)
+    if incoming { incomingTransfers += 1 } else { outgoingTransfers += 1 }
+    next.done.resume()
+  }
   private var refreshingSocket = false
   /// X5: bulk reads and sends, spread under the service's per-device limits (CloudSyncServicePace).
-  private var bulkPacer = CloudSyncTransferPacer(perSecond: CloudSyncServicePace.bulkReadsPerSecond)
+  private var bulkPacer = CloudSyncTransferPacer(perSecond: CloudSyncServicePace.bulkReadsPerSecond,
+    throttledPerSecond: CloudSyncServicePace.legacyBulkReadsPerSecond)
   private var sendPacer = CloudSyncTransferPacer(perSecond: CloudSyncServicePace.sendsPerSecond)
   private func pace(_ method: String, _ path: String) async throws {
-    if (method == "GET" && path.hasPrefix("/changes")) || (method == "POST" && path.hasPrefix("/applied")) { try await bulkPacer.take() }
+    if path.hasPrefix("/project-heads") || (method == "GET" && path.hasPrefix("/changes")) || (method == "POST" && path.hasPrefix("/applied")) { try await bulkPacer.take() }
     else if method == "POST" && path.hasPrefix("/changes") { try await sendPacer.take() }
   }
-  private func slowDown(_ status: Int) async {
-    guard status == 429 else { return }
-    await bulkPacer.slowDown(); await sendPacer.slowDown()
+  /// fix9 C05: only the service's rate answer slows a pace, and only the pace of the class it came from. Before, any 429
+  /// (a full store, busy transfer slots, the 60-a-minute control calls) pinned bulk reads to 8 a second until the app
+  /// restarted. `code` nil: the answer carried no readable code (a download), counted as a rate answer.
+  private func slowDown(_ status: Int, code: String?, bulk: Bool, send: Bool) async {
+    guard Self.slowsPace(status: status, code: code) else { return }
+    if bulk { await bulkPacer.slowDown() }
+    if send { await sendPacer.slowDown() }
+  }
+  static func slowsPace(status: Int, code: String?) -> Bool { status == 429 && (code == nil || code == "rate_limited") }
+  /// The pace class of a service call, as `pace(_:_:)` takes it (`path` with or without the "/v1" prefix).
+  static func paceClass(method: String, path: String) -> (bulk: Bool, send: Bool) {
+    let route = path.hasPrefix("/v1/") ? String(path.dropFirst(3)) : path
+    let bulk = route.hasPrefix("/project-heads") || (method == "GET" && route.hasPrefix("/changes")) || (method == "POST" && route.hasPrefix("/applied"))
+    return (bulk, !bulk && method == "POST" && route.hasPrefix("/changes"))
   }
 
   public init(endpoint: CloudSyncEndpoint, auth: any CloudAuthenticationPort, signer: @escaping CloudSyncSigner,
@@ -96,7 +147,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     configuration.urlCredentialStorage = nil
     configuration.timeoutIntervalForRequest = 60
     configuration.timeoutIntervalForResource = Self.resourceSeconds
-    configuration.httpMaximumConnectionsPerHost = 2
+    configuration.httpMaximumConnectionsPerHost = 10
     session = URLSession(configuration: configuration, delegate: CloudSyncNoRedirect(), delegateQueue: nil)
   }
   // Test-target callers can supply a URLProtocol-only session, but never a live endpoint.
@@ -256,7 +307,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     guard !stopped else { throw CloudFailure.unavailable }
     // Open files (15 Nov): one 1 MiB file piece, base64 inside JSON, is about 1.4 MB (the service's files limit 1.5 MB).
     guard method == "GET" || method == "POST", Self.isShelfPath(path), method != "GET" || body.isEmpty,
-      body.count <= (path == "/shelf/files" ? 1_500_000 : 1_048_576) else { throw CloudFailure.invalidRequest }
+      body.count <= Self.shelfBodyLimit(path) else { throw CloudFailure.invalidRequest }
     let registration = try await auth.deviceRegistration()
     try await budget.reserveAccount()
     let requestId = UUID().uuidString.lowercased()
@@ -270,6 +321,15 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     } catch where Self.isCancellation(error) { throw CancellationError() }
     catch let failure as CloudFailure { throw failure }
     catch { throw CloudFailure.unavailable }
+  }
+  /// The service's own bounds. d24 (24 Dec): the sealed list of saved passwords goes up in one call (up to 16 index pieces of
+  /// about 350 KB); held to 1 MiB here, a list of about 1,900 entries never left this Mac.
+  static func shelfBodyLimit(_ path: String) -> Int {
+    switch path {
+    case "/shelf/files": 1_500_000                    // the service SHELF_FILE_BODY_BYTES
+    case "/shelf/sealed/index": 6 * 1024 * 1024       // the service SEALED_INDEX_BODY_BYTES
+    default: 1024 * 1024
+    }
   }
   /// Sessions in the Cloud (15 Nov, step 1): ONE signed request to the session and chat routes (`/chats/tick`,
   /// `/chats/piece`, `/chats/snap`, `/chats/head`, `/chats/raw`, `/chats/read`, `/chats/bin`, `/sessions`) beside the
@@ -307,8 +367,12 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
       (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || "-_.=&%".utf8.contains(byte)
     }
   }
-  /// The four shelf routes and the shelf's one query (`?kind=<plain word>`), nothing else.
+  /// The plain shelf routes and the shelf's one query (`?kind=<plain word>`), and the three routes that put the sealed
+  /// lists (saved passwords, secret files) where his phones read them (d24 U4), exactly and without a query. Nothing else:
+  /// `/shelf/sealed/clear` stays closed, because the service then removes the ACCOUNT's list, also one another computer
+  /// of his put there, not only this Mac's (the service `clearSealed`).
   static func isShelfPath(_ path: String) -> Bool {
+    if ["/shelf/sealed/missing", "/shelf/sealed/pieces", "/shelf/sealed/index"].contains(path) { return true }
     let parts = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
     guard ["/shelf", "/shelf/list", "/shelf/texts", "/shelf/files", "/shelf/setting"].contains(String(parts[0])) else { return false }
     guard parts.count == 2 else { return true }
@@ -345,6 +409,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
   /// route's do; they never put the whole account into a back-off or the person's "Try again" block.
   private func perform(_ request: URLRequest, packScoped: Bool = false, secretsScoped: Bool = false, ownRefusals: Bool = false, skewRetry: Bool = false) async throws -> Data {
     guard !stopped else { throw CloudFailure.unavailable }
+    let sentAt = DispatchTime.now().uptimeNanoseconds
     do {
       let (data, response) = try await session.data(for: request)
       guard !stopped, let http = response as? HTTPURLResponse else { throw CloudFailure.unavailable }
@@ -370,7 +435,12 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
         if !((secretsScoped || ownRefusals) && Self.routeOnly(error, status: http.statusCode)) {
           CloudSyncDiagnostics.shared.noteRefusal(method: request.httpMethod ?? "GET", url: request.url, status: http.statusCode, code: error?.code)
         }
-        await slowDown(http.statusCode)
+        let paced = Self.paceClass(method: request.httpMethod ?? "GET", path: request.url?.path ?? "")
+        await slowDown(http.statusCode, code: error?.code, bulk: paced.bulk, send: paced.send)
+        // fix9 C00: a full store (or any 429 other than the rate answer) on the project-file list is that list's own
+        // answer: the list waits its back-off; it never pauses sync for the whole account at every attempt.
+        if ownRefusals, http.statusCode == 429, let error, error.code != "rate_limited",
+          request.url?.path.contains("/project-heads") == true { throw RecordedFailure(.remote(error)) }
         // A protected-only refusal waits with saved passwords. It is not a failure of the account,
         // so it never reaches the shared back-off or the account-wide auth/remote blocks.
         if let code = error?.code, Self.protectedOnlyCodes.contains(code) { throw RecordedFailure(.secretsLocked) }
@@ -398,7 +468,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
           let result = CloudSyncBytes.now().addingReportingOverflow(max(0, value))
           return result.overflow ? Int64.max : result.partialValue
         }
-        try await budget.failed(failure, httpStatus: http.statusCode, retryAfter: delay)
+        try await budget.failed(failure, httpStatus: http.statusCode, retryAfter: delay, sentAt: sentAt)
         throw RecordedFailure(failure)
       }
       // 13 Nov: an accepted pack ends the failure streak, so a long first upload that meets the service's
@@ -410,7 +480,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     catch where Self.isCancellation(error) { throw CancellationError() }
     catch {
       if !(error is CloudFailure) { CloudSyncDiagnostics.shared.noteNetwork(method: request.httpMethod ?? "GET", url: request.url, error: error) }
-      try await budget.failed(error); throw (error as? CloudFailure ?? .unavailable)
+      try await budget.failed(error, sentAt: sentAt); throw (error as? CloudFailure ?? .unavailable)
     }
   }
   /// 13 Nov (the owner's sign-in, third failure): a request THIS Mac cancelled (its task was cancelled, e.g. the Cloud
@@ -483,6 +553,9 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     return (response.epoch, key)
   }
   public func devices() async throws -> CloudDeviceList { try await call("GET", "/devices", Empty(), account: true) }
+  public func historicalDevices() async throws -> CloudDeviceList {
+    try await call("GET", "/devices?include=retired", Empty(), account: true)
+  }
   /// Sign-out (two-Mac proof, 13 Nov): `POST /devices/remove` for THIS device only, so the account no longer lists
   /// it and the next sign-in is one fresh entry. The service refuses (rotation_required) a device that holds the
   /// saved-passwords key; the caller then signs out locally all the same. Proof 2 (13 Nov): the service now takes a
@@ -656,7 +729,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     return URLSession(configuration: configuration, delegate: session.delegate, delegateQueue: nil)
   }
   public func upload(_ bytes: Data, ticket: CloudBlobTicket) async throws {
-    guard !stopped, transfers < 2, bytes.count <= CloudWire.maximumBlobBytes, let url = ticket.putUrl else { throw CloudFailure.unavailable }
+    guard !stopped, bytes.count <= CloudWire.maximumBlobBytes, let url = ticket.putUrl else { throw CloudFailure.unavailable }
     if ticket.expiresAt <= CloudSyncBytes.now() {
       try store.set("refresh-upload:" + ticket.uploadId, true)
       throw CloudSyncTransferFailure.uploadExpired
@@ -664,8 +737,13 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     try endpoint.permitObject(url)
     guard let prepared: CloudBlobUpload = try store.value("prepared-upload:" + ticket.uploadId), prepared.blobId == ticket.blobId,
       prepared.bytes == bytes.count, prepared.sha256 == CloudSyncBytes.hash(bytes), prepared.md5 == CloudSyncBytes.md5(bytes) else { throw CloudFailure.checksumMismatch }
-    transfers += 1
-    defer { transfers -= 1 }
+    try await admitTransfer(incoming: false)
+    defer { finishTransfer(incoming: false) }
+    try Task.checkCancellation()
+    if ticket.expiresAt <= CloudSyncBytes.now() {
+      try store.set("refresh-upload:" + ticket.uploadId, true)
+      throw CloudSyncTransferFailure.uploadExpired
+    }
     if url.path.hasPrefix("/v1/") { try await sendPacer.take() }
     try await budget.reserve(http: 1)
     // 13 Dec: after the last byte leaves the app, up to 4 MiB can still wait in this Mac's send buffer and the router's
@@ -697,7 +775,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
         // 13 Dec: the service's refusal code goes into the line too (an "http 400" after 8 minutes was unexplained).
         CloudSyncDiagnostics.shared.noteRefusal(method: "PUT", url: request.url, status: http.statusCode,
           code: (try? CloudWire.decode(FailureBody.self, from: answer))?.error.code)
-        await slowDown(http.statusCode)
+        await slowDown(http.statusCode, code: (try? CloudWire.decode(FailureBody.self, from: answer))?.error.code, bulk: false, send: true)
         if http.statusCode == 404 {
           try store.set("refresh-upload:" + ticket.uploadId, true)
           throw CloudSyncTransferFailure.uploadExpired
@@ -711,6 +789,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
       }
     } catch let expired as CloudSyncTransferFailure { throw expired }
     catch let recorded as RecordedFailure { throw recorded.error }
+    catch where Self.isCancellation(error) { throw CancellationError() }
     catch {
       // 13 Dec: an upload that ran out of time (or lost the network) said only "send failed: unavailable"; the line
       // now names the step, e.g. "no answer at PUT /v1/transfers/… (network -1001)". The ticket is never written.
@@ -719,12 +798,48 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     }
   }
   public func download(_ url: URL, maximumBytes: Int) async throws -> Data {
-    guard !stopped, transfers < 2, maximumBytes > 0, maximumBytes <= CloudWire.maximumBlobBytes else { throw CloudFailure.unavailable }
+    guard !stopped, maximumBytes > 0, maximumBytes <= CloudWire.maximumBlobBytes else { throw CloudFailure.unavailable }
     try endpoint.permitObject(url)
-    transfers += 1
-    defer { transfers -= 1 }
+    try await admitTransfer(incoming: true)
+    defer { finishTransfer(incoming: true) }
+    try Task.checkCancellation()
+    var attempt = 0
+    while true {
+      attempt += 1
+      switch try await downloadOnce(url, maximumBytes: maximumBytes, attempt: attempt) {
+      case .bytes(let data): return data
+      // fix10: a busy answer on ONE download waits only for this download's own next try, never as a pause of the
+      // whole account (23 Dec: one 503 paused every request and ended the send that was running).
+      case .wait(let milliseconds): try await backoff(milliseconds: milliseconds)
+      }
+    }
+  }
+  /// fix10: tries of one download after a busy answer (429, 500, 502, 503, 504); the last one's failure goes back to the
+  /// caller as `unavailable` without a pause of the account (its step's own retry takes it from there).
+  static let downloadTries = 3
+  static let downloadBusyCodes: Set<Int> = [429, 500, 502, 503, 504]
+  /// fix10: this download's own wait before its next try, in milliseconds (Retry-After, at most 30 s; else 0.5, 1, 2 s).
+  static func downloadWait(attempt: Int, retryAfterSeconds: Int64?) -> Int64 {
+    if let seconds = retryAfterSeconds { return min(max(seconds, 0), 30) * 1000 }
+    return 500 << Int64(min(max(attempt - 1, 0), 2))
+  }
+  /// s31 (26 Dec, measured): the answer was taken byte by byte ON this actor, and every byte went back and forth between
+  /// two executors: a third of the processor time of sending (each pack is read back). Same bytes, same upper bound.
+  private nonisolated static func collect(_ stream: URLSession.AsyncBytes, expected: Int64, maximumBytes: Int) async throws -> Data {
+    var data = [UInt8]()
+    data.reserveCapacity(min(maximumBytes, max(0, Int(clamping: expected))))
+    for try await byte in stream {
+      guard data.count < maximumBytes else { throw CloudFailure.checksumMismatch }
+      data.append(byte)
+    }
+    return Data(data)
+  }
+  private enum DownloadTry { case bytes(Data), wait(Int64) }
+  /// One try of `download`: its bytes, or the wait before the next try (a busy answer).
+  private func downloadOnce(_ url: URL, maximumBytes: Int, attempt: Int) async throws -> DownloadTry {
     if url.path.hasPrefix("/v1/") { try await bulkPacer.take() }
     try await budget.reserve(http: 1)
+    let sentAt = DispatchTime.now().uptimeNanoseconds
     do {
       guard !stopped else { throw CloudFailure.unavailable }
       let request = try await transferRequest(method: "GET", url: url, bytes: Data())
@@ -732,26 +847,28 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
       guard let http = response as? HTTPURLResponse else { throw CloudFailure.unavailable }
       guard http.statusCode == 200 else {
         CloudSyncDiagnostics.shared.noteRefusal(method: "GET", url: request.url, status: http.statusCode, code: nil)
-        await slowDown(http.statusCode)
+        await slowDown(http.statusCode, code: nil, bulk: url.path.hasPrefix("/v1/"), send: false)
         if http.statusCode == 404 { throw CloudSyncTransferFailure.readExpired }
+        if Self.downloadBusyCodes.contains(http.statusCode) {
+          guard attempt < Self.downloadTries else { throw RecordedFailure(.unavailable) }
+          return .wait(Self.downloadWait(attempt: attempt, retryAfterSeconds: http.value(forHTTPHeaderField: "Retry-After").flatMap(Int64.init)))
+        }
         // X5: a "slow down" waits exactly what the service asks (Retry-After, seconds), not a guessed back-off.
         let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int64.init).flatMap { seconds -> Int64? in
           let ms = seconds.multipliedReportingOverflow(by: 1000)
           return ms.overflow ? nil : CloudSyncBytes.now().addingReportingOverflow(max(0, ms.partialValue)).partialValue
         }
-        try await budget.failed(CloudFailure.unavailable, httpStatus: http.statusCode, retryAfter: retryAfter)
+        try await budget.failed(CloudFailure.unavailable, httpStatus: http.statusCode, retryAfter: retryAfter, sentAt: sentAt)
         throw RecordedFailure(.unavailable)
       }
       guard response.expectedContentLength <= maximumBytes else { throw CloudFailure.checksumMismatch }
-      var data = Data()
-      for try await byte in stream {
-        guard !stopped, data.count < maximumBytes else { throw CloudFailure.checksumMismatch }
-        data.append(byte)
-      }
-      return data
+      let data = try await Self.collect(stream, expected: response.expectedContentLength, maximumBytes: maximumBytes)
+      guard !stopped else { throw CloudFailure.checksumMismatch }
+      return .bytes(data)
     } catch let expired as CloudSyncTransferFailure { throw expired }
     catch let recorded as RecordedFailure { throw recorded.error }
-    catch { try await budget.failed(error); throw (error as? CloudFailure ?? .unavailable) }
+    catch where Self.isCancellation(error) { throw CancellationError() }
+    catch { try await budget.failed(error, sentAt: sentAt); throw (error as? CloudFailure ?? .unavailable) }
   }
   /// Step 2: who is told when the socket says sessions are being moved (`{moves:[ref]}`); the sessions driver.
   private var sessionsHandler: (@Sendable ([String]) -> Void)?
@@ -778,6 +895,8 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
   }
   public func stop() async {
     stopped = true
+    let waiting = transferWaiters; transferWaiters = []
+    for waiter in waiting { waiter.done.resume(throwing: CancellationError()) }
     arrivalCapabilityAnswer = nil
     pathMonitor?.cancel()
     pathMonitor = nil
@@ -915,6 +1034,61 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
       }
     }
     continuation.finish()
+  }
+}
+
+extension CloudSyncTransport: CloudProjectHeadsPort {
+  private struct ProjectHeadsBegin: Encodable { let generation: String; let through: CloudSequence }
+  private struct ProjectHeadsItems: Encodable { let generation: String; let items: [CloudProjectFileHead] }
+  private struct ProjectHeadsFinish: Encodable { let generation: String; let count: Int }
+  private func projectHeadsCall<T: Encodable>(_ method: String, _ path: String, _ value: T) async throws -> Data {
+    let bytes = method == "GET" ? Data() : try CloudSyncCanonical.encode(value)
+    guard bytes.count <= 409_600 else { throw CloudFailure.invalidRequest }
+    let device = try await auth.deviceRegistration()
+    return try await send(method, path, bytes: bytes, requestId: UUID().uuidString.lowercased(),
+      deviceId: device.deviceId, packScoped: false, ownRefusals: true)
+  }
+  public func projectHeads(after: String?, generation: String?) async throws -> CloudProjectHeadPage? {
+    var query: [String] = []
+    for (name, value) in [("after", after), ("generation", generation)] {
+      if let value {
+        guard !value.isEmpty, value.count <= 128,
+          value.utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) || $0 == 45 }) else { throw CloudFailure.invalidRequest }
+        query.append(name + "=" + value)
+      }
+    }
+    do {
+      let bytes = try await projectHeadsCall("GET", "/project-heads" + (query.isEmpty ? "" : "?" + query.joined(separator: "&")), Empty())
+      return try CloudWire.decode(CloudProjectHeadPage.self, from: bytes)
+    } catch where Self.isNotFound(error) { return nil }
+  }
+  public func publishProjectHeads(_ items: [CloudProjectFileHead], through: CloudSequence) async throws {
+    guard items.count <= 100_000 else { throw CloudFailure.invalidRequest }
+    for item in items { try item.validate(through: through) }
+    let generation = UUID().uuidString.lowercased()
+    _ = try await projectHeadsCall("POST", "/project-heads/begin", ProjectHeadsBegin(generation: generation, through: through))
+    var offset = 0
+    while offset < items.count {
+      var batch: [CloudProjectFileHead] = [], size = 256
+      while offset < items.count, batch.count < 128 {
+        let bytes = try CloudSyncCanonical.encode(items[offset]).count + 1
+        if size + bytes > 400 * 1024 { break }
+        batch.append(items[offset]); size += bytes; offset += 1
+      }
+      guard !batch.isEmpty else { throw CloudFailure.invalidRequest }
+      _ = try await projectHeadsCall("POST", "/project-heads/page", ProjectHeadsItems(generation: generation, items: batch))
+    }
+    _ = try await projectHeadsCall("POST", "/project-heads/finish", ProjectHeadsFinish(generation: generation, count: items.count))
+  }
+}
+
+extension CloudSyncTransport: CloudSpaceNamesPort {
+  public func nameSpace(_ names: CloudSpaceNames) async throws -> CloudSpaceAnswer {
+    let bytes = try CloudSyncCanonical.encode(names)
+    guard bytes.count <= 409_600 else { throw CloudFailure.invalidRequest }
+    let device = try await auth.deviceRegistration()
+    return try CloudWire.decode(CloudSpaceAnswer.self, from: try await send("POST", "/space/may-go", bytes: bytes,
+      requestId: UUID().uuidString.lowercased(), deviceId: device.deviceId, packScoped: false, ownRefusals: true))
   }
 }
 

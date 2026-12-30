@@ -36,17 +36,24 @@ public struct NativeOpenSessionLedger: Sendable {
     /// a pending row keeps its previous stamp until restore decides what it is.
     public let previousOpenStamps: [String: Double]?
 
-    public init(saved: [NativeRPCValue], openStamps: [String: Double]? = nil,
+    /// How each tab's program last ran, by the tab's key (`NativeSessionRun`).
+    public private(set) var runs: [String: NativeSessionRun]
+    /// The runs of sessions whose tab another session is taking over, until the old one is forgotten.
+    private var takenOver: [String: NativeSessionRun] = [:]
+
+    public init(saved: [NativeRPCValue], openStamps: [String: Double]? = nil, runs: [String: NativeSessionRun] = [:],
                 makeTabKey: @Sendable () -> String = { UUID().uuidString.lowercased() }) throws {
         pending = try saved.map { record in
             _ = try record.requireObject("saved session")
             return record["tabKey"].isNullish ? record.setting("tabKey", .string(makeTabKey())) : record
         }
         previousOpenStamps = openStamps
+        self.runs = runs
         for (index, record) in pending.enumerated() { recoveryOrder[Self.key(record)] = index }
     }
 
-    public mutating func note(_ id: String, saved: NativeRPCValue) throws {
+    /// `endedWith`: the exit code of a session that is listed but no longer runs (the helper keeps those).
+    public mutating func note(_ id: String, saved: NativeRPCValue, endedWith code: Int? = nil) throws {
         _ = try saved.requireObject("saved session")
         let key = Self.key(saved)
         // A name the person gave the session (`title`, written only by a rename) outlives a re-note of its launch:
@@ -69,14 +76,63 @@ public struct NativeOpenSessionLedger: Sendable {
         }
         pending.removeAll { Self.key($0) == key }
         let entry = Entry(id: id, saved: saved)
-        if let index = records.firstIndex(where: { $0.id == id }) { records[index] = entry }
-        else { records.append(entry) }
+        let known = records.firstIndex { $0.id == id }
+        if let known { records[known] = entry } else { records.append(entry) }
+        noteRun(id, saved: saved, endedWith: code, isNew: known == nil)
     }
     public mutating func update(_ id: String, patch: NativeRPCValue) throws {
         _ = try patch.requireObject("saved session patch")
         if let record = records.first(where: { $0.id == id }) { try note(id, saved: record.saved.merging(patch)) }
     }
-    public mutating func forget(_ id: String) { records.removeAll { $0.id == id } }
+    public mutating func forget(_ id: String) {
+        let tab = runKey(id)
+        records.removeAll { $0.id == id }
+        takenOver[id] = nil
+        guard let tab, runs[tab]?.sessionID == id else { return }
+        // A replacement that did not come up gives the tab back to the session it was to replace, as that one was.
+        runs[tab] = records.last { Self.runKey($0.saved) == tab && takenOver[$0.id] != nil }.flatMap { takenOver.removeValue(forKey: $0.id) }
+    }
+
+    // MARK: How each tab last ran (27 Dec)
+
+    /// A tab whose program can be followed: it has its own key, and it is no chat (a chat's AI ends with 0 or 1,
+    /// whatever ended it, and the chat carries itself on).
+    private static func runKey(_ saved: NativeRPCValue) -> String? {
+        saved["chat"].bool == true ? nil : saved["tabKey"].string
+    }
+    private func runKey(_ id: String) -> String? { records.first { $0.id == id }.flatMap { Self.runKey($0.saved) } }
+    /// A new running session is this tab's program from now on. An ended one says something only when this app saw
+    /// that same session run: otherwise it had ended before, and what it ended with can no longer be dated.
+    private mutating func noteRun(_ id: String, saved: NativeRPCValue, endedWith code: Int?, isNew: Bool) {
+        guard let tab = Self.runKey(saved) else { return }
+        guard let code else {
+            guard isNew else { return }
+            let earlier = runs[tab]
+            if let earlier, earlier.sessionID != id, runKey(earlier.sessionID) == tab { takenOver[earlier.sessionID] = earlier }
+            runs[tab] = .init(sessionID: id, state: .running, returnedAt: earlier?.returnedAt)
+            return
+        }
+        guard let run = runs[tab] else { runs[tab] = .init(sessionID: id, state: .before, code: code); return }
+        if run.sessionID == id, run.state == .running { runs[tab]?.state = .ended; runs[tab]?.code = code }
+    }
+    /// The program of a session this app is watching ended.
+    public mutating func noteEnd(_ id: String, code: Int) {
+        if takenOver[id]?.state == .running { takenOver[id]?.state = .ended; takenOver[id]?.code = code }
+        guard let tab = runKey(id), let run = runs[tab], run.sessionID == id, run.state == .running else { return }
+        runs[tab]?.state = .ended; runs[tab]?.code = code
+    }
+    public func run(_ id: String) -> NativeSessionRun? { runKey(id).flatMap { runs[$0] }.flatMap { $0.sessionID == id ? $0 : nil } }
+    /// What was decided about an ended session. Never over a run of the tab in another session.
+    public mutating func setRun(_ run: NativeSessionRun) {
+        guard let tab = runKey(run.sessionID), runs[tab].map({ $0.sessionID == run.sessionID }) ?? true else { return }
+        runs[tab] = run
+    }
+    /// The listed sessions that ended and about which nothing was decided yet.
+    public func undecidedEnds() -> [String] {
+        entries().map(\.id).filter { run($0)?.state == .ended }
+    }
+    /// A saved tab whose program had ended before this app ever saw it run.
+    public func endedBefore(_ saved: NativeRPCValue) -> Bool { Self.runKey(saved).flatMap { runs[$0] }?.state == .before }
     public mutating func dropPending() { pending = [] }
     public func get(_ id: String) -> NativeRPCValue? {
         records.first { $0.id == id && $0.saved["confineDeviceId"] == .missing }?.saved

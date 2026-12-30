@@ -98,6 +98,33 @@ import Testing
         #expect(try await b.binGroups().count == 1)
     }
 
+    /// 25 Dec (decision 7): a token renewed on one Mac takes the place of the old one on the other; renewed on both, both
+    /// stay; an old one sent again replaces nothing.
+    @Test func aRenewedTaskTokenReplacesTheOldOneUnlessItWasChangedHereToo() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        let tokensA = KeysTokens(), tokensB = KeysTokens()
+        tokensA.set("cts-crm", "made-up-token-one")
+        let a = await f.wrap(BackendCloudKeysTasks.deleteRuleStore(f.taskStore(tokensA), stateRoot: f.state("A"), gate: { true },
+            remove: { id, token in tokensA.removeIfSame(id, token) }, now: f.now), "A")
+        let b = await f.wrap(BackendCloudKeysTasks.deleteRuleStore(f.taskStore(tokensB), stateRoot: f.state("B"), gate: { true },
+            remove: { id, token in tokensB.removeIfSame(id, token) }, now: f.now), "B")
+        let first = try #require(await a.capture().first)
+        #expect(try await CloudSecretsArriving.$changedAt.withValue(1_000) { try await b.merge(first) } == .applied)
+        _ = try await b.capture()
+        tokensA.set("cts-crm", "made-up-token-two")
+        let second = try #require(await a.capture().first)
+        #expect(try await CloudSecretsArriving.$changedAt.withValue(2_000) { try await b.merge(second) } == .applied)
+        #expect(try tokensB.read("cts-crm") == "made-up-token-two")
+        #expect(try await CloudSecretsArriving.$changedAt.withValue(1_000) { try await b.merge(first) } == .keptBoth)
+        #expect(try tokensB.read("cts-crm") == "made-up-token-two")
+        tokensB.set("cts-crm", "made-up-token-of-b")                       // changed here, not looked at yet
+        tokensA.set("cts-crm", "made-up-token-three")
+        let third = try #require(await a.capture().first)
+        #expect(try await CloudSecretsArriving.$changedAt.withValue(3_000) { try await b.merge(third) } == .keptBoth)
+        #expect(try tokensB.read("cts-crm") == "made-up-token-of-b")
+        #expect(try await b.binGroups().isEmpty)
+    }
+
     @Test func aReceiverSourceAndItsSecretTravelAndADifferentOneIsKept() async throws {
         let f = try KeysFixture(); defer { f.close() }
         let storeA = BackendRCVStore(persistence: nil, cipher: nil), storeB = BackendRCVStore(persistence: nil, cipher: nil)
@@ -117,6 +144,47 @@ import Testing
         let sourceRecord = try #require(records.first { $0.recordId == "source/rcv-orders" })
         #expect(try await b.merge(sourceRecord) == .keptBoth)
         #expect(try await storeB.read().secrets[source.id]?.secret == "made-up-other-secret")
+    }
+
+    /// 24 Dec: the removal arrives before this Mac's Receiver has opened its store: it waits and is applied later.
+    @Test func aReceiverRemovalThatArrivesBeforeTheReceiverOpensIsAppliedLater() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        let storeA = BackendRCVStore(persistence: nil, cipher: nil), storeB = BackendRCVStore(persistence: nil, cipher: nil)
+        try await storeA.start(); try await storeB.start()
+        let source = KeysFixture.source("rcv-orders", "Orders")
+        for store in [storeA, storeB] {
+            try await store.update { state in state.sources.append(source); state.secrets[source.id] = .init(secret: "made-up-receiver-secret") }
+        }
+        let closed = BackendRCVStore(persistence: nil, cipher: nil), open = KeysReceiverSlot(closed)
+        let a = await f.wrap(BackendCloudKeysReceiverStore(store: { storeA }).deleteRuleStore(stateRoot: f.state("A"), gate: { true }, now: f.now), "A")
+        let b = await f.wrap(BackendCloudKeysReceiverStore(store: { await open.store }).deleteRuleStore(stateRoot: f.state("B"), gate: { true }, now: f.now), "B")
+        let item = try #require(await a.items().first { $0.name == "Orders" })
+        _ = try await a.deleteItems([item], scope: .everywhere, by: f.actor())
+        let removal = try #require(await a.captureRemovals().first)
+        await #expect(throws: CloudRecordRefusal.self) { try await b.mergeRemoval(removal) }
+        await open.set(storeB)
+        #expect(try await b.mergeRemoval(removal) == .applied)
+        #expect(try await storeB.read().sources.isEmpty)
+    }
+
+    /// 24 Dec: the built-in sources stay on their own Mac, and an older version's copy of one is not parked.
+    @Test func theReceiversBuiltInSourcesDoNotTravel() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        let storeA = BackendRCVStore(persistence: nil, cipher: nil)
+        try await storeA.start()
+        let own = KeysFixture.source("rcv-orders", "Orders"), preset = RCVPresets.terminalDeck
+        let builtIn = RCVSource(id: "terminaldeck.tasks", name: "Tasks", preset: preset.id, origin: .terminalDeck, auth: preset.auth,
+                                mapping: RCVPresets.internalMapping("terminaldeck.tasks"), createdAt: 1_900_000_000_000)
+        try await storeA.update { state in state.sources = [builtIn, own]; state.secrets[own.id] = .init(secret: "made-up-receiver-secret") }
+        let a = BackendCloudKeysReceiverStore(store: { storeA })
+        #expect(Set(try await a.capture().map(\.recordId)) == ["key", "source/rcv-orders"])
+        let old = try BackendCloudSecretsRecords.record("receiver", "source/terminaldeck.tasks", .receiver, BackendCloudKeysReceiverValue(source: builtIn))
+        let storeB = BackendRCVStore(persistence: nil, cipher: nil)
+        try await storeB.start()
+        let b = BackendCloudKeysReceiverStore(store: { storeB })
+        #expect(try await b.merge(old) == .alreadyPresent)
+        #expect(try await b.verify(old, outcome: .alreadyPresent))
+        #expect(try await storeB.read().sources.isEmpty)
     }
 
     @Test func aReceiverSourceRemovedOnOneMacIsRemovedOnTheOther() async throws {
@@ -416,6 +484,128 @@ extension CloudKeysTravelTests {
         #expect(try await b.capture() == a.capture())
     }
 
+    /// 24 Dec: a look here is not an exchange. A key changed on both Macs keeps both, also when this Mac looked at its own
+    /// change first; once Cloud has this Mac's key, a later change replaces it and an earlier one does not.
+    @Test func aKeyChangedOnBothMacsIsNeverReplacedByTheOther() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        let mine = "sk-made-up-key-cccccccccccccccccccccccc"
+        try await f.apiA.add(Self.idOne, name: "Work Claude", key: Self.keyA)
+        let a = await f.wrap(f.apiStore(f.apiA, "A").deleteRuleStore(stateRoot: f.state("A"), gate: { true }, now: f.now), "A")
+        let b = await f.wrap(f.apiStore(f.apiB, "B").deleteRuleStore(stateRoot: f.state("B"), gate: { true }, now: f.now), "B")
+        #expect(try await b.merge(#require(await a.capture().first)) == .applied)
+        await f.apiB.setKey(Self.idOne, mine)
+        let changedHere = try #require(await b.capture().first)            // B looks at its own change
+        await f.apiA.setKey(Self.idOne, Self.keyB)
+        let changedThere = try #require(await a.capture().first)
+        #expect(await b.notYetExchanged() == [changedHere])
+        #expect(await b.unchangedSinceExchange(Self.idOne) == nil)
+        await b.exchanged([(changedHere, 2_000)])                          // Cloud read B's own key back
+        #expect(await b.notYetExchanged().isEmpty)
+        let late = try await CloudSecretsArriving.$changedAt.withValue(1_000) { try await b.merge(changedThere) }
+        #expect(late == .keptBoth)                                         // A's change is the earlier one
+        #expect(await f.apiB.account(Self.idOne)?.key == mine)
+        #expect(await f.apiB.all().contains { $0.name == "Work Claude (Mac A)" && $0.key == Self.keyB })
+        await f.apiA.setKey(Self.idOne, "sk-made-up-key-dddddddddddddddddddddddd")
+        let newest = try #require(await a.capture().first)
+        #expect(try await CloudSecretsArriving.$changedAt.withValue(3_000) { try await b.merge(newest) } == .applied)
+        #expect(await f.apiB.account(Self.idOne)?.key == "sk-made-up-key-dddddddddddddddddddddddd")
+    }
+    /// 25 Dec: a Mac that was off sends its old key again (the saved-passwords key was renewed): it keeps its own time,
+    /// so it never replaces the newer key of a Mac that is up to date.
+    @Test func anOldKeySentAgainNeverReplacesTheNewerOne() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        try await f.apiA.add(Self.idOne, name: "Work Claude", key: Self.keyA)
+        let a = await f.wrap(f.apiStore(f.apiA, "A").deleteRuleStore(stateRoot: f.state("A"), gate: { true }, now: f.now), "A")
+        let b = await f.wrap(f.apiStore(f.apiB, "B").deleteRuleStore(stateRoot: f.state("B"), gate: { true }, now: f.now), "B")
+        let first = try #require(await a.capture().first)
+        #expect(await a.agreedAt(first) == nil)                            // a new change: sent with the time of now
+        await a.exchanged([(first, 1_000)])
+        #expect(try await CloudSecretsArriving.$changedAt.withValue(1_000) { try await b.merge(first) } == .applied)
+        await f.apiB.setKey(Self.idOne, Self.keyB)
+        let renewed = try #require(await b.capture().first)
+        await b.exchanged([(renewed, 2_000)])
+        let again = try #require(await a.capture().first)                  // A was off and sends what it has
+        let at = try #require(await a.agreedAt(again))
+        #expect(at == 1_000)
+        #expect(try await CloudSecretsArriving.$changedAt.withValue(at) { try await b.merge(again) } == .keptBoth)
+        #expect(await f.apiB.account(Self.idOne)?.key == Self.keyB)
+        #expect(try await CloudSecretsArriving.$changedAt.withValue(2_000) { try await a.merge(renewed) } == .applied)
+        #expect(await f.apiA.account(Self.idOne)?.key == Self.keyB)
+    }
+    @Test func aKeyChangedHereButNotYetInCloudIsKeptBesideTheArrivingOne() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        let mine = "sk-made-up-key-cccccccccccccccccccccccc"
+        try await f.apiA.add(Self.idOne, name: "Work Claude", key: Self.keyA)
+        let a = await f.wrap(f.apiStore(f.apiA, "A").deleteRuleStore(stateRoot: f.state("A"), gate: { true }, now: f.now), "A")
+        let b = await f.wrap(f.apiStore(f.apiB, "B").deleteRuleStore(stateRoot: f.state("B"), gate: { true }, now: f.now), "B")
+        #expect(try await b.merge(#require(await a.capture().first)) == .applied)
+        await f.apiB.setKey(Self.idOne, mine)
+        _ = try await b.capture()
+        await f.apiA.setKey(Self.idOne, Self.keyB)
+        #expect(try await b.merge(#require(await a.capture().first)) == .keptBoth)
+        #expect(await f.apiB.account(Self.idOne)?.key == mine)
+        #expect(await f.apiB.count() == 2)
+    }
+
+    /// 24 Dec: an account in use is "not now", never "changed": the new key, and a removal, wait and are tried again.
+    @Test func anAccountInUseTakesTheNewKeyAndTheRemovalLater() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        try await f.apiA.add(Self.idOne, name: "Work Claude", key: Self.keyA)
+        let a = await f.wrap(f.apiStore(f.apiA, "A").deleteRuleStore(stateRoot: f.state("A"), gate: { true }, now: f.now), "A")
+        let b = await f.wrap(f.apiStore(f.apiB, "B").deleteRuleStore(stateRoot: f.state("B"), gate: { true }, now: f.now), "B")
+        #expect(try await b.merge(#require(await a.capture().first)) == .applied)
+        _ = try await b.capture()
+        await f.apiB.use(true)
+        await f.apiA.setKey(Self.idOne, Self.keyB)
+        let renewed = try #require(await a.capture().first)
+        await #expect(throws: CloudRecordRefusal.self) { try await b.merge(renewed) }
+        #expect(await f.apiB.count() == 1)                                 // no second account
+        await f.apiB.use(false)
+        #expect(try await b.merge(renewed) == .applied)
+        #expect(await f.apiB.account(Self.idOne)?.key == Self.keyB)
+        _ = try await b.capture()
+        _ = try await a.deleteItems([#require(await a.items().first)], scope: .everywhere, by: f.actor())
+        let removal = try #require(await a.captureRemovals().first)
+        await f.apiB.use(true)
+        await #expect(throws: CloudRecordRefusal.self) { try await b.mergeRemoval(removal) }
+        #expect(await f.apiB.count() == 1)
+        #expect(try await b.binGroups().isEmpty)                           // nothing half done
+        #expect(try await b.capture().map(\.recordId) == [Self.idOne])
+        await f.apiB.use(false)
+        #expect(try await b.mergeRemoval(removal) == .applied)
+        #expect(await f.apiB.count() == 0)
+    }
+
+    /// 24 Dec: two accounts of one Mac on the same key are two everywhere, and a new name or model travels in place.
+    @Test func twoAccountsOnOneKeyStayTwoAndANewNameOrModelTravels() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        try await f.apiA.add(Self.idOne, name: "Gateway big", key: Self.keyA, model: "model-big")
+        try await f.apiA.add(Self.idTwo, name: "Gateway small", key: Self.keyA, model: "model-small")
+        let a = await f.wrap(f.apiStore(f.apiA, "A").deleteRuleStore(stateRoot: f.state("A"), gate: { true }, now: f.now), "A")
+        let b = await f.wrap(f.apiStore(f.apiB, "B").deleteRuleStore(stateRoot: f.state("B"), gate: { true }, now: f.now), "B")
+        for record in try await a.capture() { #expect(try await b.merge(record) == .applied) }
+        #expect(await f.apiB.count() == 2)
+        #expect(Set(try await b.capture().map(\.recordId)) == [Self.idOne, Self.idTwo])
+        try await f.apiA.add(Self.idTwo, name: "Gateway tiny", key: Self.keyA, model: "model-big")
+        let changed = try #require(await a.capture().first { $0.recordId == Self.idTwo })
+        #expect(try await b.merge(changed) == .applied)
+        #expect(await f.apiB.account(Self.idTwo)?.name == "Gateway tiny")
+        #expect(await f.apiB.account(Self.idTwo)?.record.model == "model-big")
+        #expect(await f.apiB.account(Self.idOne)?.name == "Gateway big")
+        // Nothing comes back as an echo.
+        #expect(try await b.capture().first { $0.recordId == Self.idTwo } == changed)
+    }
+    @Test func aNameTakenHereIsSetApartAndNotSentBack() async throws {
+        let f = try KeysFixture(); defer { f.close() }
+        try await f.apiA.add(Self.idOne, name: "Work Claude", key: Self.keyA)
+        let a = await f.wrap(f.apiStore(f.apiA, "A").deleteRuleStore(stateRoot: f.state("A"), gate: { true }, now: f.now), "A")
+        let b = await f.wrap(f.apiStore(f.apiB, "B").deleteRuleStore(stateRoot: f.state("B"), gate: { true }, now: f.now), "B")
+        let record = try #require(await a.capture().first)
+        #expect(try await b.merge(record) == .applied)
+        try await f.apiB.add(Self.idOne, name: "Work Claude (Mac A)", key: Self.keyA)
+        #expect(try await b.capture() == [record])
+    }
+
     @Test func showOnAnMCPServerKeyOrReceiverRecordGivesNothing() {
         #expect(!BackendCloudSecretsGraph.revealable(sourceId: "mcp-user"))
         #expect(!BackendCloudSecretsGraph.revealable(sourceId: "ssh"))
@@ -577,8 +767,16 @@ extension CloudKeysTravelTests {
 private actor KeysAPIOwner: BackendCloudKeysAPIOwner {
     struct Held: Sendable { let record: BackendAPIAccountRecord; let name: String; let key: String }
     private var accounts: [String: Held] = [:]
-    func add(_ id: String, name: String, key: String) throws {
-        accounts[id] = .init(record: try Self.record(id, name: name, kind: .anthropic, baseURL: nil), name: name, key: key)
+    private var inUse = false
+    func use(_ on: Bool) { inUse = on }
+    private func notInUse() throws { if inUse { throw BackendCloudSecretsWaiting(reason: "In use.") } }
+    func add(_ id: String, name: String, key: String, model: String? = nil) throws {
+        accounts[id] = .init(record: try Self.record(id, name: name, kind: .anthropic, baseURL: nil, model: model), name: name, key: key)
+    }
+    func cloudUpdate(accountID: String, name: String, model: String?, from: String?, expectingKey: String) throws -> Bool {
+        guard let held = accounts[accountID], held.key == expectingKey else { return false }
+        try notInUse()
+        try add(accountID, name: name, key: held.key, model: model); return true
     }
     static func record(_ id: String, name: String, kind: BackendAPIAccountRecord.Kind, baseURL: String?, model: String? = nil, workspace: String? = nil) throws -> BackendAPIAccountRecord {
         let profile = BackendAccountProfile(id: id, name: name, provider: kind.provider, configDir: "/made-up/" + id, system: false, color: "--accent", createdAt: 0)
@@ -594,19 +792,27 @@ private actor KeysAPIOwner: BackendCloudKeysAPIOwner {
         accounts[accountID] = .init(record: try Self.record(accountID, name: name, kind: kind, baseURL: value.baseURL, model: value.model, workspace: value.workspaceID),
                                     name: name, key: value.key)
     }
-    func cloudRemove(accountID: String, expectingKey: String) -> Bool {
+    func cloudRemove(accountID: String, expectingKey: String) throws -> Bool {
         guard let held = accounts[accountID] else { return true }
         guard held.key == expectingKey else { return false }
+        try notInUse()
         accounts[accountID] = nil; return true
     }
-    func cloudReplaceKey(accountID: String, key: String, expectingKey: String) -> Bool {
+    func cloudReplaceKey(accountID: String, key: String, expectingKey: String) throws -> Bool {
         guard let held = accounts[accountID], held.key == expectingKey else { return false }
+        try notInUse()
         accounts[accountID] = .init(record: held.record, name: held.name, key: key); return true
     }
     func setKey(_ id: String, _ key: String) {
         guard let held = accounts[id] else { return }
         accounts[id] = .init(record: held.record, name: held.name, key: key)
     }
+}
+
+private actor KeysReceiverSlot {
+    private(set) var store: BackendRCVStore
+    init(_ store: BackendRCVStore) { self.store = store }
+    func set(_ store: BackendRCVStore) { self.store = store }
 }
 
 private final class KeysTokens: BackendConnectedTasksSecrets, @unchecked Sendable {

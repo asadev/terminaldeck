@@ -158,7 +158,7 @@ PY
   mkdir -p "$APP/Contents/Resources/licenses/staysfixed"
   cp "$WEB_SRC/LICENSE" "$APP/Contents/Resources/licenses/TerminalDeck.txt"
   if [ -f "$WEB_SRC/THIRD-PARTY-LICENSES.md" ]; then cp "$WEB_SRC/THIRD-PARTY-LICENSES.md" "$APP/Contents/Resources/licenses/THIRD-PARTY-LICENSES.md"; fi
-  if [ -f "$SCRATCH/checkouts/SwiftTerm/LICENSE" ]; then cp "$SCRATCH/checkouts/SwiftTerm/LICENSE" "$APP/Contents/Resources/licenses/SwiftTerm.txt"; fi
+  cp "$HERE/../vendor/SwiftTerm/LICENSE" "$APP/Contents/Resources/licenses/SwiftTerm.txt"
   tar -xOf "$HERE/../vendor/staysfixed-0.15.0-neutral.tgz" package/LICENSE > "$APP/Contents/Resources/licenses/staysfixed/LICENSE"
 fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"

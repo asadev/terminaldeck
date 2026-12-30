@@ -352,8 +352,10 @@ public struct BackendSessionLaunchDependencies: Sendable {
     }
 }
 
-/// Serializes complete launch transactions (including awaits), so two concurrent
-/// starts cannot both decide that a conversation is free. The manager remains
+/// Serializes launch transactions (including awaits), so two concurrent
+/// starts cannot both decide that a conversation is free. Only a chat's own
+/// start-up exchange with its AI (up to a minute) runs outside the gate; what
+/// that start holds meanwhile is in `starts`. The manager remains
 /// independently usable for a privileged fully-resolved SpawnSpec.
 public actor BackendSessionLauncher {
     public let manager: BackendPTYManager
@@ -362,7 +364,7 @@ public actor BackendSessionLauncher {
     public typealias HostedDispatch = @Sendable (BackendCreateSessionInput, BackendSpawnSpec, BackendAccountLaunch, BackendLaunchContext) async throws -> BackendSessionMeta?
     private var hostedDispatch: HostedDispatch?
     public func setHostedDispatch(_ dispatch: @escaping HostedDispatch) throws {
-        guard !gate.isBusy, hostedDispatch == nil else { throw BackendSessionFailure.invalidInput("The host launch dispatcher already has an owner or active launch.") }
+        guard !gate.isBusy, starts.current == nil, hostedDispatch == nil else { throw BackendSessionFailure.invalidInput("The host launch dispatcher already has an owner or active launch.") }
         hostedDispatch = dispatch
     }
     public init(manager: BackendPTYManager, dependencies: BackendSessionLaunchDependencies, hostedDispatch: @escaping HostedDispatch) {
@@ -371,6 +373,8 @@ public actor BackendSessionLauncher {
     #endif
     private var arrivalReservations: [String: BackendArrivalB1FileAuthority.Reservation] = [:]
     private let gate = BackendSessionAsyncGate()
+    /// Every start between its first check and its binding.
+    nonisolated let starts = BackendSessionStarts()
     /// A chat session (Asad, 13 Oct): its AI is started by the chat sessions' owner (BackendSessionChats) from the very
     /// launch a terminal would get (account, folder, instructions, tools, permissions), in its structured app mode.
     public typealias ChatDispatch = @Sendable (BackendCreateSessionInput, BackendSpawnSpec) async throws -> BackendSessionMeta
@@ -404,8 +408,18 @@ public actor BackendSessionLauncher {
     }
 
     public func create(_ requested: BackendCreateSessionInput, context: BackendLaunchContext = BackendLaunchContext(), chatMigration: ChatDispatch? = nil) async throws -> BackendSessionMeta {
+        try await starts.inTurn { turn in
+            try await self.create(requested, context: context, chatMigration: chatMigration, turn: turn, holding: BackendSessionHeldGates())
+        }
+    }
+    /// One try. `outer`: the gates the callers hold around this start. They are left together with this one while a
+    /// chat's AI starts up, and all are held again when this returns. Throws `BackendSessionStarts.Wait` when the start
+    /// has to wait first: the caller gives back what it prepared, waits (`inTurn`) and tries again.
+    func create(_ requested: BackendCreateSessionInput, context: BackendLaunchContext, chatMigration: ChatDispatch? = nil,
+                turn: BackendSessionStarts.Turn, holding outer: BackendSessionHeldGates) async throws -> BackendSessionMeta {
         await gate.enter()
         defer { gate.leave() }
+        let held = outer.adding(gate)
         try Task.checkCancellation()
         var input = requested
         guard input.agentSettings == nil else {
@@ -424,6 +438,9 @@ public actor BackendSessionLauncher {
         // Only Claude, Codex and Gemini have a chat mode; anything else (a shell, a custom CLI) is a terminal.
         if input.chat == true, !BackendCreateSessionInput.chatProviders.contains(provider.id) { input.chat = nil }
         guard !provider.id.isEmpty, !provider.command.isEmpty else { throw BackendSessionFailure.providerMismatch }
+        // A start of the same tab or the same conversation goes first; any other start is not waited for. Only a few
+        // chats start their AI at once, so many starts together do not freeze the Mac.
+        try starts.begin(turn, .init(input, provider: provider.id, live: manager.list()), chat: input.chat == true)
         let live = manager.list()
         let instructions = try await dependencies.instructions.arguments(input, provider: provider, context: context)
         // Source withLaunchArgs composes global flags before a named resume
@@ -491,6 +508,13 @@ public actor BackendSessionLauncher {
             if provider.id == "claude", let line = BackendClaudeFirstRun.ensureOnboarded(configDirectory: environment["CLAUDE_CONFIG_DIR"], home: NSHomeDirectory()) {
                 NSLog("[claude first run] %@", line); DeckMemorySessionCenter.shared?.say(line)
             }
+            if provider.id == "codex", selection.resumed, let conversationID, account.profile != nil, context.deviceBoundary == nil,
+               account.environment[BackendAPIAccountRecord.referenceVariable] == nil, let folder = environment["CODEX_HOME"], !folder.isEmpty {
+                let cwd = input.cwd, macHome = NSHomeDirectory() + "/.codex"
+                await Task.detached(priority: .userInitiated) {
+                    BackendSessionSwitchCodexCarry.bringFromMacLogin(id: conversationID, cwd: cwd, macHome: macHome, accountHome: folder)
+                }.value
+            }
             try Task.checkCancellation()
             var spec = BackendSpawnSpec(provider: provider.id, command: launch.command, args: launch.args,
                 path: account.path, env: environment, removeEnv: account.removeEnvironment.union(launch.removeEnvironment),
@@ -499,6 +523,10 @@ public actor BackendSessionLauncher {
                 hostCwd: launch.hostCwd, tabKey: tabKey)
             spec.loginShellEnvironment = await dependencies.providers.loginSessionEnvironment()
             spec.beforeExposure = context.beforeExposure
+            // Its tab and conversation are known now. A Codex login that is about to be renewed is renewed by one start
+            // at a time.
+            try starts.settle(turn, tab: tabKey, conversation: conversationID,
+                              login: BackendSessionStarts.renewingLogin(provider: provider.id, environment: environment), chat: input.chat == true)
             try await BackendPCDecisionDelivery.verify()
             try Task.checkCancellation()
             if let chatMigration {
@@ -509,7 +537,11 @@ public actor BackendSessionLauncher {
                 try BackendArrivalLaunchScope.checkBeforeDispatch(input)
                 try await dependencies.accounts.bind(account, session: original)
                 try BackendArrivalLaunchScope.checkBeforeDispatch(input)
-                return try await chatMigration(input, spec)
+                held.leave()
+                let moved: Result<BackendSessionMeta, any Error>
+                do { moved = .success(try await chatMigration(input, spec)) } catch { moved = .failure(error) }
+                await held.enter()
+                return try moved.get()
             }
             if let pending = BackendArrivalLaunchScope.pending { try await pending.recheck(input) }
             let arrivalReservation = try BackendArrivalB1FileAuthority.Locks().reserve(
@@ -519,19 +551,17 @@ public actor BackendSessionLauncher {
             // this check refuses a stale dispatch, it cannot guard a later RPC.
             try BackendArrivalLaunchScope.checkBeforeDispatch(input)
             if input.chat == true {
-                guard let chatDispatch else { throw BackendSessionFailure.missingCapability("the chat sessions' owner") }
-                #if TD_HOST_INTEGRATED
-                if await localChatPreference?(spec.tabKey) == true {
-                    created = try await chatDispatch(input, spec)
+                // The AI's start-up exchange can take a minute: no gate is held, so other starts and ends go on.
+                held.leave()
+                let started: Result<BackendSessionMeta, any Error>
+                do { started = .success(try await startChat(input, spec, account: account, context: context)) } catch { started = .failure(error) }
+                await held.enter()
+                created = try started.get()
+                // Its end was cleaned up meanwhile, when nothing was bound to it yet: nothing may be bound to it now.
+                if starts.ended(turn, created.id) {
+                    session = created
+                    throw BackendSessionFailure.unsupported("This chat ended while it was starting. Start it again.")
                 }
-                else if let hostedDispatch, let hosted = try await hostedDispatch(input, spec, account, context) {
-                    created = hosted
-                    try await hostedChatAttachment?(hosted)
-                }
-                else { created = try await chatDispatch(input, spec) }
-                #else
-                created = try await chatDispatch(input, spec)
-                #endif
             } else {
                 #if TD_HOST_INTEGRATED
                 if let hostedDispatch, let hosted = try await hostedDispatch(input, spec, account, context) { created = hosted }
@@ -553,11 +583,26 @@ public actor BackendSessionLauncher {
         }
     }
 
+    /// The chat's owner (the session host's, or the app's own) starts its AI. Runs outside every gate.
+    private func startChat(_ input: BackendCreateSessionInput, _ spec: BackendSpawnSpec, account: BackendAccountLaunch,
+                           context: BackendLaunchContext) async throws -> BackendSessionMeta {
+        guard let chatDispatch else { throw BackendSessionFailure.missingCapability("the chat sessions' owner") }
+        #if TD_HOST_INTEGRATED
+        if await localChatPreference?(spec.tabKey) == true { return try await chatDispatch(input, spec) }
+        if let hostedDispatch, let hosted = try await hostedDispatch(input, spec, account, context) {
+            try await hostedChatAttachment?(hosted)
+            return hosted
+        }
+        #endif
+        return try await chatDispatch(input, spec)
+    }
+
     /// The root event dispatcher calls this on the manager's process-exit event,
     /// including exits from already removed/replaced sessions.
     public func processExited(_ id: String) async {
         await gate.enter()
         defer { gate.leave() }
+        starts.noteEnded(id)
         await dependencies.accounts.exited(sessionID: id)
     }
 
@@ -566,6 +611,7 @@ public actor BackendSessionLauncher {
     public func removed(_ id: String, reason: BackendRemovalReason) async {
         await gate.enter()
         defer { gate.leave() }
+        starts.noteEnded(id)
         await dependencies.ledger.removed(sessionID: id, reason: reason)
     }
 

@@ -45,6 +45,7 @@ public struct BackendGitReview: Sendable {
             var row = file.setting("attribution", attribution).setting("diff", .null).setting("diffTruncated", .bool(false)).setting("omitted", .null)
             if file["binary"].bool == true { row = row.setting("omitted", .string("binary")) }
             else if index >= cap { bound = "file-limit"; row = row.setting("omitted", .string("file-limit")) }
+            else if try await git.closedToKey(root: root, relative: relative, context: context) { row = row.setting("omitted", .string("secret-file")).setting("omittedWhy", .string(BackendKeyClosedFiles.sentence(relative))) }
             else if chars >= 60_000 { bound = "byte-limit"; row = row.setting("omitted", .string("byte-limit")) }
             else {
                 let raw = try await git.diff(cwd: cwd, path: relative,

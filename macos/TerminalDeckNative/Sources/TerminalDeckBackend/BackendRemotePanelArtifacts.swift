@@ -54,8 +54,10 @@ public enum BackendRemotePanelArtifacts {
         return provider(Seams(list: { project, options, context in
                            var narrowed = options
                            if device(context) { narrowed.scope = .project }
-                           let bounded = narrowed
-                           return try await run(context) { try await index.list(project: project, options: bounded, context: $0) }
+                           // Read as this Mac: its own place in the reader, or it would end the Mac's own page's list,
+                           // another device's, or this device's preview.
+                           let bounded = narrowed, slot = device(context) ? context.ownerID + "\0" + UUID().uuidString : ""
+                           return try await run(context) { try await index.list(project: project, options: bounded, context: $0, slot: slot) }
                        },
                        current: { await previews.current(root: $0) },
                        serve: { root, context in _ = try await run(context) { try await previews.serve(root: root, context: $0) } },
@@ -66,7 +68,36 @@ public enum BackendRemotePanelArtifacts {
                        bytes: { root, relative, at, maximum, context in try await run(context) { try await previews.readBytes(root: root, relative: relative, at: at, maximum: maximum, context: $0) } }))
     }
 
+    /// The file a preview's first piece found in the list, for its later pieces: a device asks for a file 32 KB at a
+    /// time, and finding it anew for each piece read the project's whole history ninety times for a 3 MB picture. Kept
+    /// per device, project, view and file until `keepMs` after the last piece. The panel registry still checks the
+    /// device's folder on every request, and the byte reader still checks the path on every piece.
+    private final class OpenedPreviews: @unchecked Sendable {
+        struct File { let root: String; let artifact: NativeRPCValue; var until: Double }
+        static let keepMs: Double = 60_000, most = 64
+        private let lock = NSLock()
+        private var files: [String: File] = [:]
+        static func key(_ request: BackendRemotePanelRequest, _ token: String, _ context: NativeRPCContext) -> String {
+            [context.ownerID, request.path, request.scope ?? "", request.query ?? "", token].joined(separator: "\u{0}")
+        }
+        func found(_ key: String, now: Double) -> File? {
+            lock.withLock {
+                guard var file = files[key], file.until > now else { files[key] = nil; return nil }
+                file.until = now + Self.keepMs; files[key] = file
+                return file
+            }
+        }
+        func keep(_ key: String, root: String, artifact: NativeRPCValue, now: Double) {
+            lock.withLock {
+                files = files.filter { $0.value.until > now }
+                if files.count >= Self.most, let oldest = files.min(by: { $0.value.until < $1.value.until })?.key { files[oldest] = nil }
+                files[key] = File(root: root, artifact: artifact, until: now + Self.keepMs)
+            }
+        }
+    }
+
     public static func provider(_ seams: Seams) -> BackendRemotePanelProvider {
+        let opened = OpenedPreviews()
         struct Looked { let payload: NativeRPCValue; let artifacts: [NativeRPCValue]; let root: String }
         @Sendable func look(_ request: BackendRemotePanelRequest, _ context: NativeRPCContext) async -> Looked {
             let scope = Scope(parseScope(request.scope)), now = seams.now()
@@ -113,14 +144,21 @@ public enum BackendRemotePanelArtifacts {
             return Looked(payload: payload, artifacts: kept, root: root)
         }
         return .init(read: { request, context in
-            let found = await look(request, context)
-            guard let token = request.preview else { return found.payload }
-            guard let artifact = found.artifacts.first(where: { tokenFor($0["relPath"].string ?? "") == token }),
-                  artifact["onDisk"] != .null else {
-                throw NativeRPCError(code: "artifact-unavailable", message: "That artifact is no longer in this project's list.")
+            guard let token = request.preview else { return await look(request, context).payload }
+            let key = OpenedPreviews.key(request, token, context)
+            let artifact: NativeRPCValue, root: String
+            // The first piece always looks; a later one goes to the file it found.
+            if request.offset > 0, let file = opened.found(key, now: seams.now()) { artifact = file.artifact; root = file.root }
+            else {
+                let found = await look(request, context)
+                guard let listed = found.artifacts.first(where: { tokenFor($0["relPath"].string ?? "") == token }), listed["onDisk"] != .null else {
+                    throw NativeRPCError(code: "artifact-unavailable", message: "That artifact is no longer in this project's list.")
+                }
+                artifact = listed; root = found.root
+                opened.keep(key, root: root, artifact: listed, now: seams.now())
             }
             guard let bytes = seams.bytes else { throw NativeRPCError(code: "artifact-unavailable", message: "This host cannot send an artifact preview yet.") }
-            let content = try await bytes(found.root, artifact["relPath"].string ?? "", request.offset, request.maximum, context)
+            let content = try await bytes(root, artifact["relPath"].string ?? "", request.offset, request.maximum, context)
             let preview = content.setting("token", .string(token)).setting("kind", .string(kindOf(artifact)))
             return .object([.init("path", .string(request.path)), .init("rows", .array([])), .init("preview", preview)])
         }, act: { request, context in

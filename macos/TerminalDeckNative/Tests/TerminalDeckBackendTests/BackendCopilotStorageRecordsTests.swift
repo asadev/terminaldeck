@@ -52,16 +52,35 @@ final class BackendCopilotStorageRecordsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: f.root) }
         XCTAssertTrue(f.profile.contains("(allow default)"))
         // Secrets delete rule J-5 (97a13cb63, 15 Nov): every Seatbelt profile ends with the Bin/safety-copy deny list,
-        // appended after the grants. Hoot's own records are still exactly two rules before it.
+        // appended after the grants. Hoot's own records are still exactly two rules before it, with one each against
+        // moving a folder above them and against linking them.
         let bin = BackendMacConfinement.binDenyRules(f.root.appendingPathComponent("data"))
         XCTAssertTrue(f.profile.hasSuffix(bin))
         let own = String(f.profile.dropLast(bin.count))
-        XCTAssertEqual(own.components(separatedBy: "\n").filter { $0.hasPrefix("(deny ") }.count, 2)
-        XCTAssertEqual(bin.components(separatedBy: "\n").filter { $0.hasPrefix("(deny ") }.count, 5)
+        XCTAssertEqual(own.components(separatedBy: "\n").filter { $0.hasPrefix("(deny ") }.count, 4)
+        XCTAssertEqual(bin.components(separatedBy: "\n").filter { $0.hasPrefix("(deny ") }.count, 6)
         XCTAssertTrue(f.profile.contains(BackendMacConfinement.seatbeltString(f.paths.log)))
         XCTAssertFalse(f.profile.contains("(subpath " + BackendMacConfinement.seatbeltString(f.paths.root) + ")"))
         XCTAssertFalse(f.profile.contains("(subpath " + BackendMacConfinement.seatbeltString(f.chosen) + ")"))
         XCTAssertEqual(BackendCopilotPaths(userData: f.root.path + "/data", home: f.chosen).actions, f.paths.actions)
+    }
+    /// The rules name exact paths: a folder above them cannot be moved out from under a rule, nor the file linked.
+    func testMovingAFolderAboveOrLinkingTheRecordsIsRefused() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let data = f.root.appendingPathComponent("data").path, remote = data + "/remote", kinds = remote + "/remote-device-kinds.json"
+        try FileManager.default.createDirectory(atPath: remote, withIntermediateDirectories: true)
+        try "guest".write(toFile: kinds, atomically: true, encoding: .utf8)
+        let link = f.chosen + "/second-name"
+        for (script, arguments) in [("mv \"$1\" \"$1-moved\"", [data]), ("mv \"$1\" \"$1-moved\"", [remote]),
+                                    ("ln \"$1\" \"$2\" && printf mine > \"$2\"", [kinds, link])] {
+            let denied = try await run(f, cwd: f.chosen, script: script, arguments: arguments)
+            XCTAssertFalse(denied.succeeded, script + " " + arguments[0])
+            XCTAssertEqual(try contents(kinds), "guest")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: link))
+        let ordinary = try await run(f, cwd: f.chosen, script: "mkdir one && mv one two && printf a > two/a && ln two/a two/b && cat two/b", arguments: [])
+        XCTAssertTrue(ordinary.succeeded, "every other folder and file moves and links as before")
     }
     func testPositiveControlsAndAllLogTamperingAttemptsFromBothHomes() async throws {
         let f = try await fixture()

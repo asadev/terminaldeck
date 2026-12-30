@@ -144,6 +144,7 @@ public actor BackendHOSTAppAccountSignIn {
                 let removed = try await frontend.invoke("profiles:delete", args: [.string(id), .object([.init("deleteFiles", .bool(false))])], context: context)
                 guard removed["removed"].bool == true else { throw BackendAccountFailure("The second copy could not be removed. Click Remove copy to try again.") }
                 guard removed["warning"].isNullish else { throw BackendAccountFailure("The account entry was removed and its history is backed up. Click Allow login store to finish removing its saved login.") }
+                if let backup { try BackendAccountCopyBackup.stripLogin(profile.provider, in: backup) }
                 return .object([.init("removed", .bool(true)), .init("backupPath", backup.map { .string($0.path) } ?? .null)])
             } catch {
                 if try await frontend.find(id, context: context) != nil { try BackendAccountCopyBackup.restore(backup, profile: profile) }

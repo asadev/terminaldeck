@@ -23,13 +23,15 @@ public struct BackendReachAccountDoor: Sendable {
     public func answer(identity: BackendSealedIdentity, frame: Data, marked: String? = nil) async throws -> Opened {
         guard await gate.settings().enabled else { throw BackendReachFailure.refused(.switchOff) }
         let keys = await gate.candidateKeys()
-        guard !keys.isEmpty else { throw BackendReachFailure.refused(.unknownDevice) }
-        let response: BackendSealedResponse
-        do {
-            response = try BackendSealedHost.respondRelayFrame(identity: identity, frame: frame, approvedKeys: keys, permitUnknownPeer: false)
-        } catch {
-            throw BackendReachFailure.refused(.unknownDevice)
+        var answered = keys.isEmpty ? nil : try? BackendSealedHost.respondRelayFrame(identity: identity, frame: frame, approvedKeys: keys, permitUnknownPeer: false)
+        if answered == nil {
+            // Perhaps a device that signed in since the list was read.
+            let fresh = await gate.candidateKeys(unknownKey: true)
+            if !fresh.isEmpty, fresh != keys {
+                answered = try? BackendSealedHost.respondRelayFrame(identity: identity, frame: frame, approvedKeys: fresh, permitUnknownPeer: false)
+            }
         }
+        guard let response = answered else { throw BackendReachFailure.refused(.unknownDevice) }
         switch await gate.admit(key: response.devicePublicKey, marked: marked) {
         case .refused(let why): throw BackendReachFailure.refused(why)
         case .admitted(let admission): return Opened(reply: response.reply, transport: response.transport, admission: admission)
@@ -53,6 +55,10 @@ public actor BackendReachPresence {
     private let host: @Sendable () async -> HostCard?
     private let now: @Sendable () -> Double
     private var publishedAs: String?
+    /// The device id whose record must go and the service has not confirmed yet: asked again by every sync.
+    private var owed: String?
+    /// Counts withdrawals, so a publish that was under way when the switch went off is seen as overtaken.
+    private var withdrawals = 0
     private var token: BackendReachRelayToken?
     public private(set) var last: Status = .off
 
@@ -74,26 +80,57 @@ public actor BackendReachPresence {
         guard await service.signedInAccount() != nil else { await withdraw(); return .signedOut }
         guard await gate.entitledNow() == true else { await withdraw(); return .notEntitled }
         guard let deviceId = await service.machineDeviceId(), let card = await host() else { await withdraw(); return .notRegistered }
+        // Switched off while the account, the entitlement or this Mac's card was read: nothing is published.
+        guard await gate.settings().enabled else { await withdraw(); return .off }
+        let round = withdrawals
         do {
             if token == nil || token!.expiresAtMs - now() < Self.tokenRenewMs {
                 let fresh = try await service.relayToken()
+                guard round == withdrawals else { return publishedAs == nil ? .off : .published }
                 token = fresh
                 try await relay.attachAccount(fresh)
+                if round != withdrawals {
+                    // The untying ran before this tie: untie again (unless a newer sync has published meanwhile).
+                    guard publishedAs == nil else { return .published }
+                    token = nil
+                    await relay.detachAccount()
+                    return .off
+                }
             }
             publishedAs = deviceId   // from here a later withdraw also unties the relay room
             try await service.publish(.init(deviceId: deviceId, hostId: card.hostId, hostKey: card.hostKey, name: card.name, policy: settings.policy))
+            guard round == withdrawals else { return await overtaken(deviceId) }
+            owed = nil
             return .published
         } catch {
+            // It may have arrived all the same.
+            guard round == withdrawals else { return await overtaken(deviceId) }
             return .failed
         }
     }
 
-    /// Off, signed out, not entitled or the app quitting: the record goes and the relay room is untied.
+    /// The switch went off while the record was being published, so the record may have landed after its withdrawal:
+    /// it is withdrawn again. A newer sync that has published since stays.
+    private func overtaken(_ deviceId: String) async -> Status {
+        guard publishedAs == nil else { return .published }
+        owed = deviceId
+        await withdraw()
+        return .off
+    }
+
+    /// Off, signed out, not entitled or the app quitting: the record goes and the relay room is untied. Not confirmed by
+    /// the service (offline for a moment): it stays owed, and the next sync asks again (it is safe to repeat).
     public func withdraw() async {
         token = nil
-        guard let deviceId = publishedAs else { return }
-        publishedAs = nil
-        await relay.detachAccount()
-        try? await service.withdraw(deviceId: deviceId)
+        withdrawals += 1
+        if let deviceId = publishedAs {
+            publishedAs = nil; owed = deviceId
+            await relay.detachAccount()
+        }
+        guard let deviceId = owed, publishedAs == nil else { return }
+        do {
+            try await service.withdraw(deviceId: deviceId)
+            if owed == deviceId { owed = nil }
+        } catch {}
     }
 }

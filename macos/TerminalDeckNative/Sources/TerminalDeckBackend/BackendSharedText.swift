@@ -170,3 +170,19 @@ public enum BackendSharedNotifyRule {
         return .fire
     }
 }
+
+/// s31 (26 Dec 2026, profile of 0.23.7.26: 5.4 % of a core with the screen locked): the fixed patterns that read a session's
+/// screen were compiled again for every line of every new screen. Each is compiled once and kept, at most 256; a pattern
+/// beyond that is compiled for its call, as before. A compiled NSRegularExpression never changes and may be shared.
+enum BackendKeptPatterns {
+    private struct Key: Hashable { let pattern: String; let options: UInt; let javascript: Bool }
+    private final class Kept: @unchecked Sendable { let lock = NSLock(); var made: [Key: NSRegularExpression] = [:] }
+    private static let kept = Kept()
+    static func regex(_ pattern: String, _ options: NSRegularExpression.Options = [], javascript: Bool = false) -> NSRegularExpression? {
+        let key = Key(pattern: pattern, options: options.rawValue, javascript: javascript)
+        if let known = kept.lock.withLock({ kept.made[key] }) { return known }
+        guard let made = try? NSRegularExpression(pattern: javascript ? BackendSharedText.javascriptPattern(pattern) : pattern, options: options) else { return nil }
+        kept.lock.withLock { if kept.made.count < 256 { kept.made[key] = made } }
+        return made
+    }
+}

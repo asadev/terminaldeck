@@ -24,8 +24,14 @@ public struct BackendHOSTAccountResolver: BackendAccountLaunchResolver, Sendable
             .init("path", .string(loginPath)),
             .init("privateContext", .object([.init("environmentOverrides", .object(context.environmentOverrides.map { .init($0.key, .string($0.value)) })),
                 .init("removeEnvironment", .array(context.removeEnvironment.sorted().map(NativeRPCValue.string)))]))])
-        let value = try await BackendHOSTChatAccountCompatibility.resolve(chat: input.chat == true, arguments: args) { method, arguments in
-            try await client.resource(method, arguments: arguments)
+        let value: NativeRPCValue
+        do {
+            value = try await BackendHOSTChatAccountCompatibility.resolve(chat: input.chat == true, arguments: args) { method, arguments in
+                try await client.resource(method, arguments: arguments)
+            }
+        } catch where [BackendAccountLaunchAdapter.notSignedInMarker, BackendDefaultClaudeLogin.chooseMarker].contains(where: { error.localizedDescription.contains($0) }) {
+            // Meant for the person: said without the name of the host's own call in front.
+            throw BackendAccountFailure(BackendSessionSwitchNoSeat.plain(error))
         }
         let account = try JSONDecoder().decode(BackendHOSTAccountWire.self, from: value.encodedJSON()).launch
         if let variable = BackendAccountProfile.configEnvironment(provider.id), let folder = account.environment[variable], let identity = account.profile {

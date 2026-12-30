@@ -36,6 +36,18 @@ public final class BackendRelayMCPServing: @unchecked Sendable {
         guard let provider = lock.withLock({ provider }) else { return false }
         return await provider()
     }
+    /// 26 Dec: what the relay is told. `pause` = "back in a moment": the app is starting or quitting (an update), so the
+    /// relay holds a known app's call for a short while instead of answering 404. `off` = the switch is off.
+    public enum Word: Equatable, Sendable { case off, serving, pause }
+    private var pausing: (@Sendable () async -> Bool)?
+    public func setPausing(_ pausing: (@Sendable () async -> Bool)?) { lock.withLock { self.pausing = pausing } }
+    public func word() async -> Word {
+        if await serving() { return .serving }
+        guard let pausing = lock.withLock({ pausing }) else { return .off }
+        if await pausing() { return .pause }
+        // 27 Dec: the door may have opened between the two questions; "off" would drop the calls the relay holds.
+        return await serving() ? .serving : .off
+    }
     private var follower: (@Sendable () async -> Void)?
     /// review-fixes 1: told after every change (the remote host service starts or stops its AI-apps-only link).
     public func setFollower(_ follower: (@Sendable () async -> Void)?) { lock.withLock { self.follower = follower } }
@@ -49,12 +61,13 @@ public final class BackendRelayMCPServing: @unchecked Sendable {
 /// review-fixes 6 (15 Nov): what one relay connection last told the relay about serving MCP, told by one caller at a
 /// time. A call while another is under way only asks it to read again; after every send the switch is read again and
 /// said again if it moved, so the relay always ends on the switch's latest value.
-actor BackendRelayServingTeller {
-    private(set) var said: Bool?
+typealias BackendRelayServingTeller = BackendRelayTeller<Bool>
+actor BackendRelayTeller<Word: Equatable & Sendable> {
+    private(set) var said: Word?
     private var saying = false, again = false
     /// `live` is false once this connection is gone; `send` throws when it could not be said (said again next time).
-    func tell(read: @escaping @Sendable () async -> Bool, live: @escaping @Sendable () async -> Bool,
-              send: @escaping @Sendable (Bool) async throws -> Void) async {
+    func tell(read: @escaping @Sendable () async -> Word, live: @escaping @Sendable () async -> Bool,
+              send: @escaping @Sendable (Word) async throws -> Void) async {
         guard !saying else { again = true; return }
         saying = true
         defer { saying = false }
@@ -97,7 +110,7 @@ public actor BackendRemoteRelayClient {
     private var channels: [Data: Channel] = [:]
     private var mcpPending: [Data: Task<Void, Never>] = [:]
     /// What this connection last told the relay about serving MCP (nil: nothing yet on this connection).
-    private var mcpTeller = BackendRelayServingTeller()
+    private var mcpTeller = BackendRelayTeller<BackendRelayMCPServing.Word>()
     private var queuedBytes = 0
     private var generation = UUID()
     private var readyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
@@ -158,6 +171,11 @@ public actor BackendRemoteRelayClient {
     /// connect-fix (17 Nov): right after a start, the first dial waits up to this long for the account token, so a
     /// start costs the phones one relay connection instead of two (untied, then tied again a moment later).
     static let firstDialTokenWaitMs = 2_000
+    /// An opened channel has this long to finish its sealed handshake (the same wait as for a hello). The relay seats
+    /// eight at a time for this Mac: one that never starts must not keep a real phone's seat; closing it frees the seat.
+    static let handshakeSeconds: Double = 10
+    private var handshakeWait = BackendRemoteRelayClient.handshakeSeconds
+    func setHandshakeWait(_ seconds: Double) { handshakeWait = seconds }
     private var firstDialWait: Task<Void, Never>?
     /// connect-fix (17 Nov): only the relay's own answer to the token refuses it (its Worker answers 403 to a host dial
     /// whose token does not verify). A network error, a timeout or a reset leaves the token as it is, so the Mac never
@@ -195,6 +213,15 @@ public actor BackendRemoteRelayClient {
     public static let reachServing = Data([1])
     /// ...and the one that says "not now" (the relay then answers every AI app 404 without asking this Mac).
     public static let reachNotServing = Data([0])
+    /// 26 Dec: the frame for each word. "Serving" also carries how many calls this Mac answers at once; "back in a
+    /// moment" is 2. The relay before 26 Dec reads only whether the first byte is 1, so it takes all three as before.
+    static func reachPayload(_ word: BackendRelayMCPServing.Word) -> Data {
+        switch word {
+        case .serving: return reachServing + Data([UInt8(BackendRelayPacketCodec.maximumMCPInFlight)])
+        case .off: return reachNotServing
+        case .pause: return Data([2])
+        }
+    }
     public func setStateHandler(_ handler: (@Sendable (BackendRemoteRelayState) -> Void)?) { onState = handler }
     public func state() -> BackendRemoteRelayState { .init(url: url.absoluteString, hostID: identity.hostID,
         publicKey: BackendRemoteTrustStorage.base64URL(identity.keys.publicKey), fingerprint: identity.fingerprint,
@@ -399,7 +426,7 @@ public actor BackendRemoteRelayClient {
             await drop("Tying this Mac's relay room to the account.")
             return
         }
-        mcpTeller = BackendRelayServingTeller()
+        mcpTeller = BackendRelayTeller<BackendRelayMCPServing.Word>()
         await mcpServingChanged()
         if host != nil { await BackendRCVRelayLink.shared.opened { [weak self] type, channel, payload in
             try await self?.receiverEnvelope(type, channel: channel, payload: payload, epoch: epoch)
@@ -453,6 +480,11 @@ public actor BackendRemoteRelayClient {
             case .invalid: try? await envelope(.close, channel: packet.channel, payload: Data()); return
             }
             channels[packet.channel] = channel; announce()
+            let opening = packet.channel, wait = handshakeWait
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int(wait * 1_000)))
+                await self?.handshakeExpired(opening)
+            }
         case 2:
             guard let channel = channels[packet.channel] else { return }
             let previous = channel.chain
@@ -492,6 +524,7 @@ public actor BackendRemoteRelayClient {
                     wire.channelBinding = response.transport.channelBinding
                     wire.earlyBinding = response.earlyBinding
                     let endpoint = await host.accept(wire)
+                    guard await stillOpen(id, endpoint, host) else { return }
                     channels[id]?.endpoint = endpoint
                     if endpoint == nil { await closeChannel(id); return }
                     // 13 Nov (phone speed): a resume hello sealed into the first message is this connection's first
@@ -530,6 +563,7 @@ public actor BackendRemoteRelayClient {
             wire.channelBinding = opened.transport.channelBinding
             wire.reach = opened.admission
             let endpoint = await host.accept(wire)
+            guard await stillOpen(id, endpoint, host) else { return }
             channels[id]?.endpoint = endpoint
             if endpoint == nil { await closeChannel(id) }
         } catch {
@@ -565,6 +599,18 @@ public actor BackendRemoteRelayClient {
         guard let sealed = try await transport.authorizedSend(Data(text.utf8), grant: grant) else { return }
         try await envelope(.data, channel: id, payload: sealed)
     }
+    /// The channel may have closed while the host took its connection: nothing could name that connection any more, so
+    /// the host is told here, or the device would stay listed as connected.
+    private func stillOpen(_ id: Data, _ endpoint: UUID?, _ host: BackendRemoteHost) async -> Bool {
+        if channels[id] != nil { return true }
+        if let endpoint { await host.closed(endpoint) }
+        return false
+    }
+    private func handshakeExpired(_ id: Data) async {
+        guard let channel = channels[id], channel.transport == nil else { return }
+        Self.note("relay: closed a connection that did not start its handshake.")
+        await closeChannel(id)
+    }
     private func closeChannel(_ id: Data) async {
         guard let channel = channels.removeValue(forKey: id) else { return }
         try? await envelope(.close, channel: id, payload: Data())
@@ -573,22 +619,38 @@ public actor BackendRemoteRelayClient {
         announce()
     }
     private func mcpRequest(_ id: Data, payload: Data) async {
-        guard let mcp, mcpPending[id] == nil, mcpPending.count < 8,
-              let request = BackendRelayPacketCodec.decodeMCPRequest(payload), request.body.count <= 65536 else { return }
+        guard let mcp, mcpPending[id] == nil else { return }
         let epoch = generation
+        // 26 Dec: a call that is not taken is told so at once. It used to be dropped, and its caller waited 150 seconds.
+        guard mcpPending.count < BackendRelayPacketCodec.maximumMCPInFlight else { return mcpRefuse(id, Self.mcpBusy, epoch: epoch) }
+        guard let request = BackendRelayPacketCodec.decodeMCPRequest(payload), request.body.count <= BackendRelayPacketCodec.maximumMCPRequestBytes else {
+            return mcpRefuse(id, Self.mcpUnreadable, epoch: epoch)
+        }
         mcpPending[id] = Task { [weak self] in
             do {
                 let result = try await mcp(request.head, request.body)
                 try Task.checkCancellation()
-                guard result.body.count <= 8 * 1024 * 1024 else { throw NativeRPCError(code: "relay-mcp", message: "The MCP reply exceeds its bounded size") }
-                await self?.mcpReply(id, response: result, epoch: epoch)
+                await self?.mcpReply(id, response: result.body.count <= BackendRelayPacketCodec.maximumMCPResponseBytes ? result : Self.mcpTooLarge, epoch: epoch)
             } catch {
-                if !Task.isCancelled { await self?.mcpReply(id, response: .init(status: 404, contentType: "application/json", body: Data(BackendRelayPacketCodec.mcpNotFoundBody.utf8)), epoch: epoch) }
+                // Never 404 here: Claude takes "not found" as a wrong address and does not try again; it does after a 503.
+                if !Task.isCancelled { await self?.mcpReply(id, response: Self.mcpFailed, epoch: epoch) }
             }
             await self?.finishMCP(id)
         }
     }
     private func finishMCP(_ id: Data) { mcpPending[id] = nil }
+    static let mcpBusy = mcpProblem(429, "This computer is busy with other calls. Try again in a moment.")
+    static let mcpUnreadable = mcpProblem(400, "This computer could not read that request.")
+    static let mcpTooLarge = mcpProblem(500, "That answer is larger than 8 MB, so it was not sent. Ask for less at a time.")
+    static let mcpFailed = mcpProblem(503, "Terminal Deck could not answer just now. Try again in a moment.")
+    private static func mcpProblem(_ status: Int, _ message: String) -> BackendRemoteRelayMCPReply {
+        .init(status: status, contentType: "application/json",
+              body: Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"\(message)\"}}".utf8))
+    }
+    /// Answers a call that was not taken, beside the receive loop (a slow line never holds up the packets behind it).
+    private func mcpRefuse(_ id: Data, _ response: BackendRemoteRelayMCPReply, epoch: UUID) {
+        Task { [weak self] in await self?.mcpSend(id, response: response, epoch: epoch) }
+    }
     /// Tells the relay whether this Mac serves MCP now, when that differs from what this connection last said.
     /// review-fixes 6: told through this connection's one teller (BackendRelayServingTeller): a call while one is under
     /// way makes it read again, and after each send the switch is read again, so overlapping changes never leave a
@@ -596,20 +658,24 @@ public actor BackendRemoteRelayClient {
     public func mcpServingChanged() async {
         guard mcp != nil, connected else { return }
         let epoch = generation, teller = mcpTeller
-        await teller.tell(read: { await BackendRelayMCPServing.shared.serving() },
+        await teller.tell(read: { await BackendRelayMCPServing.shared.word() },
                           live: { [weak self] in await self?.isLive(epoch) ?? false },
-                          send: { [weak self] on in
+                          send: { [weak self] word in
                               guard let self else { throw CancellationError() }
-                              try await self.sayServing(on, epoch: epoch)
+                              try await self.sayServing(word, epoch: epoch)
                           })
     }
     private func isLive(_ epoch: UUID) -> Bool { epoch == generation && connected }
-    private func sayServing(_ on: Bool, epoch: UUID) async throws {
+    private func sayServing(_ word: BackendRelayMCPServing.Word, epoch: UUID) async throws {
         guard epoch == generation, connected else { throw CancellationError() }
-        try await envelope(.mcpReach, channel: BackendRelayPacketCodec.noRequest, payload: on ? Self.reachServing : Self.reachNotServing)
+        try await envelope(.mcpReach, channel: BackendRelayPacketCodec.noRequest, payload: Self.reachPayload(word))
     }
     private func mcpReply(_ id: Data, response: BackendRemoteRelayMCPReply, epoch: UUID) async {
-        guard epoch == generation, mcpPending[id] != nil else { return }
+        guard mcpPending[id] != nil else { return }
+        await mcpSend(id, response: response, epoch: epoch)
+    }
+    private func mcpSend(_ id: Data, response: BackendRemoteRelayMCPReply, epoch: UUID) async {
+        guard epoch == generation else { return }
         var at = 0
         repeat {
             let end = min(at + 61440, response.body.count)
@@ -646,20 +712,26 @@ public actor BackendRemoteRelayClient {
             refusedToken = token; dialedWithToken = nil
             Self.note("reach: the relay did not take this Mac's account token (HTTP \(status ?? 0)); connecting untied.")
         }
-        generation = UUID(); connected = false
+        let ended = UUID()
+        generation = ended; connected = false
         connectDeadline?.cancel(); connectDeadline = nil; pongDeadline?.cancel(); pongDeadline = nil; heartbeat?.cancel(); heartbeat = nil; receiver?.cancel(); receiver = nil
         socket?.cancel(with: .normalClosure, reason: nil); socket = nil
         session?.invalidateAndCancel(); session = nil
+        // Taken out before the first wait below: a wake or "the network is back" may dial a new socket meanwhile, and
+        // what that one opens is not this one's to clear.
+        let closing = Array(channels.values)
+        channels = [:]
+        for task in mcpPending.values { task.cancel() }; mcpPending = [:]
+        if host != nil { await BackendRCVRelayLink.shared.closed() } // RCV
         // A reset (retrying): a connection whose direct link is up carries on (`closed`, §11.4). Stopped on purpose
         // (remote access off, the app quitting): every connection ends, links included.
-        for channel in channels.values {
+        for channel in closing {
             channel.chain?.cancel()
             guard let endpoint = channel.endpoint else { continue }
             if !stopped && retrying { await host?.closed(endpoint) } else { _ = await host?.dropConnection(endpoint) }
         }
-        channels = [:]
-        for task in mcpPending.values { task.cancel() }; mcpPending = [:]
-        if host != nil { await BackendRCVRelayLink.shared.closed() } // RCV
+        // A newer dial (or a stop) began meanwhile: the state, the next try and who waits are its own now.
+        guard generation == ended else { return }
         reason = why
         // One line per new reason, so a relay that keeps failing the same way does not fill the log.
         if lastLogged != why { lastLogged = why; Self.note("relay: not connected: \(why)\(!stopped && retrying ? " Trying again." : "")") }

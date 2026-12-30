@@ -175,7 +175,7 @@ struct NativeBrowserPortRow: View {
     var body: some View {
         NativeSessionButton(action: open) {
             HStack(spacing: 10) {
-                Text(":\(port.port)")
+                Text(verbatim: port.label)
                     .font(.body.monospacedDigit().weight(.medium))
                 Text(port.process.isEmpty ? "unknown" : port.process)
                     .foregroundStyle(.secondary)
@@ -192,7 +192,7 @@ struct NativeBrowserPortRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help("Open http://localhost:\(port.port)")
+        .help(Text(verbatim: "Open http://localhost" + port.label))
     }
 }
 
@@ -279,7 +279,7 @@ struct NativeBrowserSendRow: View {
             }
             chosen = hootImages == nil ? originatingSession ?? "" : NativeHOOTSIMTargets.shared.target(scope: feedbackScope, originatingSession: originatingSession)
             if autofocus { fieldFocused = true }
-            await loadSessions()
+            await loadSessions(opening: true)
             subscriptions = [
                 EngineBridge.shared.on("session:created") { _ in Task { await loadSessions() } },
                 EngineBridge.shared.on("session:exit") { _ in Task { await loadSessions() } },
@@ -346,15 +346,18 @@ struct NativeBrowserSendRow: View {
         return nil
     }
 
-    private func loadSessions() async {
+    private func loadSessions(opening: Bool = false) async {
         guard EngineBridge.shared.isReady else {
             sessions = []
             problem = "The engine is not running, so there is nothing to send to."
             return
         }
         do {
-            let list = BrowserSessionChoice.read(try await EngineBridge.shared.invoke("session:list"))
+            let list = BrowserSessionChoice.read(try await EngineBridge.shared.invoke("session:list")).map { $0.named }
             sessions = list
+            // A session chosen on an earlier card has closed since: the card starts at the session it is beside.
+            if opening, let own = originatingSession, chosen != NativeHOOTSIMFeedback.targetID,
+               !list.contains(where: { $0.id == chosen }), list.contains(where: { $0.id == own }) { chosen = own }
             if !chosen.isEmpty, chosen != NativeHOOTSIMFeedback.targetID, !list.contains(where: { $0.id == chosen }) {
                 chosen = ""
                 problem = "That session has closed. Choose another one."
@@ -472,12 +475,11 @@ struct NativeBrowserShotView: View {
                     Text(url.absoluteString).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 HStack(spacing: 6) {
-                    Text((current.path as NSString).abbreviatingWithTildeInPath)
-                        .font(.caption.monospaced())
+                    // A name and the time; Reveal shows the file, and the session still receives its path.
+                    Text(BrowserShot.cardName(taken: current.taken))
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(current.path)
                     if !cropping {
                         NativeSessionButton("Reveal") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: current.path)])
@@ -543,7 +545,7 @@ struct NativeBrowserShotView: View {
             guard let cut = NativeShotCrop.cropped(shot.cgImage, to: crop) else { throw CocoaError(.fileWriteUnknown) }
             let path = try NativeShotCrop.save(cut, beside: shot.path)
             cropped = NativeBrowserShot(image: NativeShotCrop.image(cut), cgImage: cut, url: shot.url, title: shot.title,
-                                        path: path, marks: shot.marks)
+                                        taken: shot.taken, path: path, marks: shot.marks)
             applied = crop; cropping = false; copied = false; cropProblem = ""
         } catch {
             cropProblem = "The cropped screenshot could not be saved: \(error.localizedDescription)"

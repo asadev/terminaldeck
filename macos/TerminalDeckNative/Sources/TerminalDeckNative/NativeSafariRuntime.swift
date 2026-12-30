@@ -38,6 +38,7 @@ final class NativeSafariRuntime: NSObject, BackendBrowserRuntime, WKScriptMessag
         self.browserData = browserData
         self.authorizePopup = authorizePopup
         super.init()
+        tabs.agentHolds = { [weak bindings] in bindings?.agents.holder(of: $0) != nil }
     }
     /// Call for each existing/created/replaced WKWebView before its first load.
     /// Reusing a profile creates no new store: the existing tabs owner wins.
@@ -85,6 +86,11 @@ final class NativeSafariRuntime: NSObject, BackendBrowserRuntime, WKScriptMessag
         do {
             try attachPage(child.id)
             if !transientSignIn, let session = map.owner(of: openerID) { _ = try map.attach(child.id, to: session) }
+            // Only what the agent's own action opened; a window from the person's click in this page is his.
+            if opener.agentActedLast, map.agents.adopt(child.id, from: openerID), let name = map.displayName(child.id) {
+                opener.automation.noteForTool(.init(kind: "popup", message: "The page opened another window.", site: requestedURL?.host() ?? "",
+                    answer: "opened, window \(name)", by: "built-in browser", at: Date(), window: name))
+            }
             return view
         } catch { closeTab(child.id); throw error }
     }
@@ -138,7 +144,7 @@ final class NativeSafariRuntime: NSObject, BackendBrowserRuntime, WKScriptMessag
     func createProfileTab(url: URL, isolated: Bool, profileID: String) -> String {
         let configuration = tabs.makeConfiguration(profile: profileID, isolated: isolated)
         prepareConfiguration(configuration)
-        let tab = tabs.create(url: url, isolated: isolated, profile: profileID, show: false, configuration: configuration)
+        let tab = tabs.create(url: url, isolated: isolated, profile: profileID, show: false, configuration: configuration, toolOpened: true)
         drove(tab.id)
         do { try attachPage(tab.id) } catch { publish("browser:error", .string(error.localizedDescription)) }
         return tab.id
@@ -192,7 +198,11 @@ final class NativeSafariRuntime: NSObject, BackendBrowserRuntime, WKScriptMessag
     func handoverOpened(_ id: String) -> Bool { tabs.tab(id)?.handoverOpened ?? false }
     /// MAC-NEXT-15: what the page asked while this tool drove it (BrowserDriverHost.takePageNotes).
     func takePageNotes(_ id: String) -> [[String: Any]] {
-        (tabs.tab(id)?.automation.takeToolNotes() ?? []).map { ["kind": $0.kind, "message": $0.message, "site": $0.site, "answer": $0.answer] } + (tabs.tab(id)?.pageRequests.toolNotes() ?? [])
+        (tabs.tab(id)?.automation.takeToolNotes() ?? []).map { note -> [String: Any] in
+            var row: [String: Any] = ["kind": note.kind, "message": note.message, "site": note.site, "answer": note.answer]
+            if let window = note.window { row["window"] = window }
+            return row
+        } + (tabs.tab(id)?.pageRequests.toolNotes() ?? [])
     }
     func screen(_ id: String) -> (WKWebView, NSWindow)? {
         guard !Task.isCancelled, let view = tabs.tab(id)?.webView, let window = view.window,
@@ -468,7 +478,7 @@ final class NativeSafariRuntime: NSObject, BackendBrowserRuntime, WKScriptMessag
         let url = view.url
         // Wait for layout and paint on the permanently hosted page, rather than photographing the
         // empty backing store immediately after reattachment. This also exercises animation scheduling.
-        _ = try await view.callAsyncJavaScript("await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))); return true;", arguments: [:], in: nil, contentWorld: .defaultClient)
+        _ = try await view.callAsyncJavaScript(Self.settledForPicture, arguments: [:], in: nil, contentWorld: .defaultClient)
         let configuration = WKSnapshotConfiguration()
         configuration.afterScreenUpdates = true
         let image = try await view.takeSnapshot(configuration: configuration)
@@ -524,6 +534,7 @@ final class NativeSafariRuntime: NSObject, BackendBrowserRuntime, WKScriptMessag
         return nil
     }
     func otherHandover(than id: String) -> String? { tabs.tabs.first { $0.id != id && $0.handoverPrompt != nil }?.displayTitle }
+    func handoverTabs() -> [String] { tabs.tabs.filter { $0.handoverPrompt != nil }.map(\.id) }
     func handOver(_ id: String, prompt: String, windowMs: Int) async -> String {
         guard let tab = tabs.tab(id) else { return "drive-ended" }
         if tab.handoverPrompt == nil { tab.beginHandover(prompt) }
@@ -546,7 +557,14 @@ final class NativeSafariRuntime: NSObject, BackendBrowserRuntime, WKScriptMessag
         if outcome == "stopped" || outcome == "drive-ended" { map.release(id) }
         return outcome
     }
-    func closeTab(_ id: String) { detachedPage(id); tabs.close(id) }
+    func closeTab(_ id: String) {
+        // An agent closing its page does not take along a tab the person opened from it (a sign-in pop-up still goes).
+        if map.agents.holder(of: id) != nil {
+            for child in popupOpeners.filter({ $0.value == id }).map(\.key)
+            where map.agents.holder(of: child) == nil && !transientPopups.contains(child) { popupOpeners[child] = nil }
+        }
+        detachedPage(id); tabs.close(id)
+    }
     func unbind(_ id: String) { map.detach(id) }
     func now() -> Double { ProcessInfo.processInfo.systemUptime * 1000 }
     func pause(ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
@@ -614,6 +632,17 @@ final class NativeSafariRuntime: NSObject, BackendBrowserRuntime, WKScriptMessag
               let jpeg = NSBitmapImageRep(cgImage: scaled).representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else { return "" }
         return "data:image/jpeg;base64," + jpeg.base64EncodedString()
     }
+
+    /// Two frames of the page. 24 Dec: a page in his minimised or hidden window gets no frames, so waiting for one never
+    /// ended ("The page did not answer within 15000 ms"). Such a page is not waited for, also when it becomes hidden
+    /// meanwhile: WebKit lays it out and paints it afresh for the picture itself, and the page stays in its window.
+    static let settledForPicture = """
+        if (!document.hidden) await new Promise(r => {
+          document.addEventListener('visibilitychange', r, {once: true});
+          requestAnimationFrame(() => requestAnimationFrame(r));
+        });
+        return true;
+        """
 
     /// Asad, 18 Oct (decision 11): grey out only password and card fields, never whole forms or page sections.
     /// Same-origin frames are searched like the page; a frame it cannot read stays masked (payment card fields live there).

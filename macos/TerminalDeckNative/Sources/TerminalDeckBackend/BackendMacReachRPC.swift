@@ -11,7 +11,8 @@ import TerminalDeckNativeCore
 
 public enum BackendMacReachSigning {
     /// Derive the requirement from the keeper's existing stable identifier and signing team. Ad-hoc builds fail closed.
-    public static func requirements() throws -> (app: String, helper: String) {
+    /// `keeper`: the running program is the session keeper itself.
+    public static func requirements() throws -> (app: String, helper: String, keeper: Bool) {
         var code: SecCode?, staticCode: SecStaticCode?, info: CFDictionary?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
               SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
@@ -21,9 +22,10 @@ public enum BackendMacReachSigning {
               [team, identifier].allSatisfy({ !$0.isEmpty && $0.range(of: "^[A-Za-z0-9.-]+$", options: .regularExpression) != nil }) else {
             throw NativeRPCError(code: "not-signed", message: "Access before sign-in needs the signed release app.")
         }
-        let app = identifier.hasSuffix(".session-host") ? String(identifier.dropLast(".session-host".count)) : identifier
+        let keeper = identifier.hasSuffix(".session-host")
+        let app = keeper ? String(identifier.dropLast(".session-host".count)) : identifier
         let base = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier = "
-        return (base + "\"\(app)\"", base + "\"\(app).session-host\"")
+        return (base + "\"\(app)\"", base + "\"\(app).session-host\"", keeper)
     }
 }
 
@@ -200,7 +202,9 @@ public actor BackendMacReachStream: BackendPhoneDeviceStream {
         phoneDrawsPointer = phone
         _ = try? await opened?.request("cursor", fields.setting("phone", .bool(phone)), 1)
     }
-    private var fields: NativeRPCValue { .object([.init("id", .string(display))]) }
+    /// The helper counts this watch by its own name, so an open asked again after a timeout is still one viewer.
+    private let viewer = UUID().uuidString
+    private var fields: NativeRPCValue { .object([.init("id", .string(display)), .init("viewer", .string(viewer))]) }
     private func starting() async {
         if startingAt == nil {
             startingAt = clock()
@@ -231,7 +235,8 @@ public actor BackendMacReachStream: BackendPhoneDeviceStream {
             guard let opened else { return await waiting(seconds) }
             let remaining = startingAt.map { 10 - (clock() - $0) } ?? 2
             guard remaining > 0 else { return await waiting(seconds) }
-            let data = try await opened.request("frame", fields, min(2, remaining))
+            // With the time of the picture it has: nothing newer is answered empty (an earlier helper sends it whole again).
+            let data = try await opened.request("frame", fields.setting("since", .number(last)), min(2, remaining))
             guard !ended, !Task.isCancelled else { return .ended }
             guard await currentAgent()?.id == opened.id else {
                 await starting(); self.opened = nil

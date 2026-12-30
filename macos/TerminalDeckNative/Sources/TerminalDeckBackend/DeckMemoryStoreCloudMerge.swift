@@ -773,8 +773,37 @@ extension DeckMemoryStore {
         guard BackendCloudVersionKeeper.isSha(hash) else { return }
         try db.run("INSERT OR IGNORE INTO \(try cloudMemoryKnownHashesTable())(path,hash) VALUES (?,?)", [.text(path), .text(hash)])
     }
+    /// The newest version of this place when that is a removal, else nil. s54 (26 Dec, 64 % of a core): asked at every
+    /// save of a file, and finding the newest walks every version's whole ancestry (one file here has 673 versions). A
+    /// file none of whose versions was ever a removal cannot end in one, and that is one indexed question.
+    func cloudNewestMemoryRemoval(_ path: String) throws -> MemoryCloudHead? {
+        var keys = Set(["file/" + path])
+        if let origin = try db.first("SELECT resource_key FROM cloud_memory_file_origins WHERE path=?", [.text(path)])?.string(0) { keys.insert(origin) }
+        let removals = try cloudRemovalsTable(), known = try cloudMemoryKnownHashesTable()
+        var removed = false
+        for key in keys where !removed {
+            removed = try db.first("SELECT 1 FROM cloud_memory_versions WHERE resource_key=? AND content_hash IN (SELECT hash FROM \(removals)) UNION ALL SELECT 1 FROM cloud_memory_parts WHERE resource_key=? AND content_hash IN (SELECT hash FROM \(removals)) LIMIT 1",
+                                   [.text(key), .text(key)]) != nil
+        }
+        if removed {
+            guard let head = try cloudNewestMemoryHead(path), try cloudIsRemoval(hash: head.hash) else { return nil }
+            return head
+        }
+        // The walk also remembers every version's hash for this place (a restored old copy is known by it): kept.
+        for key in keys {
+            try db.run("""
+                INSERT OR IGNORE INTO \(known)(path,hash) SELECT ?,content_hash FROM (
+                SELECT content_hash FROM cloud_memory_versions WHERE resource_key=?
+                UNION SELECT content_hash FROM (SELECT content_hash FROM cloud_memory_parts WHERE resource_key=?
+                GROUP BY store_id,revision,content_hash HAVING COUNT(DISTINCT part)=MAX(total)))
+                WHERE length(content_hash)=64 AND content_hash NOT GLOB '*[^0-9a-f]*'
+                """, [.text(path), .text(key), .text(key)])
+        }
+        return nil
+    }
     /// Includes unplaced arrivals: a local mark must not freeze the Cloud's newest text at the last local capture.
     func cloudNewestMemoryHead(_ path: String, excluding: String? = nil) throws -> MemoryCloudHead? {
+        cloudHeadWalks += 1
         var keys = Set(["file/" + path])
         if let origin = try db.first("SELECT resource_key FROM cloud_memory_file_origins WHERE path=?", [.text(path)])?.string(0) { keys.insert(origin) }
         var winner: (head: MemoryCloudHead, revision: DeckMemoryCloudMerge.Revision)?

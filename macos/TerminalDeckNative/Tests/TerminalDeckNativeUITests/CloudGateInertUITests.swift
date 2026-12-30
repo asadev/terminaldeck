@@ -11,7 +11,7 @@ import TerminalDeckBackend
 @MainActor
 struct CloudGateInertUITests {
     private static var approvedRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112", isDirectory: true).resolvingSymlinksInPath()
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112", isDirectory: true).resolvingSymlinksInPath()
     }
     @MainActor private final class Calls { var count = 0 }
 

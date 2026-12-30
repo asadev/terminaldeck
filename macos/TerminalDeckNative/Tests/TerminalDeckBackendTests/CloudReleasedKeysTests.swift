@@ -331,8 +331,9 @@ final class CloudReleasedKeysTests: XCTestCase, @unchecked Sendable {
     await owner.use(keys: keys)
     let records = try await owner.capture()
     let shelf = BackendCloudShelfSealed.items(records, projectNames: [:])
-    expectEqual(shelf[.savedPasswords]?.count, 1)
-    expectEqual(shelf[.savedPasswords]?.first?.password?.name, "test.key")
+    // 25 Dec: key files stay in the Cloud and on computers; the phones' list of saved passwords does not name them.
+    expectFalse(records.isEmpty)
+    expectEqual(shelf[.savedPasswords]?.count, 0)
     expectFalse(BackendCloudSecretsGraph.revealable(sourceId: "key-files"))
     // Keep the same protected parts a returning Mac has downloaded.
     for record in records { _ = try await owner.merge(record) }
@@ -438,6 +439,124 @@ final class CloudReleasedKeysTests: XCTestCase, @unchecked Sendable {
     let later = try await owner.capture()
     expectEqual(await owner.walks, 3)
     expectEqual(try names(later), ["service.key", "new.key"])
+  }
+
+  /// d24 perf: a walk after a small change judges only the names of the folders that changed, and finds exactly what a
+  /// walk of everything finds: a new key, a removed key, a folder that becomes a key folder by its name, a checkout.
+  func testAWalkAfterASmallChangeFindsWhatAWholeWalkFinds() async throws {
+    let rig = try ReleasedKeysRig(); defer { rig.remove() }
+    let disk = try rig.disk("A"), home = disk.appendingPathComponent("Home"), project = home.appendingPathComponent("project")
+    for n in 0..<12 {
+      try rig.write(Data("source".utf8), "Home/project/part\(n)/inner/source.swift", at: disk)
+      try rig.write(Data("fixture-\(n)".utf8), "Home/project/part\(n)/inner/service.pem", at: disk)
+    }
+    try rig.write(Data("notes".utf8), "Home/project/team-keys/notes.txt", at: disk)
+    try rig.write(Data("plain".utf8), "Home/project/plain/token.txt", at: disk)
+    let clock = LooseKeysClock()
+    let paths = try BackendArrivalPaths(anchors: [
+      .init(identity: PortablePath(anchor: .home, segments: []), localPath: home.path),
+      .init(identity: PortablePath(anchor: .project, projectId: "fixture-project", rootId: "primary", segments: []), localPath: project.path)])
+    let keys = CloudSecretsStoreKeys(epoch: 1, sharedKey: SymmetricKey(data: Data(repeating: 7, count: 32)), local: SymmetricKey(data: Data(repeating: 9, count: 32)))
+    func made(_ state: String) async -> BackendCloudLooseKeyFiles {
+      let owner = BackendCloudLooseKeyFiles(stateRoot: disk.appendingPathComponent(state), paths: { paths }, roots: { [project.path] }, requireWriter: {}, now: { clock.value })
+      await owner.use(keys: keys)
+      return owner
+    }
+    func ids(_ owner: BackendCloudLooseKeyFiles) async throws -> Set<String> {
+      Set(try await owner.capture().filter { $0.payload.raw["parent"].string == nil }.map(\.recordId))
+    }
+    // Only a folder that stood still for 2 s is remembered.
+    try await Task.sleep(nanoseconds: 2_200_000_000)
+    let owner = await made("Data/one")
+    let first = try await ids(owner)
+    expectEqual(first.count, 13)
+    let whole = await owner.foldersJudged
+    expectTrue(whole >= 27)
+
+    let files = FileManager.default
+    let changes: [() throws -> Void] = [
+      { try rig.write(Data("new".utf8), "Home/project/part3/inner/ordinary.swift", at: disk) },
+      { try rig.write(Data("new".utf8), "Home/project/part4/inner/new.key", at: disk) },
+      { try files.removeItem(at: project.appendingPathComponent("part5/inner/service.pem")) },
+      { try files.moveItem(at: project.appendingPathComponent("plain"), to: project.appendingPathComponent("credentials")) },
+      { try rig.write(Data("gitdir".utf8), "Home/project/team-keys/.git", at: disk) },
+    ]
+    for (n, change) in changes.enumerated() {
+      try change()
+      clock.advance(BackendCloudLooseKeyFiles.walkGap)
+      let short = try await ids(owner), judged = await owner.foldersJudged
+      let fresh = await made("Data/fresh\(n)")
+      let all = try await ids(fresh)
+      expectEqual(short, all)
+      expectTrue(judged < 8)
+    }
+    // The safety net: once an hour every name is judged again.
+    clock.advance(BackendCloudLooseKeyFiles.walkLongest)
+    _ = try await owner.capture()
+    let net = await owner.foldersJudged
+    expectTrue(net >= whole)
+  }
+
+  /// d24 (24 Dec): the places left out come in another order by themselves (a dictionary's), and every time the whole walk
+  /// began again. The same places in another order are no change; a place or a project that came or went is judged again
+  /// alone; and the answer is always what a fresh walk of everything finds.
+  func testAnotherOrderOrOneChangedPlaceDoesNotWalkEverythingAgain() async throws {
+    let rig = try ReleasedKeysRig(); defer { rig.remove() }
+    let disk = try rig.disk("A"), home = disk.appendingPathComponent("Home")
+    let one = home.appendingPathComponent("one"), two = home.appendingPathComponent("two")
+    for n in 0..<12 {
+      try rig.write(Data("source".utf8), "Home/one/part\(n)/inner/source.swift", at: disk)
+      try rig.write(Data("fixture-\(n)".utf8), "Home/one/part\(n)/inner/service.pem", at: disk)
+    }
+    try rig.write(Data("fixture-two".utf8), "Home/two/deep/two.pem", at: disk)
+    try rig.write(Data("fixture-inner".utf8), "Home/one/build/inner.pem", at: disk)
+    let clock = LooseKeysClock(), given = LooseKeysInputs()
+    given.value = (roots: [one.path], left: (0..<4).map { one.appendingPathComponent("part\($0)/inner/service.pem").path })
+    let keys = CloudSecretsStoreKeys(epoch: 1, sharedKey: SymmetricKey(data: Data(repeating: 7, count: 32)), local: SymmetricKey(data: Data(repeating: 9, count: 32)))
+    func made(_ state: String) async -> BackendCloudLooseKeyFiles {
+      let owner = BackendCloudLooseKeyFiles(stateRoot: disk.appendingPathComponent(state), paths: {
+        var anchors = [try BackendArrivalPaths.Anchor(identity: PortablePath(anchor: .home, segments: []), localPath: home.path)]
+        for root in given.value.roots {
+          let id = "fixture-" + URL(fileURLWithPath: root).lastPathComponent
+          anchors.append(try .init(identity: PortablePath(anchor: .project, projectId: id, rootId: "primary", segments: []), localPath: root))
+        }
+        return try BackendArrivalPaths(anchors: anchors)
+      }, roots: { given.value.roots }, ownedFiles: { given.value.left }, requireWriter: {}, now: { clock.value })
+      await owner.use(keys: keys)
+      return owner
+    }
+    func ids(_ owner: BackendCloudLooseKeyFiles) async throws -> Set<String> {
+      Set(try await owner.capture().filter { $0.payload.raw["parent"].string == nil }.map(\.recordId))
+    }
+    // Only a folder that stood still for 2 s is remembered.
+    try await Task.sleep(nanoseconds: 2_200_000_000)
+    let owner = await made("Data/one")
+    let first = try await ids(owner)
+    expectEqual(first.count, 8)
+    let whole = await owner.foldersJudged
+    expectTrue(whole >= 25)
+
+    given.value.left.reverse()
+    let turned = try await ids(owner)
+    expectEqual(turned, first)
+    expectEqual(await owner.walks, 1)   // another order: the last answer, no walk
+
+    let left = given.value.left, build = one.appendingPathComponent("build").path
+    let changes: [(roots: [String], left: [String])] = [
+      ([one.path], Array(left.dropLast())),                                            // a place no longer left out
+      ([one.path], Array(left.dropLast()) + [one.appendingPathComponent("part9").path]),      // a whole folder left out
+      ([one.path, two.path], left),                                                    // a project came
+      ([two.path, build, one.path], left),                                             // a skipped folder became a project
+      ([one.path], left),                                                              // both went again
+    ]
+    for (n, change) in changes.enumerated() {
+      given.value = change
+      let short = try await ids(owner), judged = await owner.foldersJudged
+      let fresh = await made("Data/fresh\(n)")
+      let all = try await ids(fresh)
+      expectEqual(short, all)
+      expectTrue(judged < 12)
+    }
   }
 
   /// r12-keys-names (15 Dec 2026): a name that cannot travel (a ':' or '\' in it) refused its whole folder and, through it,
@@ -976,6 +1095,15 @@ private final class ReleasedHostStandIn: @unchecked Sendable {
   }
 }
 
+/// The folders and left-out places the test gives the key-file owner.
+private final class LooseKeysInputs: @unchecked Sendable {
+  private let lock = NSLock()
+  private var held: (roots: [String], left: [String]) = ([], [])
+  var value: (roots: [String], left: [String]) {
+    get { lock.withLock { held } }
+    set { lock.withLock { held = newValue } }
+  }
+}
 /// The key-file owner's clock in milliseconds, moved by the test.
 private final class LooseKeysClock: @unchecked Sendable {
   private let lock = NSLock()

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import TerminalDeckBackend
 import TerminalDeckNativeCore
@@ -79,7 +80,7 @@ struct ConnectFixTests {
         let replies = await fixture.capture.frames.filter { ["settings.applied", "chats.choices"].contains($0["t"].string ?? "") }
         #expect(replies.map { $0["t"].string } == ["settings.applied", "chats.choices"])
         #expect(replies.last?["rid"].string == "c1", "the model list answers its own request id")
-        #expect(BackendRemoteHost.sideLane == ["chats.choices"])
+        #expect(BackendRemoteHost.sideLane == ["chats.choices", BackendPhoneCloudContinue.request])
         await fixture.finish()
     }
 
@@ -134,6 +135,67 @@ struct ConnectFixTests {
         #expect(BackendRemoteRelayClient.withCloseCode(reset, code: 1001, reason: Data("going away".utf8)) == reset + " (close code 1001: going away)")
         let closed = BackendRemoteRelayClient.closeReason(code: 1000, reason: nil)
         #expect(BackendRemoteRelayClient.withCloseCode(closed, code: 1000, reason: nil) == closed, "said once")
+    }
+
+    /// A relay on this machine: every host that connects is told of one opened channel; what the host sends is kept.
+    private final class OneChannelRelay: @unchecked Sendable {
+        let channel = Data(repeating: 9, count: 16)
+        private let queue = DispatchQueue(label: "one-channel-relay"), lock = NSLock()
+        private var got: [Data] = []
+        private var listener: NWListener?
+        var frames: [Data] { lock.withLock { got } }
+        func start() async throws -> Int {
+            let ws = NWProtocolWebSocket.Options()
+            ws.autoReplyPing = true
+            let parameters = NWParameters.tcp
+            parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+            parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+            let listener = try NWListener(using: parameters), ready = BackendServersSSHOnce<Int>()
+            self.listener = listener
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self else { return }
+                connection.start(queue: self.queue)
+                self.read(connection)
+                let context = NWConnection.ContentContext(identifier: "data", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+                connection.send(content: Data([1]) + self.channel, contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
+            }
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready: if let port = listener.port { ready.finish(.success(Int(port.rawValue))) }
+                case .failed(let error): ready.finish(.failure(error))
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+            return try await ready.value()
+        }
+        func stop() { listener?.cancel() }
+        private func read(_ connection: NWConnection) {
+            connection.receiveMessage { [weak self] data, _, _, error in
+                guard let self, error == nil else { return }
+                if let data { self.lock.withLock { self.got.append(data) } }
+                self.read(connection)
+            }
+        }
+    }
+
+    @Test("a channel that never starts its handshake is closed, which frees its seat at the relay")
+    func aSilentChannelIsClosed() async throws {
+        #expect(BackendRemoteRelayClient.handshakeSeconds == 10)
+        let relay = OneChannelRelay(), port = try await relay.start()
+        defer { relay.stop() }
+        let identity = BackendRemoteHostIdentity(hostSecret: Data(repeating: 7, count: 32), keys: .generate())
+        let client = try BackendRemoteRelayClient(url: "ws://127.0.0.1:\(port)", identity: identity, beaconOffer: "{}")
+        await client.setHandshakeWait(1)
+        await client.start()
+        var open = 0
+        for _ in 0..<60 where open == 0 { try await Task.sleep(for: .milliseconds(10)); open = await client.state().channels }
+        #expect(open == 1, "it is given time to start")
+        let close = Data([3]) + relay.channel
+        for _ in 0..<60 where !relay.frames.contains(close) { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(relay.frames.contains(close), "the relay is told to close it")
+        #expect(await client.state().channels == 0)
+        await client.stop()
     }
 
     @Test("a start without the account token waits about 2 s before its first dial")

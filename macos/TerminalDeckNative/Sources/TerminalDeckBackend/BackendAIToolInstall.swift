@@ -11,8 +11,8 @@ import TerminalDeckNativeCore
 //    puts `claude` in ~/.local/bin and does not touch PATH (the app adds ~/.local/bin to its own lookup).
 //  - Codex: OpenAI's standalone installer, `curl -fsSL https://chatgpt.com/codex/install.sh | sh` (no Node.js,
 //    ~/.local/bin); then Homebrew (`brew install --cask codex`) or npm (`npm install -g @openai/codex`) only if present.
-//  - Gemini CLI: Homebrew (`brew install gemini-cli`), else npm (`npm install -g @google/gemini-cli`). Google ships no
-//    standalone installer, so with neither the person is told plainly what to get (Node.js) and where.
+//  - Gemini CLI: npm in the person’s own ~/.local folder. If npm is missing, reuse the verified official
+//    Node runtime download used by program arrival; no disabled Homebrew formula or password prompt.
 // Never with admin rights: no sudo, no askpass, no terminal to type a password into (stdin is empty), so anything
 // that wants the Mac password fails and says so instead of asking silently.
 
@@ -67,11 +67,8 @@ public enum BackendAIToolInstallPlan {
             if let npm { attempts.append(Self.npm(npm, "@openai/codex")) }
             return .attempts(attempts)
         case "gemini":
-            var attempts: [Attempt] = []
-            if let brew { attempts.append(Self.brew(brew, ["install", "gemini-cli"])) }
-            if let npm { attempts.append(Self.npm(npm, "@google/gemini-cli")) }
-            guard attempts.isEmpty else { return .attempts(attempts) }
-            return .needs(message: "Gemini CLI runs on Node.js, and this Mac has neither Node.js nor Homebrew yet. Get Node.js from nodejs.org (the macOS installer; it asks for your Mac password itself), then press Install again.", helpURL: nodeDownload)
+            if let npm { return .attempts([Self.npm(npm, "@google/gemini-cli")]) }
+            return .needs(message: "Gemini CLI needs Node.js. Terminal Deck downloads its official runtime before installing Gemini.", helpURL: nodeDownload)
         default:
             return .needs(message: "Terminal Deck installs Claude Code, Codex and Gemini CLI. This one is set up by hand.", helpURL: "")
         }
@@ -83,6 +80,8 @@ public enum BackendAIToolInstallPlan {
         let real = runnable.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path } ?? ""
         let byBrew = real.contains("/Cellar/") || real.contains("/Caskroom/") || real.hasPrefix("/opt/homebrew/")
         let packages = ["claude": "@anthropic-ai/claude-code", "codex": "@openai/codex", "gemini": "@google/gemini-cli"]
+        // Homebrew disabled Gemini's formula on 18 December. Even an old Homebrew copy moves to npm.
+        if tool == "gemini" { return plan(tool, brew: nil, npm: npm) }
         if byBrew, let brew {
             let formula: [String] = tool == "gemini" ? ["upgrade", "gemini-cli"] : ["upgrade", "--cask", tool == "claude" ? "claude-code" : "codex"]
             return .attempts([Self.brew(brew, formula)])
@@ -256,16 +255,18 @@ public actor BackendAIToolInstaller {
         public let home: String
         public let environment: [String: String]
         public let now: @Sendable () -> Double
+        public let prepareNode: @Sendable (URL) async throws -> String
         public init(runner: any BackendAIToolInstallRunning = BackendAIToolInstallProcessRunner(),
                     loginPath: @escaping @Sendable () async throws -> String,
                     lookup: @escaping @Sendable (String, String) -> String? = { BackendNativeProviders.lookup($0, path: $1) },
                     installed: @escaping @Sendable (String, Bool) async -> (runnable: String?, version: String?),
                     resetCaches: @escaping @Sendable () async -> Void, publish: @escaping @Sendable (NativeRPCValue) async -> Void,
                     scratch: URL, home: String, environment: [String: String],
-                    now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 * 1000 }) {
+                    now: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 * 1000 },
+                    prepareNode: @escaping @Sendable (URL) async throws -> String = BackendAIToolInstaller.prepareGeminiNode) {
             self.runner = runner; self.loginPath = loginPath; self.lookup = lookup; self.installed = installed
             self.resetCaches = resetCaches; self.publish = publish; self.scratch = scratch; self.home = home
-            self.environment = environment; self.now = now
+            self.environment = environment; self.now = now; self.prepareNode = prepareNode
         }
     }
 
@@ -363,10 +364,30 @@ public actor BackendAIToolInstaller {
         if before.runnable != nil, !upgrade {
             return await finish(tool, state: "installed", message: "\(label) is already installed\(before.version.map { " (\($0))" } ?? "").", version: before.version)
         }
-        let path: String
+        var path: String
         do { path = try await dependencies.loginPath() } catch { path = dependencies.environment["PATH"] ?? "/usr/bin:/bin" }
         let lookup = dependencies.lookup
-        let brew = BackendAIToolInstallPlan.findBrew(path: path, lookup: lookup), npm = lookup("npm", path)
+        let brew = BackendAIToolInstallPlan.findBrew(path: path, lookup: lookup)
+        var npm = lookup("npm", path)
+        var privateNode = tool == "gemini" ? lookup("node", path) : nil
+        if tool == "gemini", npm == nil {
+            await update(tool) { $0.step = "Setting up Node.js for Gemini CLI" }
+            do {
+                let root = URL(fileURLWithPath: dependencies.home).appendingPathComponent(".local/share/terminaldeck/gemini-node")
+                let prepared = try await dependencies.prepareNode(root)
+                npm = prepared
+                let bin = URL(fileURLWithPath: prepared).deletingLastPathComponent()
+                privateNode = bin.appendingPathComponent("node").path
+            } catch {
+                // Keep the safe stage and error code in diagnostics, not the person's install message.
+                NSLog("[native ai install] Node.js setup failed: %@", Self.nodeSetupReason(error))
+                return await finish(tool, state: "failed", message: "Gemini CLI was not installed: Node.js could not be set up. Press Install again.")
+            }
+        }
+        if tool == "gemini", let npm {
+            // npm's launcher uses /usr/bin/env node; keep the matching runtime ahead of other copies.
+            path = URL(fileURLWithPath: npm).deletingLastPathComponent().path + ":" + path
+        }
         let plan = upgrade && before.runnable != nil ? BackendAIToolInstallPlan.upgradePlan(tool, installedAt: before.runnable, brew: brew, npm: npm)
                                                      : BackendAIToolInstallPlan.plan(tool, brew: brew, npm: npm)
         guard case .attempts(let attempts) = plan else {
@@ -377,7 +398,13 @@ public actor BackendAIToolInstaller {
         for attempt in attempts {
             guard !Task.isCancelled else { break }
             await update(tool) { $0.route = attempt.label; $0.line = "" }
-            let env = BackendAIToolInstallPlan.environment(inherited: dependencies.environment, path: path, home: dependencies.home, extra: attempt.environment)
+            var env = BackendAIToolInstallPlan.environment(inherited: dependencies.environment, path: path, home: dependencies.home, extra: attempt.environment)
+            if tool == "gemini", attempt.kind == .npm {
+                env["npm_config_prefix"] = URL(fileURLWithPath: dependencies.home).appendingPathComponent(".local").path
+                env["npm_config_cache"] = dependencies.scratch.appendingPathComponent("npm-cache").path
+                env["npm_config_userconfig"] = "/dev/null"
+                env["npm_config_globalconfig"] = dependencies.scratch.appendingPathComponent("npmrc-global").path
+            }
             let result: (ok: Bool, output: String)
             switch attempt.kind {
             case .script:
@@ -389,6 +416,10 @@ public actor BackendAIToolInstaller {
                 }
             }
             if result.ok {
+                if tool == "gemini", let privateNode {
+                    do { try Self.writeGeminiLauncher(home: dependencies.home, node: privateNode) }
+                    catch { reasons.append("Gemini CLI's launch file could not be written"); continue }
+                }
                 await update(tool) { $0.step = "Checking \(label) starts" }
                 await dependencies.resetCaches()
                 let after = await dependencies.installed(tool, true)
@@ -408,6 +439,71 @@ public actor BackendAIToolInstaller {
         let why = reasons.last ?? "the installer stopped"
         let page = BackendAIToolInstallPlan.pages[tool]
         return await finish(tool, state: "failed", message: "\(label) was not installed: \(why). Press Install to try again\(page == nil ? "." : ", or open its page for other ways.")", helpURL: page)
+    }
+
+    private struct NodeSetupFailure: Error { let step: String; let reason: String }
+    private nonisolated static func nodeSetupReason(_ error: Error) -> String {
+        if let failed = error as? NodeSetupFailure { return failed.step + ": " + failed.reason }
+        if let failure = error as? ArrivalFailure { return String(describing: failure) }
+        let code = error as NSError
+        return "error " + String(code.code)
+    }
+
+    /// The same verified archive, digest checks and runtime extraction used for arriving Node installs.
+    public nonisolated static func prepareGeminiNode(_ requestedRoot: URL) async throws -> String {
+        // Seatbelt compares physical paths: macOS's temporary /var folder is /private/var.
+        let root = URL(fileURLWithPath: ArrivalNativeSystemPath.path(requestedRoot.standardizedFileURL.path), isDirectory: true)
+        let bin = root.appendingPathComponent("runtime/bin")
+        if FileManager.default.isExecutableFile(atPath: bin.appendingPathComponent("node").path),
+           FileManager.default.isExecutableFile(atPath: bin.appendingPathComponent("npm").path) {
+            return bin.appendingPathComponent("npm").path
+        }
+        #if arch(arm64)
+        let platform = "macos-arm64"
+        #else
+        let platform = "macos-x86_64"
+        #endif
+        var step = "finding the official download"
+        do {
+            let manifest = BackendArrivalPrograms.Manifest(toolId: "node", source: .vendor, package: "node", executableNames: ["node"])
+            let official = try await resolveArrivalOfficial(manifest, platform: platform)
+            let stage = root.deletingLastPathComponent().appendingPathComponent("node-download-" + UUID().uuidString)
+            try arrivalMakeDirectory(stage)
+            defer { try? FileManager.default.removeItem(at: stage) }
+            let archive = stage.appendingPathComponent("node.tar.gz"), tree = stage.appendingPathComponent("tree")
+            step = "downloading Node.js"
+            try await downloadArrivalOfficial(official.url, to: archive)
+            let request = BackendArrivalPrograms.Request(operationId: UUID(), manifest: manifest, package: official.package,
+              platform: platform, destination: .appOwned(tree))
+            step = "unpacking and checking Node.js"
+            try await arrivalPrepareRuntime(request, official: official, package: archive, tree: tree, io: .official)
+            step = "putting Node.js in place"
+            try FileManager.default.createDirectory(at: root.deletingLastPathComponent(), withIntermediateDirectories: true)
+            // A failed earlier download has no executable; keep its files for inspection rather than overwrite them.
+            if FileManager.default.fileExists(atPath: root.path) {
+                try FileManager.default.moveItem(at: root, to: root.deletingLastPathComponent().appendingPathComponent("gemini-node-incomplete-" + UUID().uuidString))
+            }
+            try FileManager.default.moveItem(at: tree, to: root)
+            return bin.appendingPathComponent("npm").path
+        } catch { throw NodeSetupFailure(step: step, reason: nodeSetupReason(error)) }
+    }
+
+    private nonisolated static func writeGeminiLauncher(home: String, node: String) throws {
+        let prefix = URL(fileURLWithPath: home).appendingPathComponent(".local")
+        let package = prefix.appendingPathComponent("lib/node_modules/@google/gemini-cli")
+        let metadata = try NativeRPCValue.parseJSON(Data(contentsOf: package.appendingPathComponent("package.json")))
+        guard metadata["name"].string == "@google/gemini-cli", let bin = metadata["bin"]["gemini"].string,
+          arrivalRelative(bin) else { throw ArrivalFailure.integrity }
+        let target = package.appendingPathComponent(bin)
+        _ = try arrivalDigest(target)
+        let launcher = prefix.appendingPathComponent("bin/gemini")
+        let runtimeBin = URL(fileURLWithPath: node).deletingLastPathComponent().path
+        let text = "#!/bin/sh\nexport PATH=" + arrivalShellLiteral(runtimeBin) + ":\"$PATH\"\nexec " + arrivalShellLiteral(node) + " " + arrivalShellLiteral(target.path) + " \"$@\"\n"
+        let stage = launcher.deletingLastPathComponent().appendingPathComponent(".gemini-" + UUID().uuidString)
+        try Data(text.utf8).write(to: stage, options: .withoutOverwriting)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stage.path)
+        defer { try? FileManager.default.removeItem(at: stage) }
+        guard rename(stage.path, launcher.path) == 0 else { throw ArrivalFailure.destination }
     }
 
     private func runScript(_ tool: String, _ attempt: BackendAIToolInstallPlan.Attempt, environment: [String: String]) async -> (ok: Bool, output: String) {
@@ -2127,7 +2223,16 @@ extension BackendAIToolInstaller {
     let text = try await arrivalNodeRun([executable.path, program.path, "--version"], tree: tree,
       io: io, network: false, executable: executable.path, readOnly: true)
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    return arrivalExactVersion(text) ? text : nil
+    return geminiVersion(fromProbe: text)
+  }
+
+  nonisolated static func geminiVersion(fromProbe text: String) -> String? {
+    // Gemini may print startup notices before --version. Accept one complete version line,
+    // never a number embedded in a warning or an unverified package.json value.
+    let versions = Set(text.components(separatedBy: .newlines).map {
+      $0.trimmingCharacters(in: .whitespacesAndNewlines)
+    }.filter(arrivalExactVersion))
+    return versions.count == 1 ? versions.first : nil
   }
 
   private nonisolated static func arrivalSandboxQuote(_ value: String) -> String {
@@ -2201,7 +2306,10 @@ extension BackendAIToolInstaller {
         case S_IFLNK:
           let link = try FileManager.default.destinationOfSymbolicLink(atPath: file.path)
           guard !link.hasPrefix("/"), !link.contains("\0"), !link.contains(where: \.isNewline),
-            file.resolvingSymlinksInPath().path.hasPrefix(root.path + "/"),
+            // Foundation can spell the same temporary folder /var or /private/var.
+            // Compare physical system paths; links must still stay inside this runtime.
+            ArrivalNativeSystemPath.path(file.resolvingSymlinksInPath().path)
+              .hasPrefix(ArrivalNativeSystemPath.path(root.path) + "/"),
             FileManager.default.fileExists(atPath: file.resolvingSymlinksInPath().path) else { throw ArrivalFailure.destination }
           identity = "l/" + link
         default: throw ArrivalFailure.destination

@@ -23,6 +23,8 @@ final class NativeCompositionRoot {
     private var hootMigration: RNMHootDataMigration.Launch?
     private let hootTranscriptOwnerID = "native-composition:hoot-transcripts"
     private var starting = false
+    /// C88 (23 Dec): quits waiting for a start that is still assembling (`startupDrained`), resumed when it ends.
+    private var startupWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var startupFailure: NativeRPCError?
     /// Why the first start of this run failed (shown again if a retry fails only because of leftovers).
     private var firstStartFailure: Error?
@@ -85,7 +87,7 @@ final class NativeCompositionRoot {
             }
             return
         }
-        starting = true; defer { starting = false }
+        starting = true; defer { starting = false; resumeStartupWaiters() }
         try await runtime.state.start(
             stateFile: configuration.engineDataDirectory.appendingPathComponent("state.json"),
             ownership: .exclusive, failurePolicy: .sourceCompatible)
@@ -157,7 +159,7 @@ final class NativeCompositionRoot {
                         // Design B4 (a lost Mac): signed out by another of his devices. Only this Mac's Cloud keys go;
                         // every file, note, chat, code and saved password stays, and Profile says who and when.
                         await account.setSignedOutElsewhereHook { value in
-                            await NativeCloudSecrets.forgetKeysAfterRemoteSignOut()
+                            await NativeCloudSecrets.forgetKeysAfterRemoteSignOut(sub: value.sub, deviceId: value.deviceId)
                             NativeCloudLaunch.recordSignedOutElsewhere(value.line, dataRoot: dataRoot)
                             await MainActor.run { NativeCloudAccount.shared.signedOutElsewhere(value.line) }
                         }
@@ -198,10 +200,28 @@ final class NativeCompositionRoot {
             // The app's pages and windows reach every area through this one graph.
             try await runtime.connect(graph)
             // Launch never waits on a Cloud request (finding 4): the saved account resumes after the app's pages connect.
-            if let account = resumeCloud { resumeCloud = nil; Task { try? await account.resume() } }
+            // 27 Dec: the tools door waits for the Cloud tools too; they are known once the saved sign-in was read.
+            let toolSet = graph.toolSet
+            if let account = resumeCloud {
+                resumeCloud = nil
+                Task {
+                    await toolSet.settleCloud { @MainActor in
+                        var answered = true
+                        do { try await account.resume() } catch {
+                            // The sign-in ended (Cloud was taken down), a free account, or Cloud opened meanwhile:
+                            // the set is known. Anything else (offline, a busy service, a locked key store) is no answer.
+                            let state = await account.state()
+                            answered = self.cloudComposition == nil || !state.subscription.allowsCloudServices || state.visible(at: 0)
+                        }
+                        let registered = await self.cloudComposition?.registerTools() ?? true
+                        return answered && registered
+                    }
+                }
+            } else { toolSet.finished(.cloud) }
             await runtime.appearanceReady()
             try Task.checkCancellation()
             await graph.seal()
+            toolSet.finished(.app)
             Self.checkUsedChannels(await graph.manifest(), report: runtime.report)
             // Debugging aid for coverage checks on scratch data: the sealed route manifest.
             if ProcessInfo.processInfo.environment[NativeLaunchSwitches.dumpRoutes] == "1" {
@@ -347,6 +367,29 @@ final class NativeCompositionRoot {
         cloudComposition = nil
         await composition.retire()
         if let cloudActivation { NativeCloudAccount.shared.arm(cloudActivation, dormant: backend.map { NativeCloudLaunch.isDormant(dataRoot: $0.dataRoot) } ?? false) }
+    }
+
+    /// C88 (23 Dec): a quit in the first seconds after opening found the graph still assembling; `stop()` refused it
+    /// and the app stayed open on "Terminal Deck could not stop yet". The quit waits here first, at most `limit`, for
+    /// that start to end (well or not). True when no start is running any more.
+    func startupDrained(within limit: Duration) async -> Bool {
+        guard starting else { return true }
+        let id = UUID()
+        let timer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: limit)
+            self?.startupWaiters.removeValue(forKey: id)?.resume()
+        }
+        await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
+            if starting { startupWaiters[id] = waiter } else { waiter.resume() }
+        }
+        timer.cancel()
+        return !starting
+    }
+
+    private func resumeStartupWaiters() {
+        let waiters = startupWaiters.values
+        startupWaiters = [:]
+        for waiter in waiters { waiter.resume() }
     }
 
     /// Node drains first in AppModel. Domain observers/children stop next; the

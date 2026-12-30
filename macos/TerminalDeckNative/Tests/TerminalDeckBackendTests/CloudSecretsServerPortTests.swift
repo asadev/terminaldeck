@@ -4,7 +4,7 @@ import XCTest
 
 /// Blocker 3, the source Asad named first: server passwords and saved SSH keys, read and added through the
 /// Servers owner's own live objects (`BackendServersFeature.cloudSecrets(sourceId:)`). Fixture bytes only;
-/// folders only under ~/Deck Dev/notes/cloud-test-20261112/v/.
+/// folders only under ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/v/.
 private actor CloudServerPortCounter {
     var count = 0
     func add() { count += 1 }
@@ -23,7 +23,7 @@ final class CloudSecretsServerPortTests: XCTestCase {
         let port: BackendCloudSecretsServerPort
     }
     private func folder() throws -> URL {
-        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/v")
+        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/v")
         let made = approved.appendingPathComponent("server-port-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
         return made

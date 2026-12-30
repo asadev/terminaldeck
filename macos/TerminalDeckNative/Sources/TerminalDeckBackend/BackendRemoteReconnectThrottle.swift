@@ -2,7 +2,7 @@ import Foundation
 
 /// A device that reconnects too often is slowed down BEFORE its credential's scrypt check runs (26 Oct 2026: a
 /// phone that reconnected every second kept this Mac's app at 44% CPU). More than `limit` hellos from one key in
-/// `window` seconds pause it for a while that doubles with each further try, up to `longestPause`. Only the cost of
+/// `window` seconds pause it for a while that doubles with each further pause, up to `longestPause`. Only the cost of
 /// trying is limited: the password check itself, its result and the failed-attempt lockout are unchanged.
 public struct BackendRemoteReconnectThrottle: Sendable {
     public var limit = 10
@@ -14,20 +14,25 @@ public struct BackendRemoteReconnectThrottle: Sendable {
 
     public init() {}
 
-    /// The key a hello is counted under: the device a credential names (its id before the dot, read without any
-    /// check), else the address a pairing code came from.
-    public static func key(token: String, address: String) -> String {
+    /// Hellos one connection may send in all: a refused resume and its full hello are two.
+    public static let mostPerConnection = 5
+
+    /// The key a hello is counted under. Over the relay: the key the sealed handshake proved (`peerKey`), which each
+    /// device keeps; the device id in the hello is only a claim there, so made-up ids no longer escape the count and
+    /// another device's id no longer slows that device. Without a sealed handshake: the device a credential names (its
+    /// id before the dot, read without any check), else the address a pairing code came from.
+    public static func key(token: String, address: String, peerKey: Data? = nil) -> String {
+        if let peerKey, !peerKey.isEmpty { return "key:" + peerKey.base64EncodedString() }
         if let dot = token.firstIndex(of: "."), dot != token.startIndex { return "device:" + token[..<dot].prefix(64) }
         return "address:" + address.prefix(128)
     }
 
-    /// Nil: go ahead. Otherwise the seconds this key must wait; a try during a pause makes the pause longer.
+    /// Nil: go ahead. Otherwise the seconds this key must wait. A try during a pause is refused at no cost and leaves the
+    /// pause's end where it is: the phones try again at most 20 seconds apart whatever they are told, so a pause that
+    /// each try renewed never ended for them.
     public mutating func admit(_ key: String, now: Double) -> Double? {
         var entry = seen[key] ?? Entry()
         if now < entry.pausedUntil {
-            entry.strikes += 1
-            entry.pausedUntil = now + pause(entry.strikes)
-            seen[key] = entry
             return entry.pausedUntil - now
         }
         entry.times = entry.times.filter { now - $0 < window }

@@ -169,6 +169,12 @@ public actor BackendDeckCoreEventsDetector {
         do {
             let meta = try await surface.notificationSessions().first { $0["id"].string == sessionId }
             base = base.setting("sessionName",.string(meta?["title"].string ?? sessionId))
+            if BackendCommandKey.isCommand(meta?["tabKey"].string) {
+                // Only the end of a command is news; output that pauses is not a finished turn.
+                guard type == "exited" else { return nil }
+                let code = exitCode ?? meta?["exitCode"].number ?? 0
+                return (base.setting("exitCode",.number(code)).setting("crashed",.bool(code != 0)).setting("suggestedTool",.string("commands_run")).setting("note",.string("The command ended\(code < 0 ? " because the session host was lost" : " with exit code " + String(Int(code))). commands_run with this sessionId as id shows what it printed, for one hour.")),nil)
+            }
             if type == "exited" {
                 let code = exitCode ?? meta?["exitCode"].number ?? 0
                 return (base.setting("exitCode",.number(code)).setting("crashed",.bool(code != 0)).setting("suggestedTool",.string("sessions_result")).setting("note",.string(code == 0 ? "The session ended on its own. sessions_result reports what it did." : "The session stopped with exit code \(String(format:"%.0f",code)). sessions_result reports what it did before it stopped.")),nil)

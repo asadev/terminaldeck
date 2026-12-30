@@ -111,6 +111,9 @@ final class DevicesRecorderStillTests: XCTestCase {
         XCTAssertEqual(status, 0)
         let (duration, _) = try await times(out)
         XCTAssertEqual(duration, 0.8, accuracy: 0.05, "the longest part is the video")
+        let (other, _) = try await times(dir.appendingPathComponent("recording-part-0.mp4"))
+        XCTAssertEqual(other, 0.3, accuracy: 0.05, "the other part is kept beside it")
+        XCTAssertTrue(process.missing?.contains("could not be joined") == true)
     }
 
     /// Android: a segment that ends on a still screen is held to the next segment's start, so the next segment's

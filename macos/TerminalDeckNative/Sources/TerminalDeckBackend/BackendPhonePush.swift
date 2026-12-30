@@ -65,6 +65,10 @@ public actor BackendPhonePush {
     public struct Host: Sendable {
         /// Whether this device may hear about this alert: still approved, and the chat (or Hoot) visible to it.
         public var mayHear: @Sendable (_ deviceID: String, _ notice: Notice) async -> Bool
+        /// Whether this device is let in at all right now: a test alert asks this too.
+        public var approved: @Sendable (_ deviceID: String) async -> Bool = { _ in true }
+        /// Whether this device was removed for good (not merely away): its registration is forgotten.
+        public var removed: @Sendable (_ deviceID: String) async -> Bool = { _ in false }
         /// The relay identity (`hostID` for routing a tap, `secret` for the relay's header), or nil with no relay.
         public var relay: @Sendable () async -> (hostID: String, secret: Data, base: URL)?
         /// One HTTPS request to the relay: a seam so the tests never reach it.
@@ -106,11 +110,18 @@ public actor BackendPhonePush {
         }
     }
 
-    public func disconnected(_ connection: UUID) { onScreen[connection] = nil }
+    /// A removed phone's connection ends with its removal, so its registration goes here at once.
+    public func disconnected(_ connection: UUID) async { onScreen[connection] = nil; await forgetRemoved() }
+
+    /// The key and push tokens of a phone that was removed on this Mac do not stay behind.
+    func forgetRemoved() async {
+        for id in Array(registrations.keys) where await host.removed(id) { forget(deviceID: id) }
+    }
 
     /// Rows for the Devices page and `remote.status` (no keys, no tokens).
-    public func rows() -> [NativeRPCValue] {
-        registrations.values.sorted { $0.deviceID < $1.deviceID }.map { row in
+    public func rows() async -> [NativeRPCValue] {
+        await forgetRemoved()
+        return registrations.values.sorted { $0.deviceID < $1.deviceID }.map { row in
             .object([.init("deviceId", .string(row.deviceID)), .init("name", .string(row.name)), .init("platform", .string(row.platform)),
                      .init("delivery", .string(Self.delivery(row, apns: relayKnows?.apns ?? false, fcm: relayKnows?.fcm ?? false))),
                      .init("needsYou", .bool(row.wants.needsYou)), .init("finished", .bool(row.wants.finished)),
@@ -173,6 +184,7 @@ public actor BackendPhonePush {
     /// Tell every phone that wants it. Returns how many phones it was sent to (the tests and `remote.manage test-alert`).
     @discardableResult
     public func notify(_ notice: Notice, only deviceID: String? = nil) async -> Int {
+        await forgetRemoved()
         guard let relay = await host.relay() else { return 0 }
         var messages: [NativeRPCValue] = [], who: [String] = []
         for row in registrations.values.sorted(by: { $0.deviceID < $1.deviceID }) {
@@ -181,6 +193,8 @@ public actor BackendPhonePush {
             if !test {
                 guard row.wants.allows(notice.kind), !onScreen.values.contains(row.deviceID) else { continue }
                 guard await host.mayHear(row.deviceID, notice) else { continue }
+            } else {
+                guard await host.approved(row.deviceID) else { continue }
             }
             guard let key = Self.keyBytes(row.key) else { continue }
             let widget = await host.widgetSnapshot(row.deviceID)
@@ -312,9 +326,11 @@ public actor BackendPhonePush {
 
 public extension BackendPhonePush {
     /// Production: the trust store decides who may hear what; the relay identity is this Mac's.
+    /// `accountRemoved`: whether a device of the account (its reach id) was removed; paired devices are the trust store's.
     init(directory: URL, trust: BackendRemoteTrustStore, relayURL: String?, macName: String,
-         widgetSnapshot: @escaping @Sendable (String) async -> NativeRPCValue? = { _ in nil }) {
-        self.init(file: directory.appendingPathComponent("phone-alerts.json"), host: .init(mayHear: { deviceID, notice in
+         widgetSnapshot: @escaping @Sendable (String) async -> NativeRPCValue? = { _ in nil },
+         accountRemoved: @escaping @Sendable (String) async -> Bool = { _ in false }) {
+        var host = Host(mayHear: { deviceID, notice in
             guard await trust.isApproved(deviceID), let level = await trust.phoneAccess(deviceID) else { return false }
             if notice.kind == .hoot { return await trust.kindOf(deviceID) == .mine && level.permits("hoot.attach") }
             guard level != .hoot else { return false }
@@ -323,7 +339,16 @@ public extension BackendPhonePush {
         }, relay: {
             guard let relayURL, let base = BackendPhonePush.httpBase(relayURL), let identity = try? await trust.hostIdentity() else { return nil }
             return (identity.hostID, identity.hostSecret, base)
-        }, macName: macName, widgetSnapshot: widgetSnapshot))
+        }, macName: macName, widgetSnapshot: widgetSnapshot)
+        host.approved = { await trust.isApproved($0) }
+        host.removed = { id in
+            let account = BackendReachAdmission.hostDeviceId("")
+            if id.hasPrefix(account) { return await accountRemoved(String(id.dropFirst(account.count))) }
+            // A closed store knows no device at all: that says nothing about this one.
+            let known = await trust.listDevices()
+            return !known.isEmpty && !known.contains { $0.id == id && !$0.revoked }
+        }
+        self.init(file: directory.appendingPathComponent("phone-alerts.json"), host: host)
     }
 }
 

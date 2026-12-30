@@ -24,6 +24,7 @@ public protocol BackendDeckToolsProjectProvider: Sendable {
     var home: String { get }
     var appDataRoot: String { get }
     var devAccess: (any BackendDeckToolsProjectDevAccess)? { get }
+    var devServers: BackendDevServers? { get }
     func listProjects() async -> [NativeRPCValue]
     func listFolder(path: String, context: NativeRPCContext) async throws -> NativeRPCValue
     func isFolder(_ path: String, context: NativeRPCContext) async throws -> Bool
@@ -40,13 +41,17 @@ public protocol BackendDeckToolsProjectProvider: Sendable {
     func artifactsList(project: String, options: BackendArtifactScanOptions, context: NativeRPCContext) async throws -> NativeRPCValue
     func artifactHistory(project: String, relative: String, options: BackendArtifactScanOptions, context: NativeRPCContext) async throws -> NativeRPCValue
 }
-public extension BackendDeckToolsProjectProvider { var devAccess: (any BackendDeckToolsProjectDevAccess)? { nil } }
+public extension BackendDeckToolsProjectProvider {
+    var devAccess: (any BackendDeckToolsProjectDevAccess)? { nil }
+    var devServers: BackendDevServers? { nil }
+}
 public struct BackendDeckToolsNativeProjectProvider: BackendDeckToolsProjectProvider {
     private let services: BackendDeckToolsProjectServices
     public init(_ services: BackendDeckToolsProjectServices) { self.services = services }
     public var home: String { services.projects.home }
     public var appDataRoot: String { services.projects.appDataRoot.path }
     public var devAccess: (any BackendDeckToolsProjectDevAccess)? { services.devAccess }
+    public var devServers: BackendDevServers? { services.dev }
     public func listProjects() async -> [NativeRPCValue] { await services.projects.list().elements ?? [] }
     public func listFolder(path: String, context: NativeRPCContext) async throws -> NativeRPCValue { try await services.projects.files.list(root:path,options:.init(showIgnored:true),context:context) }
     public func isFolder(_ path: String, context: NativeRPCContext) async throws -> Bool { try await services.projects.files.isDirectory(path,context:context) }
@@ -188,9 +193,15 @@ public enum BackendDeckToolsProjects {
             }
             if verb == "ports" { return (o([("ports", .array(try await s.scanPorts(force: A.optBool(args, "refresh", false))))]), o([("action", .string(verb))])) }
             if verb == "start" {
+                // One that already ran stays its starter's.
+                let ran = s.devServers == nil ? nil : try? await s.devStatus(folder: cwd, context: rpc)["status"].string
                 let state = try await s.devStart(folder: cwd, context: rpc)
                 if state.isNullish { throw A.bad("\(cwd) is not an open project, so its dev server cannot be started") }
-                return (o([("server", state)]), o([("action", .string(verb)), ("cwd", .string(cwd))]))
+                var value = o([("server", state)])
+                if !["starting", "ready"].contains(ran ?? ""), await runtime.devServerStarted(state, folder: cwd, dev: s.devServers, context: rpc, caller: caller) {
+                    value = value.setting("note", .string("Do not keep asking: notifications_wait answers with server.ready and its address, server.failed or server.stopped. Stop it with sessions_stop and its sessionId."))
+                }
+                return (value, o([("action", .string(verb)), ("cwd", .string(cwd))]))
             }
             var servers: [NativeRPCValue] = []
             for project in await s.listProjects() {

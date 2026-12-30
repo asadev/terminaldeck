@@ -13,15 +13,20 @@ public actor BackendCloudReleasedChats {
     public let mayUpload: @Sendable () async -> Bool
     public let chatCut: @Sendable () async throws -> BackendCloudReleasedChatCut
     public let isListed: @Sendable (Set<String>, Set<String>) async -> Bool?
+    /// fix9 C47/C56: the three picture paths new in 0.23.7.8 (Hoot screenshots, browser screenshots, project pictures)
+    /// are captured only once every recent Mac understands them; a 0.23.7 Mac would park every piece. Chats go on.
+    public let picturesMayUpload: @Sendable () async -> Bool
     public init(homes: @escaping @Sendable () async throws -> [BackendCloudConversationHome],
       projects: @escaping @Sendable () async -> [BackendCloudBrainProjectRoot],
       resolveProject: @escaping @Sendable (String, String) async -> URL?,
       filesArrived: @escaping @Sendable () async -> Void = {},
       mayUpload: @escaping @Sendable () async -> Bool,
       chatCut: @escaping @Sendable () async throws -> BackendCloudReleasedChatCut,
-      isListed: @escaping @Sendable (Set<String>, Set<String>) async -> Bool?) {
+      isListed: @escaping @Sendable (Set<String>, Set<String>) async -> Bool?,
+      picturesMayUpload: @escaping @Sendable () async -> Bool = { true }) {
       self.homes = homes; self.projects = projects; self.resolveProject = resolveProject
       self.filesArrived = filesArrived; self.chatCut = chatCut; self.isListed = isListed; self.mayUpload = mayUpload
+      self.picturesMayUpload = picturesMayUpload
     }
   }
 
@@ -38,6 +43,7 @@ public actor BackendCloudReleasedChats {
   private let ports: Ports
   private let gate = BackendReleasedChatGate()
   private let projectMap = BackendReleasedChatProjects()
+  private let pictures = BackendReleasedChatPictures()
   private var providers: [CloudConversationProvider: BackendCloudConversationAdapter] = [:]
   private var files: [BackendCloudBrainFiles] = []
   private var pumps: [BackendCloudBrainFilesPump] = []
@@ -55,6 +61,20 @@ public actor BackendCloudReleasedChats {
   private var stopped = true
   private var starting = false
   private var starts: Task<Void, Never>?
+  // 26 Dec: a full pass (links, every folder walked, everything captured) ran at the end of every chat round, every 37 s,
+  // also when nothing had changed. It runs for a reason now; see `fullPassNeeded`.
+  /// The net under every reason: one full pass at least this often.
+  public static let fullPassEvery: Duration = .seconds(30 * 60)
+  /// The last look of the lists and of the uploader's own sources and Bin marks.
+  private var look: BackendCloudReleasedChatRelations.Look?
+  /// A full pass is owed: something changed, or the last one did not get to its end.
+  private var owed = true
+  /// False while a folder has no watcher: then every round is a full pass, as before.
+  private var watching = false
+  private var fullPassAt: ContinuousClock.Instant?
+  private(set) var fullPasses = 0
+  var clock: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+  func setClock(_ value: @escaping @Sendable () -> ContinuousClock.Instant) { clock = value }
 
   /// The raw archive: every history file of the AI apps themselves (Claude, Codex, Gemini), helper agents' too. The app's own
   /// chats, Hoot's, job chats, drafts and knowledge (rows I08 and I20) are not part of it and always travel.
@@ -131,6 +151,7 @@ public actor BackendCloudReleasedChats {
     starting = true
     defer { starting = false }
     stopped = false
+    owed = true; look = nil; fullPassAt = nil; watching = false
     gate.open()
     let lifetime = try gate.current()
     do {
@@ -189,14 +210,14 @@ public actor BackendCloudReleasedChats {
   /// The app's own chats, Hoot's, job chats, drafts and knowledge (I20, I08), and the links that say which session each is of.
   private func prepareFiles() throws {
     let links = BackendCloudReleasedChatLinks(directory: directory, device: device, gate: gate, isListed: ports.isListed)
-    let gate = gate, projectMap = projectMap, ports = ports
+    let gate = gate, projectMap = projectMap, ports = ports, pictures = pictures
     let appSources = BackendCloudBrainAppChats.sources(dataRoot: dataRoot, hootRoot: hootRoot)
     self.appSources = appSources
     links.declareSources(appSources)
     guard let linkSource = links.source() else { throw CloudFailure.invalidRequest }
     let linkedAppSources = [linkSource] + appSources.map { source in
       BackendCloudBrainFilesSource(sourceId: source.sourceId, root: source.root, include: source.include,
-        exclude: source.exclude, excludeExecutables: source.excludeExecutables, binaryBlockedReason: source.binaryBlockedReason,
+        exclude: source.exclude, localOnlyRemovals: source.localOnlyRemovals, leanParts: source.leanParts, excludeExecutables: source.excludeExecutables, binaryBlockedReason: source.binaryBlockedReason,
         optional: source.optional, projection: .custom { incoming in
           guard try await links.incomingAllowed(source: incoming.sourceId, relative: incoming.relative, origin: incoming.originDevice) else {
             return .waiting("This chat is waiting for the released chat owner's current listing or Put back.")
@@ -239,7 +260,9 @@ public actor BackendCloudReleasedChats {
       var captureAdmission: (@Sendable (String, String) -> Bool)? = nil
       if row == "I20" {
         dynamicSource = { id in links.source(id) }
-        captureAdmission = { source, relative in links.captureAllowed(source: source, relative: relative) }
+        captureAdmission = { source, relative in
+          (!BackendReleasedChatPictures.isNew(source: source, relative: relative) || pictures.open) && links.captureAllowed(source: source, relative: relative)
+        }
       }
       let file = try BackendCloudBrainFiles(inventoryRow: row, deviceId: device,
         stateRoot: directory.appendingPathComponent(row), sources: sources,
@@ -258,33 +281,39 @@ public actor BackendCloudReleasedChats {
     self.links = links; files = made; pumps = handers; domainsToRegister += domains
   }
 
+  /// A path as FSEvents says it.
+  private nonisolated static func realPath(_ url: URL) -> String { ArrivalNativeSystemPath.path(url.resolvingSymlinksInPath().path) }
+
   /// FSEvents is shared with the existing file owners. The account's own Cloud state is
   /// excluded, so downloaded bytes and journal writes cannot create a self-sustaining scan.
   private func watchHomes() async throws {
-    for watcher in watchers { watcher.stop() }; watchers = []
+    for watcher in watchers { watcher.stop() }; watchers = []; watching = false
     var homes: [BackendCloudConversationHome] = []
     if raw { homes = try await ports.homes() }
-    let candidates = homes.map(\.directory) + [dataRoot, hootRoot]
+    let data = Self.realPath(dataRoot)
+    // Every folder that is captured is watched (project pictures and browser screenshots were not; only the round saw them).
+    let captured = appSources.map(\.root)
+    let candidates = homes.map(\.directory) + [dataRoot, hootRoot] + captured.filter { !Self.realPath($0).hasPrefix(data + "/") }
     let appRoots = (["session-chats", "hoot", "hoot-tasks", "hoot-lasting", "chat-drafts", "chat-outgoing", "copilot", "knowledge"]
         + (raw ? ["agent-homes", "account-logins", "profiles"] : []))
-      .map { dataRoot.appendingPathComponent($0).resolvingSymlinksInPath().path }
-    let relevant = homes.map { $0.directory.resolvingSymlinksInPath().path } + appRoots
-    let profilesFile = dataRoot.appendingPathComponent("profiles.json").resolvingSymlinksInPath().path
-    var watched = Set<String>()
+      .map { Self.realPath(dataRoot.appendingPathComponent($0)) }
+    let relevant = Array(Set(homes.map { Self.realPath($0.directory) } + appRoots + captured.map(Self.realPath)))
+    let profilesFile = Self.realPath(dataRoot.appendingPathComponent("profiles.json"))
+    var watched = Set<String>(), all = true
     for candidate in candidates {
       var root = candidate
       while !FileManager.default.fileExists(atPath: root.path), root.path != "/" { root.deleteLastPathComponent() }
-      let real = root.resolvingSymlinksInPath().path
-      guard watched.insert(real).inserted else { continue }
-      let data = dataRoot.resolvingSymlinksInPath().path
-      if let watcher = DeckMemoryWatcher(root: real, event: { [weak self] paths, overflow in
+      let folder = Self.realPath(root)
+      guard watched.insert(folder).inserted else { continue }
+      if let watcher = DeckMemoryWatcher(root: folder, event: { [weak self] paths, overflow in
         let changed = overflow || paths.contains { path in
           guard !path.hasPrefix(data + "/cloud/") else { return false }
           return path == profilesFile || relevant.contains { path == $0 || path.hasPrefix($0 + "/") }
         }
         if changed { Task { await self?.nudge() } }
-      }) { watchers.append(watcher) }
+      }) { watchers.append(watcher) } else { all = false }
     }
+    watching = all
   }
 
   public func refresh() async throws {
@@ -306,12 +335,35 @@ public actor BackendCloudReleasedChats {
     await received()
   }
 
-  public func listed(_ rows: [BackendCloudSessionsRead.Row], send: @escaping BackendCloudChatsUploader.Send) async {
+  /// The end of every chat round. `relations`: what the lists and the uploader say now; nil while a list is not read.
+  public func listed(_ rows: [BackendCloudSessionsRead.Row], relations: BackendCloudReleasedChatRelations?,
+    send: @escaping BackendCloudChatsUploader.Send) async {
     guard !stopped, (try? gate.current()) != nil else { return }
     // Other Macs' raw files come down only with the raw archive: nothing on this Mac reads them.
     if raw, let history { await history.listed(rows, send: send) }
-    try? await refresh()
+    if let now = relations?.look, now != look { look = now; owed = true }
+    if await fullPassNeeded() {
+      owed = true
+      do { try await refresh() } catch { await received() }
+      return
+    }
+    // What waits for a listing, a project folder or another file is tried again each round, and so is a held handover.
     await received()
+    for pump in pumps {
+      do { try await pump.handOverAvailable() }
+      catch is CancellationError { return }
+      catch { _ = CloudSyncDiagnostics.shared.report("Cloud app chat capture", error) }
+    }
+  }
+  /// Changes in the folders themselves come through the watchers (`nudge`). Here: everything they cannot see.
+  private func fullPassNeeded() async -> Bool {
+    // The AI apps' own histories (off by default) keep a full pass each round: their placing depends on more than this.
+    if raw { return true }
+    // While a Mac of the account is too old nothing may be captured; the pass stays owed and runs when this opens.
+    guard await ports.mayUpload() else { owed = true; return false }
+    if owed || !watching { return true }
+    guard let fullPassAt, clock() - fullPassAt < Self.fullPassEvery else { return true }
+    return await ports.picturesMayUpload() != pictures.open
   }
 
   private var receiving = false
@@ -361,10 +413,14 @@ public actor BackendCloudReleasedChats {
   private func reconcile() async {
     defer { work = nil }
     while again, !stopped {
-      again = false
+      again = false; owed = false
+      let began = clock()
       do {
         let lifetime = try gate.current()
-        guard await ports.mayUpload() else { return }
+        guard await ports.mayUpload() else { owed = true; return }
+        fullPasses += 1
+        // Read before each full walk: once it opens, this walk captures the pictures that waited (none was ever a removal).
+        pictures.open = await ports.picturesMayUpload()
         projectMap.set(await ports.projects())
         if raw, let keys = homeKeys {
           let roots = try await keys.roots(ports.homes())
@@ -390,8 +446,9 @@ public actor BackendCloudReleasedChats {
           catch is CancellationError { throw CancellationError() }
           catch { _ = CloudSyncDiagnostics.shared.report("Cloud provider chat capture", error) }
         }
-      } catch is CancellationError { return }
-      catch { _ = CloudSyncDiagnostics.shared.report("Cloud app chat capture", error) }
+        fullPassAt = began
+      } catch is CancellationError { owed = true; return }
+      catch { owed = true; _ = CloudSyncDiagnostics.shared.report("Cloud app chat capture", error) }
     }
   }
 
@@ -430,6 +487,20 @@ private final class BackendReleasedChatProjects: @unchecked Sendable {
   }
 }
 
+/// fix9 C47/C56: the picture paths that wait for every recent Mac. A skipped capture is not a removal (the walk still sees
+/// the file), so nothing is archived while it waits; the first walk after it opens captures them.
+final class BackendReleasedChatPictures: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = false
+  var open: Bool {
+    get { lock.lock(); defer { lock.unlock() }; return value }
+    set { lock.lock(); value = newValue; lock.unlock() }
+  }
+  static func isNew(source: String, relative: String) -> Bool {
+    source == "project-logos" || source == "browser-screenshots" || (source == "hoot-chat" && relative.hasPrefix("screenshots/"))
+  }
+}
+
 /// Registered while the owner runs. A stop closes the local fence and takes the kind off the sync core.
 private struct BackendReleasedChatDomain: CloudDomainAdapter, CloudDomainWithoutSetup {
   let adapter: any CloudDomainAdapter
@@ -448,8 +519,14 @@ private struct BackendReleasedChatDomain: CloudDomainAdapter, CloudDomainWithout
       bytes: $0.bytes, complete: false, blockedReasons: $0.blockedReasons + ["Waiting until every Mac of yours has updated."], exclusions: $0.exclusions) }
   }
   func snapshot(cut: CloudSnapshotCut) async throws -> CloudDomainSnapshot { _ = try gate.current(); return try await adapter.snapshot(cut: cut) }
-  func snapshotPages(cut: CloudSnapshotCut) async -> AsyncThrowingStream<CloudDomainSnapshot, Error> { await adapter.snapshotPages(cut: cut) }
-  func changes(after: String?) async -> AsyncThrowingStream<CloudOperation, Error> { await adapter.changes(after: after) }
+  func snapshotPages(cut: CloudSnapshotCut) async -> AsyncThrowingStream<CloudDomainSnapshot, Error> {
+    guard await mayUpload() else { return AsyncThrowingStream { $0.finish(throwing: CloudFailure.gateClosed) } }
+    return await adapter.snapshotPages(cut: cut)
+  }
+  func changes(after: String?) async -> AsyncThrowingStream<CloudOperation, Error> {
+    guard await mayUpload() else { return AsyncThrowingStream { $0.finish() } }
+    return await adapter.changes(after: after)
+  }
   func validateIncoming(_ operations: [CloudOperation], files: [CloudLocalBlob]) async throws -> CloudPreparedImport {
     _ = try gate.current(); return try await adapter.validateIncoming(operations, files: files)
   }

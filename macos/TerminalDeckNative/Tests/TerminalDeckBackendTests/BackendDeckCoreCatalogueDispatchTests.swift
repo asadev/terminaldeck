@@ -161,6 +161,32 @@ final class BackendDeckCoreCatalogueDispatchTests: XCTestCase {
         _ = try await Builtins.run(id: "sessions.send", arguments: args, context: context(caller: caller), surface: surface)
         XCTAssertEqual(surface.chatMessages, ["From Duet (your connected agent): Please check"])
     }
+    func testKeySendToAPlainShellArrivesExactlyAsWritten() async throws {
+        let surface = BackendDeckCoreCatalogueDispatchTestSurface()
+        let caller = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "fixture", keyName: "Claude")
+        let line = "ls *.swift && git log --author=me@example.com"
+        let args = Rules.object([("sessionId", .string("shell-line")), ("text", .string(line))])
+        surface.sessions = [surface.session(id: "shell-line", cwd: "/work").setting("provider", .string("shell"))]
+        let output = try await Builtins.run(id: "sessions.send", arguments: args, context: context(caller: caller), surface: surface)
+        XCTAssertEqual(surface.writes, [line, "\r"])
+        XCTAssertEqual(output.summary?["text"], .string(line))
+        for provider in ["claude", "codex", "gemini"] {
+            surface.writes = []
+            surface.sessions[0] = surface.sessions[0].setting("provider", .string(provider))
+            _ = try await Builtins.run(id: "sessions.send", arguments: args, context: context(caller: caller), surface: surface)
+            XCTAssertEqual(surface.writes, ["From Claude (your connected agent): " + line + " ", "\r"], provider)
+        }
+    }
+    func testLeadRequestIntoAShellKeepsItsLabelAndMarker() async throws {
+        let surface = BackendDeckCoreCatalogueDispatchTestSurface()
+        let caller = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "fixture", keyName: "Claude")
+        surface.sessions = [surface.session(id: "shell-lead", cwd: "/work").setting("provider", .string("shell"))]
+        try await BackendAgentDoorTurn.$sendingTicket.withValue("t-1") {
+            _ = try await Builtins.run(id: "sessions.send", arguments: Rules.object([("sessionId", .string("shell-lead")), ("text", .string("How far?"))]),
+                                       context: context(caller: caller), surface: surface)
+        }
+        XCTAssertEqual(surface.writes, ["From Claude (your connected agent): [Lead request t-1] How far?", "\r"])
+    }
     func testLongKeyMessageEndsInsideOnePasteBeforeReturn() async throws {
         let surface = BackendDeckCoreCatalogueDispatchTestSurface()
         surface.sessions = [surface.session(id: "s1", cwd: "/work")]

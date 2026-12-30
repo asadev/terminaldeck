@@ -59,7 +59,9 @@ struct CloudBackupFixture: Sendable {
   let secrets = CloudBackupFixtureContent(.secrets)
   let outbox = CloudBackupFixtureOutbox()
   init() throws {
-    let notes = try CloudBackupDirectory(path: "/Users/imatch/Deck Dev/notes")
+    let scratch = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests").path
+    try FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)
+    let notes = try CloudBackupDirectory(path: scratch)
     if mkdirat(notes.fd, "cloud-test-20261112", 0o700) != 0 && errno != EEXIST { throw CloudBackupError.unsafePath }
     let day = try notes.directory("cloud-test-20261112")
     if mkdirat(day.fd, "bkp", 0o700) != 0 && errno != EEXIST { throw CloudBackupError.unsafePath }
@@ -67,7 +69,7 @@ struct CloudBackupFixture: Sendable {
     let id = UUID().uuidString
     let owned = try scope.createDirectory(id)
     _ = try owned.createDirectory("source")
-    base = URL(fileURLWithPath: "/Users/imatch/Deck Dev/notes/cloud-test-20261112/bkp").appendingPathComponent(id)
+    base = URL(fileURLWithPath: scratch + "/cloud-test-20261112/bkp").appendingPathComponent(id)
     source = base.appendingPathComponent("source")
   }
   func clean() { try? FileManager.default.removeItem(at: base) }

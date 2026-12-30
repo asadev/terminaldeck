@@ -378,8 +378,12 @@ public actor BackendNativeSigningOwner {
           let inspection = try operations.inspectExport(previous.bytes, password: password)
           guard inspection.identityCertificateDER == [selected.certificateDER] else { throw Failure.verification }
           try roots.checkCurrent()
-          box.value = .init(bytes: previous.bytes, certificateDER: selected.certificateDER, password: password)
-          return
+          // The leaf can stay the same while an issuer is renewed. Retained material is
+          // reusable only when its independently read chain still matches this source.
+          if inspection.chainDER == selected.chainDER {
+            box.value = .init(bytes: previous.bytes, certificateDER: selected.certificateDER, password: password)
+            return
+          }
         }
         let password = try operations.randomPassword()
         guard !password.isEmpty else { throw Failure.verification }
@@ -938,7 +942,7 @@ extension BackendNativeSigningOwner.Operations {
 extension BackendNativeSigningOwner {
   /// All item queries explicitly name one keychain. Export temporarily sets Security's interaction policy.
   public struct SecurityOperations: Operations {
-    private static let interactionLock = NSLock()
+    private static let interactionLock = NSRecursiveLock()
     fileprivate let managedPath: String?
     /// Without an explicitly bound app destination the native adapter is read-only.
     public init() { managedPath = nil }
@@ -960,7 +964,7 @@ extension BackendNativeSigningOwner {
       let chain = try keychain(path)
       var query: [String: Any] = [kSecClass as String: kind, kSecMatchSearchList as String: [chain],
         kSecReturnRef as String: true, kSecMatchLimit as String: kSecMatchLimitAll]
-      if !allowInteraction { query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail }
+      query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
       var result: CFTypeRef?
       let status = SecItemCopyMatching(query as CFDictionary, &result)
       if status == errSecItemNotFound { return [] }
@@ -1080,8 +1084,12 @@ extension BackendNativeSigningOwner {
       } ? .codeSigning : .unclassifiedIdentity
     }
     private func chain(_ leaf: SecCertificate, in path: String) throws -> [SecCertificate] {
+      // An isolated source is deliberately absent from the system search list. Supply its
+      // public issuers explicitly: SecTrustSetKeychains alone can omit them on current macOS.
+      // These are untrusted chain-building inputs, never anchors or trust-setting changes.
+      let local = try certificates(in: path).filter { bytes($0) != bytes(leaf) }
       var trust: SecTrust?
-      try checked(SecTrustCreateWithCertificates(leaf, SecPolicyCreateBasicX509(), &trust))
+      try checked(SecTrustCreateWithCertificates(([leaf] + local) as CFArray, SecPolicyCreateBasicX509(), &trust))
       guard let trust else { throw Failure.verification }
       try checked(SecTrustSetKeychains(trust, [try keychain(path)] as CFArray))
       try checked(SecTrustSetNetworkFetchAllowed(trust, false))
@@ -1099,8 +1107,8 @@ extension BackendNativeSigningOwner {
       try identities(in: source, allowInteraction: false)
     }
     public func identities(in source: String, allowInteraction: Bool) throws -> [LogicalIdentity] {
-      let mayAsk = allowInteraction && Thread.isMainThread && isLoginKeychain(source)
-      return try withKeychainInteraction(mayAsk) { try listIdentities(in: source, allowInteraction: mayAsk) }
+      // The legacy flag is retained for callers, but never authorizes a system window.
+      return try withKeychainInteraction(false) { try listIdentities(in: source, allowInteraction: false) }
     }
     private func listIdentities(in source: String, allowInteraction: Bool) throws -> [LogicalIdentity] {
       let identities = try identityRefs(in: source, allowInteraction: allowInteraction)
@@ -1139,11 +1147,10 @@ extension BackendNativeSigningOwner {
       try export(identity, password: password, allowInteraction: false)
     }
     public func export(_ identity: LogicalIdentity, password: Data, allowInteraction: Bool) throws -> Data {
-      // Backed issuer references can reach private-key wrapping, which must stay quiet.
-      let mayAsk = allowInteraction && identity.chainDER.count == 1
-        && Thread.isMainThread && isLoginKeychain(identity.source)
-      return try withKeychainInteraction(mayAsk) {
-        try exportIdentity(identity, password: password, allowInteraction: mayAsk)
+      // All identities use the existing protected export, including issuer chains.
+      // A legacy caller requesting interaction still cannot show a Keychain window.
+      return try withKeychainInteraction(false) {
+        try exportIdentity(identity, password: password, allowInteraction: false)
       }
     }
     private func exportIdentity(_ identity: LogicalIdentity, password: Data, allowInteraction: Bool) throws -> Data {
@@ -1164,6 +1171,11 @@ extension BackendNativeSigningOwner {
     }
 
     func exportPKCS12(_ selected: SecIdentity, identity: LogicalIdentity, password: Data) throws -> Data {
+      try withKeychainInteraction(false) {
+        try quietExportPKCS12(selected, identity: identity, password: password)
+      }
+    }
+    private func quietExportPKCS12(_ selected: SecIdentity, identity: LogicalIdentity, password: Data) throws -> Data {
       var parameters = SecItemImportExportKeyParameters()
       parameters.version = UInt32(SEC_KEY_IMPORT_EXPORT_PARAMS_VERSION)
       let passphrase = try passwordString(password)
@@ -1257,6 +1269,9 @@ extension BackendNativeSigningOwner {
       try password.withUnsafeBytes { try checked(SecKeychainUnlock(chain, length, $0.baseAddress, true)) }
     }
     public func importIdentity(_ bytes: Data, at path: String, password: Data) throws {
+      try withKeychainInteraction(false) { try quietImportIdentity(bytes, at: path, password: password) }
+    }
+    private func quietImportIdentity(_ bytes: Data, at path: String, password: Data) throws {
       try managedDestination(path)
       let expected = try inspectExport(bytes, password: password)
       var result: CFArray?

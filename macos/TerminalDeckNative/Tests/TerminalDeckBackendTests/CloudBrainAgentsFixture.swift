@@ -16,7 +16,7 @@ enum CloudBrainAgentsFixture {
     try! CloudBrainAgentsAccount(subjectHash: subject, deviceID: device)
   }
   static func directory() throws -> URL {
-    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/a2")
+    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2")
     let directory = root.appendingPathComponent(UUID().uuidString.lowercased())
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     return directory

@@ -73,6 +73,45 @@ final class NativeCloudStatusLineModel {
     func current() -> BackendCloudStatusLine {
         BackendCloudStatusLineBuilder.build(input(overview: NativeCloudOverview.current(model: account)))
     }
+    /// What the window frame (the side panel's Cloud item, the corner's short form) shows of the line: its state, and the
+    /// line itself only when it carries a mark. The words of "Sending 12 of 80" are Settings › Cloud's alone.
+    struct Frame: Equatable {
+        let kind: BackendCloudStatusLine.Kind
+        let marked: BackendCloudStatusLine?
+        @MainActor init(_ line: BackendCloudStatusLine) {
+            kind = line.kind
+            marked = NativeCloudStatusWatch.mark(line) == nil ? nil : line
+        }
+    }
+    private var heldFrame: Frame?
+    @ObservationIgnored private(set) var frameReads = 0
+    @ObservationIgnored private var frameWatched = false
+    @ObservationIgnored private lazy var framePacer = AGTRefreshPacer(spacing: Self.frameSpacing) { [weak self] in
+        guard let self else { return }
+        let next = self.readFrame()
+        if next != self.heldFrame { self.heldFrame = next }
+    }
+    nonisolated static let frameSpacing: Duration = .seconds(2)
+    /// The kept answer. Building the line reads the whole Cloud overview, and one redraw of the side panel built it
+    /// several times (25 Dec: 8 % of the main thread). Now it is built when something it reads changed, at most once in
+    /// two seconds, and the frame redraws only when the answer differs.
+    func frame() -> Frame {
+        if let heldFrame { return heldFrame }
+        let first = readFrame()
+        heldFrame = first
+        return first
+    }
+    /// The words follow the clock too: the 10 second round asks again.
+    func refreshFrame() { framePacer.request() }
+    private func readFrame() -> Frame {
+        frameReads += 1
+        // One watch at a time: it stays set until something it reads changes, also over the 10 second rounds.
+        guard !frameWatched else { return Frame(current()) }
+        frameWatched = true
+        return withObservationTracking { Frame(current()) } onChange: { [weak self] in
+            Task { @MainActor in self?.frameWatched = false; self?.framePacer.request() }
+        }
+    }
     /// The line's state changed (or a pass ended): a level state is stamped with the time it was seen level.
     func noted(_ kind: BackendCloudStatusLine.Kind, now: Date = Date()) {
         if kind == .level, NativeStateChanges.differs(levelAt, now, "cloud.levelAt") { levelAt = now }
@@ -186,8 +225,8 @@ struct NativeCloudStatusWatch: View {
         }
     }
     var body: some View {
-        if NativeCloudOffers.shows(.syncSwitches), NativeCloudDisplayGate.shared.shows || account.snapshot.phase != .signedOut {
-            let kind = model.current().kind
+        if NativeCloudOffers.shows(.syncSwitches), account.frameOffersCloud {
+            let kind = model.frame().kind
             Color.clear.frame(width: 0, height: 0).accessibilityHidden(true).allowsHitTesting(false)
                 .onAppear { model.noted(kind) }
                 .onChange(of: kind) { _, next in model.noted(next) }
@@ -196,6 +235,7 @@ struct NativeCloudStatusWatch: View {
                     while !Task.isCancelled {
                         await model.readMemoryAnswer()
                         await account.refreshSidebarProgressIfDue()
+                        model.refreshFrame()
                         try? await Task.sleep(for: .seconds(10))
                     }
                 }
@@ -283,8 +323,8 @@ struct SidebarCloudStatus: View {
     }
 }
 
-/// The line's short form in the main window's toolbar, ONLY while the side panel (and so its bottom bar) is hidden:
-/// the Cloud mark, plain when everything is on his other devices, with one or two words beside it otherwise. The
+/// The line's short form in the main window's toolbar, ONLY while the side panel (and so its bottom bar) is hidden and
+/// only when the side panel's Cloud mark would show (fix11 C04): the Cloud mark with one or two words beside it. The
 /// toolbar's own borderless 28 pt button (as "Move to new window"). A click opens the side panel's Cloud page.
 struct NativeCloudStatusShort: View {
     let line: BackendCloudStatusLine
@@ -301,14 +341,19 @@ struct NativeCloudStatusShort: View {
         default: return "icloud"
         }
     }
+    /// fix11 C06: room at both ends when a word shows, so the toolbar's capsule never cuts its last letter.
+    static let wordPadding: CGFloat = 6
     var body: some View {
+        let words = BackendCloudStatusLineWords.short(line.kind)
         Button(action: open) {
             HStack(spacing: 4) {
                 Image(systemName: Self.symbol(line.kind)).font(.system(size: 14))
                     .foregroundStyle(SidebarCloudStatusLine.tint(line.kind) == DeckTokens.good ? DeckTokens.textSecondary : SidebarCloudStatusLine.tint(line.kind))
-                if let words = BackendCloudStatusLineWords.short(line.kind) { Text(words).font(.system(size: 12)).foregroundStyle(DeckTokens.textSecondary) }
+                if let words { Text(words).font(.system(size: 12)).foregroundStyle(DeckTokens.textSecondary) }
             }
+            .padding(.horizontal, words == nil ? 0 : Self.wordPadding)
             .frame(minWidth: 28, minHeight: 28).contentShape(.rect)
+            .fixedSize()
         }
         .buttonStyle(.borderless)
         .help(line.text)
@@ -318,20 +363,25 @@ struct NativeCloudStatusShort: View {
 }
 
 /// The live short form (absent where this copy cannot use Cloud).
+/// fix11 C04 (owner, 23 Dec: "this button in the corner is always showing something"): the side panel's own rule, the
+/// Cloud item's mark (`NativeCloudStatusWatch.mark`): drawn only when he is signed out, something really needs him or
+/// Cloud cannot sync. Sending, getting, checking and level show nothing; Settings › Cloud says them.
 struct NativeCloudStatusShortLive: View {
     var account = NativeCloudAccount.shared
     var model = NativeCloudStatusLineModel.shared
     let open: () -> Void
+    static func shows(_ line: BackendCloudStatusLine) -> Bool { NativeCloudStatusWatch.mark(line) != nil }
     var body: some View {
-        if NativeCloudOffers.shows(.syncSwitches), NativeCloudDisplayGate.shared.shows || account.snapshot.phase != .signedOut {
-            let line = model.current()
-            NativeCloudStatusShort(line: line, open: {
-                if model.current().opensBin { NativeCloudContentsModel.shared.chooseShelf(kind: nil) }
-                open()
-            })
-            .onAppear { account.lineShown(true); model.noted(line.kind) }
-            .onDisappear { account.lineShown(false) }
-            .onChange(of: line.kind) { _, kind in model.noted(kind) }
+        if NativeCloudOffers.shows(.syncSwitches), account.frameOffersCloud {
+            if let line = model.frame().marked {
+                NativeCloudStatusShort(line: line, open: {
+                    if model.current().opensBin { NativeCloudContentsModel.shared.chooseShelf(kind: nil) }
+                    open()
+                })
+                .onAppear { account.lineShown(true); model.noted(line.kind) }
+                .onDisappear { account.lineShown(false) }
+                .onChange(of: line.kind) { _, kind in model.noted(kind) }
+            }
         }
     }
 }

@@ -47,6 +47,8 @@ final class NativeBrowserTabs {
         let legacy = NativeBrowserDownloads(); legacyDownloads = legacy; return legacy
     }
     @ObservationIgnored private(set) weak var browserComposition: NativeCompositionBrowser?
+    /// Whether a connected agent opened this page (NativeSafariRuntime sets it; BackendBrowserAgentWindows knows).
+    @ObservationIgnored var agentHolds: ((String) -> Bool)?
 
     /// The browser asks the window to show this tab.
     @ObservationIgnored var onSelect: ((String) -> Void)?
@@ -97,17 +99,36 @@ final class NativeBrowserTabs {
     @ObservationIgnored private var arrivalTabWriteID: UUID?
     @ObservationIgnored private var arrivalTabDirty = false
     @ObservationIgnored private var arrivalProfileGate: NativeArrivalBrowserProfileGate?
+    private var cloudTabsAt: Double = 0
+    private var locallyClosedTabs: Set<String> = []
+    /// fix9 C40: when each tab's address or profile last changed here or arrived (ms). Compared per tab,
+    /// so a busier Mac's list date never puts an older address back over a newer one.
+    @ObservationIgnored private var tabDates: [String: Double] = [:]
+    /// fix9 C43: tabs an AI opened in the background and he never saw stay on this Mac until he looks at one.
+    @ObservationIgnored private var heldBackTabs: Set<String> = []
+    /// fix9 C41: the whole-list Cloud copy is told at most once per 3 s of quiet (30 s at the latest).
+    @ObservationIgnored private var cloudPost: Task<Void, Never>?
+    @ObservationIgnored private var cloudPostFirst: ContinuousClock.Instant?
+    private static let datesKey = "nativeBrowser.tabs.dates.v1", heldBackKey = "nativeBrowser.tabs.heldBack.v1"
+    @ObservationIgnored private var cloudTabListeners: [UUID: AsyncStream<Void>.Continuation] = [:]
     private let persists: Bool
+    private let defaults: UserDefaults
     private let suppliedStore: (@MainActor (String) -> WKWebsiteDataStore)?
 
-    init(persist: Bool = true, downloads: (any NativeCompositionBrowserDownloadsPresentation)? = nil,
+    init(persist: Bool = true, defaults: UserDefaults = .standard, downloads: (any NativeCompositionBrowserDownloadsPresentation)? = nil,
         websiteDataStore: (@MainActor (String) -> WKWebsiteDataStore)? = nil) {
         persists = persist
+        self.defaults = defaults
         suppliedStore = websiteDataStore
         suppliedDownloads = downloads
         _ = NativeBrowserWebView.checkSuppressSwitchOnce
-        list = BrowserTabsStore.decode(persist ? UserDefaults.standard.data(forKey: BrowserTabsStore.defaultsKey) : nil)
+        cloudTabsAt = persist ? defaults.double(forKey: "nativeBrowser.tabs.changedAt.v1") : 0
+        list = BrowserTabsStore.decode(persist ? defaults.data(forKey: BrowserTabsStore.defaultsKey) : nil)
         if !persist { return }
+        locallyClosedTabs = Set(defaults.stringArray(forKey: "nativeBrowser.tabs.closed.v1") ?? [])
+        let ids = Set(list.tabs.map(\.id))
+        tabDates = ((defaults.dictionary(forKey: Self.datesKey) as? [String: Double]) ?? [:]).filter { ids.contains($0.key) }
+        heldBackTabs = Set(defaults.stringArray(forKey: Self.heldBackKey) ?? []).intersection(ids)
         profileSubscription = EngineBridge.shared.on("browser-profile:state") { [weak self] args in
             if let value = args.first { self?.applyProfiles(value) }
         }
@@ -126,7 +147,7 @@ final class NativeBrowserTabs {
     /// it shows "Open a page". `show` asks the window to show it (`onSelect`).
     @discardableResult
     func create(url: URL? = nil, after: String? = nil, isolated: Bool = false, profile: String? = nil,
-                show: Bool = true, configuration: WKWebViewConfiguration? = nil) -> NativeBrowserTab {
+                show: Bool = true, configuration: WKWebViewConfiguration? = nil, toolOpened: Bool = false) -> NativeBrowserTab {
         let record = BrowserTabRecord(url: url?.absoluteString ?? "", title: "",
                                       profile: profile ?? activeProfileID, isolated: isolated)
         let tab = NativeBrowserTab(record: record, owner: self, configuration: configuration)
@@ -134,7 +155,9 @@ final class NativeBrowserTabs {
             try arrivalWithTabMutation(profiles: [record.profile]) {
                 pages[record.id] = tab
                 list.insert(record, after: after ?? list.selectedID, select: show)
-                save()
+                if toolOpened && !show { heldBackTabs.insert(record.id) }
+                tabDates[record.id] = Self.now()
+                save(travels: carried(record))
             }
         } catch { arrivalMutationFailed(error); return tab }
         // A page's own window, or a link opened in the background, loads at once.
@@ -152,7 +175,7 @@ final class NativeBrowserTabs {
         catch { arrivalMutationFailed(error); return }
         if list.selectedID != id {
             let previous = list.selectedID.flatMap { pages[$0] }
-            do { try arrivalWithTabMutation(profiles: [tab.profile]) { list.select(id); save() } }
+            do { try arrivalWithTabMutation(profiles: [tab.profile]) { list.select(id); save(travels: false) } }
             catch { arrivalMutationFailed(error); return }
             if let previous { announce(previous) }
             announce(tab)
@@ -178,18 +201,22 @@ final class NativeBrowserTabs {
         do {
             try arrivalWithTabMutation(profiles: [tab.profile]) {
                 onClosing?(id)
+                let wasCarried = list.record(id).map(carried) ?? false
+                locallyClosedTabs.insert(id)
+                tabDates[id] = nil; heldBackTabs.remove(id)
+                if persists { defaults.set(locallyClosedTabs.sorted(), forKey: "nativeBrowser.tabs.closed.v1") }
                 list.close(id)
                 pages[id] = nil
                 browserComposition?.dataBridge.tabClosed(id)
                 tab.tearDown()
                 NativeBRMachines.windowClosed(id)
-                save()
+                save(travels: wasCarried)
             }
         } catch { arrivalMutationFailed(error) }
     }
 
     func move(_ id: String, to index: Int) {
-        do { try arrivalWithTabMutation(profiles: list.tabs.map(\.profile)) { list.move(id, to: index); save() } }
+        do { try arrivalWithTabMutation(profiles: list.tabs.map(\.profile)) { list.move(id, to: index); save(travels: true) } }
         catch { arrivalMutationFailed(error) }
     }
 
@@ -207,9 +234,11 @@ final class NativeBrowserTabs {
         let byTool = opener.handoverPrompt == nil && opener.automation.toolDriving
         let showing = opener.webView.map(NativeBrowserPageDelegate.personUsing) == true && !byTool
         let tab = create(after: opener.id, isolated: opener.isolated, profile: opener.profile,
-                         show: showing, configuration: configuration)
+                         show: showing, configuration: configuration, toolOpened: byTool)
         if byTool { tab.automation.toolTouched() }
-        if !showing {
+        // A pop-up of a connected agent's page is that agent's own window: nothing waits for the person
+        // (NativeSafariRuntime.adoptPopup gives it over and tells the agent its name). After his own click it is his.
+        if !showing, !opener.agentActedLast {
             tab.pageRequests.notice("Waiting for the person: this page opened a new window. Review this tab if it asks you to sign in.")
             opener.automation.noteForTool(.init(kind: "popup", message: "A page pop-up opened in another browser tab.", site: opener.url?.host ?? "", answer: "waiting for the person", by: "built-in browser", at: Date()))
         }
@@ -221,9 +250,16 @@ final class NativeBrowserTabs {
         do {
             let previous = list.record(tab.id)?.profile ?? tab.profile
             try arrivalWithTabMutation(profiles: [previous, tab.profile]) {
+                let before = list.record(tab.id)
                 list.update(tab.id, url: tab.url?.absoluteString ?? "", title: tab.title,
                     profile: tab.profile, isolated: tab.isolated)
-                save()
+                let after = list.record(tab.id)
+                // fix9 C40/C41: only an address, profile or Isolated change dates the tab and travels. A title,
+                // a selection or an Isolated page's own change stays local: no new list date, no Cloud upload.
+                let moved = before?.url != after?.url || before?.isolated != after?.isolated
+                    || before.map { BackendBrowserProfiles.normalizedID($0.profile) } != after.map { BackendBrowserProfiles.normalizedID($0.profile) }
+                if moved { tabDates[tab.id] = Self.now() }
+                save(travels: moved && (before.map(carried) == true || after.map(carried) == true))
             }
             announce(tab)
         } catch { arrivalMutationFailed(error) }
@@ -242,7 +278,29 @@ final class NativeBrowserTabs {
         show(NativeRPCError.wrapping(error).message)
     }
 
-    private func save() {
+    private static func now() -> Double { Date().timeIntervalSince1970 * 1000 }
+    /// This tab is in the Cloud copy: not Isolated, a web address (or none), and not a page an AI opened unseen.
+    private func carried(_ record: BrowserTabRecord) -> Bool {
+        CloudBrowserTabsDocument.travels(record) && !heldBackTabs.contains(record.id)
+    }
+
+    /// He looked at a page an AI opened in the background: from now on it is his and travels.
+    func cloudTabShown(_ tab: NativeBrowserTab) {
+        guard heldBackTabs.contains(tab.id) else { return }
+        do {
+            try arrivalWithTabMutation(profiles: [tab.profile]) {
+                heldBackTabs.remove(tab.id)
+                tabDates[tab.id] = Self.now()
+                save(travels: list.record(tab.id).map(carried) ?? false)
+            }
+        } catch { arrivalMutationFailed(error) }
+    }
+
+    private func save(travels: Bool) {
+        if travels {
+            cloudTabsAt = Self.now()
+            if persists { defaults.set(cloudTabsAt, forKey: "nativeBrowser.tabs.changedAt.v1") }
+        }
         if let owner = arrivalTabOwner {
             arrivalTabDirty = true
             if arrivalTabWrite == nil {
@@ -265,8 +323,175 @@ final class NativeBrowserTabs {
                 }
             }
         }
+        if persists {
+            defaults.set(BrowserTabsStore.encode(list), forKey: BrowserTabsStore.defaultsKey)
+            persistCloudTabMarks()
+            if travels { scheduleCloudPost() }
+        }
+        if travels { for listener in cloudTabListeners.values { listener.yield(()) } }
+    }
+
+    private func persistCloudTabMarks() {
         guard persists else { return }
-        UserDefaults.standard.set(BrowserTabsStore.encode(list), forKey: BrowserTabsStore.defaultsKey)
+        defaults.set(tabDates, forKey: Self.datesKey)
+        defaults.set(heldBackTabs.sorted(), forKey: Self.heldBackKey)
+    }
+
+    /// fix9 C41: one Cloud capture after 3 s of quiet, or 30 s after the first unsent change.
+    private func scheduleCloudPost() {
+        let now = ContinuousClock.now
+        let first = cloudPostFirst ?? now
+        cloudPostFirst = first
+        let wait = min(Duration.seconds(3), max(.zero, first + .seconds(30) - now))
+        cloudPost?.cancel()
+        cloudPost = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: wait)
+            guard !Task.isCancelled, let self else { return }
+            self.cloudPost = nil; self.cloudPostFirst = nil
+            BackendCloudPortableChanges.changed("browser-tabs")
+        }
+    }
+
+    private func cloudTabsDocument() -> CloudBrowserTabsDocument {
+        CloudBrowserTabsDocument(list: BrowserTabList(tabs: list.tabs.filter { !heldBackTabs.contains($0.id) }, selectedID: list.selectedID),
+            at: cloudTabsAt, dates: tabDates)
+    }
+    func cloudTabsBytes() throws -> Data { try cloudTabsDocument().encoded() }
+    func cloudTabsApply(_ bytes: Data, requiringWriter: @Sendable () throws -> Void = {}) throws -> CloudApplyStatus {
+        try requiringWriter()
+        let incoming = try CloudBrowserTabsDocument.decode(bytes)
+        if incoming == cloudTabsDocument() { return .alreadyPresent }
+        let dates = incoming.dates, records = incoming.list.tabs
+        // fix9 C42: which profiles exist here decides placement; until the list is known, wait.
+        if !records.isEmpty, profiles.isEmpty { throw CloudFailure.unavailable }
+        // fix9 C40: each tab is compared by its own date, never by the date of the whole list.
+        if incoming.at <= cloudTabsAt, records.allSatisfy({ cloudTabPlan($0, date: dates[$0.id] ?? 0, updating: true).settled }) {
+            return .alreadyPresent
+        }
+        return try arrivalWithTabMutation(profiles: list.tabs.map(\.profile) + records.map(\.profile)) {
+            try requiringWriter()
+            var changed = false
+            let hadSelection = list.selectedID != nil
+            for record in records {
+                changed = cloudReceiveTab(record, date: dates[record.id] ?? 0, updating: true) == .applied || changed
+            }
+            if !hadSelection, let selected = incoming.list.selectedID { list.select(selected) }
+            let advanced = incoming.at > cloudTabsAt
+            cloudTabsAt = max(cloudTabsAt, incoming.at)
+            if changed || advanced { cloudPersistTabArrival() }
+            // fix9 C41: a tab kept here by rule (closed here, a live page, a newer copy here, a profile deleted or
+            // unknown here) is settled, not a conflict: no conflict copy, no echo upload, no full browser read.
+            return changed || advanced ? .applied : .alreadyPresent
+        }
+    }
+
+    /// The released saved-data route reads the same records the tab strip owns.
+    /// Isolated pages stay on this Mac; an empty profile means the default profile.
+    func cloudCurrentTabs() -> [BrowserTabRecord] {
+        list.tabs.filter(carried).map(Self.cloudTab)
+    }
+
+    private static func cloudTab(_ tab: BrowserTabRecord) -> BrowserTabRecord {
+        var normalized = tab
+        normalized.profile = BackendBrowserProfiles.normalizedID(tab.profile)
+        return normalized
+    }
+
+    /// Retain this Mac's tab when both Macs changed it. A new tab is restored unloaded,
+    /// without navigating, changing the selected tab or asking the window to show it.
+    func cloudMergeTab(_ incoming: BrowserTabRecord) throws -> CloudApplyStatus {
+        let incoming = Self.cloudTab(incoming)
+        guard !incoming.id.isEmpty, !incoming.isolated,
+              BackendBrowserProfiles.validID(incoming.profile), profile(incoming.profile) != nil else {
+            throw CloudFailure.invalidRequest
+        }
+        if !incoming.url.isEmpty {
+            guard let address = URLComponents(string: incoming.url),
+                  ["http", "https"].contains(address.scheme?.lowercased() ?? ""),
+                  address.host?.isEmpty == false, address.user == nil, address.password == nil else {
+                throw CloudFailure.invalidRequest
+            }
+        }
+        return try arrivalWithTabMutation(profiles: [incoming.profile]) {
+            let outcome = cloudReceiveTab(incoming, date: 0, updating: false)
+            if outcome == .applied { cloudPersistTabArrival() }
+            return outcome
+        }
+    }
+
+    private enum CloudTabPlan: Equatable {
+        case same, kept, insert, update
+        var settled: Bool { self == .same || self == .kept }
+    }
+
+    private func knownProfile(_ id: String) -> Bool {
+        let id = BackendBrowserProfiles.normalizedID(id)
+        return profile(id) != nil || (id == "default" && profile("") != nil)
+    }
+
+    /// Both arrival carriers use the tab strip's local close decisions. A live page
+    /// keeps its web view and unfinished work, even when the incoming address differs.
+    /// fix9: an existing tab changes only from a newer dated copy (C40), and never into a
+    /// profile this Mac does not have, a deleted one included (C42).
+    private func cloudTabPlan(_ incoming: BrowserTabRecord, date: Double, updating: Bool) -> CloudTabPlan {
+        let incoming = Self.cloudTab(incoming)
+        guard !locallyClosedTabs.contains(incoming.id), CloudBrowserTabsDocument.travels(incoming),
+              knownProfile(incoming.profile) else { return .kept }
+        guard let local = list.record(incoming.id) else { return .insert }
+        if Self.cloudTab(local) == incoming { return .same }
+        guard updating, !local.isolated, date > (tabDates[incoming.id] ?? 0),
+              pages[incoming.id]?.webView == nil else { return .kept }
+        return .update
+    }
+
+    private func cloudReceiveTab(_ incoming: BrowserTabRecord, date: Double, updating: Bool) -> CloudApplyStatus {
+        switch cloudTabPlan(incoming, date: date, updating: updating) {
+        case .same, .kept: return .alreadyPresent
+        case .insert: list.insert(incoming, select: false)
+        case .update: list.update(incoming.id, url: incoming.url, title: incoming.title, profile: incoming.profile, isolated: false)
+        }
+        if date > 0 { tabDates[incoming.id] = date }
+        pages[incoming.id] = NativeBrowserTab(record: incoming, owner: self)
+        if let tab = pages[incoming.id] { browserComposition?.runtime.note(tab) }
+        return .applied
+    }
+
+    /// An import is persisted without dating it as a fresh edit on this Mac.
+    private func cloudPersistTabArrival() {
+        if persists {
+            defaults.set(BrowserTabsStore.encode(list), forKey: BrowserTabsStore.defaultsKey)
+            defaults.set(cloudTabsAt, forKey: "nativeBrowser.tabs.changedAt.v1")
+            persistCloudTabMarks()
+        }
+        for listener in cloudTabListeners.values { listener.yield(()) }
+    }
+
+    func cloudTabsVerify(_ bytes: Data) throws -> Bool {
+        let incoming = try CloudBrowserTabsDocument.decode(bytes)
+        let dates = incoming.dates
+        return incoming.list.tabs.allSatisfy { cloudTabPlan($0, date: dates[$0.id] ?? 0, updating: true).settled }
+    }
+
+    func cloudVerifyTab(_ tab: BrowserTabRecord) -> Bool {
+        let expected = Self.cloudTab(tab)
+        guard !expected.isolated else { return false }
+        // fix9 C41: a tab closed here, or this Mac's own copy kept by rule, is settled (not a conflict).
+        if locallyClosedTabs.contains(expected.id) { return true }
+        guard let local = list.record(expected.id).map(Self.cloudTab), pages[expected.id] != nil else { return false }
+        guard persists else { return true }
+        let saved = BrowserTabsStore.decode(defaults.data(forKey: BrowserTabsStore.defaultsKey))
+        return saved.record(expected.id).map(Self.cloudTab) == local
+    }
+
+    /// One event for each saved tab change, including unloaded tabs arriving from another Mac.
+    func cloudTabChanges() -> AsyncStream<Void> {
+        let id = UUID()
+        return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            cloudTabListeners[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor [weak self] in self?.cloudTabListeners[id] = nil }
+            }
+        }
     }
 
     /// A recovery projection only. It never ensures a page, selects, closes or navigates one.

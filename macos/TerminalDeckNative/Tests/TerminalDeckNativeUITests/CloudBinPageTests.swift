@@ -149,9 +149,11 @@ struct CloudBinPageTests {
     @Test func emptyBinCapturesOnlyTheGroupsShownAtThePress() async throws {
         let calls = Calls(), group = P.group(count: 3)
         let page = try P.page(groups: [group], ops: ops(calls))
+        // fix11 C11: Empty Bin waits out its Undo time like every press; this test lets that time end at once.
+        page.undoWait = { _ in }
         page.startEmptyBin()
         page.binGroups.append(P.group("later", count: 2))
-        await P.finish(page)
+        for task in Array(page.pendingTasks.values) { await task.value }
         #expect(await calls.purged == [group.items])
     }
     @Test func selectedRowsUseOneCallOneActorAndTenSecondsOfUndo() async throws {

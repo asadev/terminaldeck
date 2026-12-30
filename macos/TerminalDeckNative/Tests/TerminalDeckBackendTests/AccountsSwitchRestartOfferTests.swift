@@ -493,7 +493,7 @@ final class AccountsSwitchRestartOfferTests: XCTestCase, @unchecked Sendable {
         var long: [BackendSessionAIHandover.Turn] = (0..<40).map { BackendSessionAIHandover.Turn(speaker: $0 % 2 == 0 ? "The person" : "Codex", text: "message \($0) " + String(repeating: "x", count: 3_000), fromPerson: $0 % 2 == 0, ai: "Codex") }
         long.append(BackendSessionAIHandover.Turn(speaker: "The person", text: "the last one", fromPerson: true, ai: "Codex"))
         let cut = BackendSessionAIHandover.message(turns: long, from: "Codex", to: "Claude Code", recordPath: "/d/r.md", budget: 10_000)
-        XCTAssertTrue(cut.contains("The person: the last one")); XCTAssertFalse(cut.contains("message 0 ")); XCTAssertTrue(cut.contains("are in the full record"))
+        XCTAssertTrue(cut.contains("The person: the last one")); XCTAssertFalse(cut.contains("message 0 ")); XCTAssertTrue(cut.contains("are in the saved record"))
         XCTAssertTrue(BackendSessionAIHandover.pointer("/d/session-handover/t/handover-9.md").hasPrefix("Read /d/session-handover/"))
         XCTAssertTrue(BackendSessionAIHandover.isPointer(BackendSessionAIHandover.pointer("/d/session-handover/t/handover-9.md")))
     }
@@ -624,8 +624,9 @@ final class AccountsSwitchRestartOfferTests: XCTestCase, @unchecked Sendable {
             .init("profileId", .string(home.id)), .init("cols", .number(100)), .init("rows", .number(30)), .init("lastSeenAt", .number(1))]))
         let plan = try await BackendSessionSwitchCoordinator.restartPlan(sessionID: live.id, live: live, saved: saved, target: work,
             signedIn: nil, unavailable: nil, manager: manager, planner: planner, sharedHistory: .projects(service), store: owner.authority)
-        XCTAssertNil(plan.refusal); XCTAssertEqual(plan.conversation, "follows"); XCTAssertEqual(plan.conversationID, "conv-home")
-        XCTAssertNotNil(plan.historyJoin, "the join waits for the switch")
+        // 25 Dec: the session runs in Home's own history, so that is never moved by the switch: the conversation is copied.
+        XCTAssertNil(plan.refusal); XCTAssertEqual(plan.conversation, "carried"); XCTAssertEqual(plan.conversationID, "conv-home")
+        XCTAssertNil(plan.historyJoin); XCTAssertNotNil(plan.claudeCarry)
         let homeProjects = URL(fileURLWithPath: home.configDir).appendingPathComponent("projects").path
         XCTAssertNil(try? FileManager.default.destinationOfSymbolicLink(atPath: homeProjects), "asking linked nothing")
         XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: work.configDir).appendingPathComponent("projects").path))

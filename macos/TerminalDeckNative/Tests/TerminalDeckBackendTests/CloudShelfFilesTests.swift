@@ -213,6 +213,19 @@ struct CloudShelfFilesTests {
         #expect(service.whole(Shelf.hash(big)) == big)
     }
 
+    @Test("a file held back as secret is read once more after a restart; one too large is not")
+    func heldBackIsAskedAgain() async throws {
+        let root = try Self.scratchRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = Self.stateFile(root), service = FakeService()
+        let first = await Self.livePutter(service, file)
+        let sent = Shelf.FileFact(hash: Shelf.hash(Self.bytes(10)), bytes: 10, type: "application/pdf")
+        let large = Shelf.FileFact(hash: nil, bytes: Shelf.fileMaxBytes + 1, type: "application/pdf")
+        await first.rememberFiles(["sent": sent, "held": .init(hash: nil, bytes: 10, type: "application/pdf"), "large": large])
+        #expect(await first.knownFiles().count == 3)
+        #expect(await BackendCloudShelfPutter(send: service.send, file: file).knownFiles() == ["sent": sent, "large": large])
+    }
+
     @Test("the daily allowance stops the files; they go on when it allows again")
     func dailyAllowance() async throws {
         let root = try Self.scratchRoot()

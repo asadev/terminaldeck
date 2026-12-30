@@ -7,13 +7,17 @@ import TerminalDeckNativeCore
 @Suite(.serialized) @MainActor
 struct NativePresentationEffectsTests {
     @Test func sidebarPulseStartsOncePerShowingWithItsOriginalValues() {
-        #expect(DeckWorkingPulse.pulse == .easeInOut(duration: 1.1).repeatForever(autoreverses: true))
-        #expect(DeckWorkingPulse.opacity(on: true, low: true, reduceMotion: false) == 0.35)
-        #expect(DeckWorkingPulse.opacity(on: true, low: false, reduceMotion: false) == 1)
-        #expect(DeckWorkingPulse.opacity(on: true, low: true, reduceMotion: true) == 1)
-        checkRepeat(animation: DeckWorkingPulse.pulse, staticValue: 1, targetValue: 0.35) {
-            DeckWorkingPulse.opacity(on: true, low: $0, reduceMotion: false)
-        }
+        // 25 Dec: the breath is its own layer's animation; the values he sees are the same.
+        let breath = DeckWorkingBreathView.animation()
+        #expect(breath.keyPath == "opacity")
+        #expect(breath.fromValue as? Float == 1)
+        #expect(breath.toValue as? Float == 0.35)
+        #expect(breath.duration == 1.1)
+        #expect(breath.autoreverses && breath.repeatCount == .infinity)
+        #expect(DeckWorkingBreathView.breathes(on: true, reduceMotion: false, running: true))
+        #expect(!DeckWorkingBreathView.breathes(on: false, reduceMotion: false, running: true))
+        #expect(!DeckWorkingBreathView.breathes(on: true, reduceMotion: true, running: true))
+        #expect(!DeckWorkingBreathView.breathes(on: true, reduceMotion: false, running: false), "still while the window is hidden or covered")
     }
 
     @Test func usageArcStartsOncePerShowingWithItsOriginalValues() {

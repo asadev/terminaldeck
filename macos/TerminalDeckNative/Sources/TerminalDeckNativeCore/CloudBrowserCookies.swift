@@ -27,18 +27,42 @@ public struct CloudBrowserCookie: Codable, Equatable, Sendable {
         let fields = [profileId, host, path, name, partitionKey ?? ""]
         return CloudSecretsCrypto.hash(Data(fields.map { "\($0.utf8.count):\($0)" }.joined().utf8))
     }
+    /// One cookie per identity. A site may hold the same name twice, once for its exact host and once for all its
+    /// subdomains; both have one identity, and two records under one id stopped ALL browser data (24 Dec). A cookie that
+    /// can travel comes first, then the exact host's, then the one that lasts longest. The website store is not touched.
+    /// `differing` counts the cookies left out whose value is not the kept one's.
+    public static func onePerIdentity(_ cookies: [Self], now: Double) -> (kept: [Self], differing: Int) {
+        func rank(_ cookie: Self) -> (Int, Int, Double, String) {
+            let travels = (cookie.expires.map { $0 > now } ?? true) && (try? cookie.validate()) != nil
+            return (travels ? 1 : 0, cookie.hostOnly ? 1 : 0, cookie.expires ?? 0, cookie.value)
+        }
+        var kept: [Self] = [], places: [String: Int] = [:], groups: [String: [Self]] = [:]
+        for cookie in cookies {
+            let id = cookie.identity
+            groups[id, default: []].append(cookie)
+            guard let place = places[id] else { places[id] = kept.count; kept.append(cookie); continue }
+            if rank(cookie) > rank(kept[place]) { kept[place] = cookie }
+        }
+        let differing = kept.reduce(0) { total, cookie in
+            total + (groups[cookie.identity] ?? []).filter { $0.value != cookie.value }.count
+        }
+        return (kept, differing)
+    }
     public func validate() throws {
+        // Discard-at-session-end and an expiry date are independent Foundation attributes.
         guard !profileId.isEmpty, !host.isEmpty, path.hasPrefix("/"), hostOnly == !domain.hasPrefix("."),
               !name.contains(where: { $0.isNewline || $0 == ";" || $0 == "=" }), !value.contains(where: { $0.isNewline || $0 == ";" }),
               !host.contains(where: { $0.isWhitespace || "/:@?#\\".contains($0) }),
-              expires?.isFinite != false, session == (expires == nil), sameSite != .none || secure,
+              expires?.isFinite != false, session || expires != nil, sameSite != .none || secure,
               !name.hasPrefix("__Secure-") || secure,
               !name.hasPrefix("__Host-") || secure && hostOnly && path == "/" else { throw CloudFailure.invalidRequest }
     }
     public func sameAttributes(as other: Self) -> Bool {
+        // Decision: dated cookies are persistent even when an older record has a session flag.
         profileId == other.profileId && domain.lowercased() == other.domain.lowercased() && path == other.path && name == other.name
             && value == other.value && partitionKey == other.partitionKey && hostOnly == other.hostOnly && httpOnly == other.httpOnly
-            && secure == other.secure && sameSite == other.sameSite && session == other.session
+            && secure == other.secure && sameSite == other.sameSite
+            && (session == other.session || (expires != nil && other.expires != nil))
             && ((expires == nil && other.expires == nil) || (expires != nil && other.expires != nil && abs(expires! - other.expires!) < 1))
     }
 }
@@ -82,7 +106,8 @@ public actor CloudBrowserCookieStore: CloudSecretsLogicalStore {
         self.sourceId = sourceId; self.profileId = profileId; self.store = store; self.now = now
     }
     public func capture() async throws -> [CloudSecretRecord] {
-        try await store.cookies(profileId: profileId).filter { $0.expires.map { $0 > now() } ?? true }.map { cookie in
+        let live = try await store.cookies(profileId: profileId).filter { $0.expires.map { $0 > now() } ?? true }
+        return try CloudBrowserCookie.onePerIdentity(live, now: now()).kept.map { cookie in
             try cookie.validate()
             guard cookie.profileId == profileId else { throw CloudFailure.invalidRequest }
             return .init(sourceId: sourceId, recordId: cookie.identity, domain: domain.rawValue,

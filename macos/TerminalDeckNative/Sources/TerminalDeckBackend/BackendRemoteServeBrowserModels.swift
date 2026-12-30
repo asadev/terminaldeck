@@ -117,6 +117,9 @@ public protocol BackendRemoteServeBrowserOperations: AnyObject {
     func capture(id: String, context: NativeRPCContext) async throws -> BackendRemoteServeBrowserCapture
     /// A small picture of the page for the phone's window cards: made in memory, never saved as a file.
     func thumbnail(id: String, context: NativeRPCContext) async throws -> Data
+    /// The picture a person asked to look at on the phone: as large as one frame of the link carries, made in memory
+    /// like `thumbnail` and never saved as a file (`capture` saves one, for a session to open).
+    func picture(id: String, context: NativeRPCContext) async throws -> Data
     func pick(id: String, x: Double, y: Double, up: Int, context: NativeRPCContext) async throws -> BackendRemoteServeBrowserPicked
     func write(sessionID: String, data: String, context: NativeRPCContext) async throws
     func now() -> Double
@@ -140,6 +143,9 @@ public extension BackendRemoteServeBrowserOperations {
         throw NativeRPCError(code: "unavailable", message: "This machine's browser cannot record a click flow.")
     }
     func thumbnail(id: String, context: NativeRPCContext) async throws -> Data {
+        throw NativeRPCError(code: "unavailable", message: "This machine's browser cannot make window pictures.")
+    }
+    func picture(id: String, context: NativeRPCContext) async throws -> Data {
         throw NativeRPCError(code: "unavailable", message: "This machine's browser cannot make window pictures.")
     }
     func recordedSteps(id: String, context: NativeRPCContext) async throws -> [BrowserRecordedStep] {

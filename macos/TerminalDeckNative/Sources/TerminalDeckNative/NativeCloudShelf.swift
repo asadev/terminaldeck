@@ -33,6 +33,8 @@ final class NativeCloudShelf {
     @ObservationIgnored private var seen: [BackendCloudContents.Kind: (fingerprint: String, since: Int64)] = [:]
     @ObservationIgnored private var lastSignal: [String] = []
     @ObservationIgnored private var lastBuild: Int64 = 0
+    /// How long the last view took to make (`BackendCloudShelf.buildDue`).
+    @ObservationIgnored private var lastBuildTook: Int64 = 0
     @ObservationIgnored private var launchPending = true
     @ObservationIgnored private var unsettled = false
     /// Kinds whose changed long list waits for its hour (`BackendCloudShelf.longListWaits`).
@@ -44,6 +46,8 @@ final class NativeCloudShelf {
     @ObservationIgnored private var busy: (token: UUID, since: Int64)?
     /// The page item each listed text hash is read from (texts are read again only when the service asks).
     @ObservationIgnored private var textSources: [String: (kind: BackendCloudContents.Kind, item: String)] = [:]
+    /// The items those texts were listed from, by id (s54: found at once, never by a search through the page).
+    @ObservationIgnored private var textItems: BackendCloudShelf.ItemsById?
     /// Open files (15 Nov): files still going up ("12 of 80" in the Cloud status line); nil when idle.
     private(set) var filesProgress: (done: Int, total: Int)?
     /// Each listed file's place on this Mac, by kind + hash (read again only when the service asks for its bytes).
@@ -65,9 +69,9 @@ final class NativeCloudShelf {
         dayBudget = CloudDayBudget(file: file.deletingLastPathComponent().appendingPathComponent("file-day-budget.json"))
         let sealed = BackendCloudShelfSealedPutter(send: send, file: file.deletingLastPathComponent().appendingPathComponent("shelf-sealed.json"))
         sealedPutter = sealed
-        sealedRounds = BackendCloudShelfSealedRound(putter: sealed, material: {
-            guard let graph = await MainActor.run(body: { NativeCloudSecrets.shared.graph }) else { return .notNow }
-            return await graph.shelfSealed()
+        sealedRounds = BackendCloudShelfSealedRound(putter: sealed, marked: { held, kinds in
+            guard let graph = await MainActor.run(body: { NativeCloudSecrets.shared.graph }) else { return .init(sealed: .notNow) }
+            return await graph.shelfMaterial(held: held, kinds: kinds)
         }, note: { NativeCompositionRoot.note($0) })
         attached = true
         launchPending = true
@@ -88,7 +92,7 @@ final class NativeCloudShelf {
         loop?.cancel(); loop = nil
         putter = nil; probe = nil; attached = false
         sealedPutter = nil; sealedRounds = nil; sealedFrom = nil
-        seen = [:]; lastSignal = []; lastBuild = 0; textSources = [:]; unsettled = false; hourly = []
+        seen = [:]; lastSignal = []; lastBuild = 0; textSources = [:]; textItems = nil; unsettled = false; hourly = []
         fileSources = [:]; dayBudget = nil; filesLookTried = 0; filesProgress = nil
     }
 
@@ -148,11 +152,14 @@ final class NativeCloudShelf {
         // 15 Dec (SYNC-DRAIN.md, Part 3): while records go up the view moves at every look; it is built at most every ten
         // minutes then, and put as it is (`BackendCloudShelf.buildDue`, `putDue`).
         let sending = snapshot.waitingRecords > 0
-        guard BackendCloudShelf.buildDue(sending: sending, launch: launchPending, wanted: unsettled || owed || dailyDue || sealedSettling || signal != lastSignal,
-                                         lastBuild: lastBuild, now: now) else {
+        guard BackendCloudShelf.buildDue(sending: sending, launch: launchPending, wanted: unsettled || owed || dailyDue || signal != lastSignal,
+                                         lastBuild: lastBuild, took: lastBuildTook, now: now) else {
             // 15 Nov fix: a sealed retry (a source that could not be read, a refused put, an owner that became ready)
-            // runs without rebuilding the plain view.
-            if let sealedRounds, await sealedRounds.retryDue() {
+            // runs without rebuilding the plain view. s65: so does a sealed list that settles or is on its way: it asked for
+            // the whole view (18,000 items) every 30 s, for as long as that list took.
+            var sealedDue = sealedSettling
+            if !sealedDue, let sealedRounds { sealedDue = await sealedRounds.retryDue() }
+            if sealedDue, let sealedRounds {
                 await sealedRounds.run(throughSeq: snapshot.fetched?.rawValue ?? "0", from: sealedFrom, atLaunch: false, signal: signal)
             }
             await sendFiles(putter)
@@ -162,6 +169,7 @@ final class NativeCloudShelf {
         let probe = self.probe ?? NativeCloudContentsModel()
         self.probe = probe
         await probe.refresh(includeBin: false)
+        lastBuildTook = max(0, Self.now() - now)
         guard self.putter === putter, allowed, let model = probe.model else { return }
         // A read that failed looks like an empty Cloud: nothing is put from it, and the next look tries again.
         guard probe.contentsRead else {
@@ -170,16 +178,17 @@ final class NativeCloudShelf {
             return
         }
         unreadSaid = false
-        let entries = BackendCloudShelf.entries(model: model, status: statuses(model, handles: probe.handles))
+        let status = statuses(model, handles: probe.handles)
+        // s54: the page has 18,000 items on the Mac mini; whatever only computes over them runs off the main thread.
+        let (entries, items) = await Self.listed(model, status: status)
 
         // Open files (15 Nov): the Cloud folder's and artifacts' FILES, hashed at low priority off the main thread, each
         // only when its size or change time moved; only for kinds the service keeps files for and this Mac syncs.
         var asks: [BackendCloudShelf.FileAsk] = []
-        let byId = Dictionary(model.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for kind in BackendCloudShelf.fileKinds.sorted(by: { $0.rawValue < $1.rawValue }) where Self.syncsHere(kind) {
             guard await putter.filesLive(kind), let root = Self.fileRoot(kind) else { continue }
             for entry in entries[kind] ?? [] {
-                guard let id = entry.fileItem, let item = byId[id], let relative = probe.handles[id]?.relative else { continue }
+                guard let id = entry.fileItem, let item = items[id], let relative = probe.handles[id]?.relative else { continue }
                 asks.append(.init(item: id, kind: kind, root: root, relative: relative, isText: item.isText))
             }
         }
@@ -193,33 +202,16 @@ final class NativeCloudShelf {
         let askedBy = Dictionary(asks.map { ($0.item, $0) }, uniquingKeysWith: { first, _ in first })
 
         // Texts: read and hashed only when the item changed since its hash was kept.
-        var facts: [String: BackendCloudShelf.TextFact] = [:]
-        var sources: [String: (kind: BackendCloudContents.Kind, item: String)] = [:]
-        var rows: [BackendCloudContents.Kind: [BackendCloudShelf.Row]] = [:]
-        for kind in BackendCloudShelf.servedKinds {
-            var made: [BackendCloudShelf.Row] = []
-            for entry in entries[kind] ?? [] {
-                var row = entry.row
-                if let item = entry.textItem, let stamp = entry.textStamp {
-                    var fact = await putter.knownText(stamp)
-                    if fact == nil, let text = await Self.text(of: item, probe: probe) { fact = BackendCloudShelf.fact(text) }
-                    if let fact, fact.bytes <= BackendCloudShelf.textMaxBytes {
-                        row.textHash = fact.hash; row.textBytes = fact.bytes; row.textPieces = fact.pieces
-                        facts[stamp] = fact
-                        sources[fact.hash] = (kind, item)
-                    }
-                }
-                if let id = entry.fileItem, let fact = found.byItem[id]?.fact, let ask = askedBy[id] {
-                    row = BackendCloudShelf.withFile(row, fact)
-                    if let hash = row.fileHash { files[kind.rawValue + "|" + hash] = (kind, ask.root, ask.relative) }
-                }
-                made.append(row)
-            }
-            rows[kind] = made
+        let views = await BackendCloudShelf.ready(entries: entries, known: await putter.knownTexts(), files: found.byItem.mapValues(\.fact)) { id in
+            guard let item = items[id] else { return nil }
+            return await Self.text(of: item, probe: probe)
+        }
+        for file in views.files {
+            if let ask = askedBy[file.item] { files[file.kind.rawValue + "|" + file.hash] = (file.kind, ask.root, ask.relative) }
         }
         guard self.putter === putter, allowed else { return }
-        await putter.remember(facts)
-        textSources = sources
+        await putter.remember(views.facts)
+        textSources = views.sources; textItems = items
         await putter.rememberFiles(found.keep)
         fileSources = files
         // Hashing not finished this round (the first fill): look again soon; the list is put once its view settles.
@@ -229,8 +221,8 @@ final class NativeCloudShelf {
         let atLaunch = launchPending
         unsettled = false
         for kind in BackendCloudShelf.servedKinds {
-            let whole = rows[kind] ?? [], list = BackendCloudShelf.fitting(whole)
-            let fingerprint = BackendCloudShelf.fingerprint(list)
+            guard let view = views.lists[kind] else { continue }
+            let list = view.rows, fingerprint = view.fingerprint
             let known = await putter.state.kinds[kind.rawValue]
             let changed = known?.fingerprint != fingerprint
             let daily = BackendCloudShelf.dailyPut(kind, rows: list.count, lastPut: known?.putAt, now: Self.now())
@@ -257,7 +249,7 @@ final class NativeCloudShelf {
             case .put(let count, _):
                 seen[kind] = nil
                 if changed || daily { NativeCompositionRoot.note("cloud shelf: \(kind.rawValue) put, \(count) items, through position \(throughSeq)"
-                    + (whole.count > list.count ? "; \(whole.count - list.count) older ones do not fit the phones' list" : "")) }
+                    + (view.whole > list.count ? "; \(view.whole - list.count) older ones do not fit the phones' list" : "")) }
             case .behind:
                 seen[kind] = nil
                 NativeCompositionRoot.note("cloud shelf: \(kind.rawValue) not put: another Mac put a newer view")
@@ -323,15 +315,19 @@ final class NativeCloudShelf {
 
     /// A listed text, read again when the service asks for it (the same read the page's details use).
     func text(hash: String) async -> String? {
-        guard let source = textSources[hash], let probe, let item = probe.model?.items.first(where: { $0.id == source.item }) else { return nil }
-        return await Self.text(of: item.id, probe: probe)
+        guard let source = textSources[hash], let probe, let item = textItems?[source.item] else { return nil }
+        return await Self.text(of: item, probe: probe)
+    }
+    /// Off the main thread (nonisolated): the shelf's entries and the page's items by id.
+    nonisolated static func listed(_ model: BackendCloudContents, status: [String: String]) async
+        -> (entries: [BackendCloudContents.Kind: [BackendCloudShelf.Entry]], items: BackendCloudShelf.ItemsById) {
+        (BackendCloudShelf.entries(model: model, status: status), BackendCloudShelf.ItemsById(model.items))
     }
     /// The text the page shows when the item is opened: a memory note without its label block, an instruction file
     /// through THE one read fence. nil = not readable here (the row is listed without text).
     /// Slice 2: a task's description and comments (from the Tasks page's own store), and a Cloud folder or artifact text
     /// file read from its folder on this Mac with the folder sync's own reader (at most 1 MB; binary files never).
-    static func text(of itemId: String, probe: NativeCloudContentsModel) async -> String? {
-        guard let item = probe.model?.items.first(where: { $0.id == itemId }) else { return nil }
+    static func text(of item: BackendCloudContents.Item, probe: NativeCloudContentsModel) async -> String? {
         switch item.kind {
         case .memory:
             guard item.isText, item.canOpen, let path = probe.handles[item.id]?.relative, let text = await probe.files.text(path) else { return nil }

@@ -73,6 +73,8 @@ public protocol BrowserDriverHost: AnyObject {
     /// tool, and a question already held there for the person is answered that way first, so the step is not blocked
     /// behind it. Default: nothing (a host whose pages never ask the person).
     func toolStepStarts(_ id: String)
+    /// The window's name (W7) when a connected agent is calling, which hears it in every answer. Nil for everyone else.
+    func agentWindowName(_ id: String) -> String?
 
     func closeTab(_ id: String)
     func unbind(_ id: String)
@@ -89,6 +91,7 @@ public extension BrowserDriverHost {
     /// each `kind`, `message`, `site`, `answer`; taken once. A host whose pages never ask the person: none.
     func takePageNotes(_ id: String) -> [[String: Any]] { [] }
     func toolStepStarts(_ id: String) {}
+    func agentWindowName(_ id: String) -> String? { nil }
 }
 
 public extension BrowserDriverHost {
@@ -136,12 +139,26 @@ public final class BrowserDriverEngine {
         let target = try BrowserDriverTargeting.resolve(command, bindings: await host.bindings())
         switch verb {
         case .open: return try await open(command, target)
-        case .read: return try await read(command, target)
+        case .read: return named(try await read(command, target), target)
         case .step: return try await step(command, target)
         case .screenshot: return try await screenshot(command, target)
-        case .handover: return try await handover(command, target)
+        case .handover: return named(try await handover(command, target), target)
         case .close: return try close(target)
         }
+    }
+
+    /// A connected agent hears its window's name also where the answer has no `window` of its own.
+    private func named(_ answer: [String: Any], _ target: BrowserDriverTarget) -> [String: Any] {
+        let id: String?
+        switch target {
+        case .own: id = host.ownTabID
+        case .agentWindow(_, let tab): id = tab
+        default: id = nil
+        }
+        guard let id, let name = host.agentWindowName(id), var value = answer["value"] as? [String: Any], value["window"] == nil else { return answer }
+        value["window"] = name
+        var out = answer; out["value"] = value
+        return out
     }
 
     // MARK: Pages
@@ -152,19 +169,27 @@ public final class BrowserDriverEngine {
             guard let id = host.ownTabID, host.tabExists(id) else {
                 throw BrowserDriverRefusal("there is no page being driven; call browser.open first")
             }
-            return (id, nil)
+            return (id, host.agentWindowName(id))
+        case .agentWindow(let name, let id):
+            guard host.tabExists(id) else {
+                throw BrowserDriverRefusal("\(name) is not open any more. browser_open opens another.")
+            }
+            return (id, name)
         case .window(let window, _):
             guard host.tabExists(window.tabID) else {
                 throw BrowserDriverRefusal("\(window.name) is not open any more. Read the window list again before naming one.")
             }
             return (window.tabID, window.name)
-        case .newWindow:
+        case .newWindow, .newAgentWindow:
             throw BrowserDriverRefusal("name a window, or open one first")
         }
     }
 
     func refuseWhileHuman(_ id: String) throws(BrowserDriverRefusal) {
         if host.handoverPrompt(id) != nil {
+            if let name = host.agentWindowName(id) {
+                throw BrowserDriverRefusal("the person has \(name) right now. Do not ask again: notifications_wait tells you when they are done. Another window (browser_open with newWindow) works meanwhile.")
+            }
             throw BrowserDriverRefusal("the person has this page right now. Wait — call browser.handover again to keep waiting, or say something to them. Do not try another way round.")
         }
     }
@@ -195,7 +220,16 @@ public final class BrowserDriverEngine {
             let isolate = command.flag("isolate")
             var created = false
             let id: String
-            if let own = host.ownTabID, host.tabExists(own) {
+            // A connected agent's window keeps the storage it was opened with (and its name): asking for the other kind
+            // opens another window, which is then the one a call without a name means.
+            let other = host.ownTabID.map { own in
+                host.agentWindowName(own) != nil && command.args["isolate"] != nil && host.isIsolated(own) != isolate
+            } ?? false
+            if let own = host.ownTabID, host.tabExists(own), host.agentWindowName(own) != nil, !other {
+                try refuseWhileHuman(own)
+                host.load(own, url: url)
+                id = own
+            } else if let own = host.ownTabID, host.tabExists(own), !other {
                 try refuseWhileHuman(own)
                 // Isolation is the page's cookie store: changing it replaces the page.
                 if host.isIsolated(own) != isolate { host.setIsolated(own, isolate) }
@@ -208,9 +242,35 @@ public final class BrowserDriverEngine {
             }
             let settled = await host.settle(id, timeoutMs: BrowserStepRules.settleMs)
             var value: [String: Any] = ["url": host.pageURL(id), "title": host.title(id), "settled": settled,
-                                        "created": created, "window": NSNull()]
+                                        "created": created, "window": host.agentWindowName(id) ?? NSNull()]
             addPageRequests(id, to: &value)
             return BrowserDriverResult.value(value, summary: ["url": host.pageURL(id), "title": host.title(id), "settled": settled])
+
+        case .newAgentWindow:
+            let isolated = command.flag("isolate")
+            let id = host.createTab(url: url, isolated: isolated)
+            // The first window is also the one a call without a name means; a further one never takes that place, so
+            // two sessions of one agent do not drive each other's page.
+            if host.ownTabID.map(host.tabExists) != true { host.ownTabID = id }
+            let settled = await host.settle(id, timeoutMs: BrowserStepRules.settleMs)
+            let name = host.agentWindowName(id)
+            var value: [String: Any] = ["url": host.pageURL(id), "title": host.title(id), "settled": settled, "created": true]
+            value["window"] = name ?? NSNull()
+            if let name { value["line"] = "Opened \(url.absoluteString) in \(name). Name it with window in the next calls." }
+            addPageRequests(id, to: &value)
+            return BrowserDriverResult.value(value, summary: ["url": host.pageURL(id), "title": host.title(id), "settled": settled, "window": name ?? ""])
+
+        case .agentWindow(let name, _):
+            let (id, _) = try page(for: target)
+            try refuseWhileHuman(id)
+            if command.flag("isolate"), !host.isIsolated(id) {
+                throw BrowserDriverRefusal("\(name) keeps the storage it was opened with. Use newWindow with isolate: true for a separate one.")
+            }
+            host.load(id, url: url)
+            let settled = await host.settle(id, timeoutMs: BrowserStepRules.settleMs)
+            var value: [String: Any] = ["url": host.pageURL(id), "title": host.title(id), "settled": settled, "created": false, "window": name]
+            addPageRequests(id, to: &value)
+            return BrowserDriverResult.value(value, summary: ["url": host.pageURL(id), "title": host.title(id), "settled": settled, "window": name])
 
         case .window(let window, _):
             let (id, _) = try page(for: target)
@@ -228,11 +288,23 @@ public final class BrowserDriverEngine {
     /// A load may have reached a native question rather than a finished page.
     /// Preserve that distinction in browser_open as well as browser_step.
     private func addPageRequests(_ id: String, to value: inout [String: Any]) {
-        let notes = host.takePageNotes(id)
-        if !notes.isEmpty { value["pageAsked"] = notes }
-        if notes.contains(where: { $0["answer"] as? String == "waiting for the person" }) {
+        Self.tell(host.takePageNotes(id), in: &value)
+    }
+
+    /// What the page asked or opened, in the answer: a question for the person, a question this agent answers itself,
+    /// or a pop-up that is this agent's own window now.
+    static func tell(_ notes: [[String: Any]], in value: inout [String: Any]) {
+        guard !notes.isEmpty else { return }
+        value["pageAsked"] = notes
+        if let ask = notes.last(where: { $0["answer"] as? String == BrowserPagePersonRule.agentAnswers }) {
+            value["status"] = "the page is asking"
+            value["line"] = BrowserPagePersonRule.askingAgent(kind: ask["kind"] as? String ?? "", words: ask["message"] as? String ?? "")
+        } else if notes.contains(where: { $0["answer"] as? String == "waiting for the person" }) {
             value["status"] = "waiting for the person"
             value["line"] = "Waiting for the person. Open the tab and review its request; do not repeat the action."
+        } else if let opened = notes.last(where: { $0["window"] is String })?["window"] as? String {
+            value["opened"] = opened
+            value["line"] = "Opened, window \(opened). It is yours: name it with window. This page is still open too."
         }
     }
 
@@ -337,7 +409,8 @@ public final class BrowserDriverEngine {
             throw BrowserDriverRefusal("verb must be one of: \(BrowserStepRules.verbs.joined(separator: ", "))")
         }
         let said: String
-        if BrowserStepRules.selectorOptional.contains(verb) {
+        let point = try BrowserStepPoint.read(command, verb: verb)
+        if BrowserStepRules.selectorOptional.contains(verb) || point != nil {
             said = (try command.optionalString("selector") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
             said = try command.string("selector").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -391,23 +464,38 @@ public final class BrowserDriverEngine {
         if !selector.isEmpty {
             let readiness: Readiness
             if force || verb == "upload" || verb == "scroll" { readiness = .attached }
-            else if ["select", "rightclick", "drag", "focus", "clear"].contains(verb) { readiness = .visible }
+            else if point != nil || ["select", "rightclick", "drag", "focus", "clear"].contains(verb) { readiness = .visible }
             else { readiness = .hit }
             found = try await actionable(selector, said: said, in: id, timeoutMs: timeoutMs, readiness: readiness)
         }
         let label = (found["label"] as? String) ?? ""
-        let rect = Self.rect(found["rect"])
+        var rect = Self.rect(found["rect"])
         var extra: [String: Any] = [:]
+        // At a point: a rectangle with no size, whose middle is the point. The page-level fallback gets the point too.
+        var at: [String: Any] = [:]
+        if let point {
+            var page = found
+            if selector.isEmpty { page = try await evaluate(id, BrowserDriverScripts.probe, ["selector": "html"]) }
+            let size = page["viewport"] as? [String: Any]
+            let viewport = CGSize(width: (size?["width"] as? NSNumber)?.doubleValue ?? 0, height: (size?["height"] as? NSNumber)?.doubleValue ?? 0)
+            let place = try BrowserStepPoint.onPage(point, in: selector.isEmpty ? nil : rect, said: said, viewport: viewport)
+            rect = CGRect(origin: place, size: .zero)
+            at = ["at": ["x": place.x, "y": place.y], "modifiers": modifiers.flags]
+        }
 
         switch verb {
+        case "click" where point != nil:
+            if !host.click(id, cssRect: rect, modifiers: modifiers) {
+                extra = try await dom(id, ["action": "click", "selector": selector].merging(at) { $1 })
+            }
         case "click":
             try await click(id, rect, selector, modifiers: modifiers)
         case "dblclick":
-            if !host.doubleClick(id, cssRect: rect) { extra = try await dom(id, ["action": "dblclick", "selector": selector]) }
+            if !host.doubleClick(id, cssRect: rect) { extra = try await dom(id, ["action": "dblclick", "selector": selector].merging(at) { $1 }) }
         case "rightclick":
             extra = try await dom(id, ["action": "contextmenu", "selector": selector])
         case "hover":
-            if !host.hover(id, cssRect: rect) { extra = try await dom(id, ["action": "hover", "selector": selector]) }
+            if !host.hover(id, cssRect: rect) { extra = try await dom(id, ["action": "hover", "selector": selector].merging(at) { $1 }) }
         case "focus":
             extra = try await dom(id, ["action": "focus", "selector": selector])
         case "clear":
@@ -481,16 +569,19 @@ public final class BrowserDriverEngine {
         if ["click", "dblclick", "check", "uncheck", "type", "press", "submit"].contains(verb) {
             _ = try? await host.evaluate(id, BrowserDriverScripts.with(BrowserDriverScripts.activeSecret, args: [:]))
         }
-        let notes = host.takePageNotes(id)
+        var notes = host.takePageNotes(id)
+        // A window opened by the click arrives a moment after it: a connected agent hears of it in this answer, not in
+        // the next, unrelated one.
+        if notes.isEmpty, ["click", "dblclick", "press", "submit"].contains(verb), host.agentWindowName(id) != nil {
+            await host.pause(ms: 150)
+            notes = host.takePageNotes(id)
+        }
         if notes.contains(where: { $0["kind"] as? String == "file-chooser" && $0["answer"] as? String == "not opened" }) {
             throw BrowserDriverRefusal(BrowserPagePersonRule.fileChooserRefusal)
         }
         var result: [String: Any] = ["verb": verb, "selector": said, "label": label, "url": host.pageURL(id)]
-        if !notes.isEmpty { result["pageAsked"] = notes }
-        if notes.contains(where: { $0["answer"] as? String == "waiting for the person" }) {
-            result["status"] = "waiting for the person"
-            result["line"] = "Waiting for the person. Open the tab and review its request; do not repeat the action."
-        }
+        Self.tell(notes, in: &result)
+        if let place = at["at"] { result["at"] = place }
         for (key, item) in extra where result[key] == nil { result[key] = item }
         result["window"] = windowName ?? NSNull()
         var summary: [String: Any] = ["verb": verb, "selector": said, "label": label, "url": host.pageURL(id)]
@@ -499,6 +590,10 @@ public final class BrowserDriverEngine {
         if verb == "press", let chord { summary["key"] = chord.key }
         if verb == "upload" { summary["files"] = files.map { ($0 as NSString).lastPathComponent } }
         if !notes.isEmpty { summary["pageAsked"] = notes.count }
+        // An editable part that is not a form field is named by its own text, which can be what was typed there.
+        let tag = ((found["tag"] as? String) ?? "").lowercased()
+        let typedText = found["editable"] as? Bool == true && tag != "input" && tag != "textarea"
+        summary["action"] = BrowserAgentWords.step(verb, label: typedText ? "" : label, key: chord?.key)
         return BrowserDriverResult.value(result, summary: summary)
     }
 
@@ -636,19 +731,27 @@ public final class BrowserDriverEngine {
             throw BrowserDriverRefusal("the person is already being asked about \(other). Wait for that one before asking about this one.")
         }
         let started = host.now()
-        let outcome = await host.handOver(id, prompt: said.isEmpty ? "Hoot needs you to do something on this page." : said,
+        let window = host.agentWindowName(id)
+        let outcome = await host.handOver(id, prompt: said.isEmpty ? "\(window == nil ? "Hoot" : "An agent") needs you to do something on this page." : said,
                                           windowMs: BrowserStepRules.handoverWindowMs)
         let waitedMs = Int(host.now() - started)
         let url = host.tabExists(id) ? host.pageURL(id) : ""
-        return BrowserDriverResult.value(
-            ["resumed": outcome == "resumed", "reason": outcome, "opened": outcome == "resumed" || host.handoverOpened(id), "url": url,
-             "title": host.tabExists(id) ? host.title(id) : "", "waitedMs": waitedMs],
+        var value: [String: Any] = ["resumed": outcome == "resumed", "reason": outcome, "opened": outcome == "resumed" || host.handoverOpened(id), "url": url,
+             "title": host.tabExists(id) ? host.title(id) : "", "waitedMs": waitedMs]
+        if let window {
+            value["window"] = window
+            if outcome == "still-waiting" {
+                value["line"] = "The person still has \(window). Do not call browser_handover again for it: call notifications_wait. One notification (type browser.handover, window \(window)) comes when they press Done or Stop, or close the tab."
+            }
+        }
+        return BrowserDriverResult.value(value,
             summary: ["outcome": outcome, "waitedMs": waitedMs, "url": url])
     }
 
     // MARK: browser_close
 
     func close(_ target: BrowserDriverTarget) throws(BrowserDriverRefusal) -> [String: Any] {
+        if let own = try agentClose(target) { return own }
         guard case .window(let window, _) = target else {
             throw BrowserDriverRefusal("your own tab is closed by the person, not by you. Name one of the session’s windows instead.")
         }
@@ -658,5 +761,21 @@ public final class BrowserDriverEngine {
             host.unbind(window.tabID)
         }
         return BrowserDriverResult.value(["closed": window.name], summary: ["window": window.name])
+    }
+
+    /// A connected agent closes a window of its own, by name or its unnamed one. Hoot's own tab stays the person's to close.
+    private func agentClose(_ target: BrowserDriverTarget) throws(BrowserDriverRefusal) -> [String: Any]? {
+        let id: String, name: String
+        switch target {
+        case .own:
+            guard let own = host.ownTabID, host.tabExists(own), let said = host.agentWindowName(own) else { return nil }
+            (id, name) = (own, said)
+        case .agentWindow(let said, let tab):
+            guard host.tabExists(tab) else { throw BrowserDriverRefusal("\(said) is not open any more.") }
+            (id, name) = (tab, said)
+        default: return nil
+        }
+        host.closeTab(id)
+        return BrowserDriverResult.value(["closed": name], summary: ["window": name])
     }
 }

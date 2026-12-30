@@ -35,6 +35,7 @@ struct NativeCloudReleasedSecrets: Sendable {
     let lifetime = lifetimes.begin()
     var result: [any CloudSecretsLogicalStore] = [looseFiles]
     if let providerLogins {
+      await providerLogins.setRoutingGate { await NativeCloudFileKindsGate.appSourcesOpen() }
       let vanished = BackendCloudKeysVanished(who: { id, seen, gone in
         guard let path = try? await providerLogins.credentialPath(id) else { return .cannotKnow }
         return await CloudDeleteWitnessSlot.shared.who(removed: URL(fileURLWithPath: path),

@@ -32,6 +32,8 @@ public actor BackendMachineCoordinator {
     private var reachGuest: BackendReachGuest?
     /// Reach links' names (they have no paired record): link id → the machine's name.
     private var reachNames: [String: String] = [:]
+    /// Each reach link's room (from the machine's own signed record): the same one as a paired machine's id is the same computer.
+    private var reachHosts: [String: String] = [:]
     /// When each reach link was last asked for (a link with nothing attached is let go after `reachIdleMs`).
     private var reachUsed: [String: Double] = [:]
     private var reachReaper: Task<Void, Never>?
@@ -69,13 +71,17 @@ public actor BackendMachineCoordinator {
         for upload in uploads.values { await upload.disconnected() }
         for reach in reaches.values { await reach.stop() }
         for link in links.values { await link.disconnect() }
-        reachReaper?.cancel(); reachReaper = nil; reachNames = [:]; reachUsed = [:]; chatWatches = [:]
+        reachReaper?.cancel(); reachReaper = nil; reachNames = [:]; reachHosts = [:]; reachUsed = [:]; chatWatches = [:]
         links = [:]; uploads = [:]; reaches = [:]; unreachable = [:]; opened = false; await store.close()
     }
     public func view() async throws -> NativeRPCValue {
         let machines = try await store.list().map(\.value)
         var states: [NativeRPCValue] = []
-        for key in links.keys.sorted() { states.append(await links[key]!.state().value) }
+        // The links themselves, taken before the first wait: another job may let one go (forget, sign-out, the reaper).
+        for (id, link) in links.sorted(by: { $0.key < $1.key }) {
+            let state = await link.state().value
+            if links[id] === link { states.append(state) }
+        }
         for (id, reason) in unreachable.sorted(by: { $0.key < $1.key }) where links[id] == nil {
             states.append(BackendMachineLinkState(id: id, phase: .error, reason: reason, sessions: [], folders: nil, capabilities: [], ports: [],
                 copilot: .null, hostPlatform: "", hostVersion: "", hostKind: nil, retryAt: nil).value)
@@ -84,7 +90,8 @@ public actor BackendMachineCoordinator {
         // them unchanged), marked `reach` (the paired-machines page leaves them out: nothing there to forget or rename).
         let reached = reachNames.keys.sorted().filter { links[$0] != nil }.map { id in
             NativeRPCValue.object([.init("id", .string(id)), .init("name", .string(reachNames[id] ?? "Mac")), .init("fingerprint", .string("")),
-                                   .init("platform", .string("darwin")), .init("drivesWindows", .bool(false)), .init("reach", .bool(true))])
+                                   .init("platform", .string("darwin")), .init("drivesWindows", .bool(false)), .init("reach", .bool(true)),
+                                   .init("hostId", reachHosts[id].map(NativeRPCValue.string) ?? .null)])
         }
         return .object([.init("machines", .array(machines + reached)), .init("links", .array(states)), .init("here", .string(localName)), .init("blocked", await pairingBlocked().map(NativeRPCValue.string) ?? .null)])
     }
@@ -93,7 +100,8 @@ public actor BackendMachineCoordinator {
         guard let link = links[id] else { throw NativeRPCError(code: "machine-offline", message: "This desktop is not linked to that machine") }; return link }
     public func connect(_ id: String) async throws {
         guard opened else { throw NativeRPCError(code: "machines-closed", message: "Open the machine coordinator before dialing") }
-        if let link = links[id] { await link.connect(); return }
+        // Asked for by the person: a link that is waiting for its next try dials now.
+        if let link = links[id] { await link.connect(); await link.nudge(); return }
         if BackendReachGuest.isReachLink(id) { _ = try await openReach(deviceIds: [String(id.dropFirst(BackendReachGuest.linkPrefix.count))]); return }
         let secrets = try await store.secrets(id), store = self.store
         unreachable[id] = nil
@@ -137,7 +145,7 @@ public actor BackendMachineCoordinator {
             let id = BackendReachGuest.linkID(machine.deviceId)
             ids.append(id)
             reachUsed[id] = Date().timeIntervalSince1970 * 1000
-            reachNames[id] = machine.shownName
+            reachNames[id] = machine.shownName; reachHosts[id] = machine.hostId
             if let link = links[id] { await link.connect(); continue }
             let secrets = try await reacher.secrets(machine)
             // Another request dialled it while this one waited for the key.
@@ -184,6 +192,7 @@ public actor BackendMachineCoordinator {
         for (id, used) in reachUsed where now - used >= Self.reachIdleMs {
             // A live terminal or a watched chat shown here keeps it.
             if let link = links[id], await link.attachedCount > 0 || !(chatWatches[id]?.isEmpty ?? true) { reachUsed[id] = now; continue }
+            guard reachUsed[id] == used else { continue }   // asked for, or let go, while this waited
             await dropReach(id); dropped = true
         }
         if reachNames.isEmpty { reachReaper?.cancel(); reachReaper = nil }
@@ -192,7 +201,7 @@ public actor BackendMachineCoordinator {
     private func dropReach(_ id: String) async {
         await uploads.removeValue(forKey: id)?.disconnected(); await reaches.removeValue(forKey: id)?.stop(); await links.removeValue(forKey: id)?.disconnect()
         await tunnelsDropped(id)
-        reachNames[id] = nil; reachUsed[id] = nil; online[id] = nil; chatWatches[id] = nil
+        reachNames[id] = nil; reachHosts[id] = nil; reachUsed[id] = nil; online[id] = nil; chatWatches[id] = nil
     }
     /// The chats this Mac watches live on a machine (a watched chat keeps a reach link, as an attached terminal does).
     public func noteChatWatch(_ id: String, chat: String, watching: Bool) {

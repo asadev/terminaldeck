@@ -10,9 +10,6 @@ struct NativeCloudChangeLine: Sendable, Equatable, Identifiable {
     let text: String
     /// What this Mac's file held before (lane F's `previousHash`); nil when the file was new here.
     let earlierHash: String?
-    /// The one rule (14 Nov): a newer version from another device replaced this Mac's own, which is still kept. Shown as
-    /// its own line on the page with Show (the kept text, with Restore), not only inside the folded list.
-    var keptLine: Bool = false
 }
 
 /// What the lanes that join the account later (projects and agents, boot files) report for the Cloud page's one
@@ -237,17 +234,6 @@ struct NativeCloudOverviewSection: View {
                         Text(Self.words(item.text)).fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: DeckTokens.Spacing.s12)
                         button(item.action)
-                    }
-                }
-            }
-            // The one rule: "<Mac>'s newer CLAUDE.md (<project>) is in use; this Mac's version is kept until <date>" · Show.
-            // Never counted as needing him.
-            ForEach(parts.changes.filter { $0.keptLine }) { change in
-                HStack(alignment: .firstTextBaseline, spacing: DeckTokens.Spacing.s12) {
-                    Text(change.text).font(DeckTokens.Typography.callout).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: DeckTokens.Spacing.s12)
-                    if let putBack = parts.putBack {
-                        Button("Show") { NativeCloudSheetGuard.shared.pagePress(model: model) { putBack(change.id) } }.controlSize(.small)
                     }
                 }
             }

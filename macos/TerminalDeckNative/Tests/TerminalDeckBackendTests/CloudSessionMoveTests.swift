@@ -389,6 +389,57 @@ final class CloudSessionMoveTests: XCTestCase {
         }
     }
 
+    /// A session taken from a guest while it opens it leaves no "still opening" mark: every session's end would wait for it.
+    func testAFolderTakenBackWhileTheGuestOpensItsSessionLeavesNoOpeningMark() async throws {
+        actor SlowWire {
+            let opening: XCTestExpectation
+            var frames: [NativeRPCValue] = [], held: CheckedContinuation<Void, Never>?, holds = true
+            init(_ opening: XCTestExpectation) { self.opening = opening }
+            func receive(_ text: String) async throws {
+                let frame = try NativeRPCValue.parseJSON(Data(text.utf8))
+                frames.append(frame)
+                if frame["t"].string == "attached", holds { holds = false; opening.fulfill(); await withCheckedContinuation { held = $0 } }
+            }
+            func release() { held?.resume(); held = nil }
+        }
+        let trust = BackendRemoteTrustStore(directory: root.appendingPathComponent("remote-taken-back"))
+        let cwd = root.appendingPathComponent("lent").path
+        let row = BackendSessionMeta(id: "lent-session", input: .init(cwd: cwd),
+            spawn: .init(provider: "codex", command: "/bin/cat", args: [], path: "/usr/bin"))
+        let terminal = TerminalFixture(session: row)
+        let host = BackendRemoteHost(trust: trust, manager: BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in }),
+            state: NativeStateStore(), home: root.path, hostName: "Test Mac", appVersion: "test", privateRoots: [], ptySource: terminal)
+        try await host.start()
+        defer { Task { await host.stop(); await trust.close() } }
+        let offer = try await trust.createPairingOffer()
+        let phone = try await trust.redeem(offer.token, name: "Guest", address: "fixture", publicKey: nil)
+        let device = phone.device.id
+        _ = try await trust.approve(device, kind: .guest)
+        try await trust.setPhoneAccess(device, level: .look)
+        try await trust.remoteServeSetFolderGrants(device, folders: [.string(cwd)])
+        try await trust.remoteServeSetSessionGrants(device, mode: .string("all"), sessions: [])
+        let opening = expectation(description: "the session is being opened")
+        let wire = SlowWire(opening)
+        let accepted = await host.accept(.init(address: "fixture", send: { try await wire.receive($0) }, close: { _, _ in }))
+        let connection = try XCTUnwrap(accepted)
+        await host.receive(connection, text: #"{"t":"hello","protocol":1,"token":"\#(phone.credential)","device":{"name":"Guest","platform":"ios"}}"#)
+        let open = Task { try? await host.deliverSession(connection, row.id, from: terminal) }
+        await fulfillment(of: [opening], timeout: 5)
+        let during = await host.sessionsOpening
+        XCTAssertTrue(during)
+        try await trust.remoteServeSetFolderGrants(device, folders: [])
+        // Its "detached" waits behind the frame the connection is still sending; the mark may not.
+        let refresh = Task { await host.refreshGrants() }
+        let limit = ContinuousClock.now + .seconds(5)
+        while await host.sessionsOpening, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(10)) }
+        let taken = await host.sessionsOpening
+        XCTAssertFalse(taken, "nothing waits for a session the guest may not see")
+        await wire.release()
+        await open.value; await refresh.value
+        let after = await host.sessionsOpening
+        XCTAssertFalse(after)
+    }
+
     func testPhoneContinueRefusesWhenCloudHasOnlyTheReadableCopy() async throws {
         let clock = Clock(Self.start), cloud = Cloud(clock: clock), mac = Mac()
         await cloud.setOn("A", false)

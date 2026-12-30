@@ -417,14 +417,16 @@ public actor BackendServersIPC {
         return BackendServersWire.ok([.init("offer", offer)])
     }
     private func hostAction(_ operation: String, args: [NativeRPCValue], caller: BackendServersCaller) async throws -> NativeRPCValue {
+        // Retired: no code for a phone. Linking this Mac (below) stays: it reads the code itself and checks the fingerprint.
+        if operation == "servers:host:pair" { return BackendServersWire.failure(DevicesPage.joinBySigningIn) }
         guard args.count >= 2, let server = args[0].string, let shellId = args[1].string else { return BackendServersWire.failure("No server was named.") }
         try await room.check(caller, .init(operation: operation, serverId: server, shellId: shellId, tier: .alter))
         let shell = try await shells.shell(shellId, server: server, caller: caller), look = try await hosts.look(server)
         let state: BackendServersHostState
         if operation == "servers:host:install" { state = await hosts.install(server, shell: shell, look: look, serverName: try store.get(server)?.name ?? "this server") }
         else {
-            guard !look.host.command.isEmpty else { return BackendServersWire.failure(operation == "servers:host:pair" ? "There is no host on this server to pair with." : "There is no host on this server to link to.") }
-            state = operation == "servers:host:pair" ? await hosts.pairDevice(server, shell: shell, command: look.host.command) : await hosts.link(server, shell: shell, command: look.host.command)
+            guard !look.host.command.isEmpty else { return BackendServersWire.failure("There is no host on this server to link to.") }
+            state = await hosts.link(server, shell: shell, command: look.host.command)
         }
         return BackendServersWire.ok([.init("state", state.wireValue)])
     }

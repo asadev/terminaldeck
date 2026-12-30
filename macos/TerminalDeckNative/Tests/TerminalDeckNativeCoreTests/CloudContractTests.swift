@@ -65,8 +65,10 @@ struct CloudContractTests {
         #expect(!CloudGate.closed.permitsCloud(at: now))
         #expect(!CloudGate(features: ["cloud"], storageEntitled: false, expiresAt: now + 100).permitsCloud(at: now))
         #expect(!CloudGate(features: ["cloud"], storageEntitled: true, expiresAt: now).permitsCloud(at: now))
-        #expect(!CloudGate(features: ["cloud"], storageEntitled: true, expiresAt: now + 300_001).permitsCloud(at: now))
+        #expect(!CloudGate(features: ["cloud"], storageEntitled: true, expiresAt: now + 330_001).permitsCloud(at: now))
         #expect(CloudGate(features: ["cloud"], storageEntitled: true, expiresAt: now + 300_000).permitsCloud(at: now))
+        // The service's clock is a little ahead of this Mac's estimate: a fresh five minutes stay open.
+        #expect(CloudGate(features: ["cloud"], storageEntitled: true, expiresAt: now + 300_040).permitsCloud(at: now))
     }
     @Test func workSurvivesWithoutSecretsButSecretsNeverBecomeBrain() {
         for purpose in [CloudPurpose.backup, .artifact, .database] {

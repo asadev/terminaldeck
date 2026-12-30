@@ -41,19 +41,26 @@ public struct BackendRemoteServeUsageService: Sendable {
     public func feature(gate: BackendRemoteServeSessionGate) -> BackendRemoteHostFeature {
         .init(capability: "usage", messageTypes: ["usage.read"], policy: .grantedDevice) { message, host in
             // Full control only, refused in plain words below it (27 Oct, D3); then read as this Mac's own screens read it.
-            guard BackendRemoteOwnerScope.permits(host) else { return [try .error(code: "unauthorized", message: BackendRemoteOwnerScope.usageNeedsFull)] }
+            guard BackendRemoteOwnerScope.permits(host) else { return [try .error(code: "unauthorized", message: BackendRemoteOwnerScope.refusal(host, needsFull: BackendRemoteOwnerScope.usageNeedsFull))] }
             let id = try message["id"].requireString("session id"), want = try message["want"].requireString("usage reading")
             if BackendHootUsage.owns(id) {
                 // Hoot's own ring: not a session, so no session gate (the Full control rule above still holds).
                 guard let reader = await hoot() else { return [try .error(code: "unknown-session", message: "Hoot is not running on this Mac yet.")] }
-                if want == "context", let push { await push.follow(connection: host.connectionID, sessionID: id, caller: host.rpcContext) }
+                if want == "context", let push {
+                    await push.follow(connection: host.connectionID, sessionID: id, caller: host.rpcContext, allowed: { await gate.ownDeviceAtFull(host.deviceID) })
+                }
                 let force = message["force"].bool == true
                 let value = try await BackendRemoteOwnerScope.run(owner, fallback: host.rpcContext) { _ in try await reader.reading(id: id, want: want, force: force) }
                 return [try .init(.usageReading, fields: [.init("rid", message["rid"]), .init("id", .string(id)), .init("want", .string(want)), .init("answer", .object([.init("reading", value)]))])]
             }
             guard await gate.visible(deviceID: host.deviceID, sessionID: id) else { return [try .error(code: "unknown-session", message: BackendRemoteServeSessionPolicy.noSuchSession(id))] }
             let force = message["force"].bool == true
-            if want == "context", let push { await push.follow(connection: host.connectionID, sessionID: id, caller: host.rpcContext) }
+            if want == "context", let push {
+                await push.follow(connection: host.connectionID, sessionID: id, caller: host.rpcContext, allowed: {
+                    guard await gate.ownDeviceAtFull(host.deviceID) else { return false }
+                    return await gate.visible(deviceID: host.deviceID, sessionID: id)
+                })
+            }
             let value = try await BackendRemoteOwnerScope.run(owner, fallback: host.rpcContext) { rpc in
                 try await reading(sessionID: id, want: want, force: force, rpcContext: rpc)
             }

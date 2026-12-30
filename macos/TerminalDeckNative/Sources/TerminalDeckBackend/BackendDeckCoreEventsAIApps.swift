@@ -11,7 +11,7 @@ public struct BackendDeckCoreEventsRelayFacts: Sendable {
 /// Owner-only settings, intentionally absent from the MCP tool catalogue.
 public struct BackendDeckCoreEventsAIApps: Sendable {
     public static let changedChannel = "ai-apps:changed"
-    public static let channels = ["ai-apps:state","ai-apps:create","ai-apps:rename","ai-apps:level","ai-apps:ask-first","ai-apps:tasks","ai-apps:compact","ai-apps:folders","ai-apps:confirm-agent-door","ai-apps:revoke","ai-apps:internet","ai-apps:notify","ai-apps:notify-secret","ai-apps:notify-test","ai-apps:events-stop"]
+    public static let channels = ["ai-apps:state","ai-apps:create","ai-apps:rename","ai-apps:level","ai-apps:ask-first","ai-apps:tasks","ai-apps:compact","ai-apps:folders","ai-apps:confirm-agent-door","ai-apps:everything","ai-apps:revoke","ai-apps:internet","ai-apps:notify","ai-apps:notify-secret","ai-apps:notify-test","ai-apps:events-stop"]
     public let keys: BackendDeckCoreSecurityAccessKeys
     public let hub: BackendDeckCoreEventsHub?
     public let events: BackendDeckCoreEvents?
@@ -34,7 +34,10 @@ public struct BackendDeckCoreEventsAIApps: Sendable {
         return "\(scheme)://\(host)\(port)\(prefix)/mcp/\(hostId)"
     }
     public func state() async -> NativeRPCValue {
-        let relay = await relay(), port = await port(), list = await keys.list()
+        let relay = await relay(), port = await port(), standing = await keys.idsStandingInForHoot()
+        let list = await keys.list().map { key in
+            key["id"].string.map(standing.contains) == true ? key.setting("agentDoor", .bool(true)) : key
+        }
         var delivery: [NativeRPCValue.Field] = []
         for key in list {
             if let id = key["id"].string, let last = await hub?.lastDelivery(keyId:id) { delivery.append(.init(id,last)) }
@@ -83,8 +86,9 @@ public struct BackendDeckCoreEventsAIApps: Sendable {
             case "ai-apps:confirm-agent-door":
                 guard args.count == 1 else { throw NativeRPCError.invalidArguments("Give one confirmation request.") }
                 let changed = try await keys.confirmAgentDoor(argument(0))
-                return .object([.init("ok", .bool(true)), .init("agentDoor", .bool(true)),
-                                .init("changed", .array(changed ? [.string("agentDoor")] : []))])
+                return .object([.init("ok", .bool(true)), .init("agentDoor", argument(0)["agentDoor"]),
+                                .init("changed", .array(changed.map(NativeRPCValue.string)))])
+            case "ai-apps:everything": _ = try await keys.setEverythingHootCan(id:id(),on:argument(1))
             case "ai-apps:rename": _ = try await keys.rename(id:id(),name:argument(1))
             case "ai-apps:level": _ = try await keys.setLevel(id:id(),level:argument(1))
             case "ai-apps:ask-first": _ = try await keys.setAskFirst(id:id(),askFirst:argument(1))

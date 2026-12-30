@@ -6,6 +6,12 @@ import TerminalDeckNativeCore
 final class NativePassiveChatPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+    /// Never on a display, also when AppKit rearranges windows after a display change. It stays opaque: a check pictures it.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { NativeOffScreenPlace.parked(frameRect) }
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) { super.setFrame(NativeOffScreenPlace.parked(frameRect), display: flag) }
+    override func setFrameOrigin(_ point: NSPoint) {
+        super.setFrameOrigin(NativeOffScreenPlace.parked(NSRect(origin: point, size: frame.size)).origin)
+    }
     func prepareForPassiveCapture() {
         isReleasedWhenClosed = false; hidesOnDeactivate = false; ignoresMouseEvents = true
         level = .floating

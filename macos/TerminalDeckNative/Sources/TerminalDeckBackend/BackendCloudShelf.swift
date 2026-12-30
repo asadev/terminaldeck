@@ -56,7 +56,10 @@ public enum BackendCloudShelf {
     public static let sendingPaceMs: Int64 = 600_000
     /// Whether this round builds the view. `launch`: the first view of this start, or his switch just went on: never held
     /// back. `wanted`: something moved, is owed or still settles; `lastBuild` 0 = none yet.
-    public static func buildDue(sending: Bool, launch: Bool, wanted: Bool, lastBuild: Int64, now: Int64) -> Bool {
+    /// s65: `took`: how long the last view took. A view that takes long is made less often (at most about a twentieth of the
+    /// time goes into it), never later than the ten-minute look.
+    public static func buildDue(sending: Bool, launch: Bool, wanted: Bool, lastBuild: Int64, took: Int64 = 0, now: Int64) -> Bool {
+        if !launch, lastBuild > 0, now >= lastBuild, now - lastBuild < min(sendingPaceMs, took * 20) { return false }
         if sending, !launch, lastBuild > 0, now >= lastBuild { return now - lastBuild >= sendingPaceMs }
         return launch || wanted || now - lastBuild >= sendingPaceMs
     }
@@ -362,8 +365,11 @@ public actor BackendCloudShelfPutter {
     public init(send: @escaping Send, file: URL?) {
         self.send = send
         self.file = file
-        if let file, let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(State.self, from: data) { state = saved }
-        else { state = State() }
+        if let file, let data = try? Data(contentsOf: file), var saved = try? JSONDecoder().decode(State.self, from: data) {
+            // A file held back as secret is read once more per start, so a mended rule lets it go (as in BackendCloudArtifacts.feed).
+            saved.files = saved.files?.filter { $0.value.hash != nil || $0.value.bytes > BackendCloudShelf.fileMaxBytes }
+            state = saved
+        } else { state = State() }
     }
 
     // MARK: Wire
@@ -445,6 +451,8 @@ public actor BackendCloudShelfPutter {
     // MARK: Texts
 
     public func knownText(_ stamp: String) -> BackendCloudShelf.TextFact? { state.texts[stamp] }
+    /// Every fact kept, asked for once per look (s54): one question instead of one per item.
+    public func knownTexts() -> [String: BackendCloudShelf.TextFact] { state.texts }
     /// Keeps only the facts of texts still listed, so the cache never grows past the shelf.
     public func remember(_ facts: [String: BackendCloudShelf.TextFact]) {
         guard facts != state.texts else { return }

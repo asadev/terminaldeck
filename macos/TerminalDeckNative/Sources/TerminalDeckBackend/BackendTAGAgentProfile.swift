@@ -69,7 +69,9 @@ public enum BackendTAGAgentProfile {
         if let id = reviewer.string, id.range(of: #"^[a-z0-9][a-z0-9-]{0,39}$"#, options: .regularExpression) == nil { throw NativeRPCError.invalidArguments("The reviewer has to be a task agent id.") }
         let source = try text("sourceFile", label: "The source file", maximum: 4_000)
         let directory = try text("sourceDirectory", label: "The source folder", maximum: 4_000)
-        for path in [source.string, directory.string].compactMap({ $0 }) where !path.hasPrefix("/") { throw NativeRPCError.invalidArguments("The imported source has to be a full path.") }
+        let sourcePath = try text("sourcePath", label: "The imported path", maximum: 4_000)
+        let startIn = try text("startIn", label: "The starting folder", maximum: 4_000)
+        for path in [source.string, directory.string, sourcePath.string, startIn.string].compactMap({ $0 }) where !path.hasPrefix("/") { throw NativeRPCError.invalidArguments("The imported source has to be a full path.") }
         let inferredProject = projectID.isNullish || input["projectIdInferred"].bool == true
         let resolvedProject = PROJProjects.resolve(projectID: inferredProject ? nil : projectID.string,
             folder: directory.string ?? source.string ?? project.string)
@@ -100,6 +102,10 @@ public enum BackendTAGAgentProfile {
         if !icon.isNullish { result.append(("icon", icon)) }
         if !reportsTo.isNullish { result.append(("reportsTo", reportsTo)) }
         if !seat.isNullish { result.append(("seat", seat)) }
+        if let at = input["cloudLaunchAt"].number, at.isFinite, at >= 0 { result.append(("cloudLaunchAt", .number(at))) }
+        if let hash = input["cloudLaunchHash"].string, hash.count == 64 { result.append(("cloudLaunchHash", .string(hash))) }
+        if !sourcePath.isNullish { result.append(("sourcePath", sourcePath)) }
+        if !startIn.isNullish { result.append(("startIn", startIn)) }
         if input.has("toolUseRestrictions") { result.append(("toolUseRestrictions", input["toolUseRestrictions"])) }
         return result
     }

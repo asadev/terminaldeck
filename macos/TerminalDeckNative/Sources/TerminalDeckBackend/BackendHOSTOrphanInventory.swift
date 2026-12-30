@@ -23,6 +23,13 @@ public final class BackendHOSTOrphanInventory: @unchecked Sendable {
     private var pendingPersist: DispatchWorkItem?
     private var unsaved: Set<String> = []
     static let coalesceDelay: DispatchTimeInterval = .milliseconds(500)
+    /// 25 Dec: a big build starts and ends hundreds of processes a second, and each of those events looked at the whole
+    /// tree of its session again, on the queue a new session has to pass. The first ones in a second are looked at at
+    /// once, as always; past that a session gets one look per `censusDelay` for all of them together.
+    static let censusesPerSecond = 20
+    static let censusDelay: DispatchTimeInterval = .milliseconds(250)
+    private var censuses: [String: (second: UInt64, count: Int)] = [:]
+    private var heldCensuses: Set<String> = []
     /// Set when a previous journal had to be set aside at start (HOSTLOST).
     public private(set) var loadNotice: String?
     /// Processes still running under this host's sessions (a safety bound, not a session count). 22 Oct: records of
@@ -316,15 +323,31 @@ public final class BackendHOSTOrphanInventory: @unchecked Sendable {
             if let watch = kernel.watch(identity.pid, { [weak self] in
                 guard let self else { return }
                 queue.async { [weak self] in
-                    guard let self, records[sessionID] != nil else { return }
-                    do {
-                        let changed = try captureDescendants(sessionID, durable: false); installWatches(sessionID)
-                        if changed { changeHandler?(sessionID) }
-                    }
-                    catch { problems[sessionID] = "Descendant observation could not establish complete ownership. Recovery is limited to recorded identities." }
+                    self?.processEvent(sessionID)
                 }
             }) { watches[sessionID, default: [:]][identity.pid] = watch }
         }
+    }
+    private func processEvent(_ sessionID: String) {
+        guard records[sessionID] != nil, !heldCensuses.contains(sessionID) else { return }
+        let second = DispatchTime.now().uptimeNanoseconds / 1_000_000_000
+        if censuses[sessionID] == nil { censuses = censuses.filter { records[$0.key] != nil } }
+        let count = censuses[sessionID].flatMap { $0.second == second ? $0.count : nil } ?? 0
+        censuses[sessionID] = (second, count + 1)
+        guard count >= Self.censusesPerSecond else { return census(sessionID) }
+        heldCensuses.insert(sessionID)
+        queue.asyncAfter(deadline: .now() + Self.censusDelay) { [weak self] in
+            guard let self else { return }
+            heldCensuses.remove(sessionID); census(sessionID)
+        }
+    }
+    private func census(_ sessionID: String) {
+        guard records[sessionID] != nil else { return }
+        do {
+            let changed = try captureDescendants(sessionID, durable: false); installWatches(sessionID)
+            if changed { changeHandler?(sessionID) }
+        }
+        catch { problems[sessionID] = "Descendant observation could not establish complete ownership. Recovery is limited to recorded identities." }
     }
     private func persist() throws {
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]

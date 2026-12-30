@@ -19,9 +19,10 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
   private let cipher: BackendBrowserPasswordsCipher
   private let requireWriter: @Sendable () throws -> Void
   private nonisolated let known = Known()
-  /// Review 7D S4: his "Deny" on the keychain question is remembered for that copy, so the 10-minute look does not
-  /// ask again. The row says it waits for his OK until a deliberate "Sync now" retry.
-  public nonisolated static let waitingForOK = "A signing identity waits for your OK on this Mac."
+  /// fix11 C30: a plain limit. The app never opens a keychain window (exports run with interaction off), so the line
+  /// promises no prompt and no step that is not proven to work. It states only what happened this time, never that the
+  /// identity "stays on this Mac" (his rule: no kind is said to stay on one computer).
+  public nonisolated static let waitingForOK = "A signing identity is not in your Cloud: macOS did not let this app copy its private key."
   /// r12-keys-save: an identity whose export could not be made this time.
   public nonisolated static let notExported = "A signing identity could not be saved from this Mac."
   public nonisolated static let missingPrivateKey = "A signing identity has no private key on this Mac."
@@ -58,7 +59,6 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
   private struct ExportFailure {
     let request: UUID?
     let problem: String
-    let mayAsk: Bool
   }
   private struct ExportSource: Hashable {
     let id: String
@@ -66,6 +66,7 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
   }
   private var failedExports: [ExportSource: ExportFailure] = [:]
   private var saidNotExported = ""
+  private var saidMissing = Set<String>()
   private var problems: [String] = []
   public func captureProblems() -> [String] { problems }
   /// Deny (cancel), a refused password, or no way to ask: never a reason to ask again by itself.
@@ -80,6 +81,12 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
   static func keychainAnswered(_ error: any Error) -> Bool {
     if case BackendNativeSigningOwner.Failure.nativeStatus(_) = error { return true }
     return false
+  }
+  /// The file behind a keychain-list entry is not there. An existing keychain that fails still stops the look.
+  private static func keychainGone(_ error: any Error, _ source: String) -> Bool {
+    guard case BackendNativeSigningOwner.Failure.nativeStatus(_) = error else { return false }
+    var info = stat()
+    return stat(source, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
   }
   private static func keychainUnavailable(_ error: any Error) -> Bool {
     if case BackendNativeSigningOwner.Failure.nativeStatus(errSecNotAvailable) = error { return true }
@@ -220,30 +227,23 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
     try configured.checkCurrent()
     var captured: [String: Value] = [:]
     var exportProblems: [String: Set<String>] = [:]
-    var seenExports = Set<String>()
     var writerChecked = false
-    var lockedKeychains = Set<String>()
+    var lockedKeychains = Set<String>(), missingKeychains = Set<String>()
     for source in configured.keychains where source != keychain.path {
-      let isLogin = native.isLoginKeychain(source)
-      let isLocked = try native.hasLockedSigningCertificates(in: source)
+      let isLocked: Bool
+      do { isLocked = try native.hasLockedSigningCertificates(in: source) }
+      catch where Self.keychainGone(error, source) {
+        // A leftover entry of the keychain list (its file was deleted or its disk is away) holds up nothing else.
+        missingKeychains.insert(Self.keychainName(source))
+        continue
+      }
       if isLocked {
         lockedKeychains.insert(Self.keychainName(source))
-        if !isLogin || request == nil { continue }
+        continue
       }
       var identities: [BackendNativeSigningOwner.LogicalIdentity]
       do { identities = try native.identities(in: source) }
       catch where isLocked && (Self.refusal(error) || Self.keychainUnavailable(error)) { identities = [] }
-      if isLocked, identities.isEmpty {
-        try requireWriter()
-        writerChecked = true
-        let native = self.native
-        do {
-          identities = try await MainActor.run {
-            try Task.checkCancellation()
-            return try native.identities(in: source, allowInteraction: true)
-          }
-        } catch where Self.refusal(error) || Self.keychainUnavailable(error) { continue }
-      }
       for identity in identities {
         let kind: Value.Kind
         switch identity.purpose {
@@ -271,7 +271,6 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
         } else if kind == .certificate { bytes = identity.certificateDER; password = Data(); fresh = false }
         else {
           let exportSource = ExportSource(id: id, keychain: source)
-          let firstExport = seenExports.insert(id).inserted
           let previous = failedExports[exportSource]
           if let previous, request == nil || request == previous.request {
             exportProblems[id, default: []].insert(previous.problem)
@@ -282,23 +281,11 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
           password = try native.randomPassword()
           try configured.checkCurrent()
           try Task.checkCancellation()
-          let canAsk = isLogin && identity.chainDER.count == 1
-          // Later copies stay quiet. A prior failure from another copy also requires a quiet attempt first.
-          let mayAsk = firstExport && canAsk && request != nil
-          var asked = mayAsk && previous?.mayAsk == true
-            && !failedExports.keys.contains { $0.id == id && $0 != exportSource }
+          // Every configured signing identity, including chains, gets the same quiet export.
+          // An OS access rule can refuse it; neither Sync now nor a fallback may open a window.
           var exported = false
           do {
-            let made: Data
-            if asked {
-              made = try await interactiveExport(identity, password: password)
-            } else {
-              do { made = try native.export(identity, password: password, allowInteraction: false) }
-              catch where mayAsk && (Self.keychainUnavailable(error) || Self.refusal(error)) {
-                asked = true
-                made = try await interactiveExport(identity, password: password)
-              }
-            }
+            let made = try native.export(identity, password: password, allowInteraction: false)
             exported = true
             try validate(Value(kind: kind, name: name, certificate: identity.certificateDER,
               chain: identity.chainDER, bytes: made, password: password))
@@ -312,15 +299,15 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
               continue
             }
             // An unreadable identity must not prevent the others from travelling.
-            let problem = canAsk && canRetry && Self.refusal(error) ? Self.waitingForOK : Self.exportProblem(error)
+            let problem = canRetry && Self.refusal(error) ? Self.waitingForOK : Self.exportProblem(error)
             exportProblems[id, default: []].insert(problem)
             if case BackendNativeSigningOwner.Failure.nativeStatus(let code) = error {
               CloudSyncDiagnostics.shared.info("signing native code: \(code)")
             } else {
               CloudSyncDiagnostics.shared.info("signing export check: " + CloudSecretsLog.cause(error))
             }
-            failedExports[exportSource] = canRetry || asked || exported || Self.keychainAnswered(error)
-              ? .init(request: request, problem: problem, mayAsk: firstExport && canAsk && canRetry)
+            failedExports[exportSource] = canRetry || exported || Self.keychainAnswered(error)
+              ? .init(request: request, problem: problem)
               : nil
             continue
           }
@@ -383,6 +370,13 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
         ? "Signing certificates are waiting because the \(names) keychain is locked."
         : "Signing certificates are waiting because these keychains are locked: \(names).")
     }
+    // Nothing of his can be saved from a keychain that is not there, so it is a log line, never a gap on the page.
+    if missingKeychains != saidMissing {
+      saidMissing = missingKeychains
+      if !missingKeychains.isEmpty {
+        CloudSyncDiagnostics.shared.info("signing: skipped \(missingKeychains.count) keychains of this Mac's list whose file is not there")
+      }
+    }
     // One plain line when it changes: how many and the kind of failure, never a name or a certificate.
     var said = ""
     if !notExported.isEmpty {
@@ -402,13 +396,6 @@ public actor BackendCloudSigningStore: CloudSecretsLogicalStore, CloudSecretsCap
       break
     }
     return String(name.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
-  }
-  private func interactiveExport(_ identity: BackendNativeSigningOwner.LogicalIdentity, password: Data) async throws -> Data {
-    let native = self.native
-    return try await MainActor.run {
-      try Task.checkCancellation()
-      return try native.export(identity, password: password, allowInteraction: true)
-    }
   }
   public func validate(_ record: CloudSecretRecord) async throws { _ = try value(record) }
   public func merge(_ record: CloudSecretRecord) async throws -> CloudApplyStatus {

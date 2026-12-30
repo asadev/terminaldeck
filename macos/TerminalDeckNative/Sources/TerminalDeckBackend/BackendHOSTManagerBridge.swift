@@ -24,6 +24,9 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
     private var readmitting: Set<String> = []
     private var attached = false, detached = false
     private var sequence: UInt64 = 0
+    /// For `keptOutput`: the last number seen before a session of this app started (not after a new host, whose numbers
+    /// begin anew), and how many snapshots came for each: with each the stream may have skipped output.
+    private var born: [String: UInt64] = [:], cuts: [String: Int] = [:], sameNumbers = true
     private var failures: [String] = []
     private struct Delivery: Sendable {
         let snapshot: @Sendable (BackendHOSTProtocol.Snapshot) -> Void
@@ -31,6 +34,15 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
         let disconnected: @Sendable () -> Void
     }
     private var delivery: Delivery?
+    /// The host the stream was last whole with; nil before the first `ready`.
+    private var readyInstance: UUID?
+    private var resuming = false, resumeTries = 0
+    static let maximumResumeTries = 10
+    /// The sessions told when a whole stream ended, what the attach after it has shown so far, and the exits
+    /// `catchUp` told in place of the lost ones (each exit is told once).
+    private var standing: [(id: String, live: Bool)] = []
+    private var shown: [String: BackendSessionStatus] = [:]
+    private var concluded: Set<String> = []
     private var peers: [BackendHOSTManagerBridge] = []
     /// SCROLL (9 Oct): the last visible screen per session, valid until that session's next
     /// output/exit/removal. Readers between two outputs share one viewport request.
@@ -64,7 +76,9 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
             guard !detached, let delivery else { throw BackendHOSTFailure.unavailable }
             let gone = order.filter { rows[$0]?.exitCode == nil && !removed.contains($0) }
             owned.removeAll(); rows.removeAll(); order.removeAll(); epochs.removeAll(); exited.removeAll(); removed.removeAll(); readmitting.removeAll()
+            born.removeAll(); cuts.removeAll(); sameNumbers = false
             screens.removeAll(); screenFetching.removeAll(); outputGeneration.removeAll(); attached = false; hostLost = false
+            readyInstance = nil; resuming = false; resumeTries = 0; standing.removeAll(); concluded.removeAll()
             return (delivery, gone, sequence)
         }
         // The app learns they ended (their process died with the host), so nothing still counts them as running.
@@ -77,7 +91,7 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
             // A short, bounded check (startup-style, no resident polling): a few hellos over about 3 s.
             for attempt in 0..<6 {
                 guard let self, !self.lock.withLock({ self.detached }) else { return }
-                if self.client.sameHostAnswers() { return } // the same host: a transient drop, nothing lost
+                if self.client.sameHostAnswers() { self.resumeStream(); return } // the same host: only the stream was lost
                 if attempt < 5 { Thread.sleep(forTimeInterval: 0.5) }
             }
             guard let self else { return }
@@ -92,6 +106,49 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
             if !lost.isEmpty { handler?(lost) }
         }
     }
+    /// The same host goes on and only this app's stream ended (it was too slow for a very fast terminal, or one read
+    /// failed): attach it again. No session is marked ended for that; a host that was replaced is `reattach`'s.
+    public func resume() { DispatchQueue.global(qos: .utility).async { [weak self] in self?.resumeStream() } }
+    private func resumeStream() {
+        while true {
+            let tries = lock.withLock { () -> Int? in
+                guard !detached, !attached, !resuming, readyInstance != nil, resumeTries < Self.maximumResumeTries else { return nil }
+                resuming = true; resumeTries += 1; return resumeTries
+            }
+            guard let tries else { return }
+            Thread.sleep(forTimeInterval: min(0.5 * Double(tries), 5))
+            let callbacks = lock.withLock { () -> Delivery? in
+                guard !detached, !attached, readyInstance == client.hello.instance else { resuming = false; return nil }
+                shown.removeAll(); return delivery
+            }
+            guard let callbacks else { return }
+            do {
+                try attach(snapshot: callbacks.snapshot, event: callbacks.event, ready: {}, disconnected: callbacks.disconnected)
+                if lock.withLock({ detached }) { client.detach() } // the app let go meanwhile
+                return
+            } catch { lock.withLock { resuming = false }; note(error) }
+        }
+    }
+    /// With the lock held: what the ended stream could not say about the sessions it had. Their status now, and the
+    /// ones that ended or were removed meanwhile.
+    private func catchUp() -> [BackendHOSTProtocol.Event] {
+        var missed: [BackendSessionEvent] = []
+        for (id, live) in standing where !removed.contains(id) && !localChats.contains(id) {
+            if let status = shown[id] {
+                outputGeneration[id, default: 0] &+= 1
+                guard live else { continue }
+                guard let code = rows[id]?.exitCode else { missed.append(.status(id: id, status: status)); continue }
+                exited[id] = code; concluded.insert(id); missed.append(.exit(id: id, exitCode: code))
+            } else {
+                if live { concluded.insert(id); missed.append(.exit(id: id, exitCode: -1)) }
+                removed.insert(id); rows[id] = nil; order.removeAll { $0 == id }; owned.remove(id)
+                epochs[id] = nil; born[id] = nil; cuts[id] = nil; exited[id] = nil; outputGeneration[id] = nil; screens[id] = nil; screenFetching.remove(id)
+                missed.append(.removed(id: id, reason: .stopped))
+            }
+        }
+        standing.removeAll(); shown.removeAll()
+        return missed.map { .init(sequence: sequence, event: $0) }
+    }
     public init(client: BackendHOSTClient, write: @escaping Write, drain: @escaping Drain,
                 setWatched: @escaping @Sendable (Bool) throws -> Void,
                 stampIndependent: @escaping @Sendable (inout BackendHOSTProtocol.Launch) -> Void) {
@@ -104,7 +161,7 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
                        ready: @escaping @Sendable () -> Void,
                        disconnected: @escaping @Sendable () -> Void) throws {
         lock.withLock { delivery = .init(snapshot: snapshot, event: event, disconnected: disconnected) }
-        try client.attach(onSnapshot: { [weak self] value in
+        try client.attach(factsOnly: true, onSnapshot: { [weak self] value in
             guard let self else { return }
             let deliver = lock.withLock { () -> Bool in
                 guard !detached, !localChats.contains(value.session.id) else { return false }
@@ -113,22 +170,33 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
                     removed.remove(value.session.id)
                 }
                 owned.insert(value.session.id)
-                epochs[value.session.id, default: 0] &+= 1
+                epochs[value.session.id, default: 0] &+= 1; cuts[value.session.id, default: 0] += 1
                 if rows[value.session.id] == nil { order.append(value.session.id) }
-                rows[value.session.id] = value.session; sequence = max(sequence, value.sequence); return true
+                rows[value.session.id] = value.session; sequence = max(sequence, value.sequence)
+                if !attached { shown[value.session.id] = value.status }
+                if value.session.exitCode == nil { concluded.remove(value.session.id) }
+                return true
             }
             if deliver { snapshot(value) }
         }, onEvent: { [weak self] value in
             guard let self else { return }
             let deliver = lock.withLock { () -> Bool in
-                guard !detached, !localChats.contains(value.id), !removed.contains(value.id) else { return false }; sequence = max(sequence, value.sequence); owned.insert(value.id)
+                guard !detached, !localChats.contains(value.id) else { return false }
+                if value.kind == .exit, concluded.remove(value.id) != nil { return false } // already told by `catchUp`
+                if removed.contains(value.id) {
+                    // The process of a closed tab ends after its removal. That one exit still goes through (the client
+                    // keeps it on purpose): it gives back the session's folder reservation. The row stays removed.
+                    guard value.kind == .exit else { return false }
+                    sequence = max(sequence, value.sequence); return true
+                }
+                sequence = max(sequence, value.sequence); owned.insert(value.id)
                 outputGeneration[value.id, default: 0] &+= 1 // any event can change the visible screen
                 if value.kind == .removed { screens[value.id] = nil }
                 if value.kind == .exit || value.kind == .removed { epochs[value.id, default: 0] &+= 1 }
                 if value.kind == .exit { exited[value.id] = value.exitCode ?? -1; rows[value.id]?.exitCode = value.exitCode }
                 if value.kind == .removed {
                     removed.insert(value.id); rows[value.id] = nil; order.removeAll { $0 == value.id }
-                    owned.remove(value.id); epochs[value.id] = nil; exited[value.id] = nil
+                    owned.remove(value.id); epochs[value.id] = nil; exited[value.id] = nil; born[value.id] = nil; cuts[value.id] = nil
                     outputGeneration[value.id] = nil; screenFetching.remove(value.id)
                 }
                 return true
@@ -136,10 +204,21 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
             if deliver { event(value) }
         }, onReady: { [weak self] in
             guard let self else { return }
-            let deliver = lock.withLock { () -> Bool in guard !detached else { return false }; attached = true; return true }
-            if deliver { ready() }
+            let missed = lock.withLock { () -> [BackendHOSTProtocol.Event]? in
+                guard !detached else { return nil }
+                attached = true; resuming = false; resumeTries = 0; hostLost = false; readyInstance = client.hello.instance
+                return catchUp()
+            }
+            guard let missed else { return }
+            for value in missed { event(value) }
+            ready()
         }, onDisconnect: { [weak self] in
-            guard let self else { return }; lock.withLock { attached = false }; disconnected()
+            guard let self else { return }
+            lock.withLock {
+                if attached { standing = order.map { (id: $0, live: rows[$0]?.exitCode == nil) } }
+                attached = false; resuming = false
+            }
+            disconnected()
             checkHostAfterDisconnect()
         })
     }
@@ -209,6 +288,14 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
         if let peer = peer(id) { return try peer.snapshot(id, remount: remount) }
         return try client.snapshot(id, remount: remount) // actual helper viewport/replay, never parsed here
     }
+    /// The saved output with its number. The count is read before the host is asked: a skip after that is a new one.
+    public func keptOutput(_ id: String) -> BackendKeptOutput? {
+        guard owns(id) else { return nil }
+        if let peer = peer(id) { return peer.keptOutput(id) }
+        let (since, before) = lock.withLock { (born[id], cuts[id] ?? 0) }
+        guard let value = try? client.snapshot(id) else { return nil }
+        return .init(text: value.replay, through: value.sequence, since: since, cuts: before)
+    }
     /// Only the resolved launcher can invoke this; raw manager.create cannot
     /// classify deferred owners or construct an authenticated resolved launch.
     public func create(input: BackendCreateSessionInput, spawn: BackendSpawnSpec,
@@ -229,7 +316,7 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
         launch.accountHandle = nil; launch.mcpLeaseIDs = nil
         stampIndependent(&launch)
         spawn.beforeExposure?(id) // stable id, before remote child exec/exposure
-        let epoch = lock.withLock { () -> UInt64 in owned.insert(id); return epochs[id, default: 0] }
+        let epoch = lock.withLock { () -> UInt64 in owned.insert(id); if sameNumbers { born[id] = sequence }; return epochs[id, default: 0] }
         // Keep ownership on failed/uncertain replies. A newer snapshot/terminal
         // event wins over a create reply; it must never resurrect a removed row.
         let result = try client.create(launch)
@@ -247,7 +334,7 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
             openShim: openShim, context: context, machineID: machineID)
         launch.ownerIndependent = false; launch.accountHandle = accountHandle; launch.mcpLeaseIDs = leaseIDs
         spawn.beforeExposure?(id)
-        let epoch = lock.withLock { () -> UInt64 in owned.insert(id); return epochs[id, default: 0] }
+        let epoch = lock.withLock { () -> UInt64 in owned.insert(id); if sameNumbers { born[id] = sequence }; return epochs[id, default: 0] }
         let result = try client.create(launch)
         return try record(result: result, id: id, epoch: epoch)
     }
@@ -262,7 +349,7 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
             openShim: openShim, context: context, machineID: machineID)
         launch.ownerIndependent = false; launch.accountHandle = accountHandle; launch.mcpLeaseIDs = leaseIDs
         spawn.beforeExposure?(id)
-        let epoch = lock.withLock { () -> UInt64 in owned.insert(id); return epochs[id, default: 0] }
+        let epoch = lock.withLock { () -> UInt64 in owned.insert(id); if sameNumbers { born[id] = sequence }; return epochs[id, default: 0] }
         let result = try await client.createAsync(launch)
         return try record(result: result, id: id, epoch: epoch)
     }

@@ -104,7 +104,8 @@ public actor BackendDeckCoreRuntime {
                              suppliedMCPPolicies: [BackendDeckCoreSecurityToolPolicy]? = nil,
                              typingClock: BackendDeckCoreBriefClock = .real,
                              authenticatedExchange: BackendDeckCoreSecurityServer.AuthenticatedExchange? = nil,
-                             beforeListing: BackendDeckCoreSecurityServer.BeforeListing? = nil) async throws -> BackendDeckCoreRuntime {
+                             beforeListing: BackendDeckCoreSecurityServer.BeforeListing? = nil,
+                             toolSet: BackendDeckCoreToolSetGate? = nil) async throws -> BackendDeckCoreRuntime {
         guard BackendDeckCoreRuntimeClaims.shared.take(registry) else {
             throw NativeRPCError(code: "duplicate-handler", message: "deck-control: registerDeckControlIpc was called twice")
         }
@@ -122,7 +123,7 @@ public actor BackendDeckCoreRuntime {
         let files = try BackendTaskPersistence(directory: root, ownership: ownership)
         // copilotPaths keeps audit records beside the editable home, even when
         // the owner chooses a different home. They stay inside the records fence.
-        let log = BackendDeckCoreSecurityActionLog(directory: RNMHootPaths(dataRoot: dataDirectory).log)
+        let log = BackendDeckCoreSecurityActionLog(directory: RNMHootPaths(dataRoot: dataDirectory).log, keep: 4)
         let consent = BackendDeckCoreSecurityConsentBroker(timeoutMilliseconds: consentTimeoutMilliseconds, clock: consentClock,
             ask: { await window.ask($0) }, settled: { await window.settled(id: $0, outcome: $1) })
         let keys = BackendDeckCoreSecurityAccessKeys(directory: dataDirectory.appendingPathComponent("remote", isDirectory: true))
@@ -141,10 +142,15 @@ public actor BackendDeckCoreRuntime {
             budgets: budgets, driving: { await tours?.driving() ?? false }, liveTools: livePolicies,
             onRow: { row in await references.note(row); try await registry.publish("deck-control:action", arguments: [row]) })
         references.setControl(control)
+        let starters = dataDirectory.appendingPathComponent("remote", isDirectory: true)
+        await control.keepStarters(in: starters, report: report)
         let notifications = await BackendDeckCoreEventsComposition.make(directory: dataDirectory.appendingPathComponent("remote", isDirectory: true), keys: keys,
             surface: surface, starterOf: { await references.starter($0) }, clock: notificationClock ?? BackendDeckCoreEventsRealClock(),
             onChange: { Task { try? await registry.publish("ai-apps:changed", arguments: []) } }, report: report)
         references.setNotifications(notifications)
+        await control.setKeySupport(.init(session: { id in (try? BackendSessionDirectory.resolve(id, rows: surface.listSessions())) ?? nil },
+            waitsFor: { [weak hub = notifications.hub] key, session in await hub?.isAsked(keyId: key, sessionId: session) ?? false },
+            news: { key, event in _ = await notifications.publishNews(keyId: key, event: event) }))
         let door = BackendDeckCoreSecurityAccessKeyDoor(keys: keys, consent: consent, events: { notifications.events })
         await door.activate()
         let server = BackendDeckCoreSecurityServer(control: control, keys: door, ownPorts: ownPorts, tasks: taskHTTP,
@@ -153,7 +159,9 @@ public actor BackendDeckCoreRuntime {
                 let ids = Set(policies.map { $0.tool.id }), rows = metadata.read().filter { ids.contains($0.tool.id) }
                 guard Set(rows.map { $0.tool.id }) == ids else { throw BackendSessionFailure.missingCapability("the source metadata for the contributed tool areas") }
                 return try BackendDeckCoreCatalogueDescribe.wireListing(metadata: rows, caller: caller, granted: grant)
-            }, authenticated: authenticatedExchange, beforeListing: beforeListing)
+            }, authenticated: authenticatedExchange, beforeListing: beforeListing, toolSet: toolSet)
+        toolSet?.begin(count: { await control.tools().count }, report: report)
+        await server.lateAnswers.setNews { key, event in _ = await notifications.publishNews(keyId: key, event: event) }
         let observer = await keys.onChange { Task { await notifications.reconcile() } }
         var configured = false
         do {

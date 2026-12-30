@@ -120,6 +120,65 @@ struct CloudAccountTests {
         #expect(f.store.writes() == 2)
         #expect(f.store.value()?.contains(sessions[0].refreshToken) == true)
     }
+    /// 24 Dec review: a spent refresh token used to read as "no answer" for ever. The saved pair is looked at once more;
+    /// a newer one is used, and without one the Store's refusal reaches the account (CloudAccountGateTests).
+    @Test func aSpentRefreshTokenUsesANewerSavedPairElseItIsRefused() async throws {
+        let f = try CloudAccountFixture.make()
+        _ = try await f.signin()
+        f.clock.advance(3_590_000)
+        let other = BackendCloudAccountIdentity(configuration: f.identity.configuration, store: f.store.port(), http: f.server, clock: { f.clock.now() })
+        let newer = try await other.credentials()
+        await f.server.setRefusalCode("refresh_token_already_used")
+        await f.server.set("refuseRefresh", true)
+        #expect(try await f.identity.credentials().refreshToken == newer.refreshToken)
+        await #expect(throws: CloudFailure.self) { _ = try await f.identity.credentials(force: true) }
+    }
+    /// 24 Dec review: a Mac whose clock is slow or fast threw a fresh pair away (its `iat` looked wrong here) and was left
+    /// with a spent refresh token. The pair is kept, and it is refreshed once when the SERVICE's hour is over.
+    @Test(arguments: [Int64(-7_200_000), -31_000, 31_000, 7_200_000])
+    func aWrongClockOnThisMacNeverThrowsAwayAFreshPair(_ difference: Int64) async throws {
+        let f = try CloudAccountFixture.make()
+        let identity = BackendCloudAccountIdentity(configuration: f.identity.configuration, store: f.store.port(), http: f.server, clock: { f.clock.now() + difference })
+        try await identity.install(try await f.server.session())
+        _ = try await identity.credentials()
+        #expect(await f.server.refreshes == 0)
+        f.clock.advance(3_590_000)
+        let next = try await identity.credentials()
+        #expect(next.refreshToken == "fixture-refresh-1")
+        #expect(try await identity.credentials().refreshToken == next.refreshToken)
+        #expect(await f.server.refreshes == 1)
+    }
+    @Test func aTokenThatOutlivesItsOwnClaimsIsRefused() async throws {
+        let f = try CloudAccountFixture.make(), made = try await f.server.session()
+        let longer = CloudAuthSession(accessToken: made.accessToken, refreshToken: made.refreshToken, expiresAt: made.expiresAt + 86_400_000, user: made.user, capabilities: made.capabilities)
+        await #expect(throws: CloudFailure.invalidRequest) { try await f.identity.install(longer) }
+        #expect(f.store.writes() == 0)
+    }
+    /// 24 Dec review: Migration Assistant copies the saved sign-in to a new Mac. The copy is not signed in there, never
+    /// spends the old Mac's token, and the sign-in made there gets a device id and keys of its own.
+    @Test func aSignInCopiedToAnotherMacIsNotUsedThere() async throws {
+        let f = try CloudAccountFixture.make()
+        func mac(_ name: String?) -> BackendCloudAccountIdentity {
+            BackendCloudAccountIdentity(configuration: f.identity.configuration, store: f.store.port(), http: f.server, clock: { f.clock.now() }, machine: { _ in name })
+        }
+        let session = try await f.server.session()
+        // Saved before this rule: no Mac is named, so it is taken as this Mac's own; the next save names it.
+        try await f.identity.install(session)
+        let old = mac("old")
+        #expect(try await old.existing() != nil)
+        try await old.install(session)
+        let first = try await old.deviceRegistration().deviceId
+        #expect(try await mac("old").existing() != nil)
+        #expect(try await mac(nil).existing() != nil, "an id that cannot be read never signs out")
+        let refreshes = await f.server.refreshes
+        let copy = mac("new")
+        #expect(try await copy.existing() == nil)
+        await #expect(throws: CloudFailure.gateClosed) { _ = try await copy.credentials() }
+        #expect(await f.server.refreshes == refreshes)
+        try await copy.install(session)
+        #expect(try await copy.deviceRegistration().deviceId != first)
+        #expect(try await mac("new").existing() != nil)
+    }
     @Test func aFailedRefreshWriteCannotLeakAnUncommittedPair() async throws {
         let f = try CloudAccountFixture.make()
         _ = try await f.signin()
@@ -162,6 +221,31 @@ struct CloudAccountTests {
         #expect(await f.outbox.paused == false)
         try await f.account.sync(action: "retry")
         #expect(await f.outbox.flushes == 1)
+    }
+    /// The person's pause outlives a restart; a pause made by a closed account does not count as theirs.
+    @Test func thePersonsPauseIsStillThereAfterARestart() async throws {
+        let f = try CloudAccountFixture.make()
+        func restarted() -> (BackendCloudAccount, CloudAccountFixtureOutbox) {
+            let identity = BackendCloudAccountIdentity(configuration: f.identity.configuration, store: f.store.port(), http: f.server, clock: { f.clock.now() })
+            let outbox = CloudAccountFixtureOutbox()
+            return (BackendCloudAccount(configuration: f.identity.configuration, identity: identity, http: f.server, transport: f.transport, outbox: outbox,
+                                        clock: { f.clock.now() }, monotonic: { f.clock.monotonic() }), outbox)
+        }
+        _ = try await f.signin()
+        try await f.account.sync(action: "pause")
+        let (second, secondOutbox) = restarted()
+        try await second.resume()
+        #expect(await secondOutbox.paused)
+        #expect(await second.state().phase == .paused)
+        try await second.sync(action: "resume")
+        await f.server.set("gate", false)
+        try await second.refresh()
+        #expect(await secondOutbox.paused)
+        await f.server.set("gate", true)
+        let (third, thirdOutbox) = restarted()
+        try await third.resume()
+        #expect(!(await thirdOutbox.paused))
+        #expect(await third.state().phase == .signedIn)
     }
     @Test func subjectBindingCreatesOnlyOneSetOfRealPorts() async throws {
         let f = try CloudAccountFixture.make()

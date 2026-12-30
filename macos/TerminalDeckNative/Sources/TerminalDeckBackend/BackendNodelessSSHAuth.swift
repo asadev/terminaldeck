@@ -7,11 +7,26 @@ import CryptoKit
 /// AES-GCM), authenticates with the one supplied password (keyboard-interactive
 /// answered with the same string) or in-memory private key, then disconnects.
 /// It opens no channel: no shell, exec, PTY, forwarding or agent; no keepalive;
-/// the loopback host key is accepted without comparison (its exchange-hash
-/// signature is still checked). Secrets are never logged or written.
+/// the answering server must hold one of this Mac's own SSH host keys (another
+/// program on the port never hears the secret and never says "accepted").
+/// Secrets are never logged or written.
 public struct BackendNodelessSSHAuthTransport: BackendRemoteServeSSHTransport {
     public static let clientVersion = "SSH-2.0-TerminalDeck_LoginCheck"
-    public init() {}
+    private let hostKeyDirectory: URL
+    /// `hostKeyDirectory`: where this Mac's SSH server keeps its host keys (written by the system only).
+    public init(hostKeyDirectory: URL = URL(fileURLWithPath: "/etc/ssh", isDirectory: true)) { self.hostKeyDirectory = hostKeyDirectory }
+
+    /// This Mac's own SSH host keys, from the public halves everyone may read ("type base64 comment").
+    static func hostKeys(in directory: URL) -> [[UInt8]] {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
+            .filter { $0.hasPrefix("ssh_host_") && $0.hasSuffix("_key.pub") }
+        return names.compactMap { name in
+            guard let text = try? String(contentsOf: directory.appendingPathComponent(name), encoding: .utf8) else { return nil }
+            let words = text.split(whereSeparator: \.isWhitespace)
+            guard words.count >= 2, let blob = Data(base64Encoded: String(words[1])) else { return nil }
+            return Array(blob)
+        }
+    }
 
     public func authenticateLoopback(port: Int, username: String, secret: String, method: String,
                                      keyboardInteractive: Bool, timeoutMilliseconds: Int) async throws {
@@ -21,7 +36,7 @@ public struct BackendNodelessSSHAuthTransport: BackendRemoteServeSSHTransport {
                 DispatchQueue.global(qos: .userInitiated).async {
                     defer { socket.close() }
                     do {
-                        var session = BackendNodelessSSHSession(socket: socket)
+                        var session = BackendNodelessSSHSession(socket: socket, hostKeys: Self.hostKeys(in: hostKeyDirectory))
                         try session.run(port: port, username: username, secret: secret, method: method, keyboardInteractive: keyboardInteractive)
                         continuation.resume()
                     } catch {
@@ -47,10 +62,12 @@ struct BackendNodelessSSHSession {
     static let refused = BackendRemoteServeSSHSignal(level: "client-authentication", message: "All configured authentication methods failed")
 
     let socket: BackendNodelessSSHSocket
+    /// This Mac's own host keys: the only ones the answering server may show.
+    let hostKeys: [[UInt8]]
     private var packets = BackendNodelessSSHPackets()
     private var sessionID: [UInt8] = []
     private var authenticating = false
-    init(socket: BackendNodelessSSHSocket) { self.socket = socket }
+    init(socket: BackendNodelessSSHSocket, hostKeys: [[UInt8]]) { self.socket = socket; self.hostKeys = hostKeys }
 
     private static func unexpected(_ what: String) -> BackendRemoteServeSSHSignal {
         .init(level: "protocol", message: "The SSH server answered \(what) unexpectedly.")
@@ -167,6 +184,10 @@ struct BackendNodelessSSHSession {
         exchange.string(ours); exchange.string(theirs); exchange.raw(secretInteger.bytes)
         let hash = Array(SHA256.hash(data: Data(exchange.bytes)))
         try BackendNodelessSSHHostKey.verify(blob: hostBlob, signature: signature, hash: hash, algorithm: hostKey)
+        // Before anything secret is sent. Remote Login off, and some other program on its port: it cannot hold this key.
+        guard hostKeys.contains(hostBlob) else {
+            throw BackendRemoteServeSSHSignal(level: "protocol", message: "The program answering is not this Mac's own SSH server.")
+        }
         sessionID = hash
 
         func derive(_ letter: UInt8, _ count: Int) -> [UInt8] {

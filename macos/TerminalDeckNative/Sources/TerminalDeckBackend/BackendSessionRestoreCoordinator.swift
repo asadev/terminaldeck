@@ -222,9 +222,15 @@ public protocol BackendRestoreSessionStarting: Sendable {
     /// The same start under the name the person gave the tab before (its saved `title`; nil: none).
     func create(_ input: BackendCreateSessionInput, context: BackendLaunchContext, holdOnFailure: Bool, named: String?) async throws -> BackendSessionMeta
     func liveSessions() async -> [BackendSessionMeta]
+    /// Starts `input` in the tab of the ended session `oldID`, whose saved launch is `saved`: the old one leaves the
+    /// tab only once the new one is up, and a start that fails leaves it as it was.
+    func takeOver(_ oldID: String, saved: BackendSessionSaved, input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> BackendSessionMeta
 }
 
 extension BackendRestoreSessionStarting {
+    public func takeOver(_ oldID: String, saved: BackendSessionSaved, input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> BackendSessionMeta {
+        try await create(input, context: context, holdOnFailure: false, named: saved.title)
+    }
     public func create(_ input: BackendCreateSessionInput, context: BackendLaunchContext, holdOnFailure: Bool, named: String?) async throws -> BackendSessionMeta {
         try await create(input, context: context, holdOnFailure: holdOnFailure)
     }
@@ -260,6 +266,8 @@ public actor BackendSessionRestoreCoordinator {
     /// this, is an unused empty tab: it is not brought back again.
     public static let unusedOpenFor: Double = 3_600_000
     public static let startOutputGrace: Double = 60_000
+    /// Tabs whose last-open stamps are this close were open at the same quit.
+    static let sameQuit: Double = 60_000
     public static let cleanUpCopySuffix = "before-restore-1110"
     /// Recovery requires a recorded link to this saved tab/session and the same history owner and path.
     public typealias ConversationHint = @Sendable (_ saved: BackendSessionSaved, _ claimed: Set<String>, _ configDirectory: String) async -> BackendRestoreConversationHint.Candidate?
@@ -267,7 +275,7 @@ public actor BackendSessionRestoreCoordinator {
     public func setConversationHint(_ hint: ConversationHint?) { conversationHint = hint }
     private let starter: any BackendRestoreSessionStarting
     private let planner: BackendSessionRestorePlanner
-    private let store: NativeStateStore
+    let store: NativeStateStore
     private let context: BackendSessionRestoreContext
     private let excluded: [String]
     private let emit: @Sendable (BackendSessionLifecycleEvent) -> Void
@@ -316,7 +324,11 @@ public actor BackendSessionRestoreCoordinator {
     public func restore() async throws -> Result {
         guard !restoring else { throw BackendSessionFailure.invalidInput("Session restoration is already running.") }
         restoring = true; defer { restoring = false }
-        guard await store.getPreferences()["restoreSessions"].bool != false else { return Result(started: [], decisions: []) }
+        guard await store.getPreferences()["restoreSessions"].bool != false else {
+            var result = Result(started: [], decisions: [])
+            (result.dropped, result.cleanUpCopy) = try await keepOnlyLastQuit()
+            return result
+        }
         let live = await starter.liveSessions() + hostedClaims()
         try await releaseAlreadyOpenHeld(in: live)
         // 10 Nov (Asad: "a restart brings back exactly the tabs that were open at quit"): first the tabs that were not
@@ -383,6 +395,29 @@ public actor BackendSessionRestoreCoordinator {
         result.cleanUpCopy = copy
         return result
     }
+    /// "Reopen sessions after a restart" is off: nothing is started, and the list does not grow with every quit. The
+    /// tabs of the last quit stay in it, so switching the setting on brings them back; older ones leave it (their
+    /// conversations stay on disk). What stays is stamped older, so it leaves in its turn once newer tabs were open.
+    private func keepOnlyLastQuit() async throws -> (dropped: [String], copy: String?) {
+        let live = await starter.liveSessions() + hostedClaims()
+        let (closed, copy) = try await dropTabsNotOpen(live: live)
+        var dropped = closed
+        // The one-time clean-up could not keep its copy: nothing is changed until it can.
+        guard try await store.ledgerStampsReady() else { return (dropped, copy) }
+        let liveKeys = try await store.ledgerLiveKeys()
+        var stamps: [String: Double] = [:]
+        for row in await store.getOpenSessions() where !liveKeys.contains(NativeOpenSessionLedger.stampKey(row)) && !Self.sameTab(row, in: live) {
+            stamps[NativeOpenSessionLedger.stampKey(row)] = try await store.ledgerOpenStamp(row) ?? 0
+        }
+        guard !stamps.isEmpty else { return (dropped, copy) }
+        // One save stamps every open tab with the same moment.
+        let previous = try await store.ledgerPreviousOpenStamps() ?? [:]
+        let newest = max(stamps.values.max() ?? 0, previous.values.max() ?? 0)
+        let stay = stamps.filter { newest - $0.value <= Self.sameQuit }
+        try await store.ledgerCleanUp(keep: stay.mapValues { $0 - Self.heldKeptFor }, discard: Set(stamps.keys).subtracting(stay.keys))
+        if stay.count < stamps.count { dropped.append("\(stamps.count - stay.count) tab(s) of earlier quits: reopening is switched off") }
+        return (dropped, copy)
+    }
     /// The project a saved tab's folder belongs to (nil: none), for a tab saved before the project was written down.
     static func projectOf(_ cwd: String) -> String? {
         let id = PROJProjects.resolve(projectID: nil, folder: cwd)
@@ -429,6 +464,12 @@ public actor BackendSessionRestoreCoordinator {
                     discard.insert(NativeOpenSessionLedger.stampKey(row)); dropped.append(name(row) + ": not open at the last quit"); continue
                 }
             }
+        }
+        // 27 Dec (Asad: the sessions that had ended stay ended): the helper that still listed them is gone, for example
+        // after a Mac restart. Without this they would come back now, as if they had been running.
+        for row in pending where !discard.contains(NativeOpenSessionLedger.stampKey(row)) {
+            guard try await store.ledgerEndedBefore(row) else { continue }
+            discard.insert(NativeOpenSessionLedger.stampKey(row)); dropped.append(name(row) + ": it had already ended")
         }
         for row in pending where !discard.contains(NativeOpenSessionLedger.stampKey(row)) {
             guard let stamp = try await store.ledgerOpenStamp(row), Self.unusedEmpty(row, openUntil: stamp),
@@ -517,6 +558,53 @@ public actor BackendSessionRestoreCoordinator {
         }
         defer { launchClaims.remove(key) }
         return try await start()
+    }
+    private var continuing = Set<String>()
+    /// The tab of the ended session is open again, or waits under Reopen: nothing is left to continue.
+    public struct OpenAgain: LocalizedError {
+        public let errorDescription: String?
+    }
+    /// 27 Dec: an ended AI session goes on in the same tab: its own conversation, name, account, model, effort,
+    /// permission mode, agent and project. By itself (`BackendSessionReturns`) or with the button on its page.
+    /// Never an empty session instead: without its exact conversation it stays ended, and the reason is thrown.
+    public func continueEnded(_ id: String) async throws -> BackendSessionMeta {
+        guard continuing.insert(id).inserted else { throw OpenAgain(errorDescription: "This session is already starting again. Wait a moment.") }
+        defer { continuing.remove(id) }
+        let raw = try await store.ledgerGet(id)
+        guard raw.fields != nil else { throw BackendSessionFailure.unsupported("This session has no saved conversation to continue. Start a new session instead.") }
+        let saved = try BackendSessionSaved(raw)
+        if let elsewhere = Self.carriedOnElsewhere(raw) { throw BackendSessionFailure.unsupported(elsewhere) }
+        guard NativeSessionReturn.continues(provider: saved.provider, conversation: saved.conversationID, chat: false) else {
+            throw BackendSessionFailure.unsupported("This session has no saved conversation to continue. Start a new session instead.")
+        }
+        let live = await starter.liveSessions() + hostedClaims()
+        let tab = NativeOpenSessionLedger.stampKey(raw)
+        guard !Self.sameTab(raw, in: live), !live.contains(where: { $0.id == id && $0.exitCode == nil }),
+              !(try await store.heldSessions()).contains(where: { NativeOpenSessionLedger.stampKey($0.saved) == tab }) else {
+            throw OpenAgain(errorDescription: "This session is already open again.")
+        }
+        let planned = await recoverLostConversations(planner.plan([saved], exact: true, claimedLive: live), running: live)
+        guard let decision = planned.first, decision.outcome == .resume, decision.session.conversationID != nil else {
+            throw BackendSessionFailure.unsupported(planned.first?.reason ?? "The saved conversation could not be checked.")
+        }
+        let launchContext = try await context.context(for: decision.session)
+        var input = decision.session.input(resume: true, replaces: id)
+        if input.projectId == nil { input.projectId = Self.projectOf(decision.session.cwd) }
+        return try await withConversationClaim(decision) {
+            try await Self.startingAgain(alreadyRunning: { await self.running(decision.session) }) {
+                try await BackendAGSLaunchScope.$restoring.withValue(true) {
+                    try await starter.takeOver(id, saved: decision.session, input: input, context: launchContext)
+                }
+            }
+        }
+    }
+    /// Why an ended session is not this owner's to continue (nil: it is). A task's worker is carried on by its task,
+    /// a chat by its own page, and a command line cannot be put back where it was.
+    static func carriedOnElsewhere(_ saved: NativeRPCValue) -> String? {
+        if saved["taskID"].string?.isEmpty == false || saved["taskProject"].string?.isEmpty == false { return "This session belongs to a task. The task carries it on." }
+        if saved["chat"].bool == true { return "This is a chat. Write in it to go on." }
+        if BackendCommandKey.isCommand(saved["tabKey"].string) { return "This was a command, not a conversation. Run it again." }
+        return nil
     }
     /// The live session that is this saved one again: same AI, same conversation, still running.
     private func running(_ saved: BackendSessionSaved) async -> BackendSessionMeta? {

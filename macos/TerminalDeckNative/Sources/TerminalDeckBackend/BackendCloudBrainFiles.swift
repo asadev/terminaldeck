@@ -66,6 +66,8 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     /// is assembled and placed, and `sweepRetained` may drop copies no current file or unsent change needs. Every other
     /// row keeps today's behaviour (false).
     let lean: Bool
+    /// s31: fingerprints this pass of `shareRetained` has looked at (memory only).
+    var sharedThisPass: Set<String> = []
     nonisolated let hub = BackendCloudBrainFilesHub()
     private var opened: BackendCloudBrainFilesDatabase?
     /// The one rule: parents for the next recorded version of a path ("<source>\n<path>"), used once.
@@ -133,24 +135,35 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     @discardableResult
     public func reconcile(sourceId: String? = nil, paths: [String]? = nil, limit: Int = 512) async throws -> BackendCloudBrainFilesReconcile {
         guard limit > 0 else { throw CloudFailure.invalidRequest }
-        let db = try database()
+        let db = try database(), named = paths.map(Set.init)
         var journaled = 0, archived = 0, remaining = false, blocked: [String] = []
         for source in sources where sourceId == nil || source.sourceId == sourceId {
-            let walk = BackendCloudBrainFilesWalk.run(source)
+            // d24 perf: named paths are looked at by themselves (one arriving file walked the whole copy, 60,000 files), and a
+            // whole look reads what is recorded once and asks the disk only for size and time; before, every file cost a
+            // full attribute read and its own query. The answers are the same: a file that differs goes to `capture`.
+            let walk = paths.map { BackendCloudBrainFilesWalk.run(source, only: $0) } ?? BackendCloudBrainFilesWalk.run(source)
             blocked += walk.blocked
             let present = Set(walk.files)
-            for relative in walk.files where paths == nil || paths!.contains(relative) {
+            let recorded = paths == nil ? try Self.recorded(source.sourceId, db: db) : [:], folder = source.root.path + "/"
+            for relative in walk.files where named?.contains(relative) != false {
                 if journaled >= limit { remaining = true; break }
                 guard captureAdmission(source.sourceId, relative) else { continue }
+                if let known = recorded[relative], known.stands(at: folder + relative) { continue }
                 if try capture(source, relative: relative, db: db) { journaled += 1 }
             }
             // Removal is inferred only from a complete, reliable walk; an unreadable or missing folder never archives anything.
             guard !remaining, walk.reliable else { continue }
-            for r in try db.rows("SELECT path,store_id,key,version,raw_hash,project_id,root_id FROM files WHERE source_id=? AND archived=0 AND pending=0", [.text(source.sourceId)]) {
+            for r in try Self.standing(source.sourceId, paths: paths, db: db) {
                 let relative = r.text(0)
-                guard !present.contains(relative), paths == nil || paths!.contains(relative) else { continue }
+                guard !present.contains(relative), named?.contains(relative) != false else { continue }
                 // A file that is still there but now excluded (for example it became binary in a text-only row) is not a removal.
                 if FileManager.default.fileExists(atPath: source.root.appendingPathComponent(relative).path) { continue }
+                // fix9 C50 (delete rule: by hand in a folder = this Mac only): a hand removal of such a path is a mark on
+                // this Mac, never a removal that travels. The row stays (archived), so an arrival is never put back here.
+                if source.localOnlyRemovals.contains(where: { BackendCloudBrainFilesGlob.matches($0, relative) }) {
+                    try db.run("UPDATE files SET archived=1 WHERE source_id=? AND path=?", [.text(source.sourceId), .text(relative)])
+                    continue
+                }
                 let version = UUID().uuidString.lowercased(), at = now()
                 try db.transaction {
                     try db.run("INSERT INTO journal(kind,source_id,path,store_id,key,version,parents,created_at,raw_hash,raw_bytes,project_id,root_id) VALUES ('archive',?,?,?,?,?,?,?,?,0,?,?)",
@@ -163,6 +176,57 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         }
         if journaled + archived > 0 { hub.post() }
         return .init(journaled: journaled, archived: archived, remaining: remaining, blocked: blocked)
+    }
+
+    /// Size and time a file was last recorded with, as `capture` compares them.
+    struct Recorded {
+        let bytes: Int64, mtime: Double?
+        /// The file still is a plain file with exactly this size and time. Anything else is `capture`'s to judge.
+        func stands(at path: String) -> Bool {
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, Int64(info.st_size) == bytes else { return false }
+            // The same arithmetic as Foundation's modification date, so the stored number compares equal.
+            return Date(timeIntervalSinceReferenceDate: Double(info.st_mtimespec.tv_sec) - Date.timeIntervalBetween1970AndReferenceDate
+                + 1.0e-9 * Double(info.st_mtimespec.tv_nsec)).timeIntervalSince1970 == mtime
+        }
+    }
+    /// The recorded files a removal may be inferred for: all of them, or only the named ones (in either spelling of an
+    /// accented name, as the comparison of names above treats them as one).
+    private static func standing(_ sourceId: String, paths: [String]?, db: BackendCloudBrainFilesDatabase) throws -> [DeckMemoryRow] {
+        let query = "SELECT path,store_id,key,version,raw_hash,project_id,root_id FROM files WHERE source_id=? AND archived=0 AND pending=0"
+        guard let paths else { return try db.rows(query, [.text(sourceId)]) }
+        let spellings = Set(paths.flatMap { [$0, $0.precomposedStringWithCanonicalMapping, $0.decomposedStringWithCanonicalMapping].map { Array($0.utf8) } })
+        return try spellings.flatMap { try db.rows(query + " AND path=?", [.text(sourceId), .text(String(decoding: $0, as: UTF8.self))]) }
+    }
+    private static func recorded(_ sourceId: String, db: BackendCloudBrainFilesDatabase) throws -> [String: Recorded] {
+        var known: [String: Recorded] = [:]
+        for row in try db.rows("SELECT path,bytes,mtime FROM files WHERE source_id=? AND archived=0 AND pending=0", [.text(sourceId)]) {
+            known[row.text(0)] = Recorded(bytes: row.int(1), mtime: row.double(2))
+        }
+        return known
+    }
+
+    /// Capture only files the folder owner has just written into its private mirror.
+    /// No tree walk or inferred removals: a history pack must not scan every earlier file again.
+    func captureKnownFiles(sourceId: String, paths: Set<String>) throws {
+        let source = try source(sourceId), db = try database()
+        var changed = false
+        for relative in paths.sorted() {
+            guard BackendCloudBrainFilesSource.safeRelative(relative), source.included(relative),
+                  captureAdmission(sourceId, relative) else { continue }
+            var at = source.root
+            var safe = true
+            for part in relative.split(separator: "/") {
+                at.appendPathComponent(String(part))
+                var info = stat()
+                if lstat(at.path, &info) != 0 || (info.st_mode & S_IFMT) == S_IFLNK { safe = false; break }
+            }
+            guard safe, let info = try? at.resourceValues(forKeys: [.isRegularFileKey]), info.isRegularFile == true,
+                  !source.excludeExecutables || !FileManager.default.isExecutableFile(atPath: at.path),
+                  source.binaryBlockedReason == nil || BackendCloudBrainFilesWalk.isText(at) else { continue }
+            if try capture(source, relative: relative, db: db) { changed = true }
+        }
+        if changed { hub.post() }
     }
 
     /// Retains an immutable copy before journaling. Returns true when a new version was journaled.
@@ -321,23 +385,33 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         while try await reconcile(limit: 4096).remaining {}
         return try database().first("SELECT COALESCE(MAX(seq),0) FROM journal")?.int(0) ?? 0
     }
-    func snapshotResource(after rowid: Int64) throws -> (BackendCloudBrainFilesResource, Int64)? {
+    func snapshotResource(after rowid: Int64, includeArchived: Bool = false) throws -> (BackendCloudBrainFilesResource, Int64)? {
         let db = try database()
-        guard let r = try db.first("SELECT rowid,source_id,path,store_id,key,version,parents,created_at,raw_hash,raw_bytes,origin_device,imported,project_id,root_id FROM files WHERE rowid>? AND archived=0 AND pending=0 ORDER BY rowid LIMIT 1", [.int(rowid)]) else { return nil }
+        let archiveFilter = includeArchived ? "" : " AND archived=0"
+        guard let r = try db.first("SELECT rowid,source_id,path,store_id,key,version,parents,created_at,raw_hash,raw_bytes,origin_device,imported,project_id,root_id,archived FROM files WHERE rowid>?" + archiveFilter + " AND pending=0 ORDER BY rowid LIMIT 1", [.int(rowid)]) else { return nil }
+        let archived = r.int(14) != 0
         var original: [CloudOperation]?
-        if r.int(11) == 1 {
+        if r.int(11) == 1, !archived {
             let bodies = try db.rows("SELECT operation FROM parts WHERE store_id=? AND key=? AND version=? ORDER BY part", [.text(r.text(3)),.text(r.text(4)),.text(r.text(5))])
             // Lean engines only (the Cloud folder): the bodies were dropped after placing, so the operations are made
             // again from the retained copy. Every other row takes the unchanged path below.
-            if lean, bodies.contains(where: { ($0.data(0) ?? Data()).isEmpty }) { original = nil }
+            // fix9 C49: pictures drop theirs in every engine (`leanParts`).
+            if bodies.contains(where: { ($0.data(0) ?? Data()).isEmpty }) { original = nil }
             else { original = try bodies.map { try JSONDecoder().decode(CloudOperation.self, from: $0.data(0) ?? Data()) } }
             if original?.isEmpty == true { original = nil }
         }
-        return (.init(sequence: 0, kind: .put, sourceId: r.text(1), relative: r.text(2), storeId: r.text(3), key: r.text(4), version: r.text(5), parents: Self.strings(r.text(6)),
+        return (.init(sequence: 0, kind: archived ? .archive : .put, sourceId: r.text(1), relative: r.text(2), storeId: r.text(3), key: r.text(4), version: r.text(5), parents: Self.strings(r.text(6)),
                       createdAt: r.int(7), rawHash: r.text(8), rawBytes: r.int(9), originDevice: r.text(10), projectId: r.string(12), rootId: r.string(13), originalOperations: original), r.int(0))
     }
     func coverage() async throws -> [CloudCoverage] {
         try await sourceInventory().map { .init(sourceId: $0.sourceId, inventoryRow: $0.inventoryRow, complete: $0.complete, items: $0.items, bytes: $0.bytes, blockedReasons: $0.blockedReasons) }
+    }
+    func pieceCount(_ resource: BackendCloudBrainFilesResource) throws -> Int {
+        if let original = resource.originalOperations { return original.count }
+        if resource.kind == .archive { return 1 }
+        let size = CloudBrainFilesFormat.partBytes
+        guard resource.rawBytes >= 0, resource.rawBytes <= Int64(Int.max - size) else { throw CloudFailure.unsupportedFormat }
+        return max(1, (Int(resource.rawBytes) + size - 1) / size)
     }
     /// Deterministic: the same version always yields the same operation bytes, so retries and re-snapshots deduplicate by id.
     func operation(_ resource: BackendCloudBrainFilesResource, index: Int) throws -> (CloudOperation, Int) {
@@ -358,9 +432,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
                                     createdAt: resource.createdAt, payload: value, payloadHash: BackendCloudBrainMemoryHash.bytes(try CloudWire.canonical(value)))
             return (op, 1)
         }
-        let size = CloudBrainFilesFormat.partBytes
-        guard resource.rawBytes >= 0, resource.rawBytes <= Int64(Int.max - size) else { throw CloudFailure.unsupportedFormat }
-        let count = max(1, (Int(resource.rawBytes) + size - 1) / size)
+        let size = CloudBrainFilesFormat.partBytes, count = try pieceCount(resource)
         guard index >= 0, index < count else { throw CloudFailure.invalidRequest }
         let handle = try FileHandle(forReadingFrom: retainedURL(resource.rawHash)); defer { try? handle.close() }
         try handle.seek(toOffset: UInt64(index * size))
@@ -387,6 +459,12 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         let reader = BackendCloudBrainFilesPages(engine: self, cut: cut)
         return AsyncThrowingStream(unfolding: { try await reader.next() })
     }
+    /// One current resource per path, including the current archive marker. The
+    /// journal's older versions are deliberately outside the initial file copy.
+    public func snapshotHeadPages(cut: CloudSnapshotCut) async -> AsyncThrowingStream<CloudDomainSnapshot, Error> {
+        let reader = BackendCloudBrainFilesPages(engine: self, cut: cut, includeArchived: true)
+        return AsyncThrowingStream(unfolding: { try await reader.next() })
+    }
     public func changes(after: String?) async -> AsyncThrowingStream<CloudOperation, Error> {
         // Subscribe before the first journal read, so a change between read and wait still wakes the reader.
         let reader = BackendCloudBrainFilesChanges(engine: self, after: after, notices: hub.stream())
@@ -399,7 +477,8 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         var resource = try journalResource(after: sequence == 0 ? 0 : sequence - 1)
         var index = resource?.sequence == sequence ? nextPart : 0
         while let current = resource {
-            let (_, count) = try operation(current, index: 0)
+            // s54: how many pieces there are is known without reading and packing the first one again for each piece.
+            let count = try pieceCount(current)
             guard index <= count else { throw CloudFailure.invalidRequest }
             if index == count { resource = try journalResource(after: current.sequence); index = 0; continue }
             let (op, _) = try operation(current, index: index)
@@ -421,6 +500,8 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         keep.formUnion(try db.rows("SELECT raw_hash FROM journal WHERE seq>=?", [.int(from)]).map { $0.text(0) })
         let watermark = Int64(try db.first("SELECT value FROM control WHERE key='leanSweptRowid'")?.text(0) ?? "0") ?? 0
         keep.formUnion(try db.rows("SELECT raw_hash FROM resources WHERE rowid>? OR status='waiting'", [.int(watermark)]).map { $0.text(0) })
+        // fix9 C48: a held history version's pieces are freed, so its retained copy is the only one until it is decided.
+        keep.formUnion(try db.rows("SELECT raw_hash FROM resources WHERE reason='backlog_history'").map { $0.text(0) })
         var dropped = 0
         let retained = stateRoot.appendingPathComponent("retained", isDirectory: true)
         for name in (try? fm.contentsOfDirectory(atPath: retained.path)) ?? [] where Self.isHash(name) && !keep.contains(name) {
@@ -473,17 +554,20 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
 
 private actor BackendCloudBrainFilesPages {
     let engine: BackendCloudBrainFiles, cut: CloudSnapshotCut
+    let includeArchived: Bool
     var watermark: Int64?
     var rowid: Int64 = 0
     var resource: BackendCloudBrainFilesResource?
     var index = 0
     var finished = false
-    init(engine: BackendCloudBrainFiles, cut: CloudSnapshotCut) { self.engine = engine; self.cut = cut }
+    init(engine: BackendCloudBrainFiles, cut: CloudSnapshotCut, includeArchived: Bool = false) {
+        self.engine = engine; self.cut = cut; self.includeArchived = includeArchived
+    }
     func next() async throws -> CloudDomainSnapshot? {
         guard !finished else { return nil }
         if watermark == nil { watermark = try await engine.snapshotBegin() }
         if resource == nil {
-            guard let pair = try await engine.snapshotResource(after: rowid) else {
+            guard let pair = try await engine.snapshotResource(after: rowid, includeArchived: includeArchived) else {
                 finished = true
                 let row = engine.inventoryRows[0]
                 return .init(cut: .init(snapshotId: cut.snapshotId, at: cut.at, watermarks: ["files/" + row: String(watermark ?? 0)]),
@@ -535,15 +619,19 @@ private actor BackendCloudBrainFilesChanges {
 public struct BackendCloudBrainFilesPumpBound: Sendable {
     public let domain: String
     public let queuedBytes: Int64
+    public let checksQueue: Bool
     public let minimumFreeBytes: Int64
     public let freeDisk: @Sendable () -> Int64?
     /// The every-Mac gate (`everyMacUnderstands`): records no Mac of the account may be unable to read.
     public let gateOpen: @Sendable () async -> Bool
     /// Upper bound of one piece as queued (32 KB as base64 inside its JSON record): the pump's own estimate between reads.
     static let pieceBytes: Int64 = 48 * 1024
+    /// 25 Dec: a queue that was full takes files again once it is down to this (7/8), not at the first free place: it was
+    /// filled up and found full again every 20 s, for days. What is left keeps the sender busy, so nothing goes up later.
+    var resumeBytes: Int64 { queuedBytes / 8 * 7 }
     public init(domain: String, queuedBytes: Int64 = CloudSyncStaging().maximumStagedBytes, minimumFreeBytes: Int64 = CloudSyncStaging().minimumFreeBytes,
-                freeDisk: @escaping @Sendable () -> Int64?, gateOpen: @escaping @Sendable () async -> Bool) {
-        self.domain = domain; self.queuedBytes = queuedBytes; self.minimumFreeBytes = minimumFreeBytes; self.freeDisk = freeDisk; self.gateOpen = gateOpen
+                checksQueue: Bool = true, freeDisk: @escaping @Sendable () -> Int64?, gateOpen: @escaping @Sendable () async -> Bool) {
+        self.domain = domain; self.queuedBytes = queuedBytes; self.checksQueue = checksQueue; self.minimumFreeBytes = minimumFreeBytes; self.freeDisk = freeDisk; self.gateOpen = gateOpen
     }
 }
 
@@ -561,13 +649,30 @@ public actor BackendCloudBrainFilesPump {
     private var room: Int64?
     /// The last handover was held back (queue full, disk low or the gate closed): the owner's look tries again.
     public private(set) var holding = false
-    public init(engine: BackendCloudBrainFiles, outbox: any CloudOutboxPort, subjectHash: String, bound: BackendCloudBrainFilesPumpBound? = nil) throws {
+    /// Held because the queue is full (not for the disk or the gate), until it is down to `resumeBytes`.
+    public private(set) var queueFull = false
+    private let uptime: @Sendable () -> TimeInterval
+    public init(engine: BackendCloudBrainFiles, outbox: any CloudOutboxPort, subjectHash: String, bound: BackendCloudBrainFilesPumpBound? = nil,
+                uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) throws {
         guard subjectHash.utf8.count == 64, subjectHash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw CloudFailure.invalidRequest }
-        self.engine = engine; self.outbox = outbox; scope = subjectHash; self.bound = bound
+        self.engine = engine; self.outbox = outbox; scope = subjectHash; self.bound = bound; self.uptime = uptime
     }
     /// 0.23.4: true when this handover may go; false holds it (nothing is handed over, nothing is lost). Each reason is
     /// said once in the log when it starts (one line per change, never per look).
     private var holdReason: String?
+    /// s54 (26 Dec, measured on the Mac mini: 15 % of a core): how much of the disk is free was asked of macOS for every 16
+    /// pieces handed over. While pieces go over one after the other, an answer with room enough counts for some seconds; a
+    /// pump that was held or had nothing left asks again. What can go in between is far below the 5 GB floor.
+    static let diskAnswerSeconds: TimeInterval = 5
+    private var diskAskedAt: TimeInterval?
+    private func diskLow(_ bound: BackendCloudBrainFilesPumpBound) -> Bool {
+        let at = uptime()
+        if let asked = diskAskedAt, at >= asked, at - asked < Self.diskAnswerSeconds { return false }
+        // An unknown free space never holds (as for live files: `CloudSyncStaging.freeBytes`).
+        let low = bound.freeDisk().map { $0 < bound.minimumFreeBytes } ?? false
+        diskAskedAt = low ? nil : at
+        return low
+    }
     private func mayHandOver() async -> Bool {
         let reason = await whyHold()
         if reason != holdReason, let bound {
@@ -578,18 +683,20 @@ public actor BackendCloudBrainFilesPump {
     }
     private func whyHold() async -> String? {
         guard let bound else { return nil }
-        // An unknown free space never holds (as for live files: `CloudSyncStaging.freeBytes`).
-        if let free = bound.freeDisk(), free < bound.minimumFreeBytes { return "this Mac has less than 5 GB free" }
+        if diskLow(bound) { return "this Mac has less than 5 GB free" }
         // The gate is closed also while anything it needs is unknown (signed out, the device list not read).
         guard await bound.gateOpen() else { return "a Mac of this account has not said it understands these records yet" }
+        // I09 keeps its released queue behaviour; only its compatibility gate is new.
+        if !bound.checksQueue { return nil }
         if let left = room, left > 0 { return nil }
         // A queue that cannot be measured holds (fail closed: the disk is what this protects).
         let queued: Int64?
-        do { queued = try await outbox.queuedBytes(domain: bound.domain, stopAfter: bound.queuedBytes) }
+        do { queued = try await outbox.queuedBytes(domain: bound.domain, stopAfter: queueFull ? bound.resumeBytes : bound.queuedBytes) }
         catch { room = nil; return "the upload queue could not be measured (" + CloudSyncDiagnostics.kind(error) + ")" }
         guard let queued else { room = nil; return "the upload queue could not be measured" }
         room = bound.queuedBytes - queued
-        return (room ?? 0) > 0 ? nil : "256 MB already wait in the upload queue"
+        queueFull = queued >= (queueFull ? bound.resumeBytes : bound.queuedBytes)
+        return queueFull ? "256 MB already wait in the upload queue" : nil
     }
     /// Advances the source cursor only after every returned operation has a durable LocalReceipt.
     @discardableResult public func drainOnce(limit: Int = 16) async throws -> Int {
@@ -601,13 +708,13 @@ public actor BackendCloudBrainFilesPump {
             for waiter in waiting { waiter.resume() }
         }
         guard (1...128).contains(limit) else { throw CloudFailure.invalidRequest }
-        guard await mayHandOver() else { holding = true; room = nil; return 0 }
+        guard await mayHandOver() else { holding = true; room = nil; diskAskedAt = nil; return 0 }
         holding = false
         var cursor = try await engine.savedLocalCursor(scope: scope), operations: [CloudOperation] = []
         while operations.count < limit, let change = try await engine.localChange(after: cursor) {
             operations.append(change.operation); cursor = change.cursor
         }
-        guard !operations.isEmpty, let cursor else { return 0 }
+        guard !operations.isEmpty, let cursor else { diskAskedAt = nil; return 0 }
         let receipt = try await outbox.enqueue(operations, files: [])
         guard Set(receipt.operationIds) == Set(operations.map(\.opId)) else { throw CloudFailure.checksumMismatch }
         try await engine.saveLocalCursor(cursor, scope: scope)

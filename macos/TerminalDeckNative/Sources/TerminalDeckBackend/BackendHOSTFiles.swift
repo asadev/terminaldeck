@@ -7,16 +7,20 @@ public struct BackendHOSTPaths: Sendable {
     public let namespace: String?
     public let directory: URL
     public var socket: String { directory.appendingPathComponent("control.sock").path }
+    /// The app relay's socket, the longest name in this folder.
+    var relaySocket: String { directory.appendingPathComponent("app-relay.sock").path }
     public var secretFile: URL { directory.appendingPathComponent("secret") }
     public var activeFile: URL { directory.appendingPathComponent("sessions-active") }
-    public init(dataDirectory: URL, namespace: String? = nil) throws {
+    /// `servesSockets: false` only names the folder's files, for a data folder whose path is too long for a socket:
+    /// no session host can run there, and the app has to be able to see that and run its sessions itself.
+    public init(dataDirectory: URL, namespace: String? = nil, servesSockets: Bool = true) throws {
         guard dataDirectory.isFileURL, dataDirectory.path.hasPrefix("/"), dataDirectory.path != "/",
               !dataDirectory.path.contains("\0"), namespace == nil || namespace == "agents" else { throw BackendHOSTFailure.invalid("The host needs an absolute app data folder and a supported namespace.") }
         self.dataDirectory = dataDirectory.standardizedFileURL.resolvingSymlinksInPath()
         self.namespace = namespace
         let base = self.dataDirectory.appendingPathComponent("host", isDirectory: true)
         directory = namespace.map { base.appendingPathComponent($0, isDirectory: true) } ?? base
-        _ = try BackendHOSTSocket.address(socket)
+        if servesSockets { for path in [socket, relaySocket] { _ = try BackendHOSTSocket.address(path) } }
     }
     public func prepare() throws {
         if namespace != nil { try BackendHOSTFiles.privateDirectory(dataDirectory.appendingPathComponent("host", isDirectory: true)) }

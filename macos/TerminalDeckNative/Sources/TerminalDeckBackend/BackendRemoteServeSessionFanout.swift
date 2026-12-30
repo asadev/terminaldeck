@@ -10,6 +10,11 @@ public struct BackendRemoteServeSessionGate: Sendable {
     public init(trust: BackendRemoteTrustStore, manager: BackendPTYManager, hidden: BackendRemoteServeSessionHidden = .shared) {
         self.trust = trust; self.manager = manager; self.hidden = hidden
     }
+    /// The person's own device, at Full control now (`BackendRemoteOwnerScope.permits` read live).
+    func ownDeviceAtFull(_ deviceID: String) async -> Bool {
+        guard await trust.phoneAccess(deviceID) == .full else { return false }
+        return await trust.kindOf(deviceID) == .mine
+    }
     public func visible(deviceID: String, sessionID: String) async -> Bool {
         guard let session = manager.list().first(where: { $0.id == sessionID }), !hidden.contains(sessionID),
               await trust.isApproved(deviceID), await trust.sessionShared(deviceID, session: sessionID) else { return false }

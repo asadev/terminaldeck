@@ -44,6 +44,8 @@ public actor BackendRCVStore {
     /// The last state known to be on disk. A failed save puts this back, so nothing unsaved is ever acknowledged.
     private var persisted: BackendRCVState
     private var started = false
+    /// This Mac's Receiver has been saved here: its key is the same at the next start.
+    private var saved = false
     private var saving: Task<Void, Error>?
     private var dirty = false
     private let delayMilliseconds: Int
@@ -61,6 +63,7 @@ public actor BackendRCVStore {
     public func start() throws {
         guard !started else { return }
         if let failure { throw NativeRPCError(code: "receiver-unavailable", message: failure) }
+        saved = false
         if let persistence, let record = try persistence.read(Self.fileName, maximumBytes: Self.maxPlainBytes * 2) {
             guard record["version"].number == 1, let blob = record["encrypted"].string.flatMap({ Data(base64Encoded: $0) }) else {
                 throw NativeRPCError.malformed("The Receiver's saved data cannot be read.")
@@ -72,6 +75,7 @@ public actor BackendRCVStore {
             let next = try JSONDecoder().decode(BackendRCVState.self, from: Data(plain.utf8))
             guard next.version == 1, next.receiverKey.count == 32 else { throw NativeRPCError.malformed("The Receiver's saved data has an unknown version.") }
             state = next
+            saved = true
         }
         persisted = state
         started = true
@@ -108,6 +112,9 @@ public actor BackendRCVStore {
     /// declares its sources to the relay again and the page reads again without being reopened.
     private var sourcesFollower: (@Sendable () async -> Void)?
     public func setSourcesFollower(_ follower: (@Sendable () async -> Void)?) { sourcesFollower = follower }
+    func isStarted() -> Bool { started }
+    /// False: the key was only made up for this start (a store kept in memory has no later start).
+    func keepsItsKey() -> Bool { saved || persistence == nil }
     func cloudIsAwaitingRestore() -> Bool { cloudAwaitingRestore }
     func cloudDidRestore() { cloudAwaitingRestore = false }
 
@@ -193,6 +200,7 @@ public actor BackendRCVStore {
         let blob: Data
         do { blob = try cipher.encrypt(plain, existingVault: exists) } catch { throw Self.unavailable(error) }
         try persistence.write(Self.fileName, value: .object([.init("version", .number(1)), .init("encrypted", .string(blob.base64EncodedString()))]))
+        saved = true
     }
 
     private func requireStarted() throws { guard started else { throw NativeRPCError(code: "unavailable", message: "The Receiver has not started.") } }

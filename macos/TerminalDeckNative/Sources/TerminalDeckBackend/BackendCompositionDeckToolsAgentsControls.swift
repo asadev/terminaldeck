@@ -218,14 +218,25 @@ extension BackendCompositionDeckToolsAgentControls {
         guard input.unicodeScalars.contains(where: { $0 == "\u{1B}" || $0 == "\r" }) else { return input }
         var text = input
         for pattern in [#"\x1b\[[0-9;?]*[ -/]*[@-~]"#, #"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"#, #"\x1b[()#][0-9A-Za-z]"#, #"\x1b."#] {
-            text = text.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+            text = BackendKeptPatterns.regex(pattern)?.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: text.utf16.count), withTemplate: "") ?? text
         }
-        return text.replacingOccurrences(of: "\r", with: "\n", options: .literal)
+        // 28 Dec: the text search for "\r" walked a screen with drawn lines and arrows from its start again for every match
+        // (a tenth of the app's work while a session printed). The same change on the plain bytes is one pass.
+        return String(decoding: text.utf8.map { $0 == 0x0D ? 0x0A : $0 }, as: UTF8.self)
     }
     /// agent-controls.ts:444 — non-empty trimmed lines, oldest first.
+    /// s65: one reading of a session's controls asks five to eight questions about the same screen, and each took the
+    /// colour codes out of it again (7 % of the app's work in the night). The last few screens are kept, in memory only.
     static func lines(_ screen: String) -> [String] {
-        stripAnsi(screen).components(separatedBy: "\n").map(BackendSharedText.trim).filter { !$0.isEmpty }
+        if let known = recentLines.withLock({ list in list.first { $0.screen == screen }?.lines }) { return known }
+        let made = stripAnsi(screen).components(separatedBy: "\n").map(BackendSharedText.trim).filter { !$0.isEmpty }
+        recentLines.withLock { list in
+            list.insert((screen, made), at: 0)
+            if list.count > 4 { list.removeLast() }
+        }
+        return made
     }
+    private static let recentLines = OSAllocatedUnfairLock<[(screen: String, lines: [String])]>(initialState: [])
     static func composerText(_ line: String) -> String? {
         guard let match = Pattern.first(line, composerLine) else { return nil }
         return Pattern.group(line, match, 1)
@@ -421,10 +432,9 @@ extension BackendCompositionDeckToolsAgentControls {
     static func withNote(_ message: String, _ note: String) -> String { note.isEmpty ? message : message + " " + note }
 
     /// JavaScript-faithful regex helpers (BackendSharedText.javascriptPattern maps \s \S \d \b).
-    /// Compiled per call: NSRegularExpression is not stored across concurrency domains.
     enum Pattern {
         static func compile(_ pattern: String, _ options: NSRegularExpression.Options) -> NSRegularExpression? {
-            try? NSRegularExpression(pattern: BackendSharedText.javascriptPattern(pattern), options: options)
+            BackendKeptPatterns.regex(pattern, options, javascript: true)
         }
         static func matches(_ text: String, _ pattern: String, _ options: NSRegularExpression.Options = []) -> [NSTextCheckingResult] {
             guard let regex = compile(pattern, options) else { return [] }

@@ -55,11 +55,13 @@ import TerminalDeckNativeCore
         keepPlace(id, startedAt: store.started[id])
         let session = NativeTerminalSessions.shared.retainedSession(id)
         let chat = session?.isChat == true ? session?.chatModel() : NativeHootChatModel.queueOwner(id)
-        holds[key] = .init(item: item, position: position, chat: chat); titles[key] = item.title
+        holds[key] = .init(item: item, position: position, chat: chat); titles[key] = SIDEBARSessionLine.name(of: id, page: item.title, store: store) ?? item.title
         if let agent = chat?.replyAgent ?? AGTAgentsStore.shared.sender(of: id) ?? SIDEBARSessionAgents.all()[id] { agents[key] = agent }
     }
     func replaced(_ old: String, with row: [String: Any]) {
         guard let next = row["id"] as? String else { return }
+        // A session that came back by itself was never announced with `begin`: it keeps its place in the list too.
+        keepPlace(old, startedAt: SIDEBARProjectStore.shared.started[old])
         carry(old, to: next)
         SIDEBARPins.shared.replaced(old, with: next)
     }

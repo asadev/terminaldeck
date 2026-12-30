@@ -165,6 +165,28 @@ final class AGOPTA3ProfileTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(saved["body"].string, "Mine\n"); XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "Mine\n")
         let count = await gate.approvals; XCTAssertEqual(count, 1)
     }
+    /// An access key is refused before the approval and before anything is written; Hoot and a session read and save as before.
+    func testAnInstructionsFileNamedLikeASecretIsClosedToAKeyBeforeItIsWritten() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("agopt-a3-key-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("aws-creds.md"); try Data("Original\n".utf8).write(to: file)
+        let (config, _) = try await fixture(source: file.path), gate = AGOPTA3Gate()
+        func docs(_ caller: BackendDeckCoreSecurityCaller) -> BackendAGOPTProfileDocuments {
+            .init(authority: .init { _ in .init(readRoots: [root], writeRoots: [root], keyClosed: BackendCompositionAuthority.keyClosed(caller, dataRoot: root)) },
+                  access: access(gate), currentProfile: { try await config.agent($0) }, managedPath: { _ in nil })
+        }
+        let found = try await config.agent("agent"), profile = try XCTUnwrap(found)
+        let key = docs(.init(kind: .key, tiers: [.read, .act, .alter], keyID: "k"))
+        do { _ = try await key.read(call: call, id: "agent", profile: profile); XCTFail("Read by a key") } catch {}
+        do { _ = try await key.save(call: call, id: "agent", profile: profile, text: "Mine\n", hash: "", keepMine: true); XCTFail("Saved by a key") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("not handed out to an access key"), error.localizedDescription) }
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "Original\n")
+        let asked = await gate.approvals; XCTAssertEqual(asked, 0)
+        let read = try await docs(.init(kind: .session, tiers: [.read], sessionID: "s")).read(call: call, id: "agent", profile: profile)
+        XCTAssertEqual(read["body"].string, "Original\n")
+        let saved = try await docs(.local).save(call: call, id: "agent", profile: profile, text: "Mine\n", hash: "", keepMine: true)
+        XCTAssertEqual(saved["body"].string, "Mine\n")
+    }
     func testFileChangedDuringApprovalCannotBeReplaced() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("agopt-a3-race-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true); defer { try? FileManager.default.removeItem(at: root) }

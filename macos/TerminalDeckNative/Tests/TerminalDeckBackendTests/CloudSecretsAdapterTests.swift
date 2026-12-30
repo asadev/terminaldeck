@@ -27,8 +27,48 @@ private actor CloudSecretsFixtureSlots: CloudSecretsLogicalStore {
     func merge(_ record: CloudSecretRecord) -> CloudApplyStatus { calls += 1; return .applied }
     func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) -> Bool { calls += 1; return true }
 }
+/// fix12c: a key-files store as the production capture sees it: nothing new to capture, two saved files whose records
+/// already wait in the queue, one of them a code-checkout file (named by the leave-out), one a real .pem.
+private actor CloudSecretsFixtureCheckoutKeys: CloudSecretsLogicalStore, CloudSecretsQueueLeaveOut {
+    nonisolated let sourceId = "key-files"
+    nonisolated let inventoryRow = "I25"
+    nonisolated let domain = CloudSecretsDomain.project
+    var asked = 0
+    func capture() -> [CloudSecretRecord] { [] }
+    func validate(_ record: CloudSecretRecord) {}
+    func merge(_ record: CloudSecretRecord) -> CloudApplyStatus { .applied }
+    func verify(_ record: CloudSecretRecord, outcome: CloudApplyStatus) -> Bool { true }
+    func queueLeaveOut() -> Set<String>? { asked += 1; return [String(repeating: "a", count: 64)] }
+}
 @MainActor
 final class CloudSecretsAdapterTests: XCTestCase {
+    /// fix12c: the production capture of a source (`CloudSecretsService.captureChanged`, as the save loop runs it) takes
+    /// the code-checkout files' queued records out of the send queue ONCE per start; the real .pem stays queued.
+    func testFix12cTheProductionCaptureLeavesOutCheckoutKeyFilesOnce() async throws {
+        let server = CloudSecretsFixtureServer(), client = try await CloudSecretsFixtureClient(server: server)
+        try await client.coordinator.setup()
+        let outbox = CloudSecretsFixtureOutbox(), store = CloudSecretsFixtureCheckoutKeys()
+        let adapter = CloudSecretsLogicalAdapter(store: store, content: client.content, policy: client.policy, deviceId: client.device.deviceId,
+            keepConflicts: { try await outbox.enqueue($0, files: []) }, retainIncomingConflict: { await outbox.retain($0) })
+        let service = try CloudSecretsService(recovery: client.coordinator, policy: client.policy, content: client.content, outbox: outbox,
+            adapters: [adapter], prepareSynchronization: { await outbox.prepareSynchronization() }, restoreLocalStores: {})
+        let checkout = String(repeating: "a", count: 64), pem = String(repeating: "b", count: 64)
+        let payload = CloudValue(.object([.init("class", .string("secrets"))]))
+        let ops = try [checkout, checkout + "/part/0", pem, pem + "/part/0"].map { id -> CloudOperation in
+            let op = UUID().uuidString.lowercased()
+            return .init(v: 1, opId: op, originDevice: client.device.deviceId, domain: "project", entityId: id, revision: op, parents: [],
+                kind: .put, projectId: nil, source: .init(sourceId: "key-files", recordId: id), createdAt: 1000, payload: payload,
+                payloadHash: CloudSyncBytes.hash(try CloudSyncCanonical.encode(payload)))
+        }
+        _ = try await outbox.enqueue(ops, files: [])
+        _ = try await service.captureChanged(sourceId: "key-files")
+        _ = try await service.captureChanged(sourceId: "key-files")
+        let left = await outbox.leftOut.map(\.source.recordId), still = await outbox.queued.map(\.source.recordId)
+        check(left == [checkout, checkout + "/part/0"])
+        check(still == [pem, pem + "/part/0"])
+        check(await outbox.leaveOutCalls == 1)
+        check(await store.asked == 1)
+    }
     var assertions = 0
     override func tearDown() async throws { print("CloudSecretsAdapterTests assertions=\(assertions)") }
     func check(_ condition: Bool, file: StaticString = #filePath, line: UInt = #line) { assertions += 1; XCTAssertTrue(condition, "Adapter assertion", file: file, line: line) }

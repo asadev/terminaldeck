@@ -5,7 +5,7 @@ import XCTest
 /// Blocker 2 of the lean first version: the hosted app holds no account vault (the session host helper is its one
 /// writer), so saved passwords must work without one, and a Mac whose own store key is gone is told the truth and
 /// never switched to an empty store. Fixture bytes only; no Security calls; folders only under
-/// ~/Deck Dev/notes/cloud-test-20261112/v/.
+/// ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/v/.
 private struct CloudLeanFixtureCipher: BackendAccountVaultCipher {
     let password: Data
     func available() -> Bool { true }
@@ -69,7 +69,7 @@ final class CloudRecoveryLeanLocalStoresTests: XCTestCase {
         assertions += 1; XCTAssertTrue(value, "Lean local stores assertion", file: file, line: line)
     }
     private func folder() throws -> URL {
-        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/v")
+        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/v")
         let made = approved.appendingPathComponent("lean-stores-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
         return made

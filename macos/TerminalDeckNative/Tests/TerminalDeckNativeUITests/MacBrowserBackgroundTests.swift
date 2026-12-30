@@ -91,6 +91,38 @@ final class MacBrowserBackgroundTests: XCTestCase {
         XCTAssertFalse(NSApp.isActive)
     }
 
+    /// 24 Dec: browser_screenshot of a page in his minimised window ended with "The page did not answer within 15000 ms".
+    /// Such a window is ordered out, so its page is hidden and gets no frames; the picture must not wait for one.
+    func testAPageInAMinimisedWindowGivesItsCurrentPictureAtOnceAndStaysThere() async throws {
+        let rig = Rig(); defer { rig.close() }
+        let tab = try await rig.page("<body style='margin:0;background:rgb(200,20,20);height:100vh'><h1>Minimised</h1>")
+        let page = try XCTUnwrap(tab.webView)
+        try await ready(page)
+        let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 900, height: 650), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.alphaValue = 0
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 650)); window.contentView = host
+        defer { page.removeFromSuperview(); window.contentView = nil; window.close() }
+        host.addSubview(page); page.frame = host.bounds
+        window.orderBack(nil); window.orderOut(nil) // what minimising does to it
+        for _ in 0..<200 {
+            if (try await page.evaluateJavaScript("document.hidden")) as? Bool == true { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let hidden = try await page.evaluateJavaScript("document.hidden") as? Bool
+        XCTAssertEqual(hidden, true)
+        _ = try await page.evaluateJavaScript("document.body.style.background='rgb(20,120,210)';1") // changed while hidden
+
+        let start = ContinuousClock.now
+        let shot = try await rig.runtime.privacySnapshotPNG(tab.id)
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
+        let image = try XCTUnwrap(NSBitmapImageRep(data: shot.bytes))
+        let color = try XCTUnwrap(image.colorAt(x: image.pixelsWide / 2, y: image.pixelsHigh * 3 / 4)?.usingColorSpace(.deviceRGB))
+        XCTAssertGreaterThan(color.blueComponent, 0.5); XCTAssertLessThan(color.redComponent, 0.25, "the page as it is now")
+        XCTAssertTrue(page.window === window, "the page never leaves his window for a picture")
+        XCTAssertFalse(window.isVisible)
+        XCTAssertNil(tab.automation.parkingWindow)
+    }
+
     func testSwitchingHostsAndMinimisingKeepsTheSameDocumentAndFullSize() async throws {
         let rig = Rig(); defer { rig.close() }
         let tab = try await rig.page("<body style='background:rgb(20,120,210)'><h1>Same document</h1><script>window.identity='kept'</script>")

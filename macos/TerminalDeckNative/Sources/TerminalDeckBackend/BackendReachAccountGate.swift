@@ -13,7 +13,8 @@ import TerminalDeckNativeCore
 /// means OFF.
 public actor BackendReachAccountGate {
     public static let fileName = "reach-account.json"
-    /// An unknown key makes the roster be fetched again when it is older than this (ms).
+    /// A key that is not on the held roster (or no longer usable by it) makes it be fetched again when it is older than
+    /// this (ms); a device on it is judged on the roster this Mac holds.
     static let rosterFreshMs = 10_000.0
     /// The roster is never used older than this (ms); a push (`rosterChanged`) drops it at once.
     static let rosterMaxAgeMs = 60_000.0
@@ -56,6 +57,8 @@ public actor BackendReachAccountGate {
         /// refused for good, and forgotten (with its key pin) once a list at least as new as the removal no longer
         /// lists it as usable: from then on the account's own list refuses it.
         var announced: [String: String] = [:]
+        /// Removed here, the account not told yet: id → the account it belongs to. Asked again until it is told.
+        var untold: [String: String] = [:]
         var recent: [Connection] = []
         init() {}
         init(from decoder: Decoder) throws {
@@ -65,6 +68,7 @@ public actor BackendReachAccountGate {
             removedHere = try c.decodeIfPresent(Set<String>.self, forKey: .removedHere) ?? []
             approvedHere = try c.decodeIfPresent(Set<String>.self, forKey: .approvedHere) ?? []
             announced = (try? c.decodeIfPresent([String: String].self, forKey: .announced)) ?? [:]
+            untold = (try? c.decodeIfPresent([String: String].self, forKey: .untold)) ?? [:]
             recent = try c.decodeIfPresent([Connection].self, forKey: .recent) ?? []
         }
     }
@@ -190,6 +194,7 @@ public actor BackendReachAccountGate {
     public func approve(deviceId: String, pressedAt: UInt64? = nil) throws {
         if inputGuard.refusesPress(at: pressedAt) { throw BackendReachFailure.remoteInput }
         var next = state; next.approvedHere.insert(deviceId); next.removedHere.remove(deviceId); next.announced[deviceId] = nil
+        next.untold[deviceId] = nil
         try save(next)
         removedThisRun.remove(deviceId)
     }
@@ -210,6 +215,20 @@ public actor BackendReachAccountGate {
         var next = state; next.removedHere.insert(deviceId); next.approvedHere.remove(deviceId)
         do { try save(next); return true } catch { state = next; return false }
     }
+
+    /// A removal the account must hear of, kept until it has (in memory when the file cannot be written).
+    public func mustTell(deviceId: String, account: String) {
+        var next = state; next.untold[deviceId] = account
+        do { try save(next) } catch { state = next }
+    }
+    /// The account knows of that removal (or no longer has the device).
+    public func told(deviceId: String) {
+        guard state.untold[deviceId] != nil else { return }
+        var next = state; next.untold[deviceId] = nil
+        do { try save(next) } catch { state = next }
+    }
+    /// The removals `account` has not heard of yet.
+    public func untold(account: String) -> [String] { state.untold.filter { $0.value == account }.keys.sorted() }
 
     /// The service pushed a new `devicesVersion`: the next judgement fetches the roster again.
     public func rosterChanged() { rosterStale = true; rosterRefusedFor = nil }
@@ -283,9 +302,10 @@ public actor BackendReachAccountGate {
 
     /// The keys the sealed handshake may accept for reach right now (empty when off, signed out, or nothing can be
     /// fetched). A key on this list still goes through `admit`, which makes every check again.
-    public func candidateKeys() async -> Set<Data> {
+    /// `unknownKey`: the handshake met a key that is not on the held list, so a list older than 10 seconds is fetched again.
+    public func candidateKeys(unknownKey: Bool = false) async -> Set<Data> {
         guard state.settings.enabled, let account = await service.signedInAccount(), await entitled(account: account) != false,
-              let list = try? await currentRoster(account: account, unknownKey: false), list.account == account else { return [] }
+              let list = try? await currentRoster(account: account, unknownKey: unknownKey), list.account == account else { return [] }
         let at = now()
         return Set(list.devices.filter { usable($0, at: at) == nil }.map(\.reachKey))
     }
@@ -314,7 +334,15 @@ public actor BackendReachAccountGate {
         case .some(false): return .refused(.notEntitled)
         case .some(true): break
         }
-        guard let list = try? await currentRoster(account: account, unknownKey: true) else { return .refused(.unavailable) }
+        let at = now()
+        // Known: on the held list and let in by it (one still waiting for an approval may have it by now).
+        let known = roster.map { held in
+            held.value.account == account && held.value.devices.contains {
+                $0.reachKey == key && usable($0, at: at) == nil
+                    && (state.settings.policy != .approveNew || $0.approved || state.approvedHere.contains($0.deviceId))
+            }
+        } ?? false
+        guard let list = try? await currentRoster(account: account, unknownKey: !known) else { return .refused(.unavailable) }
         guard list.account == account else { return .refused(.otherAccount) }
         // The switch may have been turned off while the roster was fetched.
         guard state.settings.enabled else { return .refused(.switchOff) }

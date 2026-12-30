@@ -319,7 +319,9 @@ extension NativeSafariRuntime {
 
     func automationCommand(_ id: String, tab: NativeBrowserTab, view: WKWebView, operation: String, arguments: NativeRPCValue) async throws -> NativeRPCValue? {
         if let why = BrowserAutomationPolicy.refusal(operation: operation, arguments: arguments,
-                isolated: tab.isolated && !view.configuration.websiteDataStore.isPersistent) {
+                isolated: tab.isolated && !view.configuration.websiteDataStore.isPersistent,
+                // Whose window it is was decided by the service; here again: some agent's, and this Mac's own page.
+                agentWindow: tab.agentHeld, thisMac: BackendBrowserOrigin.isThisMac(pageURL(id))) {
             throw refusal(why)
         }
         let automation = tab.automation
@@ -327,17 +329,27 @@ extension NativeSafariRuntime {
         case "wait": return try await waitCommand(id, tab: tab, view: view, arguments: arguments)
         case "evaluate": drove(id); return try await evaluateCommand(id, view: view, arguments: arguments)
         case "dialogs":
+            var answered = false
             if let raw = arguments["policy"].string {
                 guard let policy = NativeBrowserAutomation.DialogPolicy(rawValue: raw) else { throw refusal("policy is ask, accept or dismiss.") }
-                automation.dialogPolicy = policy
-                automation.promptText = arguments["promptText"].string
-                automation.dialogOnce = arguments["once"].bool ?? false
+                answered = policy == .ask ? false : await answerQuestion(tab, accept: policy == .accept, text: arguments["promptText"].string)
+                // Answering the question that is up says nothing about later ones, unless the agent says so.
+                // With none up, a window that shares the person's sign-ins keeps an answer only when the agent sends
+                // `once` itself: he may have answered the question a moment before.
+                let once = arguments["once"].bool
+                let shared = tab.agentHeld && !(tab.isolated && !view.configuration.websiteDataStore.isPersistent)
+                if policy == .ask || once == false || (!answered && (once != nil || !shared)) {
+                    automation.dialogPolicy = policy
+                    automation.promptText = arguments["promptText"].string
+                    automation.dialogOnce = once ?? false
+                }
             }
             let rows: [NativeRPCValue] = automation.dialogs.suffix(20).map { record in
                 .object([.init("kind", .string(record.kind)), .init("message", .string(record.message)), .init("site", .string(record.site)),
                          .init("answer", .string(record.answer)), .init("by", .string(record.by)), .init("at", .number(record.at.timeIntervalSince1970 * 1000))])
             }
-            return .object([.init("policy", .string(automation.dialogPolicy.rawValue)), .init("once", .bool(automation.dialogOnce)),
+            let agents: [NativeRPCValue.Field] = tab.agentHeld ? [.init("answered", .bool(answered)), .init("asking", questionValue(tab))] : []
+            return .object(agents + [.init("policy", .string(automation.dialogPolicy.rawValue)), .init("once", .bool(automation.dialogOnce)),
                 .init("promptText", automation.promptText.map { _ in .string("set") } ?? .null), .init("recent", .array(rows)),
                 .init("url", .string(pageURL(id)))])
         case "console": return try await consoleCommand(id, tab: tab, view: view, arguments: arguments)
@@ -411,7 +423,7 @@ extension NativeSafariRuntime {
             let world: WKContentWorld = arguments["world"].string == "isolated" ? .defaultClient : .page
             let args: [String: Any] = ["timeoutMs": timeout, "arg": arguments["arg"].foundation ?? NSNull()]
             let raw: NativeRPCValue
-            do { raw = try NativeRPCValue.fromFoundation(try await asyncJS(view, BrowserAsyncScripts.waitForFunction(script), ["args": args], world: world, ms: timeout + 2_000)) }
+            do { raw = try NativeRPCValue.fromFoundation(try await asyncJS(view, thisMacGuard(id) + BrowserAsyncScripts.waitForFunction(script), ["args": args], world: world, ms: timeout + 2_000)) }
             catch { throw Self.scriptFailure(error) }
             let extra: [NativeRPCValue.Field] = raw["error"].string.map { [.init("lastError", .string(String($0.prefix(500))))] } ?? []
             return answer(raw["done"].bool == true, extra)
@@ -451,7 +463,9 @@ extension NativeSafariRuntime {
             switch item.state { case .finished: state = "done"; case .cancelled: state = "cancelled"; case .failed(let why): state = "failed: " + why; case .running: state = "downloading" }
             return answer(true, [.init("name", .string(item.name)), .init("path", .string(item.destination?.path ?? "")),
                                  .init("source", .string(item.source?.absoluteString ?? "")), .init("bytes", .number(Double(item.received))),
-                                 .init("state", .string(state))])
+                                 .init("state", .string(state)),
+                                 // This list holds every download of the app: does this one come from the page that was asked about?
+                                 .init("ownWindow", .bool(tabs.downloads.backendRow(item.id)?.binding?.tabID == id))])
         case "time":
             await pause(ms: min(timeout, 30_000))
             return answer(true)
@@ -480,9 +494,10 @@ extension NativeSafariRuntime {
         let world: WKContentWorld = arguments["world"].string == "isolated" ? .defaultClient : .page
         let timeout = clampMs(arguments["timeoutMs"].number, fallback: 30_000, max: 120_000)
         let arg = arguments["arg"].foundation ?? NSNull()
+        let guardLine = thisMacGuard(id)
         func run(_ asBody: Bool) async throws -> NativeRPCValue {
             try await NativeBrowserRace.within(timeout) {
-                try NativeRPCValue.fromFoundation(try await view.callAsyncJavaScript(BrowserAsyncScripts.evaluate(script, asBody: asBody),
+                try NativeRPCValue.fromFoundation(try await view.callAsyncJavaScript(BrowserAsyncScripts.evaluate(script, asBody: asBody, before: guardLine),
                                                                                    arguments: ["arg": arg], in: nil, contentWorld: world))
             }
         }
@@ -546,13 +561,15 @@ extension NativeSafariRuntime {
     /// of the tab, and in the current one now. Config changes reach both.
     private func applyNetwork(_ tab: NativeBrowserTab, _ view: WKWebView) async {
         let config = tab.automation.networkConfig
+        // Without its own store the log stays on this Mac's own pages, also when the tab goes on to another site.
+        func kept(_ script: String) -> String { tab.isolated ? script : "if (\(BrowserPageHooks.onThisMac)) {\n\(script)\n}" }
         if !tab.automation.networkHookInstalled {
-            installUserScript(view, BrowserPageHooks.network(config: config))
+            installUserScript(view, kept(BrowserPageHooks.network(config: config)))
             tab.automation.networkHookInstalled = true
         } else {
-            installUserScript(view, BrowserPageHooks.configureNetwork(config))
+            installUserScript(view, kept(BrowserPageHooks.configureNetwork(config)))
         }
-        _ = try? await js(view, BrowserPageHooks.network(config: config), world: .page)
+        _ = try? await js(view, kept(BrowserPageHooks.network(config: config)), world: .page)
     }
 
     private func requestsCommand(_ id: String, tab: NativeBrowserTab, view: WKWebView, arguments: NativeRPCValue) async throws -> NativeRPCValue {
@@ -748,7 +765,7 @@ extension NativeSafariRuntime {
         }
         switch mode {
         case "export":
-            let storage = try await asyncJS(view, Self.storageExport, [:], world: .defaultClient)
+            let storage = try await asyncJS(view, thisMacGuard(id) + Self.storageExport, [:], world: .defaultClient)
             let cookies = await store.allCookies().filter { cookieMatches($0.domain) }.map { cookie -> [String: Any] in
                 var row: [String: Any] = ["name": cookie.name, "domain": cookie.domain, "path": cookie.path, "secure": cookie.isSecure,
                                           "httpOnly": cookie.isHTTPOnly, "sameSite": cookie.sameSitePolicy?.rawValue ?? ""]
@@ -766,7 +783,7 @@ extension NativeSafariRuntime {
             let local = arguments["localStorage"].foundation as? [String: Any] ?? [:]
             let session = arguments["sessionStorage"].foundation as? [String: Any] ?? [:]
             if !local.isEmpty || !session.isEmpty {
-                let raw = try await view.callAsyncJavaScript(Self.storageImport, arguments: ["local": local.mapValues { String(describing: $0) }, "session": session.mapValues { String(describing: $0) }],
+                let raw = try await view.callAsyncJavaScript(thisMacGuard(id) + Self.storageImport, arguments: ["local": local.mapValues { String(describing: $0) }, "session": session.mapValues { String(describing: $0) }],
                                                              in: nil, contentWorld: .defaultClient) as? [String: Any] ?? [:]
                 setLocal = (raw["local"] as? NSNumber)?.intValue ?? 0; setSession = (raw["session"] as? NSNumber)?.intValue ?? 0
             }
@@ -786,7 +803,7 @@ extension NativeSafariRuntime {
             return .object([.init("localStorage", .number(Double(setLocal))), .init("sessionStorage", .number(Double(setSession))),
                             .init("cookies", .number(Double(setCookies))), .init("url", .string(page.absoluteString))])
         case "clear":
-            _ = try await asyncJS(view, "try{localStorage.clear()}catch(e){} try{sessionStorage.clear()}catch(e){} return true;", [:], world: .defaultClient)
+            _ = try await asyncJS(view, thisMacGuard(id) + "try{localStorage.clear()}catch(e){} try{sessionStorage.clear()}catch(e){} return true;", [:], world: .defaultClient)
             var removed = 0
             if arguments["cookies"].bool == true {
                 for cookie in await store.allCookies() where cookieMatches(cookie.domain) { await store.deleteCookie(cookie); removed += 1 }

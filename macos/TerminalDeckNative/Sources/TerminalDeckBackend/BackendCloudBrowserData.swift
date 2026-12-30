@@ -13,7 +13,7 @@ public actor BackendCloudBrowserData: CloudSecretsPagedStore, CloudSecretsKeyedS
   public nonisolated let domain = CloudSecretsDomain.browserCookies
   public static let partBytes = 16_384
 
-  public enum Kind: String, Codable, Sendable { case profile, bookmark, history, cookie, download, downloadRecord, siteData }
+  public enum Kind: String, Codable, Sendable { case profile, bookmark, history, cookie, download, downloadRecord, siteData, tab }
   public enum Material: Sendable { case bytes(Data), file(URL) }
   public struct Item: Sendable {
     public let kind: Kind

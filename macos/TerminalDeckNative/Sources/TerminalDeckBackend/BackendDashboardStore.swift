@@ -16,7 +16,14 @@ public actor BackendDashboardStore {
         guard userData.isFileURL, userData.path.hasPrefix("/") else { throw NativeRPCError.invalidArguments("Dashboards require the app's own data directory") }
         directory = userData.appendingPathComponent("dashboards", isDirectory: true); self.ownership = ownership
     }
+    /// When the person last changed a layout (milliseconds). Set by a real edit or copied from
+    /// the Mac that made it; never the file date, which copies and history receipts also move.
+    static let editedKey = "_portableEditedAt"
     public func load(projectPath: String) throws -> NativeRPCValue {
+        let value = try loadStamped(projectPath: projectPath)
+        return value.isNullish ? value : value.removing(Self.editedKey)
+    }
+    private func loadStamped(projectPath: String) throws -> NativeRPCValue {
         let file = try path(projectPath)
         if ownership == .memory {
             let value = memory[file.lastPathComponent] ?? .null
@@ -32,6 +39,10 @@ public actor BackendDashboardStore {
         return value["_arrivalDeleted"].bool == true ? .null : current
     }
     public func save(projectPath: String, layout: NativeRPCValue) throws {
+        try save(projectPath: projectPath, layout: layout, editedAt: nil)
+    }
+    private func save(projectPath: String, layout: NativeRPCValue, editedAt: Double?) throws {
+        let layout = layout.removing(Self.editedKey)
         try writable()
         try BackendArrivalB8AtomicFiles.requireSettled(directory)
         guard layout.fields != nil, let widgets = layout["widgets"].elements, widgets.count <= 200 else { throw NativeRPCError.invalidArguments("dashboard: refusing to save a payload that is not a layout") } // dashboard-store.ts:108
@@ -43,18 +54,26 @@ public actor BackendDashboardStore {
         else if FileManager.default.fileExists(atPath: file.path) { previous = try BackendArrivalB8HistoryMetadata.decode(file) }
         else { previous = .null }
         if !previous["_arrivalB8"].isNullish { projected = projected.setting("_arrivalB8", previous["_arrivalB8"]) }
+        let before: NativeRPCValue? = previous["_arrivalDeleted"].bool == true || previous.isNullish ? nil
+            : BackendArrivalB8HistoryMetadata.currentOnly(previous).removing(Self.editedKey).removing("projectPath")
+        let unchanged = before == layout.removing("projectPath")
+        if let stamp = editedAt ?? (unchanged ? previous[Self.editedKey].number : Double(CloudSyncBytes.now())) {
+            projected = projected.setting(Self.editedKey, .number(stamp))
+        }
         let data = try projected.encodedJSON(pretty: true)
         arrivalNotices.yield("dashboard")
         if ownership == .memory {
             memory[file.lastPathComponent] = projected
             arrivalLayoutNames?.insert(file.lastPathComponent)
             try arrivalAdmitSavedLayout()
+            BackendCloudPortableChanges.changed("dashboard-layouts")
             return
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try data.write(to: file, options: .atomic)
         arrivalLayoutNames?.insert(file.lastPathComponent)
         try arrivalAdmitSavedLayout()
+        BackendCloudPortableChanges.changed("dashboard-layouts")
     }
     private func arrivalAdmitSavedLayout() throws {
         if let scope = arrivalHistoryScope, let locations = arrivalLocations {
@@ -62,7 +81,13 @@ public actor BackendDashboardStore {
                 subject: scope.subject, authority: scope.authority)
         }
     }
+    /// The person's reset in the app, or an AI's: it travels to every Mac (delete rule 2-3).
     public func clear(projectPath: String) throws {
+        let had = !(try load(projectPath: projectPath)).isNullish
+        try clearing(projectPath: projectPath)
+        if had { BackendCloudPortableRemovals.removed("dashboard-layouts", key: projectPath) }
+    }
+    private func clearing(projectPath: String) throws {
         try writable(); let file = try path(projectPath)
         try BackendArrivalB8AtomicFiles.requireSettled(directory)
         let held: NativeRPCValue
@@ -160,7 +185,7 @@ extension BackendDashboardStore {
           let root = locations.first(where: { $0.path == local }) else { throw BackendArrivalB8Failure.incompleteInventory }
         let record = BackendArrivalHistory.Record(category: .dashboard, id: root.rootId, projectId: root.projectId,
           value: CloudValue(.object([.init("rootId", .string(root.rootId)),
-            .init("layout", layout.removing("projectPath").removing("_arrivalB8").removing("_arrivalDeleted"))])))
+            .init("layout", layout.removing("projectPath").removing("_arrivalB8").removing("_arrivalDeleted").removing(Self.editedKey))])))
         var receipts = BackendArrivalB8Records()
         if !layout["_arrivalB8"].isNullish {
           receipts = try JSONDecoder().decode([String: BackendArrivalB8Records].self, from: layout["_arrivalB8"].encodedJSON())[subject] ?? .init()
@@ -243,7 +268,7 @@ extension BackendDashboardStore {
     guard !layout["_arrivalB8"].isNullish else { return false }
     let receipts = try JSONDecoder().decode([String: BackendArrivalB8Records].self, from: layout["_arrivalB8"].encodedJSON())[subject] ?? .init()
     return receipts.active[BackendArrivalB8Records.key(restoration.entry)] == restoration.entry
-      && CloudValue(layout.removing("projectPath").removing("_arrivalB8").removing("_arrivalDeleted")) == CloudValue(restoration.readableValue.raw["layout"])
+      && CloudValue(layout.removing("projectPath").removing("_arrivalB8").removing("_arrivalDeleted").removing(Self.editedKey)) == CloudValue(restoration.readableValue.raw["layout"])
   }
   public func arrivalB8Changes() -> AsyncStream<String> { arrivalNotices.stream() }
 }
@@ -406,7 +431,7 @@ extension BackendDashboardStore {
           !layout["_arrivalB8"].isNullish else { throw BackendArrivalB8Failure.incompleteInventory }
         let record = BackendArrivalHistory.Record(category: .dashboard, id: root.rootId, projectId: root.projectId,
           value: CloudValue(.object([.init("rootId", .string(root.rootId)),
-            .init("layout", layout.removing("projectPath").removing("_arrivalB8").removing("_arrivalDeleted"))])))
+            .init("layout", layout.removing("projectPath").removing("_arrivalB8").removing("_arrivalDeleted").removing(Self.editedKey))])))
         guard let records = try JSONDecoder().decode([String: BackendArrivalB8Records].self,
           from: layout["_arrivalB8"].encodedJSON())[subject],
           let entry = records.active["app-history:" + record.recordId], entry.removed == nil,
@@ -431,4 +456,36 @@ extension BackendDashboardStore {
 
 extension BackendDashboardStore {
   var arrivalObserverCount: Int { arrivalNotices.count }
+}
+
+
+extension BackendDashboardStore {
+    public func cloudPortableWrite(projectPath: String, value: NativeRPCValue, expecting: NativeRPCValue?, at: Double? = nil, requiringWriter: @Sendable () throws -> Void = {}) throws {
+        let current = try load(projectPath: projectPath)
+        let before: NativeRPCValue? = current.isNullish ? nil : current.removing("projectPath")
+        guard CloudBrainRecordAdapter.equal(before, expecting) else { throw CloudFailure.versionChanged }
+        try requiringWriter()
+        try save(projectPath: projectPath, layout: value, editedAt: at ?? 0)
+    }
+    /// A reset that arrived from another Mac: placed here without announcing a new removal.
+    public func cloudPortableRemove(projectPath: String, expecting: NativeRPCValue?, requiringWriter: @Sendable () throws -> Void = {}) throws {
+        let current = try load(projectPath: projectPath)
+        guard CloudBrainRecordAdapter.equal(current.isNullish ? nil : current.removing("projectPath"), expecting) else { throw CloudFailure.versionChanged }
+        try requiringWriter()
+        try clearing(projectPath: projectPath)
+        BackendCloudPortableChanges.changed("dashboard-layouts")
+    }
+    public func cloudPortableEntries(projects: [BackendCloudBrainProjectRoot]) throws -> [String: NativeRPCValue] {
+        var result: [String: NativeRPCValue] = [:]
+        for project in projects {
+            let value = try loadStamped(projectPath: project.path.path)
+            if !value.isNullish {
+                // A layout saved before edit times existed has no known age (0): it arrives where
+                // missing and never overwrites a layout on another Mac.
+                let at = value[Self.editedKey].number ?? 0
+                result[project.projectId + "/" + project.rootId] = BackendCloudPortableRecords.entry(value.removing("projectPath").removing(Self.editedKey), at: at)
+            }
+        }
+        return result
+    }
 }

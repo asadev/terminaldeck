@@ -47,6 +47,15 @@ struct SessionChromeTests {
                                                 busy: false, blocked: nil) == "Effort: High — from Claude settings")
     }
 
+    /// C22 (23 Dec): the effort a session was started with is known; its chip never says "not known".
+    @Test func anEffortReadFromTheLaunchSaysSo() {
+        let reading = TerminalControlReading.decode(["value": "xhigh", "label": "Extra high", "source": "launch"])
+        #expect(reading.source == "launch")
+        #expect(TerminalControlCatalog.chipHelp("effort", reading: reading, busy: false, blocked: nil)
+                == "Effort: Extra high — from this session’s launch")
+        #expect(TerminalControlReading.decode(["label": "High", "source": "guess"]).source == nil)
+    }
+
     @Test func presenceSettlesLikeThePage() {
         #expect(SessionPresence.fromSession(provider: "claude", exited: false) == true)
         #expect(SessionPresence.fromSession(provider: "shell", exited: false) == nil)

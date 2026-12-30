@@ -61,7 +61,13 @@ public enum BackendDeckCoreCatalogueBuiltins {
                 ("startedByCopilot", .bool(meta["origin"] != .string("app") && context.startedByCopilot(id))),
                 ("startedByApp", meta["origin"] == .string("app") ? (meta["originApp"].isNullish ? .string("An AI app") : meta["originApp"]) : .null),
                 ("windows", .array(surface.windows(sessionID: id).map { $0["slot"] }))
-            ]))
+            ] + startedByYou(id, tab: meta["tabKey"].string, context: context)))
+    }
+    /// For an access key: is this its own session, or one its owner (or someone else) started?
+    static func startedByYou(_ id: String, tab: String?, context: Context) -> [(String, NativeRPCValue)] {
+        guard context.caller.kind == .key else { return [] }
+        let own = context.startedByCopilot(id) || tab.map { !$0.isEmpty && context.startedByCopilot($0) || BackendCommandKey($0)?.owner == context.caller.starter } == true
+        return [("startedByYou", .bool(own))]
     }
     public static func knownFolders(_ surface: any BackendDeckCoreCatalogueSurface) -> Set<String> {
         Set(surface.listProjects().compactMap { $0["path"].string } + surface.listSessions().compactMap { $0["cwd"].string } + surface.taskWorkspaceFolders())
@@ -125,13 +131,17 @@ public enum BackendDeckCoreCatalogueBuiltins {
         if (cwd == root || cwd.hasPrefix(prefix)) && !surface.taskWorkspaceFolders().contains(cwd) {
             throw BackendDeckCoreSecurityRefusal(.notPermitted, "\(cwd) is inside this app's own storage (\(root)). A session started there would be editing the app's state from underneath it. Start it in one of the project folders instead.")
         }
-        try requireStartRoom(cwd: cwd, sessions: surface.listSessions(), startedByCaller: context.startedByCopilot)
+        // A plain shell is no AI at work in the folder: any number of them may run, also beside an AI session.
+        if args["provider"].string != "shell" {
+            try requireStartRoom(cwd: cwd, sessions: surface.listSessions(), startedByCaller: context.startedByCopilot)
+        }
         _ = try checkBrief(args)
         if surface.hasAsyncAccountChoices { _ = try Rules.optionalString(args, "account") }
         else { _ = try chooseAccount(surface: surface, arguments: args) }
     }
     /// All AI start tools keep the same overlapping-work and live-session limits.
     public static func requireStartRoom(cwd: String, sessions: [NativeRPCValue], startedByCaller: (String) -> Bool) throws {
+        let sessions = sessions.filter { $0["provider"].string != "shell" }
         if let clash = sessions.first(where: { row in
             guard let folder = row["cwd"].string else { return false }
             return BackendAgentProjectAccess.within(cwd, folder) && BackendAgentProjectAccess.within(folder, cwd)
@@ -319,8 +329,10 @@ public enum BackendDeckCoreCatalogueBuiltins {
             let text = try Rules.sanitizeSendText(Rules.string(args, "text")), submit = try Rules.optionalBool(args, "submit", fallback: true)
             guard session["exitCode"] == .null else { throw NativeRPCError.invalidArguments("session \(session["id"].string ?? "") has already exited; there is nothing to type into") }
             let sentAt = context.now(), sessionID = session["id"].string ?? ""
-            let delivery = BackendConnectedAgentDelivery.message(BackendAgentDoorTurn.mark(text), caller: context.caller)
             let ticket = BackendAgentDoorTurn.sendingTicket
+            // A lead request keeps its label and marker: its answer is found by them, and prose must never run as a command.
+            let command = ticket == nil && context.caller.kind == .key && BackendConnectedAgentDelivery.isPlainShell(session)
+            let delivery = command ? text : BackendConnectedAgentDelivery.message(BackendAgentDoorTurn.mark(text), caller: context.caller)
             if session["chat"].bool == true, !submit {
                 throw NativeRPCError.invalidArguments("Chat messages must be submitted together. Use sessions_chat with do: draft to edit a draft.")
             }
@@ -332,7 +344,7 @@ public enum BackendDeckCoreCatalogueBuiltins {
                 if session["chat"].bool == true {
                     try await surface.sendChat(sessionID, text: delivery)
                 } else {
-                    try await BackendDeckCoreTyping.typeLine(write: { data in try await surface.writeToSession(sessionID, data: data) }, text: delivery, submit: submit, bracketed: surface.bracketedPaste(sessionID), clock: typingClock)
+                    try await BackendDeckCoreTyping.typeLine(write: { data in try await surface.writeToSession(sessionID, data: data) }, text: delivery, submit: submit, bracketed: surface.bracketedPaste(sessionID), exact: command, clock: typingClock)
                 }
             } catch {
                 if let ticket { await BackendAgentDoorNotificationsHook.didSend(session: sessionID, ticket: ticket, delivered: false) }

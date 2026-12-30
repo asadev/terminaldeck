@@ -83,6 +83,12 @@ public struct BackendGitService: Sendable {
         public let staged: Bool; public let untracked: Bool
         public init(staged: Bool = false, untracked: Bool = false) { self.staged = staged; self.untracked = untracked }
     }
+    /// A changed file whose lines an access key does not get; the file itself may be gone already.
+    func closedToKey(root: String, relative: String, context: NativeRPCContext) async throws -> Bool {
+        let written = root + "/" + relative
+        let real = try? BackendFilesystemAuthority.canonical(URL(fileURLWithPath: written), mustExist: false).path
+        return try await authority.closedToKey([written, real ?? written], context: context)
+    }
     public func diff(cwd: String, path: String, options: DiffOptions = DiffOptions(), context: NativeRPCContext) async throws -> String {
         let folder = try await authority.authorize(cwd, context: context)
         let top = try await call(folder.path, ["rev-parse", "--show-toplevel"], context)
@@ -102,6 +108,7 @@ public struct BackendGitService: Sendable {
         guard !parts.isEmpty else { return "" }
         let safe = parts.joined(separator: "/")
         _ = try await authority.authorize(root, context: context)
+        guard try await !closedToKey(root: root, relative: safe, context: context) else { return "" }
         if options.untracked { _ = try await authority.resolve(root: root, relative: safe, context: context) }
         var args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"]
         if options.untracked { args += ["--no-index", "--", "/dev/null", safe] }
@@ -158,6 +165,14 @@ public struct BackendGitService: Sendable {
         let text = [outcome.stderr, outcome.stdout].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? fallback
         if text.contains("nothing to commit") { return "Nothing to commit: the working tree is clean." }
         return String(text.prefix(600))
+    }
+    /// The top folder of the repository this folder's code is in; nil: the folder is not in one of its own.
+    public func top(cwd: String, context: NativeRPCContext) async throws -> String? {
+        let folder = try await authority.authorize(cwd, context: context)
+        let result = try await call(folder.path, ["rev-parse", "--show-toplevel"], context)
+        let root = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.ok, await owns(root, folder.path, context) else { return nil }
+        return root
     }
     public func gitDirectory(cwd: String, context: NativeRPCContext) async throws -> String? {
         let folder = try await authority.authorize(cwd, context: context)

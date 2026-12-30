@@ -1,4 +1,5 @@
 import XCTest
+import TerminalDeckBackend
 import TerminalDeckNativeCore
 @testable import TerminalDeckNative
 
@@ -15,6 +16,35 @@ final class PhoneStartFolderTests: XCTestCase {
             NativePhoneStart.rememberFolder(unusable, defaults: defaults)
             XCTAssertEqual(defaults.string(forKey: NativeNewSessionEffects.lastFolderKey), "/Users/someone/Projects/App")
         }
+    }
+
+    /// A guest limited to some logins starts only as one of them, whether it names one or leaves it to the Mac.
+    func testALimitedDeviceStartsOnlyAsALoginSharedWithIt() async throws {
+        func login(_ named: String?, _ logins: [String]?, usual: String = "login-b", provider: String = "claude") async throws -> String? {
+            var input = BackendCreateSessionInput(cwd: "/Projects/Phone", provider: provider)
+            input.profileId = named
+            return try await NativePhoneStart.sharedLogin(input, logins: logins) { channel, _ in
+                switch channel {
+                case "profiles:resolve": return .object([.init("id", .string(usual))])
+                case "profiles:list": return .object([.init("profiles", .array(["login-a", "login-b"].map {
+                    .object([.init("id", .string($0)), .init("name", .string($0)), .init("provider", .string("claude"))]) }))])
+                default: throw NativeRPCError(code: "unavailable", message: "not in this test")
+                }
+            }
+        }
+        func refused(_ named: String?, _ logins: [String]) async -> Bool {
+            do { _ = try await login(named, logins); return false } catch { return (error as? NativeRPCError)?.code == "unauthorized" }
+        }
+        let own = try await login("login-b", nil), ownDefault = try await login(nil, nil)
+        XCTAssertEqual(own, "login-b", "no list: as picked"); XCTAssertNil(ownDefault)
+        let given = try await login("login-a", ["login-a"])
+        XCTAssertEqual(given, "login-a")
+        let other = await refused("login-b", ["login-a"]), none = await refused(nil, [])
+        XCTAssertTrue(other, "a login that is not shared"); XCTAssertTrue(none, "the Mac's default is not shared and nothing else is")
+        let instead = try await login(nil, ["login-a"]), sameDefault = try await login(nil, ["login-b"])
+        XCTAssertEqual(instead, "login-a", "the shared login, not the Mac's own default"); XCTAssertNil(sameDefault)
+        let system = try await login(nil, [], usual: "system"), shell = try await login(nil, [], provider: "shell")
+        XCTAssertNil(system, "its own home folder there"); XCTAssertNil(shell)
     }
 
     func testThePhonesNewSessionListsShellOnceAndKeepsSavedLogins() async throws {

@@ -33,7 +33,7 @@ enum NativeScrollbars {
         // Leave tracking-area ownership to SwiftUI; a scroll-wide mouseMoved area
         // takes movement delivery away from the message rows underneath it.
         pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .mouseEntered, .mouseExited, .scrollWheel]) { event in
-            if let window = event.window { followPointer(window: window, point: event.locationInWindow, scrolling: event.type == .scrollWheel) }
+            if let window = event.window { pointerMoved(window: window, scrolling: event.type == .scrollWheel) }
             return event
         }
     }
@@ -57,6 +57,29 @@ enum NativeScrollbars {
             views.add(view)
         }
         view.window?.acceptsMouseMovedEvents = true
+    }
+
+    /// 28 Dec (his Mac): one look walks the window's whole view tree, and the mouse sends up to 120 moves a second. A look is
+    /// taken at once, then at most every 80 ms; the last one uses the window and the place where the pointer is then.
+    private static let followSpacing: TimeInterval = 0.08
+    private static var followedAt: TimeInterval = 0
+    private static var followWaits = false
+    private static weak var followWindow: NSWindow?
+    private static func pointerMoved(window: NSWindow, scrolling: Bool) {
+        followWindow = window
+        guard !followWaits else { return }
+        let left = followSpacing - (ProcessInfo.processInfo.systemUptime - followedAt)
+        guard left > 0 else { return follow(scrolling) }
+        followWaits = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + left) {
+            followWaits = false
+            follow(scrolling)
+        }
+    }
+    private static func follow(_ scrolling: Bool) {
+        guard let window = followWindow else { return }
+        followPointer(window: window, point: window.mouseLocationOutsideOfEventStream, scrolling: scrolling)
+        followedAt = ProcessInfo.processInfo.systemUptime
     }
 
     private static func followPointer(window: NSWindow, point: NSPoint, scrolling: Bool) {

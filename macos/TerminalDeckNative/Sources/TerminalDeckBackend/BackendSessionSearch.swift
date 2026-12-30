@@ -109,11 +109,12 @@ public actor BackendSessionSearchService {
         all.sort { $0.modifiedAt > $1.modifiedAt }
         var hits: [NativeRPCValue] = [], opened = 0, bytes = 0, totalHits = 0, truncated = all.count > request.maxSessions, cancelled = false
         do {
+            // One question for the whole search: in the shipped app it goes to the session helper.
+            let roots = all.isEmpty ? [] : try NativeTranscriptPaths.approvedRoots(await cost.scope(project: nil, context: context))
             for file in all.prefix(request.maxSessions) {
                 if BackendUsageIO.now() >= deadline { truncated = true; break }
                 var local: [NativeRPCValue] = [], cwd = "", lineCount = 0
-                let scope = try await cost.scope(project: nil, context: context)
-                let scan = try await BackendUsageIO.lines(path: file.path, roots: NativeTranscriptPaths.approvedRoots(scope), cancellation: cancellation, deadline: deadline) { line in
+                let scan = try await BackendUsageIO.lines(path: file.path, roots: roots, cancellation: cancellation, deadline: deadline) { line in
                     lineCount += 1
                     guard line.contains("\"message\"") || line.contains("\"content\""), let raw = try? NativeRPCValue.parseJSON(Data(line.utf8)) else { return }
                     if cwd.isEmpty { cwd = raw["cwd"].string ?? "" }
@@ -146,7 +147,7 @@ public actor BackendSessionSearchService {
                 local.sort { ($0["score"].number ?? 0) > ($1["score"].number ?? 0) }; local = Array(local.prefix(max(1, request.maxHitsPerSession)))
                 if !cwd.isEmpty { local = local.map { $0.setting("cwd", .string(cwd)).setting("projectName", .string(URL(fileURLWithPath: cwd).lastPathComponent)) } }
                 totalHits += local.count; hits += local
-                if scan.truncated { break }
+                // A line too long or unreadable is only skipped (and said, by `truncated`); time is looked at above.
             }
         } catch is CancellationError { cancelled = true }
         catch let error as QueryFailure where error.code == "deadline" { truncated = true }

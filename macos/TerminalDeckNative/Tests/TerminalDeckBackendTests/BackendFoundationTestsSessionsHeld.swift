@@ -184,6 +184,24 @@ struct BackendFoundationTestsSessionsCodexCarry {
         let spares = try FileManager.default.contentsOfDirectory(atPath: placed.deletingLastPathComponent().path).filter { $0.contains(".before-switch") }
         #expect(spares.count == 1)
     }
+    // A tab on a named account from before 25 Dec: its conversation is in the Mac's own folder and comes along when it is
+    // continued, also over an older copy; later turns under the account, or a copy that went another way, are not touched.
+    @Test func conversationLeftUnderTheMacLoginIsBroughtToTheNamedAccount() throws {
+        let scratch = try BackendFoundationTestsSessionsScratch()
+        let mac = scratch.root.appendingPathComponent("a").path, account = scratch.root.appendingPathComponent("b").path
+        func bring() { BackendSessionSwitchCodexCarry.bringFromMacLogin(id: thread, cwd: "/fixture/proj", macHome: mac, accountHome: account) }
+        bring(); #expect(!FileManager.default.fileExists(atPath: account + "/sessions"))
+        let one = "{\"n\":1}\n", two = "{\"n\":2}\n"
+        let source = try rollout(scratch, id: thread, more: one)
+        let placed = URL(fileURLWithPath: source.path.replacingOccurrences(of: mac + "/", with: account + "/"))
+        bring(); #expect(try Data(contentsOf: placed) == Data(contentsOf: source))
+        _ = try rollout(scratch, id: thread, more: one + two)
+        bring(); #expect(try Data(contentsOf: placed) == Data(contentsOf: source))
+        for later in [one + two + "{\"n\":3}\n", one + "{\"n\":7}\n"] {
+            _ = try rollout(scratch, home: "b", id: thread, more: later)
+            bring(); #expect(try String(contentsOf: placed, encoding: .utf8).hasSuffix(later))
+        }
+    }
     // TS codex-carry.test.ts:109
     @Test func disappearedSourceAnswersNothingAndCreatesNoTargetDirectory() throws {
         let scratch = try BackendFoundationTestsSessionsScratch()

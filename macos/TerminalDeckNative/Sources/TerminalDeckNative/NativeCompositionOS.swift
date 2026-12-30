@@ -39,7 +39,7 @@ enum NativeCompositionOS {
     }
     /// The new-owner flag is supplied by the root's startup plan before the Node
     /// child launches. It cannot be set from a renderer request or MCP arguments.
-    static func install(backend: BackendCompositionRoot, services: Services,
+    static func install(backend: BackendCompositionRoot, services: Services, authority: BackendCompositionAuthority,
                         oldOwnersDisabled: Bool) async throws {
         try await backend.requireAssemblyOpen()
         guard oldOwnersDisabled else { throw NativeRPCError(code: "ownership-required", message: "The old OS writers must stop before native registration.") }
@@ -49,7 +49,11 @@ enum NativeCompositionOS {
             try await services.log.activate()
             let channels = try await BackendOSKeptChannels.register(registry: backend.registry, ownerID: owner,
                 power: services.power, voice: services.voice, notifications: services.notifications, log: services.log,
-                authorize: { context, _, _ in try BackendCompositionRoot.requireLocalUI(context) })
+                authorize: { context, channel, _ in
+                    // remote.status reads this one with its own call ticket. Everything else here stays with the window.
+                    if channel == "power:lid-awake:get", context.caller != .nativeApp { try authority.authorizeMetadata(context) }
+                    else { try BackendCompositionRoot.requireLocalUI(context) }
+                })
             try await backend.retain(.init(name: "os", domains: ["os-power", "voice", "notification-evidence", "app-log"], ownerID: owner,
                 invokes: Set(channels), events: ["power:lid-awake:state"], stop: { await services.power.stop() }))
             try await services.power.start()

@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 import TerminalDeckNativeCore
 
 /// Save the whole outgoing message before crossing an await or socket. A lost reply never
@@ -24,10 +25,27 @@ final class BackendChatDeliveryQueue: Sendable {
     }
     private struct Entry {
         let url: URL
-        let value: NativeRPCValue
+        let conversation: String?
+        let id: String
+        let confirmed: Bool
         let date: Double
-        var message: NativeRPCValue { value["message"] }
-        var confirmed: Bool { value["confirmed"].bool == true }
+    }
+    /// What each saved message file said when it was last read (never its text or attachments). A file that has not
+    /// changed since is not read again: every send used to read and parse every message of the last 24 hours, up to
+    /// 8 MB each, about seven times. Guarded by `lock`.
+    private struct Stamp: Equatable { let inode: UInt64; let size: Int64; let seconds: Int; let nanoseconds: Int }
+    nonisolated(unsafe) private static var known: [String: [String: (stamp: Stamp, entry: Entry)]] = [:]
+    /// Files read and parsed so far (tests).
+    nonisolated(unsafe) private static var parsed = 0
+    static var filesParsed: Int { lock.withLock { parsed } }
+    private func stamp(_ url: URL) -> Stamp? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return .init(inode: UInt64(info.st_ino), size: Int64(info.st_size), seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+    }
+    private func contents(_ url: URL) throws -> NativeRPCValue {
+        Self.parsed += 1
+        return try NativeRPCValue.parseJSON(Data(contentsOf: url), maximumBytes: BackendHOSTProtocol.maximumRequestBytes + 4096)
     }
     // A fixed-size retirement filter prevents deleted claims from becoming sendable again.
     // Collisions safely hold a new send; they never release an old one.
@@ -35,7 +53,7 @@ final class BackendChatDeliveryQueue: Sendable {
         guard !entries.isEmpty else { return }
         var bits = try retiredBits()
         for entry in entries {
-            let id = entry.message["clientMessageId"].string ?? ""
+            let id = entry.id
             for position in positions(id) { bits[position] = 1 }
             // An aged-out uncertain fallback must not become a fresh id-less send.
             if !entry.confirmed, let key = retryKey(id) {
@@ -66,15 +84,26 @@ final class BackendChatDeliveryQueue: Sendable {
     private func load(now: Date) throws -> [Entry] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
-        let entries = try files.filter { $0.pathExtension == "json" }.map { url in
-            let value = try NativeRPCValue.parseJSON(Data(contentsOf: url), maximumBytes: BackendHOSTProtocol.maximumRequestBytes + 4096)
+        let before = Self.known[directory.path] ?? [:]
+        var read: [String: (stamp: Stamp, entry: Entry)] = [:]
+        let entries = try files.filter { $0.pathExtension == "json" }.map { url -> Entry in
+            // Taken before the file is read: one replaced meanwhile no longer matches and is read again next time.
+            let mark = stamp(url)
+            if let mark, let held = before[url.lastPathComponent], held.stamp == mark {
+                read[url.lastPathComponent] = held; return held.entry
+            }
+            let value = try contents(url)
             let date = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? now
-            return Entry(url: url, value: value, date: value["updatedAt"].number ?? date.timeIntervalSince1970)
+            let entry = Entry(url: url, conversation: value["message"]["id"].string, id: value["message"]["clientMessageId"].string ?? "",
+                              confirmed: value["confirmed"].bool == true, date: value["updatedAt"].number ?? date.timeIntervalSince1970)
+            if let mark { read[url.lastPathComponent] = (mark, entry) }
+            return entry
         }
+        Self.known[directory.path] = read
         let expired = entries.filter { now.timeIntervalSince1970 - $0.date > retention }
         try retire(expired)
         var kept = entries.filter { now.timeIntervalSince1970 - $0.date <= retention }
-        for group in Dictionary(grouping: kept, by: { $0.message["id"].string ?? "" }).values where group.count > limit {
+        for group in Dictionary(grouping: kept, by: { $0.conversation ?? "" }).values where group.count > limit {
             let excess = Array(group.sorted { $0.date < $1.date }.prefix(group.count - limit))
             try retire(excess)
             let removed = Set(excess.map(\.url))
@@ -96,10 +125,10 @@ final class BackendChatDeliveryQueue: Sendable {
             }
             let prefix = key + ":"
             if let saved = entries.filter({
-                ($0.message["clientMessageId"].string ?? "").hasPrefix(prefix) &&
+                $0.id.hasPrefix(prefix) &&
                     (!$0.confirmed || now.timeIntervalSince1970 - $0.date <= confirmedRetryWindow)
             }).max(by: { $0.date < $1.date }) {
-                return message.setting("clientMessageId", saved.message["clientMessageId"])
+                return message.setting("clientMessageId", .string(saved.id))
             }
             return message.setting("clientMessageId", .string(prefix + String(now.timeIntervalSince1970) + ":" + UUID().uuidString.lowercased()))
         }
@@ -116,8 +145,8 @@ final class BackendChatDeliveryQueue: Sendable {
             var entries = try load(now: now)
             let id = try message["clientMessageId"].requireString("message id", nonempty: true)
             // Match the saved operation itself; URL spelling can differ after reload.
-            if let saved = entries.first(where: { $0.message["clientMessageId"].string == id }) {
-                guard saved.message == message else { throw NativeRPCError.invalidArguments("This message id already belongs to another message.") }
+            if let saved = entries.first(where: { $0.id == id }) {
+                guard try contents(saved.url)["message"] == message else { throw NativeRPCError.invalidArguments("This message id already belongs to another message.") }
                 if saved.confirmed {
                     // Persist retry activity so a lost replay reply keeps the same window after reload.
                     if retryKey(id) != nil { try save(message, confirmed: true, now: now) }
@@ -131,7 +160,7 @@ final class BackendChatDeliveryQueue: Sendable {
             guard !positions(id).allSatisfy({ bits[$0] != 0 }), !expiredRetry else {
                 throw NativeRPCError(code: "uncertain-delivery", message: "This delivery record expired. Your message is held to avoid sending it twice. Use a new message id for a new send.")
             }
-            entries = entries.filter { $0.message["id"] == message["id"] }
+            entries = entries.filter { $0.conversation == message["id"].string }
             if entries.count >= limit {
                 // Never evict an uncertain claim to admit another send.
                 guard let oldest = entries.filter({ $0.confirmed && now.timeIntervalSince1970 - $0.date > confirmedRetryWindow }).min(by: { $0.date < $1.date }) else {
@@ -152,7 +181,7 @@ final class BackendChatDeliveryQueue: Sendable {
     func finish(_ message: NativeRPCValue, now: Date = Date()) throws {
         try Self.lock.withLock {
             let entries = try load(now: now)
-            guard entries.contains(where: { $0.message == message }) else {
+            guard let saved = entries.first(where: { $0.id == message["clientMessageId"].string }), try contents(saved.url)["message"] == message else {
                 throw NativeRPCError(code: "uncertain-delivery", message: "The delivery record expired before confirmation. Your message is held.")
             }
             try save(message, confirmed: true, now: now)
@@ -163,7 +192,7 @@ final class BackendChatDeliveryQueue: Sendable {
     func forgetConversation(_ id: String) throws {
         try Self.lock.withLock {
             guard FileManager.default.fileExists(atPath: directory.path) else { return }
-            try retire(load(now: Date()).filter { $0.message["id"].string == id })
+            try retire(load(now: Date()).filter { $0.conversation == id })
         }
     }
     /// Only a definite refusal before delivery may be tried again. Keep unknown failures saved.

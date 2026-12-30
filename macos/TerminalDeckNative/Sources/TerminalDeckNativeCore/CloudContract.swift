@@ -5,9 +5,35 @@ public struct CloudValue: Codable, Equatable, Sendable {
     public let raw: NativeRPCValue
     public init(_ raw: NativeRPCValue) { self.raw = raw }
     public static func == (lhs: Self, rhs: Self) -> Bool {
+        // s31: the same value in the same field order is the usual case (every record is compared at every look).
+        if identical(lhs.raw, rhs.raw) { return true }
         // The existing bridge preserves field order. JSON payload identity must not.
         if let left = try? CloudWire.canonical(lhs), let right = try? CloudWire.canonical(rhs) { return left == right }
         return lhs.raw == rhs.raw
+    }
+    /// Byte for byte the same; false says nothing (Swift alone calls two spellings of one accented letter equal).
+    private static func identical(_ a: NativeRPCValue, _ b: NativeRPCValue) -> Bool {
+        func same(_ a: String, _ b: String) -> Bool {
+            // s67: the same text in the same place is the usual case (one record kept by several owners): not one letter is read.
+            let answer: Bool?? = a.utf8.withContiguousStorageIfAvailable { one in
+                b.utf8.withContiguousStorageIfAvailable { other in
+                    guard one.count == other.count else { return false }
+                    guard let first = one.baseAddress, let second = other.baseAddress, one.count > 0 else { return true }
+                    return first == second || memcmp(first, second, one.count) == 0
+                }
+            }
+            if let answer = answer ?? nil { return answer }
+            return a == b && a.utf8.count == b.utf8.count && a.utf8.elementsEqual(b.utf8)
+        }
+        switch (a, b) {
+        case (.null, .null): return true
+        case (.bool(let a), .bool(let b)): return a == b
+        case (.number(let a), .number(let b)): return a == b
+        case (.string(let a), .string(let b)): return same(a, b)
+        case (.array(let a), .array(let b)): return a.count == b.count && zip(a, b).allSatisfy { identical($0, $1) }
+        case (.object(let a), .object(let b)): return a.count == b.count && zip(a, b).allSatisfy { same($0.key, $1.key) && identical($0.value, $1.value) }
+        default: return false
+        }
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
@@ -113,9 +139,14 @@ public enum CloudWire {
     public static let issuer = "https://api.terminaldeck.dev/auth/v1"
     public static let productionBase = "https://cloud.terminaldeck.dev/v1"
     public static func canonical<T: Encodable>(_ value: T) throws -> Data {
-        let encoder = JSONEncoder()
-        let raw = try NativeRPCValue.parseJSON(encoder.encode(value))
-        return Data(try ordered(raw).compact.utf8)
+        let json = try CloudCanonicalBytes.json(value)
+        // s31: as `CloudSyncCanonical.encode`; the two differ only in how an unusual number is written.
+        if let bytes = try CloudCanonicalBytes.ordered(json, number: { OrderedJSON.jsNumber($0) }) { return bytes }
+        return Data(try ordered(NativeRPCValue.parseJSON(json)).compact.utf8)
+    }
+    /// Tests: the long way (every version before s31), which every answer of `canonical` must equal byte for byte.
+    static func canonicalByValues<T: Encodable>(_ value: T) throws -> Data {
+        Data(try ordered(NativeRPCValue.parseJSON(JSONEncoder().encode(value))).compact.utf8)
     }
     public static func decode<T: Decodable>(_ type: T.Type, from data: Data, allowedKeys: Set<String>? = nil,
                                            maximumBytes: Int = 409_600) throws -> T {
@@ -292,6 +323,11 @@ public struct CloudDevice: Codable, Equatable, Sendable {
     public var role: String? = nil
     /// Additive (service prod3, only with ?include=retired): the registration of the same machine that replaced this one.
     public var supersededBy: String? = nil
+    /// Additive (same answer): when the service made that replacement, in milliseconds since 1970.
+    public var supersededAt: Int64? = nil
+    /// Additive: active rows of one machine share this value, rows of two machines never do (it is not the machine's
+    /// key). nil from an older service, or for a device whose app never told its machine.
+    public var machineGroup: String? = nil
     /// Additive (lost-device review D1, until the service's own field name is in its as-built section): a new sign-in on
     /// a machine that another of his devices signed out. nil from a service that does not say it.
     public var signedOutBefore: Bool? = nil
@@ -1005,8 +1041,8 @@ public struct CloudImportOrigin: Codable, Equatable, Sendable {
     public let deviceId: String
     public let sequence: CloudSequence
     /// SYNC contract addition: when the service accepted the pack carrying these records (milliseconds since
-    /// 1970, as the service reported it). Use it only to cap a version's own creation time when choosing which of
-    /// two concurrent values to SHOW; never to decide which version survives (both always do). nil when the
+    /// 1970, as the service reported it). Also bounds history authenticated by a retired device's key. For merge,
+    /// it only caps a version's time when choosing what to SHOW; both concurrent versions survive. nil when the
     /// records came from an inventory (checkpoint) rather than the feed. Absent in older encodings means nil.
     public let committedAt: Int64?
     /// SYNC contract addition (device trust). Under the trusted list `deviceId` is the VERIFIED signer of the
@@ -1060,6 +1096,11 @@ public protocol CloudDeviceTrustPort: Sendable {
     /// This Mac's own identities are on the list too (a pack is "own" only if it checks under such a key).
     /// The answer must come from this Mac's stored list alone, never from the service.
     func trustedSigningKey(deviceId: String) async -> CloudPublicJWK?
+    /// A key once registered to this account, with an authoritative interval. It gives no current device trust.
+    func historicalSigningKey(deviceId: String) async -> CloudHistoricalDeviceKey?
+}
+public extension CloudDeviceTrustPort {
+    func historicalSigningKey(deviceId: String) async -> CloudHistoricalDeviceKey? { nil }
 }
 
 /// Per kind of content, what one waiting device has sent, as the service's feed entries report it (not verified).
@@ -1523,9 +1564,12 @@ public extension CloudGate {
     static let closed = CloudGate(features: [])
     /// The server's explicit decision alone (N3): no clock involved. The account keeps the last explicit decision.
     var entitlesCloud: Bool { features.contains("cloud") && storageEntitled == true }
+    /// The service grants exactly five minutes from its own clock. This Mac only estimates that clock, so a fresh answer can
+    /// end a few milliseconds later than five minutes from here: without the spare half minute it was read as "closed" and
+    /// saving passwords paused for ten minutes, several times a day (28 Dec 2026).
     func permitsCloud(at milliseconds: Int64) -> Bool {
         guard features.contains("cloud"), storageEntitled == true, let expiresAt,
-              expiresAt > milliseconds, expiresAt <= milliseconds + 300_000 else { return false }
+              expiresAt > milliseconds, expiresAt <= milliseconds + 330_000 else { return false }
         return true
     }
 }
@@ -1610,6 +1654,8 @@ public protocol CloudOutboxPort: Sendable {
     /// SYNC contract addition (device trust): the devices whose packs wait on this Mac, one entry per device,
     /// oldest first. Waiting packs are no gap: they never block readiness, coverage or the feed.
     func heldDevices() async throws -> [CloudHeldDevice]
+    /// Retired signers of parked records also need historical keys, even after their packs left the held list.
+    func migrationHistoryDeviceIds() async throws -> [String]
     /// SYNC contract addition (device trust): the person trusted `deviceId` in this Mac's own window. Call it
     /// AFTER the entry is stored on this Mac's trusted list, with the key captured when the trust sheet was drawn
     /// (never one fetched afterwards). The device's waiting packs are read again from its first waiting position
@@ -1651,6 +1697,11 @@ public protocol CloudOutboxPort: Sendable {
     /// `stopAfter` (asking costs a bounded walk, however long the queue is). nil = not known: the project-folders pump then
     /// holds (it protects the disk), as it does when the measure fails.
     func queuedBytes(domain: String, stopAfter: Int64) async throws -> Int64?
+    /// fix11 C05: how many queued rows are 32 KB pieces of files (the file engine's kinds,
+    /// `CloudBrainFilesFormat.queuedFileDomains`), so the status line never counts pieces as changes. nil = not known.
+    func queuedFileParts() async throws -> Int?
+    /// fix12b: queued records of `domain` whose record id `leftOut` names leave the send queue (never sent, nothing deleted).
+    func leaveOutQueued(domain: String, where leftOut: @escaping @Sendable (String) -> Bool) async throws -> Int
     /// 15 Dec 2026: one read of the Cloud for an owner that must not send before it. It waits its turn (it is never refused
     /// because sync is busy) and returns when everything the Cloud held when it asked has been read and applied here.
     /// `domains`: the owner's registered kinds. Throws `unavailable` when its time is over (ask again), a cancellation when
@@ -1675,6 +1726,9 @@ public extension CloudOutboxPort {
 
     /// Default for outboxes that do not measure their queue: not known.
     func queuedBytes(domain: String, stopAfter: Int64) async throws -> Int64? { nil }
+    /// fix11 C05: default for outboxes that do not count their queue by kind: not known (every row counts as a change).
+    func queuedFileParts() async throws -> Int? { nil }
+    func leaveOutQueued(domain: String, where leftOut: @escaping @Sendable (String) -> Bool) async throws -> Int { throw CloudFailure.unsupportedFormat }
     /// X3 (13 Nov): sync waits for the account to say whether the person paused it. Not a pause by the person: the
     /// log and the page say "starting up". Implementations without the distinction pause.
     func holdForStartup() async throws { try await setPaused(true) }
@@ -1689,6 +1743,7 @@ public extension CloudOutboxPort {
     /// Defaults for outboxes without device trust: nothing waits or is refused; the actions are not supported
     /// (never a silent success: a forwarding outbox must forward all five).
     func heldDevices() async throws -> [CloudHeldDevice] { [] }
+    func migrationHistoryDeviceIds() async throws -> [String] { [] }
     func trustDevice(deviceId: String, signKey: CloudPublicJWK) async throws -> [CloudImportReceipt] { throw CloudFailure.unsupportedFormat }
     func releaseHeld(deviceIds: [String]) async throws -> [CloudImportReceipt] { throw CloudFailure.unsupportedFormat }
     func refusedPacks() async throws -> [CloudRefusedPack] { [] }

@@ -390,7 +390,7 @@ public actor BackendCloudKindsTasks: CloudBrainRecordOwner, CloudDeleteOwning {
         }
         let mine = rows.first { $0["id"].string == id }.map(Self.systemShared)
         guard let cloud else { return .init(store: nil) }
-        guard await deletes.isOpen() else { return .init(store: mine) }
+        guard await deletes.isOpen() else { return Self.gateWaits(mine, Self.systemShared(cloud)) }
         guard cloud["id"].string == id, id.hasPrefix("cts-"), let address = cloud["url"].string, let url = URL(string: address),
               (try? BackendConnectedTasksClient.checkEndpoint(url)) != nil else {
             return .init(store: mine, waiting: Self.systemAddressRefused)
@@ -402,7 +402,7 @@ public actor BackendCloudKindsTasks: CloudBrainRecordOwner, CloudDeleteOwning {
         if let own = ownRows?.first(where: { $0["keyId"].string == key }) { return .init(store: Self.linkShared(own)) }
         let held = try deletes.saved(Self.elsewhereKey(entity))?["value"]
         guard let cloud else { return .init(store: nil) }
-        guard await deletes.isOpen() else { return .init(store: held) }
+        guard await deletes.isOpen() else { return Self.gateWaits(held, Self.linkShared(cloud)) }
         return .init(store: Self.linkShared(cloud))
     }
     // MARK: read-only copies of CRM tasks (the lead's decision, 15 Nov: every number and every list the same)
@@ -455,7 +455,7 @@ public actor BackendCloudKindsTasks: CloudBrainRecordOwner, CloudDeleteOwning {
         }
         let held = try deletes.saved(Self.copyKey(entity))
         guard let cloud else { return .init(store: nil) }
-        guard await deletes.isOpen() else { return .init(store: held) }
+        guard await deletes.isOpen() else { return Self.gateWaits(held, CloudBrainRecordAdapter.travelling(cloud, table: Self.crmKind.table)) }
         guard let key = cloud["keyId"].string, key != Self.localKey, let external = cloud["externalTaskId"].string,
               cloud["id"].string == id, id == key + ":" + external else {
             return .init(store: held, waiting: Self.crmNotReadable)
@@ -512,7 +512,7 @@ public actor BackendCloudKindsTasks: CloudBrainRecordOwner, CloudDeleteOwning {
         do { rows = try await store.cloudKindsRuns() } catch { throw CloudRecordRefusal(reason: "The run history on this Mac cannot be read right now.") }
         let mine = rows.first { $0["id"].string == id }.map(Self.runShared)
         guard let cloud else { return .init(store: nil) }
-        guard await deletes.isOpen() else { return .init(store: mine) }
+        guard await deletes.isOpen() else { return Self.gateWaits(mine, Self.runShared(cloud)) }
         guard Self.finishedRun(cloud, id: id) else { return .init(store: mine, waiting: Self.runNotReadable) }
         return .init(store: Self.runShared(cloud))
     }
@@ -532,6 +532,13 @@ public actor BackendCloudKindsTasks: CloudBrainRecordOwner, CloudDeleteOwning {
     public static let crmNotReadable = "This task from a connected CRM cannot be read safely on this Mac."
     public static let systemsNotHere = "Connected task systems are not part of this Mac's app yet."
     public static let systemAddressRefused = "The address of this connected task system is not one this Mac can use (it must start with https://)."
+    public static let waitsForCloudHere = "This arrives by itself as soon as Cloud has finished starting on this Mac."
+    /// C83 (22 Dec 2026): while the delete-rule gate is closed (on a new Mac: Cloud has not finished starting) a
+    /// connection, CRM link, CRM task copy or run from the Cloud is not placed yet. It waits with a plain line, so it
+    /// is looked at again when the gate opens (`cloudContext`), instead of being dropped without a word.
+    static func gateWaits(_ have: NativeRPCValue?, _ cloud: NativeRPCValue) -> CloudBrainRecordPlan {
+        .init(store: have, waiting: CloudBrainRecordAdapter.equal(have, cloud) ? nil : waitsForCloudHere)
+    }
 
     public func cloudPlan(entity: String, cloud: NativeRPCValue?) async throws -> CloudBrainRecordPlan {
         if let id = Self.runKind.id(of: entity) { return try await runPlan(id, cloud: cloud) }
@@ -714,7 +721,15 @@ public actor BackendCloudKindsTasks: CloudBrainRecordOwner, CloudDeleteOwning {
     public func cloudImported(_ entities: [String]) async { await display() }
     public func cloudContext() async -> String {
         guard let known = await projects() else { return "projects:?" }
-        return "projects:" + known.map(\.id).sorted().joined(separator: ",")
+        // C83: the gate too, so records that wait for it are placed at the next pass after it opens.
+        let gate = await deletes.isOpen() ? "open" : "closed"
+        return "projects:" + known.map(\.id).sorted().joined(separator: ",") + ";gate:" + gate
+    }
+    /// C83: connections, CRM links, CRM task copies and runs that arrived while the gate was closed were dropped by
+    /// earlier versions without a waiting line; they are looked at again. Plain tasks never were.
+    public func cloudLooksAgainIfUnplaced(entity: String) async -> Bool {
+        Self.systemKind.id(of: entity) != nil || Self.linkKind.id(of: entity) != nil
+            || Self.crmKind.id(of: entity) != nil || Self.runKind.id(of: entity) != nil
     }
 
     public nonisolated func adapter(store: CloudBrainAgentsStore, account: CloudBrainAgentsAccount, origins: CloudBrainRecordOrigins) throws -> CloudBrainRecordAdapter {
@@ -1060,6 +1075,9 @@ final class RecordsDeleteLedger: @unchecked Sendable {
     }
     private func saveUnlocked(_ entity: String, _ value: NativeRPCValue, restoring: Bool) throws {
         let bytes = try value.encodedJSON()
+        // s31 (26 Dec, profile): every agent's value was written again at every pass (10 s), changed or not.
+        if try db().first("SELECT 1 FROM record_delete_saved WHERE entity=? AND value=? AND typeof(value)='blob' AND restoring>=?",
+                          [.text(entity), .blob(bytes), .int(restoring ? 1 : 0)]) != nil { return }
         try db().run("INSERT INTO record_delete_saved(entity,value,restoring) VALUES (?,?,?) ON CONFLICT(entity) DO UPDATE SET value=excluded.value, restoring=MAX(record_delete_saved.restoring, excluded.restoring)", [.text(entity), .blob(bytes), .int(restoring ? 1 : 0)])
     }
     /// A new delete is never a put back: a put-back flag left from before it is dropped (lead decision 1).
@@ -1077,11 +1095,19 @@ final class RecordsDeleteLedger: @unchecked Sendable {
                 device: link?.1.deviceID ?? "this-mac", content: bytes, now: now)
         }
     }
+    /// s31: the exact time is kept here and saved once a minute (a write through to the disk per agent every 10 s before).
+    private var seenAt: [String: (now: Int64, saved: Int64)] = [:]
+    static let seenSavedEvery: Int64 = 60_000
     func seen(_ entity: String, at: Int64) throws {
-        try lock.withLock { try db().run("INSERT OR REPLACE INTO record_delete_seen(entity,at) VALUES (?,?)", [.text(entity), .int(at)]) }
+        try lock.withLock {
+            if let known = seenAt[entity], at >= known.saved, at - known.saved < Self.seenSavedEvery { seenAt[entity] = (at, known.saved); return }
+            try db().run("INSERT OR REPLACE INTO record_delete_seen(entity,at) VALUES (?,?)", [.text(entity), .int(at)])
+            seenAt[entity] = (at, at)
+        }
     }
     func lastSeen(_ entity: String) throws -> Date? {
-        try lock.withLock { try db().first("SELECT at FROM record_delete_seen WHERE entity=?", [.text(entity)]).map { Date(timeIntervalSince1970: Double($0.int(0)) / 1000) } }
+        if let known = lock.withLock({ seenAt[entity]?.now }) { return Date(timeIntervalSince1970: Double(known) / 1000) }
+        return try lock.withLock { try db().first("SELECT at FROM record_delete_seen WHERE entity=?", [.text(entity)]).map { Date(timeIntervalSince1970: Double($0.int(0)) / 1000) } }
     }
     func captured(_ entity: String, removed: Bool) throws {
         try arrivalMutation {

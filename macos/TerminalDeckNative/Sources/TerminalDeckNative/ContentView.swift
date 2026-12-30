@@ -76,6 +76,8 @@ struct ContentView: View {
             windowWidth = width
             anchor.remeasureSoon()
         }
+        // D12: the room for the strip is read from the window itself, also while the strip is in the overflow "»".
+        .background(StripWindowReader(box: anchor).frame(width: 0, height: 0))
         .frame(minWidth: 820, minHeight: 500)
         // Keep the split view and its glass alive through launch; only the detail loads.
         .overlay {

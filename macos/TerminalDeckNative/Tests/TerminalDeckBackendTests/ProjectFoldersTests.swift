@@ -6,7 +6,7 @@ import TerminalDeckNativeCore
 /// Project folders (owner, 14 Nov 2026): a project in his Cloud that this Mac does not have a folder for gets one by
 /// itself at `<Terminal Deck folder>/Projects/<name>`, and what the Cloud carries for it then lands. Two Macs exchange
 /// records through the lean fixtures (as `CloudKindsTests` does). Every folder is a scratch folder under
-/// ~/Deck Dev/notes/cloud-test-20261112: no real home folder, no real `~/Terminal Deck`, no real project.
+/// ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112: no real home folder, no real `~/Terminal Deck`, no real project.
 @Suite("Project folders — a project from the Cloud gets its own folder on this Mac by itself")
 struct ProjectFoldersTests {
     final class Now: @unchecked Sendable {
@@ -33,7 +33,8 @@ struct ProjectFoldersTests {
     /// One Mac: its project list, its project folders (unless `folders` is false: a Mac on the record rule alone), its
     /// task list, and a scratch home folder.
     static func side(_ device: String, clock: CloudLeanFixture.Clock, folders: Bool = true, now: Now = Now()) async throws -> Side {
-        let mac = try CloudLeanFixture.mac(device, clock: clock)
+        let root = try Self.scratch()
+        let mac = try CloudLeanFixture.mac(device, clock: clock, root: root)
         let notices = CloudLeanFixture.Counter()
         let registry = BackendPROJRegistry(fileURL: mac.root.appendingPathComponent("projects.registry.json"), changed: { _ in notices.bump() })
         let home = mac.root.appendingPathComponent("home", isDirectory: true)
@@ -52,6 +53,14 @@ struct ProjectFoldersTests {
                     adapter: try owner.adapter(store: mac.store, account: mac.account, origins: mac.origins),
                     tasks: tasks, taskAdapter: try taskOwner.adapter(store: mac.store, account: mac.account, origins: mac.origins),
                     home: home, notices: notices)
+    }
+    /// fix9 join (C89/C90): a real path (no link), outside the project folder that travels, and one his folder rule
+    /// allows: ~/Library, /private and dot folders in his home are refused as "belongs to macOS, the app or your settings".
+    static func scratch() throws -> URL {
+        let url = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
+            .appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/project-folders/" + UUID().uuidString.lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
     static func cleanup(_ sides: Side...) { for side in sides { try? FileManager.default.removeItem(at: side.mac.root) } }
     static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
@@ -125,7 +134,7 @@ struct ProjectFoldersTests {
 
     /// The instruction files the Cloud carries land in the new folder (lane F places them in a project's one folder).
     @Test func instructionFilesLandInTheNewFolderAndNothingElseIsInIt() async throws {
-        let f = try CloudBootFilesFixture(); defer { f.close() }
+        let f = try CloudBootFilesFixture(root: try Self.scratch()); defer { f.close() }
         try f.write("a/app/CLAUDE.md", "rules\n")
         try f.write("a/app/.claude/commands/ship.md", "Ship.\n")
         let a = try await f.mac("a", device: f.deviceA, places: [f.project("p-app", "a/app")])
@@ -519,7 +528,7 @@ struct ProjectFoldersTests {
     /// "Use another folder" on a checkout that has its own CLAUDE.md: the newer one from the Cloud is used, his is kept
     /// (30 days) and listed, as the one rule says.
     @Test func useAnotherFolderOnACheckoutWithItsOwnInstructionFile() async throws {
-        let f = try CloudBootFilesFixture(); defer { f.close() }
+        let f = try CloudBootFilesFixture(root: try Self.scratch()); defer { f.close() }
         let t = CloudBootFilesFixture.past
         try f.write("b/home/Code/deck/CLAUDE.md", "his own\n", at: t)
         try f.write("a/app/CLAUDE.md", "from the cloud\n", at: t + 5_000)

@@ -138,7 +138,7 @@ final class NativeBrowserDataBridge {
             CloudBrowserCookie(profileId: profileID, domain: cookie.domain, path: cookie.path, name: cookie.name,
                 value: cookie.value, hostOnly: !cookie.domain.hasPrefix("."), httpOnly: cookie.isHTTPOnly,
                 secure: cookie.isSecure, sameSite: CloudBrowserCookie.SameSite(rawValue: cookie.sameSitePolicy?.rawValue.lowercased() ?? "unspecified") ?? .unspecified,
-                expires: cookie.expiresDate?.timeIntervalSince1970, session: cookie.isSessionOnly)
+                expires: cookie.expiresDate?.timeIntervalSince1970, session: cookie.expiresDate == nil)
         }
     }
     func cloudInsertKeepingLocal(_ incoming: CloudBrowserCookie, beforeFirstNavigation: @MainActor () -> Bool) async throws -> CloudApplyStatus {

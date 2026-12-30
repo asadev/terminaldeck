@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Removing a second account copy preserves its whole folder. The primitive
@@ -52,6 +53,17 @@ public enum BackendAccountCopyBackup {
         }
         try FileManager.default.moveItem(at: source, to: destination)
         return destination
+    }
+
+    /// A backup keeps settings and conversations, never the login: a removed account's working login must not stay on
+    /// disk in plain text. `folder`: the account's folder, before or after it was moved.
+    public static func stripLogin(_ provider: String, in folder: URL) throws {
+        for name in BackendCloudProviderLogins.credentialFiles(provider).flatMap({ provider == "gemini" ? [$0, ".gemini/" + $0] : [$0] }) {
+            let file = folder.appendingPathComponent(name)
+            if Darwin.unlink(file.path) != 0, errno != ENOENT, errno != ENOTDIR {
+                throw BackendAccountFailure("The account's saved login could not be deleted. Delete this file in Finder: \(file.path)")
+            }
+        }
     }
 
     public static func restore(_ backup: URL?, profile: BackendAccountProfile) throws {

@@ -160,8 +160,16 @@ public actor BackendHOSTResources {
     public func detachApp() async { await accounts.detachApp(); await hooks.detachApp() }
     #if TD_HOST_ACCOUNT_BRIDGE
     public func keepWhileAppAttached() -> Bool { mcp.currentAppPID() != nil }
+    /// The app ends its own sessions in the same quit; an AI program needs a moment to be gone after its signal.
+    private func externalSessionsEnded() async throws -> Bool {
+        for _ in 0..<30 {
+            if try await accounts.externalSessionsDrained() { return true }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        return try await accounts.externalSessionsDrained()
+    }
     public func finishStoppedSessions() async throws {
-        guard !manager.list().contains(where: { $0.exitCode == nil }), await manager.drain(), try await accounts.externalSessionsDrained() else { throw BackendHOSTFailure.unavailable }
+        guard !manager.list().contains(where: { $0.exitCode == nil }), await manager.drain(), try await externalSessionsEnded() else { throw BackendHOSTFailure.unavailable }
         for id in await accounts.liveSessionIDs() {
             guard try await confirmDescendants(id) else { throw BackendHOSTFailure.unavailable }
             unconfirmedExits.remove(id)
@@ -171,14 +179,17 @@ public actor BackendHOSTResources {
         }
     }
     #endif
+    /// A chat binds again whenever its AI is started again (another model, or after the AI ended). It then keeps the
+    /// folder reservation, account and tool leases it already holds; only a failed first start gives them back.
     public func bindBeforeExec(_ launch: BackendHOSTProtocol.Launch, pid: Int32) async throws {
         claimsAdopted = false; claimAttachment = nil
+        let alreadyBound = arrivalReservations[launch.id] != nil
         do {
             try Task.checkCancellation()
-            let reservation = try BackendArrivalB1FileAuthority.Locks().reserve(
-                [URL(fileURLWithPath: launch.metadata.cwd, isDirectory: true)], arrival: false)
-            guard arrivalReservations[launch.id] == nil else { throw ArrivalReceiveFailure.ownerBusy }
-            arrivalReservations[launch.id] = reservation
+            if !alreadyBound {
+                arrivalReservations[launch.id] = try BackendArrivalB1FileAuthority.Locks().reserve(
+                    [URL(fileURLWithPath: launch.metadata.cwd, isDirectory: true)], arrival: false)
+            }
             if let handle = launch.accountHandle {
                 try await accounts.bind(handle: handle, session: launch.metadata, pid: pid)
             } else if launch.metadata.profileId != nil {
@@ -190,11 +201,17 @@ public actor BackendHOSTResources {
             }
             try Task.checkCancellation()
         } catch {
-            await launchAbandoned(launch); throw error
+            if !alreadyBound {
+                arrivalReservations[launch.id] = nil // the child behind this first binding never starts
+                await launchAbandoned(launch)
+            }
+            throw error
         }
     }
     public func launchAbandoned(_ launch: BackendHOSTProtocol.Launch) async {
-        // Abandon is not process-drain proof; confirmed exit owns reservation release.
+        // Abandon is not process-drain proof: while its process runs, the confirmed exit gives the folder back. A
+        // session that never started has no process and no exit, so its folder is given back here.
+        if manager.pidOf(launch.id) == nil { arrivalReservations[launch.id] = nil }
         if let handle = launch.accountHandle { await accounts.abandon(handle) }
         for lease in launch.mcpLeaseIDs ?? [] { await mcp.abandonPrepared(lease) }
     }
@@ -285,7 +302,8 @@ public actor BackendHOSTResources {
             let id = try args["id"].requireString("session id"), targetID = try args["target"].requireString("account id"), found = await probe.session(id)
             reply = try await accounts.switchPlan(sessionID: id, targetID: targetID, live: found.meta,
                 pid: found.pid, currentPID: { [manager] in manager.pidOf(id) })
-        case "switch.stop": try await switches.stop(); reply = .null
+        // The app asks this before the stop is confirmed: pending switches end, the register itself closes in performCleanup.
+        case "switch.stop": try await switches.cancelAll(); reply = .null
         case "switch.recovery":
             // The host's Claude in-place path never destroys/replays input or
             // creates the replacement-session drafts used by the old path.

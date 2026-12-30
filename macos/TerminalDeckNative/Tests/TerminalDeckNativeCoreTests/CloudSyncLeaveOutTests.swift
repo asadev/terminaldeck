@@ -31,6 +31,34 @@ final class CloudSyncLeaveOutTests: XCTestCase, @unchecked Sendable {
     Int(String(decoding: try store.rows(sql)[0][0], as: UTF8.self)) ?? -1
   }
 
+  /// fix12 leave-out: the key-file records of files named by the checkout rule (whole files and their parts) leave the
+  /// queue; a real .pem of the same checkout stays queued and is sent; nothing is deleted.
+  func testFix12CheckoutKeyFilesLeaveTheQueueAndARealPemIsStillSent() async throws {
+    let root = try scratch()
+    let server = try CloudSyncFixtureServer(root: try scratch(), device: device)
+    let store = try CloudSyncStore(root: root, subject: .init(issuer: "https://identity.test", sub: subject))
+    try store.set("baseline", "feed")
+    let key = Data(0..<32)
+    let engine = try CloudSyncEngine(store: store, transport: server, objects: server, content: try CloudSyncContent(subject: subject, epoch: 1, keyProvider: { _ in key }),
+      budget: CloudSyncBudget(store: store), subject: subject, deviceId: device, epoch: 1, brainDomains: ["project"],
+      signer: { _ in CloudSyncBytes.base64(Data(repeating: 7, count: 64)) }, verifySignature: { descriptor, _ in
+        guard descriptor.signature == CloudSyncBytes.base64(Data(repeating: 7, count: 64)) else { throw CloudFailure.checksumMismatch }
+      }, staging: CloudSyncStaging(freeBytes: { _ in 100 << 30 }))
+    try await engine.register(adapter: try CloudSyncFixtureAdapter(root: root.appendingPathComponent("domain"), domain: "project"))
+    let source = String(repeating: "a", count: 64), pem = String(repeating: "b", count: 64)
+    let ids = [source, source + "/part/0", source + "/part/1", pem, pem + "/part/0"]
+    for id in ids { _ = try await engine.enqueue([try op(id, domain: "project")]) }
+    let rowsBefore = try count(store, "SELECT count(*) FROM outbox"), recordsBefore = try count(store, "SELECT count(*) FROM records")
+    let left = try await engine.leaveOutQueued(domain: "project", where: CloudSyncEngine.filesAndTheirParts([source]))
+    XCTAssertEqual(left, 3, "the source file and its two parts")
+    XCTAssertEqual(try store.queuedCount(), 2, "the real .pem and its part still wait to go up")
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM outbox"), rowsBefore, "nothing deleted")
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM records"), recordsBefore, "nothing deleted")
+    _ = try await engine.flush()
+    XCTAssertEqual(try store.queuedCount(), 0, "the .pem went up")
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM outbox WHERE state='left-out'"), 3, "the left-out ones never went")
+  }
+
   func testTheAppsOwnBinAndCacheCopiesLeaveTheQueueAndNothingIsDeleted() async throws {
     let root = try scratch()
     let server = try CloudSyncFixtureServer(root: try scratch(), device: device)
@@ -76,7 +104,10 @@ final class CloudSyncLeaveOutTests: XCTestCase, @unchecked Sendable {
     let next = try await engine.nextPending(["memory", CloudBootFilesFormat.domain])
     let sendable = Set(next.map(\.source.recordId))
     XCTAssertTrue(sendable.isDisjoint(with: apps.dropFirst()), "\(sendable)")
-    XCTAssertTrue(sendable.isSuperset(of: his))
+    // fix9 C79 (23 Dec): his records (the note) go up before file parts, so his files come in the file read after it.
+    let files = Set(try await engine.nextPending([CloudBootFilesFormat.domain]).map(\.source.recordId))
+    XCTAssertTrue(files.isDisjoint(with: apps.dropFirst()), "\(files)")
+    XCTAssertTrue(files.isSuperset(of: his))
     // A second run (every start) finds nothing more and changes nothing.
     let again = try await engine.leaveOutQueued(domain: CloudBootFilesFormat.domain) { CloudBootFilesRules.appsOwnRecord($0) }
     XCTAssertEqual(again, 0)

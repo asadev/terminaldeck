@@ -214,6 +214,8 @@ extension NativeCompositionProduction {
             switch caller.kind {
             case .local: return
             case .key:
+                // Everything Hoot can do: the app defaults and hooks too; agents still need the key's tasks switch.
+                if caller.standsInForHoot, id == nil || caller.tasks { return }
                 guard caller.tasks, let id, let profile = try await config.agent(id) else { throw NativeRPCError(code: "not-granted", message: "This key can only read or narrow its existing permitted task profiles.") }
                 if caller.folders != nil {
                     guard let folder = profile["defaultProject"].string, !folder.isEmpty else { throw NativeRPCError(code: "not-granted", message: "This profile needs an explicit project inside the key's existing folder grant.") }
@@ -228,7 +230,7 @@ extension NativeCompositionProduction {
         }
         let scope = BackendAGSAccess(require: require, baseProfile: ags.baseProfile, saveProfile: { native, id, settings, revision in
             let caller = try await authority.resolve(native).caller
-            _ = try await config.saveSettingsForProfile(id, settings: settings, expectedRevision: revision, narrowOnly: caller.kind == .key)
+            _ = try await config.saveSettingsForProfile(id, settings: settings, expectedRevision: revision, narrowOnly: caller.kind == .key && !caller.standsInForHoot)
         })
         let definitions = try BackendAGSMCP.definitions(store: ags.store, hooks: ags.runner, access: access, scope: scope) + BackendAGOPTWorkMCP.definitions(access: access, scope: scope)
         guard Set(definitions.map { $0.spec.id }) == Set(BackendAGSMCP.toolIDs + BackendAGOPTWorkMCP.toolIDs) else { throw NativeRPCError(code: "composition-incomplete", message: "Agent settings need all three original tool definitions.") }

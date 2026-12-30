@@ -6,8 +6,8 @@ import TerminalDeckNativeCore
 
 final class SessionPictureParityTests: XCTestCase {
     func testSearchHitKeepsItsProjectFolderForTheBadge() throws {
-        let hit = try JSONDecoder().decode(SessionHit.self, from: Data(#"{"sessionId":"past","cwd":"/scratch/Deck Dev","at":1,"role":"user","isSidechain":false,"snippet":{"text":"hello","ranges":[],"truncatedStart":false,"truncatedEnd":false}}"#.utf8))
-        XCTAssertEqual(hit.cwd, "/scratch/Deck Dev")
+        let hit = try JSONDecoder().decode(SessionHit.self, from: Data(#"{"sessionId":"past","cwd":"/scratch/Desk App","at":1,"role":"user","isSidechain":false,"snippet":{"text":"hello","ranges":[],"truncatedStart":false,"truncatedEnd":false}}"#.utf8))
+        XCTAssertEqual(hit.cwd, "/scratch/Desk App")
         let old = try JSONDecoder().decode(SessionHit.self, from: Data(#"{"sessionId":"past","at":1,"role":"user","isSidechain":false,"snippet":{"text":"hello","ranges":[],"truncatedStart":false,"truncatedEnd":false}}"#.utf8))
         XCTAssertNil(old.cwd)
     }
@@ -17,6 +17,20 @@ final class SessionPictureParityTests: XCTestCase {
         XCTAssertEqual(SIDEBARSessionLine.subtitle(agent: "Alex", ai: SIDEBARSessionLine.aiName("codex")), "Alex · Codex")
         XCTAssertEqual(SIDEBARSessionLine.subtitle(agent: nil, ai: SIDEBARSessionLine.aiName("powershell")), "PowerShell")
         XCTAssertNil(SIDEBARSessionLine.subtitle(agent: nil, ai: nil))
+    }
+
+    /// C20 (23 Dec): the tab strip's "Session 1" (the page's stand-in) takes the side panel's name for that session;
+    /// a name he gave and a session nothing is known about keep what they have. 24 Dec, one session one name: so does a
+    /// title the page read off the terminal's screen ("to start a session…").
+    func testTheStripsStandInTakesTheSidePanelsName() {
+        XCTAssertEqual(SIDEBARSessionLine.standIn("Session 1", given: nil, own: "Desk App", folder: "/work/Desk App"), "Desk App")
+        XCTAssertEqual(SIDEBARSessionLine.standIn("Session 2", given: nil, own: nil, folder: "/work/ClaudeCRM"), "ClaudeCRM")
+        XCTAssertEqual(SIDEBARSessionLine.standIn("Session 3", given: nil, own: nil, folder: nil, retained: "Fix the build"), "Fix the build")
+        XCTAssertNil(SIDEBARSessionLine.standIn("Session 1", given: "Session 1", own: "Desk App", folder: "/work/Desk App"), "a name he gave stays")
+        XCTAssertEqual(SIDEBARSessionLine.standIn("to start a session…", given: nil, own: "Desk App", folder: "/work/Desk App"), "Desk App")
+        XCTAssertNil(SIDEBARSessionLine.standIn("Fix the build", given: nil, own: "Fix the build", folder: "/work/Desk App"), "the side panel's name already")
+        XCTAssertNil(SIDEBARSessionLine.standIn("Fix the build", given: nil, own: nil, folder: nil), "nothing better known")
+        XCTAssertNil(SIDEBARSessionLine.standIn("Session 1", given: nil, own: nil, folder: nil, retained: "Session 4"), "nothing better known")
     }
 
     @MainActor func testIndependentNeverGetsAProjectBadge() throws {
@@ -29,7 +43,7 @@ final class SessionPictureParityTests: XCTestCase {
     @MainActor func testExplicitProjectAndAgentKeepTheirPictures() throws {
         try SessionPictureFixture.prepare()
         let agent = try XCTUnwrap(Self.agents.first { $0.id == "decker" })
-        let project = PROJProject(id: "picture-fixture-deck", name: "Deck Dev", folders: ["/scratch/picture-fixture-deck"])
+        let project = PROJProject(id: "picture-fixture-deck", name: "Desk App", folders: ["/scratch/picture-fixture-deck"])
         let identity = NativeSessionRowIdentity(id: "picture-fixture", provider: "claude", chat: true, agent: agent, project: project)
         XCTAssertEqual(identity.agent?.icon, .symbol("chart.bar.fill"))
         XCTAssertEqual(identity.agent?.iconColour, "green")
@@ -61,7 +75,7 @@ final class SessionPictureParityTests: XCTestCase {
         let logoFolder = ProjectLogos.directory
         try FileManager.default.createDirectory(at: logoFolder, withIntermediateDirectories: true)
         let adopted = try ProjectLogos.adopt(logoPath, projectID: "fixture-logo")
-        let project = PROJProject(id: "fixture-logo", name: "Deck Dev", folders: [], logo: adopted)
+        let project = PROJProject(id: "fixture-logo", name: "Desk App", folders: [], logo: adopted)
         XCTAssertNotNil(ProjectLogos.image(project))
         let letterProject = PROJProject(id: "fixture-letter", name: "CRM", folders: [])
         let samples: [(String, AGTAgent?, String, PROJProject?, Bool)] = [

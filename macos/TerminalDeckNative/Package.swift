@@ -33,8 +33,9 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/swiftlang/swift-markdown.git", exact: "0.9.0"),
         // The native session terminal (lane T). MIT.
-        // The caret-in-place optimization relies on SwiftTerm 1.20.0's caret view.
-        .package(url: "https://github.com/migueldeicaza/SwiftTerm", exact: "1.20.0"),
+        // The caret-in-place optimization relies on SwiftTerm 1.20.0's caret view. 24 Dec: our own copy of 1.20.0
+        // with the clean-resize changes (vendor/SwiftTerm/TERMINAL-DECK.md), the same one the iPhone app builds.
+        .package(path: "../../vendor/SwiftTerm"),
         // stream-anywhere (2 Nov): Google's WebRTC as LiveKit's prebuilt XCFramework (Chromium M150), BSD-3-Clause + the
         // WebRTC patent grant (THIRD-PARTY-LICENSES.md). Pinned to the tag; its binaryTarget checksum
         // 3b0aa4bee8d5596d6592b8d75bddc84391769849fd64c04b8e13c9e77ce6a82b makes the build refuse a changed binary.
@@ -109,6 +110,11 @@ let package = Package(
         .testTarget(
             name: "TerminalDeckNativeCoreTests",
             dependencies: ["TerminalDeckNativeCore", "TerminalDeckBackend"],
+            swiftSettings: hostReleaseSettings
+        ),
+        .testTarget(
+            name: "ProjectFilesArrivalTests",
+            dependencies: ["TerminalDeckBackend", "TerminalDeckNativeCore"],
             swiftSettings: hostReleaseSettings
         ),
         .testTarget(

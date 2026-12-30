@@ -161,7 +161,11 @@ public struct BackendCloudSecretsClaudeMCP: Sendable {
                                    environment, project ?? configuration.home, 30_000)
         } catch is CancellationError { throw CancellationError() }
         catch { throw BackendCloudSecretsWaiting(reason: "Claude Code's MCP command could not complete.") }
-        guard result.ok else { throw CloudFailure.unavailable }
+        guard result.ok else {
+            // It may have done its work all the same (stopped after 30 seconds). Still the same server: not now, tried again.
+            if try configuration.cloudDefinitions(scope: scope, project: project)[name] == .missing { return true }
+            throw BackendCloudSecretsWaiting(reason: "Claude Code did not remove the MCP server \(name). It will be tried again.")
+        }
         return try configuration.cloudDefinitions(scope: scope, project: project)[name] == .missing
     }
     /// Child output can echo arbitrary credentials, including transformed or single-character values.
@@ -594,7 +598,7 @@ public actor BackendCloudSecretsMCPStore: CloudSecretsLogicalStore, CloudSecrets
         }
         // Review fix 3: unchanged here since the last server exchanged for this name: the newer one replaces it in
         // place (compare-and-remove, then add). Both changed: his stays and the other is added beside it.
-        if let before = definition(await exchanged.last(record.recordId)), try same(local, before), let removeDefinition {
+        if let before = definition(await exchanged.unchanged(record.recordId)), try same(local, before), let removeDefinition {
             let removed: Bool
             do { removed = try await removeDefinition(record.recordId, before) }
             catch let waiting as BackendCloudSecretsWaiting { throw waiting }

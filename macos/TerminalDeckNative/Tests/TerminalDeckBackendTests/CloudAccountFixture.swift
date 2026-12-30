@@ -257,7 +257,7 @@ actor CloudAccountFixtureServer: BackendCloudAccountHTTP {
         return .init(devices: earlier + own + others, receiverDeviceId: nil)
     }
 }
-actor CloudAccountFixtureTransport: CloudTransportPort {
+actor CloudAccountFixtureTransport: CloudTransportPort, CloudHistoricalDevicesPort {
   /// MAC-NEXT-7 (5): retry back-offs on the fixture clock (100 times faster), never the real one.
   func backoff(milliseconds: Int64) async throws { try await Task.sleep(for: .milliseconds(max(1, milliseconds / 100))) }
     let identity: BackendCloudAccountIdentity
@@ -279,6 +279,13 @@ actor CloudAccountFixtureTransport: CloudTransportPort {
     init(identity: BackendCloudAccountIdentity, server: CloudAccountFixtureServer) { self.identity = identity; self.server = server }
     func capabilities() async throws -> CloudGate { await server.gate() }
     func registerDevice(_ request: CloudDeviceRegistration) async throws -> CloudDeviceRegistrationReceipt { registrations += 1; return try await server.register(request, identity: identity) }
+    var historyRead: (@Sendable () async throws -> CloudDeviceList)?
+    var historyCalls = 0
+    func setHistoryRead(_ read: @escaping @Sendable () async throws -> CloudDeviceList) { historyRead = read }
+    func historicalDevices() async throws -> CloudDeviceList {
+        historyCalls += 1
+        return try await historyRead?() ?? .init(devices: [])
+    }
     var deviceListOffline = false
     func setDeviceListOffline(_ value: Bool) { deviceListOffline = value }
     /// How often the device list was asked (device watch tests).
@@ -368,6 +375,9 @@ actor CloudAccountFixtureOutbox: CloudOutboxPort {
     func setRefused(_ packs: [CloudRefusedPack]) { refused = packs }
     func setProbe(_ value: @escaping @Sendable (String) async -> CloudPublicJWK?) { probe = value }
     func heldDevices() async throws -> [CloudHeldDevice] { held }
+    var migrationParkedDevices: [String] = []
+    func setMigrationParkedDevices(_ devices: [String]) { migrationParkedDevices = devices }
+    func migrationHistoryDeviceIds() async throws -> [String] { migrationParkedDevices }
     /// The sync core's tripwire: this Mac's list did not hold exactly the key it was told (sync trust review S8).
     var listAlarm = false
     func setListAlarm(_ value: Bool) { listAlarm = value }

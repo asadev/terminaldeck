@@ -20,7 +20,15 @@ final class AGTAgentsStore {
         AGFRAMEPresentation.scopedAgents(agents, projects: NativePROJLabels.shared.projects, projectID: projectID)
     }
 
-    var live: [AWWatchAgent] = []
+    var live: [AWWatchAgent] = [] {
+        didSet {
+            let next = AGTDirectory.counts(live).working
+            if next != workingCount { workingCount = next }
+        }
+    }
+    /// How many agents work now, for the side panel's Agents row. Every live row carries times that move all day; this
+    /// publishes only when the number does.
+    private(set) var workingCount = 0
     var liveLoaded = false
     /// One short line after a refused change (a loop in the chart, a failed save).
     var message: String?
@@ -117,13 +125,18 @@ final class AGTAgentsStore {
 
     /// Agent-created team jobs belong on profiles; a person-started agent session stays in Running.
     var ownedSessionIDs: Set<String> {
-        let named = agents.filter { $0.kind == .profile && $0.profileID != nil }
-        let profiles = Set(named.compactMap(\.profileID))
-        let jobs = AGTTeamChatHistory.shared.rows.filter {
-            profiles.contains($0["job"]["agentID"].string ?? "") && $0["job"]["fromID"].string != "hoot"
+        // The saved profiles are exactly the directory's named agents: read without the live rows, whose times move all
+        // day and redrew the whole window (tabs, side panel) through this one set. Kept until its two inputs change.
+        let saved = Set(profiles.map(\.id)), rows = AGTTeamChatHistory.shared.rows
+        if let owned, owned.profiles == saved, owned.rows == rows { return owned.ids }
+        let jobs = rows.filter {
+            saved.contains($0["job"]["agentID"].string ?? "") && $0["job"]["fromID"].string != "hoot"
         }
-        return Set(jobs.compactMap { $0["session"]["id"].string })
+        let ids = Set(jobs.compactMap { $0["session"]["id"].string })
+        owned = (saved, rows, ids)
+        return ids
     }
+    @ObservationIgnored private var owned: (profiles: Set<String>, rows: [NativeRPCValue], ids: Set<String>)?
     func owner(of session: String) -> AGTAgent? {
         let profile = AGTTeamChatHistory.shared.rows.first { $0["session"]["id"].string == session }?["job"]["agentID"].string
         return agents.first { $0.kind == .profile && $0.profileID == profile && profile != nil }

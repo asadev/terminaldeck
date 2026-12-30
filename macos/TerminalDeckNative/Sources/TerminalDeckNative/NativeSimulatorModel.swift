@@ -143,7 +143,14 @@ final class NativeSimulatorModel {
     var feedbackScope = "phone:standalone:" + UUID().uuidString
     private var rememberedFeedbackID: String?
     var feedbackTargetID: String {
-        get { rememberedFeedbackID ?? NativeHOOTSIMTargets.shared.target(scope: feedbackScope, originatingSession: attachedSessionID) }
+        get {
+            if let rememberedFeedbackID { return rememberedFeedbackID }
+            let saved = NativeHOOTSIMTargets.shared.target(scope: feedbackScope, originatingSession: attachedSessionID)
+            // A session chosen on an earlier card has closed since: the card starts at the session it is beside.
+            if let own = attachedSessionID, saved != NativeHOOTSIMFeedback.targetID, sessionsAvailable, !sessions.isEmpty,
+               !sessions.contains(where: { $0.id == saved && !$0.ended }) { return own }
+            return saved
+        }
         set {
             rememberedFeedbackID = newValue
             if newValue != NativeHOOTSIMFeedback.targetID { chosenSessionId = newValue }
@@ -173,6 +180,8 @@ final class NativeSimulatorModel {
     // Optional dock plumbing. Nil leaves the standalone page's engine and sends unchanged.
     @ObservationIgnored var attachedSessionID: String?
     @ObservationIgnored var attachmentRevision: String?
+    /// The app's own line to the engine, used when no session owns the device (a test puts its own here).
+    @ObservationIgnored var appInvoke: @MainActor (String, [Any?]) async throws -> Any = { try await EngineBridge.shared.invoke($0, $1) }
     @ObservationIgnored var scopedDeviceInvoke: (@MainActor (String, [Any?]) async throws -> Any)?
     @ObservationIgnored var scopedSend: (@MainActor (String, AgentSessionRow, String?, String?) async -> String?)?
     private(set) var sending = false
@@ -216,8 +225,22 @@ final class NativeSimulatorModel {
     @ObservationIgnored private let viewerToken = UUID().uuidString
     private var bridge: EngineBridge { EngineBridge.shared }
 
-    init(deviceRail: Bool = false) {
+    /// A picture on the Screens page: this one device, watched and never touched. No list (and no loop that reads
+    /// it), no sessions, and the last device opened elsewhere stays what it was.
+    let watchOnly: Bool
+    /// The large screen in the Screens page: it takes his clicks and keys, and like the page's small pictures it reads
+    /// no list, claims no phone from an agent (the page opens it by itself) and is not the last device opened.
+    let inPage: Bool
+    /// The device this view shows while it is open: an agent that asks for a free phone does not get it.
+    var openDevice: String? { appeared && !watchOnly && !inPage ? device?.id : nil }
+    /// The list is being read again and again (never by a watch-only picture).
+    var readsListItself: Bool { listTask != nil }
+
+    init(deviceRail: Bool = false, watchOnly: Bool = false, inPage: Bool = false) {
         self.deviceRail = deviceRail
+        self.watchOnly = watchOnly
+        self.inPage = inPage
+        if !watchOnly, !inPage { DeviceDirectInputs.hisViews.add(self) }
         player.onPictureSize = { [weak self] size in
             self?.videoSize = size
             self?.disarmAttachWatch() // a picture arrived: the panel is not stuck (finding 9)
@@ -259,13 +282,17 @@ final class NativeSimulatorModel {
                 let reason = args.count > 1 ? (args[1] as? String ?? "") : ""
                 self.closeDevice(remember: true)
                 self.problem = reason.isEmpty ? "The device stopped." : reason
-                Task { await self.refresh() }
+                if !self.watchOnly, !self.inPage { Task { await self.refresh() } } // the Screens page is told when to read
             },
-            bridge.on("session:created") { [weak self] _ in Task { await self?.loadSessions() } },
-            bridge.on("session:exit") { [weak self] _ in Task { await self?.loadSessions() } },
         ]
-        startListLoop()
-        Task { await loadSessions() }
+        if !watchOnly {
+            subscriptions += [
+                bridge.on("session:created") { [weak self] _ in Task { await self?.loadSessions() } },
+                bridge.on("session:exit") { [weak self] _ in Task { await self?.loadSessions() } },
+            ]
+            if !inPage { startListLoop() }
+            Task { await loadSessions() }
+        }
         if let device {
             startDirect(device)
             watch(visible ? true : nil)
@@ -286,6 +313,7 @@ final class NativeSimulatorModel {
         for subscription in subscriptions { subscription.cancel() }
         subscriptions = []
         listTask?.cancel()
+        listTask = nil
         diagnosticsTask?.cancel()
         disarmAttachWatch()
         endDirect(failed: nil)
@@ -361,7 +389,7 @@ final class NativeSimulatorModel {
             player.reset()
             videoSize = nil
             device = details
-            if scopedDeviceInvoke == nil { UserDefaults.standard.set(id, forKey: Self.lastKey) }
+            if scopedDeviceInvoke == nil, !watchOnly, !inPage { UserDefaults.standard.set(id, forKey: Self.lastKey) }
             startDirect(details)
             watch(visible ? true : nil)
             expectPicture(since: Date())
@@ -430,7 +458,7 @@ final class NativeSimulatorModel {
         shot = nil
         player.reset()
         inputQueue.removeAll()
-        if !remember, scopedDeviceInvoke == nil { UserDefaults.standard.removeObject(forKey: Self.lastKey) }
+        if !remember, scopedDeviceInvoke == nil, !watchOnly, !inPage { UserDefaults.standard.removeObject(forKey: Self.lastKey) }
     }
 
     // MARK: - Watching
@@ -443,11 +471,14 @@ final class NativeSimulatorModel {
         if directLive, on != false { return }
         let previous = watchChain
         let value: Any = on.map { $0 as Any } ?? "paused"
+        let args: [Any?] = scopedDeviceInvoke == nil ? [id, value, viewerToken] : [id, value]
+        let invoke = scopedDeviceInvoke ?? appInvoke
+        // "Off" goes out even when the view has let go of this model by then: nobody else can end this token's watch.
+        let off = on == false
         watchChain = Task { [weak self] in
             await previous?.value
-            guard let self else { return }
-            let args: [Any?] = self.scopedDeviceInvoke == nil ? [id, value, self.viewerToken] : [id, value]
-            _ = try? await self.invokeDevice("devices:watch", args)
+            guard off || self != nil else { return }
+            _ = try? await invoke("devices:watch", args)
         }
     }
 
@@ -476,7 +507,7 @@ final class NativeSimulatorModel {
     // MARK: - Input
 
     func sendInput(_ input: DeviceInput) {
-        guard let id = device?.id, let request = deviceRequests.currentTicket else { return }
+        guard !watchOnly, let id = device?.id, let request = deviceRequests.currentTicket else { return }
         player.markInput()
         lastInputAt = Date()
         screenMoved()
@@ -509,7 +540,7 @@ final class NativeSimulatorModel {
             try? await Task.sleep(for: .seconds(1.5))
             guard let self else { return }
             self.inputCheck = nil
-            guard self.device != nil, self.visible, !self.directLive, self.lastPictureAt < sent else { return }
+            guard self.appeared, self.device != nil, self.visible, !self.directLive, self.lastPictureAt < sent else { return }
             self.watch(true)
         }
     }
@@ -550,7 +581,7 @@ final class NativeSimulatorModel {
 
     /// Two fingers from the screen (⌥-drag): only the direct path can take them.
     func pinch(phase: String, first: CGPoint, second: CGPoint) -> Bool {
-        guard device != nil, let direct, direct.inputReady, !pumping, inputQueue.isEmpty else { return false }
+        guard !watchOnly, device != nil, let direct, direct.inputReady, !pumping, inputQueue.isEmpty else { return false }
         player.markInput()
         lastInputAt = Date()
         screenMoved()
@@ -974,6 +1005,12 @@ final class NativeSimulatorModel {
             let servers = projects.filter { $0.id.hasPrefix("server:") }
                 .map { (name: $0.title, shells: $0.sessions.map { (tabId: $0.id, title: $0.title) }) }
             sessions = AgentSessions.read(here, names: AgentSessions.railNames(rail), machines: NativeCloudOffers.shows(.remoteMachineChoices) ? machines : nil, servers: servers)
+                .map { row in
+                    // The side panel's names, so the button, "Sent to …" and a refusal all say the same.
+                    var row = row
+                    row.label = NativeBRBindings.sessionName(row.id, orLabel: row.label)
+                    return row
+                }
             sessionsAvailable = true
         } catch {
             sessionsAvailable = false
@@ -1118,6 +1155,13 @@ final class NativeSimulatorModel {
     #endif
 
     #if DEBUG
+    /// The Screens page drawn for a look: this device is open, and nothing reaches it.
+    func installScreensRenderFixture(_ details: DeviceDetails) {
+        hootsimRenderFixture = true
+        scopedDeviceInvoke = { _, _ in throw NativeRPCError.invalidArguments("A render cannot use a device.") }
+        device = details
+    }
+
     /// Hidden-render setup: memory only, never a device, engine, profile, or preferences.
     /// wire: device{id,name,platform,kind}, sessions[{id,label,cwd}], sessionId,
     /// targetId, note, kind(screenshot/snip/annotate), marker{x,y,width,height}, problem.
@@ -1245,7 +1289,7 @@ final class NativeSimulatorModel {
 
     private func invokeDevice(_ channel: String, _ args: [Any?] = []) async throws -> Any {
         if let scopedDeviceInvoke { return try await scopedDeviceInvoke(channel, args) }
-        return try await bridge.invoke(channel, args)
+        return try await appInvoke(channel, args)
     }
     func receiveDockFrame(id: String, data: Data) {
         guard scopedDeviceInvoke != nil, device?.id == id else { return }

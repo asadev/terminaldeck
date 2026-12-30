@@ -411,9 +411,9 @@ struct CloudMemoryOneRuleTests {
         }
         #expect(!settings.contains { $0.contains("cleanup.") })
         #expect(settings.contains { $0.contains(DeckMemoryStore.understandsPrefix) })
-        // Sending switches on by itself once every Mac of the account has said it understands.
+        // A's own fresh understanding is enough; an absent B never holds it up.
         let before = await a.store.oneRuleFixtureSendsByAccount([a.deviceId, b.deviceId])
-        #expect(!before)
+        #expect(before)
         _ = try await b.store.cloudOneRuleStep()
         _ = try await a.apply(try await changes(b, "I05"), row: "I05")
         let after = await a.store.oneRuleFixtureSendsByAccount([a.deviceId, b.deviceId])

@@ -34,6 +34,10 @@ public final class BackendPTYManager: @unchecked Sendable {
     private var outputAt: [String: Double] = [:]
     private var ownerTurns: UInt64 = 0
     private let resizeOrder = NSLock()
+    /// 24 Dec: this app's clean redraws of its Claude Code sessions (`BackendTerminalRedraws`). Nil in the session host.
+    private var redraws: BackendTerminalRedraws?
+    /// 25 Dec: the output that goes to this Mac's terminal while it reads a session's history (`remountNumbered`).
+    private var numbering = BackendTerminalNumbering()
     private var remoteServeObservers: [UUID: @Sendable (BackendRemoteServePTYEvent) -> Void] = [:]
     /// Chat sessions (Asad, 13 Oct): listed, named, closed and typed into like any session, but with no terminal;
     /// their AI runs in its structured app mode, owned by BackendSessionChats.
@@ -100,6 +104,72 @@ public final class BackendPTYManager: @unchecked Sendable {
         }
     }
     #endif
+    /// The app's own manager gives a Claude Code session its new size in the two steps that leave clean text, and
+    /// keeps its clean saved screen (24 Dec, `BackendTerminalRedraw`). The session host's manager never does.
+    public func enableCleanRedraws() {
+        let made = BackendTerminalRedraws(queue: queue, actions: .init(
+            snapshot: { [weak self] id in self?.savedForRedraw(id) },
+            resize: { [weak self] id, cols, rows in
+                guard let self else { return }
+                self.expectRedraw(id); try self.apply(id, .init(cols: cols, rows: rows))
+            },
+            answer: { [weak self] id, bytes in try? self?.write(id, bytes: Data(bytes)) },
+            forward: { [weak self] event, sequence in self?.send(event, sequence: sequence) },
+            publish: { [weak self] id, text, screen in
+                guard let self else { return }
+                let item = BackendRemoteServePTYEvent(sequence: self.remoteServeSequence, event: .data(id: id, text: ""), redrawn: screen)
+                if screen != nil { for observer in Array(self.remoteServeObservers.values) { observer(item) } }
+                self.onEvent(.data(id: id, text: text))
+            },
+            log: { BackendRemoteRelayClient.note($0) },
+            measured: { BackendRemoteRelayClient.note($0) },
+            actual: { [weak self] id in self?.pidOf(id).flatMap(Self.terminalSize(ofProgram:)) },
+            over: { [weak self] id in self?.programEnded(id) ?? false }))
+        synchronized { redraws = made }
+    }
+    /// Known to have ended; false for a session not known here.
+    private func programEnded(_ id: String) -> Bool {
+        synchronized {
+            #if TD_HOST_INTEGRATED
+            if let bridge = hostFrontend, bridge.owns(id) { return bridge.list().first { $0.id == id }?.exitCode != nil }
+            #endif
+            return sessions[id].map { $0.meta.exitCode != nil } ?? false
+        }
+    }
+    private func savedForRedraw(_ id: String) -> (sequence: UInt64, screen: String)? {
+        #if TD_HOST_INTEGRATED
+        if let bridge = synchronized({ hostFrontend }), bridge.owns(id) {
+            guard let actual = try? bridge.snapshot(id, remount: true), let screen = actual.remount else { return nil }
+            return (actual.sequence, screen)
+        }
+        #endif
+        return synchronized { sessions[id].map { (remoteServeSequence, $0.remount()) } }
+    }
+    /// Claude Code breaks its lines itself, for the width it has. Everything else gets its size once, as it is.
+    private func redrawsCleanly(_ id: String) -> BackendTerminalRedraws? {
+        synchronized { kindForActivity(id).flatMap { $0.provider == "claude" && !$0.chat ? redraws : nil } }
+    }
+    /// Returns once the session's screen is the finished one for its size: a redraw under way, or the first of this
+    /// app for a session that ran before it (its host's saved screen can hold text of older sizes).
+    @discardableResult
+    public func cleanScreen(_ id: String) async -> Bool {
+        guard let redraws = redrawsCleanly(id) else { return false }
+        synchronized {
+            guard !redraws.isRunning(id), !redraws.isOwed(id), !redraws.isLost(id), redraws.keptScreen(id) == nil, let size = viewers[id]?.applied else {
+                redraws.looked(id); return
+            }
+            redraws.begin(id, cols: size.cols, rows: size.rows, from: size)
+        }
+        return await redraws.finished(id)
+    }
+    /// This Mac's terminal waits for the screen of the size it just gave (`session:resize` with a fourth `true`). When
+    /// none is on its way (the session has that size already, another device has it, the size was refused, it is not
+    /// a session that is redrawn) it is told at once.
+    public func answerSize(_ id: String, cols: Int, rows: Int) {
+        synchronized { redraws?.answer(id, cols: cols, rows: rows) }
+    }
+    private func keptRemount(_ id: String) -> String? { synchronized { redraws?.keptScreen(id) }?.shown() }
+
     #if TD_HOST_INTEGRATED
     private var hostFrontend: BackendHOSTManagerBridge?
     private var hostFrontendOnly = false
@@ -115,16 +185,14 @@ public final class BackendPTYManager: @unchecked Sendable {
                 self?.queue.async { [weak self] in
                     guard let self else { return }
                     self.remoteServeSequence = max(self.remoteServeSequence, value.sequence)
+                    self.redraws?.dropAll() // attached anew: output in between was not seen here
                 }
             }, event: { [weak self] value in
                 self?.queue.async { [weak self] in
                     guard let self, let event = try? value.sessionEvent() else { return }
                     self.noteForActivity(event)
                     self.remoteServeSequence = max(self.remoteServeSequence, value.sequence)
-                    for observer in Array(self.remoteServeObservers.values) {
-                        observer(.init(sequence: value.sequence, event: event))
-                    }
-                    self.onEvent(event)
+                    if self.redraws?.absorb(event, sequence: value.sequence) != true { self.send(event, sequence: value.sequence) }
                 }
             }, ready: { [weak self] in self?.queue.async(execute: ready) }, disconnected: disconnected)
         } catch { throw error } // Never silently select a second local owner.
@@ -212,6 +280,7 @@ public final class BackendPTYManager: @unchecked Sendable {
             var env = try resolvedEnvironment ?? BackendSessionEnvironment.forSession(id: id, inherited: inheritedEnvironment, spawn: spawn)
             if resolvedEnvironment == nil, let shim = openShim {
                 env["PATH"] = BackendMacAppHandoffOpenShim.prepend(path: env["PATH"] ?? "", shim: shim.directory)
+                BackendMacAppLoginShellScript.apply(to: &env, shim: shim.directory)
                 env["BROWSER"] = shim.browser
             }
             launching.insert(id)
@@ -324,6 +393,11 @@ public final class BackendPTYManager: @unchecked Sendable {
     /// 27 Oct: what a phone or another Mac is sent when it attaches is the terminal as it is now (`remount`),
     /// not the raw tail. A helper older than that has none to give, and its raw tail is sent as before.
     public func remoteServeSnapshot(_ id: String) -> BackendRemoteServePTYSnapshot? {
+        // 24 Dec: the clean screen this app keeps, read in the same queue turn as the sequence.
+        if let (kept, sequence, count) = synchronized({ redraws.flatMap { all in all.keptScreen(id).map { ($0, remoteServeSequence, all.count(id)) } } }),
+           let session = list().first(where: { $0.id == id }) {
+            return .init(sequence: sequence, session: session, replay: kept.shown(), status: knownStatus(id) ?? .idle, redrawn: count)
+        }
         #if TD_HOST_INTEGRATED
         if let bridge = synchronized({ hostFrontend }), bridge.owns(id) {
             guard let actual = try? bridge.snapshot(id, remount: true) else { return nil }
@@ -353,9 +427,12 @@ public final class BackendPTYManager: @unchecked Sendable {
     private func emit(_ event: BackendSessionEvent) {
         noteForActivity(event)
         remoteServeSequence &+= 1
-        let sequenced = BackendRemoteServePTYEvent(sequence: remoteServeSequence, event: event)
+        if redraws?.absorb(event, sequence: remoteServeSequence) != true { send(event, sequence: remoteServeSequence) }
+    }
+    private func send(_ event: BackendSessionEvent, sequence: UInt64) {
+        let sequenced = BackendRemoteServePTYEvent(sequence: sequence, event: event)
         for observer in Array(remoteServeObservers.values) { observer(sequenced) }
-        onEvent(event)
+        onEvent(numbering.out(event, sequence: sequence))
     }
 
     // MARK: Chat sessions
@@ -375,6 +452,7 @@ public final class BackendPTYManager: @unchecked Sendable {
             var env = try BackendSessionEnvironment.forSession(id: id, inherited: inheritedEnvironment, spawn: spawn)
             if let shim = openShim {
                 env["PATH"] = BackendMacAppHandoffOpenShim.prepend(path: env["PATH"] ?? "", shim: shim.directory)
+                BackendMacAppLoginShellScript.apply(to: &env, shim: shim.directory)
                 env["BROWSER"] = shim.browser
             }
             env["CLAUDECODE"] = nil
@@ -541,6 +619,7 @@ public final class BackendPTYManager: @unchecked Sendable {
     /// quiet for 120 ms, never longer than 600 ms (`TerminalSettle`). How long it waited, in ms.
     @discardableResult
     public func settle(_ id: String) async -> Double {
+        if let redraws = redrawsCleanly(id), await redraws.finished(id) { return 0 }
         let settle = TerminalSettle(start: Self.now())
         while let wake = settle.next(now: Self.now(), lastOutput: lastOutput(id)) {
             try? await Task.sleep(for: .milliseconds(max(1, Int((wake - Self.now()).rounded(.up)))))
@@ -557,6 +636,12 @@ public final class BackendPTYManager: @unchecked Sendable {
     /// Something really happened inside the session at `at` (an AI's turn started, used a tool, asked for approval
     /// or ended: its hooks). Forward only.
     public func noteActivity(_ id: String, at: Double) { synchronized { markActivity(id, at: at) } }
+    /// At an app start, for a session its host kept: when it last really did something, as the ledger kept it. Forward
+    /// only; what the ledger does not know stays unknown.
+    public func takeUpActivity(_ id: String, from ledger: BackendNativeLedger) async {
+        guard let kept = try? await ledger.entries().first(where: { $0.id == id })?.saved[NativeOpenSessionLedger.activityKey].number else { return }
+        noteActivity(id, at: kept)
+    }
     private func markActivity(_ id: String, at: Double) {
         guard at > (activity[id] ?? 0) else { return }
         activity[id] = at
@@ -679,6 +764,7 @@ public final class BackendPTYManager: @unchecked Sendable {
         var changed = false
         try inResizeOrder {
             let known = isTerminal(id)
+            let had = synchronized { self.viewers[id]?.applied }
             let plan = synchronized { () -> (BackendTerminalSize?, Bool) in
                 var viewers = known ? self.viewers[id] ?? .init() : .init()
                 let before = viewers
@@ -689,16 +775,43 @@ public final class BackendPTYManager: @unchecked Sendable {
                 return (size, known && viewers != before)
             }
             changed = plan.1
-            guard let size = plan.0 else { return }
-            expectRedraw(id)
-            do { try apply(id, size) } catch {
-                synchronized { self.viewers[id]?.applied = nil }
-                throw error
+            guard let size = plan.0 else {
+                synchronized { redraws?.looked(id) } // chosen or opened: what it still owes is tried again, its real size checked
+                return
             }
+            expectRedraw(id)
+            if let redraws = redrawsCleanly(id) {
+                synchronized { redraws.begin(id, cols: size.cols, rows: size.rows, from: had) }
+                resized = true
+                return
+            }
+            try give(id, size)
             resized = true
         }
         if changed { for observer in synchronized({ Array(sizeObservers.values) }) { observer(id) } }
         return resized
+    }
+
+    /// A session host that does not answer (up to 10 s) holds up its own session only: the call goes on by itself on
+    /// that session's line, and one that fails is given again (`BackendTerminalRedraws.missed`).
+    private final class Given: @unchecked Sendable { let done = DispatchSemaphore(value: 0); var error: (any Error)? }
+    private func give(_ id: String, _ size: BackendTerminalSize) throws {
+        guard let line = synchronized({ redraws?.gives(id, size) }) else {
+            do { try apply(id, size) } catch { synchronized { self.viewers[id]?.applied = nil }; throw error }
+            return
+        }
+        let given = Given()
+        line.async { [self] in
+            do { try apply(id, size); synchronized { redraws?.gave(id, size, error: nil) } } catch {
+                given.error = error
+                synchronized {
+                    if self.viewers[id]?.applied == size { self.viewers[id]?.applied = nil }
+                    redraws?.gave(id, size, error: error)
+                }
+            }
+            given.done.signal()
+        }
+        if given.done.wait(timeout: .now() + .milliseconds(300)) == .success, let error = given.error { throw error }
     }
 
     /// The order lock is never waited for on the manager queue: a resize decided there (none is today) runs
@@ -714,13 +827,27 @@ public final class BackendPTYManager: @unchecked Sendable {
         return synchronized { sessions[id] != nil }
     }
 
+    /// The size of the terminal a program runs in, read from that terminal's device and nothing else touched.
+    static func terminalSize(ofProgram pid: Int32) -> BackendTerminalSize? {
+        var info = proc_bsdinfo(), window = winsize(), name = [CChar](repeating: 0, count: 128)
+        let length = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, length) == length, info.e_tdev != 0, info.e_tdev != .max,
+              devname_r(dev_t(bitPattern: info.e_tdev), mode_t(S_IFCHR), &name, Int32(name.count)) != nil else { return nil }
+        let device = open("/dev/" + String(decoding: name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self), O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC)
+        guard device >= 0 else { return nil }
+        defer { close(device) }
+        guard ioctl(device, TIOCGWINSZ, &window) == 0, window.ws_col > 0, window.ws_row > 0 else { return nil }
+        return .init(cols: Int(window.ws_col), rows: Int(window.ws_row))
+    }
+
     private func apply(_ id: String, _ size: BackendTerminalSize) throws {
         let cols = size.cols, rows = size.rows
         #if TD_HOST_INTEGRATED
         if let bridge = synchronized({ hostFrontend }), bridge.owns(id) { try bridge.resize(id, cols: cols, rows: rows); return }
         #endif
         try synchronized {
-            guard let session = sessions[id], session.meta.exitCode == nil else { return }
+            guard let session = sessions[id] else { throw BackendSessionFailure.missingSession } // not reachable now: asked again
+            guard session.meta.exitCode == nil else { return }
             let columns = max(cols, 1), lines = max(rows, 1)
             try Self.validateDimensions(cols: columns, rows: lines)
             try session.process.resize(cols: columns, rows: lines)
@@ -738,11 +865,21 @@ public final class BackendPTYManager: @unchecked Sendable {
         return synchronized { sessions[id]?.replay.text ?? "" }
     }
 
+    /// `scrollback` with its number and what is known about how whole it is (commands.run). Nil: it cannot be read.
+    /// Never on the manager's queue: it asks the session's keeper.
+    public func keptOutput(_ id: String) -> BackendKeptOutput? {
+        #if TD_HOST_INTEGRATED
+        if let bridge = synchronized({ hostFrontend }), bridge.owns(id) { return bridge.keptOutput(id) }
+        #endif
+        return synchronized { sessions[id].map { .init(text: $0.replay.text, through: remoteServeSequence) } }
+    }
+
     /// The bytes that draw this session's terminal as it is now, for this Mac's own terminal joining it late
     /// (`session:scrollback`, 27 Oct). `scrollback` stays the raw stream for everything that reads it as text.
     /// A session host older than the remount answers its raw tail; the join built from it (as a phone gets since
     /// 27 Oct, `BackendTerminalJoin`) starts at the last full repaint with the modes in force, not mid-drawing.
     public func remount(_ id: String) -> String {
+        if let kept = keptRemount(id) { return kept }
         expectRedraw(id)
         #if TD_HOST_INTEGRATED
         if let bridge = synchronized({ hostFrontend }), bridge.owns(id) {
@@ -752,6 +889,28 @@ public final class BackendPTYManager: @unchecked Sendable {
         }
         #endif
         return synchronized { sessions[id]?.remount() ?? "" }
+    }
+
+    /// `remount` with the number of the last output in it, for a terminal that drops what it gets of it a second time
+    /// (25 Dec, `BackendTerminalNumbering`). No number for a Claude Code session: its clean screen is not read from its
+    /// keeper, and it replaces everything its terminal had. Never on the manager's queue: it asks the session's keeper.
+    public func remountNumbered(_ id: String) -> (text: String, through: UInt64?) {
+        guard !isChat(id), redrawsCleanly(id) == nil else { return (remount(id), nil) }
+        expectRedraw(id)
+        synchronized { numbering.begin(id) }
+        let read = numberedScreen(id)
+        synchronized { numbering.end(id, through: read?.through) }
+        return (read?.text ?? "", read?.through)
+    }
+    private func numberedScreen(_ id: String) -> (text: String, through: UInt64)? {
+        #if TD_HOST_INTEGRATED
+        if let bridge = synchronized({ hostFrontend }), bridge.owns(id) {
+            guard let actual = try? bridge.snapshot(id, remount: true) else { return nil }
+            return (actual.remount ?? BackendTerminalJoin.build(replay: actual.replay, screen: actual.screen,
+                                                                scrollbackText: actual.scrollbackText).text, actual.sequence)
+        }
+        #endif
+        return synchronized { sessions[id].map { ($0.remount(), remoteServeSequence) } }
     }
 
     /// `remount`, but only a real one: nil from a session host older than the remount (its raw tail cannot be
@@ -869,14 +1028,18 @@ public final class BackendPTYManager: @unchecked Sendable {
     /// Stop accepting new launches, signal every owned group, then let drain()
     /// confirm exits before the root closes stores or the app terminates.
     public func beginShutdown() {
-        #if TD_HOST_INTEGRATED
-        synchronized { hostFrontend }?.stopAll()
-        #endif
+        // This app's own sessions first, as in `drain`: the host confirms only once those that use its accounts are gone.
         synchronized {
             shuttingDown = true
             for id in order { remove(id, reason: .stopped) }
         }
+        #if TD_HOST_INTEGRATED
+        synchronized { hostFrontend }?.stopAll()
+        #endif
     }
+
+    /// The session host's stop was not confirmed: it takes launches again (BackendHOSTServer.resumeAfterHeldStop).
+    func resumeAfterHeldShutdown() { synchronized { shuttingDown = false } }
 
     public func setWatched(_ value: Bool) {
         #if TD_HOST_INTEGRATED
@@ -903,11 +1066,6 @@ public final class BackendPTYManager: @unchecked Sendable {
         renewing ? max(asked, Int(NativeSignInRenewal.patience * 1000) + 1_000) : max(asked, 0)
     }
     public func drain(timeoutMilliseconds: Int = 2_000) async -> Bool {
-        #if TD_HOST_INTEGRATED
-        let hostDrained = await synchronized { hostFrontend }?.drain(timeoutMilliseconds: timeoutMilliseconds) ?? true
-        #else
-        let hostDrained = true
-        #endif
         let localDrained: Bool = await withCheckedContinuation { continuation in
             queue.async { [self] in
                 guard !processes.isEmpty else { continuation.resume(returning: true); return }
@@ -924,6 +1082,12 @@ public final class BackendPTYManager: @unchecked Sendable {
                 queue.asyncAfter(deadline: .now() + .milliseconds(waitMilliseconds), execute: timeout)
             }
         }
+        // This app's own sessions first: the host confirms its stop only once those that use its accounts are gone.
+        #if TD_HOST_INTEGRATED
+        let hostDrained = await synchronized { hostFrontend }?.drain(timeoutMilliseconds: timeoutMilliseconds) ?? true
+        #else
+        let hostDrained = true
+        #endif
         return localDrained && hostDrained
     }
 

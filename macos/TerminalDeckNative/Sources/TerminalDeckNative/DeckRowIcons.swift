@@ -31,6 +31,21 @@ enum DeckRowIcon {
         return image
     }
 
+    /// A picture with colours of its own (so no template) that follows light and dark: drawn for both, the menu's own
+    /// look chooses. 24 Dec: the sessions' marks were drawn once, for light, and stood almost black on the dark menu.
+    static func adaptive<V: View>(_ view: () -> V) -> NSImage {
+        func look(_ scheme: ColorScheme) -> NSImage {
+            let ink = scheme == .dark ? Color.white.opacity(0.85) : Color.black.opacity(0.85)   // as strong as the row's text
+            return render(view().foregroundStyle(ink, ink).environment(\.colorScheme, scheme))
+        }
+        let light = look(.light), dark = look(.dark)
+        return NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            let isDark = NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            (isDark ? dark : light).draw(in: rect)
+            return true
+        }
+    }
+
     private static func symbol(_ name: String) -> NSImage {
         cached("symbol:" + name) {
             let configuration = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
@@ -139,9 +154,10 @@ enum DeckRowIcon {
     static var server: NSImage { symbol("server.rack") }
     static var thisMac: NSImage { symbol("laptopcomputer") }
     static var session: NSImage { symbol("terminal") }
-    static func session(id: String) -> NSImage {
+    static func session(id: String, project: PROJProject? = nil) -> NSImage {
         // Leave room for the corner badge inside a menu's fixed image box.
-        render(NativeSessionRowIdentity(id: id).picture(size: side / 1.4, surface: .clear))
+        let row = NativeSessionRowIdentity(id: id, project: project)
+        return adaptive { row.picture(size: side / 1.4, surface: .clear) }
     }
     static func device(kind: String?) -> NSImage {
         let text = kind?.lowercased() ?? ""

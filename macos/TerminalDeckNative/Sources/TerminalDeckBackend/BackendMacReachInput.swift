@@ -181,11 +181,13 @@ public enum BackendMacReachInput {
         return out
     }
 
-    /// US-layout key codes for the named keys and for letters and digits (a shortcut such as ⌘C).
+    /// Key codes for the named keys and digits, the same on every layout. The letters here are the US ones, only for when
+    /// the layout in use has no such letter (BackendMacKeyLayout).
     static let codes: [String: CGKeyCode] = {
         var map: [String: CGKeyCode] = ["return": 36, "enter": 76, "tab": 48, "space": 49, "delete": 51, "escape": 53, "forward-delete": 117,
             "home": 115, "end": 119, "page-up": 116, "page-down": 121, "arrow-left": 123, "arrow-right": 124, "arrow-down": 125, "arrow-up": 126,
-            "select-all": 0]
+            "select-all": 0, "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109,
+            "f11": 103, "f12": 111]
         let letters: [(String, CGKeyCode)] = [("a", 0), ("s", 1), ("d", 2), ("f", 3), ("h", 4), ("g", 5), ("z", 6), ("x", 7), ("c", 8), ("v", 9),
             ("b", 11), ("q", 12), ("w", 13), ("e", 14), ("r", 15), ("y", 16), ("t", 17), ("1", 18), ("2", 19), ("3", 20), ("4", 21), ("6", 22),
             ("5", 23), ("9", 25), ("7", 26), ("8", 28), ("0", 29), ("o", 31), ("u", 32), ("i", 34), ("p", 35), ("l", 37), ("j", 38), ("k", 40),
@@ -221,7 +223,10 @@ public enum BackendMacReachInput {
             }
         }
         if name == "select-all" { flags.insert(.maskCommand) }
-        guard let code = codes[name] else { return }
+        // A real F key always carries this flag; the system's own F-key shortcuts (F11, ⌃F2) match only with it.
+        if name.count > 1, name.hasPrefix("f"), Int(name.dropFirst()) != nil { flags.insert(.maskSecondaryFn) }
+        let letter = name == "select-all" ? "a" : name
+        guard let code = BackendMacKeyLayout.code(for: letter, command: flags.contains(.maskCommand)) ?? codes[name] else { return }
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { continue }
             event.flags = flags
