@@ -24,7 +24,7 @@ public static class DeckCoreTools
   {
     door.Register("sessions.list", (c, a, ct) => Result(keeper.List().Where(s => c.Has("sessions", s.Definition.Id) && (Text(a, "cwd") is not { } folder || s.Definition.Cwd == folder)).Select(View)));
     door.Register("sessions.get", (c, a, ct) => { var id = Required(a, "sessionId"); c.Require("sessions", id); return Result(View(keeper.Get(id))); });
-    door.Register("sessions.screen", (c, a, ct) => { var id = Required(a, "sessionId"); c.Require("sessions", id); return Result(new { screen = keeper.Get(id).Replay, source = "terminal-replay", partial = true }); });
+    door.Register("sessions.screen", (c, a, ct) => { var id = Required(a, "sessionId"); c.Require("sessions", id); return Result(new { screen = TerminalReplayText.WithoutControlStrings(keeper.Get(id).Replay), source = "terminal-replay", partial = true }); });
     door.Register("sessions.rename", async (c, a, ct) =>
     {
       var id = Required(a, "sessionId"); c.Require("sessions", id); await c.EnsureCurrentAsync(ct);

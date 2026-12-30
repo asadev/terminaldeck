@@ -149,8 +149,9 @@ public static partial class TerminalRedraw
     }
     history.AddRange(Lines(upper, 0, upper.Count, size.Columns));
     // The oldest lines go first when it is too much, with room left for what is printed next.
-    var memory = WriteCut(cut);
-    var room = mostBytes - mostBytes / 8 - Encoding.UTF8.GetByteCount(memory) - paint.Sum(Bytes) - Encoding.UTF8.GetByteCount(state) - size.Rows; var from = history.Count;
+    var budget = mostBytes - mostBytes / 8 - paint.Sum(Bytes) - Encoding.UTF8.GetByteCount(state) - size.Rows;
+    var memory = WriteCut(cut, Math.Min(7999, budget));
+    var room = budget - Encoding.UTF8.GetByteCount(memory); var from = history.Count;
     while (from > 0 && room >= Bytes(history[from - 1])) room -= Bytes(history[--from]);
     var text = new StringBuilder("\u001b[m");
     for (var i = from; i < history.Count; i++) text.Append(history[i]).Append("\r\n");
@@ -269,9 +270,21 @@ public static partial class TerminalRedraw
     return true;
   }
   // Replay is the Windows kept screen. An ignored control string carries its cut rows through the existing replay path.
-  // It changes no terminal modes and is read only here; no worker, persistence or wire contract needs another field.
+  // Text readers remove control strings with TerminalReplayText. Keep this whole
+  // string below the phone terminal's limit; forgetting an old cut can only duplicate a row.
   private const string CutMark = "\u001bP=terminaldeck-redraw;", CutEnd = "\u001b\\";
-  private static string WriteCut(List<int[]> cut) => cut.Count == 0 ? "" : CutMark + string.Join('|', cut.Select(row => string.Join(',', row.Select(c => c.ToString("X", CultureInfo.InvariantCulture))))) + CutEnd;
+  private static string WriteCut(List<int[]> cut, int budget)
+  {
+    var rows = new List<string>(); var used = CutMark.Length + CutEnd.Length;
+    for (var i = cut.Count - 1; i >= 0; i--)
+    {
+      var row = string.Join(',', cut[i].Select(c => c.ToString("X", CultureInfo.InvariantCulture)));
+      var count = row.Length + (rows.Count > 0 ? 1 : 0);
+      if (used + count > budget) break;
+      rows.Add(row); used += count;
+    }
+    rows.Reverse(); return rows.Count == 0 ? "" : CutMark + string.Join('|', rows) + CutEnd;
+  }
   private static List<int[]> ReadCut(string text, List<int[]> previous)
   {
     var at = text.LastIndexOf(CutMark, StringComparison.Ordinal);

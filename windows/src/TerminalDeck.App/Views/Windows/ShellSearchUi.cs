@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using TerminalDeck.App.Shell;
 using TerminalDeck.Core.Chats;
+using TerminalDeck.Core.Sessions;
 using Windows.System;
 
 namespace TerminalDeck.App.Views;
@@ -73,8 +74,10 @@ public sealed partial class ShellWindow
     foreach (var session in Runtime.Sessions)
     {
       ct.ThrowIfCancellationRequested();
-      if (allowed?.Invoke(session.Definition.Id) == false || !session.Replay.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
-      yield return new(session.Definition.Id, session.Definition.Title, "Retained terminal output", Excerpt(session.Replay, query)); if (++count >= 100) yield break;
+      if (allowed?.Invoke(session.Definition.Id) == false) continue;
+      var text = TerminalReplayText.WithoutControlStrings(session.Replay);
+      if (!text.Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
+      yield return new(session.Definition.Id, session.Definition.Title, "Retained terminal output", Excerpt(text, query)); if (++count >= 100) yield break;
     }
   }
   private static string Excerpt(string text, string query)
@@ -129,7 +132,7 @@ public sealed partial class ShellWindow
       usage = "Token and cost measurements are not supplied by this chat source." };
     var terminal = Runtime.Sessions.FirstOrDefault(s => s.Definition.Id == id) ?? throw new InvalidOperationException("This session is no longer available.");
     return new { sessionId = id, source = "This session’s keeper record and retained terminal output", terminal.Definition.Title, terminal.State, terminal.CreatedAt, terminal.ExitCode,
-      outputCharacters = terminal.Replay.Length, usage = "Timeline, token, cost and tool measurements are not supplied by this terminal source." };
+      outputCharacters = TerminalReplayText.WithoutControlStrings(terminal.Replay).Length, usage = "Timeline, token, cost and tool measurements are not supplied by this terminal source." };
   }
   private async Task ShowSessionInspectorAsync(FrameworkElement target, WorkspaceTab? tab)
   {
@@ -147,7 +150,7 @@ public sealed partial class ShellWindow
       }
       else if (Runtime.Sessions.FirstOrDefault(t => t.Definition.Id == id) is { } terminal)
         words.Text = terminal.Definition.Title + "\nThis session’s keeper record and retained terminal output\n\n" + SessionStatus.From(terminal.State.ToString()).Label +
-          "\nRetained output: " + terminal.Replay.Length.ToString("N0") + " characters" + (terminal.ExitCode is { } exit ? "\nExit code: " + exit : "") +
+          "\nRetained output: " + TerminalReplayText.WithoutControlStrings(terminal.Replay).Length.ToString("N0") + " characters" + (terminal.ExitCode is { } exit ? "\nExit code: " + exit : "") +
           "\n\nTimeline, token, cost and tool measurements are not supplied by this terminal source.";
       else words.Text = "This session is no longer available. Its source could not be read.";
     }

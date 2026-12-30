@@ -48,7 +48,7 @@ public static partial class TerminalRedraw
     foreach (var range in stays.Rows) for (var at = range.From; at < range.To; at++)
       if (ranges.Count > 0 && ranges[^1].To == rows[at]) ranges[^1] = ranges[^1] with { To = rows[at] + 1 }; else ranges.Add(new(rows[at], rows[at] + 1));
     foreach (var row in left) if (stays.Cut.Count(r => r.SequenceEqual(row)) < left.Count(r => r.SequenceEqual(row))) stays.Cut.Add(row);
-    return stays with { Rows = ranges };
+    return stays with { Rows = ranges, Cut = stays.Cut.OrderBy(row => old.Places(row).LastOrDefault().From).ToList() };
   }
   internal static Staying Stays(Letters old, Letters fresh, Letters? known = null)
   {
@@ -64,7 +64,7 @@ public static partial class TerminalRedraw
         cut.AddRange(Enumerable.Repeat(row, Math.Min(group.Count(), Math.Max(0, 2 * here - all.Count))));
       }
     }
-    return new(Ranges(stays, old), found, keep - above.Count) { Cut = cut };
+    return new(Ranges(stays, old), found, keep - above.Count) { Cut = cut.OrderBy(row => old.Places(row).LastOrDefault().From).ToList() };
   }
   // The rows of a later screen that the older one has not, and of those the ones that the drawing has not either.
   internal static (int Rows, List<Span> Stays) Added(Letters later, Letters before, Letters fresh)

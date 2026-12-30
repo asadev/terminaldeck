@@ -25,4 +25,26 @@ public sealed partial class TerminalRedrawTests
     Assert.Equal("/fast off\r", TerminalControls.Command(row, "fast", "off"));
     Assert.Throws<InvalidOperationException>(() => TerminalControls.Command(row with { Replay = kept.Text + "draft" }, "model", "opus"));
   }
+
+  [Fact] public void Review_cut_list_fits_the_phone_and_keeps_the_newest_rows()
+  {
+    var kept = ReviewCutScreen(80);
+    var at = kept.Text.IndexOf("\u001bP", StringComparison.Ordinal);
+    Assert.True(at >= 0);
+    Assert.InRange(kept.Text.Length - at, 1, 7999);
+    var cut = TerminalRedraw.Before.Read([kept])!.Cut;
+    Assert.InRange(cut.Count, 1, 79);
+    Assert.Contains(cut, r => string.Concat(r.Select(char.ConvertFromUtf32)).Contains("shop-079"));
+    var shown = string.Concat(Texts(kept)).Replace(" ", "");
+    for (var n = 0; n < 80; n++) Assert.Contains($"reportaboutshop-{n:D3}andallitslamps", shown);
+  }
+
+  [Fact] public void Review_replay_budget_drops_a_cut_list_whole()
+  {
+    var kept = ReviewCutScreen();
+    var before = TerminalRedraw.Before.Read([kept])!;
+    var drawn = Drawn([.. Header, .. TextBox(48).Select(r => r.Length > 48 ? r[..47] + "…" : r)], 48, 40, true);
+    var replay = TerminalRedraw.Compose(before, kept.Size, 1000, drawn, true, drawn, "", out _, out _, mostBytes: 200);
+    Assert.True(!Assert.IsType<string>(replay).Contains("\u001bP"), replay!.Replace("\u001b", "<ESC>"));
+  }
 }

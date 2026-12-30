@@ -625,15 +625,8 @@ public sealed class SessionKeeper
   private static string Tail(string value)
   {
     if (Encoding.UTF8.GetByteCount(value) <= MaximumReplayBytes) return value;
-    var bytes = 0; var start = value.Length;
-    while (start > 0)
-    {
-      var width = start >= 2 && char.IsSurrogatePair(value[start - 2], value[start - 1]) ? 2 : 1;
-      var count = Encoding.UTF8.GetByteCount(value.AsSpan(start - width, width));
-      if (bytes + count > MaximumReplayBytes) break;
-      start -= width; bytes += count;
-    }
-    return value[start..];
+    var buffer = new SessionReplayBuffer(); buffer.Replace(value);
+    return buffer.Snapshot();
   }
 }
 
