@@ -241,9 +241,10 @@ public static partial class TerminalRedraw
     foreach (var part in parts.Skip(1))
     {
       var drawn = new TerminalSheet(waited.Size); drawn.Feed(part.Replace(Wipe, "", StringComparison.Ordinal));
-      var fresh = drawn.Filled; var news = News(new(fresh), new(rows));
+      var fresh = drawn.Filled; var previous = new Letters(rows, before.End);
+      var news = News(new(fresh, drawn.Past + waited.Size.Rows), previous);
       if (news.Count == 0) continue;
-      var box = new Letters(rows).Box;
+      var box = previous.Box;
       rows = [.. rows.Take(box), .. news.SelectMany(r => fresh.Skip(r.From).Take(r.Count))];
     }
     return rows;

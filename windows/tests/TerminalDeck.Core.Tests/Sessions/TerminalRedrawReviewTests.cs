@@ -67,4 +67,19 @@ public sealed partial class TerminalRedrawTests
       Assert.Equal(1, Rows("The last sentence of the long answer", shown));
     }
   }
+
+  [Fact] public void Review_wiped_text_uses_the_height_before_treating_lines_as_a_text_box()
+  {
+    var line = new string('─', 120);
+    var kept = new TerminalRedraw.Piece(string.Join("\r\n", Header), new(120, 70));
+    string[] report = ["● The report ends between two lines.", line, "  The first total (total-0)", line, "  The last word (total-1)"];
+    string[] drawn = [.. Header, .. Note, .. Talk("new", 3, 120), .. TextBox(120)];
+    foreach (var wipe in Wipes)
+    {
+      var tall = "\r\n" + string.Join("\r\n", report) + wipe + Drawn(drawn, 120, 1000, true);
+      var rows = Texts(Composed(kept, 120, 70, tall, Drawn(drawn, 120, 70, true)));
+      Assert.Equal(new[] { 1, 1 }, Times("total", 2, rows));
+      EachOnce("new", 3, rows, "report printed before a drawing wipe");
+    }
+  }
 }
