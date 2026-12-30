@@ -15,14 +15,25 @@
         "TerminalDeck.Core.Tests.Cloud.ProjectFoldersUnreadableTests",
         "TerminalDeck.Core.Tests.Cloud.ProjectFoldersTravelTests",
         "TerminalDeck.Core.Tests.Cloud.ProjectFoldersDiskTests",
-        "TerminalDeck.Core.Tests.Cloud.CloudFolderDeleteRuleTests"
+        "TerminalDeck.Core.Tests.Cloud.CloudFolderDeleteRuleTests",
+        "TerminalDeck.Core.Tests.Sessions.TerminalControlsTests",
+        "TerminalDeck.Core.Tests.Sessions.ReplayControlStringTests",
+        "TerminalDeck.Core.Tests.Sessions.SessionKeeperTests",
+        "TerminalDeck.Core.Tests.Remote.AndroidOpenAppTests",
+        "TerminalDeck.Core.Tests.Remote.PhoneHostFeaturesTests",
+        "TerminalDeck.Core.Tests.Mcp.McpTests",
+        "TerminalDeck.Core.Tests.Mcp.DeckToolsAccessTests",
+        "TerminalDeck.Core.Tests.WhatsApp.WhatsAppWindowsTests",
+        "TerminalDeck.Core.Tests.Cloud.CloudScreensTests"
       ]
     },
     {
       "project": "src\\TerminalDeck.App\\Views\\Windows\\Tests\\TerminalDeck.Shell.Tests.csproj",
       "names": [
         "TerminalDeck.App.Shell.ShellCommandsTests",
-        "TerminalDeck.App.Shell.SessionDraftTests"
+        "TerminalDeck.App.Shell.SessionDraftTests",
+        "TerminalDeck.App.Shell.SidebarStateTests",
+        "TerminalDeck.App.Shell.SidebarHistoryTests"
       ]
     }
   ]
