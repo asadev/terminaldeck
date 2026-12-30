@@ -44,33 +44,36 @@ internal sealed class AndroidScreensProofWindow : Window
         await Until(() => Tree(page).OfType<StackPanel>().Any(l => AutomationProperties.GetAutomationId(l) == "ScreensFacts" && l.Children.Count > 0), "Inspector rows did not load");
         passed.Add("Refresh invoked by stable AutomationId");
         if (own is not null) {
-          var row = Tree(page).OfType<ListViewItem>().Single(r => r.Tag as string == own.Id);
-          var peer = FrameworkElementAutomationPeer.CreatePeerForElement(row);
-          if (peer?.GetPattern(PatternInterface.SelectionItem) is not ISelectionItemProvider select) throw new InvalidOperationException("Device row has no selection pattern.");
-          select.Select();
           await Until(() => Tree(page).OfType<Image>().Any(i => AutomationProperties.GetAutomationId(i) == "ScreensPicture-" + own.Id && i.Source is BitmapImage { PixelWidth: > 0 }), "The live device picture did not arrive", 90);
           passed.Add("Our running AVD selected; real screenshot displayed on the canvas");
           var sdk = AndroidSdkBridge.Sdk() ?? throw new InvalidOperationException("SDK unavailable");
           var adb = Path.Combine(sdk, "platform-tools", "adb.exe");
           async Task<string> Focused() {
-            var bytes = await AndroidSdkBridge.RunAsync(adb, ["-s", AndroidSdkBridge.Serial(own.Id), "shell", "dumpsys", "activity", "activities"], 2_000_000, 12, CancellationToken.None);
-            return string.Join("\n", Encoding.UTF8.GetString(bytes).Split('\n').Where(l => l.Contains("ResumedActivity", StringComparison.Ordinal) || l.Contains("topResumedActivity", StringComparison.Ordinal)));
+            var bytes = await AndroidSdkBridge.RunAsync(adb, ["-s", AndroidSdkBridge.Serial(own.Id), "shell", "dumpsys", "window"], 2_000_000, 12, CancellationToken.None);
+            var current = string.Join("\n", Encoding.UTF8.GetString(bytes).Split('\n').Where(l => l.TrimStart().StartsWith("mCurrentFocus=", StringComparison.Ordinal)));
+            if (current.Length == 0) {
+              var activity = await AndroidSdkBridge.RunAsync(adb, ["-s", AndroidSdkBridge.Serial(own.Id), "shell", "dumpsys", "activity", "activities"], 2_000_000, 12, CancellationToken.None);
+              current = string.Join("\n", Encoding.UTF8.GetString(activity).Split('\n').Where(l => Regex.IsMatch(l, @"^\s*(?:topResumedActivity|mTopResumedActivity|mResumedActivity)\s*[:=]")));
+            }
+            values["lastForeground"] = current;
+            return current;
           }
           async Task WaitFocus(bool settings) {
             var until = DateTimeOffset.UtcNow.AddSeconds(20);
             while (DateTimeOffset.UtcNow < until) {
               var current = await Focused();
-              if (current.Length > 0 && (current.Contains("com.android.settings", StringComparison.Ordinal) == settings)) return;
+              if ((current.Contains("Window{", StringComparison.Ordinal) || current.Contains("ActivityRecord{", StringComparison.Ordinal)) && (current.Contains("com.android.settings", StringComparison.Ordinal) == settings)) return;
               await Task.Delay(150);
             }
             throw new TimeoutException("Android foreground did not confirm the navigation action");
           }
+          values["navigationPhase"] = "Open Settings before Home";
           await screens.Bridge.AppAsync(own.Id, "settings", null, false, false, false, null, CancellationToken.None);
-          await WaitFocus(true); await Press(Button(page, "ScreensHome")); await WaitFocus(false);
+          await WaitFocus(true); values["navigationPhase"] = "Home"; await Press(Button(page, "ScreensHome")); await WaitFocus(false);
           passed.Add("Home invoked on the page; Android foreground read back outside Settings");
           await Shot(page, "home", ElementTheme.Light);
           await screens.Bridge.AppAsync(own.Id, "settings", null, false, false, false, null, CancellationToken.None);
-          await WaitFocus(true); await Press(Button(page, "ScreensBack")); await WaitFocus(false);
+          await WaitFocus(true); values["navigationPhase"] = "Back"; await Press(Button(page, "ScreensBack")); await WaitFocus(false);
           passed.Add("Back invoked on the page; Android foreground read back outside Settings");
           var before = Directory.Exists(Path.Combine(root, "Pictures")) ? Directory.GetFiles(Path.Combine(root, "Pictures"), "*.png").Length : 0;
           await Press(Button(page, "ScreensPicture"));
@@ -86,7 +89,7 @@ internal sealed class AndroidScreensProofWindow : Window
             await Press(choice);
             if (choice.Flyout is not MenuFlyout menu) throw new InvalidOperationException("Appearance menu unavailable");
             var item = menu.Items.OfType<ToggleMenuFlyoutItem>().Single(i => i.Text == (theme == ElementTheme.Dark ? "Dark" : "Light"));
-            var itemPeer = FrameworkElementAutomationPeer.CreatePeerForElement(item);
+            var itemPeer = new ToggleMenuFlyoutItemAutomationPeer(item);
             if (itemPeer?.GetPattern(PatternInterface.Toggle) is not IToggleProvider pick) throw new InvalidOperationException("Appearance choice has no toggle pattern");
             pick.Toggle(); await Settle();
             await Until(() => Tree(page).OfType<Button>().Any(b => AutomationProperties.GetAutomationId(b) == "ScreensAppearance" && b.Content as string == item.Text && b.IsEnabled), "Appearance did not read back on the page", 30);
@@ -119,7 +122,13 @@ internal sealed class AndroidScreensProofWindow : Window
         }
         await File.WriteAllTextAsync(Path.Combine(output, "devices.json"), JsonSerializer.Serialize(new { sdkAvailable = AndroidSdkBridge.Available, devices = screens.Devices.Select(d => new { d.Name, d.Kind, d.State, d.Runtime }) }, new JsonSerializerOptions { WriteIndented = true }));
       }
-      catch (Exception error) when (error is not OutOfMemoryException) { failures.Add(error.ToString()); }
+      catch (Exception error) when (error is not OutOfMemoryException) {
+        failures.Add(error.ToString());
+        if (host.Children.OfType<AndroidScreensPage>().SingleOrDefault() is { } failedPage) {
+          try { await Shot(failedPage, "failure", host.ActualTheme); }
+          catch (Exception captureError) when (captureError is not OutOfMemoryException) { failures.Add("Failure capture: " + captureError.Message); }
+        }
+      }
       finally {
         await File.WriteAllTextAsync(Path.Combine(output, "screens-proof.json"), JsonSerializer.Serialize(new { at = DateTimeOffset.UtcNow, passed, failures, frames, values, realInstallSeen = 0, testCopyOnly = passed.Count }, new JsonSerializerOptions { WriteIndented = true, IncludeFields = true }));
         Close(); Application.Current.Exit();
