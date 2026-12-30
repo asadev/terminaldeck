@@ -41,7 +41,7 @@ internal sealed class AndroidScreensProofWindow : Window
           Environment.GetEnvironmentVariable("ANDROID_AVD_HOME") is not { } avdHome || !Path.GetFullPath(avdHome).StartsWith(@"C:\TD-test\w30-screens-20261230\", StringComparison.OrdinalIgnoreCase)))
           throw new InvalidOperationException("The running proof can use only our isolated W30 AVD.");
         await Press(Button(page, "ScreensRefresh"));
-        await Until(() => Tree(page).OfType<ListView>().Any(l => AutomationProperties.GetAutomationId(l) == "ScreensFacts" && l.Items.Count > 0), "Inspector rows did not load");
+        await Until(() => Tree(page).OfType<StackPanel>().Any(l => AutomationProperties.GetAutomationId(l) == "ScreensFacts" && l.Children.Count > 0), "Inspector rows did not load");
         passed.Add("Refresh invoked by stable AutomationId");
         if (own is not null) {
           var row = Tree(page).OfType<ListViewItem>().Single(r => r.Tag as string == own.Id);
@@ -87,8 +87,8 @@ internal sealed class AndroidScreensProofWindow : Window
             if (choice.Flyout is not MenuFlyout menu) throw new InvalidOperationException("Appearance menu unavailable");
             var item = menu.Items.OfType<ToggleMenuFlyoutItem>().Single(i => i.Text == (theme == ElementTheme.Dark ? "Dark" : "Light"));
             var itemPeer = FrameworkElementAutomationPeer.CreatePeerForElement(item);
-            if (itemPeer?.GetPattern(PatternInterface.Invoke) is not IInvokeProvider pick) throw new InvalidOperationException("Appearance choice has no invoke pattern");
-            pick.Invoke(); await Settle();
+            if (itemPeer?.GetPattern(PatternInterface.Toggle) is not IToggleProvider pick) throw new InvalidOperationException("Appearance choice has no toggle pattern");
+            pick.Toggle(); await Settle();
             await Until(() => Tree(page).OfType<Button>().Any(b => AutomationProperties.GetAutomationId(b) == "ScreensAppearance" && b.Content as string == item.Text && b.IsEnabled), "Appearance did not read back on the page", 30);
             var actual = await screens.Bridge.SettingsAsync(own.Id, CancellationToken.None);
             if (actual.Appearance != appearance) throw new InvalidOperationException("Device appearance read-back mismatch");
@@ -157,7 +157,7 @@ internal sealed class AndroidScreensProofWindow : Window
     while (!condition()) { if (DateTimeOffset.UtcNow >= until) throw new TimeoutException(failure); await Task.Delay(100); }
   }
   private static Task FactsReady(AndroidScreensPage page, string tab) => Until(() =>
-    Tree(page).OfType<ListView>().Any(l => AutomationProperties.GetAutomationId(l) == "ScreensFacts" && l.Items.Count > 0 && !l.Items.OfType<ProgressRing>().Any()), tab + " values did not load");
+    Tree(page).OfType<StackPanel>().Any(l => AutomationProperties.GetAutomationId(l) == "ScreensFacts" && l.Children.Count > 0 && !l.Children.OfType<ProgressRing>().Any()), tab + " values did not load");
   private static Button Button(DependencyObject page, string id) => Tree(page).OfType<Button>().Single(b => AutomationProperties.GetAutomationId(b) == id);
   private static void Invoke(Button button) {
     var peer = FrameworkElementAutomationPeer.CreatePeerForElement(button);
