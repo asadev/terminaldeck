@@ -62,7 +62,8 @@ public static partial class TerminalRedraw
   {
     internal readonly List<TerminalSheet.Row> Rows = [];
     // How many of them had left the screen.
-    internal int Past;
+    internal int Past, End;
+    internal List<int[]> Cut = [];
     private Piece[] pieces = [];
     // With what was printed after it, for the same size.
     internal Before With(string printed) => printed.Length == 0 ? this : Read([.. pieces[..^1], pieces[^1] with { Text = pieces[^1].Text + printed }]) ?? new();
@@ -73,7 +74,8 @@ public static partial class TerminalRedraw
       {
         var sheet = new TerminalSheet(piece.Size); sheet.Feed(piece.Text);
         var rows = sheet.Filled; before.Past = before.Rows.Count + Math.Min(rows.Count, sheet.Past);
-        before.Rows.AddRange(rows); blank = sheet.Blank;
+        before.Rows.AddRange(rows); before.End = before.Past + piece.Size.Rows; blank = sheet.Blank;
+        before.Cut = ReadCut(piece.Text, before.Cut);
       }
       return blank ? null : before;
     }
@@ -90,40 +92,65 @@ public static partial class TerminalRedraw
     var clear = onReal.IndexOf("\u001b[2J", StringComparison.Ordinal);
     if (home < 0 || clear >= 0 && clear < home) home = clear;
     if (home < 0) return null;
-    // What came before the drawing for the real size was still for the tall screen.
-    var above = new TerminalSheet(new(size.Columns, tall)); above.Feed(onTall + onReal[..home]);
+    // Output before the program's real drawing still belongs to the tall screen (the Mac's Drawing.realFrame).
+    var mark = onReal.IndexOf("\u001b[?2026h", StringComparison.Ordinal);
+    var frame = onReal.IndexOf("\u001b[H\u001b[2K", StringComparison.Ordinal);
+    if (mark >= 0) home = mark;
+    else if (frame >= 0) home = frame;
+    // Judge the last wipe on the tall drawing first. A wipe with nothing behind it waits for the real drawing.
+    var first = onTall + onReal[..home]; var second = onReal[home..];
+    var old = new Letters(before.Rows, before.End);
+    var cleared = false; var inReal = false;
+    var wipedBefore = (overtaken ?? []).Any(p => Wipes(p.Text));
+    if (wipedBefore || Wipes(first) || Wipes(second))
+    {
+      var last = first.LastIndexOf(Wipe, StringComparison.Ordinal); var aboveText = WithoutClear(last < 0 ? first : first[..last]);
+      var knownScreen = new TerminalSheet(new(size.Columns, tall)); knownScreen.Feed(aboveText);
+      var known = new Letters(knownScreen.Rows); if (Full(known)) known = null;
+      var judged = new TerminalSheet(new(size.Columns, tall)); judged.Feed(first);
+      var alone = last >= 0 && OnlyCodes(first[(last + Wipe.Length)..]);
+      cleared = !alone && (last >= 0 || wipedBefore && drewTall) && Cleared(old, new(judged.Rows), known);
+      if (!cleared && (alone || wipedBefore && !drewTall || Wipes(second)))
+      {
+        var judgeReal = new TerminalSheet(size); judgeReal.Feed(second);
+        inReal = cleared = Cleared(old, new(judgeReal.Rows), known);
+      }
+    }
+    if (!inReal)
+    {
+      first = LeaveOutWipes(first); second = second.Replace(Wipe, "", StringComparison.Ordinal);
+    }
+    var above = new TerminalSheet(new(size.Columns, tall)); above.Feed(first);
     var screen = new TerminalSheet(size) { Pen = above.Pen };
-    rest = onReal[(home + screen.Feed(onReal[home..]))..];
-    var real = screen.Screen; var cleared = Cleared(before, real, [.. (overtaken ?? []).Select(o => o.Text), onTall, onReal]);
-    IReadOnlyList<TerminalSheet.Row> drawn = drewTall && !(cleared && Wipes(onReal)) ? above.Filled : [];
+    rest = second[screen.Feed(second)..];
+    var real = screen.Screen;
+    IReadOnlyList<TerminalSheet.Row> drawn = drewTall && !inReal ? above.Filled : [];
     var upper = drawn.Take(Top(drawn, real)).ToList();
     var own = OwnScreen(before.Rows, drawn, upper, tall); if (own) upper.Clear();
 
-    // What stays above the drawing. After his /clear while it waited: nothing.
-    var paint = Lines(real, 0, real.Count, size.Columns); var history = new List<string>();
+    var paint = Lines(real, 0, real.Count, size.Columns); var history = new List<string>(); var cut = new List<int[]>();
     var fresh = new Letters([.. upper, .. real]); measure = measure with { Drawing = fresh.Count };
     if (own) { history = Lines(before.Rows, 0, before.Past, size.Columns); measure = measure with { Old = before.Rows.Count, Kept = before.Past }; }
     else if (!cleared)
     {
       void Keep(IReadOnlyList<TerminalSheet.Row> rows, List<Span> ranges) { foreach (var range in ranges) history.AddRange(Lines(rows, range.From, range.To, size.Columns)); }
-      var old = new Letters(before.Rows); var laterRows = Later(before, overtaken is { Count: > 0 } ? overtaken[0] : new(drewTall ? onTall : onTall + onReal[..home], new(size.Columns, tall)));
-      var later = laterRows == before.Rows ? old : new Letters(laterRows);
+      var laterRows = Later(before, overtaken is { Count: > 0 } ? overtaken[0] : new(drewTall ? onTall : onTall + onReal[..home], new(size.Columns, tall)));
+      var later = laterRows == before.Rows ? old : new Letters(laterRows, Math.Max(laterRows.Count, tall));
       if (later == old || Added(old, later, fresh).Rows == 0)
       {
-        // It still has all of the older screen: only it is asked. The older one does not know the newest part, and a tool
-        // there with the same title as one in the drawing would be taken for that newer one.
-        var stays = Stays(later, fresh); Keep(laterRows, stays.Rows);
+        var stays = Stays(later, fresh, before.Cut); Keep(laterRows, stays.Rows); cut = stays.Cut;
         measure = measure with { Old = later.Count, Kept = stays.Count, Copies = stays.Copies, Found = stays.Found };
       }
       else
       {
-        var stays = Stays(old, fresh); Keep(before.Rows, stays.Rows); var added = Added(later, old, fresh); Keep(laterRows, added.Stays);
+        var stays = Stays(old, fresh, before.Cut); Keep(before.Rows, stays.Rows); cut = stays.Cut; var added = Added(later, old, fresh); Keep(laterRows, added.Stays);
         measure = measure with { Old = old.Count + added.Rows, Kept = stays.Count + added.Stays.Sum(r => r.Count), Copies = stays.Copies, Found = stays.Found };
       }
     }
     history.AddRange(Lines(upper, 0, upper.Count, size.Columns));
     // The oldest lines go first when it is too much, with room left for what is printed next.
-    var room = mostBytes - mostBytes / 8 - paint.Sum(Bytes) - Encoding.UTF8.GetByteCount(state) - size.Rows; var from = history.Count;
+    var memory = WriteCut(cut);
+    var room = mostBytes - mostBytes / 8 - Encoding.UTF8.GetByteCount(memory) - paint.Sum(Bytes) - Encoding.UTF8.GetByteCount(state) - size.Rows; var from = history.Count;
     while (from > 0 && room >= Bytes(history[from - 1])) room -= Bytes(history[--from]);
     var text = new StringBuilder("\u001b[m");
     for (var i = from; i < history.Count; i++) text.Append(history[i]).Append("\r\n");
@@ -137,13 +164,19 @@ public static partial class TerminalRedraw
       text.Append(CultureInfo.InvariantCulture, $"\u001b[{row + 1};{column + 1}H").Append(cells[column].Style.Sgr).Append(cells[column].Text ?? " ");
     }
     else text.Append(CultureInfo.InvariantCulture, $"\u001b[{row + 1};{column + 1}H");
-    return text.Append(screen.Pen.Sgr).ToString();
+    return text.Append(screen.Pen.Sgr).Append(memory).ToString();
   }
   // The old screen with what was printed while the program had not drawn yet: it can have made its conversation shorter in
   // that time, so not all of it is in the drawing. (Text that came after a first tall drawing is not looked for: nothing
   // tells it from a list that shows more rows on a tall screen.)
   private static List<TerminalSheet.Row> Later(Before before, Piece waited)
   {
+    if (Wipes(waited.Text)) return KeepingWipedText(before, waited);
+    // The program's marked frame is a drawing, not new printing from the console host.
+    var marked = waited.Text.IndexOf("\u001b[?2026h", StringComparison.Ordinal);
+    var frame = waited.Text.IndexOf("\u001b[H\u001b[2K", StringComparison.Ordinal);
+    var drawing = marked < 0 ? frame : frame < 0 ? marked : Math.Min(marked, frame);
+    if (drawing >= 0) return drawing == 0 ? before.Rows : Later(before, waited with { Text = waited.Text[..drawing] });
     // Until the console host paints for the new size, it is printed on the old screen.
     var home = Home(waited.Text, 0); var later = before.With(home < 0 ? waited.Text : waited.Text[..home]); if (home < 0) return later.Rows;
     // Then the host paints that whole screen again, cut for the new size, and the program goes on there until it draws.
@@ -163,39 +196,97 @@ public static partial class TerminalRedraw
     return a < 0 ? b : b < 0 ? a : Math.Min(a, b);
   }
   private static bool Wipes(string text) => text.Contains("\u001b[3J", StringComparison.Ordinal);
-  // He cleared the conversation (/clear) while it waited: the history was wiped, and nothing of the last text is drawn
-  // again. When some of it is, the program only wiped the screen for its own drawing; the console host does not always
-  // pass on the marks that would tell. Nor is it a clear when the screen is full: what is left after one is short, and a
-  // program that prints a lot meanwhile, or in a low pane, has nothing of the last text on its screen either. A low pane is
-  // full after a clear too: there it is one when only the session's own first rows and the text box are left.
-  private static bool Cleared(Before before, IReadOnlyList<TerminalSheet.Row> real, string[] printed)
+  private const string Wipe = "\u001b[3J";
+  private static string WithoutClear(string text)
   {
-    if (!printed.Any(Wipes)) return false;
-    var old = new Letters(before.Rows); var fresh = new Letters(real); var asked = 0;
-    if (real.Skip(Math.Max(0, real.Count - 3)).Any(r => r.Written > 0) && !OnlyBegins(old, fresh)) return false;
-    // The session's own first rows are drawn again after a clear too, and are no text of the conversation.
-    var shown = fresh.All.AsSpan(fresh.Start(BeginsAs(old, fresh)));
-    for (var row = old.Box - 1; row >= 0 && asked < 10; row--)
+    foreach (var code in new[] { "\u001b[2J", "\u001b[H", "\u001b[2J" }) if (text.EndsWith(code, StringComparison.Ordinal)) text = text[..^code.Length];
+    return text;
+  }
+  private static bool ClearsScreen(string text, int at) => text[WithoutClear(text[..at]).Length..at].Contains("\u001b[2J", StringComparison.Ordinal) ||
+    text.AsSpan(at + Wipe.Length).StartsWith("\u001b[2J", StringComparison.Ordinal) || text.AsSpan(at + Wipe.Length).StartsWith("\u001b[H\u001b[2J", StringComparison.Ordinal);
+  private static bool OnlyCodes(string text)
+  {
+    for (var at = 0; at < text.Length;)
     {
-      if (old.Of(row).Count < Known.Least || old.IsStatus(row)) continue;
-      asked++; if (shown.IndexOf(old.Part(old.Of(row))) >= 0) return false;
+      if (text[at] == '\u001b') { var end = TerminalSheet.Sequence(text, at); if (end < 0) return true; at = Math.Max(at + 1, end); }
+      else if (text[at++] > ' ') return false;
     }
     return true;
   }
-  // The screen begins as the session does: the row after those first ones (at most four, no row of a conversation). Else 0.
-  private static int BeginsAs(Letters old, Letters fresh)
+  private static string LeaveOutWipes(string text)
   {
-    int top = fresh.FirstWritten, first = old.FirstWritten, end = top;
-    if (top < 0 || first < 0 || first >= old.Box || !fresh.Part(fresh.Of(top)).SequenceEqual(old.Part(old.Of(first)))) return 0;
-    while (end < Math.Min(fresh.Box, top + 4) && !fresh.Empty(end) && fresh.All[fresh.Starts[end]] is not (0x23fa or 0x25cf or 0x276f or 0x273b)) end++;
-    return end;
+    int at;
+    while ((at = text.LastIndexOf(Wipe, StringComparison.Ordinal)) >= 0 && OnlyCodes(text[(at + Wipe.Length)..])) text = WithoutClear(text[..at]);
+    at = text.LastIndexOf(Wipe, StringComparison.Ordinal);
+    if (at >= 0 && ClearsScreen(text, at)) text = "\u001b[H\u001b[2J" + text[(at + Wipe.Length)..];
+    return text.Replace(Wipe, "", StringComparison.Ordinal);
   }
-  // And nothing else stands on it but the text box.
-  private static bool OnlyBegins(Letters old, Letters fresh)
+  // A wipe used for the program's own drawing cannot erase what was just printed. Add only its new rows.
+  private static List<TerminalSheet.Row> KeepingWipedText(Before before, Piece waited)
   {
-    var end = BeginsAs(old, fresh); if (end == 0 || fresh.Box == fresh.Count) return false;
-    for (var row = end; row < fresh.Box; row++) if (!fresh.Empty(row)) return false;
+    var parts = new List<string>(); int from = 0, at = 0;
+    while ((at = waited.Text.IndexOf(Wipe, at, StringComparison.Ordinal)) >= 0)
+    {
+      if (ClearsScreen(waited.Text, at)) { parts.Add(WithoutClear(waited.Text[from..at])); from = at + Wipe.Length; }
+      at += Wipe.Length;
+    }
+    parts.Add(waited.Text[from..]);
+    var first = parts[0].Replace(Wipe, "", StringComparison.Ordinal);
+    var later = Later(before, waited with { Text = first }); var rows = later;
+    foreach (var part in parts.Skip(1))
+    {
+      var drawn = new TerminalSheet(waited.Size); drawn.Feed(part.Replace(Wipe, "", StringComparison.Ordinal));
+      var fresh = drawn.Filled; var news = News(new(fresh), new(rows));
+      if (news.Count == 0) continue;
+      var box = new Letters(rows).Box;
+      rows = [.. rows.Take(box), .. news.SelectMany(r => fresh.Skip(r.From).Take(r.Count))];
+    }
+    return rows;
+  }
+  private static bool Full(Letters rows) => Enumerable.Range(Math.Max(0, rows.Count - 3), Math.Min(3, rows.Count)).Any(r => !rows.Blank(r));
+  // The session's first rows, no last text, no note or answer first, and nothing more on a full screen.
+  private static bool Cleared(Letters old, Letters fresh, Letters? tall)
+  {
+    var shown = Enumerable.Range(0, fresh.Box).Where(r => !fresh.Empty(r)).ToArray(); var head = fresh.Head;
+    if (shown.Length == 0) return fresh.Box == fresh.Count;
+    var first = Enumerable.Range(head.From, head.Count).Where(r => !fresh.Empty(r)).Select(r => fresh.Part(fresh.Of(r)).ToArray()).ToArray();
+    if (first.Length == 0) return false;
+    var begins = first[0].AsSpan().StartsWith("ClaudeCodev".Select(c => (int)c).ToArray()) || new[] { old, tall }.Any(other =>
+    {
+      if (other is null || other.Head.Count < first.Length) return false;
+      var theirs = Enumerable.Range(other.Head.From, other.Head.Count).Where(r => !other.Empty(r)).TakeLast(first.Length).ToArray();
+      return theirs.Length == first.Length && theirs.Select((row, i) => other.Part(other.Of(row)).SequenceEqual(first[i])).All(same => same);
+    });
+    if (!begins || Full(fresh) && (fresh.Box == fresh.Count || shown.Any(r => !head.Has(r)))) return false;
+    var next = shown.FirstOrDefault(r => fresh.IsMessage(r) && !fresh.IsStatus(r), -1);
+    if (next >= 0 && (fresh.All[fresh.Starts[next]] != 0x276f || fresh.Part(fresh.Of(next)).StartsWith("❯/compact".Select(c => (int)c).ToArray()))) return false;
+    var told = fresh.All.AsSpan(fresh.End(head.To - 1)); var asked = 0;
+    for (var row = old.Box - 1; row >= 0 && asked < 10; row--)
+    {
+      if (old.Of(row).Count < Known.Least || old.IsStatus(row)) continue;
+      asked++; if (told.IndexOf(old.Part(old.Of(row))) >= 0) return false;
+    }
     return true;
+  }
+  // Replay is the Windows kept screen. An ignored control string carries its cut rows through the existing replay path.
+  // It changes no terminal modes and is read only here; no worker, persistence or wire contract needs another field.
+  private const string CutMark = "\u001bP=terminaldeck-redraw;", CutEnd = "\u001b\\";
+  private static string WriteCut(List<int[]> cut) => cut.Count == 0 ? "" : CutMark + string.Join('|', cut.Select(row => string.Join(',', row.Select(c => c.ToString("X", CultureInfo.InvariantCulture))))) + CutEnd;
+  private static List<int[]> ReadCut(string text, List<int[]> previous)
+  {
+    var at = text.LastIndexOf(CutMark, StringComparison.Ordinal);
+    if (text.LastIndexOf(Wipe, StringComparison.Ordinal) > at) return [];
+    if (at < 0) return previous;
+    var end = text.IndexOf(CutEnd, at + CutMark.Length, StringComparison.Ordinal); if (end < 0) return [];
+    var cut = new List<int[]>();
+    foreach (var row in text[(at + CutMark.Length)..end].Split('|'))
+    {
+      var letters = new List<int>();
+      foreach (var word in row.Split(','))
+        if (int.TryParse(word, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var code) && code is >= 0 and <= 0x10ffff) letters.Add(code); else return [];
+      cut.Add([.. letters]);
+    }
+    return cut;
   }
   private static int Bytes(string line) => Encoding.UTF8.GetByteCount(line) + 2;
   private static List<string> Lines(IReadOnlyList<TerminalSheet.Row> rows, int from, int to, int width)
