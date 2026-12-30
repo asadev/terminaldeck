@@ -32,7 +32,7 @@ internal static class TerminalControlScreen
       {
         if (++i >= text.Length) return false;
         c = text[i];
-        if (c == ']')
+        if (c is ']' or 'P')
         {
           while (++i < text.Length && text[i] != '\u0007')
             if (text[i] == '\u001b' && i + 1 < text.Length && text[i + 1] == '\\') { i++; break; }

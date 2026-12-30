@@ -63,7 +63,7 @@ public sealed partial class AppRuntime
     try { phoneScreen = phoneScreenStore.Load() ?? new(); } catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException) { phoneScreen = new(); }
     var activity = new WindowsSystemActivity(() => WindowsSessionRoots.Read(Root, Sessions.Where(s => s.State == SessionState.Running)
       .Select(s => (CreationKey: s.CreationKey, SessionId: s.Definition.Id, Label: s.Definition.Title.Length > 0 ? s.Definition.Title : s.Definition.Provider))).Concat(WindowsSessionRoots.ReadChats(Root, Chats?.List() ?? [])).ToArray(), Root.DirectoryPath);
-    var screenHost = new WindowsScreenHost();
+    var screenHost = new WindowsScreenHost(AndroidScreens.Bridge);
     var screens = new PhoneScreens(screenHost, () => PhoneScreenAllowed, PhoneScreenRefusal, AndroidDeviceList.Rows, DeliverAnnotationAsync);
     screens.DeliverRecording = DeliverPhoneRecordingAsync;
     // stream step 2 / contract §11.7: This PC (and Android devices on it) as H.264 on the connection's direct link only:

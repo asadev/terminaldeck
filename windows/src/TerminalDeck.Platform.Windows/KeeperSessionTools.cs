@@ -22,7 +22,7 @@ public static class KeeperSessionTools
     door.Register("sessions.list", async (c, a, ct) => JsonSerializer.SerializeToElement((await current().ListAsync(ct)).Sessions!
       .Where(s => c.Has("sessions", s.Definition.Id) && SessionRows.InFolder(a, s.Definition.Cwd)).Select(View)));
     door.Register("sessions.get", async (c, a, ct) => JsonSerializer.SerializeToElement(View(await Get(c, a, ct))));
-    door.Register("sessions.screen", async (c, a, ct) => JsonSerializer.SerializeToElement(new { screen = (await Get(c, a, ct)).Replay, source = "terminal-replay", partial = true }));
+    door.Register("sessions.screen", async (c, a, ct) => JsonSerializer.SerializeToElement(new { screen = TerminalReplayText.WithoutControlStrings((await Get(c, a, ct)).Replay), source = "terminal-replay", partial = true }));
     door.Register("sessions.rename", async (c, a, ct) =>
     {
       var row = await Get(c, a, ct); await c.EnsureCurrentAsync(ct); await current().RenameAsync(row.Definition.Id, a.GetProperty("title").GetString()!, ct);

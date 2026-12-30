@@ -10,7 +10,7 @@ public static class McpCatalogue
   {
     var assembly = typeof(McpCatalogue).Assembly;
     var result = new Dictionary<string, McpToolSpec>();
-    foreach (var name in new[] { "deck-tools-static-source.json", "deck-tools-runtime-source.json", "deck-tools-windows-integration.json" })
+    foreach (var name in new[] { "deck-tools-static-source.json", "deck-tools-runtime-source.json", "deck-tools-windows-integration.json", "android-screens-tools.json" })
     {
       using var stream = assembly.GetManifestResourceStream("Contracts." + name) ?? throw new IOException("The MCP contracts are missing.");
       using var doc = JsonDocument.Parse(stream);

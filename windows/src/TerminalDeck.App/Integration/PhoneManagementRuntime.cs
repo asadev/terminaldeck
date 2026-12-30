@@ -45,7 +45,7 @@ public sealed partial class AppRuntime
           if (value is null || value.Length > 64 || !value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' or '(' or ')' or ' ')) throw new PhoneRefusal("bad-message", "Choose a valid control value.");
           var command = control switch { "model" => "/model " + value, "effort" when terminal.Definition.Provider == "claude" => "/effort " + value,
             "fast" when terminal.Definition.Provider == "claude" => "/fast " + value, _ => throw new PhoneRefusal("unavailable", "Change this control in the session's own menu.") };
-          if (!System.Text.RegularExpressions.Regex.IsMatch(terminal.Replay, @"(?:❯|›)\s*$")) throw new PhoneRefusal("unavailable", "Wait for this coding AI to finish before changing its controls.");
+          if (!System.Text.RegularExpressions.Regex.IsMatch(TerminalReplayText.WithoutControlStrings(terminal.Replay), @"(?:❯|›)\s*$")) throw new PhoneRefusal("unavailable", "Wait for this coding AI to finish before changing its controls.");
           await Keeper.WriteAsync(id, Encoding.UTF8.GetBytes(command + "\r"), ct);
         }
       }

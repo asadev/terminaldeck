@@ -1,0 +1,449 @@
+{
+  "entries": [
+    {
+      "id": "devices.list",
+      "wire": "devices_list",
+      "tier": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.open",
+      "wire": "devices_open",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.shutdown",
+      "wire": "devices_shutdown",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.screenshot",
+      "wire": "devices_screenshot",
+      "tier": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.tap",
+      "wire": "devices_tap",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "name": {
+            "type": "string"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "holdMs": {
+            "type": "number"
+          },
+          "count": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.swipe",
+      "wire": "devices_swipe",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "from": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              }
+            }
+          },
+          "to": {
+            "type": "object",
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              }
+            }
+          },
+          "durationMs": {
+            "type": "number"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "up",
+              "down",
+              "left",
+              "right"
+            ]
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.type",
+      "wire": "devices_type",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string",
+            "enum": [
+              "delete",
+              "return",
+              "enter",
+              "tab",
+              "escape",
+              "arrow-up",
+              "arrow-down",
+              "arrow-left",
+              "arrow-right",
+              "select-all"
+            ]
+          },
+          "modifiers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "command",
+                "shift",
+                "option",
+                "control"
+              ]
+            }
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.button",
+      "wire": "devices_button",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "button": {
+            "type": "string",
+            "enum": [
+              "home",
+              "back",
+              "overview",
+              "lock",
+              "volume-up",
+              "volume-down"
+            ]
+          },
+          "rotate": {
+            "type": "string",
+            "enum": [
+              "portrait",
+              "landscape-left",
+              "landscape-right",
+              "portrait-upside-down"
+            ]
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.tree",
+      "wire": "devices_tree",
+      "tier": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "interactive",
+              "visible",
+              "full"
+            ]
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.find",
+      "wire": "devices_find",
+      "tier": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "identifier": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "interactive",
+              "visible",
+              "full"
+            ]
+          },
+          "waitFor": {
+            "type": "string",
+            "enum": [
+              "appears",
+              "goes"
+            ]
+          },
+          "seconds": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.set",
+      "wire": "devices_set",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string"
+          },
+          "appearance": {
+            "type": "string",
+            "enum": [
+              "light",
+              "dark"
+            ]
+          },
+          "textSize": {
+            "type": "string",
+            "enum": [
+              "small",
+              "default",
+              "large",
+              "extra-large",
+              "largest"
+            ]
+          }
+        },
+        "required": [
+          "deviceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.open_app",
+      "wire": "devices_open_app",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "platform": {
+            "type": "string",
+            "enum": [
+              "android"
+            ]
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "app": {
+            "type": "string"
+          },
+          "installPath": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 30
+          },
+          "restart": {
+            "type": "boolean"
+          },
+          "reset": {
+            "type": "boolean"
+          },
+          "uninstall": {
+            "type": "boolean"
+          },
+          "apps": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "platform"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.record",
+      "wire": "devices_record",
+      "tier": "act",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "start",
+              "stop"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "devices.recording",
+      "wire": "devices_recording",
+      "tier": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sessionId": {
+            "type": "string"
+          },
+          "deviceId": {
+            "type": "string"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

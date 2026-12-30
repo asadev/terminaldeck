@@ -11,7 +11,8 @@ namespace TerminalDeck.Platform.Windows.Phone;
 
 public sealed partial class WindowsScreenHost : IExtendedScreenHost
 {
-  private readonly AndroidSdkBridge android = new();
+  private readonly AndroidSdkBridge android;
+  public WindowsScreenHost(AndroidSdkBridge? android = null) { this.android = android ?? new(); }
   private readonly ConcurrentDictionary<string, (int Width, int Height)> androidSizes = new();
   public bool CanRecord => AndroidSdkBridge.Available;
   public ScreenDisplay? Device(string id)

@@ -8,7 +8,7 @@ using System.Xml.Linq;
 namespace TerminalDeck.Core.Remote;
 
 // Commands are argument lists, never a PC shell. Device shell values are validated or quoted separately.
-public sealed class AndroidSdkBridge
+public sealed partial class AndroidSdkBridge
 {
   private sealed record Recording(string Id, string Path, int Pid, Process Process, Task<byte[]> Errors);
   private readonly ConcurrentDictionary<string, Recording> recording = new();
@@ -83,6 +83,7 @@ public sealed class AndroidSdkBridge
     // The emulator is the requested long-lived app; stdout/stderr are not pipes that can fill after return.
     var info = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true };
     info.ArgumentList.Add("-avd"); info.ArgumentList.Add(id[4..]);
+    info.ArgumentList.Add("-no-window");
     using var process = Process.Start(info) ?? throw new PhoneRefusal("unavailable", "The emulator did not start.");
   }
 
@@ -101,6 +102,7 @@ public sealed class AndroidSdkBridge
       ScreenInput.Swipe s => ["input", "swipe", X(s.X), Y(s.Y), X(s.X2), Y(s.Y2), Math.Clamp((int)s.Milliseconds, 50, 5_000).ToString(CultureInfo.InvariantCulture)],
       ScreenInput.Scroll s => ["input", "swipe", X(s.X), Y(s.Y), X(Math.Clamp(s.X + s.Dx, 0, 1)), Y(Math.Clamp(s.Y + s.Dy, 0, 1)), "250"],
       ScreenInput.TypeText t when t.Text.All(c => c is >= ' ' and <= '~' && c != '%') => ["input", "text", Quote(t.Text.Replace(" ", "%s", StringComparison.Ordinal))],
+      ScreenInput.Key { Name: "select-all" } => ["input", "keycombination", "113", "29"],
       ScreenInput.Key k when k.Modifiers.Count == 0 => ["input", "keyevent", KeyCode(k.Name)],
       ScreenInput.Key k => ["input", "keycombination", .. k.Modifiers.Distinct().Select(m => m switch { "control" => "113", "shift" => "59", "option" => "57", "command" => "117", _ => throw new PhoneRefusal("bad-message", "Unknown modifier.") }), KeyCode(k.Name)],
       _ => throw new PhoneRefusal("unavailable", "That input is not supported by Android. Use taps, swipes, basic keys or plain English text."),

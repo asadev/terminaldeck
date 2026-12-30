@@ -259,6 +259,7 @@ public sealed partial class AppRuntime : IAsyncDisposable
   public void RevokeCaller(string id)
   {
     CallerAuthority.Revoke(Door, id);
+    androidScreens?.Uses.Release(id);
     var directory = Path.Combine(Root.DirectoryPath, "mcp", "callers");
     if (Directory.Exists(directory)) foreach (var path in Directory.EnumerateFiles(directory, "*.json"))
     {
@@ -273,6 +274,7 @@ public sealed partial class AppRuntime : IAsyncDisposable
   public void RegisterTools()
   {
     KeeperSessionTools.Register(Door, () => Keeper);
+    TerminalDeck.Core.Remote.AndroidScreensTools.Register(Door, AndroidScreens, grant => Agents.Runs().FirstOrDefault(r => r.SessionId == grant.SessionId)?.AgentName ?? (grant.SessionId is { } id ? Sessions.FirstOrDefault(s => s.Definition.Id == id)?.Definition.Title : null) ?? "Connected agent");
     new TerminalDeck.Core.Code.CodeMcp(new(), new(), CopyGitHub).Register(Door);
     new TerminalDeck.Core.Agents.AgentLibraryTools(Projects, Agents, ProjectSessions).Register(Door);
     var projectTools = new ProjectsAgentsMcp(Projects, Agents, ProjectFolders, ProjectSessions, Accounts, ProjectAgentPages);

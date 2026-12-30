@@ -8,7 +8,7 @@ public sealed class SidebarState
   public static readonly SidebarPage[] Catalogue = [
     new("Agents", "Agents", "\uE902"), new("Tasks", "Tasks", "\uE8FD"),
     new("Artifacts", "Artifacts", "rich-document"), new("Projects", "Projects", "\uE8B7"),
-    new("Servers", "Servers", "\uE968"), new("Devices", "Devices", "\uE975"),
+    new("Screens", "Screens", "\uE8EA"), new("Servers", "Servers", "\uE968"), new("Devices", "Devices", "\uE975"),
     new("Store", "Store", "store"), new("Hooks", "Hooks", "link"), new("Receiver", "Receiver", "\uE704"), new("Mcp", "MCP servers", "\uEA86"),
     new("Code", "Code", "repository"), new("Cloud", "Cloud", "\uE753")
   ];

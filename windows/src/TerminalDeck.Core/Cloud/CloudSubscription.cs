@@ -63,7 +63,7 @@ public static class CloudPaidInventory
 {
   public static bool PaidTool(string id) => id != "cloud.profile" && (id.StartsWith("cloud.", StringComparison.Ordinal)
     || id.StartsWith("remote.", StringComparison.Ordinal) || id.StartsWith("computers.", StringComparison.Ordinal)
-    || id.StartsWith("phone.", StringComparison.Ordinal) || id is "devices.page" or "devices.remove" or "devices.rename" or "ai_apps.internet" or "mcp.remote");
+    || id.StartsWith("phone.", StringComparison.Ordinal) || id.StartsWith("devices.", StringComparison.Ordinal) || id is "devices.page" or "devices.remove" or "devices.rename" or "ai_apps.internet" or "mcp.remote");
   /// 19 Nov free plan: the tools for other computers' sessions (look; sessions, chats, Hoot and a file into a session
   /// there) stay with a free account, as its sessions do (the Mac's machines.look, .session, .copilot, .upload). Managing
   /// computers, their screens and their local web ports stay paid.

@@ -8,7 +8,7 @@ using TerminalDeck.Core.Storage;
 namespace TerminalDeck.Core.Tests.Sessions;
 
 // A panel opens, a panel closes: Claude Code's session holds every answer once, at the width it has now (24 Dec).
-public sealed class TerminalRedrawTests
+public sealed partial class TerminalRedrawTests
 {
   private static readonly TerminalSize Wide = new(140, 40), Narrow = new(90, 40);
   private static readonly Dictionary<string, string> Recorded = Read("claude-panel.json");
@@ -18,7 +18,7 @@ public sealed class TerminalRedrawTests
   private static string Draw(string saved, TerminalSize from, TerminalSize to, string tall, string real, bool drew = true)
   {
     var modes = new TerminalModes(); modes.Scan(saved + tall + real);
-    var screen = TerminalRedraw.Compose(TerminalRedraw.Before.Read([new(saved, from)])!, to, TerminalRedraw.TallRows(to)!.Value, tall, drew, real, modes.Bytes, out var rest);
+    var screen = TerminalRedraw.Compose(TerminalRedraw.Before.Read([new(saved, from)])!, to, TerminalRedraw.TallRows(to)!.Value, tall, drew, real, modes.Bytes, out var rest, out _);
     Assert.Equal("", rest); return Assert.IsType<string>(screen);
   }
   private static string Opened(string saved) => Draw(saved, Wide, Narrow, Recorded["narrowTall"], Recorded["narrow"]);
@@ -77,7 +77,7 @@ public sealed class TerminalRedrawTests
   [Fact] public void AProgramThatDidNotDrawKeepsWhatIsThere()
   {
     var before = TerminalRedraw.Before.Read([new(Recorded["before"], Wide)])!;
-    Assert.Null(TerminalRedraw.Compose(before, Narrow, 1000, "", false, "a few words", "", out _));
+    Assert.Null(TerminalRedraw.Compose(before, Narrow, 1000, "", false, "a few words", "", out _, out _));
     // Only the real size was drawn: that stretch is new, and nothing older is lost.
     var rows = Shown(Draw(Recorded["before"], Wide, Narrow, "", Recorded["narrow"], drew: false), Narrow);
     Assert.Contains(rows, r => r.Contains("tell me about the garden")); Assert.Contains(rows, r => r.Contains("Everything else waters by itself after"));
@@ -88,7 +88,7 @@ public sealed class TerminalRedrawTests
     // A row with colours, a wide character, and the last column just written: the next letter starts the next row.
     var size = new TerminalSize(20, 5); var real = "\u001b[H\u001b[1;31mred \u001b[m漢字\u001b[K\r\n\u001b[44m" + new string('b', 20);
     var before = TerminalRedraw.Before.Read([new("old", Wide)])!;
-    var text = TerminalRedraw.Compose(before, size, 1000, "", false, real + "\u001b[3", "\u001b[?2004h", out var rest)!;
+    var text = TerminalRedraw.Compose(before, size, 1000, "", false, real + "\u001b[3", "\u001b[?2004h", out var rest, out _)!;
     Assert.Equal("\u001b[3", rest);
     TerminalSheet direct = new(size), again = new(size); direct.Feed(real); again.Feed(text);
     Assert.Equal(direct.Cursor, again.Cursor); Assert.Equal(direct.Pen, again.Pen);
@@ -101,7 +101,7 @@ public sealed class TerminalRedrawTests
   {
     var saved = string.Join("\r\n", Enumerable.Range(1, 5000).Select(i => $"line {i:0000}")) + "\r\n" + new string('\n', 45) + "\u001b[H" + Recorded["before"][(Recorded["before"].IndexOf("\u001b[H", StringComparison.Ordinal) + 3)..];
     var before = TerminalRedraw.Before.Read([new(saved, Wide)])!;
-    var text = TerminalRedraw.Compose(before, Narrow, 1000, Recorded["narrowTall"], true, Recorded["narrow"], "", out _, mostBytes: 60_000)!;
+    var text = TerminalRedraw.Compose(before, Narrow, 1000, Recorded["narrowTall"], true, Recorded["narrow"], "", out _, out _, mostBytes: 60_000)!;
     Assert.True(Encoding.UTF8.GetByteCount(text) <= 60_000); var rows = Shown(text, Narrow); EveryAnswerOnce(rows);
     Assert.Contains("line 5000", rows); Assert.DoesNotContain("line 0001", rows);
   }

@@ -166,18 +166,21 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
         await PlainSizeAsync(size, ct); return;
       }
       var high = await DrawAsync(new(size.Columns, tall), TerminalRedraw.TallCap);
+      var overtaken = new List<TerminalRedraw.Piece>();
       while (true)
       {
         var width = size.Columns;
         var newer = sizes!.Newest(); if (newer == size) break;
         size = newer;
-        if (TerminalRedraw.TallRows(size) is not { } again) { high = ("", false, ""); break; }
         // Only the height is another one: the tall screen is right, and would not be drawn again.
-        if (size.Columns == width) { if (size.Rows < tall) continue; high = ("", false, ""); break; }
+        if (size.Columns == width && size.Rows < tall) continue;
+        overtaken.Add(new(high.Text, new(width, tall)));
+        if (size.Columns == width || TerminalRedraw.TallRows(size) is not { } again) { high = ("", false, ""); break; }
         high = await DrawAsync(new(size.Columns, tall = again), TerminalRedraw.TallCap);
       }
       var real = await DrawAsync(size, TerminalRedraw.RealCap);
-      var screen = TerminalRedraw.Compose(before, size, tall, high.Text, high.Drew, real.Text, real.State, out var rest);
+      var screen = TerminalRedraw.Compose(before, size, tall, high.Text, high.Drew, real.Text, real.State, out var rest, out var measure, overtaken);
+      if (screen is not null && (high.Drew || real.Drew)) TerminalSizeDelivery.LogIn(root.DirectoryPath)($"terminal redraw: {size.Columns}x{size.Rows} {measure.Line}");
       lock (gate)
       {
         if (screen is null || held is null) return;

@@ -520,6 +520,15 @@ public static class AndroidDeviceList
   public const string NotYet = "Connect this Android device and allow USB debugging on its screen.";
 
   private static int refreshing;
+  private static readonly SemaphoreSlim ReadGate = new(1, 1);
+  public static event Action? Changed;
+  public static async Task<IReadOnlyList<JsonObject>> RefreshAsync(CancellationToken ct)
+  {
+    await ReadGate.WaitAsync(ct);
+    try { await Task.Run(Read, ct); return Snapshot(); }
+    finally { ReadGate.Release(); }
+  }
+  public static IReadOnlyList<JsonObject> Snapshot() { lock (Gate) return cache.Rows.Select(r => (JsonObject)r.DeepClone()).ToArray(); }
   // Never blocks sims.list (it runs while the relay waits): the last list now, a fresh one read in the background.
   public static IReadOnlyList<JsonObject> Rows()
   {
@@ -527,7 +536,7 @@ public static class AndroidDeviceList
     long at;
     lock (Gate) { rows = cache.Rows.Select(r => (JsonObject)r.DeepClone()).ToArray(); at = cache.At; }
     if (Environment.TickCount64 - at > 30_000 && Interlocked.Exchange(ref refreshing, 1) == 0)
-      _ = Task.Run(() => { try { Read(); } finally { Interlocked.Exchange(ref refreshing, 0); } });
+      _ = Task.Run(async () => { try { await RefreshAsync(CancellationToken.None); } finally { Interlocked.Exchange(ref refreshing, 0); } });
     return rows;
   }
 
@@ -550,8 +559,15 @@ public static class AndroidDeviceList
           var name = emulator ? Run(adb, ["-s", serial, "emu", "avd", "name"]).Split('\n')[0].Trim() : "";
           if (emulator && name.Length > 0) running.Add(name);
           var model = parts.FirstOrDefault(p => p.StartsWith("model:", StringComparison.Ordinal))?[6..].Replace('_', ' ');
-          rows.Add(Row("android:" + serial, name.Length > 0 ? name.Replace('_', ' ') : model ?? serial, emulator ? "emulator" : "physical",
-            parts[1] switch { "device" => "ready", "offline" => "offline", "unauthorized" => "unauthorized", _ => "unknown" }));
+          var row = Row("android:" + serial, name.Length > 0 ? name.Replace('_', ' ') : model ?? serial, emulator ? "emulator" : "physical",
+            parts[1] switch { "device" => "ready", "offline" => "offline", "unauthorized" => "unauthorized", _ => "unknown" });
+          row["avdId"] = emulator && name.Length > 0 ? "avd:" + name : null;
+          row["model"] = model;
+          if (parts[1] == "device") {
+            var version = Run(adb, ["-s", serial, "shell", "getprop", "ro.build.version.release"]).Trim();
+            row["runtime"] = version.Length > 0 ? "Android " + version : "";
+          }
+          rows.Add(row);
         }
       var tool = Path.Combine(sdk, "emulator", OperatingSystem.IsWindows() ? "emulator.exe" : "emulator");
       if (File.Exists(tool))
@@ -559,6 +575,7 @@ public static class AndroidDeviceList
           if (System.Text.RegularExpressions.Regex.IsMatch(avd, "^[A-Za-z0-9._-]{1,120}$")) rows.Add(Row("avd:" + avd, avd.Replace('_', ' '), "emulator", "shutdown"));
     }
     lock (Gate) cache = (Environment.TickCount64, rows);
+    Changed?.Invoke();
   }
 
   public static JsonObject Row(string id, string name, string kind, string state) => new()

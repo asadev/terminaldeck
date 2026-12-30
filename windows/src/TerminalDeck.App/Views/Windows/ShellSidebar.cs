@@ -68,7 +68,7 @@ public sealed partial class ShellWindow
   {
     PinnedPageRows.Children.Clear(); pageCounts.Clear(); pageNavigation.Clear(); pageCountButtons.Clear();
     ProjectsSection.Visibility = sidebar.Pinned("Projects") ? Visibility.Visible : Visibility.Collapsed;
-    foreach (var id in sidebar.Read.Pages.Where(p => p is not ("Projects" or "Devices") && (Runtime.CloudServicesAllowed || p != "Cloud")))
+    foreach (var id in sidebar.Read.Pages.Where(p => p is not ("Projects" or "Devices") && PageAllowed(p)))
     {
       var page = SidebarState.Catalogue.Single(p => p.Id == id);
       var row = new Grid { ColumnSpacing = 8 };
@@ -127,6 +127,12 @@ public sealed partial class ShellWindow
   private void RefreshPageCounts()
   {
     if (sidebar is null) return;
+    if (pageCounts.TryGetValue("Screens", out var screens))
+    {
+      var used = Runtime.AndroidScreens.Devices.Any(d => Runtime.AndroidScreens.Uses.Current(d.Id, DateTimeOffset.UtcNow) is not null);
+      screens.Text = used ? "●" : ""; screens.Foreground = new SolidColorBrush(Microsoft.UI.Colors.CornflowerBlue);
+      if (pageCountButtons.TryGetValue("Screens", out var screenDot)) { screenDot.Visibility = used ? Visibility.Visible : Visibility.Collapsed; AutomationProperties.SetName(screenDot, "An AI is using an Android screen"); }
+    }
     if (pageCounts.TryGetValue("Tasks", out var tasks))
     {
       var count = Runtime.Tasks?.List().Count ?? 0; tasks.Text = count > 0 ? count.ToString() : "";
@@ -151,6 +157,7 @@ public sealed partial class ShellWindow
   }
   private void ShowPageCount(string id, FrameworkElement target)
   {
+    if (id == "Screens") { OpenSidebarPage(id); return; }
     var menu = DeckMenu.CreateFor(Root);
     if (id == "Tasks")
       foreach (var task in Runtime.Tasks.List())
@@ -167,7 +174,7 @@ public sealed partial class ShellWindow
     menu.ShowAt(target);
   }
   // Cloud is paid; Devices stays with a free account (19 Nov free plan).
-  private bool PageAllowed(string id) => id switch { "Cloud" => Runtime.CloudServicesAllowed, "Devices" => Runtime.DevicesAllowed, _ => true };
+  private bool PageAllowed(string id) => id switch { "Cloud" or "Screens" => Runtime.CloudServicesAllowed, "Devices" => Runtime.DevicesAllowed, _ => true };
   private void OpenPageTab(string id)
   {
     if (!PageAllowed(id)) { ShowCloudSubscription(); return; }

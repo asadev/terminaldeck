@@ -52,7 +52,7 @@ public sealed partial class AppRuntime
     report["sessionId"] = session?.Definition.Id; report["status"] = session is null ? "idle" : "starting";
     if (session is not null)
     {
-      var matches = Regex.Matches(session.Replay, @"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})");
+      var matches = Regex.Matches(TerminalReplayText.WithoutControlStrings(session.Replay), @"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})");
       foreach (Match match in matches.Reverse().Take(8))
       {
         if (!int.TryParse(match.Groups[1].Value, out var port) || port is < 1 or > 65535 || LocalToolAddress?.Port == port) continue;

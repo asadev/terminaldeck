@@ -133,7 +133,7 @@ public sealed partial class WhatsAppWindowsReceivers(
   /// The replay as text: escape sequences removed, "\r\n" as "\n", a lone carriage return dropped.
   public static string PlainText(string replay)
   {
-    var text = Escapes().Replace(replay, "");
+    var text = Escapes().Replace(TerminalReplayText.WithoutControlStrings(replay), "");
     return text.Replace("\r\n", "\n").Replace("\r", "");
   }
   [GeneratedRegex(@"\x1B\][^\x07\x1B]*(\x07|\x1B\\)|\x1B\[[0-?]*[ -/]*[@-~]|\x1B[P^_][^\x1B]*\x1B\\|\x1B[@-Z\\-_]|[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")]
