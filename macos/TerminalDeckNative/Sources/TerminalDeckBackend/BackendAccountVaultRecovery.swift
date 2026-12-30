@@ -10,16 +10,22 @@ public struct BackendAccountVaultRecovery: Sendable {
     public init(configuration: BackendAccountConfiguration) { self.configuration = configuration }
     private var file: URL { configuration.dataDirectory.appendingPathComponent("account-vault/account-vault.bin") }
     private var keychain: BackendAccountStorageKeychain { .init(appName: configuration.appName, executables: trustedExecutables) }
-    private var trustedExecutables: [String] {
+    var trustedExecutables: [String] {
         var paths: [String?] = [Bundle.main.executableURL?.path, configuration.helperExecutable.path]
         if let executable = Bundle.main.executableURL {
             paths += [executable.deletingLastPathComponent().appendingPathComponent("TerminalDeckSessionHostHelper").path]
         }
         // Include the signed copies currently holding sessions. No process is
         // contacted, stopped or restarted; trust uses their code requirements.
+        // Every program of this user can write into that folder, so only a copy this developer signed is trusted, by the
+        // same check that decides which copy may run. A signed app whose own identity cannot be told trusts none.
         let root = configuration.dataDirectory.appendingPathComponent("host/agents")
+        let team = BackendHOSTService.ownSigningTeam()
+        let requirement = BackendHOSTService.keeperRequirement(team: team, appIdentifier: Bundle.main.bundleIdentifier)
         for child in (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
-            paths.append(BackendHOSTLaunchAgent.keeperExecutable(in: child).path)
+            let keeper = BackendHOSTLaunchAgent.keeperExecutable(in: child)
+            guard team == nil || requirement != nil, BackendHOSTService.keeperSignatureValid(keeper, requirement: requirement) else { continue }
+            paths.append(keeper.path)
         }
         return Array(Set(paths.compactMap { $0 }.filter { FileManager.default.fileExists(atPath: $0) })).sorted()
     }
@@ -30,6 +36,7 @@ public struct BackendAccountVaultRecovery: Sendable {
             catch { return answer(ready: false, detail: "The dev copy needs its own original store.key restored in its data folder.") }
         }
         do {
+            let keychain = self.keychain
             let native = try keychain.password(account: configuration.appName, interaction: false)
             if let encoded = try BackendAccountFiles.boundedRead(file, maximum: BackendAccountVault.maximumFile) {
                 _ = try BackendAccountVaultMigration.validatedPlain(encoded, password: native)

@@ -107,60 +107,43 @@ struct CloudMemoryPhase2Tests {
         }
     }
 
-    // 1 + 2. Off until every Mac announced freshly; a stale phase-1 "1" never counts; off again when one stops
-    // renewing or announces an older format; on again when it renews. An unknown list, or a list without this Mac: off.
-    @Test func sendingIsOnOnlyWhileEveryMacFreshlyUnderstands() async throws {
+    // Each reader uses its own understanding. Peers that are absent or rolled back never close another Mac's gate.
+    @Test func sendingUsesThisMacUnderstandingAndKeepsItsLocalProtections() async throws {
         let clock = OneRuleClock(Int64(Date().timeIntervalSince1970 * 1000))
         let all = try await macs(3, clock: clock)
         let (a, b, c) = (all[0], all[1], all[2])
         let cursors = Cursors()
         defer { Task { for f in all { await f.close() } } }
-        #expect(await off(a), "nobody announced yet")
+        #expect(await off(a), "this Mac has not announced yet")
         _ = try await a.store.cloudOneRuleStep(); _ = try await b.store.cloudOneRuleStep()
         try await exchange(all, cursors, rows: ["I05"])
-        #expect(await off(a), "C has not announced")
-        #expect(await off(b))
-        // C still holds phase 1's plain "1": it never counts.
+        #expect(await sends(a), "C has not announced; A still sends")
+        #expect(await sends(b))
+        #expect(await off(c), "C has no local understanding")
         try await c.store.oneRulePhase2FixtureSetUnderstands("1")
         try await exchange(all, cursors, rows: ["I05"])
-        #expect(await off(a))
-        _ = try await c.store.cloudOneRuleStep()
-        try await exchange(all, cursors, rows: ["I05"])
-        // Review blocker 4: each Mac's next step makes its safety copy first; only then does it send.
-        for f in all { _ = try await f.store.cloudOneRuleStep() }
         #expect(await sends(a))
-        #expect(await sends(b))
+        #expect(await off(c))
+        _ = try await c.store.cloudOneRuleStep()
         #expect(await sends(c))
-        // C stops renewing (rolled back to an older build, or switched off): after 3 days and an hour it no longer counts.
-        clock.advance(days: 3, hours: 1)
+        // A and B renew, while C is off for weeks. No device list refresh or restart is needed to ignore C.
+        clock.advance(days: 21, hours: 1)
+        #expect(await off(a), "A's own expired announcement still fails closed")
         await a.store.oneRulePhase2FixtureNewRun(); await b.store.oneRulePhase2FixtureNewRun()
         _ = try await a.store.cloudOneRuleStep(); _ = try await b.store.cloudOneRuleStep()
         try await exchange([a, b], cursors, rows: ["I05"])
-        #expect(await off(a))
-        #expect(await off(b))
-        // C announces an OLDER format: still off.
+        #expect(await sends(a)); #expect(await sends(b)); #expect(await off(c))
         try await c.store.oneRulePhase2FixtureSetUnderstands(DeckMemoryStore.understandsValue(format: DeckMemoryStore.oneRuleFormat - 1, at: clock.now ?? 0))
         try await exchange(all, cursors, rows: ["I05"])
-        #expect(await off(a))
-        // C updated again: its new run renews with this format: on.
-        await c.store.oneRulePhase2FixtureNewRun()
-        _ = try await c.store.cloudOneRuleStep()
-        try await exchange(all, cursors, rows: ["I05"])
-        #expect(await sends(a))
-        // A value from the future (a confused clock) never counts.
+        #expect(await sends(a)); #expect(await off(c))
         #expect(!DeckMemoryStore.understandsFresh(DeckMemoryStore.understandsValue(format: DeckMemoryStore.oneRuleFormat, at: (clock.now ?? 0) + 2 * 3_600_000), now: clock.now ?? 0))
         #expect(!DeckMemoryStore.understandsFresh("1", now: clock.now ?? 0))
         #expect(!DeckMemoryStore.understandsFresh("v2:", now: clock.now ?? 0))
-        // An unknown list, an empty one, or one without this Mac: off.
-        await a.store.cloudOneRuleSetAccountMacs(nil)
-        #expect(await off(a))
-        await a.store.cloudOneRuleSetAccountMacs([])
-        #expect(await off(a))
-        await a.store.cloudOneRuleSetAccountMacs([b.deviceId, c.deviceId])
-        #expect(await off(a))
-        // A NEW Mac in the account that never announced (a new Mac on an old build): off.
+        await a.store.cloudOneRuleSetAccountMacs(nil); #expect(await off(a))
+        await a.store.cloudOneRuleSetAccountMacs([]); #expect(await off(a))
+        await a.store.cloudOneRuleSetAccountMacs([b.deviceId, c.deviceId]); #expect(await off(a))
         await a.store.cloudOneRuleSetAccountMacs([a.deviceId, b.deviceId, c.deviceId, UUID().uuidString.lowercased()])
-        #expect(await off(a))
+        #expect(await sends(a), "an account Mac with no announcements never holds A up")
     }
 
     /// Phones and browsers never count as Macs; a revoked device, a replaced registration and a stale earlier entry
@@ -312,12 +295,13 @@ struct CloudMemoryPhase2Tests {
         try await switchOn(all, cursors)
         #expect(await sends(a))
         let before = try await allTexts(all)
-        // A removal travels; then B goes back to the phase-1 build, which writes "1" for itself.
+        // A removal travels; then B rolls back and writes "1" for itself. Only B's own gate closes.
         _ = try await a.store.memoryRemove(path: Self.note)
         let removal = try await newChanges(a, "I01", cursors)
         try await b.store.oneRulePhase2FixtureSetUnderstands("1")
         try await exchange(all, cursors, rows: ["I05"])
-        #expect(await off(a), "the rolled-back Mac switched sending off")
+        #expect(await sends(a), "a rolled-back peer never closes this Mac's gate")
+        #expect(await off(b), "the rolled-back Mac stops its own new-format work")
         _ = try await a.store.memoryRemove(path: "hoot/topics/t.md")
         let compatible = try await newChanges(a, "I01", cursors)
         #expect(removalOps(compatible).count == 1)

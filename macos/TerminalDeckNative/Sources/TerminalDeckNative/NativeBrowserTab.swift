@@ -199,7 +199,10 @@ final class NativeBrowserTab: Identifiable {
             // In one of HIS windows (not a parking or capture window): sound comes back, and a page he was handed is
             // now open in front of him, which the waiting agent hears at once.
             if visible, let window = view?.window, !(window is NativeBrowserCaptureWindow) {
+                let firstLook = !self.shownToPerson
                 self.shownToPerson = true
+                // fix9 C43: a page an AI opened in the background travels to his other Macs once he has seen it.
+                if firstLook { self.owner?.cloudTabShown(self) }
                 view?.setAllMediaPlaybackSuspended(false)
                 if self.handoverPrompt != nil, !self.handoverOpened {
                     self.handoverOpened = true
@@ -526,6 +529,9 @@ final class NativeBrowserTab: Identifiable {
     func endHandover(_ outcome: String) {
         handoverPrompt = nil
         handoverOpened = false
+        // The page is his again: no answer an agent left standing speaks for him.
+        if outcome == "stopped" { automation.dialogPolicy = .ask; automation.dialogOnce = false }
+        owner?.browserComposition?.service.handoverEnded(id, outcome: outcome)
         let waiter = handoverWaiter
         handoverWaiter = nil
         waiter?(outcome)
@@ -1030,6 +1036,12 @@ final class NativeBrowserTab: Identifiable {
     }
 
     var owningModel: NativeBrowserTabs? { owner }
+    /// A connected agent opened this page (or a pop-up of one it opened).
+    var agentHeld: Bool { owner?.agentHolds?(id) == true }
+    /// The same, and the person does not have the page right now.
+    var agentDrives: Bool { handoverPrompt == nil && agentHeld }
+    /// The same, and the person was not the last to click or type in it: what the page opens now is the agent's.
+    var agentActedLast: Bool { agentDrives && !automation.personActedLast }
 }
 
 /// A screenshot of the page.
@@ -1041,6 +1053,8 @@ struct NativeBrowserShot: Identifiable, Equatable {
     let cgImage: CGImage
     let url: URL?
     let title: String
+    /// When the page was photographed (a cropped copy keeps it).
+    var taken = Date()
     var path: String = ""
     /// How many marks were drawn on it (Draw).
     var marks = 0
@@ -1246,7 +1260,8 @@ final class NativeBrowserPageDelegate: NSObject, WKNavigationDelegate, WKUIDeleg
            Self.pageSchemes.contains(scheme), let tab, let owner = tab.owningModel {
             // A tool's ⌘⇧-click opens it in the background too (MAC-NEXT-15): only his own brings it forward.
             owner.create(url: url, after: tab.id, isolated: tab.isolated, profile: tab.profile,
-                         show: BrowserPagePersonRule.newTabShows(personAskedToShow: flags.contains(.shift), toolDriving: toolDriving))
+                         show: BrowserPagePersonRule.newTabShows(personAskedToShow: flags.contains(.shift), toolDriving: toolDriving),
+                         toolOpened: toolDriving)
             return (.cancel, preferences)
         }
 
@@ -1368,32 +1383,64 @@ final class NativeBrowserPageDelegate: NSObject, WKNavigationDelegate, WKUIDeleg
         return response
     }
 
+    /// The page's own alert, confirm or prompt. On a window a connected agent drives, the agent gets the page's words and
+    /// may answer (browser_page dialogs); the person can still answer on the tab. Everywhere else it is his alone.
+    private func askDialog(_ webView: WKWebView, kind: String, message: String, words: String, site: String, _ alert: NSAlert,
+                           field: NSTextField? = nil) async -> (answer: NSApplication.ModalResponse?, by: String) {
+        guard let tab, tab.webView === webView, tab.agentDrives else {
+            return (await askPerson(webView, kind: kind, message: message, site: site, alert), "person")
+        }
+        let said = String(words.prefix(500))
+        guard let ticket = await tab.pageRequests.wait(kind: kind, message: message, site: site, words: said) else { return (nil, "page ended") }
+        defer { tab.pageRequests.finish(ticket) }
+        guard tab.webView === webView else { return (nil, "page ended") }
+        func agents() -> NSApplication.ModalResponse? {
+            guard let answer = tab.pageRequests.takeAgentAnswer(ticket) else { return nil }
+            guard case .accept(let text) = answer else { return .alertSecondButtonReturn }
+            if let text { field?.stringValue = text }
+            return .alertFirstButtonReturn
+        }
+        if let answer = agents() { return (answer, "agent") }
+        guard tab.pageRequests.canReview else { return (nil, "page ended") }
+        let response = await present(tab, alert)
+        if response == .cancel, let answer = agents() { return (answer, "agent") }
+        tab.automation.noteForTool(.init(kind: kind, message: said, site: site,
+            answer: response == .alertFirstButtonReturn ? "accepted" : "cancelled", by: "person", at: Date()))
+        return (response, "person")
+    }
+
+    /// An agent's standing answer never speaks while the person has the page, nor for what his own click or key asked.
+    private func standingAnswer() -> NativeBrowserAutomation.DialogPolicy? {
+        guard let tab, !tab.agentHeld || tab.agentActedLast else { return nil }
+        return tab.automation.autoAnswer()
+    }
+
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async {
-        if tab?.automation.autoAnswer() != nil { record("alert", message, frame: frame, answer: "ok", by: "agent"); return }
+        if standingAnswer() != nil { record("alert", message, frame: frame, answer: "ok", by: "agent"); return }
         let alert = Self.alert(message, frame: frame)
         alert.addButton(withTitle: "OK")
-        let answer = await askPerson(webView, kind: "alert", message: "This page has an alert.", site: frame.securityOrigin.host, alert)
-        record("alert", message, frame: frame, answer: answer == nil ? "page closed" : "ok", by: answer == nil ? "page ended" : "person")
+        let (answer, by) = await askDialog(webView, kind: "alert", message: "This page has an alert.", words: message, site: frame.securityOrigin.host, alert)
+        record("alert", message, frame: frame, answer: answer == nil ? "page closed" : "ok", by: answer == nil ? "page ended" : by)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async -> Bool {
-        if let policy = tab?.automation.autoAnswer() {
+        if let policy = standingAnswer() {
             record("confirm", message, frame: frame, answer: policy == .accept ? "ok" : "cancel", by: "agent")
             return policy == .accept
         }
         let alert = Self.alert(message, frame: frame)
         alert.addButton(withTitle: "OK"); alert.addButton(withTitle: "Cancel")
-        let answer = await askPerson(webView, kind: "confirm", message: "This page asks you to confirm.", site: frame.securityOrigin.host, alert)
+        let (answer, by) = await askDialog(webView, kind: "confirm", message: "This page asks you to confirm.", words: message, site: frame.securityOrigin.host, alert)
         let ok = answer == .alertFirstButtonReturn
-        record("confirm", message, frame: frame, answer: ok ? "ok" : "cancel", by: answer == nil ? "page ended" : "person")
+        record("confirm", message, frame: frame, answer: ok ? "ok" : "cancel", by: answer == nil ? "page ended" : by)
         return ok
     }
 
     func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
                  defaultText: String?, initiatedByFrame frame: WKFrameInfo) async -> String? {
-        if let policy = tab?.automation.autoAnswer() {
+        if let policy = standingAnswer() {
             return policy == .accept ? (tab?.automation.promptText ?? defaultText ?? "") : nil
         }
         let alert = Self.alert(prompt, frame: frame)
@@ -1402,9 +1449,9 @@ final class NativeBrowserPageDelegate: NSObject, WKNavigationDelegate, WKUIDeleg
         alert.accessoryView = field
         alert.addButton(withTitle: "OK"); alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
-        let answer = await askPerson(webView, kind: "prompt", message: "This page asks you to type an answer.", site: frame.securityOrigin.host, alert)
+        let (answer, by) = await askDialog(webView, kind: "prompt", message: "This page asks you to type an answer.", words: prompt, site: frame.securityOrigin.host, alert, field: field)
         // Never copy a person's prompt answer into the tool's log.
-        record("prompt", prompt, frame: frame, answer: answer == .alertFirstButtonReturn ? "answered" : "cancel", by: answer == nil ? "page ended" : "person")
+        record("prompt", prompt, frame: frame, answer: answer == .alertFirstButtonReturn ? "answered" : "cancel", by: answer == nil ? "page ended" : by)
         return answer == .alertFirstButtonReturn ? field.stringValue : nil
     }
 

@@ -57,8 +57,8 @@ public enum BackendDeckToolsCatalogue {
     "wire": "files_read",
     "tier": "read",
     "title": "Read a file in a project",
-    "description": "Read a text file in an open project, as the file viewer shows it — a page of lines at a time; `fromLine` reads further. Binary files and files over 2 MB are reported, not returned. Files whose whole purpose is a credential (.env, .npmrc, private keys, keystores, terraform state, cloud credential folders) are refused by name; that is a reduction, not a guarantee, so do not treat a readable file as secret-free.",
-    "index": "Read a text file in an open project, a page of lines at a time. Credential files are refused.",
+    "description": "Read one file. Text comes as the file viewer shows it, a page of lines at a time, and stops at about 45,000 characters; `fromLine` reads further. A picture comes as a picture. Any other file, and a text over 2 MB, comes as it is, in parts: base64 (at most 44,000 characters a part) with the size, the number of parts and the sha256 of the whole file; `part` asks for the next one. Name the file by `cwd` and a relative `path`, or by its full path alone, such as the path a screenshot, a recording or a download was just saved at. Files whose whole purpose is a credential (.env, .npmrc, private keys, keystores, terraform state, credential folders; for an access key also password, token and sign-in files) are refused by name; a readable file may still hold a secret.",
+    "index": "Read a file: text by pages of lines, a picture as a picture, other files in parts. Credential files are refused.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -68,7 +68,7 @@ public enum BackendDeckToolsCatalogue {
         },
         "path": {
           "type": "string",
-          "description": "The file, relative to the project."
+          "description": "The file, relative to cwd. Without cwd: its full path."
         },
         "fromLine": {
           "type": "integer",
@@ -77,10 +77,13 @@ public enum BackendDeckToolsCatalogue {
         "lines": {
           "type": "integer",
           "description": "How many lines. Default 400, max 2000."
+        },
+        "part": {
+          "type": "integer",
+          "description": "The file as it is, in parts: which part, from 1. Also for a picture or a text file you want unchanged."
         }
       },
       "required": [
-        "cwd",
         "path"
       ],
       "additionalProperties": false
@@ -174,8 +177,8 @@ public enum BackendDeckToolsCatalogue {
     "wire": "files_upload",
     "tier": "act",
     "title": "Put a file on this machine",
-    "description": "Save a small file you hold — a screenshot, a log, a document — onto this machine, the way pasting an image into a session does, and get back the path it landed at. Then mention that path in sessions.send (e.g. @\"<path>\"), or bring it inside a held session with sessions.attach. Base64 content, at most 160 KB. It lands in this app’s uploads folder; a second file with the same name lands beside the first, never over it.",
-    "index": "Send a small file (e.g. a screenshot) to this machine and get its path, to mention in a session.",
+    "description": "Save a file you hold — a screenshot, a log, a document — onto this machine, the way pasting an image into a session does, and get back the path it landed at. Then mention that path in sessions.send (e.g. @\"<path>\"), or bring it inside a held session with sessions.attach. One call carries at most 45,000 bytes of the file (60,000 base64 characters) over the internet, 160 KB on this Mac. Send a larger file in parts of 45,000 bytes, up to 128 MB: the same `name` and `sha256` (of the whole file) on every part, `part` from 1, and `last` true on the last one. The file appears only when every part is there and the checksum is right; until then the answer lists the parts still missing, and a part may be sent again. It lands in this app’s uploads folder; a second file with the same name lands beside the first, never over it.",
+    "index": "Send a file (e.g. a screenshot) to this machine, a large one in parts, and get its path, to mention in a session.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -184,7 +187,20 @@ public enum BackendDeckToolsCatalogue {
           "description": "A file name, e.g. \"screenshot.png\". Only the last part is used."
         },
         "contentBase64": {
-          "type": "string"
+          "type": "string",
+          "description": "The file, or this part of it."
+        },
+        "part": {
+          "type": "integer",
+          "description": "Which part this is, from 1. Leave out for a whole file."
+        },
+        "last": {
+          "type": "boolean",
+          "description": "True on the last part."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "Checksum of the whole file, 64 hex characters. Required with part."
         }
       },
       "required": [

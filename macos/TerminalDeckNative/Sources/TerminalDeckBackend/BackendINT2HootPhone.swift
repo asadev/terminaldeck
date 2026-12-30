@@ -307,7 +307,7 @@ public actor BackendINT2HootPhone: BackendDeckCoreConsentRelay {
     static func page(_ snapshot: NativeRPCValue, before: Int?, elsewhere: [ElsewhereEvent] = []) throws -> BackendRemoteServerMessage {
         // The store's own per-row actions: Hoot's Rewind/Fork enforce provider boundaries, so phones offer only those.
         let actions = snapshot["messageActions"].elements ?? []
-        let own = (snapshot["events"].elements ?? []).map { BackendChatMessageActions.phoneEvent(ChatRenderedContent.phoneEvent($0), actions: actions) }
+        let own = (snapshot["events"].elements ?? []).map { BackendChatMessageActions.phoneEvent(ChatRenderedContent.phoneToolResult(ChatRenderedContent.phoneEvent($0)), actions: actions) }
         let all = merged(own, elsewhere: elsewhere, conversation: snapshot["conversationId"].string ?? "")
         let end = min(max(before ?? all.count, 0), all.count)
         var first = max(0, end - 600)

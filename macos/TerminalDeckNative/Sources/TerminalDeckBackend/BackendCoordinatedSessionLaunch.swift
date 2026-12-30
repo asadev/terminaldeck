@@ -79,6 +79,12 @@ public actor BackendCoordinatedSessionLaunch {
     private var agsBinding: BackendAGSLaunchBinding?
     private var agsChoices: BackendAGSSessionChoices?
     private var agsTabs: [String: String] = [:]
+    /// The tool rules of the sessions this run of the app started, by session id (see BackendLaunchedToolRules).
+    private var toolRules: [String: BackendLaunchedToolRules] = [:]
+    public func launchedToolRules(sessionID: String, tabKey: String?) async -> BackendLaunchedToolRules {
+        if let known = toolRules[sessionID] { return known }
+        return await BackendLaunchedToolRules.saved(tabKey: tabKey, choices: agsChoices)
+    }
     /// 22 Oct (Reviewer, finding 5): the tabs on the saved restore list (and held to start again). Their choices are
     /// kept when the 512-entry store is full, so a tab not restored yet keeps its model, effort and permission.
     private var agsSavedTabs: (@Sendable () async -> Set<String>)?
@@ -124,20 +130,27 @@ public actor BackendCoordinatedSessionLaunch {
     }
     #endif
     public func create(_ input: BackendCreateSessionInput, context: BackendLaunchContext = BackendLaunchContext()) async throws -> Result {
-        try await BackendAGSLaunchBinding.retryingSelection {
-            try await self.createWithSelection(input, context: context)
+        try await create(input, context: context, holding: BackendSessionHeldGates())
+    }
+    /// `held`: the caller's own gate, left while the start waits or a chat's AI starts up, and entered again before this
+    /// returns. A start that had to wait is prepared again from the beginning: its login, seat and tools were given back.
+    func create(_ input: BackendCreateSessionInput, context: BackendLaunchContext, holding held: BackendSessionHeldGates) async throws -> Result {
+        try await launcher.starts.inTurn(leaving: held) { turn in
+            try await BackendAGSLaunchBinding.retryingSelection {
+                try await self.createWithSelection(input, context: context, held: held, turn: turn)
+            }
         }
     }
-    private func createWithSelection(_ input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> Result {
+    private func createWithSelection(_ input: BackendCreateSessionInput, context: BackendLaunchContext, held: BackendSessionHeldGates, turn: BackendSessionStarts.Turn) async throws -> Result {
         #if TD_HOST_ACCOUNT_BRIDGE
         return try await BackendHOSTMixedLeaseRoute.$hosted.withValue((input.chat == true && chatSurvival && context.deviceBoundary == nil && context.appFenceID == nil && !context.isAppComposed) || BackendHOSTMixedLeaseRoute.eligible(input, context)) {
-            try await createRouted(input, context: context)
+            try await createRouted(input, context: context, held: held, turn: turn)
         }
         #else
-        return try await createRouted(input, context: context)
+        return try await createRouted(input, context: context, held: held, turn: turn)
         #endif
     }
-    private func createRouted(_ input: BackendCreateSessionInput, context: BackendLaunchContext) async throws -> Result {
+    private func createRouted(_ input: BackendCreateSessionInput, context: BackendLaunchContext, held: BackendSessionHeldGates, turn: BackendSessionStarts.Turn) async throws -> Result {
         try Task.checkCancellation()
         // 18 Oct (#413): preparing a launch's tools (which can wait on MCP or project endpoints) runs outside the gate, so
         // several starts (a tab restore) prepare side by side and an ended session is cleaned up meanwhile. Only
@@ -159,14 +172,14 @@ public actor BackendCoordinatedSessionLaunch {
             try await agentSettingsResolver?(resolving, context)
         } ?? requested
         guard let readiness = arrivalReadiness else {
-            return try await createPrepared(input, context: context, ownSavedChoice: ownSavedChoice)
+            return try await createPrepared(input, context: context, held: held, turn: turn, ownSavedChoice: ownSavedChoice)
         }
         let admitted = try await readiness.admitted?()
         try Task.checkCancellation()
         guard arrivalReadiness?.id == readiness.id, !stopped else { throw CancellationError() }
         try readiness.lifetime.check()
         if admitted == false {
-            return try await createPrepared(input, context: context, ownSavedChoice: ownSavedChoice, resolveArrivalProfile: false)
+            return try await createPrepared(input, context: context, held: held, turn: turn, ownSavedChoice: ownSavedChoice, resolveArrivalProfile: false)
         }
         let pending: BackendArrivalPendingLaunch?
         do {
@@ -206,7 +219,7 @@ public actor BackendCoordinatedSessionLaunch {
                 guard self.arrivalReadiness?.id == readiness.id, !self.stopped else { throw CancellationError() }
                 try readiness.lifetime.check()
                 if let pending { try await pending.recheck(selected) }
-                return try await self.createPrepared(selected, context: context, ownSavedChoice: ownSavedChoice)
+                return try await self.createPrepared(selected, context: context, held: held, turn: turn, ownSavedChoice: ownSavedChoice)
             }
         }
     }
@@ -261,7 +274,7 @@ public actor BackendCoordinatedSessionLaunch {
         !value.isEmpty && !value.contains(where: { $0.isNewline || $0 == "\0" })
     }
 
-    private func createPrepared(_ selected: BackendCreateSessionInput, context: BackendLaunchContext,
+    private func createPrepared(_ selected: BackendCreateSessionInput, context: BackendLaunchContext, held: BackendSessionHeldGates, turn: BackendSessionStarts.Turn,
         ownSavedChoice: Bool, resolveArrivalProfile: Bool = true) async throws -> Result {
         var input = selected
         let (path, provider) = try await BackendArrivalLaunchScope.selection(input, providers: providers)
@@ -274,14 +287,14 @@ public actor BackendCoordinatedSessionLaunch {
             let executable = try BackendArrivalLaunchScope.Executable(input: input, path: path, provider: provider)
             let pinned = input
             return try await BackendArrivalLaunchScope.$executable.withValue(executable) {
-                try await self.createWithExecutable(pinned, provider: provider, path: path, context: context, ownSavedChoice: ownSavedChoice)
+                try await self.createWithExecutable(pinned, provider: provider, path: path, context: context, held: held, turn: turn, ownSavedChoice: ownSavedChoice)
             }
         }
-        return try await createWithExecutable(input, provider: provider, path: path, context: context, ownSavedChoice: ownSavedChoice)
+        return try await createWithExecutable(input, provider: provider, path: path, context: context, held: held, turn: turn, ownSavedChoice: ownSavedChoice)
     }
 
     private func createWithExecutable(_ selected: BackendCreateSessionInput, provider: BackendProviderSpec, path: String,
-        context: BackendLaunchContext, ownSavedChoice: Bool) async throws -> Result {
+        context: BackendLaunchContext, held: BackendSessionHeldGates, turn: BackendSessionStarts.Turn, ownSavedChoice: Bool) async throws -> Result {
         var input = selected
         var gated = false
         defer { if gated { gate.leave() } }
@@ -412,9 +425,11 @@ public actor BackendCoordinatedSessionLaunch {
             guard !stopped else { throw BackendSessionFailure.closed }
             try Task.checkCancellation()
             let session = try await BackendAGSLaunchScope.$prepared.withValue(agsPrepared) {
-                try await launcher.create(finalInput, context: finalContext)
+                try await launcher.create(finalInput, context: finalContext, turn: turn, holding: held.adding(gate))
             }
             created = session
+            // Before the session's tools are bound to it: its first call finds the rule.
+            toolRules[session.id] = agsPrepared.map { .settings(allowed: $0.settings.allowedTools, denied: $0.settings.deniedTools) } ?? .plain
             if let browser {
                 #if TD_HOST_ACCOUNT_BRIDGE
                 try await sessionTools.bind(browser.id, sessionID: session.id, machineID: hostMachineID)
@@ -449,7 +464,7 @@ public actor BackendCoordinatedSessionLaunch {
             if let agsPrepared, let agsBinding { await agsBinding.abandon(agsPrepared) }
             if let browser { await sessionTools.abandon(browser.id) }
             if let project { await projectTools.abandon(project.id) }
-            if let created { launcher.manager.kill(created.id); await launcher.removed(created.id, reason: .stopped) }
+            if let created { toolRules[created.id] = nil; launcher.manager.kill(created.id); await launcher.removed(created.id, reason: .stopped) }
             throw error
         }
     }
@@ -467,6 +482,7 @@ public actor BackendCoordinatedSessionLaunch {
         // new token/key is independent, while its tab/conversation ids persist.
         await sessionTools.release(sessionID: id); await projectTools.release(sessionID: id)
         await verbs?.forget(id)
+        toolRules[id] = nil
         if let tab = agsTabs.removeValue(forKey: id), reason != .replaced,
            !agsTabs.values.contains(tab) { try? await agsChoices?.remove(tabKey: tab) }
         await launcher.removed(id, reason: reason)
@@ -474,6 +490,10 @@ public actor BackendCoordinatedSessionLaunch {
     public func stop() async -> Bool {
         await gate.enter(); defer { gate.leave() }
         stopped = true
+        // A chat whose AI is still starting has left the gate. It ends or is bound first, as when it kept the gate.
+        while let start = launcher.starts.current {
+            gate.leave(); await launcher.starts.finished(start); await gate.enter()
+        }
         arrivalReadiness?.lifetime.invalidate()
         let ids = launcher.manager.list().map(\.id)
         launcher.manager.beginShutdown()

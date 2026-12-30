@@ -121,7 +121,7 @@ public enum BackendCloudManagerTree {
         case .tasks, .agents:
             return projectName(handle?.projectId, names: names).map { [$0] } ?? []
         case .passwords:
-            return [passwordsFolder(handle?.domain)]
+            return [passwordsFolder(handle?.domain, source: handle?.sourceId)]
         case .sessions:
             return item.folder
         case .projects, .other:
@@ -133,8 +133,8 @@ public enum BackendCloudManagerTree {
         return BackendCloudContentsWords.plain(names.projects[id]) ?? unknownProject
     }
     /// What saved passwords are for, as the folder they sit in: "API keys", "Server logins" …
-    public static func passwordsFolder(_ domain: String?) -> String {
-        let noun = BackendCloudContentsBuilder.passwordNoun(domain ?? "")
+    public static func passwordsFolder(_ domain: String?, source: String? = nil) -> String {
+        let noun = BackendCloudContentsBuilder.passwordNoun(domain ?? "", source: source)
         return noun == "Saved password" ? "Other saved passwords" : noun + "s"
     }
     /// The folders of a file's place, each a plain name; pieces that are not plain are passed over (never shown).

@@ -287,7 +287,7 @@ public enum BackendDeckToolsMachinesFactory {
     }
     public static func loggedArguments(toolID: String, arguments: NativeRPCValue) -> NativeRPCValue {
         var result = arguments
-        if toolID == "devices.type", let text = arguments["text"].string { result = result.setting("text", .string("[\(text.utf16.count) characters]")) }
+        if toolID.hasPrefix("devices.") { result = BackendDeckToolsMachinesDeviceRules.logged(toolID, arguments) }
         if toolID == "servers.manage" { for key in ["password", "passphrase"] where arguments[key] != .missing { result = result.setting(key, .string("[redacted]")) } }
         return result
     }

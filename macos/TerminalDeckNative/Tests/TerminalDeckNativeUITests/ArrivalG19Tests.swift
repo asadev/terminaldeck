@@ -349,18 +349,28 @@ final class ArrivalG19Tests: XCTestCase, @unchecked Sendable {
     let v2 = try G19.entry(version: G19.v2, parents: [G19.v1], modifiedAt: 50, bytes: G19.second)
     _ = try await f.retain(keeper, v2)
     _ = try await keeper.arrivalW8Perform(.catalog([v2]), lease: f.lease)
-    // An in-flight writer is cancelled and joined by stop.
+    // 27 Nov (53c1efad0): the raw-chat join refuses the manual raw-file actions (restore, bring back, use version,
+    // purge) with "unavailable"; before, "use version" started a writer that stop cancelled. No writer starts now, so
+    // stop has none to cancel. The wait is bounded (fix9 join): a writer that never starts fails here, never hangs.
     await f.native.setMode(.waitForDetach)
     let id = try await f.item(keeper, v2).id
-    let running = Task { try await keeper.arrivalW8Perform(.useVersion(id, v1.versionId), lease: f.lease) }
-    while await f.native.works.isEmpty { await Task.yield() }
+    let ended = G19Flag()
+    let running = Task { () throws -> BackendArrivalW8Delete.OwnerAnswer in
+      do { let answer = try await keeper.arrivalW8Perform(.useVersion(id, v1.versionId), lease: f.lease); await ended.mark(); return answer }
+      catch { await ended.mark(); throw error }
+    }
+    let deadline = Date().addingTimeInterval(30)
+    while await f.native.works.isEmpty, !(await ended.value), Date() < deadline { await Task.yield() }
+    let refusedAtOnce = await ended.value
+    XCTAssertTrue(refusedAtOnce, "the refused action ends by itself; no writer is started")
     await keeper.stop()
     let outcome = await running.result
-    XCTAssertThrowsError(try outcome.get())
+    XCTAssertThrowsError(try outcome.get()) { XCTAssertTrue(String(describing: $0).contains("unavailable"), "\($0)") }
     let kinds = await collected.value
     XCTAssertTrue(kinds.contains("app-chats"), "subscriptions see changes until their attachment stops")
-    let cancelled = await f.native.cancelled
-    XCTAssertEqual(cancelled, 1)
+    let works = await f.native.works, cancelled = await f.native.cancelled
+    XCTAssertTrue(works.isEmpty)
+    XCTAssertEqual(cancelled, 1, "stop still cancels and joins the attachment's own work")
     do { try await keeper.retainOriginal(v1, original: await f.content.original(v1, bytes: G19.first)); XCTFail() }
     catch { XCTAssertNotNil(error) }
     // A newer graph is not detached by a repeated stop of the old adapter.
@@ -675,6 +685,11 @@ actor G19Journal {
   nonisolated var port: BackendArrivalRawChatPublications {
     .init(accepted: { await self.lookup($0) }, acknowledge: { try await self.acknowledge($0, $1) })
   }
+}
+
+actor G19Flag {
+  private(set) var value = false
+  func mark() { value = true }
 }
 
 final class G19Fixture: @unchecked Sendable {

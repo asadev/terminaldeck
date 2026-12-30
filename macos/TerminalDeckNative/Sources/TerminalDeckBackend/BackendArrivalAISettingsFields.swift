@@ -74,11 +74,14 @@ public enum BackendArrivalAISettingsFields {
   }
   fileprivate struct Header: Sendable {
     let name: [String]
+    let start: Int
+    let nameRange: Range<Int>
     let end: Int
   }
   fileprivate struct Slot: Sendable {
     let pointer: String
     let key: [String]
+    let keyRange: Range<Int>
     let table: [String]
     let value: Range<Int>
     let statement: Range<Int>
@@ -166,7 +169,12 @@ public enum BackendArrivalAISettingsFields {
           } else if !wasSection && isSection {
             edits.append((slot.statement, Data()))
             suffix += Data("\n".utf8) + (try tomlBytes(value))
-          } else { edits.append((slot.value, try tomlBytes(value))) }
+          } else {
+            // A list of tables counts the line break above it as its own text. The other text may have none.
+            let text = try tomlBytes(value)
+            let joins = slot.value.lowerBound < slot.statement.lowerBound && text.first.map { $0 != 10 && $0 != 13 } ?? false
+            edits.append((slot.value, joins ? Data([10]) + text : text))
+          }
         }
       }
       for edit in edits.sorted(by: { $0.0.lowerBound > $1.0.lowerBound }) { bytes.replaceSubrange(edit.0, with: edit.1) }
@@ -206,6 +214,89 @@ public enum BackendArrivalAISettingsFields {
       _ = try parseTOML(bytes)
       return bytes
     case .asset: throw Failure.incompatibleFormat
+    }
+  }
+
+  /// Renames setting names (TOML table headers and keys, JSON object keys) and changes nothing else in the file.
+  /// `change` gets the whole name and answers the new one, the same one (nothing changes) or nil (the setting leaves
+  /// the file). `written` is true for a line in exactly the form `render` adds, which no AI program writes itself.
+  /// A new name the file already uses is never written twice: the setting that is there stays.
+  static func renamingKeys(_ bytes: Data, format: Format, _ change: (_ name: [String], _ written: Bool) throws -> [String]?) throws -> Data {
+    switch format {
+    case .asset: throw Failure.incompatibleFormat
+    case .json:
+      let root = try CloudWire.decode(CloudValue.self, from: bytes, maximumBytes: bytes.count).raw
+      var changed = false
+      func walk(_ value: NativeRPCValue, _ path: [String]) throws -> NativeRPCValue {
+        guard let fields = value.fields else { return value }
+        let names = Set(fields.map(\.key))
+        var output: [NativeRPCValue.Field] = [], used = Set<String>()
+        for field in fields {
+          guard let next = try change(path + [field.key], false)?.last else { changed = true; continue }
+          if next != field.key {
+            changed = true
+            guard !names.contains(next), !used.contains(next) else { continue }
+          }
+          used.insert(next)
+          output.append(.init(next, try walk(field.value, path + [field.key])))
+        }
+        return .object(output)
+      }
+      let renamed = try walk(root, [])
+      return changed ? try CloudWire.canonical(CloudValue(renamed)) : bytes
+    case .toml:
+      let parsed = try parseTOML(bytes), b = Array(bytes)
+      func written(_ slot: Slot) throws -> Bool {
+        let line = String(decoding: b[slot.statement], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return try line == slot.key.map(tomlKey).joined(separator: ".") + " = " + String(decoding: b[slot.value], as: UTF8.self)
+      }
+      /// The name as the file writes it; only a changed part gets new text.
+      func text(_ old: [String], _ new: [String], _ range: Range<Int>) throws -> Data {
+        let pieces = try separators(Array(b[range]), delimiter: 46) + [range.count]
+        guard pieces.count == old.count, new.count == old.count else { return Data(try new.map(tomlKey).joined(separator: ".").utf8) }
+        var output: [String] = [], from = 0
+        for (index, end) in pieces.enumerated() {
+          let raw = String(decoding: b[(range.lowerBound + from)..<(range.lowerBound + end)], as: UTF8.self)
+          output.append(try old[index] == new[index] ? raw : tomlKey(new[index])); from = end + 1
+        }
+        return Data(output.joined(separator: ".").utf8)
+      }
+      /// The tables a dotted key makes by itself: TOML refuses a header for one of them.
+      func made(_ name: [String], below table: Int) -> [[String]] {
+        name.count - 1 > table ? ((table + 1)...(name.count - 1)).map { Array(name.prefix($0)) } : []
+      }
+      var edits: [(Range<Int>, Data)] = []
+      var tables = Set(parsed.headers.map(\.name)), taken = Set(parsed.slots.map(\.pointer))
+      var dotted = Set(parsed.slots.flatMap { made($0.table + $0.key, below: $0.table.count) })
+      var renamed: [[String]: [String]] = [:], dropped = Set<[String]>()
+      for header in parsed.headers {
+        let next = try change(header.name, false)
+        if next == header.name { continue }
+        if let next, !tables.contains(next), !dotted.contains(next) {
+          tables.insert(next); renamed[header.name] = next
+          edits.append((header.nameRange, try text(header.name, next, header.nameRange)))
+        } else { dropped.insert(header.name); edits.append((header.start..<header.end, Data())) }
+      }
+      for slot in parsed.slots {
+        if dropped.contains(slot.table) { edits.append((slot.statement, Data())); continue }
+        let name = slot.table + slot.key
+        guard let next = try change(name, written(slot)) else { edits.append((slot.statement, Data())); continue }
+        // An array of tables is one setting with its header repeated inside: its name stays.
+        guard next != name, parsed.values[slot.pointer]?.raw["tomlSection"].string == nil else { continue }
+        let table = renamed[slot.table] ?? slot.table
+        guard next.starts(with: table), next.count > table.count else { continue }
+        let key = Array(next.dropFirst(table.count))
+        if key == slot.key { continue }
+        let parents = made(next, below: table.count)
+        guard !taken.contains(pointer(next)), !parents.contains(where: tables.contains) else { edits.append((slot.statement, Data())); continue }
+        taken.insert(pointer(next)); dotted.formUnion(parents)
+        edits.append((slot.keyRange, try text(slot.key, key, slot.keyRange)))
+      }
+      guard !edits.isEmpty else { return bytes }
+      var output = bytes
+      for edit in edits.sorted(by: { $0.0.lowerBound > $1.0.lowerBound }) { output.replaceSubrange(edit.0, with: edit.1) }
+      _ = try parseTOML(output)
+      return output
     }
   }
 
@@ -547,6 +638,9 @@ public enum BackendArrivalAISettingsFields {
     var headers: [Header] = []
     while i < b.count {
       let start = i
+      // A table's line and a comment leave the scan AT their line break. That break belongs to them: what follows begins
+      // on its own line, so taking it out never takes the end of the line above, and no two ranges ever overlap.
+      let line = start > 0 && b[start] == 10 && b[start - 1] != 10 ? start + 1 : start
       while i < b.count && [9, 32, 13, 10].contains(b[i]) { i += 1 }
       if i == b.count { break }
       if b[i] == 35 { while i < b.count && b[i] != 10 { i += 1 }; continue }
@@ -574,7 +668,7 @@ public enum BackendArrivalAISettingsFields {
           guard values[p] == nil else { throw Failure.duplicateField }
           let end = try arraySectionEnd(b, from: start, key: arrayKey)
           values[p] = CloudValue(.object([.init("tomlSection", .string(String(decoding: b[start..<end], as: UTF8.self)))]))
-          slots.append(Slot(pointer: p, key: arrayKey, table: [], value: start..<end, statement: start..<end))
+          slots.append(Slot(pointer: p, key: arrayKey, keyRange: headerStart..<i, table: [], value: start..<end, statement: line..<end))
           i = end
           continue
         }
@@ -593,12 +687,13 @@ public enum BackendArrivalAISettingsFields {
         }
         guard i < b.count, quote == nil else { throw Failure.malformed }
         table = try dotted(Array(b[keyStart..<i]))
+        let nameRange = keyStart..<i
         guard !headers.contains(where: { $0.name == table }) else { throw Failure.duplicateField }
         i += 1
         while i < b.count && [9, 32, 13].contains(b[i]) { i += 1 }
         if i < b.count && b[i] == 35 { while i < b.count && b[i] != 10 { i += 1 } }
         guard i == b.count || b[i] == 10 else { throw Failure.malformed }
-        headers.append(Header(name: table, end: i == b.count ? i : i + 1))
+        headers.append(Header(name: table, start: line, nameRange: nameRange, end: i == b.count ? i : i + 1))
         continue
       }
       let keyStart = i
@@ -616,6 +711,9 @@ public enum BackendArrivalAISettingsFields {
       }
       guard i < b.count, quote == nil else { throw Failure.malformed }
       let key = try dotted(Array(b[keyStart..<i]))
+      var keyEnd = i
+      while keyEnd > keyStart && [9, 32].contains(b[keyEnd - 1]) { keyEnd -= 1 }
+      let keyRange = keyStart..<keyEnd
       i += 1
       while i < b.count && [9, 32].contains(b[i]) { i += 1 }
       let valueStart = i
@@ -653,7 +751,7 @@ public enum BackendArrivalAISettingsFields {
       values[p] = tomlToken(String(decoding: b[valueStart..<valueEnd], as: UTF8.self))
       while i < b.count && b[i] != 10 { i += 1 }
       if i < b.count { i += 1 }
-      slots.append(Slot(pointer: p, key: key, table: table, value: valueStart..<valueEnd, statement: start..<i))
+      slots.append(Slot(pointer: p, key: key, keyRange: keyRange, table: table, value: valueStart..<valueEnd, statement: line..<i))
     }
     return Parsed(format: .toml, original: bytes, values: values, slots: slots, headers: headers)
   }

@@ -325,6 +325,10 @@ extension NativeCompositionProduction {
             await BackendDeckToolsSupport.reply {
                 let resolved = try await gate.authority.resolve(caller)
                 guard resolved.caller.kind != .remote else { throw BackendHOSTFailure.authentication }
+                // 26 Dec: only who may do everything here; a key for routine work never sees it (`releaseKeyGrant`).
+                guard resolved.caller.tiers.contains(.alter) else {
+                    throw BackendDeckCoreSecurityRefusal(.notGranted, "Restarting the session host needs Full control. Nothing was changed.")
+                }
                 try await gate.authorize(caller, .act, "Apply the agreed one-time session-helper upgrade", false)
                 guard let managed = await MainActor.run(body: { self.hostManaged }) else { throw BackendHOSTFailure.unavailable }
                 if args["inspect"].bool == true { return .value(try await managed.restartState()) }

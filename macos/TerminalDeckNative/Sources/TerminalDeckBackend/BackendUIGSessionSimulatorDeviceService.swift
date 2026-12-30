@@ -47,6 +47,12 @@ public actor BackendUIGSessionSimulatorDeviceService: BackendDeckToolsMachinesDe
         return marked.filter { $0["inThisPanel"].bool == true } + marked.filter { $0["inThisPanel"].bool != true }
     }
     public func emptyReason() async -> String? { await base.emptyReason() }
+    public func used(_ id: String, by user: BackendAppDeviceUser, _ step: BackendAppDeviceStep) async { await base.used(id, by: user, step) }
+    public func more(_ id: String, _ request: BackendAppDeviceRequest) async throws -> V { try await perform(id) { try await base.more(id, request) } }
+    public func pictures(_ id: String) async -> AsyncStream<Void>? { attachedIDs.contains(id) ? await base.pictures(id) : nil }
+    public func users() async -> [String: BackendAppDeviceUser] { await base.users() }
+    public func hisDevices() async -> Set<String> { await base.hisDevices() }
+    public func recording(_ id: String, _ on: Bool, by user: BackendAppDeviceUser) async { await base.recording(id, on, by: user) }
     public func boot(_ id: String) async throws -> V {
         try await check(id); let value = try await base.boot(id)
         if value["ok"].bool == true, let next = value["id"].string, next != id,

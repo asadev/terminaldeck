@@ -136,7 +136,7 @@ struct CloudOverviewUITests {
             #expect(ticked == isUpToDate)
         }
         // Rendered proof goes under the agreed scratch root whatever launched the tests.
-        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112").resolvingSymlinksInPath()
+        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112").resolvingSymlinksInPath()
         let folderURL = approved.appendingPathComponent("a-overview-render-" + UUID().uuidString + "/proof")
         try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
         let size = NSSize(width: 760, height: 620)

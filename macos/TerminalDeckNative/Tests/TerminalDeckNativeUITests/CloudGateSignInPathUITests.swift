@@ -11,7 +11,7 @@ import TerminalDeckBackend
 /// Part of the gate suite on purpose: every test here drives `NativeCloudAccount.shared`, so they run serialized with it.
 extension CloudGateInertUITests {
     private static var signInRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112", isDirectory: true).resolvingSymlinksInPath()
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112", isDirectory: true).resolvingSymlinksInPath()
     }
     @MainActor final class Box<T> { var value: T; init(_ value: T) { self.value = value } }
 

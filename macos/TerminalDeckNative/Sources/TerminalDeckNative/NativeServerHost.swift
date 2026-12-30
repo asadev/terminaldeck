@@ -4,8 +4,8 @@ import SwiftUI
 import TerminalDeckNativeCore
 
 /// "Sessions on this server" (`ServerHost.tsx`): putting this app's host on a
-/// server, updating it, linking this computer to it, a pairing code for a phone,
-/// its address for a phone, and removing it — then, once this computer is linked
+/// server, updating it, linking this computer to it, its address for a phone,
+/// and removing it — then, once this computer is linked
 /// to it, the host over the relay (`ServerHostRelayControl.tsx`) and the
 /// machine's GitHub (`ServerConnectGitHub.tsx`).
 struct NativeServerHost: View {
@@ -60,9 +60,6 @@ struct NativeServerHost: View {
                 if controls.link {
                     Button("Link this computer") { model.run(.link) }.buttonStyle(.borderedProminent)
                 }
-                if controls.pair {
-                    Button("Show a code for a phone") { model.run(.pair) }
-                }
                 if controls.remove {
                     Button("Remove Terminal Deck from this server", role: .destructive) { model.asking = .remove }
                 }
@@ -88,12 +85,6 @@ struct NativeServerHost: View {
             }
             if let state, !state.detail.isEmpty { NativeServerWhy(text: state.detail) }
             if !model.refusal.isEmpty { NativeServerWhy(text: model.refusal) }
-            if model.running == .pair, let code = state?.code {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(code).font(.title2.monospaced().weight(.semibold)).textSelection(.enabled)
-                    NativeServerWhy(text: ServerHostRules.pairingHelp)
-                }
-            }
             if model.asking == .install {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(offer.consequence.components(separatedBy: "\n\n"), id: \.self) { para in
@@ -140,7 +131,7 @@ struct NativeServerHost: View {
 @MainActor
 @Observable
 final class NativeServerHostModel {
-    enum Flow { case install, link, pair }
+    enum Flow { case install, link }
     enum Ask { case install, remove }
 
     let serverId: String
@@ -230,7 +221,6 @@ final class NativeServerHostModel {
         switch running {
         case .install: channel = "servers:host:install"
         case .link: channel = "servers:host:link"
-        case .pair: channel = "servers:host:pair"
         }
         let flow = UUID()
         flowing = flow

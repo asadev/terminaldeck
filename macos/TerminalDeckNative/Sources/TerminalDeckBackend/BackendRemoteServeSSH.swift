@@ -106,13 +106,30 @@ public actor BackendRemoteServeEnrollment {
     private let trust: BackendRemoteTrustStore
     private let verifier: BackendRemoteServeSSHVerifier
     private let environment: [String: String]
+    private let ownAccount: @Sendable (String) -> Bool
     private var probes = 0
-    public init(trust: BackendRemoteTrustStore, verifier: BackendRemoteServeSSHVerifier, environment: [String: String]) {
-        self.trust = trust; self.verifier = verifier; self.environment = environment
+    /// `ownAccount` answers whether a login name is the account this app runs in. A login makes the device that
+    /// person's own with Full control, so another account of the same Mac must never pass.
+    public init(trust: BackendRemoteTrustStore, verifier: BackendRemoteServeSSHVerifier, environment: [String: String],
+                ownAccount: @escaping @Sendable (String) -> Bool = { BackendRemoteServeEnrollment.runsAs($0) }) {
+        self.trust = trust; self.verifier = verifier; self.environment = environment; self.ownAccount = ownAccount
+    }
+    /// Asks the system, as SSH itself does, so an account's other spellings count too.
+    public static func runsAs(_ username: String) -> Bool {
+        guard !username.isEmpty, !username.utf8.contains(0) else { return false }
+        var entry = passwd(), found: UnsafeMutablePointer<passwd>?
+        let size = 16_384
+        var buffer = [CChar](repeating: 0, count: size)
+        guard getpwnam_r(username, &entry, &buffer, size, &found) == 0, found != nil else { return false }
+        return entry.pw_uid == getuid()
     }
     public func signIn(username: String, secret: String, method: String, deviceName: String,
                        address: String, peerPublicKey: Data) async throws -> BackendRemoteCredential {
         guard await trust.enrollmentAllowed(address: address) else { throw NativeRPCError(code: "unauthorized", message: Self.refused) }
+        guard ownAccount(username) else {
+            await trust.noteEnrollmentFailure(address: address)
+            throw NativeRPCError(code: "unauthorized", message: Self.refused)
+        }
         guard probes < 2 else { throw NativeRPCError(code: "unavailable", message: Self.busy) }
         let port = Self.port(environment: environment)
         probes += 1

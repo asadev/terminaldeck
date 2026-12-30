@@ -51,6 +51,20 @@ final class Accounts18VaultMigrationTests: XCTestCase {
         let encoded = Data(try ChromiumSafeStorageCipher.encrypt(#"{"version":2,"entries":[]}"#, password: key).base64EncodedString().utf8)
         XCTAssertThrowsError(try BackendAccountVaultMigration.validatedPlain(encoded, password: key))
     }
+    /// 25 Dec: a program somebody else put into the folder of the running helpers never becomes a trusted reader of the key.
+    func testAnUnsignedHelperCopyIsNeverTrustedWithTheStoreKey() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("accounts18-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let copy = BackendHOSTLaunchAgent.keeperExecutable(in: root.appendingPathComponent("host/agents/planted"))
+        try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: copy)
+        XCTAssertEqual(chmod(copy.path, 0o700), 0)
+        let config = try BackendAccountConfiguration(dataDirectory: root, homeDirectory: root, appName: "Accounts18 Fixture",
+            appID: "terminaldeck", helperExecutable: URL(fileURLWithPath: "/usr/bin/true"), inheritedEnvironment: [:])
+        let trusted = BackendAccountVaultRecovery(configuration: config).trustedExecutables
+        XCTAssertTrue(trusted.contains("/usr/bin/true"))
+        XCTAssertFalse(trusted.contains { $0.contains("planted") })
+    }
     func testFreshDevCopyUsesOnlyItsOwnKeyFileAndReopens() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("accounts18-" + UUID().uuidString)
         defer { BackendAccountDevKey.reset(); try? FileManager.default.removeItem(at: root) }

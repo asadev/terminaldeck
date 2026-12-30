@@ -25,6 +25,7 @@ extension NativeCompositionProduction {
         do {
             installed = try await openShim.write(dataRoot: root.dataRoot.path, configPath: sessions.hookEndpoint.configPath)
             sessions.manager.setOpenShim(directory: installed?.directory, browser: installed?.browser)
+            if let problem = await openShim.stopGuardProblem { report("The sessions' guard for pkill and killall could not be written: " + problem) }
             #if TD_HOST_ACCOUNT_BRIDGE && TD_HOST_INTEGRATED
             hostManaged?.acceptOpenShim(installed)
             #endif
@@ -235,6 +236,7 @@ extension NativeCompositionProduction {
                     }
                     report("restore: \(result.started.count) started, \(result.decisions.count) planned")
                 } catch { report("Saved sessions could not be restored: " + error.localizedDescription) }
+                repairInstalledHooks()
             }
         } else if let devices {
             await devices.pageGone()   // TS devices/ipc.ts: a full reload never asked for the old page's pictures
@@ -246,6 +248,9 @@ extension NativeCompositionProduction {
         if let held = try? await root.state.heldSessions() {
             try? await root.registry.publish("sessions:held", arguments: [.array(BackendSessionRestoreCoordinator.reopenableHeld(held).map(\.wireValue))])
         }
+        if restoreStarted { await returnEndedSessions(sessions) }
+        // Commands that went on while the app was closed are known again; the ended ones leave the side panel.
+        await commandRuns?.findAgain()
         // 22 Oct (Reviewer, finding 5): finished jobs a running helper still lists from before this start leave the
         // list after restore, once the page shows its tabs, so the job that was the active tab at quit stays.
         if !finishedJobsSwept, let chats = sessionChats {
@@ -259,6 +264,48 @@ extension NativeCompositionProduction {
                 }
                 await chats.retireFinishedJobs()
             }
+        }
+    }
+
+    /// 27 Dec: a session ended by something outside the app comes back by itself, as this app's own owner (the hosted
+    /// accounts are read for a named caller only). Not while the app quits or the session helper is away or replaced.
+    private func returnEndedSessions(_ sessions: BackendCompositionSessions) async {
+        await sessions.returnEndedSessions(.init(
+            ready: { [weak self] in await self?.mayReturnSessions ?? false },
+            perform: { [weak self] start in
+                #if TD_HOST_ACCOUNT_BRIDGE
+                guard let self else { throw CancellationError() }
+                try await BackendHOSTProfileScope.withContext(wired(authority, "authority").localContext()) { await start() }
+                #else
+                await start()
+                #endif
+            },
+            report: { line in NativeCompositionRoot.note(line) }))
+    }
+    private var mayReturnSessions: Bool {
+        guard !AppModel.shared.isTerminating, !NativeSVResident.shared.explicitStop else { return false }
+        #if TD_HOST_ACCOUNT_BRIDGE && TD_HOST_INTEGRATED
+        return hostManaged?.holdsSessions ?? true
+        #else
+        return true
+        #endif
+    }
+
+    /// hooks.ts `syncInstalledHooks`: once per start, hooks an update left behind (a new event, an old address) are
+    /// made whole, and an AI installed after the person said yes to the hooks gets them too. Hooks they never
+    /// accepted, or that belong to another copy of the app, are left alone (`BackendSessionHookInstallation.sync`).
+    private func repairInstalledHooks() {
+        Task {
+            do {
+                let sessions = try wired(self.sessions, "sessions"), context = try wired(authority, "authority").localContext()
+                #if TD_HOST_ACCOUNT_BRIDGE
+                _ = try await BackendHOSTProfileScope.withContext(context) {
+                    try await sessions.hookRPC.invoke("hooks:sync", args: [], context: context)
+                }
+                #else
+                _ = try await sessions.hookRPC.invoke("hooks:sync", args: [], context: context)
+                #endif
+            } catch { report("The AIs' live-status hooks could not be checked at start: " + error.localizedDescription) }
         }
     }
 

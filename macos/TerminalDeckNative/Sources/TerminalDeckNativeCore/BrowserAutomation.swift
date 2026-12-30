@@ -319,6 +319,9 @@ public enum BrowserPageHooks {
         with("(function(){var h=window[Symbol.for('td.network.v1')];return h?h.configure(/*ARG*/null):null})()", argument: config)
     }
 
+    /// True in a document this Mac itself serves (the page's own `location`, which no script can change).
+    public static let onThisMac = #"/^(localhost|.*\.localhost|127(\.\d{1,3}){3}|\[::1\])$/i.test(String(location.hostname))"#
+
     public static func network(config: [String: Any]) -> String {
         with(networkSource, argument: config)
     }
@@ -629,11 +632,15 @@ public enum BrowserPageHooks {
 public enum BrowserAsyncScripts {
     /// The agent's own script, as an expression (a value, or a function called
     /// with `arg`), else as a function body. The answer comes back as JSON.
-    public static func evaluate(_ script: String, asBody: Bool, limit: Int = 1_000_000) -> String {
+    /// The first line of a script that may run only on a page of this Mac itself: the page can have moved on to another
+    /// site between the check and the run.
+    public static let thisMacOnly = "if (!(\(BrowserPageHooks.onThisMac))) throw new Error('This page is not served by this Mac any more.');\n"
+
+    public static func evaluate(_ script: String, asBody: Bool, limit: Int = 1_000_000, before: String = "") -> String {
         let run = asBody
             ? "var __v = await (async function (arg) {\n" + script + "\n}).call(window, arg);"
             : "var __v = (\n" + script + "\n);\nif (typeof __v === 'function') __v = __v.call(window, arg);\n__v = await __v;"
-        return run + "\n" + serializer + "\nvar __json = JSON.stringify(__ser(__v, 0));\nif (__json === undefined) __json = 'null';\nreturn __json.length > \(limit) ? { truncated: true, chars: __json.length, json: __json.slice(0, \(limit)) } : { json: __json };"
+        return before + run + "\n" + serializer + "\nvar __json = JSON.stringify(__ser(__v, 0));\nif (__json === undefined) __json = 'null';\nreturn __json.length > \(limit) ? { truncated: true, chars: __json.length, json: __json.slice(0, \(limit)) } : { json: __json };"
     }
 
     static let serializer = #"""
@@ -707,6 +714,7 @@ public enum BrowserAsyncScripts {
     """#
 
     /// A function the agent wrote, true when the page is ready (Playwright's waitForFunction).
+    // Asks again on a timer only: a page in a minimised or hidden window gets no animation frames (24 Dec).
     public static func waitForFunction(_ script: String) -> String {
         #"""
         var deadline = Date.now() + Math.max(0, Number(args.timeoutMs) || 0);
@@ -723,7 +731,7 @@ public enum BrowserAsyncScripts {
           try { got = await probe() } catch (e) { failed = String(e && e.message || e) }
           if (got) return { done: true, url: String(location.href) };
           if (Date.now() >= deadline) return { done: false, timedOut: true, error: failed, url: String(location.href) };
-          await new Promise(function (r) { requestAnimationFrame(function () { setTimeout(r, 100) }) });
+          await new Promise(function (r) { setTimeout(r, 100) });
         }
         """#
     }

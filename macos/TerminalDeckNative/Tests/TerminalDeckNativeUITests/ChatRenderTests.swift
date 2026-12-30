@@ -37,9 +37,20 @@ import TerminalDeckNativeCore
         let state = try await model.featureTool("rendering", action: "read", args: .object([.init("request", .string("360"))]))
         XCTAssertEqual(state["bodyPoints"].number, 14)
         XCTAssertEqual(state["avatar"].string, "inline-with-name")
-        XCTAssertEqual(state["tableSidewaysScroll"].bool, true)
+        XCTAssertEqual(state["tableSidewaysScroll"].bool, false)
         XCTAssertEqual(state["codeWrap"].bool, false)
         XCTAssertThrowsError(try model.renderingTool(width: "nan"))
+    }
+    func testTableColumnsStandInsideTheChatWidth() {
+        let header = ["Part", "What it is", "Needs you", "State"]
+        let row = ["M26T01", "the backup of the code and the files that belong to it, a longer line of words", "**your** word about the Mac mini and [the page](https://example.com/a/very/long/address/that/is/not/drawn)", "3"]
+        for available in [CGFloat(380), 650] {
+            let widths = NativeChatTable.columnWidths(header: header, rows: [row], available: available)
+            XCTAssertEqual(widths.count, 4)
+            XCTAssertLessThanOrEqual(widths.reduce(0, +) + 48, available + 0.01)
+            XCTAssertTrue(widths.allSatisfy { $0 >= 72 })
+        }
+        XCTAssertTrue(NativeChatTable.columnWidths(header: (1...7).map { "Column \($0)" }, rows: [], available: 380).isEmpty)
     }
     func testFixtureDrawsNarrowWideLightDarkWithoutHorizontalOverflow() throws {
         XCTAssertFalse(EngineBridge.shared.isReady)

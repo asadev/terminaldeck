@@ -18,8 +18,9 @@ public enum BackendRelayPacketCodec {
     public static let mcpReplyChunkBytes = 60 * 1024
     public static let maximumMCPResponseBytes = 8 * 1024 * 1024
     public static let mcpRelayWaitMilliseconds = 150000
-    public static let mcpRatePerMinute = 120
-    public static let maximumMCPInFlight = 8
+    public static let mcpRatePerMinute = 600
+    /// 26 Dec: AI-app calls this Mac answers at once. Told to the relay with "serving" (a Mac that tells none gets 8).
+    public static let maximumMCPInFlight = 32
     public static let noRequest = Data(repeating: 0, count: 16)
     public static let sealedVersion = RelayWire.sealedVersion
     public static let noiseMessageBytes = 80
@@ -39,12 +40,15 @@ public enum BackendRelayPacketCodec {
         public let authorization: String?
         public let protocolVersion: String?
         public let userAgent: String?
-        public init(pathKey: String?, authorization: String?, protocolVersion: String?, userAgent: String?) {
+        /// 26 Dec: how long the relay held this call while the app was restarting (0: not at all; older relays never say).
+        public let heldMilliseconds: Double
+        public init(pathKey: String?, authorization: String?, protocolVersion: String?, userAgent: String?, heldMilliseconds: Double = 0) {
             self.pathKey = pathKey; self.authorization = authorization; self.protocolVersion = protocolVersion; self.userAgent = userAgent
+            self.heldMilliseconds = heldMilliseconds
         }
         public var value: NativeRPCValue { .object([.init("v", .number(1)), .init("pathKey", pathKey.map(NativeRPCValue.string) ?? .null),
             .init("authorization", authorization.map(NativeRPCValue.string) ?? .null), .init("protocolVersion", protocolVersion.map(NativeRPCValue.string) ?? .null),
-            .init("userAgent", userAgent.map(NativeRPCValue.string) ?? .null)]) }
+            .init("userAgent", userAgent.map(NativeRPCValue.string) ?? .null)] + (heldMilliseconds > 0 ? [.init("heldMs", .number(heldMilliseconds))] : [])) }
     }
     public struct MCPRequest: Equatable, Sendable { public let head: MCPRequestHead; public let body: Data }
     public struct MCPReplyHead: Equatable, Sendable {
@@ -100,7 +104,8 @@ public enum BackendRelayPacketCodec {
     public static func decodeMCPRequest(_ payload: Data) -> MCPRequest? {
         guard let (head, rest) = readHead(payload), head["v"].number == 1 else { return nil }
         return MCPRequest(head: MCPRequestHead(pathKey: head["pathKey"].string, authorization: head["authorization"].string,
-            protocolVersion: head["protocolVersion"].string, userAgent: head["userAgent"].string), body: rest)
+            protocolVersion: head["protocolVersion"].string, userAgent: head["userAgent"].string,
+            heldMilliseconds: head["heldMs"].number.map { $0.isFinite ? min(max($0, 0), 600_000) : 0 } ?? 0), body: rest)
     }
     public static func encodeMCPReply(flags: UInt8, head: MCPReplyHead?, chunk: Data) throws -> Data {
         var result = Data([flags])

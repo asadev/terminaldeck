@@ -64,6 +64,11 @@ enum ROUTINESSkillsCredentialScope {
                       filesystem: BackendFilesystemScope, toolGrant: Set<String>?, approved: Bool) throws -> BackendROUTINESSkillsGrant {
         guard caller.tiers.contains(.read), !original.cancellation.isCancelled else { throw NativeRPCError(code: "not-granted", message: "The caller no longer has access to Skills.") }
         if caller.kind == .local { return .init(readRoots: nil, writeRoots: nil, identity: "local-owner", localOwner: true) }
+        if caller.standsInForHoot, let key = caller.keyID, !key.isEmpty {
+            // Every skill folder Hoot reaches, his own home skills included. The grant still belongs to this key, and
+            // skills are given to agents only while the key's tasks switch is on.
+            return .init(readRoots: nil, writeRoots: nil, identity: "key-as-hoot:" + key, localOwner: true, agentChangesAllowed: caller.tasks)
+        }
         guard !filesystem.unrestricted else { throw NativeRPCError(code: "not-granted", message: "A credential caller cannot inherit the Mac owner's skill access.") }
         var reads = filesystem.readRoots.map(\.path)
         var writes = approved && caller.tiers.contains(.alter) ? filesystem.writeRoots.map(\.path) : []
@@ -162,7 +167,7 @@ extension NativeCompositionProduction {
                 caller = try await currentSessionCaller(native)
                 guard caller.sessionID == core.caller.sessionID, caller.machineID == core.caller.machineID else { throw NativeRPCError(code: "not-granted", message: "The current session registration no longer matches this call.") }
             }
-            if caller.kind == .local { return try ROUTINESSkillsCredentialScope.grant(caller: caller, original: native, filesystem: .local, toolGrant: core.granted, approved: approved) }
+            if caller.reachesLikeHoot { return try ROUTINESSkillsCredentialScope.grant(caller: caller, original: native, filesystem: .local, toolGrant: core.granted, approved: approved) }
             let rpc = try await authority.rpc(native)
             let fs = try await authority.filesystemScope(rpc)
             return try ROUTINESSkillsCredentialScope.grant(caller: caller, original: native, filesystem: fs, toolGrant: core.granted, approved: approved)

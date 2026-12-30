@@ -56,7 +56,7 @@ public actor BackendRoutines21Reports {
     public func reports(_ routineID: String) throws -> [NativeRPCValue] {
         var rows = try read(file(routineID, "-reports.json")).filter { $0["_arrivalDeleted"].bool != true }
         let orphans = rows.indices.filter { rows[$0]["kind"].string == "question" && rows[$0]["status"].string == "pending" && rows[$0]["_arrivalImported"].bool != true && !live.contains(rows[$0]["jobId"].string ?? "") }
-        guard !orphans.isEmpty else { return Array(rows.suffix(Self.keptEntries)).map(BackendArrivalB8HistoryMetadata.currentOnly) }
+        guard !orphans.isEmpty else { return Array(rows.suffix(Self.keptEntries)).map { BackendArrivalB8HistoryMetadata.currentOnly($0).removing("_cloudPortableAt") } }
         for index in orphans {
             rows[index] = rows[index].setting("status", .string("failed"))
             let job = rows[index]["jobId"].string ?? UUID().uuidString.lowercased()
@@ -90,14 +90,23 @@ public actor BackendRoutines21Reports {
             if old["_arrivalImported"].bool == true { current = current.setting("_arrivalImported", .bool(true)) }
             return current
         }
-        let kept = Self.numbered(retainedRows + incoming)
+        let stamped = incoming.map { row -> NativeRPCValue in
+            let old = before.first { $0["id"] == row["id"] }
+            func content(_ value: NativeRPCValue) -> NativeRPCValue {
+                value.removing("_cloudPortableAt").removing("_arrivalB8").removing("_arrivalImported").removing("_arrivalDeleted")
+            }
+            let same = old.map(content) == content(row)
+            return row.setting("_cloudPortableAt", .number(same ? old?["_cloudPortableAt"].number ?? row["at"].number ?? now() : now()))
+        }
+        let kept = Self.numbered(retainedRows + stamped)
         try write(kept, to: file(routineID, "-reports.json"))
         if let scope = arrivalHistoryScope {
           _ = try arrivalB8Capture(device: scope.device, epoch: scope.epoch, subject: scope.subject, authority: scope.authority,
             routineIDs: [routineID])
         }
         arrivalNotices.yield("routineReport")
-        return Array(kept.filter { $0["_arrivalDeleted"].bool != true }.suffix(Self.keptEntries)).map(BackendArrivalB8HistoryMetadata.currentOnly)
+        BackendCloudPortableChanges.changed("routine-report-history")
+        return Array(kept.filter { $0["_arrivalDeleted"].bool != true }.suffix(Self.keptEntries)).map { BackendArrivalB8HistoryMetadata.currentOnly($0).removing("_cloudPortableAt") }
     }
     public func destinations(_ routineID: String) throws -> [Routines21Destination] {
         try read(file(routineID, "-destinations.json")).map { try JSONDecoder().decode(Routines21Destination.self, from: $0.encodedJSON()) }
@@ -280,7 +289,7 @@ extension BackendRoutines21Reports {
         var updated = rows
         for index in rows.indices {
           if rows[index]["_arrivalDeleted"].bool == true { continue }
-          let raw = rows[index].removing("_arrivalB8").removing("_arrivalImported").removing("_arrivalDeleted")
+          let raw = rows[index].removing("_arrivalB8").removing("_arrivalImported").removing("_arrivalDeleted").removing("_cloudPortableAt")
           let record = BackendArrivalHistory.Record(category: .routineReport,
             id: ArrivalBrowserHistoryRecords.identity([routine, raw["id"].string ?? ""]), projectId: raw["projectId"].string,
             value: CloudValue(.object([.init("routineId", .string(routine)), .init("row", raw)])))
@@ -529,7 +538,7 @@ extension BackendRoutines21Reports {
       var entries: [ArrivalEntry] = []
       for (routine, rows) in all.sorted(by: { $0.key < $1.key }) {
         for row in rows where row["_arrivalDeleted"].bool != true {
-          let raw = BackendArrivalB8HistoryMetadata.currentOnly(row)
+          let raw = BackendArrivalB8HistoryMetadata.currentOnly(row).removing("_cloudPortableAt")
           let record = BackendArrivalHistory.Record(category: .routineReport,
             id: ArrivalBrowserHistoryRecords.identity([routine, raw["id"].string ?? ""]), projectId: raw["projectId"].string,
             value: CloudValue(.object([.init("routineId", .string(routine)), .init("row", raw)])))
@@ -691,4 +700,73 @@ extension BackendRoutines21Reports {
     }
     throw BackendArrivalB8Failure.incompleteInventory
   }
+}
+
+
+extension BackendRoutines21Reports {
+    static func cloudPortableReport(_ row: NativeRPCValue, projects: [BackendCloudBrainProjectRoot]) -> NativeRPCValue {
+        var value = BackendCloudPortableRecords.portableHome(row.removing("_arrivalB8").removing("_arrivalImported").removing("_arrivalDeleted").removing("_cloudPortableAt"),
+            fields: ["folder"], importing: false)
+        if let path = row["folder"].string, let project = projects.sorted(by: { $0.path.path.count > $1.path.path.count }).first(where: {
+            path == $0.path.path || path.hasPrefix($0.path.path + "/")
+        }) {
+            value = value.removing("folder").setting("cloudFolderRef", .object([
+                .init("projectId", .string(project.projectId)), .init("rootId", .string(project.rootId)),
+                .init("suffix", .string(String(path.dropFirst(project.path.path.count))))]))
+        }
+        return value
+    }
+    public func cloudPortableRecords(projects: [BackendCloudBrainProjectRoot] = []) throws -> [String: NativeRPCValue] {
+        var result: [String: NativeRPCValue] = [:]
+        for (routine, rows) in try arrivalB8ReadAll() {
+            for row in rows where row["_arrivalDeleted"].bool != true {
+                guard let id = row["id"].string else { continue }
+                result[routine + "/" + Data(id.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_")] = Self.cloudPortableReport(row, projects: projects)
+            }
+        }
+        return result
+    }
+    public func cloudPortableEntries(projects: [BackendCloudBrainProjectRoot] = []) throws -> [String: NativeRPCValue] {
+        var result: [String: NativeRPCValue] = [:]
+        for (routine, rows) in try arrivalB8ReadAll() {
+            for row in rows where row["_arrivalDeleted"].bool != true {
+                guard let id = row["id"].string else { continue }
+                let key = routine + "/" + Data(id.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+                result[key] = BackendCloudPortableRecords.entry(Self.cloudPortableReport(row, projects: projects), at: row["_cloudPortableAt"].number ?? row["at"].number ?? 0)
+            }
+        }
+        return result
+    }
+    public func cloudPortableWrite(_ key: String, value: NativeRPCValue, expecting: NativeRPCValue?, projects: [BackendCloudBrainProjectRoot] = [], at: Double? = nil, requiringWriter: @Sendable () throws -> Void = {}) throws {
+        guard let cut = key.firstIndex(of: "/"), let id = value["id"].string else { throw CloudFailure.invalidRequest }
+        let routine = String(key[..<cut])
+        let expectedKey = routine + "/" + Data(id.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+        guard key == expectedKey else { throw CloudFailure.invalidRequest }
+        let target = try file(routine, "-reports.json")
+        var rows = try read(target)
+        let index = rows.firstIndex { $0["id"].string == id }
+        let before = index.map { Self.cloudPortableReport(rows[$0], projects: projects) }
+        guard CloudBrainRecordAdapter.equal(before, expecting) else { throw CloudFailure.versionChanged }
+        var placed = BackendCloudPortableRecords.portableHome(value, fields: ["folder"], importing: true)
+            .setting("_arrivalImported", .bool(true))
+        if value["cloudFolderRef"].fields != nil {
+            let ref = value["cloudFolderRef"]
+            guard let project = projects.first(where: { $0.projectId == ref["projectId"].string && $0.rootId == ref["rootId"].string }),
+                let suffix = ref["suffix"].string, suffix.isEmpty || suffix.hasPrefix("/") && BackendCloudBrainFilesSource.safeRelative(String(suffix.dropFirst())) else {
+                throw CloudRecordRefusal(reason: "This report waits for its project folder on this Mac.")
+            }
+            placed = placed.removing("cloudFolderRef").setting("folder", .string(project.path.path + suffix))
+        }
+        if let index {
+            if !rows[index]["_arrivalB8"].isNullish { placed = placed.setting("_arrivalB8", rows[index]["_arrivalB8"]) }
+            rows[index] = placed
+        } else { rows.append(placed) }
+        if let at {
+            let index = rows.firstIndex { $0["id"].string == id }!
+            rows[index] = rows[index].setting("_cloudPortableAt", .number(at))
+        }
+        // Imported history is inert; no delivery, follow-up job, or pending-question repair.
+        try requiringWriter()
+        try write(rows, to: target)
+    }
 }

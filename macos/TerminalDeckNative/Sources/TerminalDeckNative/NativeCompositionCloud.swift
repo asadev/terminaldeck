@@ -46,91 +46,112 @@ final class NativeCompositionCloud {
         task = Task { [weak self] in
             for await _ in await service.events() {
                 guard !Task.isCancelled else { return }
-                do {
-                    // `cloud.status` also carries the Cloud page's one summary, so an agent reads what the person sees.
-                    let entries = try await BackendCloudAccountTools.registrations(service: service, now: Int64(Date().timeIntervalSince1970 * 1000), overview: {
-                        await MainActor.run { NativeCloudOverview.current()?.wireValue }
-                    }, contents: {
-                        // `cloud.contents`: the same lists the "See what is in your Cloud" window shows.
-                        await NativeCloudContentsModel.wire()
-                    }, line: {
-                        // Status-line lane: the one status line and the space per kind, as the window shows them.
-                        // Profile edit in place (15 Nov): `profileName` = the name people and agents see, as his profile
-                        // says it now (read only; no tool changes his profile).
-                        await MainActor.run {
-                            var fields = NativeCloudStatusLineModel.shared.wire().fields ?? []
-                            if let name = NativeProfileFacts.current().name { fields.append(.init("profileName", .string(name))) }
-                            return NativeRPCValue.object(fields)
-                        }
-                    }, shelf: { @MainActor in
-                        await NativeCloudShelf.shared.wire()
-                    }, chats: { @MainActor in
-                        await NativeCloudChats.shared.wire()
-                    }, signin: { provider in
-                        await NativeCloudAccount.shared.signIn(provider: provider)
-                    })
-                    guard !Task.isCancelled else { return }
-                    let bundle = try BackendDeckCoreCatalogueBundle(metadata: entries.map(\.0), policies: entries.map { joins.mcpPolicy($0.0, handler: $0.1) })
-                    try joins.replaceContributions(owner: BackendCloudAccountTools.owner, [bundle], policiesWrapped: true)
-                    // Direct callers still pass their existing caller grant; core calls use the wrapped policy above.
-                    try await root.mcp.replaceTools(ownerID: BackendCloudAccountTools.owner, tools: entries)
-                    // Saved passwords join the same way under their own owner id (`registerSecrets`).
-                    try await self?.registerSecrets()
-                    guard !Task.isCancelled else { return }
-                    // Projects and agents (lane A2): ONE read-only tool, `cloud.versions`, only while those rows are
-                    // built for this identity and Cloud is open.
-                    let recordEntries = try await NativeCloudRecords.shared.toolEntries(visible: {
-                        await service.state().offersCloudTools
-                    })
-                    guard !Task.isCancelled else { return }
-                    if !recordEntries.isEmpty || self?.recordsRegistered == true {
-                        let recordBundle = try BackendDeckCoreCatalogueBundle(metadata: recordEntries.map(\.0), policies: recordEntries.map { joins.mcpPolicy($0.0, handler: $0.1) })
-                        try joins.replaceContributions(owner: NativeCloudRecords.toolOwner, [recordBundle], policiesWrapped: true)
-                        try await root.mcp.replaceTools(ownerID: NativeCloudRecords.toolOwner, tools: recordEntries)
-                        self?.recordsRegistered = !recordEntries.isEmpty
-                    }
-                    // Switch to this Mac (step 2): its tool, beside the session tools, under its own owner id.
-                    if !(await service.state().subscription.offers(.cloudTools)) {
-                        if self?.moveRegistered == true {
-                            await root.mcp.removeTools(ownerID: BackendCloudSessionMoveTools.owner)
-                            try joins.replaceContributions(owner: BackendCloudSessionMoveTools.owner, [], policiesWrapped: true)
-                            self?.moveRegistered = false
-                        }
-                        if self?.reachRegistered == true {
-                            await root.mcp.removeTools(ownerID: BackendReachAccountTools.owner)
-                            try joins.replaceContributions(owner: BackendReachAccountTools.owner, [], policiesWrapped: true)
-                            self?.reachRegistered = false
-                        }
-                    }
-                    if await service.state().subscription.offers(.cloudTools), self?.moveRegistered != true {
-                        let moveEntries = try await MainActor.run { try NativeCloudChats.toolEntries() }
-                        let moveBundle = try BackendDeckCoreCatalogueBundle(metadata: moveEntries.map(\.0), policies: moveEntries.map { joins.mcpPolicy($0.0, handler: $0.1) })
-                        try joins.replaceContributions(owner: BackendCloudSessionMoveTools.owner, [moveBundle], policiesWrapped: true)
-                        try await root.mcp.replaceTools(ownerID: BackendCloudSessionMoveTools.owner, tools: moveEntries)
-                        self?.moveRegistered = true
-                    }
-                    // Reach by account: ONE read-only tool, `cloud.reach.status`, while signed in. Nothing switches reach on.
-                    if await service.state().subscription.offers(.cloudTools), self?.reachRegistered != true {
-                        let reachEntries = try await MainActor.run { try NativeReachAccount.shared.toolEntries() }
-                        let reachBundle = try BackendDeckCoreCatalogueBundle(metadata: reachEntries.map(\.0), policies: reachEntries.map { joins.mcpPolicy($0.0, handler: $0.1) })
-                        try joins.replaceContributions(owner: BackendReachAccountTools.owner, [reachBundle], policiesWrapped: true)
-                        try await root.mcp.replaceTools(ownerID: BackendReachAccountTools.owner, tools: reachEntries)
-                        self?.reachRegistered = true
-                    }
-                    // Boot files (lane F): ONE read-only tool, `cloud.boot_files`. Accepting a file is never a tool.
-                    let bootEntries = try await NativeCloudBoot.shared.toolEntries(visible: {
-                        await service.state().offersCloudTools
-                    })
-                    guard !Task.isCancelled else { return }
-                    if !bootEntries.isEmpty || self?.bootRegistered == true {
-                        let bootBundle = try BackendDeckCoreCatalogueBundle(metadata: bootEntries.map(\.0), policies: bootEntries.map { joins.mcpPolicy($0.0, handler: $0.1) })
-                        try joins.replaceContributions(owner: NativeCloudBoot.toolOwner, [bootBundle], policiesWrapped: true)
-                        try await root.mcp.replaceTools(ownerID: NativeCloudBoot.toolOwner, tools: bootEntries)
-                        self?.bootRegistered = !bootEntries.isEmpty
-                    }
-                } catch { NativeCloudAccount.shared.reportFailure() }
+                await self?.registerTools()
             }
         }
+    }
+    /// The registration under way; the next one starts after it, so an older one never ends last.
+    private var registering: Task<Bool, Never>?
+    /// Registers the Cloud tools for the account's state as it is now, and returns when they are in the list.
+    /// False: they could not be registered.
+    @discardableResult
+    func registerTools() async -> Bool {
+        let before = registering
+        let next = Task { [weak self] in _ = await before?.value; return await self?.registerToolsOnce() ?? true }
+        registering = next
+        return await next.value
+    }
+    /// These rows are built on this Mac once Cloud is open: kept in sync here, and Cloud was not switched off for this Mac.
+    private static func expects(_ rows: Set<String>, dataRoot: URL) -> Bool {
+        !NativeCloudBrainRegistration.rowsHere(dataRoot).isDisjoint(with: rows) && NativeCloudAccount.shared.memoryIncluded != false
+    }
+    private func registerToolsOnce() async -> Bool {
+        guard task != nil else { return true }   // signed out meanwhile
+        let service = self.service
+        do {
+            // `cloud.status` also carries the Cloud page's one summary, so an agent reads what the person sees.
+            let entries = try await BackendCloudAccountTools.registrations(service: service, now: Int64(Date().timeIntervalSince1970 * 1000), overview: {
+                await MainActor.run { NativeCloudOverview.current()?.wireValue }
+            }, contents: {
+                // `cloud.contents`: the same lists the "See what is in your Cloud" window shows.
+                await NativeCloudContentsModel.wire()
+            }, line: {
+                // Status-line lane: the one status line and the space per kind, as the window shows them.
+                // Profile edit in place (15 Nov): `profileName` = the name people and agents see, as his profile
+                // says it now (read only; no tool changes his profile).
+                await MainActor.run {
+                    var fields = NativeCloudStatusLineModel.shared.wire().fields ?? []
+                    if let name = NativeProfileFacts.current().name { fields.append(.init("profileName", .string(name))) }
+                    return NativeRPCValue.object(fields)
+                }
+            }, shelf: { @MainActor in
+                await NativeCloudShelf.shared.wire()
+            }, chats: { @MainActor in
+                await NativeCloudChats.shared.wire()
+            }, signin: { provider in
+                await NativeCloudAccount.shared.signIn(provider: provider)
+            })
+            guard task != nil else { return true }
+            let bundle = try BackendDeckCoreCatalogueBundle(metadata: entries.map(\.0), policies: entries.map { joins.mcpPolicy($0.0, handler: $0.1) })
+            try joins.replaceContributions(owner: BackendCloudAccountTools.owner, [bundle], policiesWrapped: true)
+            // Direct callers still pass their existing caller grant; core calls use the wrapped policy above.
+            try await root.mcp.replaceTools(ownerID: BackendCloudAccountTools.owner, tools: entries)
+            // Saved passwords join the same way under their own owner id (`registerSecrets`).
+            try await registerSecrets()
+            guard task != nil else { return true }
+            // Projects and agents (lane A2): ONE read-only tool, `cloud.versions`, only while those rows are
+            // built (or being built) for this identity and Cloud is open.
+            let recordEntries = try await NativeCloudRecords.shared.toolEntries(expected: Self.expects(BackendCloudLeanRecords.rows, dataRoot: root.dataRoot), visible: {
+                await service.state().offersCloudTools
+            })
+            guard task != nil else { return true }
+            if !recordEntries.isEmpty || recordsRegistered == true {
+                let recordBundle = try BackendDeckCoreCatalogueBundle(metadata: recordEntries.map(\.0), policies: recordEntries.map { joins.mcpPolicy($0.0, handler: $0.1) })
+                try joins.replaceContributions(owner: NativeCloudRecords.toolOwner, [recordBundle], policiesWrapped: true)
+                try await root.mcp.replaceTools(ownerID: NativeCloudRecords.toolOwner, tools: recordEntries)
+                recordsRegistered = !recordEntries.isEmpty
+            }
+            // Switch to this Mac (step 2): its tool, beside the session tools, under its own owner id.
+            if !(await service.state().subscription.offers(.cloudTools)) {
+                if moveRegistered == true {
+                    await root.mcp.removeTools(ownerID: BackendCloudSessionMoveTools.owner)
+                    try joins.replaceContributions(owner: BackendCloudSessionMoveTools.owner, [], policiesWrapped: true)
+                    moveRegistered = false
+                }
+                if reachRegistered == true {
+                    await root.mcp.removeTools(ownerID: BackendReachAccountTools.owner)
+                    try joins.replaceContributions(owner: BackendReachAccountTools.owner, [], policiesWrapped: true)
+                    reachRegistered = false
+                }
+            }
+            if await service.state().subscription.offers(.cloudTools), moveRegistered != true {
+                let moveEntries = try await MainActor.run { try NativeCloudChats.toolEntries() }
+                let moveBundle = try BackendDeckCoreCatalogueBundle(metadata: moveEntries.map(\.0), policies: moveEntries.map { joins.mcpPolicy($0.0, handler: $0.1) })
+                try joins.replaceContributions(owner: BackendCloudSessionMoveTools.owner, [moveBundle], policiesWrapped: true)
+                try await root.mcp.replaceTools(ownerID: BackendCloudSessionMoveTools.owner, tools: moveEntries)
+                moveRegistered = true
+            }
+            // Reach by account: ONE read-only tool, `cloud.reach.status`, while signed in. Nothing switches reach on.
+            if await service.state().subscription.offers(.cloudTools), reachRegistered != true {
+                let reachEntries = try await MainActor.run { try NativeReachAccount.shared.toolEntries() }
+                let reachBundle = try BackendDeckCoreCatalogueBundle(metadata: reachEntries.map(\.0), policies: reachEntries.map { joins.mcpPolicy($0.0, handler: $0.1) })
+                try joins.replaceContributions(owner: BackendReachAccountTools.owner, [reachBundle], policiesWrapped: true)
+                try await root.mcp.replaceTools(ownerID: BackendReachAccountTools.owner, tools: reachEntries)
+                reachRegistered = true
+            }
+            // Boot files (lane F): ONE read-only tool, `cloud.boot_files`. Accepting a file is never a tool.
+            let bootEntries = try await NativeCloudBoot.shared.toolEntries(expected: Self.expects([CloudBootFilesFormat.inventoryRow], dataRoot: root.dataRoot), visible: {
+                await service.state().offersCloudTools
+            })
+            guard task != nil else { return true }
+            if !bootEntries.isEmpty || bootRegistered == true {
+                let bootBundle = try BackendDeckCoreCatalogueBundle(metadata: bootEntries.map(\.0), policies: bootEntries.map { joins.mcpPolicy($0.0, handler: $0.1) })
+                try joins.replaceContributions(owner: NativeCloudBoot.toolOwner, [bootBundle], policiesWrapped: true)
+                try await root.mcp.replaceTools(ownerID: NativeCloudBoot.toolOwner, tools: bootEntries)
+                bootRegistered = !bootEntries.isEmpty
+            }
+            return true
+        } catch { NativeCloudAccount.shared.reportFailure(); return false }
     }
     /// Saved passwords' tools under their own owner id: `cloud.secrets` and the read-only `cloud.secrets.status`, only
     /// while this identity's saved passwords are wired and open. Nothing is registered otherwise. Gap 1b (14 Nov): also
@@ -311,5 +332,23 @@ enum NativeCloudLaunch {
     }
     nonisolated static func setTrustMode(_ mode: BackendCloudTrustMode, dataRoot: URL) {
         try? trustModeStore(dataRoot: dataRoot)?.save(mode)
+    }
+}
+
+/// 27 Dec: a Cloud tool that is in the list before its owner is built (about a minute after the start). A call that
+/// comes in between waits for the owner; a call that has to be answered sooner gets its ticket as any long call does.
+@MainActor
+final class NativeCloudLateOwner {
+    nonisolated static let notYet = NativeRPCError(code: "unavailable", message: "Terminal Deck is still opening this part of your Cloud. Try again in a minute.")
+    private var waiting: [UUID: CheckedContinuation<Void, Never>] = [:]
+    func arrived() { let all = waiting.values; waiting = [:]; all.forEach { $0.resume() } }
+    func wait(seconds: Double = 120) async {
+        let id = UUID()
+        let limit = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            self?.waiting.removeValue(forKey: id)?.resume()
+        }
+        await withCheckedContinuation { waiting[id] = $0 }
+        limit.cancel()
     }
 }

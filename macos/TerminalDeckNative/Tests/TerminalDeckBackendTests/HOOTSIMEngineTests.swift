@@ -108,9 +108,12 @@ final class HOOTSIMEngineTests: XCTestCase, @unchecked Sendable {
             if id == "devices.swipe" { args = args.setting("direction", .string("up")) }
             if id == "devices.type" { args = args.setting("text", .string("secret")) }
             if id == "devices.button" { args = args.setting("button", .string("home")) }
+            if id == "devices.steps" { args = args.setting("steps", .array([.object([.init("do", .string("type")), .init("text", .string("secret"))])])) }
+            if id == "devices.set" { args = args.setting("clipboard", .string("secret")) }
             let policy = try await devices.policy(spec, args, context)
             XCTAssertEqual(policy.ownerMustAnswer, spec.tier != .read, id)
             if id == "devices.type" { XCTAssertEqual(policy.loggedArguments["text"].string, "[6 characters]") }
+            XCTAssertFalse(policy.loggedArguments.compact.contains("secret"), id)
         }
         await rig.finish()
     }
@@ -136,6 +139,27 @@ final class HOOTSIMEngineTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(rig.process.captured().isEmpty)
         let policies = await environment.captured()
         XCTAssertTrue(policies.isEmpty)
+        await rig.finish()
+    }
+    /// 26 Dec 2026: a connected agent records the phone it works on, without a session.
+    func testAnAgentRecordsAPhoneWithoutASession() async throws {
+        let rig = try await rig(), environment = HOOTSIMEngineEnvironment(source: BackendDeckToolsMachinesPortContext(.key, key: "k1"))
+        let unnamed = try await call("devices.record", .object([.init("action", .string("start"))]), rig: rig, environment: environment)
+        XCTAssertTrue(unnamed.isError, "it uses no phone yet, so it says which one")
+        let phone = V.object([.init("deviceId", .string(rig.first))])
+        let started = try await call("devices.record", phone.setting("action", .string("start")), rig: rig, environment: environment)
+        XCTAssertFalse(started.isError); XCTAssertEqual(started.structuredContent?["recording"].bool, true)
+        XCTAssertEqual(rig.process.captured().first?[2], String(rig.first.dropFirst(4)))
+        let status = try await call("devices.recording", phone, rig: rig, environment: environment)
+        XCTAssertEqual(status.structuredContent?["recording"].bool, true)
+        // The phone shuts down: the recording ends, and its video is still named.
+        await BackendAppDeviceLifecycle.shared.exited([rig.first])
+        for _ in 0..<100 where rig.process.running { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(rig.process.running)
+        let after = try await call("devices.record", phone.setting("action", .string("stop")), rig: rig, environment: environment)
+        XCTAssertFalse(after.isError); XCTAssertEqual(after.structuredContent?["path"].string, started.structuredContent?["path"].string)
+        let owners = await environment.captured()
+        XCTAssertTrue(owners.allSatisfy { !$0.ownerMustAnswer }, "no question for a connected agent")
         await rig.finish()
     }
     func testHootRecordsTheSecondPhoneThroughTheExistingRecorder() async throws {

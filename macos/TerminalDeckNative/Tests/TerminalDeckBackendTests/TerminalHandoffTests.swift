@@ -176,6 +176,59 @@ final class TerminalHandoffTests: XCTestCase {
         XCTAssertEqual(last?["owner"], .string("mac"))
     }
 
+    /// 24 Dec: a new size of a Claude Code session sends every other device that shows it one finished screen. A first
+    /// open begins with the screen itself; every later one with exactly one full reset, as after a take.
+    func testAnotherDeviceIsSentAFreshScreenThatReplacesTheOldOne() async throws {
+        let rig = try await HandoffRig.make()
+        addTeardownBlock { await rig.finish() }
+        let manager = rig.manager
+        manager.enableCleanRedraws()
+        let script = rig.directory.appendingPathComponent("draws.pl")
+        try TerminalRedrawTests.program.write(to: script, atomically: true, encoding: .utf8)
+        let id = try manager.create(.init(cwd: "/tmp", provider: "claude"),
+                                    spawn: .init(provider: "claude", command: "/usr/bin/perl", args: [script.path], path: "/usr/bin:/bin")).id
+        try await Self.wait { (manager.scrollbackText(id) ?? "").contains("answer 40") }
+        try manager.resize(id, cols: 90, rows: 30)
+        _ = await manager.cleanScreen(id)
+        let phone = try await rig.connect(capabilities: ["terminal.handoff", "device.access"])
+        /// The history of each time the session was sent, one text per `attached`.
+        @Sendable func histories() async -> [String] {
+            var out: [String] = []
+            for row in await phone.wire.all() where row["id"].string == id {
+                if row["t"].string == "attached" { out.append("") }
+                else if row["t"].string == "output", row["replay"] == .bool(true), !out.isEmpty { out[out.count - 1] += row["data"].string ?? "" }
+            }
+            return out
+        }
+        /// Everything it was sent, written by a device that never clears by itself (the web version).
+        func shown(cols: Int, rows: Int) async -> [String] {
+            let probe = BackendTerminalProbe(cols: cols, rows: rows)
+            for row in await phone.wire.all() where row["id"].string == id && row["t"].string == "output" { probe.feed(row["data"].string ?? "") }
+            return TerminalRedrawTests.text(probe)
+        }
+        try await rig.send(phone, "attach", [.init("id", .string(id)), .init("cols", .number(60)), .init("rows", .number(30))])
+        try await Self.wait { await !phone.wire.rows("status").filter { $0["id"].string == id }.isEmpty }
+        let opened = await histories()
+        XCTAssertEqual(opened.first?.contains("\u{1b}c"), false, "a first open is as it was")
+
+        for (index, cols) in [100, 60].enumerated() {
+            let before = await histories().count, done = await phone.wire.rows("status").count
+            if index == 0 { XCTAssertTrue(try manager.macUsed(id, cols: cols, rows: 30)) } // the Mac takes it: sent unasked
+            else { try await rig.send(phone, "take", [.init("id", .string(id)), .init("cols", .number(Double(cols))), .init("rows", .number(30))]) }
+            try await Self.wait { await histories().count > before }
+            _ = await manager.cleanScreen(id)
+            try await Self.wait { await phone.wire.rows("status").count > done }
+            try await Task.sleep(for: .milliseconds(300))
+            for text in await histories().dropFirst(before) {
+                XCTAssertTrue(text.hasPrefix("\u{1b}c")); XCTAssertEqual(text.components(separatedBy: "\u{1b}c").count, 2, "exactly one reset")
+            }
+            let rows = await shown(cols: cols, rows: 30)
+            XCTAssertEqual((1...40).filter { n in rows.filter { $0.contains("answer \(n) ") }.count != 1 }, [], rows.joined(separator: "\n"))
+            let last = await histories().last ?? ""
+            XCTAssertEqual(String(last.dropFirst(2)), manager.remount(id), "the same text after it")
+        }
+    }
+
     func testTakeIsReadLevelAndParsedLikeResize() throws {
         XCTAssertTrue(BackendINT2PhoneAccessLevel.look.permits("take"), "a phone that may look may choose where it looks")
         XCTAssertTrue(BackendRemoteProtocol.capabilities.contains("terminal.handoff"))
@@ -268,6 +321,7 @@ private actor HandoffWire {
     private(set) var closes = 0
     func receive(_ text: String) throws { frames.append(try NativeRPCValue.parseJSON(Data(text.utf8))) }
     func close() { closes += 1 }
+    func all() -> [NativeRPCValue] { frames }
     func rows(_ type: String) -> [NativeRPCValue] { frames.filter { $0["t"].string == type } }
     func types() -> [String] { frames.compactMap { $0["t"].string } }
 }

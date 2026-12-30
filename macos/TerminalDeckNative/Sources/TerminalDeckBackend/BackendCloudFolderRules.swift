@@ -157,12 +157,16 @@ struct CloudFolderWalk: Sendable {
     var bytes: Int64 = 0
     var present = true
     var reliable = true
+    /// Project folders: the projects (by key) this look did not walk, or not to the end. Nothing is said about their files.
+    var notWalked: Set<String> = []
 
     static func run(_ root: URL) -> CloudFolderWalk { run(root, kind: .cloudFolder) }
     /// `kind` gives the rules (path rule, size, count); `prefix` is put before every path (a project folder's key/name/).
     /// `tracked`: paths (from the project folder, with `trackedPrefix` before this root's own paths) that git tracks;
     /// they are left out (they come from GitHub).
-    static func run(_ root: URL, kind: CloudFileKind, prefix: String = "", tracked: Set<String>? = nil, trackedPrefix: String = "", projectRoots: CloudFolderRoots? = nil) -> CloudFolderWalk {
+    /// `travelling`: what the last look found. The path rule only reads the path, so a path it let through then is not
+    /// asked again (s65: the rule and the spelling of every path were over half of a look at 72,000 files).
+    static func run(_ root: URL, kind: CloudFileKind, prefix: String = "", tracked: Set<String>? = nil, trackedPrefix: String = "", projectRoots: CloudFolderRoots? = nil, travelling: [String: Entry] = [:]) -> CloudFolderWalk {
         var walk = CloudFolderWalk()
         let projects = kind.pathRule != nil
         var info = stat()
@@ -174,18 +178,24 @@ struct CloudFolderWalk: Sendable {
         guard let e = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in problems.count += 1; return true }) else {
             walk.reliable = false; return walk
         }
-        let base = root.standardizedFileURL.path
+        let base = root.standardizedFileURL.path, inBase = base + "/", wanted = Set(keys)
+        // Plain letters only: two spellings of an accent are one key here, and the rule refuses one of them.
+        func refusal(_ relative: String) -> CloudFolderSkip? {
+            relative.utf8.allSatisfy({ $0 < 128 }) && travelling[relative] != nil ? nil : kind.refusal(relative)
+        }
         let chosen: Set<String>? = projects ? fm.contents(atPath: root.appendingPathComponent(CloudProjectFoldersRules.listFile).path)
             .flatMap { String(data: $0, encoding: .utf8) }
             .map { Set($0.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }) } : nil
         for case let url as URL in e {
-            let path = url.standardizedFileURL.path
-            guard path.hasPrefix(base + "/") else { problems.count += 1; continue }
-            let inside = String(path.dropFirst(base.count + 1))
+            // The walk's own paths are already plain; only a root behind a system link (/var, /tmp) needs the long way.
+            var path = url.path
+            if !path.hasPrefix(inBase) { path = url.standardizedFileURL.path }
+            guard path.hasPrefix(inBase) else { problems.count += 1; continue }
+            let inside = String(path.dropFirst(inBase.count))
             let relative = prefix + inside
             if let chosen, !chosen.contains(String(inside.split(separator: "/")[0])) { e.skipDescendants(); continue }
-            guard let values = try? url.resourceValues(forKeys: Set(keys)) else { problems.count += 1; continue }
-            if projects, projectRoots != nil, let why = kind.refusal(relative) {
+            guard let values = try? url.resourceValues(forKeys: wanted) else { problems.count += 1; continue }
+            if projects, projectRoots != nil, let why = refusal(relative) {
                 if values.isDirectory == true { e.skipDescendants() }
                 walk.skipped[why, default: 0] += 1; walk.excludedPaths.insert(relative); continue
             }
@@ -203,10 +213,12 @@ struct CloudFolderWalk: Sendable {
                 walk.skipped[.link, default: 0] += 1; walk.excludedPaths.insert(relative); continue
             }
             if values.isDirectory == true {
-                let name = url.lastPathComponent.lowercased()
+                // 28 Dec: from the path at hand. The address type asks the disk again for every last name, and that was
+                // two fifths of a look at his project folders.
+                let name = inside[(inside.lastIndex(of: "/").map(inside.index(after:)) ?? inside.startIndex)...].lowercased()
                 if projects {
                     // Project folders: only what is rebuilt or comes from git stays; hidden folders travel too.
-                    if CloudProjectFoldersRules.neverFolders.contains(name) || CloudProjectFoldersRules.isCheckout(url) {
+                    if CloudProjectFoldersRules.neverFolders.contains(name) || CloudProjectFoldersRules.isCheckout(path: path) {
                         walk.skipped[.rebuildable, default: 0] += 1; e.skipDescendants(); walk.excludedPaths.insert(relative)
                     }
                     continue
@@ -219,7 +231,8 @@ struct CloudFolderWalk: Sendable {
                 walk.skipped[.rebuildable, default: 0] += 1; walk.excludedPaths.insert(relative); continue
             }
             guard values.isRegularFile == true else { walk.skipped[.notAFile, default: 0] += 1; walk.excludedPaths.insert(relative); continue }
-            if let why = kind.refusal(relative) {
+            // Already asked above for project folders.
+            if !(projects && projectRoots != nil), let why = refusal(relative) {
                 walk.skipped[why, default: 0] += 1; walk.excludedPaths.insert(relative)
                 if why == .secret { walk.secretNames.append(url.lastPathComponent) }
                 if why == .name, !relative.utf8.elementsEqual(relative.precomposedStringWithCanonicalMapping.utf8) {
@@ -278,6 +291,28 @@ enum CloudFolderDisk {
         }
         return false
     }
+    /// d24 perf: one of these paths is on disk under another spelling (`readme.md` for `README.md`, `docs` for `Docs`).
+    /// `caseClash` for many paths at once: each folder is listed once, and the disk itself says whether a name that is not
+    /// listed as asked is there all the same.
+    static func otherSpelling(_ root: URL, _ paths: Set<String>) -> Bool {
+        var listings: [String: Set<String>] = [:]
+        for path in paths {
+            guard let parts = CloudBootFilesRules.parts(path) else { continue }
+            var folder = root.path
+            for name in parts {
+                let names = listings[folder] ?? Set((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [])
+                listings[folder] = names
+                let next = folder + "/" + name
+                guard names.contains(name) else {
+                    var info = stat()
+                    if lstat(next, &info) == 0 { return true }
+                    break
+                }
+                folder = next
+            }
+        }
+        return false
+    }
     /// Review 14 Nov (point 8): the path is a folder here, or one of its folders is a file here.
     static func fileFolderClash(_ root: URL, _ relative: String) -> Bool {
         var info = stat()
@@ -310,8 +345,9 @@ enum CloudFolderDisk {
         let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else { return .blocked }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        guard let data = try? handle.readToEnd() else { return .blocked }
-        return .file(data)
+        // 25 Dec: `readToEnd` answers nil for a file with nothing in it. That read as "blocked", so an empty file never
+        // went up, without a word, and kept a whole look at his project folders due every minute (671 files on the mini).
+        do { return .file(try handle.readToEnd() ?? Data()) } catch { return .blocked }
     }
     static func modified(_ root: URL, _ relative: String) -> Int64? {
         guard let date = (try? FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(relative).path))?[.modificationDate] as? Date else { return nil }
@@ -660,7 +696,8 @@ extension CloudFileDeleteRecords {
         return .init(preparationId: BackendCloudBrainMemoryHash.uuid(BackendCloudBrainMemoryHash.bytes(try CloudWire.canonical(operations))), operations: operations, files: [])
     }
     static func apply(_ prepared: CloudPreparedImport, origin: CloudImportOrigin, engine: BackendCloudBrainFiles,
-                      db: BackendCloudBrainFilesDatabase, row: String, isolation: isolated (any Actor)? = #isolation) async throws -> CloudImportReceipt {
+                      db: BackendCloudBrainFilesDatabase, row: String, retainingOnly: Bool = false,
+                      isolation: isolated (any Actor)? = #isolation) async throws -> CloudImportReceipt {
         let again = try await prepare(prepared.operations, files: prepared.files, engine: engine)
         guard again.preparationId == prepared.preparationId else { throw CloudFailure.idReused }
         try db.exec("CREATE TABLE IF NOT EXISTS file_delete_receipts(id TEXT PRIMARY KEY, body BLOB NOT NULL, engine BLOB);")
@@ -670,7 +707,7 @@ extension CloudFileDeleteRecords {
         var receipt: CloudImportReceipt?
         if !engineOperations.isEmpty {
             let enginePrepared = try await engine.validateIncoming(engineOperations, files: [])
-            receipt = try await engine.applyPrepared(enginePrepared, origin: origin)
+            receipt = try await engine.applyPrepared(enginePrepared, origin: origin, retainingOnly: retainingOnly)
         }
         let results = (receipt?.results ?? []) + prepared.operations.filter(isAbout).map { CloudItemResult(entityId: $0.entityId, status: .applied) }
         let result = CloudImportReceipt(preparationId: prepared.preparationId, inventoryRow: row, results: results,
@@ -704,6 +741,8 @@ extension BackendCloudBrainFiles {
     /// An owner may have moved an imported private copy into the keeper Bin later in this SAME pack. The ordinary
     /// verifier rightly rejects a missing destination; this narrow fallback proves the retained bytes and that exact
     /// archived version's keeper bytes instead. It never treats an arbitrary missing destination as verified.
+    /// 26 Dec: also where a later version of the same file replaced this one before the removal: this one's bytes are
+    /// retained (checked first), the removed one's lie in the keeper Bin.
     func verifyOwnedRemovalReceipt(_ receipt: CloudImportReceipt, binnedHashes: Set<String>) throws -> CloudVerification {
         let db = try database()
         guard let saved = try db.first("SELECT body FROM receipts WHERE id=?", [.text(receipt.preparationId)])?.data(0),
@@ -712,17 +751,21 @@ extension BackendCloudBrainFiles {
         }
         var reasons: [String] = []
         for row in try db.rows("""
-            SELECT r.raw_hash,r.destination,r.local_hash,r.kind,r.source_id,r.relative
+            SELECT r.raw_hash,r.destination,r.local_hash,r.kind,r.source_id,r.relative,r.version
             FROM receipt_resources x JOIN resources r ON r.store_id=x.store_id AND r.key=x.key AND r.version=x.version
             WHERE x.preparation=?
             """, [.text(receipt.preparationId)]) {
             if row.text(3) == "archive" { continue }
             guard retainedBytes(row.text(0)) != nil else { reasons.append("A retained copy is missing or changed."); continue }
             guard let destination = row.string(1), let hash = row.string(2) else { continue }
-            if (try? BackendCloudBrainMemoryHash.file(URL(fileURLWithPath: destination))) == hash { continue }
+            let there = try? BackendCloudBrainMemoryHash.file(URL(fileURLWithPath: destination))
+            if there == hash { continue }
+            // Replaced by the version in use now, chosen by the owner (`keptBeside`): that one is whole and retained too.
+            if let there, let used = try db.first("SELECT hash,raw_hash FROM files WHERE source_id=? AND path=? AND version!=? AND archived=0 AND pending=0",
+                [.text(row.text(4)), .text(row.text(5)), .text(row.text(6))]), used.text(0) == there, retainedBytes(used.text(1)) != nil { continue }
             let archived = try db.first("SELECT raw_hash FROM files WHERE source_id=? AND path=? AND archived=1",
                 [.text(row.text(4)), .text(row.text(5))])?.string(0)
-            guard archived == hash, binnedHashes.contains(hash) else {
+            guard let archived, binnedHashes.contains(archived) else {
                 reasons.append("A placed file does not match what was saved."); continue
             }
         }
@@ -731,6 +774,31 @@ extension BackendCloudBrainFiles {
 }
 
 extension BackendCloudBrainFiles {
+    /// fix9 C07: does one of these versions, or an ancestor of theirs held here (this Mac's own journal or what arrived,
+    /// history kept aside included), hold exactly these bytes? Bounded walk: a long offline run still answers quickly.
+    func descends(sourceId: String, relative: String, from versions: [String], rawHash: String) throws -> Bool {
+        let db = try database()
+        var queue = versions, seen = Set<String>()
+        while let version = queue.popLast(), seen.count < 512 {
+            guard seen.insert(version).inserted else { continue }
+            for row in try db.rows("""
+                SELECT raw_hash,parents FROM journal WHERE source_id=? AND path=? AND version=? AND kind='put'
+                UNION ALL SELECT raw_hash,parents FROM resources WHERE source_id=? AND relative=? AND version=? AND kind='put'
+                """, [.text(sourceId), .text(relative), .text(version), .text(sourceId), .text(relative), .text(version)]) {
+                if row.text(0) == rawHash { return true }
+                queue += Self.strings(row.text(1))
+            }
+        }
+        return false
+    }
+    /// fix9 C08: the newest head this engine holds for a path, a removal included (`currentVersion` leaves those out).
+    func headIncludingRemoved(sourceId: String, relative: String) throws -> (info: VersionInfo, removed: Bool)? {
+        try database().first("SELECT version,parents,created_at,raw_hash,origin_device,archived FROM files WHERE source_id=? AND path=?",
+                             [.text(sourceId), .text(relative)]).map {
+            (VersionInfo(version: $0.text(0), parents: Self.strings($0.text(1)), createdAt: $0.int(2), rawHash: $0.text(3), originDevice: $0.text(4)),
+             $0.int(5) != 0)
+        }
+    }
     /// Review 15 Nov (point 12): has this path ever held these bytes, in this Mac's own journal or in what arrived? One
     /// query per file (a branch switch can bring back hundreds of files at once).
     func knownVersion(sourceId: String, relative: String, rawHash: String) throws -> Bool {

@@ -20,6 +20,8 @@ public actor BackendRemoteServeCredentials {
     public static let maximumRequestBytes = 16 * 1024
     private struct Row { let device: String; var session: String? }
     private let root: URL
+    /// The one git server the login belongs to (`BackendGitHubAuthenticator.host`).
+    private let gitHost: String
     private let hostCredential: @Sendable () async -> Login?
     private let bind: @Sendable (BackendRemoteServeCredentialHTTP) async throws -> Int
     private var ownDevice: (@Sendable (String) async -> Bool)?
@@ -33,9 +35,10 @@ public actor BackendRemoteServeCredentials {
     // each calling module, and a debug link can pair one copy's code with another copy's
     // frame size ("freed pointer was not the last allocation" at launch, 10 Oct). The
     // defaults live in the body instead, so only this module ever emits them.
-    public init(directory: URL, hostCredential: (@Sendable () async -> Login?)? = nil,
+    public init(directory: URL, gitHost: String = "github.com", hostCredential: (@Sendable () async -> Login?)? = nil,
                 bind: (@Sendable (BackendRemoteServeCredentialHTTP) async throws -> Int)? = nil) {
         root = directory
+        self.gitHost = gitHost.lowercased()
         self.hostCredential = hostCredential ?? { nil }
         self.bind = bind ?? { try await $0.start() }
     }
@@ -65,11 +68,14 @@ public actor BackendRemoteServeCredentials {
     }
     public func address() -> String? { addressValue }
     public func openGuestSession(deviceID: String) async throws -> Grant {
+        guard BackendMacConfinement.validDeviceKey(deviceID) else { throw NativeRPCError.invalidArguments("Guest Git needs a valid device") }
         let url = await start()
         let key = try BackendRemoteTrustStorage.random(32).map { String(format: "%02x", $0) }.joined()
         grants[key] = Row(device: deviceID, session: nil)
-        let directory = BackendRemoteServeGitGuest.directory(root: root, deviceKey: Self.deviceKey(deviceID))
-        let link = url.map { BackendRemoteServeGitGuest.Link(url: $0, key: key, helper: root.appendingPathComponent(BackendRemoteServeGitGuest.helperFile).path) }
+        // Inside the device's own home, the one folder of the app its fence opens to it (BackendMacConfinement).
+        let home = root.appendingPathComponent("device-home", isDirectory: true).appendingPathComponent(deviceID, isDirectory: true)
+        let directory = BackendRemoteServeGitGuest.directory(root: home, deviceKey: Self.deviceKey(deviceID))
+        let link = url.map { BackendRemoteServeGitGuest.Link(url: $0, key: key, helper: directory.appendingPathComponent(BackendRemoteServeGitGuest.helperFile).path) }
         do { return Grant(key: key, environment: try BackendRemoteServeGitGuest.prepare(.init(directory: directory, link: link))) }
         catch { grants[key] = nil; throw error }
     }
@@ -108,7 +114,11 @@ public actor BackendRemoteServeCredentials {
     }
     public func request(key: String, text: String) async -> String {
         guard let grant = grants[key], !stopped else { return "!This session is not set up to use a GitHub account." }
-        guard BackendRemoteServeCredentialParser.parse(text) != nil else { return "!That request did not say which host it needed a login for." }
+        guard let query = BackendRemoteServeCredentialParser.parse(text) else { return "!That request did not say which host it needed a login for." }
+        // Git names whichever server it talks to (a submodule's too); the GitHub login goes to GitHub over https only.
+        guard query.protocolName.lowercased() == "https", query.host.lowercased() == gitHost else {
+            return "!This machine only shares its GitHub login, and only with https://\(gitHost)."
+        }
         // Fails closed: until the owner check is installed, no device is treated as this Mac's own.
         guard let ownDevice else { return "!This machine is still starting. Try again in a moment." }
         guard await ownDevice(grant.device) else { return "!This machine's GitHub account is not shared with other devices. Push with a token scoped to that one repository." }

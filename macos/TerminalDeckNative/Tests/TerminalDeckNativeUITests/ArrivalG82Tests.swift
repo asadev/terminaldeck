@@ -850,12 +850,30 @@ final class ArrivalG82Tests: XCTestCase {
   // read the lists for this Mac's own packs again while no row was added since a look that found none. (3) `flushQueue`
   // reads a pack waiting to be committed and the next queued records only when a record is queued (`hasQueued`). What is
   // sent, fetched and applied, the order, the slices, the catch-up and the park rules are unchanged.
+  // Renewed 26 Dec (lane/s31-small): the four sums had not been renewed since 15 Dec (the import file: 27 Nov) although the
+  // files changed in finished work. Nothing was changed for this renewal. What changed since each old sum, for the
+  // Reviewer (`git log 035f55379..`, `086770ff3..`, `eb527effb..`, `d4563a22e..` of the file):
+  // - CloudSyncEngine: 32 commits, 16 to 25 Dec (migration catch-up, fix9 to fix12, the d24 speed work with up to three packs
+  //   on the way and an own release after a restart, five file pieces per pack, only waiting rows read). Its send, release
+  //   and catch-up paths DID change.
+  // - CloudSyncGiveBack: one commit, 8ae5418da (25 Dec), ten lines.
+  // - BackendCloudBootFilesApply: 8 commits, 16 to 25 Dec (backlog decisions through read failures, the newest-file rule for
+  //   held versions, parked history, freed held history, only changed instruction folders looked at).
+  // - BackendCloudBrainFilesImport: 5 commits, 22 and 23 Dec (key-file read-back, parked history, instruction assets, guards
+  //   of project history, arrivals kept).
+  // CloudSetupSteps and the two setup functions are byte-identical to before.
+  // Renewed 26 Dec for the join of four lanes the Reviewer read (Mac 0.23.7.28):
+  // - CloudSyncEngine: lane/s31-load (two uploads under way, one question confirms several packs, one save per sent pack, the
+  //   carried number of waiting bytes), lane/s31-copies (`compactIfDue` counts empty space inside pages), lane/s31-space-mac
+  //   (`nameSpaceIfDue`, cleared packs leave the lists), and after the join: the question reaches no position, an outdated
+  //   measurement is dropped, a pack whose position was cleared is confirmed by its receipt.
+  // - CloudSyncGiveBack: lane/s31-copies (`emptyInsidePages`, a read of its own; nothing else changed).
   private static let preserved: [(String, String)] = [
-    ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncEngine.swift", "97528362175d74a2e43431e1669c115c4e29c118ed19c432db6b4ec7890a0b6e"),
-    ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncGiveBack.swift", "50d0cf5b316b886b8b3abba8584beb396bbfde675460578e35c4b1d229cad0b8"),
+    ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncEngine.swift", "83cf6bc6b2243c2806a8b7a946c68a30841416401697fa514da19a2cc25b85b5"),
+    ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncGiveBack.swift", "a9c5cedd7b1a6a43c500f635ac23e88d2dbd960e9bcf1daf2d8f62eb4daa052f"),
     ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSetupSteps.swift", "2c7068c4d37123caa00a259de01f43bcf62f4428cf89b28fc89f9f9d4873745a"),
-    ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBootFilesApply.swift", "9cdf0c2162452cac4333a74625032d9ef21985784aceb048d3a4b7558162e5c3"),
-    ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBrainFilesImport.swift", "5eeb5993cf589fbf5dc75f23fc43e69c6ae7551ea0c5610d996575f6221f07d6")
+    ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBootFilesApply.swift", "b55df6a490dbb97e7ae862750def1454defde36cb74c19e8df083701abeb9141"),
+    ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBrainFilesImport.swift", "9b8db262563555307e941505ae912a9312fb69394303a67cc85d948c8b2b232c")
   ]
   private static let setupBodies: [(String, String)] = [
     ("enableOnce", "61936a3fe96cca17766710aa027b0e497275aa432ffb4c4a6ea3cc697c398468"),

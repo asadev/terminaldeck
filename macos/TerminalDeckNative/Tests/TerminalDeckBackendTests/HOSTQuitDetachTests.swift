@@ -81,13 +81,44 @@ final class HOSTQuitDetachTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(Darwin.kill(fixture.keptPID, 0), -1); XCTAssertEqual(errno, ESRCH)
     }
 
+    /// 25 Dec: a stopped host used to stay for its 30-second grace, and an app opened in that time adopted it.
+    func testAStoppedHostLeavesAsSoonAsItsAppIsGone() async throws {
+        let left = expectation(description: "the stopped host leaves at once")
+        let fixture = try await Fixture.make(self, onIdle: { left.fulfill() })
+        defer { fixture.close() }
+        XCTAssertFalse(fixture.app.prepareShutdown(stopHosted: true))
+        fixture.app.beginShutdown()
+        let drained = await fixture.app.drain(); XCTAssertTrue(drained)
+        // Still there for the app that asked: it reads the result of the stop.
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(fixture.client.sameHostAnswers())
+        fixture.client.detach() // the app has quit
+        await fulfillment(of: [left], timeout: 10)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.paths.socket))
+    }
+
+    /// 25 Dec: a stop that is not confirmed left the host refusing every new session until the Mac was restarted.
+    func testAStopThatIsNotConfirmedLeavesTheHostTakingSessions() async throws {
+        let fixture = try await Fixture.make(self)
+        defer { fixture.close() }
+        fixture.server.setDrainCleanup { throw BackendHOSTFailure.unavailable }
+        XCTAssertThrowsError(try fixture.client.stopAll())
+        let input = BackendCreateSessionInput(cwd: fixture.root.path, provider: "shell")
+        let spec = BackendSpawnSpec(provider: "shell", command: "/bin/sh", args: ["-c", "read line"], path: "/usr/bin:/bin")
+        let again = try fixture.client.create(.init(id: UUID().uuidString.lowercased(), input: input, spawn: spec,
+            inheritedEnvironment: ["HOME": fixture.root.path], openShim: nil))
+        XCTAssertNotNil(fixture.helper.pidOf(again.id))
+        fixture.server.setDrainCleanup {}
+        XCTAssertNoThrow(try fixture.client.stopAll())
+    }
+
     private struct Fixture {
         let root: URL, paths: BackendHOSTPaths, helper: BackendPTYManager, server: BackendHOSTServer
         let client: BackendHOSTClient, app: BackendPTYManager
         let kept: BackendSessionMeta, keptPID: Int32, local: BackendSessionMeta, localPID: Int32
         func close() { client.detach(); server.stopListening(); helper.beginShutdown(); app.beginShutdown() }
 
-        static func make(_ test: XCTestCase) async throws -> Fixture {
+        static func make(_ test: XCTestCase, onIdle: @escaping @Sendable () -> Void = {}) async throws -> Fixture {
             let root = URL(fileURLWithPath: "/tmp", isDirectory: true).resolvingSymlinksInPath().appendingPathComponent("tdh-live-" + UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
             test.addTeardownBlock { try? FileManager.default.removeItem(at: root) }
@@ -95,7 +126,7 @@ final class HOSTQuitDetachTests: XCTestCase, @unchecked Sendable {
             // The session host side (the launchd helper's manager in the product).
             let helper = BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in })
             let server = try BackendHOSTServer(paths: paths, hostVersion: "quit-fixture-v1", manager: helper,
-                launch: { try helper.hostCreate($0) }, snapshot: { helper.hostSnapshot($0) }, onIdle: {})
+                launch: { try helper.hostCreate($0) }, snapshot: { helper.hostSnapshot($0) }, onIdle: onIdle)
             // The app side: its own manager with the host attached, exactly as NativeCompositionINT2HOSTCore does.
             let client = try BackendHOSTClient(paths: paths)
             let app = BackendPTYManager(inheritedEnvironment: ["HOME": root.path, "LANG": "en_US.UTF-8"], onEvent: { _ in })

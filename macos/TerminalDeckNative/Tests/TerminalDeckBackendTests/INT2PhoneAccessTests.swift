@@ -57,6 +57,30 @@ struct INT2PhoneAccessTests {
         do { try await trust.setPhoneAccess("unknown", level: .full); Issue.record("Unknown device received Full") } catch {}
         await trust.close()
     }
+    /// Asad's lost phone: switching device access off must leave the list, and Remove, on the Devices page.
+    @Test func switchingRemoteAccessOffKeepsTheDeviceListAndRemove() async throws {
+        let (directory, trust, device) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = device.device.id
+        try await trust.approve(id, kind: .mine)
+        try await trust.setPhoneAccess(id, level: .full)
+        let host = BackendRemoteHost(trust: trust, manager: BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in }),
+            state: NativeStateStore(), home: directory.path, hostName: "Test", appVersion: "test", privateRoots: [])
+        try await host.start()
+        let code = try await trust.createPairingOffer()
+        await host.stop()
+        #expect(await trust.listDevices().map(\.id) == [id])
+        #expect(await trust.phoneAccess(id) == .full)
+        // What was handed out while it was on is over.
+        do { _ = try await trust.redeem(code.token, name: "Late", address: "test", publicKey: nil); Issue.record("A code outlived the switch") } catch {}
+        #expect(try await trust.revoke(id))
+        // On again: the lost phone stays out.
+        try await host.start()
+        do { _ = try await trust.verify(device.credential, address: "test", peerKey: nil); Issue.record("A removed device was let in") } catch {}
+        await host.stop()
+        await trust.close()
+        #expect(await trust.listDevices().isEmpty)
+    }
     @Test func persistedGrantRevocationAndUnknownValueFailClosed() async throws {
         let (directory, trust, device) = try await fixture()
         defer { try? FileManager.default.removeItem(at: directory) }

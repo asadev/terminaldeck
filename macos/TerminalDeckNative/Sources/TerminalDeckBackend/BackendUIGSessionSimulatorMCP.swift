@@ -22,11 +22,26 @@ public struct BackendUIGSessionSimulatorMCP: Sendable {
         guard context.actsAsOwner else { throw BackendUIGSessionSimulatorAttachments.refused("Device attachments can be managed only by the person at this Mac.") }
         return try args["sessionId"].requireString("sessionId", nonempty: true)
     }
+    /// These work on the session's own phone when it names none, as devices_open_app does.
+    private static let ownPhoneByDefault: Set<String> = ["devices.steps", "devices.log", "devices.set"]
+    private func withOwnPhone(_ context: BackendDeckToolsMachinesContext, tool: String, args: NativeRPCValue) async throws -> NativeRPCValue {
+        guard context.kind == .session, Self.ownPhoneByDefault.contains(tool), args.fields != nil, args["deviceId"].isNullish else { return args }
+        let id = try session(context, args: args)
+        try await attachments.refresh(service: service)
+        let mine = try await attachments.attached(sessionID: id).compactMap(\.deviceID)
+        guard mine.count <= 1 else { throw BackendUIGSessionSimulatorAttachments.refused("Two devices are attached. Say which one (deviceId).") }
+        guard let phone = mine.first else {
+            throw BackendUIGSessionSimulatorAttachments.refused("No device is in this session’s phone panel yet. Call devices_open_app first to show one there.")
+        }
+        return args.setting("deviceId", .string(phone))
+    }
     /// A session drives only its own devices (up to two). `deviceId` may be a device's id or its name.
     private func scoped(_ context: BackendDeckToolsMachinesContext, tool: String, args: NativeRPCValue, cancellation: BackendMCPCancellation) async throws -> (BackendDeckToolsMachinesDevices, [BackendUIGSessionSimulatorTicket], NativeRPCValue) {
         let takingMacPicture = tool == "devices.screenshot" && args["deviceId"].string?.hasPrefix("mac:") == true
+        // A window of an app on this Mac, for Hoot and a key that stands in for Hoot only.
+        let usingMacWindow = BackendMacAppTarget.looksLikeOne(args["deviceId"].string) && BackendDeckToolsMacAppWindows.permits(context)
         let localPictures: BackendDeckToolsMacPictures?
-        if tool == "devices.list" || takingMacPicture, let macPictures, BackendDeckToolsMacPictures.permits(context),
+        if tool == "devices.list" || takingMacPicture || usingMacWindow, let macPictures, BackendDeckToolsMacPictures.permits(context),
            await macPictures.authorize(context) {
             localPictures = macPictures
         } else {
@@ -74,6 +89,7 @@ public struct BackendUIGSessionSimulatorMCP: Sendable {
                 var prepared: BackendDeckToolsMachinesPolicy?
                 do {
                     let context = try await environment.context(for: call)
+                    let args = try await withOwnPhone(context, tool: row.spec.id, args: args)
                     try await environment.validate(arguments: args, schema: row.spec.inputSchema)
                     let (devices, tickets, driven) = try await scoped(context, tool: row.spec.id, args: args, cancellation: call.cancellation)
                     let policy = try await devices.policy(row.spec, driven, context); prepared = policy
@@ -108,22 +124,46 @@ public struct BackendUIGSessionSimulatorMCP: Sendable {
         if let ticket = tickets.first { return ticket }
         return try await attachments.snapshot(sessionID: target)
     }
+    /// Without a session: the device named, or the one this agent uses when it is only one.
+    private func recordedDevice(_ me: BackendAppDeviceUser, args: NativeRPCValue) async throws -> String {
+        if !args["deviceId"].isNullish { return try BackendDeckToolsMachinesDeviceRules.id(args) }
+        let mine = await service.users().filter { me.isSame($0.value) }.map(\.key)
+        guard mine.count == 1, let id = mine.first else {
+            throw BackendUIGSessionSimulatorAttachments.refused(mine.isEmpty ? "Say which device to record (deviceId), or name a session." : "You use more than one device. Say which one (deviceId).")
+        }
+        return id
+    }
     private func recordingDefinitions(environment: any BackendDeckToolsMachinesEnvironment) throws -> [BackendDeckToolsDefinition] {
         guard let recording else { return [] }
         return try [false, true].map { changes in
             let id = changes ? "devices.record" : "devices.recording"
             var properties: [NativeRPCValue.Field] = [.init("sessionId", .object([.init("type", .string("string"))])),
-                .init("deviceId", .object([.init("type", .string("string")), .init("description", .string("Which attached device. Required when the session has two devices."))]))]
+                .init("deviceId", .object([.init("type", .string("string")), .init("description", .string("Which device. Required when the session has two devices. Without a session: the device to record, by default the one you use."))]))]
             if changes { properties.append(.init("action", .object([.init("type", .string("string")), .init("enum", .array([.string("start"), .string("stop")]))]))) }
             let schema: NativeRPCValue = .object([.init("type", .string("object")), .init("properties", .object(properties)),
                 .init("required", .array(changes ? [.string("action")] : [])), .init("additionalProperties", .bool(false))])
-            let title = changes ? "Record this session’s phone screen" : "Read this session’s recording status"
-            let spec = try BackendMCPTool(id: id, wireName: changes ? "devices_record" : "devices_recording", description: title + ". Uses the session phone panel’s existing recorder for a running iOS simulator or Android device on this Mac. Sessions omit sessionId; owner callers name a live local session. Name deviceId when two devices are attached. When Hoot calls, start and stop count as a change; they run when its permission mode allows them. Videos save in the app’s Pictures folder.", inputSchema: schema, tier: changes ? .act : .read, advertised: false)
+            let title = changes ? "Record a phone’s screen" : "Read a phone’s recording status"
+            let spec = try BackendMCPTool(id: id, wireName: changes ? "devices_record" : "devices_recording", description: title + ". Records a running iOS simulator or Android device on this Mac, as the phone panel does. Sessions omit sessionId and record their own phone. A connected agent or Hoot needs no session: leave sessionId out and name the deviceId; the page Screens says that it records, and the recording ends with stop, when the device shuts down, or after two hours. With sessionId it is that session’s phone; name deviceId when two devices are attached. When Hoot calls, start and stop count as a change; they run when its permission mode allows them. Videos save in the app’s Pictures folder.", inputSchema: schema, tier: changes ? .act : .read, advertised: false)
             return BackendDeckToolsDefinition(spec: spec, title: title, index: spec.description) { call, args in
                 var prepared: BackendDeckToolsMachinesPolicy?
                 do {
                     let context = try await environment.context(for: call)
                     try await environment.validate(arguments: args, schema: spec.inputSchema)
+                    if context.actsAsOwner, args["sessionId"].string?.isEmpty != false {
+                        let me = BackendAppDeviceUser.of(context), id = try await recordedDevice(me, args: args)
+                        let policy = BackendDeckToolsMachinesPolicy(tool: spec, arguments: args, loggedArguments: args,
+                            tier: spec.tier, ownerMustAnswer: changes && context.kind == .local,
+                            spends: changes ? "device-input" : "changes", sentence: title)
+                        prepared = policy
+                        return try await environment.execute(context: context, policy: policy) {
+                            if call.cancellation.isCancelled { throw CancellationError() }
+                            let value: NativeRPCValue
+                            if !changes { value = try await recording.status(device: id) }
+                            else if args["action"].string == "start" { value = try await recording.start(device: id, by: me, cancellation: call.cancellation) }
+                            else { value = try await recording.stop(device: id) }
+                            return .init(value, .object([.init("deviceId", .string(id)), .init("recording", value["recording"])]))
+                        }
+                    }
                     let ticket = try await recordingTicket(context, args: args)
                     let policy = BackendDeckToolsMachinesPolicy(tool: spec, arguments: args, loggedArguments: args,
                         tier: spec.tier, ownerMustAnswer: changes && context.kind == .local,

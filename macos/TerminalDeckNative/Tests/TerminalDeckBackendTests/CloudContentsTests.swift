@@ -20,6 +20,23 @@ struct CloudContentsTests {
         #expect(BackendCloudContentsBuilder.build(contents: F.contents(now: now), snapshot: closed, now: now) == nil)
     }
 
+    /// s65: his page has thousands of entries with one name, and each one's number was looked for from the start (30 s of a core).
+    @Test func manyEntriesWithOneNameKeepTheirNumbersAndAreNamedQuickly() throws {
+        let whole = F.contents(now: now)
+        let one = try #require(whole.items.first { $0.key.domain == CloudSecretsDomain.server.rawValue })
+        let items = (0..<8_000).map { n in
+            CloudSyncContents.Item(key: .init(domain: one.key.domain, sourceId: one.key.sourceId, recordId: "fixture-" + String(n), projectId: nil),
+                                   changes: one.changes, standing: .inCloud)
+        }
+        let contents = CloudSyncContents(thisDevice: whole.thisDevice, items: items, packs: whole.packs, held: whole.held, refused: whole.refused)
+        let began = ContinuousClock.now
+        let built = try #require(BackendCloudContentsBuilder.build(contents: contents, snapshot: F.snapshot(now: now), names: F.names, now: now))
+        #expect(ContinuousClock.now - began < .seconds(10))
+        let ids = built.model.items(.passwords).map(\.id)
+        let base = try #require(ids.min { $0.count < $1.count })
+        #expect(Set(ids) == Set([base] + (2...8_000).map { base + " (\($0))" }))
+    }
+
     @Test func devicesShowNamesDatesAndOnePlainState() throws {
         let devices = try built().model.devices
         #expect(devices.map(\.name) == ["Studio Mac", "MacBook Pro", "Office iMac", "Mac mini"])

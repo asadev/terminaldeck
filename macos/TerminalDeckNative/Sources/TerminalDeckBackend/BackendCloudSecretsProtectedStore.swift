@@ -101,13 +101,15 @@ public actor BackendCloudSecretsProtectedStore: CloudSecretsLocalKeyPort, CloudS
         let highest = min(max(own, seen), 10_000)
         try await removeKeys(Array(1...max(highest, 1)))
     }
+    /// Room for everything the book may hold: 256 answered devices and 256 checked wrapping keys (about 60 KB).
+    static let maximumBookBytes = 131_072
     public func handOverBook() async throws -> CloudSecretsHandOverBook? {
         guard let bytes = try await bookRead() else { return nil }
-        return try CloudWire.decode(CloudSecretsHandOverBook.self, from: bytes, maximumBytes: 32_768)
+        return try CloudWire.decode(CloudSecretsHandOverBook.self, from: bytes, maximumBytes: Self.maximumBookBytes)
     }
     public func saveHandOverBook(_ book: CloudSecretsHandOverBook) async throws {
         let bytes = try JSONEncoder().encode(book)
-        guard bytes.count <= 32_768 else { throw CloudFailure.invalidRequest }
+        guard bytes.count <= Self.maximumBookBytes else { throw CloudFailure.invalidRequest }
         try await bookWrite(bytes)
         // Read back: a book that did not land is not "written" (condition a).
         guard try await handOverBook() == book else { throw CloudFailure.checksumMismatch }

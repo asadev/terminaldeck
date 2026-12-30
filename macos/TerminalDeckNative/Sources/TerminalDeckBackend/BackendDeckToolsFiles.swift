@@ -8,10 +8,20 @@ public protocol BackendDeckToolsFilesRuntime: Sendable {
     func knownFolder(_ path: String, caller: BackendMCPCallContext) async throws -> String
     func requireSession(_ id: String, caller: BackendMCPCallContext) async throws -> NativeRPCValue
     func startedByCopilot(_ id: String, caller: BackendMCPCallContext) async throws -> Bool
+    /// One of our own tools just answered this path to this same key.
+    func answered(_ path: String, caller: BackendMCPCallContext) async throws -> Bool
+    /// The files an access key never gets the content of; nil for every other caller.
+    func keyClosed(_ caller: BackendMCPCallContext) async throws -> BackendKeyClosedFiles?
     func boundary(_ id: String) async throws -> BackendDeviceBoundary?
     func authorize(_ caller: BackendMCPCallContext, tool: String, tier: BackendMCPTier,
                    summary: String, arguments: NativeRPCValue) async throws
     func completed(_ caller: BackendMCPCallContext, tool: String, summary: NativeRPCValue) async throws
+    /// A development server this call started: an access key hears when it is ready, failed or stopped, and may stop it.
+    /// True when it will hear.
+    func devServerStarted(_ state: NativeRPCValue, folder: String, dev: BackendDevServers?, context: NativeRPCContext, caller: BackendMCPCallContext) async -> Bool
+}
+public extension BackendDeckToolsFilesRuntime {
+    func devServerStarted(_ state: NativeRPCValue, folder: String, dev: BackendDevServers?, context: NativeRPCContext, caller: BackendMCPCallContext) async -> Bool { false }
 }
 
 /// Existing filesystem services implement the disk work; this adapter adds the
@@ -23,21 +33,33 @@ public protocol BackendDeckToolsFilesProvider: Sendable {
     func invalidate(root: String) async
     func ignore(root: String, action: String, path: String?, directory: Bool, paths: [String], context: NativeRPCContext) async throws -> NativeRPCValue
     func stage(name: String, bytes: Data) async -> NativeRPCValue
+    /// A file by its full path; `read` names it inside a folder.
+    func readFile(_ path: String, context: NativeRPCContext) async throws -> NativeRPCValue
+    /// One part of a file as it is. Without `root`, `path` is the full path.
+    func filePart(root: String?, path: String, number: Int, context: NativeRPCContext) async throws -> BackendFilePart
+    func stagePart(name: String, sha256: String, part: Int, last: Bool, bytes: Data) async throws -> BackendFileUploadOutcome
     func isDirectory(_ path: String, context: NativeRPCContext) async throws -> Bool?
     func bringIn(source: String, folder: String, context: NativeRPCContext) async throws -> String
 }
 public struct BackendDeckToolsFilesService: BackendDeckToolsFilesProvider, Sendable {
     public let files: BackendFilesystemService
     public let transfers: BackendFilesystemTransfers
-    public init(files: BackendFilesystemService, transfers: BackendFilesystemTransfers) {
-        self.files = files; self.transfers = transfers
+    let uploads: BackendFileUploadParts
+    public init(files: BackendFilesystemService, transfers: BackendFilesystemTransfers) { self.init(files: files, transfers: transfers, uploads: .shared) }
+    init(files: BackendFilesystemService, transfers: BackendFilesystemTransfers, uploads: BackendFileUploadParts) {
+        self.files = files; self.transfers = transfers; self.uploads = uploads
     }
     public func list(root: String, relative: String, showIgnored: Bool, withStats: Bool, context: NativeRPCContext) async throws -> NativeRPCValue { try await files.list(root:root,relative:relative,options:.init(showIgnored:showIgnored,withStats:withStats),context:context) }
     public func read(root: String, relative: String, context: NativeRPCContext) async throws -> NativeRPCValue { try await files.read(root:root,relative:relative,context:context,refuseCredentials:true) }
     public func projectFiles(root: String, refresh: Bool, context: NativeRPCContext) async throws -> NativeRPCValue { try await files.projectFiles(root:root,refresh:refresh,context:context) }
     public func invalidate(root: String) async { await files.invalidate(root:root) }
     public func ignore(root: String, action: String, path: String?, directory: Bool, paths: [String], context: NativeRPCContext) async throws -> NativeRPCValue { try await files.ignore(root:root,action:action,path:path,directory:directory,paths:paths,context:context) }
-    public func stage(name: String, bytes: Data) async -> NativeRPCValue { await transfers.stage(name:name,bytes:bytes) }
+    public func stage(name: String, bytes: Data) async -> NativeRPCValue {
+        if let folder = try? await transfers.uploadsFolder(), BackendDeckToolsFiles.secretPlace(folder.path) != nil {
+            return .object([.init("ok", .bool(false)), .init("message", .string("The upload folder is a credential folder, so nothing is saved there."))])
+        }
+        return await transfers.stage(name:name,bytes:bytes)
+    }
     public func isDirectory(_ path: String, context: NativeRPCContext) async throws -> Bool? { try await files.isDirectory(path,context:context) }
     public func bringIn(source: String, folder: String, context: NativeRPCContext) async throws -> String { try await transfers.bringIn(source:source,folder:folder,context:context,refuseCredentials:true) }
 }
@@ -104,7 +126,7 @@ public enum BackendDeckToolsFiles {
         let bytes = Data(base64Encoded: text) ?? Data()
         guard !bytes.isEmpty else { throw A.bad("the file is empty") }
         guard bytes.count <= maxUploadBytes else {
-            throw A.bad("that file is \(bytes.count) bytes; at most \(maxUploadBytes) can be sent this way. A larger one has to reach this machine some other way — a shared folder, a download a session runs.")
+            throw A.bad("that file is \(bytes.count) bytes; at most \(maxUploadBytes) can be sent in one call. Send it in parts: `part` from 1, `last` on the last one, and `sha256` of the whole file on every part.")
         }
         return bytes
     }
@@ -139,10 +161,19 @@ public enum BackendDeckToolsFiles {
             ("service-account", "a Google service-account JSON is a private key with a filename", #"service-account[^/]*\.json$"#)
         ]
         for (name, why, pattern) in shapes where path.range(of: "(^|/)" + pattern, options: .regularExpression) != nil { return SecretShape(name: name, why: why) }
+        if BackendSignInStores.holds(path) { return SecretShape(name: BackendSignInStores.name, why: BackendSignInStores.why) }
         return nil
     }
-    private static func refuseSecret(_ path: String) throws {
-        if let shape = secretShape(path) {
+    /// The same shapes over a full path, as it is written and with its links resolved: a file named "config" is a
+    /// credential file when its folder is ~/.ssh, whichever folder the caller named.
+    static func secretPlace(_ path: String) -> SecretShape? {
+        if let shape = secretShape(path) { return shape }
+        guard path.hasPrefix("/"), let real = try? BackendFilesystemAuthority.canonical(URL(fileURLWithPath: path), mustExist: false).path else { return nil }
+        return secretShape(real)
+    }
+    private static func refuseSecret(_ path: String, _ closed: BackendKeyClosedFiles? = nil) throws {
+        if let closed, closed.closesFile(path) { throw A.bad(BackendKeyClosedFiles.sentence(path)) }
+        if let shape = secretPlace(path) {
             throw A.bad("\(path) is a credential file (\(shape.name): \(shape.why)), and its contents are not handed out through these tools. The person can open it themselves.")
         }
     }
@@ -154,18 +185,31 @@ public enum BackendDeckToolsFiles {
     private static func call(_ id: String, args: NativeRPCValue, caller: BackendMCPCallContext,
                              service: any BackendDeckToolsFilesProvider, runtime: any BackendDeckToolsFilesRuntime) async throws -> (NativeRPCValue, NativeRPCValue) {
         try Task.checkCancellation()
-        let rpc = try await runtime.rpc(caller)
-        var cwd = "", rel = "", action = "", paths: [String] = [], bytes = Data()
+        let rpc = try await runtime.rpc(caller), closed = try await runtime.keyClosed(caller)
+        var cwd = "", rel = "", action = "", paths: [String] = [], bytes = Data(), direct: String?
+        var piece: BackendDeckToolsFilesPart?
         var tier: BackendMCPTier = id == "files.upload" || id == "sessions.attach" ? .act : .read
         // Source precheck before the actual tier/consent/log gate.
         switch id {
+        case "files.read" where (try? A.str(args, "path"))?.hasPrefix("/") == true:
+            // A full path: one a tool of ours just answered to this key, or, without cwd, any file in a folder this caller may name.
+            let named = try A.str(args, "path"), place = URL(fileURLWithPath: named).standardizedFileURL
+            if try await runtime.answered(named, caller: caller) { direct = named; cwd = place.deletingLastPathComponent().path; rel = place.lastPathComponent }
+            else {
+                let given = try A.optStr(args, "cwd")
+                cwd = try await runtime.knownFolder(given ?? place.deletingLastPathComponent().path, caller: caller)
+                guard given == nil else { throw A.bad("path must be relative to the project folder; to name a file by its full path, leave cwd out") }
+                rel = place.lastPathComponent
+            }
+            try refuseSecret(named, closed); try refuseSecret(cwd + "/" + rel, closed)
         case "files.list", "files.read", "files.find", "files.ignored":
             cwd = try await runtime.knownFolder(A.str(args, "cwd"), caller: caller)
+            try refuseSecret(cwd)
             if id == "files.list" { rel = try relative(A.optStr(args, "path")) }
-            if id == "files.read" { rel = try relative(A.str(args, "path")); try refuseSecret(rel) }
+            if id == "files.read" { rel = try relative(A.str(args, "path")); try refuseSecret(cwd + "/" + rel, closed); try refuseSecret(rel) }
             if id == "files.find" { _ = try A.str(args, "query") }
             if id == "files.ignored" { action = try ignoreAction(args) }
-        case "files.upload": bytes = try decodeUpload(args)
+        case "files.upload": bytes = try decodeUpload(args); piece = try BackendDeckToolsFilesPart.named(args, bytes: bytes)
         case "sessions.attach":
             paths = try attachPaths(args)
             // control.ts only raises tiers. The source's no-path escalation
@@ -176,10 +220,10 @@ public enum BackendDeckToolsFiles {
         let summaryText: String
         switch id {
         case "files.list": summaryText = "List \(try A.optStr(args, "path") ?? "the top") of \(try A.optStr(args, "cwd") ?? "?")"
-        case "files.read": summaryText = "Read \(try A.optStr(args, "path") ?? "?") in \(try A.optStr(args, "cwd") ?? "?")"
+        case "files.read": summaryText = "Read \(rel) in \(cwd)"
         case "files.find": summaryText = "Find “\(try A.optStr(args, "query") ?? "?")” in \(try A.optStr(args, "cwd") ?? "?")"
         case "files.ignored": summaryText = "Read the ignore rules of \(try A.optStr(args, "cwd") ?? "?")"
-        case "files.upload": summaryText = "Save \(try A.optStr(args, "name") ?? "a file") on this machine"
+        case "files.upload": summaryText = "Save \(piece.map { "part \($0.number) of " } ?? "")\(try A.optStr(args, "name") ?? "a file") on this machine"
         default: summaryText = paths.isEmpty ? "Check what session \(try A.optStr(args, "sessionId") ?? "?") can read" : "Give session \(try A.optStr(args, "sessionId") ?? "?") \(paths.joined(separator: ", "))"
         }
         let logArgs = id == "files.upload" ? args.setting("contentBase64", .string("[\(args["contentBase64"].string?.utf16.count ?? 0) base64 characters]")) : args
@@ -195,16 +239,7 @@ public enum BackendDeckToolsFiles {
             return (o([("cwd", .string(cwd)), ("path", .string(rel)), ("entries", entries), ("truncated", listing["truncated"])]), o([("cwd", .string(cwd)), ("path", .string(rel)), ("entries", .number(Double(entries.elements?.count ?? 0)))]))
         case "files.read":
             if rel.isEmpty { throw A.bad("path must name a file") }
-            let read = try await service.read(root: cwd, relative: rel, context: rpc)
-            if read["kind"].string != "text" { return (read.setting("cwd", .string(cwd)), o([("cwd", .string(cwd)), ("path", .string(rel)), ("kind", read["kind"])])) }
-            let from = try A.optInt(args, "fromLine", 1, 1, 9_007_199_254_740_991), count = try A.optInt(args, "lines", 400, 1, 2000)
-            let lines = (read["text"].string ?? "").replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-            let end = min(lines.count, from - 1 + count)
-            let page = from - 1 < end ? lines[(from - 1)..<end].joined(separator: "\n") : ""
-            let cut = page.utf16.count > 60_000
-            var value = o([("cwd", .string(cwd)), ("path", .string(rel)), ("bytes", read["bytes"]), ("totalLines", read["lines"]), ("fromLine", .number(Double(from))), ("toLine", .number(Double(end))), ("more", .bool(end < lines.count || cut)), ("text", .string(BackendDeckToolsSupport.slice(page, 0, 60_000)))])
-            if cut { value = value.setting("charsCut", .bool(true)) }
-            return (value, o([("cwd", .string(cwd)), ("path", .string(rel)), ("fromLine", .number(Double(from))), ("toLine", .number(Double(end)))]))
+            return try await BackendDeckToolsFilesRead.answer(args, cwd: cwd, relative: rel, direct: direct, service: service, context: rpc)
         case "files.find":
             let words = try A.str(args, "query").lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
             let list = try await service.projectFiles(root: cwd, refresh: A.optBool(args, "refresh", false), context: rpc)
@@ -225,6 +260,13 @@ public enum BackendDeckToolsFiles {
             let result = try await service.ignore(root: cwd, action: action, path: path, directory: A.optBool(args, "isFolder", false), paths: [], context: rpc)
             return (result, o([("cwd", .string(cwd)), ("action", .string(action))]))
         case "files.upload":
+            if let piece {
+                switch try await service.stagePart(name: try A.str(args, "name"), sha256: piece.sha256, part: piece.number, last: piece.last, bytes: bytes) {
+                case .waiting(let received, let missing): return (piece.waiting(received: received, missing: missing), o([("part", .number(Double(piece.number))), ("bytes", .number(Double(bytes.count)))]))
+                case .saved(let path, let size):
+                    return (o([("path", .string(path)), ("bytes", .number(Double(size))), ("sha256", .string(piece.sha256)), ("complete", .bool(true)), ("mention", .string(mention(path, directory: false)))]), o([("bytes", .number(Double(size)))]))
+                }
+            }
             let staged = await service.stage(name: try A.str(args, "name"), bytes: bytes)
             guard staged["ok"].bool == true, let path = staged["path"].string else { throw A.bad(staged["message"].string ?? "The upload could not be saved") }
             return (o([("path", .string(path)), ("bytes", .number(Double(bytes.count))), ("mention", .string(mention(path, directory: false)))]), o([("bytes", .number(Double(bytes.count)))]))
@@ -234,7 +276,8 @@ public enum BackendDeckToolsFiles {
             var attached: [NativeRPCValue] = [], refused: [NativeRPCValue] = []
             for path in paths {
                 var why: String?
-                if let shape = secretShape(path) { why = "it is a credential file (\(shape.name))" }
+                if closed?.closesFile(path) == true { why = BackendKeyClosedFiles.sentence(path) }
+                else if let shape = secretPlace(path) { why = "it is a credential file (\(shape.name))" }
                 else {
                     let directory: Bool?
                     do { directory = try await service.isDirectory(path, context: rpc) }

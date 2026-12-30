@@ -1,6 +1,5 @@
 import Foundation
 import AppKit
-import Security
 import IOKit.ps
 import SystemConfiguration
 import TerminalDeckNativeCore
@@ -16,69 +15,6 @@ struct HelperFailure: Error, LocalizedError {
 func requireText(_ args: [String: Any], _ names: String...) throws -> String {
     for name in names { if let value = args[name] as? String { return value } }
     throw HelperFailure(message: "The native helper is missing a required string argument.")
-}
-
-func storagePassword(_ args: [String: Any], mayCreate: Bool) throws -> Data {
-    let name = try requireText(args, "appName")
-    guard !name.isEmpty else { throw HelperFailure(message: "The safe-storage app name is empty.") }
-    let service = name + " Safe Storage"
-    let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: service,
-        kSecAttrAccount as String: name,
-        kSecReturnData as String: true,
-        kSecMatchLimit as String: kSecMatchLimitOne,
-        kSecUseAuthenticationUI as String: (args["allowInteraction"] as? Bool == true)
-            ? kSecUseAuthenticationUIAllow : kSecUseAuthenticationUIFail,
-    ]
-    // Also covers the legacy file-based Keychain ACL used by Electron.
-    let interaction = args["allowInteraction"] as? Bool == true
-    SecKeychainSetUserInteractionAllowed(interaction)
-    var item: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &item)
-    if status == errSecSuccess {
-        guard let password = item as? Data, !password.isEmpty else {
-            throw HelperFailure(message: "The safe-storage Keychain item is empty. Existing encrypted data needs its original key.")
-        }
-        return password
-    }
-    if status == errSecItemNotFound, mayCreate, args["createIfMissing"] as? Bool == true {
-        var random = [UInt8](repeating: 0, count: 16)
-        guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else {
-            throw HelperFailure(message: "macOS could not generate a safe-storage key.")
-        }
-        // Chromium stores the base64 text of 16 random bytes as its password.
-        let password = Data(Data(random).base64EncodedString().utf8)
-        let attributes: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: name,
-            kSecValueData as String: password,
-        ]
-        let addStatus = SecItemAdd(attributes as CFDictionary, nil)
-        if addStatus == errSecDuplicateItem {
-            // Another invocation created it first. Use that item, never replace it.
-            return try storagePassword(args, mayCreate: false)
-        }
-        guard addStatus == errSecSuccess else { throw keychainFailure(addStatus) }
-        return password
-    }
-    throw keychainFailure(status)
-}
-
-func keychainFailure(_ status: OSStatus) -> HelperFailure {
-    let detail: String
-    switch status {
-    case errSecItemNotFound:
-        detail = "The original safe-storage Keychain item was not found. Restore its original key to read existing encrypted data."
-    case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
-        detail = "macOS denied this helper access to the safe-storage Keychain item. Authorize the signed native helper in Keychain Access; the original encryption key must be kept."
-    case errSecNotAvailable:
-        detail = "The macOS Keychain is unavailable. Unlock the login Keychain and try again."
-    default:
-        detail = "macOS could not read the safe-storage Keychain item."
-    }
-    return HelperFailure(message: "\(detail) (Keychain status \(status).)")
 }
 
 func batteryPower() throws -> Bool {
@@ -221,19 +157,8 @@ func execute(_ operation: String, _ args: [String: Any]) throws -> Any {
             "shouldUseInvertedColorScheme": NSWorkspace.shared.accessibilityDisplayShouldInvertColors,
             "shouldUseReducedTransparency": NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
         ]
-    case "safeStorage:available":
-        _ = try storagePassword(args, mayCreate: true)
-        return true
-    case "safeStorage:encrypt":
-        let text = try requireText(args, "text", "value", "string")
-        let password = try storagePassword(args, mayCreate: true)
-        return try ChromiumSafeStorageCipher.encrypt(text, password: password).base64EncodedString()
-    case "safeStorage:decrypt":
-        let encoded = try requireText(args, "base64", "data", "value")
-        guard let blob = Data(base64Encoded: encoded) else { throw HelperFailure(message: "The safe-storage blob is not valid base64.") }
-        // A missing read key must never silently create a new, incompatible one.
-        let password = try storagePassword(args, mayCreate: false)
-        return try ChromiumSafeStorageCipher.decrypt(blob, password: password)
+    // No safeStorage operation: this signed helper may be allowed to read the app's key in the Keychain, so it never
+    // opens saved logins for whoever runs it. The app reads its own store itself.
     case "image:transform": return try imageTransform(args)
     default: throw HelperFailure(message: "The native helper does not support operation '\(operation)'.")
     }

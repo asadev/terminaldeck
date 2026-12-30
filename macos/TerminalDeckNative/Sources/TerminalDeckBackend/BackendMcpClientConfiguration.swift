@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import TerminalDeckNativeCore
 
@@ -21,6 +22,32 @@ enum BackendMcpClientValue {
     static func failure(_ message: String) -> NativeRPCValue { result(false, message) }
     static func result(_ ok: Bool, _ message: String) -> NativeRPCValue { .object([.init("ok", .bool(ok)), .init("message", .string(message))]) }
     static func error(_ message: String) -> NativeRPCError { .init(code: "mcp", message: message) }
+}
+
+/// The MCP servers last read from a settings file, in memory only, valid for exactly that version of the file.
+private final class CloudDefinitionsRead: @unchecked Sendable {
+    /// Which file this is and when it last changed; any write, replacement or restored date changes it.
+    struct Mark: Equatable {
+        let device: Int32, inode: UInt64, size: Int64, changed: [Int]
+        init?(_ path: String) {
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            device = info.st_dev; inode = info.st_ino; size = info.st_size
+            changed = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec, info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+        }
+    }
+    static let shared = CloudDefinitionsRead()
+    private let lock = NSLock()
+    private var kept: [String: (mark: Mark, value: NativeRPCValue)] = [:]
+    func value(_ key: String, _ mark: Mark) -> NativeRPCValue? {
+        lock.withLock { kept[key].flatMap { $0.mark == mark ? $0.value : nil } }
+    }
+    func keep(_ key: String, _ mark: Mark, _ value: NativeRPCValue) {
+        lock.withLock {
+            if kept.count >= 64, kept[key] == nil { kept.removeAll() }
+            kept[key] = (mark, value)
+        }
+    }
 }
 
 public struct BackendMcpClientConfiguration: Sendable {
@@ -149,9 +176,18 @@ public struct BackendMcpClientConfiguration: Sendable {
             path = URL(fileURLWithPath: project).appendingPathComponent(".mcp.json").path
         default: throw CloudFailure.invalidRequest
         }
+        // A large settings file is read and parsed once per version of it, not at every question about one server.
+        let key = [scope, project ?? "", path].joined(separator: "\u{0}"), before = CloudDefinitionsRead.Mark(path)
+        if let before, let kept = CloudDefinitionsRead.shared.value(key, before) { return kept }
         guard let data = try BackendAccountFiles.boundedRead(URL(fileURLWithPath: path), maximum: Self.maximumConfigBytes) else { return nil }
         let root = try NativeRPCValue.parseJSON(data, maximumBytes: Self.maximumConfigBytes)
         guard root.fields != nil else { throw CloudFailure.invalidRequest }
+        let answer = try Self.cloudDefinitions(root, scope: scope, project: project)
+        // Kept only when the file did not move while it was read.
+        if let before, CloudDefinitionsRead.Mark(path) == before { CloudDefinitionsRead.shared.keep(key, before, answer) }
+        return answer
+    }
+    private static func cloudDefinitions(_ root: NativeRPCValue, scope: String, project: String?) throws -> NativeRPCValue {
         let definitions: NativeRPCValue
         if scope == "local" {
             guard let project else { throw CloudFailure.invalidRequest }

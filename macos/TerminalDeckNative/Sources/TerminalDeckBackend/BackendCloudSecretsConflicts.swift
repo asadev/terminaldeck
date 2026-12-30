@@ -2,9 +2,13 @@ import Darwin
 import Foundation
 import TerminalDeckNativeCore
 
-/// Permanent local conflict copies contain only the original sealed operation.
+/// Local conflict copies contain only the original sealed operation.
 /// They survive SYNC cursor advancement and never materialize a remote secret.
+/// fix11 D16: an AI sign-in is never set aside (each Mac keeps and renews its own by design). Copies already kept
+/// stay as they are: nothing of his is removed by this store on its own (23 Dec).
 public actor BackendCloudSecretsConflicts {
+    /// Sources whose value differs on each Mac by design: the other Mac's value is not a version of this Mac's.
+    public static let perMacSources: Set<String> = ["provider-logins"]
     private let directory: URL
     private let requireWriter: @Sendable () throws -> Void
     public init(dataRoot: URL, requireWriter: @escaping @Sendable () throws -> Void) {
@@ -13,6 +17,7 @@ public actor BackendCloudSecretsConflicts {
     }
     public func retain(_ operation: CloudOperation) throws {
         try requireWriter()
+        if Self.perMacSources.contains(operation.source.sourceId) { return }
         let envelope = try CloudWire.decode(CloudContentEnvelope.self, from: CloudSecretsCanonical.encode(operation.payload), maximumBytes: CloudWire.maximumBlobBytes)
         guard envelope.storageClass == .secrets,
               operation.payloadHash == (try CloudSecretsCrypto.hash(CloudSecretsCanonical.encode(operation.payload))) else { throw CloudFailure.invalidRequest }

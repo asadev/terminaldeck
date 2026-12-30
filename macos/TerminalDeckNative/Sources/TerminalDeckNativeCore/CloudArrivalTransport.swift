@@ -30,7 +30,8 @@ public struct CloudArrivalURLSession: ArrivalHTTPPort {
     configuration.urlCredentialStorage = nil
     configuration.httpShouldSetCookies = false
     configuration.timeoutIntervalForRequest = 60
-    configuration.timeoutIntervalForResource = 900
+    // The longest life of a part's ticket (the service's TRANSFER_MAX_MS): the service ends each transfer at its ticket.
+    configuration.timeoutIntervalForResource = 1_800
     let session = URLSession(configuration: configuration, delegate: ArrivalNoRedirect(), delegateQueue: nil)
     defer { session.invalidateAndCancel() }
     return try await withTaskCancellationHandler {
@@ -237,7 +238,19 @@ public actor CloudArrivalTransport: ArrivalTransportPort {
     guard canAskBackground(isRoutine: isRoutine) else { throw ArrivalFailure.featureDisabled }
     guard let id = body.raw["requestId"].string else { throw ArrivalFailure.invalidWire }
     try CloudArrivalWire.uuid(id)
-    let path = "/arrival/background/" + operation.route
+    return try await backgroundPost("/arrival/background/" + operation.route, body: body, id: id, isRoutine: isRoutine)
+  }
+  /// One renewal for every item this Mac holds. An older service has no such route and answers 404; the caller then
+  /// renews each item by itself, as before.
+  public func backgroundRenewAll(body: CloudValue) async throws -> CloudValue {
+    let isRoutine = body.raw["leases"].elements?.contains { $0["itemId"].string?.hasPrefix("routine-") == true } == true
+    guard !stopped else { throw CancellationError() }
+    guard canAskBackground(isRoutine: isRoutine) else { throw ArrivalFailure.featureDisabled }
+    guard let id = body.raw["requestId"].string else { throw ArrivalFailure.invalidWire }
+    try CloudArrivalWire.uuid(id)
+    return try await backgroundPost("/arrival/background/renew-all", body: body, id: id, isRoutine: isRoutine)
+  }
+  private func backgroundPost(_ path: String, body: CloudValue, id: String, isRoutine: Bool) async throws -> CloudValue {
     let encoded = try CloudArrivalWire.encode(body)
     let response = try await send("POST", path: path, body: encoded, requestId: id, isRoutine: isRoutine)
     guard canAskBackground(isRoutine: isRoutine) else { throw ArrivalFailure.featureDisabled }
@@ -252,7 +265,7 @@ public actor CloudArrivalTransport: ArrivalTransportPort {
     backgroundEnabled || (isRoutine && discoverFromService && negotiated == nil && !stopped)
   }
   static let backgroundRoutes: Set<String> = ["/arrival/background/claim", "/arrival/background/renew",
-    "/arrival/background/is-current", "/arrival/background/release"]
+    "/arrival/background/renew-all", "/arrival/background/is-current", "/arrival/background/release"]
 
   /// Terminal for this account attachment. A later sign-in gets a fresh transport, never old tickets.
   public func stop() {
@@ -430,6 +443,10 @@ public actor CloudArrivalTransport: ArrivalTransportPort {
     let request = try await signedRequest("PUT", url: url, body: ciphertext, id: id, transfer: true)
     var outgoing = request
     outgoing.httpBody = ciphertext
+    // As CloudSyncTransport.upload: the last bytes can wait in this Mac's and the router's queue, so the wait for the
+    // answer follows the part's size at the floor speed, at least 60 s, never past its ticket.
+    outgoing.timeoutInterval = CloudSyncTransport.uploadTimeLimit(bytes: ciphertext.count, ticketExpiresAt: ticket.expiresAt,
+      now: clock(), minimum: 60)
     outgoing.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
     outgoing.setValue(String(ciphertext.count), forHTTPHeaderField: "Content-Length")
     outgoing.setValue(part.sha256, forHTTPHeaderField: "X-TD-Cipher-SHA256")

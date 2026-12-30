@@ -77,7 +77,8 @@ struct CloudPumpBound0234Tests {
                                                  everyMacUnderstands: { true })
         let bound = try #require(await projects.pumpBound())
         #expect(bound.domain == CloudFileKind.projectFolders.domain)
-        #expect(CloudSyncStore.releasedOnAcknowledge == [CloudFileKind.projectFolders.domain])
+        // 15 Dec (final2/SYNC-WRITES.md, part 15): the AI files (I09) are released on acknowledge too.
+        #expect(CloudSyncStore.releasedOnAcknowledge == [CloudFileKind.projectFolders.domain, CloudBrainFilesFormat.domain("I09")])
         #expect(await bound.gateOpen() == false, "the pump asks the same every-Mac gate as the look")
         #expect(await cloudFolder.pumpBound() == nil)
     }

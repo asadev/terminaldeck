@@ -15,12 +15,15 @@ public struct BackendSessionHookEvent: Sendable {
     public let payload: NativeRPCValue
     public let agentEnvironment: BackendAccountHookEvidence?
     public let peerPID: Int32
+    /// The caller and the processes above it, read while the caller was still waiting for its answer: once it is
+    /// answered it exits, and macOS no longer says who started it.
+    public var peerLineage: [Int32] = []
     public var metadata: NativeRPCValue {
         .object([.init("provider", .string(provider)), .init("event", .string(event)), .init("sessionId", sessionID.map(NativeRPCValue.string) ?? .null),
             .init("cliSessionId", cliSessionID.map(NativeRPCValue.string) ?? .null), .init("cwd", cwd.map(NativeRPCValue.string) ?? .null),
             .init("toolName", toolName.map(NativeRPCValue.string) ?? .null), .init("receivedAt", .number(receivedAt.timeIntervalSince1970 * 1000))])
     }
-    static func parse(provider: String, event: String, sessionID: String?, body: Data, environmentHeader: String?, peerPID: Int32) -> Self {
+    static func parse(provider: String, event: String, sessionID: String?, body: Data, environmentHeader: String?, peerPID: Int32, peerLineage: [Int32] = []) -> Self {
         let value = (try? NativeRPCValue.parseJSON(body, maximumBytes: 1024 * 1024)) ?? .object([])
         let payload = value.fields == nil ? NativeRPCValue.object([]) : value
         func nonempty(_ key: String) -> String? { payload[key].string.flatMap { $0.isEmpty ? nil : $0 } }
@@ -36,7 +39,7 @@ public struct BackendSessionHookEvent: Sendable {
                 home: trimmed(raw["home"]), environmentWasRead: raw["path"].bool == true)
         }
         return Self(provider: provider, event: event, sessionID: sessionID, cliSessionID: nonempty("session_id"),
-            cwd: nonempty("cwd") ?? nonempty("workspace_dir"), toolName: nonempty("tool_name"), receivedAt: Date(), payload: payload, agentEnvironment: environment, peerPID: peerPID)
+            cwd: nonempty("cwd") ?? nonempty("workspace_dir"), toolName: nonempty("tool_name"), receivedAt: Date(), payload: payload, agentEnvironment: environment, peerPID: peerPID, peerLineage: peerLineage)
     }
 }
 
@@ -101,7 +104,7 @@ public actor BackendSessionHookCoordinator {
         // External agent events remain available to the external-session/usage
         // domain without inventing a local PTY, account or process owner.
         if let lifecycle, let attribution, let ledger, let id = event.sessionID, let meta = lifecycle.manager.list().first(where: { $0.id == id }),
-           (meta.provider == event.provider || meta.provider == "shell"), meta.exitCode == nil, let pid = lifecycle.manager.pidOf(id), Self.descendant(event.peerPID, root: pid) {
+           (meta.provider == event.provider || meta.provider == "shell"), meta.exitCode == nil, let pid = lifecycle.manager.pidOf(id), event.peerLineage.contains(pid) || Self.descendant(event.peerPID, root: pid) {
             let sidechain = event.payload["isSidechain"].bool == true || event.payload["is_sidechain"].bool == true
             let named = event.cliSessionID
             let matching = named == nil || meta.agentSessionId == nil || named == meta.agentSessionId
@@ -120,18 +123,19 @@ public actor BackendSessionHookCoordinator {
         }
         for listener in listeners.values { await listener(event) }
     }
-    private static func descendant(_ peer: Int32, root: Int32) -> Bool {
-        var current = peer, seen = Set<Int32>()
+    private static func descendant(_ peer: Int32, root: Int32) -> Bool { lineage(peer).contains(root) }
+    static func lineage(_ peer: Int32) -> [Int32] {
+        var current = peer, line: [Int32] = []
         for _ in 0..<64 {
-            if current == root { return true }
-            guard current > 1, seen.insert(current).inserted else { return false }
+            guard current > 1, !line.contains(current) else { return line }
+            line.append(current)
             var keys: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, current]
             let count = u_int(keys.count)
             var process = kinfo_proc(), length = MemoryLayout<kinfo_proc>.size
-            guard sysctl(&keys, count, &process, &length, nil, 0) == 0, length > 0 else { return false }
+            guard sysctl(&keys, count, &process, &length, nil, 0) == 0, length > 0 else { return line }
             current = process.kp_eproc.e_ppid
         }
-        return false
+        return line
     }
     public func stop() { listeners.removeAll(); acceptedListeners.removeAll() }
 }

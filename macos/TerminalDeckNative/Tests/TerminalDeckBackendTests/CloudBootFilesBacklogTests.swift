@@ -154,9 +154,11 @@ struct CloudBootFilesBacklogTests {
         let pack = try await F.local(a).operations
         let retained = f.url("b/cloud/boot-files/engine/retained/" + Self.hash("arrived rules\n"))
         let aside = retained.appendingPathExtension("aside")
-        await b.setBacklogWaits { seq in
-            if seq != nil { try? FileManager.default.moveItem(at: retained, to: aside) }
-            return true
+        // fix9 D03: the backlog answer is read once per pack, before the engine keeps the bytes; the copy is moved aside
+        // just before the hold reads it (this test used to rely on the second read that D03 removed).
+        await b.setBacklogWaits { _ in true }
+        await b.setCrashPointForTests { point in
+            if point == "backlog:beforeHold" { try? FileManager.default.moveItem(at: retained, to: aside) }
         }
         let prepared = try await b.validateIncoming(pack, files: [])
         await #expect(throws: (any Error).self) {
@@ -166,6 +168,7 @@ struct CloudBootFilesBacklogTests {
         try await b.refresh()
         #expect(!f.exists("b/app/CLAUDE.md"))
 
+        await b.setCrashPointForTests(nil)
         try FileManager.default.moveItem(at: aside, to: retained)
         await b.setBacklogWaits { _ in true }
         try await Self.apply(b, pack, device: f.deviceA, seq: 1)
@@ -186,7 +189,7 @@ struct CloudBootFilesBacklogTests {
         let waiting = Waiting(1...2)
         await b.setBacklogWaits { seq in waiting.answer(seq) }
         let receipt = try await Self.apply(b, F.local(a).operations, device: f.deviceA, seq: 1)
-        #expect(receipt.results.map(\.status) == [.keptBoth])
+        #expect(receipt.results.map(\.status) == [.applied])
         let hash = Self.hash(incoming)
         try FileManager.default.removeItem(at: f.url("b/cloud/boot-files/engine/retained/" + hash))
         waiting.release(1); waiting.release(2)

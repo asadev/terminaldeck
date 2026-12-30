@@ -72,7 +72,11 @@ public actor BackendHOSTHookService {
         }, changed: changed)
         let coordinator = makeCoordinator { [weak owner] event in await owner?.receive(event) ?? false }
         let server = try BackendSessionHookServer(configuration: configuration, sessionEnvironment: BackendSessionEnvironment.sessionVariable,
-            coordinator: coordinator, additionalContext: additionalContext, openLink: openLink)
+            coordinator: coordinator, additionalContext: additionalContext, openLink: openLink,
+            callerBelongs: { [weak owner] id, lineage in
+                guard let owner else { return false }
+                return await owner.callerBelongs(id, lineage: lineage)
+            })
         await owner.install(server, coordinator: coordinator)
         return owner
     }
@@ -82,13 +86,20 @@ public actor BackendHOSTHookService {
     public func endpoint() throws -> BackendSessionHookEndpoint {
         guard !stopped, let hookServer else { throw BackendHOSTFailure.unavailable }; return hookServer.endpoint
     }
+    /// Nil: not a session of this helper (one the app runs itself). A session of it with no process: no caller is inside it.
+    private func callerBelongs(_ id: String, lineage: [Int32]) async -> Bool? {
+        let external = try? await externalSession(id)
+        guard external != nil || manager.list().contains(where: { $0.id == id }) else { return nil }
+        guard let pid = manager.pidOf(id) ?? external?.1 else { return false }
+        return lineage.contains(pid)
+    }
     @discardableResult
     public func receive(_ event: BackendSessionHookEvent) async -> Bool {
         guard !stopped, let id = event.sessionID else { return false }
         let external = try? await externalSession(id)
         guard let session = manager.list().first(where: { $0.id == id }) ?? external?.0, session.exitCode == nil,
               session.provider == event.provider || session.provider == "shell",
-              let pid = manager.pidOf(id) ?? external?.1, peerBelongs(event.peerPID, pid),
+              let pid = manager.pidOf(id) ?? external?.1, event.peerLineage.contains(pid) || peerBelongs(event.peerPID, pid),
               event.payload["isSidechain"].bool != true, event.payload["is_sidechain"].bool != true,
               event.cliSessionID == nil || session.agentSessionId == nil || event.cliSessionID == session.agentSessionId else { return false }
         #if TD_HOST_ACCOUNT_BRIDGE

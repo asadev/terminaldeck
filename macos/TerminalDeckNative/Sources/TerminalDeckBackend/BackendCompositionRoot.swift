@@ -37,6 +37,8 @@ public actor BackendCompositionRoot {
     private var tasks: BackendTaskRegistration?
     private var stopped = false
     private var sealed = false
+    /// 27 Dec: the tools door answers lists and calls once every tool of this start is registered.
+    public nonisolated let toolSet = BackendDeckCoreToolSetGate()
 
     public struct Area: Sendable {
         public let name: String
@@ -398,7 +400,7 @@ public actor BackendCompositionRoot {
                     guard let self else { throw NativeRPCError(code: "closed", message: "The native client composition has stopped.") }
                     try await self.refreshClientPluginTools()
                     try await providers.beforeListing?()
-                })
+                }, toolSet: providers.toolSet)
         } else { supplied = providers }
         let graph = try await BackendDeckCoreRegistration.register(registry: registry, ownPorts: ownPorts,
             dataDirectory: dataRoot, providers: supplied, options: options)

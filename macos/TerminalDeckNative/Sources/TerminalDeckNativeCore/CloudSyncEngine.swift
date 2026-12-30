@@ -74,6 +74,51 @@ public actor CloudSyncEngine: CloudOutboxPort {
   private let secretsDomains: Set<String>
   private let secretsContent: (any CloudContentPort)?
   private var adapters: [String: any CloudDomainAdapter] = [:]
+  private var projectHeadsReadPending = true
+  private var projectHeadsPublishNeeded = true
+  private var projectHeadsUnavailable = false
+  private var discoveringProjectHeads = false
+  private var lastProjectHeadsGeneration: String?
+  /// fix9 C00/C74: a publication the network or a busy service stopped waits its back-off (2 min doubling to 6 h), then goes on
+  /// from there. s69: a whole round is followed by the next one after `CloudProjectHeadsRound.gap`, kept in the store.
+  private var projectHeadsPublishRetryAt: Int64 = 0
+  private var projectHeadsPublishAttempts = 0
+  /// s69: the round under way: how far it came (nil: from the start) and what it did so far.
+  private var projectHeadsRound: (after: String?, files: Int, sent: Int, notWhole: Int, refused: Int, refusal: String, since: Int64)?
+  private var projectHeadsPortion = CloudProjectHeadsRound.portion
+  /// s69: a Mac that has everything asks for the list once an hour, not at every change of his (30 KB each time).
+  private var projectHeadsQuietUntil: Int64 = 0
+  static let projectHeadsQuiet: Int64 = 60 * 60_000
+  /// Another computer's list is on its way, or this one's upload ran out of time: the same portion again after the back-off.
+  static let projectHeadsLater: Set<String> = ["publication_busy", "stage_expired", "incomplete_project_heads"]
+  /// s69: the count of the packs that may go, kept while this Mac's own work goes first: it goes on where it stopped.
+  private struct SpaceRound {
+    let through: UInt64
+    let since: Int64
+    var after: String?
+    var count = CloudSyncStore.SpaceCount()
+    /// The positions left to look at, once every file was counted.
+    var positions: ArraySlice<UInt64>?
+    var names: [UInt64] = []
+  }
+  private var spaceRound: SpaceRound?
+  /// The app: are project folders switched off on this Mac by a setting? Never "not started yet" or "could not start".
+  private var projectFoldersSwitchedOff: @Sendable () -> Bool = { false }
+  public func setProjectFoldersSwitchedOff(_ answer: @escaping @Sendable () -> Bool) { projectFoldersSwitchedOff = answer }
+  /// s69: why one of the two lists could not go up, said once for each reason until it goes up.
+  private var listsNotUp: Set<String> = []
+  private func sayListNotUp(_ list: String, _ line: String) {
+    if listsNotUp.insert(list + "\n" + line).inserted { CloudSyncDiagnostics.shared.info(line) }
+  }
+  /// Since when this Mac was not level each time one of the lists was due (`levelForLists`).
+  private var listsNotLevelSince: Int64?
+  private func listWentUp(_ list: String) { listsNotUp = listsNotUp.filter { !$0.hasPrefix(list + "\n") } }
+  /// fix9 C01: a catalogue generation whose pass failed is not read again before its back-off (or Sync now).
+  private var projectHeadsReadFailure: (generation: String, retryAt: Int64, attempts: Int)?
+  /// fix9 C02: a catalogue whose discovery yielded to this Mac's own work, continued by the next turn.
+  private var projectHeadsCatalogue: (generation: String, through: CloudSequence, items: [CloudProjectFileHead])?
+  /// fix9 C03: per-pack catch-up back-offs are cleared at launch and by Sync now.
+  private var kindWaitingStampsClearPending = true
   /// Domains whose adapter is never part of a first saved copy (`CloudDomainWithoutSetup`: boot files).
   private var withoutSetup: Set<String> = []
   private var busy = false
@@ -216,14 +261,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     store.removeHandoffs()
     try store.dropReceiptedBytes(except: keepBytes)
     try store.stripSettledSegments()
-    // 0.23.6 (CPU): this walk reads every record of the store (296,530 on the Mac mini, 10 GB: 48 s, read-only on his
-    // data). Sends now end every minute to let the fetch run (`sendSliceMilliseconds`), so while records still wait to
-    // go up it runs at most every 30 minutes; with nothing waiting it runs after every step, as before.
-    let now = CloudSyncBytes.now()
-    if try store.queuedCount() == 0 || now - lastSettledWalk >= Self.settledWalkGapMilliseconds {
-      try store.stubSettledRecords()
-      lastSettledWalk = now
-    }
+    try store.stubSettledRecords()
     // 0.23.4 (fault 4a): once, the project-folder pieces an earlier build left with their content after the Cloud
     // acknowledged them. Never stops a fetch or a send: a failure is said once and tried again after the next step.
     do { try store.releaseAcknowledgedBacklog() } catch { _ = CloudSyncDiagnostics.shared.report("space: releasing sent project-folder pieces", error) }
@@ -323,7 +361,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
   }
   private func finishWithdrawals() {
     guard !withdrawing.isEmpty else { return }
-    for domain in withdrawing { adapters[domain] = nil; withoutSetup.remove(domain) }
+    for domain in withdrawing { adapters[domain] = nil; withoutSetup.remove(domain); busyOwners.remove(domain); passedOver.remove(domain) }
     withdrawing = []
     rescheduleWake()
   }
@@ -337,6 +375,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     rescheduleWake()
   }
   public func takeAgain(domains: Set<String>) async {
+    if domains.contains("project-folders") { projectHeadsReadPending = true; lastProjectHeadsGeneration = nil; projectHeadsQuietUntil = 0 }
     guard !held.isDisjoint(with: domains) else { return }
     held.subtract(domains)
     pullRequested = true
@@ -364,6 +403,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
       adapters[source.domain] = adapter
     }
     for domain in declared where adapters[domain] == nil { adapters[domain] = adapter }
+    if let owner = adapter as? any CloudImportRetryReadiness, let stamp = try? await owner.importRetryReadiness() {
+      for domain in Set(sources.map(\.domain)).union(declared) { parkedReadiness[domain] = stamp }
+    }
     rescheduleWake()
     // N2: packs that waited for one of these kinds are read again at the next pull.
     if try store.kindWaitingCount() > 0 { pullRequested = true; scheduleSend() }
@@ -376,6 +418,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     try await enqueueOwned(operations, files: files, associations: associations)
   }
   private func enqueueOwned(_ operations: [CloudOperation], files: [CloudLocalBlob], associations: [CloudFileAssociation]) async throws -> CloudLocalReceipt {
+    if operations.contains(where: { $0.domain == "project-folders" }) { projectHeadsPublishNeeded = true }
     try Self.checkRecordSizes(operations)
     try validateClasses(operations)
     // 13 Nov blocker: a record that could never be packed (an id outside the version-4 layout, for one) is refused
@@ -389,7 +432,15 @@ public actor CloudSyncEngine: CloudOutboxPort {
         try store.set("stagingPaused", "Uploads are paused: this Mac is low on free disk space.")
         throw CloudFailure.unavailable
       }
-      guard try store.stagedBytes() + incoming <= staging.maximumStagedBytes else {
+      let staged = try store.stagedBytes()
+      // d24: a Code backup handover keeps room for the others (an empty queue takes any size). It asks again at its next
+      // look; nothing of his waits, so no "catching up" words.
+      if staged > 0, staged + incoming + staging.backupHeadroomBytes > staging.maximumStagedBytes,
+        operations.allSatisfy({ Self.sentBehindDomains.contains($0.domain) }) {
+        sendRequested = true; scheduleSend()
+        throw CloudFailure.unavailable
+      }
+      guard staged + incoming <= staging.maximumStagedBytes else {
         try store.set("stagingPaused", "Uploads are catching up: this Mac's staging limit is full.")
         sendRequested = true; scheduleSend()
         throw CloudFailure.unavailable
@@ -556,25 +607,25 @@ public actor CloudSyncEngine: CloudOutboxPort {
     return imported || baseline == "feed"
   }
   private func scheduleSend() {
+    if outgoingNetworkActive, pullRequested { wakeIncomingTurn() }
     // Also while this Mac's own baseline is still going up: that upload IS the ordinary send.
     let initialized = (try? baselineSettled()) == true || (try? store.value("feedBaseline") as FeedBaseline?) != nil
     guard automatic, (pullRequested || (sendRequested && initialized)), !busy, sendTask == nil else { return }
     let pullFirst = pullRequested
     let send = sendRequested && initialized
+    #if DEBUG
+    if debugCatchupTracking, send { debugScheduledSendTurns += 1 }
+    #endif
     pullRequested = false
     if send { sendRequested = false }
     sendTask = Task {
       var failed = false
       do {
-        // MAC-NEXT-5: these WAIT for a step running alongside (never refused "busy"), and a long download is read
-        // in slices with this Mac's own sends in between (a joining Mac's records do not wait for all of it).
-        // X2 (13 Nov): this Mac's own queued records go FIRST (rule J makes an early send safe), then a slice of the
-        // download, which yields after `scheduledSlice` seconds to any own work waiting, then whatever was queued
-        // meanwhile. Before, the fetch ran first and a joining Mac's records waited behind 3.5 minutes of it.
+        // Queued edits get the first turn. Events can still wake incoming work while an upload waits.
         var sent = false
-        if send, ((try? store.queuedCount()) ?? 0) > 0 { _ = try await flush(waiting: true); sent = true }
-        if pullFirst { _ = try await pull(waiting: true, pageLimit: Self.scheduledFeedPages, slice: Self.scheduledSlice) }
-        if send, !sent || ((try? store.queuedCount()) ?? 0) > 0 { _ = try await flush(waiting: true) }
+        if send, ((try? store.hasQueued()) ?? false) { _ = try await flush(waiting: true); sent = true }
+        if pullFirst { _ = try await pull(waiting: true, pageLimit: Self.scheduledFeedPages, slice: scheduledSliceSeconds, catchupSlice: scheduledCatchupSeconds) }
+        if send, !sent || ((try? store.hasQueued()) ?? false) { _ = try await flush(waiting: true) }
         localRetryStreak = 0
       } catch {
         // MAC-NEXT-5 (two real Macs, 13 Nov): a step that ended without doing its work, for ANY reason (busy,
@@ -591,7 +642,12 @@ public actor CloudSyncEngine: CloudOutboxPort {
       // 0.23.4 (fault 4c): a quiet moment (the step went well, no other step running) may give space back to the disk.
       else { await compactIfDue() }
       sendTask = nil
-      if !failed { scheduleSend() }
+      if !failed {
+        // A productive catch-up asks for its next turn below. Give interactive work a chance
+        // before starting that turn; there is no timer or event-stream wait between batches.
+        await Task.yield()
+        scheduleSend()
+      }
       scheduleWake()
     }
   }
@@ -611,15 +667,24 @@ public actor CloudSyncEngine: CloudOutboxPort {
     // Quiet = no step running and none waiting for the engine. Sends asked for meanwhile wait the minute it takes
     // (the pump keeps asking while project folders go up, which would otherwise never leave a moment).
     guard !busy, busyWaiters.isEmpty else { return false }
-    guard let space = try? store.fileSpace(), space.free >= compactMinimumFreeBytes, space.free * 2 >= space.file else { return false }
+    guard var space = try? store.fileSpace(), space.file >= compactMinimumFreeBytes else { return false }
+    let wholePages = space.free >= compactMinimumFreeBytes && space.free * 2 >= space.file
     if let at = (try? store.value("compactedAt") as Int64?).flatMap({ $0 }), CloudSyncBytes.now() - at < Self.compactGapMilliseconds { return false }
+    if !wholePages {
+      // s31: the empty space sits inside the pages. Worth it from the same size and a third of the file on. This one does
+      // not wait for the upload queue to run dry: 18 GB still go up on the Mac mini, for weeks, and each piece leaves more.
+      space.free += emptyInsidePagesToday()
+      guard space.free >= compactMinimumFreeBytes, space.free * 3 >= space.file else { return false }
+    }
     // The rewrite needs about twice the live data (a temporary copy and the log) on top of the 5 GB floor (Decker, 21 Nov).
     let needed = 2 * (space.file - space.free) + staging.minimumFreeBytes
     guard let disk = staging.freeBytes(store.root), disk >= needed else {
       stateLine("compact:disk", "space: \(Self.gigabytes(space.free)) of sync.sqlite is empty; it is given back when the disk has \(Self.gigabytes(needed)) free")
       return false
     }
-    guard let queued = try? store.queuedBytes(domain: nil, stopAfter: staging.maximumStagedBytes), queued <= staging.maximumStagedBytes else { return false }
+    if wholePages {
+      guard let queued = try? store.queuedBytes(domain: nil, stopAfter: staging.maximumStagedBytes), queued <= staging.maximumStagedBytes else { return false }
+    }
     busy = true
     defer { endBusy() }
     // Said BEFORE it starts, so an app closed meanwhile leaves the reason in the log (SQLite keeps the old file whole).
@@ -631,6 +696,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     case .success:
       let after = (try? store.fileSpace())?.file ?? space.file
       try? store.set("compactedAt", CloudSyncBytes.now())
+      try? store.set("insideEmptyBytes", Int64(0))
       CloudSyncDiagnostics.shared.info("space: sync.sqlite went from \(Self.gigabytes(space.file)) to \(Self.gigabytes(after)) in \(seconds) s")
       return true
     case .failure(let error):
@@ -639,26 +705,51 @@ public actor CloudSyncEngine: CloudOutboxPort {
       return false
     }
   }
+  /// s31: `CloudSyncStore.emptyInsidePages`, read at most once a day (it reads the whole file, 12 s on the Mac mini) on a
+  /// background thread that nothing waits for: the number is there at one of the next quiet moments.
+  private func emptyInsidePagesToday() -> Int64 {
+    let now = CloudSyncBytes.now(), kept: Int64 = ((try? store.value("insideEmptyBytes") as Int64?) ?? nil) ?? 0
+    if let at = (try? store.value("insideMeasuredAt") as Int64?).flatMap({ $0 }), now >= at, now - at < 86_400_000 { return kept }
+    try? store.set("insideMeasuredAt", now)
+    Task(priority: .background) { [weak self] in await self?.measureEmptyInsidePages() }
+    return kept
+  }
+  func measureEmptyInsidePages(_ measure: @Sendable (URL) async -> Int64? = { root in
+    await Task.detached(priority: .background) { CloudSyncStore.emptyInsidePages(root: root) }.value
+  }) async {
+    let root = store.root, rewritten = (try? store.value("compactedAt") as Int64?) ?? nil
+    let bytes = await measure(root) ?? 0
+    // The file was rewritten while this was read: the number is about the old one.
+    guard ((try? store.value("compactedAt") as Int64?) ?? nil) == rewritten else { return }
+    try? store.set("insideEmptyBytes", bytes)
+  }
   static func gigabytes(_ bytes: Int64) -> String { String(format: "%.2f GB", Double(bytes) / 1_000_000_000) }
   /// 0.23.4 (fault 1): see `CloudOutboxPort.queuedBytes`.
   public func queuedBytes(domain: String, stopAfter: Int64) async throws -> Int64? {
     try store.queuedBytes(domain: domain, stopAfter: stopAfter)
   }
+  /// fix11 C05: the queued file pieces, counted apart from changes (see `CloudOutboxPort.queuedFileParts`).
+  public func queuedFileParts() async throws -> Int? { try store.queuedCount(domains: CloudBrainFilesFormat.queuedFileDomains) }
   /// X2: seconds a download slice runs before this Mac's own waiting work (its records, its first copy) goes.
   static let scheduledSlice: TimeInterval = 10
+  /// fix10: the slice the scheduler, a send's incoming turn and the trust release run with (tests shorten it).
+  private var scheduledSliceSeconds = CloudSyncEngine.scheduledSlice
+  func setScheduledSlice(_ seconds: TimeInterval) { scheduledSliceSeconds = max(0, seconds) }
+  /// Migration history gets a useful batch before another expensive owner inventory pass.
+  static let scheduledCatchupSlice: TimeInterval = 120
+  private var scheduledCatchupSeconds = CloudSyncEngine.scheduledCatchupSlice
   private var forcedParkedDevices: Set<String> = []
   private var wakeTask: Task<Void, Never>?
   func nextParkedRetry() async throws -> Int64? {
     let rows = try store.rows("SELECT domain,origin,min(nextAt) FROM parked_ops WHERE conflict=0 AND nextAt>0 GROUP BY domain,origin")
-    var checked: [String: Bool] = [:], earliest: Int64?
+    var earliest: Int64?
     for row in rows {
       let domain = String(decoding: row[0], as: UTF8.self)
       guard adapters[domain] != nil, !held.contains(domain),
             let deadline = Int64(String(decoding: row[2], as: UTF8.self)) else { continue }
       if case .list = trust {
         guard let origin = try? JSONDecoder().decode(CloudImportOrigin.self, from: row[1]) else { continue }
-        if checked[origin.deviceId] == nil { checked[origin.deviceId] = await stillTrusted(origin.deviceId) }
-        guard checked[origin.deviceId] == true else { continue }
+        guard await stillTrusted(origin.deviceId, writtenAt: origin.committedAt) else { continue }
       }
       earliest = min(earliest ?? deadline, deadline)
     }
@@ -692,7 +783,10 @@ public actor CloudSyncEngine: CloudOutboxPort {
       if state.blocked == "network" { return state.retryAt > CloudSyncBytes.now() ? state.retryAt : CloudSyncBytes.now() + 1_000 }
       return state.blocked == "rate" && state.retryAt > CloudSyncBytes.now() ? state.retryAt : nil
     }
-    let other = [sendsNext, protectedNext ?? nil, stoppedUntil, allowanceNext, heldPackNext].compactMap { $0 }.filter { $0 > 0 }.min()
+    // Only a stamp still ahead arms the timer (an ended one is taken by the next fetch; one left behind by a row that
+    // went another way must never fire every second).
+    let kindWaitingNext = nextKindWaitingRetry().flatMap { $0 > CloudSyncBytes.now() ? $0 : nil }
+    let other = [sendsNext, protectedNext ?? nil, stoppedUntil, allowanceNext, heldPackNext, kindWaitingNext].compactMap { $0 }.filter { $0 > 0 }.min()
     guard let at = [parkedNext, other].compactMap({ $0 }).min() else { wakeTask = nil; return }
     let delay = max(min(1_000, Int64(allowanceProbeSeconds * 1000)), at - CloudSyncBytes.now())
     do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
@@ -791,6 +885,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// Claims the engine before touching the registration, so a rebind can never happen underneath a
   /// suspended flush, pull or bootstrap (which would spend the one-time sign-in reset and then fail).
   private func admit(bootstrap: Bool = false, waiting: Bool = false) async throws {
+    // fix10: a step asked for while a send runs (a changed/hello event, a first read, Sync now) is a new arrival: its
+    // incoming turn runs at once, not at the backlog's pace.
+    if busy, outgoingNetworkActive { pullRequested = true; incomingTurnNeeded = true; wakeIncomingTurn() }
     if busy, waiting { try await waitUntilFree() }
     if launchAttemptPending { launchAttemptPending = false; try? await budget.resume(networkOrWake: false, launch: true) }
     // 13 Nov blocker: a refusal here sends nothing, so it names itself for the one log line.
@@ -798,6 +895,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       CloudSyncDiagnostics.shared.noteBusy("this Mac's sync was busy with another step")
       // MAC-NEXT-5: the refused caller's work is not dropped: the scheduler fetches and sends once the step ends.
       pullRequested = true; sendRequested = true
+      wakeIncomingTurn()
       throw CloudFailure.unavailable
     }
     busy = true
@@ -816,8 +914,13 @@ public actor CloudSyncEngine: CloudOutboxPort {
     try await admit(waiting: waiting)
     defer { endBusy(); scheduleSend() }
     do {
+      incomingTurnsAllowed = true
+      incomingTurnNeeded = false
+      defer { incomingTurnsAllowed = false; incomingTurnNeeded = false }
       let result = try await flushOwned()
-      if !result.isEmpty { _ = try await pullOwned(pageLimit: Self.scheduledFeedPages, slice: Self.scheduledSlice) }
+      // fix9 C00: a send no longer asks for a project-file list by itself; a project-folders record queued here
+      // (`enqueueOwned`) or applied from another device (`apply`) does.
+      if !result.isEmpty { _ = try await pullOwned(pageLimit: Self.scheduledFeedPages, slice: scheduledSliceSeconds, catchupSlice: scheduledCatchupSeconds) }
       try await budget.succeeded()
       try store.set("blocked", false)
       localRetryStreak = 0
@@ -831,6 +934,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       }
       // This Mac's own baseline settles once the last of it went up, by whichever send that was.
       try await settleFeedBaselineIfSent()
+      await publishCurrentProjectHeadsIfReady()
       try releaseSettled()
       if try store.stagedBytes() < staging.maximumStagedBytes, (try store.value("bootstrapInProgress") as String?) == nil {
         try store.execute("DELETE FROM metadata WHERE key=?", [Data("stagingPaused".utf8)])
@@ -838,6 +942,216 @@ public actor CloudSyncEngine: CloudOutboxPort {
       return result
     }
     catch { throw try await recordFailure(error, "send") }
+  }
+  /// The admission lock stays held, so registration, journals and applies have one owner. Only immutable
+  /// outgoing HTTP work runs alongside that owner's incoming turns. Events wake it without a polling timer.
+  private var incomingTurnsAllowed = false
+  private var incomingTurnNeeded = false
+  private var outgoingNetworkActive = false
+  private var outgoingNetworkStarted = false
+  private var outgoingNetworkFinished = false
+  private var outgoingNetworkId: UUID?
+  private var incomingTurnWake: CheckedContinuation<Void, Never>?
+  /// d24 U2: a pack that went up and whose byte-for-byte read-back still runs. It counts as sent only in `confirmFirst`,
+  /// after that read-back; until then it is queued here and a restart sends it again under its own id.
+  private struct ConfirmingPack {
+    let segment: CloudSegment
+    let ids: [String]
+    /// The Cloud's receipt; nil while its upload still waits for the answer (s31: `uploads`).
+    var receipt: CloudReceipt?
+    let upload: Task<CloudReceipt, Error>
+    let readBack: Task<CloudChangeEntry, Error>
+    /// What it changes, for the packs that may go beside its upload.
+    let touched: PackTouches
+    let sentAt: Int64
+    /// The first send of this pack, with no other upload under way: only then its receipt says what time it is.
+    let tellsTime: Bool
+    var id: String { segment.descriptor.segmentId }
+  }
+  /// In the order they were sent, at most `packsInFlight`; the ones without a receipt are the last ones.
+  private var confirming: [ConfirmingPack] = []
+  /// s31 (26 Dec, measured on the Mac mini: 2.9 s per pack, 1.9 s of it the service's own work; the rest the way there and
+  /// back, and this Mac making the next pack while nothing was under way). The next pack waits at the service when the one
+  /// before it is done: two uploads under way, and up to four while that helps (`CloudSyncUploadCount`).
+  private var uploads = CloudSyncUploadCount()
+  /// Tests: always this many; 1 is the send of 0.23.7.27, one upload at a time.
+  func setUploadsUnderWay(_ count: Int) { uploads = .init(fixed: count) }
+  var uploadsAllowed: Int { uploads.allowed }
+  /// One upload; how long its answer took says whether more beside each other help.
+  private func commit(_ segment: CloudSegment, underWay: Int) async throws -> CloudReceipt {
+    do {
+      let (receipt, seconds) = try await Self.timed(segment, transport)
+      uploads.answered(after: seconds, underWay: underWay)
+      return receipt
+    } catch {
+      if !(error is CancellationError), !Self.refusedForGood(error) { uploads.failed() }
+      throw error
+    }
+  }
+  /// Off this actor: its own work never counts as the service's.
+  @concurrent private static func timed(_ segment: CloudSegment, _ transport: any CloudTransportPort) async throws -> (CloudReceipt, Double) {
+    let began = ContinuousClock.now
+    let receipt = try await transport.commit(segment)
+    return (receipt, (ContinuousClock.now - began) / .seconds(1))
+  }
+  private static func refusedForGood(_ error: any Error) -> Bool {
+    guard case CloudFailure.remote(let detail) = error else { return false }
+    return !detail.retryable && CloudSyncTransport.packOnlyCodes.contains(detail.code)
+  }
+  /// Uploads under way may reach the service in any order. So only packs of file pieces go beside each other, and
+  /// only when they have nothing in common: no record, and no file except the same version of it. So two versions of one
+  /// file go up in their order, also after a lost answer or a crash (the same pack goes again under its own id). Not after
+  /// a refusal for good: the refused pack's records go again alone, or wait here, behind what went up beside or after them.
+  struct PackTouches {
+    let sideBySide: Bool
+    private var records: Set<String> = []
+    private var files: [String: String] = [:]
+    init(_ operations: [CloudOperation]) {
+      sideBySide = !operations.isEmpty && operations.allSatisfy { CloudSyncEngine.sentLastDomains.contains($0.domain) || $0.domain.hasPrefix("brain/files/") }
+      guard sideBySide else { return }
+      for operation in operations {
+        records.insert(operation.domain + "\n" + operation.entityId)
+        let file = operation.domain + "\n" + operation.source.sourceId + "\n" + operation.source.recordId
+        // A removal, or two versions in one pack: nothing of that file goes beside it.
+        let version = operation.kind == .put ? operation.source.rawHash ?? "" : ""
+        files[file] = files[file].map { $0 == version ? version : "" } ?? version
+      }
+    }
+    func apart(from other: PackTouches) -> Bool {
+      guard sideBySide, other.sideBySide, records.isDisjoint(with: other.records) else { return false }
+      return files.allSatisfy { file, version in other.files[file].map { !version.isEmpty && $0 == version } ?? true }
+    }
+  }
+  /// The feed entries of packs on their way, read by one question for all of them (`listed`).
+  private var listedPacks: [String: CloudChangeEntry] = [:]
+  private var listing: Task<Void, Error>?
+  private var confirmingIds: [String] { confirming.map(\.segment.descriptor.segmentId) }
+  /// The last `confirmFirst` of this send failed: nothing committed after that pack may be acknowledged before it.
+  private var confirmFailed = false
+  /// d24 U2 (24 Dec: a pack took 3.8 s, 2.4-2.7 s of it reading the last one back): the next packs go up meanwhile.
+  /// U7: a read-back takes about two commits. The transport still runs at most two downloads.
+  /// s31: three for each upload under way: their read-backs share one question, which may wait its turn behind the uploads.
+  static let packsInFlightDefault = 3 * CloudSyncUploadCount.most
+  private var packsInFlight = CloudSyncEngine.packsInFlightDefault
+  /// Tests: 1 is the send of 0.23.7.16, one pack at a time.
+  func setPacksInFlight(_ count: Int) { packsInFlight = max(1, count) }
+  /// d24 U9: set before the first commit of a pack that may go while earlier ones are read back, gone at its acknowledgement
+  /// or when it is retired. After a restart or a failed read-back `confirming` is empty and the one-time backlogs are not
+  /// known yet; this note still says that the pack waits for its own acknowledgement and is never applied from the feed.
+  private static let sentOverlappingPrefix = "sent-overlapping:"
+  /// This pack is never sent again: its feed entry (if the Cloud has it) no longer waits for an acknowledgement, and the
+  /// next fetch looks at the waiting packs again.
+  func retirePack(_ segmentId: String) throws {
+    try store.retireSegment(segmentId)
+    try store.execute("DELETE FROM metadata WHERE key=?", [Data((Self.sentOverlappingPrefix + segmentId).utf8)])
+    kindWaitingQuiet = nil
+  }
+  /// One of this Mac's own packs that is on its way: being committed, or committed and being read back.
+  private func onItsWay(_ segmentId: String?) -> Bool {
+    guard let segmentId else { return false }
+    return confirming.contains { $0.segment.descriptor.segmentId == segmentId }
+  }
+  private func wakeIncomingTurn() {
+    let wake = incomingTurnWake; incomingTurnWake = nil; wake?.resume()
+  }
+  /// fix10 (live 0.23.7.12: 5 project-file parts per pack, ~15 a minute): every pack's upload ran a backlog turn (the
+  /// release, catch-up) of at least one slice beside it, so each pack waited 10 s or more. Beside a send, a backlog turn
+  /// starts at most one slice after the last one ended; a changed/hello/read event (a new arrival) still runs one at once, and the
+  /// scheduler's own fetch between send steps is unchanged.
+  private var lastBacklogTurnBesideSend = Date.distantPast
+  #if DEBUG
+  /// Tests: incoming turns that ran beside a send's upload.
+  private(set) var debugIncomingTurnsBesideSend = 0
+  #endif
+  private func backlogTurnDue() -> Bool { Date().timeIntervalSince(lastBacklogTurnBesideSend) >= scheduledSliceSeconds }
+  /// d24 U3 (24 Dec: 13,000 packs of another Mac waited, about 10 a minute were taken): with more than this many packs
+  /// to take, a backlog turn beside a send goes on for `backlogShareSeconds`, also once the send's answer is in (before:
+  /// one pack). The gap of a slice between two such turns stays, so sending keeps its larger part of the time; turns
+  /// started by an event in between read the new arrivals only.
+  static let manyWaitingPacks = 1_000
+  static let backlogShare: TimeInterval = 4
+  private var manyWaiting = CloudSyncEngine.manyWaitingPacks
+  private var backlogShareSeconds = CloudSyncEngine.backlogShare
+  func setBacklogShare(over packs: Int, seconds: TimeInterval) { manyWaiting = max(0, packs); backlogShareSeconds = max(0, seconds) }
+  /// Until when the running turn beside a send may go on after the send's answer (nil: it gives way at once).
+  private var besideSendShareEnd: Date?
+  /// Beside a send: whether an incoming step gives way now.
+  private func besideSendOver() -> Bool { outgoingNetworkFinished && (besideSendShareEnd.map { Date() >= $0 } ?? true) }
+  /// Packs of kinds this Mac takes that wait here (rows for kinds it does not take never count).
+  private func takeableWaiting(skipping: Set<String> = []) throws -> Int {
+    let waiting = try store.kindWaitingKinds().reduce(0) { $0 + (kindsNotTaken($1.domains).isEmpty ? $1.packs : 0) }
+    guard waiting > 0, !skipping.isEmpty else { return waiting }
+    let skipped = try skipping.filter { try store.kindWaiting(CloudSequence(rawValue: $0)) }.count
+    return max(0, waiting - skipped)
+  }
+  private func manyPacksWait() throws -> Bool {
+    if try takeableWaiting() > manyWaiting { return true }
+    return try store.releasingDevices().reduce(0) { $0 + (try store.heldRow($1)?.packs ?? 0) } > manyWaiting
+  }
+  private func outgoingNetwork<T: Sendable>(_ operation: @escaping @Sendable (isolated CloudSyncEngine) async throws -> T) async throws -> T {
+    guard incomingTurnsAllowed else { return try await operation(self) }
+    outgoingNetworkActive = true; outgoingNetworkStarted = false; outgoingNetworkFinished = false
+    let id = UUID(); outgoingNetworkId = id
+    let transfer = Task {
+      defer { if outgoingNetworkId == id { outgoingNetworkFinished = true; wakeIncomingTurn() } }
+      try Task.checkCancellation()
+      if outgoingNetworkId == id { outgoingNetworkStarted = true; wakeIncomingTurn() }
+      // The isolated closure stays on this actor until it issues its network request.
+      // The resumed incoming owner cannot take a turn before that first suspension.
+      return try await operation(self)
+    }
+    defer { outgoingNetworkActive = false; outgoingNetworkId = nil; transfer.cancel(); wakeIncomingTurn() }
+    return try await withTaskCancellationHandler {
+      // A queued hello can arrive before the outgoing task gets its first actor turn.
+      // Wait for its request to start; later incoming events still run while its answer waits.
+      while !outgoingNetworkStarted {
+        try Task.checkCancellation()
+        await withCheckedContinuation { incomingTurnWake = $0 }
+      }
+      // Incoming work starts from changed/hello/read events, then continues while the backlog advances.
+      var requested = incomingTurnNeeded || (pullRequested && backlogTurnDue())
+      incomingTurnNeeded = false
+      while !outgoingNetworkFinished || requested {
+        try Task.checkCancellation()
+        if requested || incomingTurnNeeded || (pullRequested && backlogTurnDue()) {
+          #if DEBUG
+          debugIncomingTurnsBesideSend += 1
+          #endif
+          let many = try manyPacksWait(), withBacklog = !many || backlogTurnDue()
+          requested = false; pullRequested = false; incomingTurnNeeded = false
+          if many, withBacklog { besideSendShareEnd = Date().addingTimeInterval(backlogShareSeconds) }
+          // The gap is counted from the END of a turn: a whole slice of sending follows each one.
+          defer {
+            besideSendShareEnd = nil
+            if withBacklog { lastBacklogTurnBesideSend = Date() }
+          }
+          let before: CloudSequence = try store.value("brainSeq") ?? .zero
+          let waiting = try store.kindWaitingCount()
+          var incomingFailed = false
+          do {
+            _ = try await pullOwned(pageLimit: Self.scheduledFeedPages, slice: scheduledSliceSeconds, catchupSlice: scheduledCatchupSeconds, backlog: withBacklog)
+          } catch let error as CancellationError { throw error }
+          catch {
+            // Sending keeps its own result; a failed incoming turn remains requested for the shared retry.
+            CloudSyncDiagnostics.shared.report("fetch during send", error)
+            pullRequested = true
+            incomingFailed = true
+          }
+          let after: CloudSequence = try store.value("brainSeq") ?? .zero
+          let remaining = try store.kindWaitingCount()
+          if !incomingFailed, pullRequested, after > before || remaining < waiting { continue }
+        }
+        if outgoingNetworkFinished { break }
+        // Asked for during the turn that just ended: nobody waited here then, so that wake was lost.
+        if incomingTurnNeeded { continue }
+        // A changed/hello event, an explicit read request, cancellation or transfer completion resumes this.
+        await withCheckedContinuation { incomingTurnWake = $0 }
+      }
+      return try await transfer.value
+    } onCancel: {
+      transfer.cancel()
+      Task { await self.wakeIncomingTurn() }
+    }
   }
   private func recordFailure(_ error: Error, _ what: String) async throws -> CloudFailure {
     // 13 Nov blocker: never silent. One plain line per failed step (CloudSyncDiagnostics).
@@ -859,7 +1173,43 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// Feed links live about a minute. On the first expired link, the rest of the page is read again in ONE call
   /// and every later entry uses its renewed link, instead of paying one renewal call per pack.
   private var renewedLinks: [String: CloudChangeEntry] = [:]
+  /// At most eight sealed packs (2 MiB) in flight. Trust and selected kinds are checked before any fetch;
+  /// decoding, the signed hash check and all adapter work still happen in the original apply order.
+  static let parallelEntryDownloads = 8
+  private var prefetchedEntries: [String: (CloudChangeEntry, Task<Data, Error>)] = [:]
+  private var prefetchedJudgments: [String: (CloudChangeEntry, Judged)] = [:]
+  private var cancelledPrefetches: [Task<Data, Error>] = []
+  private func discardPrefetchedEntries() {
+    for (_, task) in prefetchedEntries.values { task.cancel(); cancelledPrefetches.append(task) }
+    prefetchedEntries.removeAll()
+    prefetchedJudgments.removeAll()
+  }
+  private func prefetchEntries(_ entries: [CloudChangeEntry]) async {
+    // The debug verifier is an arbitrary closure checked by openPack, so do not fetch ahead of it.
+    guard case .list = trust else { return }
+    // A sliced or cancelled page cannot leave eight old reads behind a new window of eight.
+    let cancelled = cancelledPrefetches; cancelledPrefetches = []
+    for task in cancelled { _ = await task.result }
+    for entry in entries.prefix(Self.parallelEntryDownloads) {
+      guard entry.storageClass == .brain, entry.deviceId != deviceId, !onItsWay(entry.segmentId),
+        prefetchedJudgments[entry.seq.rawValue] == nil, let verdict = try? await judge(entry) else { continue }
+      prefetchedJudgments[entry.seq.rawValue] = (entry, verdict)
+      guard case .apply(let descriptor, _) = verdict,
+        kindsNotTaken(descriptor.domains).isEmpty, !(prioritizingArrival && Self.waitingPriority(descriptor.domains) >= 5), descriptor.bytes > 0, descriptor.bytes <= 262_144,
+        descriptor.format == "td-ops-1", descriptor.purpose.permits(entry.storageClass),
+        (1...256).contains(descriptor.opCount), entry.getUrl != nil else { continue }
+      guard (try? store.applied(id: descriptor.segmentId, seq: entry.seq, digest: descriptor.sha256)) == false else { continue }
+      prefetchedEntries[entry.seq.rawValue] = (entry, Task { try await self.downloadEntryDirect(entry) })
+    }
+  }
   private func downloadEntry(_ entry: CloudChangeEntry) async throws -> Data {
+    if let (expected, task) = prefetchedEntries.removeValue(forKey: entry.seq.rawValue) {
+      guard sameEntry(expected, entry) else { task.cancel(); throw CloudFailure.checksumMismatch }
+      return try await task.value
+    }
+    return try await downloadEntryDirect(entry)
+  }
+  private func downloadEntryDirect(_ entry: CloudChangeEntry) async throws -> Data {
     // Client cut 2: a pack this Mac committed and already read back byte-for-byte is not downloaded again;
     // its local ciphertext is used only when the feed entry's sequence, pack id, hash and size all match.
     if let id = entry.segmentId, let row = try store.rows("SELECT bytes,receipt FROM segments WHERE segmentId=?", [Data(id.utf8)]).first, !row[1].isEmpty {
@@ -906,7 +1256,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
           if state?.available != true || protectedCursor < reconciledHead { protectedWaiting = true; continue }
         }
         // Keep the old encrypted attempt for audit/recovery. Its immutable operation IDs remain queued.
-        try store.retireSegment(segment.descriptor.segmentId)
+        try retirePack(segment.descriptor.segmentId)
         retired += 1
       }
       offset += old.count - retired
@@ -959,26 +1309,35 @@ public actor CloudSyncEngine: CloudOutboxPort {
       let segment = try JSONDecoder().decode(CloudSegment.self, from: row[1])
       if segment.descriptor.storageClass == .secrets, segment.descriptor.keyEpoch < currentEpoch { try store.retireSegment(segment.descriptor.segmentId) }
     }
+    // s54: only what entered the queue since the last look (`CloudSyncStore.EpochCheck`); a failure leaves it to be looked at.
+    let check = store.toCheckEpoch(currentEpoch, domains: secretsDomains)
+    guard check.whole || !check.added.isEmpty else { return }
     var older: [CloudOperation] = []
-    for row in try store.rows("SELECT r.bytes FROM outbox JOIN records r ON r.opId=outbox.opId WHERE outbox.state='queued' AND outbox.domain IN (" + secretsDomains.sorted().map { _ in "?" }.joined(separator: ",") + ")",
-      secretsDomains.sorted().map { Data($0.utf8) }) {
-      let op = try JSONDecoder().decode(CloudOperation.self, from: row[0])
+    for bytes in try store.queuedToCheckEpoch(check) {
+      quietReads.epoch += 1
+      let op = try JSONDecoder().decode(CloudOperation.self, from: bytes)
       if try decodeEnvelope(CloudSyncCanonical.encode(op.payload)).epoch < currentEpoch { older.append(op) }
     }
-    guard !older.isEmpty else { return }
+    guard !older.isEmpty else { store.checkedEpoch(check); return }
     try store.transaction {
       for op in older {
         try store.execute("UPDATE outbox SET state='retired' WHERE opId=?", [Data(op.opId.utf8)])
+        store.forgetMeasured()
         try store.execute("INSERT OR REPLACE INTO retired_sends(opId,reason,retiredAt) VALUES (?,?,CAST(? AS INTEGER))",
           [Data(op.opId.utf8), Data("Sealed with an older saved-password key; the new key replaces it.".utf8), Data(String(CloudSyncBytes.now()).utf8)])
       }
     }
+    store.checkedEpoch(check)
   }
   /// 14 Dec (SYNC-DRAIN.md, Decker): this Mac's queued records of one kind whose record id `leftOut` names are never sent
   /// (an AI app's own bin and cache copies: 35,600 of them, 1.13 GB, were queued on the MacBook). They leave the queue as
   /// 'left-out'; nothing is deleted, no removal is made and nothing in the Cloud changes (`CloudSyncStore.leaveOut`).
   @discardableResult
-  public func leaveOutQueued(domain: String, where leftOut: @Sendable (String) -> Bool) throws -> Int {
+  /// fix12: a leave-out rule naming whole files by their record id, whose parts are "<id>/part/<n>".
+  public static func filesAndTheirParts(_ ids: Set<String>) -> @Sendable (String) -> Bool {
+    { recordId in ids.contains(recordId.components(separatedBy: "/part/")[0]) }
+  }
+  public func leaveOutQueued(domain: String, where leftOut: @escaping @Sendable (String) -> Bool) async throws -> Int {
     try store.leaveOut(domain: domain, leftOut)
   }
   /// 14 Dec (SYNC-UPLOADER.md, B): for the AI-files arrival step. nil: pack `seq` never waited for its kind (an
@@ -986,7 +1345,13 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// `retryKindWaiting` releases), still waits. `seq` nil: whether any such pack waits at all.
   public func backlogWaits(after seq: CloudSequence?, domain: String) throws -> Bool? {
     if let seq, try !store.kindWaiting(seq) { return nil }
-    return try store.kindWaitingHolds(domain, after: seq.flatMap { UInt64($0.rawValue) } ?? 0) { kindsNotTaken($0).isEmpty }
+    return try store.kindWaitingHolds(domain, after: seq.flatMap { UInt64($0.rawValue) } ?? 0,
+      skipping: pendingOwnFeedSequences()) { kindsNotTaken($0).isEmpty }
+  }
+  /// The project-folder owner has joined or chosen to receive files again.
+  public func projectFilesJoined() {
+    projectHeadsReadPending = true; projectHeadsPublishNeeded = true; lastProjectHeadsGeneration = nil; projectHeadsQuietUntil = 0
+    projectHeadsUnavailable = false; projectHeadsPublishRetryAt = 0; projectHeadsPublishAttempts = 0; projectHeadsReadFailure = nil
   }
   /// Kinds every other record may name: sent first (G).
   static let sentFirstDomains: Set<String> = ["projects", "agents"]
@@ -994,6 +1359,11 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// 0.23.3 queued 211,000 of them (9 GB) before his newer memory notes, chats, settings, tasks and saved passwords,
   /// and the queue goes in row order, so those waited days behind them. Everything else is sent first, every pack.
   static let sentLastDomains: Set<String> = [CloudBrainFilesFormat.domain("I26")]
+  /// fix9 C79/C91 (22 Dec: 6,100 app-chat file parts, 256 MB, held his memory notes and messages about 3 hours): the
+  /// parts of every other file kind go up after his records and before project folders. Records are small and come
+  /// one by one, so a pack with room still fills with file parts.
+  static let sentAfterRecordsDomains: Set<String> = Set(CloudBrainFilesFormat.engineRows.map(CloudBrainFilesFormat.domain))
+    .subtracting(sentLastDomains)
   /// 0.23.6 (CPU): a project-folder piece is ~41 KB as queued, so a sealed pack holds about 5. Reading 256 of them for
   /// each pack decoded 10.6 MB of JSON to send 5; 16 are read first and the full 256 only when they are small.
   static let sentLastFirstRead = 16
@@ -1004,9 +1374,6 @@ public actor CloudSyncEngine: CloudOutboxPort {
   var sendSlice = CloudSyncEngine.sendSliceMilliseconds
   /// Tests end a send step after one pack.
   func setSendSlice(_ milliseconds: Int64) { sendSlice = milliseconds }
-  /// 0.23.6: the whole-store walk of `stubSettledRecords` while records still wait to go up.
-  static let settledWalkGapMilliseconds: Int64 = 30 * 60_000
-  private var lastSettledWalk: Int64 = 0
   private var sentRecords = 0, sentPacks = 0
   /// 0.23.6: the last send step ended by its slice (more waits); the next one continues its log lines and counts.
   private var sendSliceEnded = false
@@ -1042,33 +1409,248 @@ public actor CloudSyncEngine: CloudOutboxPort {
     } catch { _ = CloudSyncDiagnostics.shared.report("send: settling this Mac's own sent pack", error) }
   }
   /// 0.23.6: the queue read of one pack: projects and agents, then everything else of his, then project folders.
+  /// fix12 (24 Dec, 0.23.7.13: 25,400 queued parts of one kind sat ahead of his 6,600 project-file parts and of his
+  /// memory, which go in row order within a tier): a kind other than memory with this many records waiting is a
+  /// one-time backlog. It leaves its tier and shares the last one with project folders, a pack each in turn.
+  static let bulkQueuedRows = 512
+  private var sharedTurn = 0
+  /// A backlog stays one until its last record went up (else its last 511 would again go ahead of project folders).
+  private var bulkDomains: Set<String> = []
   func nextPending(_ sendableDomains: Set<String>) throws -> [CloudOperation] {
     let firstKinds = sendableDomains.intersection(Self.sentFirstDomains)
     if !firstKinds.isEmpty {
-      let first = try store.pending(limit: 256, domains: firstKinds, deviceId: deviceId, sendable: true)
+      let first = try store.pending(limit: 256, domains: firstKinds, deviceId: deviceId, sendable: true, skippingSegments: confirmingIds)
       if !first.isEmpty { return first }
     }
-    let lastKinds = sendableDomains.intersection(Self.sentLastDomains)
-    guard !lastKinds.isEmpty else { return try pendingForOnePack(sendableDomains) }
-    let others = try pendingForOnePack(sendableDomains.subtracting(lastKinds))
-    if !others.isEmpty { return others }
-    let few = try store.pending(limit: Self.sentLastFirstRead, domains: lastKinds, deviceId: deviceId, sendable: true)
-    guard few.count == Self.sentLastFirstRead else { return few }
-    // Small pieces (small files): read on so a pack is filled as before.
-    let plain = try few.reduce(0) { $0 + (try CloudSyncCanonical.encode($1).count) }
-    return plain >= 2 * Self.packSealedBytes ? few : try store.pending(limit: 256, domains: lastKinds, deviceId: deviceId, sendable: true)
+    // Only "any" and "more than `bulkQueuedRows`" are asked below.
+    let counts = try store.queuedCounts(upTo: Self.bulkQueuedRows + 1)
+    bulkDomains = bulkDomains.filter { (counts[$0] ?? 0) > 0 }
+      .union(counts.filter { $0.value >= Self.bulkQueuedRows && !$0.key.hasPrefix("brain/memory/") }.keys)
+    let bulk = bulkDomains.intersection(sendableDomains).subtracting(firstKinds)
+    let lastKinds = sendableDomains.intersection(Self.sentLastDomains.union(Self.sentBehindDomains)).union(bulk)
+    let fileKinds = sendableDomains.intersection(Self.sentAfterRecordsDomains).subtracting(lastKinds)
+    let records = sendableDomains.subtracting(lastKinds).subtracting(fileKinds)
+    let tiers = [records, fileKinds].filter { !$0.isEmpty }
+    if lastKinds.isEmpty, tiers.count <= 1 { return try pendingForOnePack(sendableDomains) }
+    for tier in tiers {
+      guard try store.hasQueued(domains: tier) else { continue }
+      let next = try pendingForOnePack(tier)
+      if !next.isEmpty { return next }
+    }
+    // The last tier: project folders and every one-time backlog, one pack each in turn (never one behind the other).
+    // d24 U1: while more than `bulkQueuedRows` project-file parts wait they take the turns of every other one-time
+    // backlog (a backlog of his chats keeps its own turn, and his records and small kinds went ahead above).
+    let shared = lastKinds.filter { (counts[$0] ?? 0) > 0 }.sorted()
+    let parts = Self.sentLastDomains.reduce(0) { $0 + (counts[$1] ?? 0) }
+    // The Code backup waits behind them all (`sentBehindDomains`).
+    let ahead = shared.filter { domain in
+      !Self.sentBehindDomains.contains(domain)
+        && (parts <= Self.bulkQueuedRows || Self.sentLastDomains.contains(domain) || Self.carriesChats(domain))
+    }
+    for group in [ahead, shared.filter { !ahead.contains($0) }] where !group.isEmpty {
+      for step in 0..<group.count {
+        let at = (sharedTurn + step) % group.count
+        let next = try pendingLast([group[at]])
+        if !next.isEmpty { sharedTurn = (at + 1) % group.count; return next }
+      }
+    }
+    return []
   }
+  /// d24: the Code backup's copies go up after his memory, chats and project files (its record names large files; it
+  /// stood among his records and went before the chats' file parts and the project files).
+  static let sentBehindDomains: Set<String> = ["backup"]
+  /// The kinds that carry his chats (as `waitingPriority` names them).
+  static func carriesChats(_ domain: String) -> Bool {
+    ["brain/files/i08", "brain/files/i20", "sessions", "chats"].contains(domain) || domain.hasPrefix("conversations")
+  }
+  /// The read of one pack of a last-tier kind: 16 first, the full 256 only when they are small (0.23.6 CPU).
+  private func pendingLast(_ kinds: Set<String>) throws -> [CloudOperation] {
+    // Small pieces (small files): read on so a pack is filled as before.
+    try store.pendingForPack(first: Self.sentLastFirstRead, enough: 2 * Self.packSealedBytes, most: brainPackPlainCap, oneKind: false,
+                             domains: kinds, deviceId: deviceId, skippingSegments: confirmingIds)
+  }
+
   /// 15 Dec 2026 (MacBook, SYNC-CPU.md): an AI file is ~39 KB as queued, so a pack takes 5 to 40 of them, while 256 (10 MB
   /// of JSON) were read and decoded for every pack. 32 are read first; when the first kind among them already holds far
   /// more than one pack can carry, they are enough, otherwise the read goes on as before so a pack is filled.
   static let sentFirstRead = 32
   private func pendingForOnePack(_ domains: Set<String>) throws -> [CloudOperation] {
-    let few = try store.pending(limit: Self.sentFirstRead, domains: domains, deviceId: deviceId, sendable: true)
-    guard few.count == Self.sentFirstRead, let kind = few.first?.domain else { return few }
-    let plain = try few.prefix { $0.domain == kind }.reduce(0) { $0 + (try CloudSyncCanonical.encode($1).count) }
-    return plain >= 4 * Self.packSealedBytes ? few : try store.pending(limit: 256, domains: domains, deviceId: deviceId, sendable: true)
+    try store.pendingForPack(first: Self.sentFirstRead, enough: 4 * Self.packSealedBytes, most: brainPackPlainCap, oneKind: true,
+                             domains: domains, deviceId: deviceId, skippingSegments: confirmingIds)
+  }
+  /// d24 U2: only project-file parts and one-time backlogs overlap (`packsInFlight`), and only packs without files of their own;
+  /// every other pack is read back before anything else goes, as before.
+  private func overlaps(_ descriptor: CloudSegmentDescriptor) -> Bool {
+    packsInFlight > 1 && descriptor.storageClass == .brain && !descriptor.domains.isEmpty
+      && Self.sentLastDomains.union(bulkDomains).isSuperset(of: descriptor.domains)
+  }
+  /// A cloud ACK alone is not byte-recovery proof: the immutable segment is read back and compared. Nothing is written.
+  private func readBack(_ segment: CloudSegment, _ receipt: CloudReceipt) async throws -> CloudChangeEntry {
+    // A receipt is never at sequence 0; refuse it instead of trapping on the subtraction.
+    guard let committed = UInt64(receipt.seq.rawValue), committed > 0 else { throw CloudFailure.checksumMismatch }
+    let entry = try await listed(segment.descriptor.segmentId, committed)
+    // The Cloud took this pack long ago (its answer never came here, this Mac was away) and has cleared it since: only
+    // replaced versions of project files go that way. Nothing is left to read back, and its receipt says it was taken.
+    if entry.seq == receipt.seq, entry.isClearedPosition, segment.descriptor.domains == ["project-folders"] { return entry }
+    guard entry.seq == receipt.seq, entry.segmentId == segment.descriptor.segmentId,
+      entry.sha256 == segment.descriptor.sha256, entry.getUrl != nil else { throw CloudFailure.checksumMismatch }
+    let bytes = try await downloadEntryDirect(entry)
+    guard bytes == (try CloudSyncBytes.unbase64(segment.ciphertext)) else { throw CloudFailure.checksumMismatch }
+    return entry
+  }
+  /// s31: the feed entry of a pack this Mac just sent. The question takes its turn in the same line as the uploads, so one
+  /// answer usually names the packs sent after it too; they do not ask again. Without this every pack cost two turns.
+  private func listed(_ id: String, _ committed: UInt64) async throws -> CloudChangeEntry {
+    while true {
+      if let entry = listedPacks.removeValue(forKey: id) { return entry }
+      if let listing { try await listing.value; try Task.checkCancellation(); continue }
+      let asked = Task {
+        defer { listing = nil }
+        let page = try await transport.changes(after: CloudSequence(committed - 1), limit: packsInFlight)
+        let mine = Set(confirmingIds)
+        for entry in page.segments { if let id = entry.segmentId, mine.contains(id) { listedPacks[id] = entry } }
+        // A cleared position names no pack: it answers only for the pack whose own receipt has this very position.
+        if let first = page.segments.first, first.seq == CloudSequence(committed), first.isClearedPosition { listedPacks[id] = first }
+      }
+      listing = asked
+      try await asked.value
+      guard let entry = listedPacks.removeValue(forKey: id) else { throw CloudFailure.checksumMismatch }
+      return entry
+    }
+  }
+  /// Waits for the answer to the upload of pack `index` (every one before it has its receipt). False: the service refused it
+  /// for good, and it is no longer on its way. While it waits, this Mac's incoming turns run.
+  private func uploadAnswered(_ index: Int) async throws -> Bool {
+    let sent = confirming[index]
+    if sent.receipt != nil { return true }
+    let receipt: CloudReceipt
+    do {
+      receipt = try await outgoingNetwork { _ in
+        try await withTaskCancellationHandler { try await sent.upload.value } onCancel: { sent.upload.cancel() }
+      }
+    } catch CloudFailure.remote(let detail) where !detail.retryable && CloudSyncTransport.packOnlyCodes.contains(detail.code) {
+      // The packs before it were taken: they finish first, so they also end a row of refusals.
+      for _ in 0..<index { finished += [try await confirmFirst()].compactMap { $0 } }
+      confirming.removeFirst()
+      try packRefused(sent.segment, ids: sent.ids, detail)
+      return false
+    } catch { uploadFailed = sent.id; throw error }
+    // Whatever stops this Mac from here on leaves the pack as it is: sent again under its own id, never settled on the way out.
+    do {
+      // The authenticated receipt states the service's commit time: learn the service clock from it.
+      if sent.tellsTime { try CloudSyncServiceClock.observe(store, serverTime: receipt.receipt.committedAt, sentAt: sent.sentAt, receivedAt: CloudSyncBytes.now()) }
+      try fault(.afterCommit)
+      guard let at = confirming.firstIndex(where: { $0.id == sent.id }) else { throw CloudFailure.unavailable }
+      confirming[at].receipt = receipt
+    } catch { uploadFailed = sent.id; throw error }
+    return true
+  }
+  /// Packs acknowledged by `uploadAnswered` on its way (`sendQueue` hands them back with the others).
+  private var finished: [CloudReceipt] = []
+  /// The pack whose upload ended this send: nothing sent after it is acknowledged before it.
+  private var uploadFailed: String?
+  /// This send already ended by a row of refusals: the ones beside them say the same thing, once.
+  private var stopRaised = false
+  /// Refusals for good in a row; a pack that went through starts it again.
+  private var refusedInARow = 0
+  /// Several records: send each alone to find the one the service refuses. One record: park it (kept, reported, retried
+  /// later) so the records behind it go on. Three refused packs in a row look like a general refusal (round 5 M3): stop,
+  /// record an account failure and leave everything else QUEUED, not parked.
+  private func packRefused(_ segment: CloudSegment, ids: [String], _ detail: CloudErrorDetail) throws {
+    try retirePack(segment.descriptor.segmentId)
+    guard !stopRaised else { throw CloudFailure.remote(detail) }
+    refusedInARow += 1
+    if refusedInARow >= 3 {
+      stopRaised = true
+      // Round 6 S1: the stop retries by itself, one minute doubling to six hours; no person needed.
+      let streak = ((try store.value("sendStopStreak") as Int?) ?? 0) + 1
+      try store.set("sendStopStreak", min(streak, 64))
+      try store.set("sendStoppedUntil", CloudSyncBytes.now() + Self.parkedGap(streak - 1))
+      try store.set("sendStopped", "The service refused three uploads in a row (\(detail.code)); sending paused, edits stay queued and are retried automatically.")
+      throw CloudFailure.remote(detail)
+    }
+    if ids.count > 1 { for id in ids { try store.set("send-alone:" + id, true) } }
+    else if let id = ids.first, let row = try store.rows("SELECT bytes FROM records WHERE opId=?", [Data(id.utf8)]).first {
+      try parkSend(JSONDecoder().decode(CloudOperation.self, from: row[0]), reason: "The service refused this edit (\(detail.code)); it is kept here and retried later.")
+    }
+  }
+  /// Waits for the read-back of the OLDEST pack on its way and only then acknowledges it, so packs are acknowledged
+  /// strictly in the order they were sent. nil: the service refused that pack for good.
+  private func confirmFirst() async throws -> CloudReceipt? {
+    guard try await uploadAnswered(0) else { return nil }
+    let sent = confirming[0]
+    guard let receipt = sent.receipt else { throw CloudFailure.unavailable }
+    do {
+      let entry = try await withTaskCancellationHandler { try await sent.readBack.value } onCancel: { sent.readBack.cancel() }
+      try settleSent(sent.segment, ids: sent.ids, receipt: receipt, entry: entry)
+    } catch { confirmFailed = true; throw error }
+    confirming.removeFirst()
+    refusedInARow = 0
+    return receipt
+  }
+  private func confirmAll() async throws -> [CloudReceipt] {
+    var receipts: [CloudReceipt] = []
+    while !confirming.isEmpty {
+      if let receipt = try await confirmFirst() { receipts.append(receipt) }
+      receipts = finished + receipts; finished = []
+    }
+    return receipts
+  }
+  /// A send that ends by an error: packs committed before the failing step still finish in order (their read-back goes on);
+  /// after a cancelled send or a failed read-back nothing more is acknowledged, and no read-back is left running. What is
+  /// not acknowledged stays queued and goes again under the same pack id, which the Cloud answers with the same receipt.
+  private func endConfirming(after error: Error) async {
+    if !confirmFailed, !(error is CancellationError), !Task.isCancelled {
+      do { while let first = confirming.first, first.id != uploadFailed { _ = try await confirmFirst() } }
+      catch { _ = CloudSyncDiagnostics.shared.report("send: reading back a sent pack", error) }
+    }
+    let left = confirming
+    confirming = []
+    for pack in left { pack.upload.cancel(); pack.readBack.cancel() }
+    listing?.cancel()
+    for pack in left { _ = await pack.upload.result; _ = await pack.readBack.result }
+    listedPacks = [:]; finished = []
   }
   private func flushQueue() async throws -> [CloudReceipt] {
+    confirmFailed = false; uploadFailed = nil; stopRaised = false; listedPacks = [:]; finished = []
+    do { return try await sendQueue() }
+    catch { await endConfirming(after: error); throw error }
+  }
+  /// One pack that the Cloud holds byte for byte: acknowledged and settled on this Mac.
+  /// s31 (26 Dec, measured): in ONE save. Eight saves followed each other here, each written through to the disk. A stop in
+  /// the middle now leaves the pack waiting as a whole: it goes again under its own id and gets the same receipt.
+  private func settleSent(_ segment: CloudSegment, ids: [String], receipt: CloudReceipt, entry: CloudChangeEntry) throws {
+    try store.transaction { try settleSentInOneSave(segment, ids: ids, receipt: receipt, entry: entry) }
+    sentRecords += ids.count; sentPacks += 1
+  }
+  private func settleSentInOneSave(_ segment: CloudSegment, ids: [String], receipt: CloudReceipt, entry: CloudChangeEntry) throws {
+    try store.acknowledge(segment, ids: ids, receipt: receipt)
+    // Its feed position may already have been passed while this HTTP ACK
+    // was outstanding. Settle locally without replay or rewinding either cursor.
+    if try store.kindWaiting(entry.seq), try store.settleOwnSentPack(seq: entry.seq,
+      segmentId: segment.descriptor.segmentId, sha256: segment.descriptor.sha256,
+      committedAt: entry.createdAt, cursorKey: "none") {
+      try store.dropKindWaiting(entry.seq)
+      try store.execute("DELETE FROM metadata WHERE key=?", [Data((Self.pendingOwnFeedPrefix + entry.seq.rawValue).utf8)])
+      ownListedUnsettled.remove(entry.seq.rawValue)
+      ownListedQuietAt = nil
+    }
+    settleIfNext(entry, segment.descriptor)
+    for key in ["sendStopStreak", "sendStoppedUntil", "sendStopped"] { try store.execute("DELETE FROM metadata WHERE key=?", [Data(key.utf8)]) }
+    try store.transaction {
+      for mark in ["sent-once:", Self.sentOverlappingPrefix] {
+        try store.execute("DELETE FROM metadata WHERE key=?", [Data((mark + segment.descriptor.segmentId).utf8)])
+      }
+      for id in ids {
+        try store.execute("DELETE FROM parked_sends WHERE opId=?", [Data(id.utf8)])
+        try store.execute("DELETE FROM metadata WHERE key=?", [Data(("send-alone:" + id).utf8)])
+      }
+    }
+    if segment.descriptor.storageClass == .secrets { try protectedSucceeded() }
+    let knownHead: CloudSequence = try store.value("headSeq") ?? .zero
+    try store.set("headSeq", max(knownHead, receipt.headSeq))
+  }
+  private func sendQueue() async throws -> [CloudReceipt] {
     try await reconcileDeviceAttempts()
     try retryParkedSends(force: launchSendRetryPending)
     launchSendRetryPending = false
@@ -1076,7 +1658,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     try await sendFeedBaselineFiles()
     // After a timed stop, ONE more refusal stops again (longer wait) instead of parking a record that the
     // service would refuse for any record.
-    var refusedInARow = ((try store.value("sendStopStreak") as Int?) ?? 0) > 0 ? 2 : 0
+    refusedInARow = ((try store.value("sendStopStreak") as Int?) ?? 0) > 0 ? 2 : 0
     if let state = await secretsContent?.state(storageClass: .secrets), state.available { try await retireOlderEpochProtected(currentEpoch: state.epoch) }
     var receipts: [CloudReceipt] = []
     var protectedWait = try protectedPaced()
@@ -1091,7 +1673,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       // every step; now one row of the waiting-rows index says so first, and both are skipped. Same answers.
       let queued = try store.hasQueued()
       if queued { quietReads.queue += 1 }
-      if queued, let (segment, ids) = try store.unacknowledged(allowSecrets: allowSecrets, deviceId: deviceId, skippingDomains: heldDomains).first {
+      if queued, let (segment, ids) = try store.unacknowledged(allowSecrets: allowSecrets, deviceId: deviceId, skippingDomains: heldDomains, skippingSegments: confirmingIds).first {
         // Retrying a sealed segment does not require opening its content again.
         let operations = try ids.map { id -> CloudOperation in
           guard let row = try store.rows("SELECT bytes FROM records WHERE opId=?", [Data(id.utf8)]).first else { throw CloudFailure.unavailable }
@@ -1102,6 +1684,19 @@ public actor CloudSyncEngine: CloudOutboxPort {
         for ref in refs {
           if let previous = unique[ref.blobId], previous != ref { throw CloudFailure.idReused }
           unique[ref.blobId] = ref
+        }
+        let overlapping = unique.isEmpty && overlaps(segment.descriptor)
+        // At most `packsInFlight` - 1 earlier packs are still being read back while this one goes up.
+        while confirming.count >= (overlapping ? packsInFlight : 1) {
+          let receipt = try await confirmFirst()
+          receipts += finished + [receipt].compactMap { $0 }; finished = []
+        }
+        // s31: nor more than `uploads.allowed` - 1 uploads without an answer, and none that has something in common with it.
+        let touched = PackTouches(operations)
+        while let waiting = confirming.firstIndex(where: { $0.receipt == nil }),
+          !overlapping || confirming.count - waiting >= uploads.allowed || !confirming[waiting...].allSatisfy({ $0.touched.apart(from: touched) }) {
+          _ = try await uploadAnswered(waiting)
+          receipts += finished; finished = []
         }
         fileUploadStarted = false
         do {
@@ -1128,68 +1723,40 @@ public actor CloudSyncEngine: CloudOutboxPort {
         }
         // Its files went up: a held Code backup pack's count of failed tries starts again.
         if Self.holdableDomains.isSuperset(of: segment.descriptor.domains) { try clearPackFailures(segment.descriptor.segmentId) }
-        let receipt: CloudReceipt
         // Round 6 M2: the clock learns only from a pack's FIRST send. A retried commit (lost answer, crash) gets
         // the first commit's receipt back with its old time, which must not be taken as "now". The mark is
         // durable before the first attempt.
         let sentOnceKey = "sent-once:" + segment.descriptor.segmentId
         let firstSend = (try store.value(sentOnceKey) as Bool?) != true
-        if firstSend { try store.set(sentOnceKey, true) }
+        if firstSend || overlapping {
+          try store.transaction {
+            if firstSend { try store.set(sentOnceKey, true) }
+            if overlapping { try store.set(Self.sentOverlappingPrefix + segment.descriptor.segmentId, true) }
+          }
+        }
         let sentAt = CloudSyncBytes.now()
-        do { receipt = try await transport.commit(segment) }
-        catch CloudFailure.secretsLocked where segment.descriptor.storageClass == .secrets {
-          // The service refuses protected writes for this device right now; memory continues.
-          protectedWait = true
-          try protectedRefused()
-          continue
-        } catch CloudFailure.remote(let detail) where !detail.retryable && CloudSyncTransport.packOnlyCodes.contains(detail.code) {
-          // The service refused this pack for good. Several records: send each alone to find the one it
-          // refuses. One record: park it (kept, reported, retried later) so the records behind it go on.
-          // Three refused packs in a row look like a general refusal (round 5 M3): stop, record an account
-          // failure and leave everything else QUEUED, not parked.
-          try store.retireSegment(segment.descriptor.segmentId)
-          refusedInARow += 1
-          if refusedInARow >= 3 {
-            // Round 6 S1: the stop retries by itself, one minute doubling to six hours; no person needed.
-            let streak = ((try store.value("sendStopStreak") as Int?) ?? 0) + 1
-            try store.set("sendStopStreak", min(streak, 64))
-            try store.set("sendStoppedUntil", CloudSyncBytes.now() + Self.parkedGap(streak - 1))
-            try store.set("sendStopped", "The service refused three uploads in a row (\(detail.code)); sending paused, edits stay queued and are retried automatically.")
-            throw CloudFailure.remote(detail)
-          }
-          if ids.count > 1 { for id in ids { try store.set("send-alone:" + id, true) } }
-          else if let op = operations.first { try parkSend(op, reason: "The service refused this edit (\(detail.code)); it is kept here and retried later.") }
-          continue
-        }
-        // The authenticated receipt states the service's commit time: learn the service clock from it.
-        if firstSend { try CloudSyncServiceClock.observe(store, serverTime: receipt.receipt.committedAt, sentAt: sentAt, receivedAt: CloudSyncBytes.now()) }
-        try fault(.afterCommit)
-        // A cloud ACK alone is not byte-recovery proof. Read the immutable segment back first.
-        // A receipt is never at sequence 0; refuse it instead of trapping on the subtraction.
-        guard let committed = UInt64(receipt.seq.rawValue), committed > 0 else { throw CloudFailure.checksumMismatch }
-        let prior = CloudSequence(committed - 1)
-        let page = try await transport.changes(after: prior, limit: 1)
-        guard let entry = page.segments.first, entry.segmentId == segment.descriptor.segmentId,
-          entry.sha256 == segment.descriptor.sha256, let url = entry.getUrl else { throw CloudFailure.checksumMismatch }
-        let bytes = try await downloadEntry(entry)
-        guard bytes == (try CloudSyncBytes.unbase64(segment.ciphertext)) else { throw CloudFailure.checksumMismatch }
-        try store.acknowledge(segment, ids: ids, receipt: receipt)
-        settleIfNext(entry, segment.descriptor)
-        sentRecords += ids.count; sentPacks += 1
-        refusedInARow = 0
-        for key in ["sendStopStreak", "sendStoppedUntil", "sendStopped"] { try store.execute("DELETE FROM metadata WHERE key=?", [Data(key.utf8)]) }
-        try store.transaction {
-          try store.execute("DELETE FROM metadata WHERE key=?", [Data(sentOnceKey.utf8)])
-          for id in ids {
-            try store.execute("DELETE FROM parked_sends WHERE opId=?", [Data(id.utf8)])
-            try store.execute("DELETE FROM metadata WHERE key=?", [Data(("send-alone:" + id).utf8)])
+        let tellsTime = firstSend && confirming.allSatisfy { $0.receipt != nil }
+        let underWay = 1 + confirming.count { $0.receipt == nil }
+        let upload = Task { try await commit(segment, underWay: underWay) }
+        // A cloud ACK alone is not byte-recovery proof: `readBack` reads the segment back, `confirmFirst` acknowledges it.
+        confirming.append(.init(segment: segment, ids: ids, receipt: nil, upload: upload,
+          readBack: Task { try await self.readBack(segment, try await upload.value) }, touched: touched, sentAt: sentAt, tellsTime: tellsTime))
+        // Everything that may not have another upload beside it is answered before anything else is done, as always.
+        if !overlapping || uploads.allowed == 1 || !touched.sideBySide {
+          do {
+            guard try await uploadAnswered(confirming.count - 1) else { receipts += finished; finished = []; continue }
+          } catch CloudFailure.secretsLocked where segment.descriptor.storageClass == .secrets {
+            // The service refuses protected writes for this device right now; memory continues.
+            confirming.removeLast()
+            uploadFailed = nil
+            protectedWait = true
+            try protectedRefused()
+            continue
           }
         }
-        if segment.descriptor.storageClass == .secrets { try protectedSucceeded() }
-        try store.set("headSeq", receipt.headSeq)
-        receipts.append(receipt)
         // 0.23.6: a minute of sending is one step; the rest is asked for again at once, after a fetch.
-        if CloudSyncBytes.now() - sliceStarted >= sendSlice, try store.queuedCount() > 0 {
+        if !overlapping || CloudSyncBytes.now() - sliceStarted >= sendSlice { receipts += try await confirmAll() }
+        if confirming.isEmpty, CloudSyncBytes.now() - sliceStarted >= sendSlice, try store.hasQueued() {
           sendSliceEnded = true; sendRequested = true; pullRequested = true
           return receipts
         }
@@ -1201,6 +1768,11 @@ public actor CloudSyncEngine: CloudOutboxPort {
       // 0.23.6: project-folder pieces after everything else (`nextPending`).
       var pending: [CloudOperation] = []
       if queued { pending = try nextPending(sendableDomains) }
+      if pending.isEmpty, !confirming.isEmpty {
+        // Everything else went up: the last packs are read back and acknowledged, then the queue is looked at once more.
+        receipts += try await confirmAll()
+        continue
+      }
       if pending.isEmpty {
         guard !protectedWait, allowSecrets else { return receipts }
         // Setup files whose protected upload was refused go up even when no protected pack is queued.
@@ -1230,15 +1802,26 @@ public actor CloudSyncEngine: CloudOutboxPort {
       // instead of ~225. Up to 180,000 plain bytes always fits sealed (the old guarantee), so a pack is only ever made
       // smaller than before when compression did not help. Saved-password packs keep the old plain cap.
       let plainCap = storageClass == .brain ? brainPackPlainCap : Self.compatiblePackPlainBytes
+      let mine = firstAlone ? [first] : pending.filter { $0.domain == first.domain }
       var sizes: [Int] = []
-      for op in pending where op.domain == first.domain {
-        guard batch.count < 256, !(firstAlone && !batch.isEmpty) else { break }
-        if !batch.isEmpty, (try store.value("send-alone:" + op.opId) as Bool?) == true { break }
-        let added = try CloudSyncCanonical.encode(op).count + (batch.isEmpty ? 0 : 1)
-        if batchBytes + added > plainCap { break }
-        batch.append(op); batchBytes += added; sizes.append(added)
+      /// Takes the next records in queue order while they fit `cap`; never passes one over.
+      func fill(_ cap: Int) throws {
+        while batch.count < min(256, mine.count) {
+          let op = mine[batch.count]
+          if !batch.isEmpty, (try store.value("send-alone:" + op.opId) as Bool?) == true { return }
+          let added = try CloudSyncCanonical.encode(op).count + (batch.isEmpty ? 0 : 1)
+          if batchBytes + added > cap { return }
+          batch.append(op); batchBytes += added; sizes.append(added)
+        }
       }
-      guard !batch.isEmpty, try CloudSyncPack.encode(batch).count == batchBytes else { throw CloudFailure.unsupportedFormat }
+      // s30 (25 Dec): file pieces do not compress, so every pack was encoded and sealed twice, the first time with 16
+      // pieces to find that five fit. How the last pack of this kind sealed says where to stop.
+      let share = storageClass == .brain ? sealedShare[first.domain] : nil
+      let firstCap = share.map { min(plainCap, max(Self.compatiblePackPlainBytes, Int(Double(Self.packSealedBytes) * 0.99 / $0))) } ?? plainCap
+      try fill(firstCap)
+      guard !batch.isEmpty else { throw CloudFailure.unsupportedFormat }
+      var plain = try CloudSyncPack.encode(batch)
+      guard plain.count == batchBytes else { throw CloudFailure.unsupportedFormat }
       var id = UUID().uuidString.lowercased()
       let request = UUID().uuidString.lowercased()
       try validateClasses(batch)
@@ -1251,20 +1834,41 @@ public actor CloudSyncEngine: CloudOutboxPort {
         guard try batch.allSatisfy({ try decodeEnvelope(CloudSyncCanonical.encode($0.payload)).purpose == purpose }) else { throw CloudFailure.unsupportedFormat }
       }
       let keyEpoch = storageClass == .brain ? epoch : state.epoch
-      var envelope = try await contentPort.seal(CloudSyncPack.encode(batch), blobId: id, storageClass: storageClass, purpose: purpose, epoch: keyEpoch, codec: .gzip)
+      var envelope = try await contentPort.seal(plain, blobId: id, storageClass: storageClass, purpose: purpose, epoch: keyEpoch, codec: .gzip)
       var bytes = try CloudSyncCanonical.encode(envelope)
+      if firstCap < plainCap, bytes.count < Self.packSealedBytes / 5 * 4 {
+        // These records compress better than the last pack's did: the pack is filled, never left smaller than before.
+        let held = batch.count
+        try fill(min(plainCap, Int(Double(batchBytes) * Double(Self.packSealedBytes) * 0.99 / Double(bytes.count))))
+        if batch.count > held {
+          plain = try CloudSyncPack.encode(batch)
+          guard plain.count == batchBytes else { throw CloudFailure.unsupportedFormat }
+          id = UUID().uuidString.lowercased()
+          envelope = try await contentPort.seal(plain, blobId: id, storageClass: storageClass, purpose: purpose, epoch: keyEpoch, codec: .gzip)
+          bytes = try CloudSyncCanonical.encode(envelope)
+        }
+      }
       while bytes.count > Self.packSealedBytes, batch.count > 1, batchBytes > Self.compatiblePackPlainBytes {
-        // Too big once sealed: keep the share that fits (with a margin), never below what the old cap would hold.
-        let keep = max(1, min(batch.count - 1, Int(Double(batch.count) * Double(Self.packSealedBytes) * 0.9 / Double(bytes.count))))
+        // Too big once sealed: keep the records whose share fits (with a margin), counted by their bytes, not by their
+        // number: small records behind a large one are not dropped with it.
+        // 25 Dec: the margin was 10 %. Five 32 KB file pieces are 230,000 sealed bytes and fit, but every pack of 16
+        // read was cut to four (1,312 of 1,312 packs on the mini). Too big again only means one more round here.
+        let room = Int(Double(batchBytes) * Double(Self.packSealedBytes) * 0.97 / Double(bytes.count))
+        var keep = 0, kept = 2
+        while keep < batch.count - 1, kept + sizes[keep] <= room { kept += sizes[keep]; keep += 1 }
+        keep = max(1, keep)
         batch = Array(batch.prefix(keep)); sizes = Array(sizes.prefix(keep)); batchBytes = 2 + sizes.reduce(0, +)
-        guard try CloudSyncPack.encode(batch).count == batchBytes else { throw CloudFailure.unsupportedFormat }
+        plain = try CloudSyncPack.encode(batch)
+        guard plain.count == batchBytes else { throw CloudFailure.unsupportedFormat }
         // 13 Nov (MAC-NEXT-4): a smaller pack is a NEW pack with its own id. The content port never seals one id
         // twice (`idReused`), so re-sealing under the first id stopped the owner's upload for good at its first
         // pack that compressed too little (his memory files). Nothing of the bigger attempt was saved or sent.
         id = UUID().uuidString.lowercased()
-        envelope = try await contentPort.seal(CloudSyncPack.encode(batch), blobId: id, storageClass: storageClass, purpose: purpose, epoch: keyEpoch, codec: .gzip)
+        envelope = try await contentPort.seal(plain, blobId: id, storageClass: storageClass, purpose: purpose, epoch: keyEpoch, codec: .gzip)
         bytes = try CloudSyncCanonical.encode(envelope)
       }
+      // A handful of small records says nothing about a full pack (the envelope itself weighs too much in it).
+      if batchBytes >= 65_536 { sealedShare[first.domain] = Double(bytes.count) / Double(batchBytes) }
       guard bytes.count <= 262_144 else { throw CloudFailure.invalidRequest }
       let unsigned = CloudSegmentDescriptor(segmentId: id, requestId: request, storageClass: storageClass, purpose: purpose,
         domains: [first.domain], keyEpoch: keyEpoch, sha256: CloudSyncBytes.hash(bytes), bytes: Int64(bytes.count),
@@ -1279,8 +1883,10 @@ public actor CloudSyncEngine: CloudOutboxPort {
     }
   }
   /// Mac-next 2 (d): the service takes a pack of up to 256 records and 262,144 sealed bytes (feed.ts). This Mac
-  /// stays ~12 KB under the byte rule; a pack's plain bytes are bounded so opening one stays small.
-  static let packSealedBytes = 250_000
+  /// fills a pack up to that rule (s30: 250,000 before); a pack's plain bytes are bounded so opening one stays small.
+  static let packSealedBytes = 262_144
+  /// Sealed bytes per plain byte of the last full pack of a kind (memory only).
+  private var sealedShare: [String: Double] = [:]
   static let brainPackPlainBytes = 2_000_000
   /// The cap every earlier build used: 180,000 plain bytes always fit 262,144 sealed, even without compression.
   static let compatiblePackPlainBytes = 180_000
@@ -1312,7 +1918,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
             } catch { return }
             await self?.endFirstRead(id, CloudFailure.unavailable)
           }, done: done)
-        pullRequested = true
+        pullRequested = true; incomingTurnNeeded = true
         scheduleSend()
       }
     } onCancel: { Task { await self.endFirstRead(id, CancellationError()) } }
@@ -1339,25 +1945,31 @@ public actor CloudSyncEngine: CloudOutboxPort {
   }
   /// After a fetch that ended well: which of the owners that asked before it began are through.
   private func settleFirstReads(_ ids: Set<UUID>, at position: CloudSequence) throws {
+    let ownPending = try pendingOwnFeedSequences()
     for id in ids {
       guard let wait = firstReads.waits[id] else { continue }
       let through = try CloudSyncFirstReads.isThrough(target: wait.target, position: position, takenSince: firstReads.taken - wait.taken,
         roundsSince: firstReads.rounds - wait.rounds, perPull: kindWaitingPerPull) {
-          for domain in wait.domains { if try store.kindWaitingHolds(domain, after: 0, taken: { kindsNotTaken($0).isEmpty }) { return true } }
+          for domain in wait.domains { if try store.kindWaitingHolds(domain, after: 0, skipping: ownPending, taken: { kindsNotTaken($0).isEmpty }) { return true } }
           return false
         }
       if through { endFirstRead(id, nil) }
     }
     // Someone still waits: the next fetch is asked for. A send goes before it, as always (`scheduleSend`).
-    if !firstReads.waits.isEmpty { pullRequested = true }
+    // While an owner is busy its "free" asks (`ownerIsFree`), not one fetch after the other.
+    if !firstReads.waits.isEmpty, busyOwners.isEmpty { pullRequested = true }
   }
   /// "Sync now" (13 Nov): one attempt past a network pause or a refusal; the service's answer decides.
   public func syncNow() async throws {
+    projectHeadsReadPending = true; projectHeadsUnavailable = false; lastProjectHeadsGeneration = nil; projectHeadsQuietUntil = 0
+    projectHeadsPublishRetryAt = 0; projectHeadsPublishAttempts = 0; projectHeadsReadFailure = nil
+    kindWaitingStampsClearPending = true
     try await budget.resume(networkOrWake: false, userRetry: true)
     // Parked memory (14 Nov): the line promises "Sync now tries again", but parked arrivals waited for their back-off
     // (up to six hours). His press tries every parked arrival at once, like a launch does.
     launchRetryPending = true
-    _ = try? await pull(waiting: true, pageLimit: nil)
+    // fix11 D05: the scheduler's slices; what is left is asked for again (pullRequested) and goes by itself.
+    _ = try? await pull(waiting: true, pageLimit: Self.scheduledFeedPages, slice: scheduledSliceSeconds, catchupSlice: scheduledCatchupSeconds)
     _ = try await flush(waiting: true)
   }
   /// The first step after launch tries once, whatever network pause an earlier run stored.
@@ -1374,12 +1986,12 @@ public actor CloudSyncEngine: CloudOutboxPort {
     if (try? await transport.state()) != nil { try? await budget.served(deviceProven: true) }
   }
   /// `pageLimit`: the scheduler reads a long feed in slices (then asks for the rest), so sends go in between.
-  private func pull(waiting: Bool, pageLimit: Int?, slice: TimeInterval? = nil) async throws -> [CloudImportReceipt] {
+  private func pull(waiting: Bool, pageLimit: Int?, slice: TimeInterval? = nil, catchupSlice: TimeInterval? = nil) async throws -> [CloudImportReceipt] {
     try await admit(waiting: waiting)
     defer { endBusy(); scheduleSend() }
     do {
-      let result = try await pullOwned(pageLimit: pageLimit, slice: slice)
-      if try store.queuedCount() == 0 { try await budget.succeeded() }
+      let result = try await pullOwned(pageLimit: pageLimit, slice: slice, catchupSlice: catchupSlice)
+      if try !store.hasQueued() { try await budget.succeeded() }
       try store.set("blocked", false)
       localRetryStreak = 0
       if lastStateKey.hasPrefix("waiting:") { stateLine("resumed", "resumed") }
@@ -1391,14 +2003,37 @@ public actor CloudSyncEngine: CloudOutboxPort {
   }
   /// One line when this Mac is level with Cloud (nothing queued, every position read), once per change.
   private func noteLevel() throws {
-    guard try store.queuedCount() == 0, let head: CloudSequence = try store.value("headSeq"),
+    guard try !store.hasQueued(), let head: CloudSequence = try store.value("headSeq"),
       let seq: CloudSequence = try store.value("brainSeq"), seq == head else { return }
     stateLine("level", "level with Cloud at position " + head.rawValue)
   }
   /// X2 (13 Nov): a slice of the download ends after `slice` seconds when this Mac has its own work waiting (records
   /// queued, a first copy or another step waiting for the engine); the rest is fetched right after that work.
   private func ownWorkWaiting() -> Bool {
-    !busyWaiters.isEmpty || sendRequested || ((try? store.queuedCount()) ?? 0) > 0
+    !busyWaiters.isEmpty || sendRequested || ((try? store.hasQueued()) ?? false)
+  }
+  /// fix9 C02/C04: a long incoming step (catch-up, catalogue discovery) gives way at the 10-s slice. Run beside a send
+  /// (`outgoingNetwork`), the send already goes; it gives way once that send's answer waits for this turn to end.
+  private func incomingShouldYield() -> Bool {
+    outgoingNetworkActive ? besideSendOver() : ownWorkWaiting()
+  }
+  /// fix11 C14: whether a long incoming step stops before its next item. Beside a send it stops as soon as that send's
+  /// answer is in (the 10-s slice was a floor: every pack waited 10 s or more); otherwise at the slice, as before.
+  /// fix11 D04: positions from which a device's packs wait in its release (per class); catch-up and the parked retry
+  /// leave those where they are, so the release keeps that device's order while every other device's packs go on.
+  private func releaseWaitsFrom() throws -> [String: (brain: UInt64?, secrets: UInt64?)] {
+    var result: [String: (brain: UInt64?, secrets: UInt64?)] = [:]
+    for row in try store.heldRows() {
+      result[row.deviceId] = (row.first(.brain).flatMap { UInt64($0.rawValue) }, row.first(.secrets).flatMap { UInt64($0.rawValue) })
+    }
+    return result
+  }
+  private static func waitsInRelease(_ from: [String: (brain: UInt64?, secrets: UInt64?)], device: String, storageClass: CloudStorageClass, seq: CloudSequence) -> Bool {
+    guard let first = from[device], let start = storageClass == .brain ? first.brain : first.secrets, let n = UInt64(seq.rawValue) else { return false }
+    return n >= start
+  }
+  private func incomingSliceOver(_ end: Date) -> Bool {
+    outgoingNetworkActive ? besideSendOver() : (Date() >= end && ownWorkWaiting())
   }
   /// X1: packs this Mac could not apply, refused here and listed; they are judged again on this timer (and at launch).
   private var localRefusedRecheckAt: Int64?
@@ -1438,15 +2073,40 @@ public actor CloudSyncEngine: CloudOutboxPort {
   static let localRecheckGap: Int64 = 10 * 60_000
   /// Set by `applyJudged`: true once the pack was opened and its records are being applied.
   private var lastPackStageApplying = false
-  private func pullOwned(pageLimit: Int? = nil, slice: TimeInterval? = nil) async throws -> [CloudImportReceipt] {
+  /// `backlog` false (d24 U3): a turn beside a send that an event started while many packs wait. It reads the new arrivals;
+  /// the release and the waiting packs have their own turns.
+  private func pullOwned(pageLimit: Int? = nil, slice: TimeInterval? = nil, catchupSlice: TimeInterval? = nil, backlog: Bool = true) async throws -> [CloudImportReceipt] {
     let sliceEnd = slice.map { Date().addingTimeInterval($0) }
+    let catchupEnd = (catchupSlice ?? slice).map { Date().addingTimeInterval($0) }
     // Owners that asked for their first read before this fetch began: it can be the one they wait for.
     let readers = Set(firstReads.waits.keys)
     // Device trust, R6: the release comes FIRST on every path. A release for devices trusted since the last pull
     // runs here, and one interrupted by a restart resumes here, before a parked pack or record is retried and
     // before anything newer is read below.
-    var receipts: [CloudImportReceipt] = try await releaseTrustedHeld()
+    // fix10 (23 Dec, 5 retired registrations' history released beside a send): the release gives way at the slice like
+    // every other long incoming step; it ends this turn so nothing newer is read before it, and goes on next turn.
+    releaseYieldAt = sliceEnd ?? Date().addingTimeInterval(scheduledSliceSeconds)
+    defer { releaseYieldAt = nil }
+    // fix11 D05: the release has its own slice in every pull (Sync now, setup pulls), never one pass of hours.
+    var receipts: [CloudImportReceipt] = []
+    if backlog { receipts = try await releaseTrustedHeld(yieldAt: sliceEnd ?? Date().addingTimeInterval(scheduledSliceSeconds)) }
+    else { pullRequested = true }
+    // fix10 (live 0.23.7.12): a release that gave way no longer ends the fetch. Newer packs of its devices still wait
+    // behind it (`receive` holds them, R6); every other device's chats and memory are read (they waited 20 min).
+    if releaseGaveWay { pullRequested = true }
+    // Newest project files are placed before replaying old packages. Their selection grants no
+    // trust or delete authority, and advances neither feed cursor nor history receipts.
+    receipts += try await receiveCurrentProjectHeads(yieldAt: sliceEnd)
     receipts += try await retryParkedOwned()
+    // A large waiting-memory pass must not make the independent password feed wait two minutes for a turn.
+    // Only positions the memory feed already read are eligible here; new positions still go through it below.
+    let readThrough: CloudSequence = try store.value("brainSeq") ?? .zero
+    let protectedThrough: CloudSequence = try store.value("secretsSeq") ?? .zero
+    var protectedTurnTaken = false
+    if protectedThrough < readThrough {
+      protectedTurnTaken = true
+      receipts += try await restoreProtected(through: readThrough)
+    }
     // 26 Nov (cause D): this Mac's own packs left in the refused or set-aside lists clear by themselves, locally.
     // Review M1: this local tidy-up never stops the fetch; a failure is said once and the feed is read as always.
     // 15 Dec 2026 (CPU-SAMPLE-0.23.6.15): a look that found none of this Mac's own packs on the lists stays true until a
@@ -1463,7 +2123,10 @@ public actor CloudSyncEngine: CloudOutboxPort {
       }
       catch { _ = CloudSyncDiagnostics.shared.report("fetch: settling this Mac's own listed packs", error) }
     }
-    receipts += try await retryKindWaiting(until: sliceEnd)
+    let knownPosition: CloudSequence = try store.value("brainSeq") ?? .zero
+    let knownHead: CloudSequence = try store.value("headSeq") ?? .zero
+    // Discover usable context further down the feed before replaying old conversations already set aside.
+    if backlog { receipts += try await retryKindWaiting(until: catchupEnd, yieldAt: sliceEnd, maximumPriority: knownPosition < knownHead ? 4 : nil) }
     // Refused packs are judged again once at each launch, a bounded number, least-checked first: a refusal that
     // was right when made (a key stored wrongly, a service fault) does not stay a silent gap until a click.
     if launchRefusedCheckPending, case .list = trust {
@@ -1498,8 +2161,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
     var pagesRead = 0, fetched = 0, fetchedForeign = 0
     var fetchSince: Date?
     var slicedOff = false
+    defer { prioritizingArrival = false }
     while true {
-      if let feedEnd, pagesRead > 0, Date() >= feedEnd, ownWorkWaiting() { pullRequested = true; break }
+      if let feedEnd, pagesRead > 0, incomingSliceOver(feedEnd) { pullRequested = true; break }
       if let pageLimit, pagesRead >= pageLimit {
         // The scheduler's slice is read: the rest is asked for again right after this Mac's own sends.
         pullRequested = true
@@ -1507,6 +2171,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       }
       let page = try await transport.changes(after: cursor, limit: Self.feedPageLimit)
       pagesRead += 1
+      if page.hasMore { prioritizingArrival = true }
       firstReads.sawEnd(readers, at: page.headSeq)
       if fetchSince == nil, !page.segments.isEmpty {
         fetchSince = Date()
@@ -1524,7 +2189,12 @@ public actor CloudSyncEngine: CloudOutboxPort {
         cursor = try await passOverFirstUpload()
         if page.segments.isEmpty { continue }
       }
-      for entry in page.segments {
+      defer { discardPrefetchedEntries() }
+      for (index, entry) in page.segments.enumerated() {
+        if index % Self.parallelEntryDownloads == 0 {
+          discardPrefetchedEntries()
+          await prefetchEntries(Array(page.segments[index..<min(page.segments.count, index + Self.parallelEntryDownloads)]))
+        }
         guard let previous = UInt64(cursor.rawValue), previous < UInt64.max,
           entry.seq == CloudSequence(previous + 1) else { throw CloudFailure.invalidRequest }
         if entry.storageClass == .secrets {
@@ -1538,7 +2208,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
           receipts += try await receiveInFeed(entry)
         }
         cursor = entry.seq
-        if let feedEnd, Date() >= feedEnd, entry.seq != page.segments.last?.seq, ownWorkWaiting() { slicedOff = true; break }
+        if let feedEnd, entry.seq != page.segments.last?.seq, incomingSliceOver(feedEnd) { slicedOff = true; break }
       }
       if slicedOff {
         // X2: this Mac's own work goes now; the rest of the download is asked for again right after it.
@@ -1559,23 +2229,475 @@ public actor CloudSyncEngine: CloudOutboxPort {
     if let fetchSince, fetchedForeign > 0 {
       stateLine("fetched", "fetching finished: \(fetched) packs in \(Int(Date().timeIntervalSince(fetchSince).rounded())) s")
     }
-    do {
-      receipts += try await pullSecretsOwned(through: cursor)
-      if (try store.value("secretsPending") as Bool?) == false { try store.execute("DELETE FROM metadata WHERE key=?", [Data("protectedFailure".utf8)]) }
-    } catch {
-      // Protected restore has a separate cursor and warning. It cannot revoke verified brain context.
-      try store.set("secretsPending", true)
-      try store.set("protectedFailure", "Saved passwords are waiting to finish restoring.")
-    }
-    if !receipts.isEmpty || coverageRefreshRequested { try await refreshKnownCoverage(after: receipts) }
+    if !protectedTurnTaken { receipts += try await restoreProtected(through: cursor) }
+    else if cursor > readThrough { pullRequested = true }
+    if !receipts.isEmpty || coverageRefreshRequested || inventoryOwed { try await refreshCoverageBesideSync(after: receipts, sparing: moreFollows) }
     try await reportApplied(cursor)
     try settleFirstReads(readers, at: cursor)
+    await publishCurrentProjectHeadsIfReady()
+    await nameSpaceIfDue()
     return receipts
+  }
+
+  // MARK: Cloud gives space back (`CloudSpaceNames.swift`)
+
+  /// Once a day, at the end of a fetch that left this Mac level: the packs that may go. Never a reason for a fetch, never
+  /// a failure of one. A service without this (switched off: 404) is asked again the next day.
+  private func nameSpaceIfDue() async {
+    if adapters["project-folders"] == nil { return await saySwitchedOffIfDue() }
+    // On again: a later "off" is said at once, whatever day it is.
+    if (try? store.value(CloudSpaceDue.offKey) as CloudSpaceDue?) != nil {
+      do { try store.execute("DELETE FROM metadata WHERE key=?", [Data(CloudSpaceDue.offKey.utf8)]) }
+      catch { _ = CloudSyncDiagnostics.shared.report("the list of packs that may go", error) }
+    }
+    guard let folders = adapters["project-folders"], kindsNotTaken(["project-folders"]).isEmpty else { return }
+    // s69: a door that is missing in between was never said: from 22 to 28 Dec it passed for a service without the list.
+    guard let port = transport as? any CloudSpaceNamesPort, let owner = folders as? any CloudSpaceSource else {
+      return sayListNotUp("space", "space: the list of packs that may go cannot go up (a part of this app does not pass it on)")
+    }
+    let end = Date().addingTimeInterval(scheduledSliceSeconds)
+    var taken = false
+    func due(in gap: Int64) {
+      spaceRound = nil
+      do { try store.set(CloudSpaceDue.key, CloudSpaceDue(nextAt: CloudSyncBytes.now() + gap, taken: taken)) }
+      catch { _ = CloudSyncDiagnostics.shared.report("the list of packs that may go", error) }
+    }
+    do {
+      if let next: CloudSpaceDue = try store.value(CloudSpaceDue.key) {
+        guard next.isDue(CloudSyncBytes.now()) else { return }
+        taken = next.taken
+      }
+      guard let through = try levelForLists() else { return }
+      if let waits = try projectFilesWait() {
+        spaceRound = nil
+        return sayListNotUp("space", "space: the list of packs that may go is not made (" + waits + ")")
+      }
+      guard await ownersFree(["project-folders"]) else { return }
+      if !taken {
+        _ = try await port.nameSpace(.question())
+        taken = true
+        try store.set(CloudSpaceDue.key, CloudSpaceDue(nextAt: 0, taken: true))
+      }
+      try store.prepareSpaceNames()
+      // s69: with his own work waiting it gives way at the 10-s slice like every long step, and goes on in the next turn
+      // from where it was. It began anew an hour later before, so a Mac that is written on all day might never get through.
+      var round = spaceRound.flatMap { $0.through <= through ? $0 : nil } ?? SpaceRound(through: through, since: CloudSyncBytes.now())
+      while round.positions == nil {
+        let page = try await owner.replacedProjectFiles(after: round.after, limit: 128)
+        try store.countReplaced(page.files, through: round.through, into: &round.count)
+        if let next = page.next, let last = round.after, !last.utf8.lexicographicallyPrecedes(next.utf8) { throw CloudFailure.invalidRequest }
+        round.after = page.next
+        if page.next == nil { round.positions = round.count.replaced.keys.sorted()[...] }
+        await Task.yield()
+        if incomingSliceOver(end) { spaceRound = round; return }
+      }
+      while let positions = round.positions, !positions.isEmpty {
+        round.names += try store.spaceNames(round.count, positions: positions.prefix(512))
+        round.positions = positions.dropFirst(512)
+        await Task.yield()
+        if incomingSliceOver(end) { spaceRound = round; return }
+      }
+      // A pack that came to wait here meanwhile: another list, later. What was set aside here is asked last.
+      if let waits = try projectFilesWait() {
+        sayListNotUp("space", "space: the list of packs that may go is not made (" + waits + ")")
+        return due(in: CloudSpaceDue.soon)
+      }
+      let setAside = try store.spaceSetAside(), names = round.names.filter { !setAside.contains($0) }
+      let pages = CloudSpaceNames.pages(names, through: round.through, list: UUID().uuidString.lowercased())
+      var named = 0, refused = 0
+      for (index, page) in pages.enumerated() {
+        let answer = try await port.nameSpace(page)
+        guard answer.next == (index + 1 < pages.count ? pages[index + 1].from : nil) else { throw CloudFailure.invalidRequest }
+        named += answer.named; refused += answer.refused
+      }
+      due(in: CloudSpaceDue.day)
+      listWentUp("space")
+      CloudSyncDiagnostics.shared.info("space: \(names.count) packs hold only replaced versions of project files; the Cloud noted \(named) and left out \(refused) (\((CloudSyncBytes.now() - round.since) / 1000) s)")
+    } catch is CancellationError {
+    } catch {
+      let off = CloudSyncTransport.isNotFound(error)
+      if off { taken = false }
+      due(in: CloudSpaceDue.gap(after: error))
+      if off { sayListNotUp("space", "space: the service does not take a list of packs that may go") }
+      else {
+        CloudSyncDiagnostics.shared.info("space: the list of packs that may go did not go up (" + CloudSyncDiagnostics.kind(error) + "); it is made again later")
+      }
+    }
+  }
+
+  /// 30 Dec 2026 (his MacBook): with project folders switched off a Mac never sends a list, and the service waited for it:
+  /// nothing old was cleared for the whole account. It says "off" instead, once a day (the service believes a word for 48
+  /// hours). Safe for his files: a pack goes only when another computer of his holds a newer whole version of every file
+  /// in it and the list of current files does not need it. With the folders on again this Mac takes the newest version of
+  /// each file and passes over what was cleared, like a Mac that was away for months (CLOUD-SPACE-PLAN.md, 4).
+  private func saySwitchedOffIfDue() async {
+    guard let port = transport as? any CloudSpaceNamesPort else { return }
+    do {
+      if let next: CloudSpaceDue = try store.value(CloudSpaceDue.offKey), !next.isDue(CloudSyncBytes.now()) { return }
+      guard projectFoldersSwitchedOff() else { return }
+      spaceRound = nil
+      var gap = CloudSpaceDue.day
+      do {
+        _ = try await port.nameSpace(.off())
+        sayListNotUp("space", "space: project folders are switched off on this Mac; the Cloud does not wait for its list")
+      } catch let error as CancellationError { throw error }
+      catch {
+        gap = CloudSpaceDue.gap(after: error)
+        sayListNotUp("space", "space: the Cloud was not told that project folders are switched off here (" + CloudSyncDiagnostics.kind(error) + "); it is told again later")
+      }
+      try store.set(CloudSpaceDue.offKey, CloudSpaceDue(nextAt: CloudSyncBytes.now() + gap, taken: true))
+    } catch is CancellationError {
+    } catch { _ = CloudSyncDiagnostics.shared.report("the word that project folders are switched off here", error) }
+  }
+
+  // MARK: Current project files, ahead of retained history
+
+  /// The list of current project files: names, versions and positions from the owner's records, using receipts already read
+  /// back from Cloud. s69 (28 Dec, 76,500 files): one round looks at every file's record (no content), at most every eight
+  /// hours, and sends only what the service does not have from this Mac. It goes up in portions, each a whole small list (the
+  /// service keeps what a list leaves out): after each one this Mac's own work goes first, and a slow service, a dead
+  /// network or a restart costs one portion, never the whole list.
+  private func publishCurrentProjectHeadsIfReady() async {
+    guard projectHeadsPublishNeeded || projectHeadsRound != nil, !projectHeadsUnavailable, projectHeadsPublishRetryAt <= CloudSyncBytes.now(),
+      let folders = adapters["project-folders"], kindsNotTaken(["project-folders"]).isEmpty else { return }
+    let list = "project files"
+    func notUp(_ reason: String) {
+      sayListNotUp(list, "Current project-file list is not ready (" + reason + "); ordinary file sync continues.")
+    }
+    guard let port = transport as? any CloudProjectHeadsPort, let owner = folders as? any CloudProjectHeadSource else {
+      return notUp("a part of this app does not pass it on")
+    }
+    do {
+      // (A note that cannot be read is an older build's, or damaged: the list is due, and the round writes a new one.)
+      if projectHeadsRound == nil, let last = try? store.value(CloudProjectHeadsRound.key) as CloudProjectHeadsRound?, !last.isDue(CloudSyncBytes.now()) { return }
+      guard let through = try levelForLists() else { return }
+      if let waits = try projectFilesWait() { notUp(waits); return }
+      // d24: it waits for the folders' own look; it is asked again when that look ends.
+      guard await ownersFree(["project-folders"]) else { return }
+      try store.prepareProjectHeads()
+      var round = projectHeadsRound ?? (nil, 0, 0, 0, 0, "", CloudSyncBytes.now())
+      if projectHeadsRound == nil {
+        // The service has no list (his Cloud began anew): what went up before counts no more.
+        if try store.hasSentProjectHeads(), try await port.projectHeads(after: nil, generation: nil) == nil { try store.forgetSentProjectHeads() }
+        // What changes from here on is for the next round.
+        projectHeadsPublishNeeded = false
+        projectHeadsRound = round
+      }
+      while true {
+        try Task.checkCancellation()
+        var heads: [CloudProjectFileHead] = [], keys = Set<String>(), next = round.after, files = 0, notWhole = 0
+        repeat {
+          let page = try await owner.currentProjectFiles(after: next, limit: min(1024, projectHeadsPortion))
+          if let from = next, let to = page.next, !from.utf8.lexicographicallyPrecedes(to.utf8) { throw CloudFailure.invalidRequest }
+          let found = try store.unsentProjectHeads(page.files, through: through)
+          // A file removed while this walks is met twice: the second time is for the next round.
+          heads += found.heads.filter { keys.insert($0.key).inserted }
+          files += page.files.count; notWhole += found.notWhole
+          next = page.next
+          await Task.yield()
+        } while next != nil && heads.count < projectHeadsPortion
+        if !heads.isEmpty {
+          do {
+            try await port.publishProjectHeads(heads, through: CloudSequence(through))
+            try store.noteSentProjectHeads(heads)
+            round.sent += heads.count
+          } catch CloudFailure.remote(let detail) where !detail.retryable && !CloudSyncTransport.accountCodes.contains(detail.code)
+            && !Self.projectHeadsLater.contains(detail.code) {
+            // Refused for good: these wait for the next round, the others go on.
+            round.refused += heads.count; round.refusal = detail.code
+          }
+        }
+        round.after = next; round.files += files; round.notWhole += notWhole
+        guard next != nil else { break }
+        projectHeadsRound = round
+        // The rest goes on from here at the end of the next step.
+        if ownWorkWaiting() { return }
+      }
+      projectHeadsRound = nil
+      projectHeadsPublishAttempts = 0
+      if round.refused + round.notWhole > 0 { projectHeadsPublishNeeded = true }
+      try store.set(CloudProjectHeadsRound.key, CloudProjectHeadsRound(nextAt: CloudSyncBytes.now() + CloudProjectHeadsRound.gap,
+        through: CloudSequence(through), files: round.files, sent: round.sent))
+      if round.refused > 0 { notUp("\(round.refused) of \(round.files) files were refused, remote " + round.refusal) }
+      else { listWentUp(list) }
+      if round.sent + round.notWhole > 0 {
+        CloudSyncDiagnostics.shared.info("Current project-file list went up: \(round.sent) new or changed of \(round.files) files"
+          + (round.notWhole > 0 ? ", \(round.notWhole) left out (not whole in the Cloud yet, or too large for the list)" : "")
+          + " (\((CloudSyncBytes.now() - round.since) / 1000) s)")
+      }
+    } catch is CancellationError {
+    } catch {
+      if CloudSyncTransport.isNotFound(error) { projectHeadsUnavailable = true; projectHeadsRound = nil; projectHeadsPublishNeeded = true }
+      // fix9 C00/C74: a refusal (busy, expired, full) or a network failure waits its back-off.
+      projectHeadsPublishAttempts += 1
+      projectHeadsPublishRetryAt = CloudSyncBytes.now() + Self.parkedGap(projectHeadsPublishAttempts)
+      notUp(CloudSyncDiagnostics.kind(error))
+    }
+  }
+  /// The position this Mac is level at: everything read and nothing to send. nil: not now, the next turn asks again. When
+  /// that lasts a whole day it is said once: a record that never leaves the queue would hold both lists back for good.
+  private func levelForLists() throws -> UInt64? {
+    let position: CloudSequence = try store.value("brainSeq") ?? .zero, head: CloudSequence = try store.value("headSeq") ?? .zero
+    let queued = try store.hasQueued(), now = CloudSyncBytes.now()
+    if !queued, position > .zero, position >= head { listsNotLevelSince = nil; return UInt64(position.rawValue) }
+    let since = listsNotLevelSince ?? now
+    listsNotLevelSince = since
+    if now - since >= CloudSpaceDue.day {
+      sayListNotUp("level", "The two lists of project files wait for a day now: "
+        + (queued ? "something still waits to be sent" : "the Cloud is not read to its end") + "; ordinary file sync continues.")
+    }
+    return nil
+  }
+  /// Packs with project files that wait on this Mac, in words; nil: none. While one waits neither list goes up.
+  private func projectFilesWait() throws -> String? {
+    if try !store.heldRows().isEmpty { return "packs of a device that is not trusted on this Mac wait here" }
+    if try store.kindWaitingHolds("project-folders", after: 0, skipping: pendingOwnFeedSequences(), taken: { _ in true }) {
+      return "packs with project files wait on this Mac"
+    }
+    return nil
+  }
+
+  private func receiveCurrentProjectHeads(yieldAt: Date? = nil) async throws -> [CloudImportReceipt] {
+    guard projectHeadsReadPending, let port = transport as? any CloudProjectHeadsPort,
+      let owner = adapters["project-folders"] as? any CloudProjectHeadSource,
+      kindsNotTaken(["project-folders"]).isEmpty else { return [] }
+    var receipts: [CloudImportReceipt] = []
+    var readGeneration: String?
+    do {
+      // s69: this Mac had everything when it last asked, and no pack with project files waits here: the feed is enough.
+      if projectHeadsQuietUntil > CloudSyncBytes.now(), projectHeadsQuietUntil <= CloudSyncBytes.now() + Self.projectHeadsQuiet,
+        try !store.kindWaitingHolds("project-folders", after: 0, skipping: pendingOwnFeedSequences(), taken: { _ in true }) {
+        projectHeadsReadPending = false; return []
+      }
+      var items: [CloudProjectFileHead] = [], generation: String?, through: CloudSequence?, after: String?
+      var seenKeys = Set<String>()
+      var catalogueBytes = 0
+      pages: repeat {
+        guard let page = try await port.projectHeads(after: after, generation: generation) else {
+          projectHeadsReadPending = false; return []
+        }
+        if generation == nil {
+          if page.generation == lastProjectHeadsGeneration {
+            projectHeadsReadPending = false; projectHeadsQuietUntil = CloudSyncBytes.now() + Self.projectHeadsQuiet
+            return []
+          }
+          // fix9 C01: a list whose pass failed is read again only after its back-off, Sync now, or a new list.
+          if let failure = projectHeadsReadFailure, failure.generation == page.generation, failure.retryAt > CloudSyncBytes.now() {
+            projectHeadsReadPending = false; return []
+          }
+          readGeneration = page.generation
+          // fix9 C01/C76: a Mac that already read the feed past this list, with no project-folder pack set aside, has
+          // every package the list names (the publisher too): one page read, not the whole list and its feed windows.
+          let position: CloudSequence = try store.value("brainSeq") ?? .zero
+          // (Packs of a device not trusted here are held whatever the list says.)
+          // (d24 U9: its own packs that wait only for their acknowledgement are not set aside.)
+          if position >= page.through, try !store.kindWaitingHolds("project-folders", after: 0, skipping: pendingOwnFeedSequences(), taken: { _ in true }) {
+            projectHeadsCatalogue = nil; projectHeadsReadFailure = nil
+            projectHeadsReadPending = false; lastProjectHeadsGeneration = page.generation
+            projectHeadsQuietUntil = CloudSyncBytes.now() + Self.projectHeadsQuiet
+            return []
+          }
+          // fix9 C02: discovery for this same list gave way to this Mac's own work last turn: go on from there.
+          if let cached = projectHeadsCatalogue, cached.generation == page.generation, cached.through == page.through {
+            items = cached.items; generation = cached.generation; through = cached.through
+            break pages
+          }
+          projectHeadsCatalogue = nil
+        }
+        guard !page.generation.isEmpty, page.generation.count <= 128, page.items.count <= 128,
+          generation == nil || generation == page.generation, through == nil || through == page.through else { throw CloudFailure.versionChanged }
+        generation = page.generation; through = page.through
+        for item in page.items {
+          try item.validate(through: page.through)
+          // fix9 C74: head data only, as the service counts it.
+          catalogueBytes += try CloudSyncCanonical.encode(item).count
+          guard catalogueBytes <= CloudProjectFileHead.maximumDataBytes else { throw CloudFailure.invalidRequest }
+          guard seenKeys.insert(item.key).inserted, after == nil || item.key > after! else { throw CloudFailure.invalidRequest }
+          items.append(item)
+        }
+        guard items.count <= CloudProjectFileHead.maximumEntries else { throw CloudFailure.invalidRequest }
+        if let next = page.next {
+          guard next == page.items.last?.key, next != after else { throw CloudFailure.invalidRequest }
+        }
+        after = page.next
+      } while after != nil
+      // Learn project names and folder destinations from the ordinary signed feed, without
+      // downloading project history first. All deferred positions remain durably waiting.
+      if let through, let generation {
+        let discovery = try await discoverProjectContext(through: through, yieldAt: yieldAt)
+        receipts += discovery.receipts
+        guard discovery.finished else {
+          // fix9 C02: this Mac's own work goes now; the next turn continues discovery with the list kept here.
+          projectHeadsCatalogue = (generation, through, items)
+          pullRequested = true
+          return receipts
+        }
+        projectHeadsCatalogue = nil
+      }
+      let bySequence = Dictionary(grouping: items.flatMap { item in item.sequences.map { ($0, item) } }, by: { $0.0 })
+      let sequences = bySequence.keys.sorted()
+      var entries: [CloudSequence: CloudChangeEntry] = [:]
+      struct PartsSeen { let count: Int; var indexes: Set<Int> }
+      var partsSeen: [String: PartsSeen] = [:]
+      var previouslyVerifiedKeys = Set<String>()
+      defer { discardPrefetchedEntries() }
+      var placedHere = 0
+      for (index, sequence) in sequences.enumerated() {
+        try Task.checkCancellation()
+        // fix11 C15: like discovery, the placement gives way to this Mac's own work (beside a send: once its answer is
+        // in); the next turn goes on with the list kept here and passes over the packages already placed (mark/applied).
+        if let yieldAt, placedHere > 0, incomingSliceOver(yieldAt), let generation, let through {
+          projectHeadsCatalogue = (generation, through, items)
+          pullRequested = true
+          return receipts
+        }
+        guard let n = UInt64(sequence.rawValue), n > 0 else { throw CloudFailure.invalidRequest }
+        let selected = bySequence[sequence]!.map { $0.1 }
+        // s69: a package the ordinary feed took here already (a position never changes) needs no feed read and no signature check.
+        if try !store.rows("SELECT 1 FROM applied WHERE seq=?", [Data(sequence.rawValue.utf8)]).isEmpty {
+          previouslyVerifiedKeys.formUnion(selected.map(\.key)); continue
+        }
+        let selection = CloudSyncBytes.hash(try CloudSyncCanonical.encode(selected.sorted { $0.key < $1.key }))
+        let mark = "project-heads-applied:" + sequence.rawValue + ":" + selection
+        // fix9 C01: the local mark first, before any feed read for its window.
+        if (try store.value(mark) as Bool?) == true {
+          previouslyVerifiedKeys.formUnion(selected.map(\.key)); continue
+        }
+        if entries[sequence] == nil {
+          let page = try await transport.changes(after: .init(n - 1), limit: Self.feedPageLimit)
+          entries = Dictionary(page.segments.map { ($0.seq, $0) }, uniquingKeysWith: { a, _ in a })
+        }
+        guard let entry = entries[sequence], entry.storageClass == .brain else { throw CloudFailure.invalidRequest }
+        if prefetchedEntries[sequence.rawValue] == nil {
+          await prefetchEntries(sequences[index..<min(sequences.count, index + Self.parallelEntryDownloads)].compactMap { entries[$0] })
+        }
+        guard case .apply(let descriptor, let signer) = try await judge(entry),
+          Set(descriptor.domains) == ["project-folders"] else { continue }
+        if try store.applied(id: descriptor.segmentId, seq: sequence, digest: descriptor.sha256) {
+          previouslyVerifiedKeys.formUnion(selected.map(\.key)); continue
+        }
+        // d24: the folders' own look runs: the list is kept and goes on when that look ends.
+        guard await ownersFree(["project-folders"]) else {
+          if let generation, let through { projectHeadsCatalogue = (generation, through, items) }
+          return receipts
+        }
+        let operations = try await openPack(entry, descriptor, signer: signer)
+        prefetchedJudgments.removeValue(forKey: sequence.rawValue)
+        // Refill each freed slot immediately. Waiting for a whole group of eight to finish
+        // would waste one full network round trip per group on a normal home connection.
+        let nextIndex = index + Self.parallelEntryDownloads
+        if nextIndex < sequences.count {
+          let next = sequences[nextIndex]
+          if entries[next] == nil, let nextNumber = UInt64(next.rawValue), nextNumber > 0 {
+            let page = try await transport.changes(after: .init(nextNumber - 1), limit: Self.feedPageLimit)
+            entries = entries.filter { $0.key >= sequence }
+            entries.merge(page.segments.map { ($0.seq, $0) }, uniquingKeysWith: { _, fresh in fresh })
+          }
+          if let nextEntry = entries[next] { await prefetchEntries([nextEntry]) }
+        }
+        let wanted = Dictionary(selected.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
+        var incoming: [CloudOperation] = []
+        var matchingKeys = Set<String>()
+        for operation in operations {
+          guard let part = try CloudProjectFileHead.part(operation) else { continue }
+          if let head = wanted[part.key], head.version == part.version {
+            guard head.at == part.at, head.deviceId == part.deviceId else { throw CloudFailure.checksumMismatch }
+            var seen = partsSeen[part.key] ?? PartsSeen(count: part.count, indexes: [])
+            guard seen.count == part.count else { throw CloudFailure.checksumMismatch }
+            seen.indexes.insert(part.index); partsSeen[part.key] = seen
+            matchingKeys.insert(part.key)
+            incoming.append(operation)
+          }
+        }
+        // Companion delete-intent metadata is checked by the existing folder owner. It has no
+        // effect without its selected archive and is never itself file-placement authority.
+        if incoming.contains(where: { $0.kind == .archive }) {
+          for operation in operations where (try CloudProjectFileHead.part(operation)) == nil { incoming.append(operation) }
+        }
+        guard matchingKeys == Set(wanted.keys) else { throw CloudFailure.checksumMismatch }
+        try store.checkIdentity(incoming)
+        let prepared = try await owner.validateIncoming(incoming, files: [])
+        guard prepared.operations == incoming, prepared.files.isEmpty,
+          kindsNotTaken(["project-folders"]).isEmpty,
+          await stillTrusted(signer, writtenAt: entry.createdAt) else { throw CloudFailure.versionChanged }
+        let receipt = try await owner.applyCurrentProjectFiles(prepared,
+          origin: .init(deviceId: signer, sequence: sequence, committedAt: entry.createdAt, late: true))
+        let verified = try await owner.verify(receipt)
+        guard receipt.preparationId == prepared.preparationId,
+          receipt.results.map(\.entityId).sorted() == incoming.map(\.entityId).sorted(), verified.verified,
+          verified.counts == receipt.counts, verified.counts.blocked == 0 else { throw CloudFailure.checksumMismatch }
+        if incoming == operations {
+          // Every record of this package was validated, applied and read back. Its ordinary
+          // history receipt is now complete too, so the later replay need not download it again.
+          try store.finishApply(id: descriptor.segmentId, seq: sequence, digest: descriptor.sha256,
+            operations: operations, committedAt: entry.createdAt, cursorKey: "none")
+          try store.dropKindWaiting(sequence)
+          try releaseAfterApply()
+        } else { try store.set(mark, true) }
+        receipts.append(receipt)
+        placedHere += 1
+      }
+      guard partsSeen.allSatisfy({ previouslyVerifiedKeys.contains($0.key) || $0.value.indexes.count == $0.value.count }) else {
+        throw CloudFailure.checksumMismatch
+      }
+      projectHeadsReadPending = false
+      lastProjectHeadsGeneration = generation
+      projectHeadsReadFailure = nil
+      if !receipts.isEmpty { CloudSyncDiagnostics.shared.info("Current project-file pass finished; older versions continue separately.") }
+    } catch let error as CancellationError { projectHeadsCatalogue = nil; throw error }
+    catch {
+      // An unavailable or incomplete optional index cannot stall the durable ordinary feed,
+      // manufacture deletes, or create a scheduler loop. A new registration/explicit retry asks again.
+      projectHeadsReadPending = false
+      projectHeadsCatalogue = nil
+      if let readGeneration {
+        let attempts = (projectHeadsReadFailure?.generation == readGeneration ? projectHeadsReadFailure?.attempts ?? 0 : 0) + 1
+        projectHeadsReadFailure = (readGeneration, CloudSyncBytes.now() + Self.parkedGap(attempts), attempts)
+      }
+      CloudSyncDiagnostics.shared.info("Current project-file list could not finish; ordinary file sync continues (" + CloudSyncDiagnostics.kind(error) + ").")
+    }
+    return receipts
+  }
+
+  private func discoverProjectContext(through target: CloudSequence, yieldAt: Date? = nil) async throws -> (receipts: [CloudImportReceipt], finished: Bool) {
+    var cursor: CloudSequence = try store.value("brainSeq") ?? .zero
+    guard cursor < target else { return ([], true) }
+    discoveringProjectHeads = true; prioritizingArrival = true
+    defer { discoveringProjectHeads = false; prioritizingArrival = false }
+    var receipts: [CloudImportReceipt] = []
+    var appliedAny = false
+    while cursor < target {
+      let page = try await transport.changes(after: cursor, limit: Self.feedPageLimit)
+      guard page.headSeq >= target, page.nextAfter >= cursor, !page.segments.isEmpty else { throw CloudFailure.invalidRequest }
+      if !firstUpload, cursor == .zero, page.segments.first?.seq == .init(2) { cursor = try await passOverFirstUpload() }
+      let before = cursor
+      for entry in page.segments where entry.seq <= target {
+        try Task.checkCancellation()
+        guard let n = UInt64(cursor.rawValue), n < UInt64.max, entry.seq == .init(n + 1) else { throw CloudFailure.invalidRequest }
+        // fix9 C02: like the feed, discovery gives way to this Mac's own work at the 10-s slice; it resumes from
+        // brainSeq on the next turn (every pack it took is applied or durably set aside).
+        if let yieldAt, appliedAny, incomingSliceOver(yieldAt) {
+          try store.set("headSeq", page.headSeq)
+          return (receipts, false)
+        }
+        if entry.storageClass == .secrets {
+          try store.transaction { try store.set("brainSeq", entry.seq); try store.set("secretsPending", true) }
+        } else { receipts += try await receiveInFeed(entry) }
+        cursor = entry.seq
+        appliedAny = true
+      }
+      guard cursor > before else { throw CloudFailure.invalidRequest }
+      try store.set("headSeq", page.headSeq)
+    }
+    return (receipts, true)
   }
   /// `reportedSeq`: the feed position last reported through POST /v1/applied. The service keeps it as this device's
   /// `appliedSeq` and shows it in the account's device list ("received", "receiving n items"). Advisory: a report
   /// that is refused or not answered leaves the pull done (what was applied stays applied) and is sent again later.
   private func reportApplied(_ cursor: CloudSequence) async throws {
+    // A concurrent incoming turn does not retry advisory reports inside the same send.
+    // The ordinary pull after its ACK reports both final positions once.
+    guard !outgoingNetworkActive else { return }
     let previous: CloudSequence = try store.value("reportedSeq") ?? .zero
     let secrets: CloudSequence = try store.value("secretsSeq") ?? .zero
     let reportedSecrets: CloudSequence = try store.value("reportedSecretsSeq") ?? .zero
@@ -1611,10 +2733,12 @@ public actor CloudSyncEngine: CloudOutboxPort {
       receipts += try await pullSecretsOwned(through: page.headSeq)
       if (try store.value("secretsPending") as Bool?) == false { try store.execute("DELETE FROM metadata WHERE key=?", [Data("protectedFailure".utf8)]) }
     } catch {
+      CloudSyncDiagnostics.shared.info("saved passwords restore (protected feed): " + CloudSecretsLog.caseName(error))
+      if error is CancellationError { throw error }
       try store.set("secretsPending", true)
       try store.set("protectedFailure", "Saved passwords are waiting to finish restoring.")
     }
-    if !receipts.isEmpty || coverageRefreshRequested { try await refreshKnownCoverage(after: receipts) }
+    if !receipts.isEmpty || coverageRefreshRequested || inventoryOwed { try await refreshCoverageBesideSync(after: receipts, sparing: moreFollows) }
     return receipts
   }
   /// Only slot 1, and only when the service states that a first upload exists: this Mac's position moves to 1
@@ -1667,7 +2791,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
       return .apply(descriptor, signer: device)
     #endif
     case .list(let list):
-      guard let key = await list.trustedSigningKey(deviceId: device) else { return .held(device: device) }
+      let current = await list.trustedSigningKey(deviceId: device)
+      let historical = current == nil ? await list.historicalSigningKey(deviceId: device) : nil
+      guard let key = current ?? (historical?.permits(entry.createdAt) == true ? historical?.key : nil) else { return .held(device: device) }
       guard let descriptor = Self.descriptor(of: entry) else { return .refused(reason: CloudPackVerdict.malformed) }
       switch descriptor.syncSignatureCheck(key: key, subject: subject) {
       case .valid:
@@ -1679,7 +2805,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       // The key stored for this device cannot be read. Nothing is wrong with the pack, so it WAITS; refused, it
       // would be passed over though the pack may be perfectly good once the key is right.
       case .badKey: return .held(device: device)
-      case .badSignature: return .refused(reason: CloudPackVerdict.badSignature)
+      case .badSignature: return historical == nil ? .refused(reason: CloudPackVerdict.badSignature) : .held(device: device)
       }
     }
   }
@@ -1709,8 +2835,17 @@ public actor CloudSyncEngine: CloudOutboxPort {
   }
   /// One feed entry, judged and then handled by its verdict. Whatever the verdict, the position named by
   /// `cursorKey` moves past the entry ("none": a position already passed is being read again).
-  private func receive(_ entry: CloudChangeEntry, cursorKey: String) async throws -> [CloudImportReceipt] {
-    switch try await judge(entry) {
+  /// `fromWaitingList` (d24 U3): the pack stood on the list of packs that waited for their kind (`retryKindWaiting`).
+  private func receive(_ entry: CloudChangeEntry, cursorKey: String, fromWaitingList: Bool = false) async throws -> [CloudImportReceipt] {
+    let verdict: Judged
+    if let (expected, prefetched) = prefetchedJudgments.removeValue(forKey: entry.seq.rawValue), expected == entry {
+      // Earlier applies in this same window may have exposed a repeated pack id since prefetch judged it.
+      if case .apply(let descriptor, _) = prefetched,
+        let reason = try store.repeatedPackReason(id: descriptor.segmentId, seq: entry.seq, digest: descriptor.sha256) {
+        verdict = .refused(reason: reason)
+      } else { verdict = prefetched }
+    } else { verdict = try await judge(entry) }
+    switch verdict {
     case .held(let device):
       try holdEntry(entry, device: device, cursorKey: cursorKey)
       return []
@@ -1719,16 +2854,25 @@ public actor CloudSyncEngine: CloudOutboxPort {
       return []
     case .apply(let descriptor, let signer):
       var receipts: [CloudImportReceipt] = []
+      // d24 U3: a pack read again that this Mac already applied starts no release and never joins the waiting ones.
+      if cursorKey == "none", try store.applied(id: descriptor.segmentId, seq: entry.seq, digest: descriptor.sha256) { return [] }
       // R6: nothing of a device is applied while its older packs still wait here, whatever brought this pack up
       // (the feed, or a parked saved-password pack read again). Their release runs (or resumes) first. If trust
       // was withdrawn meanwhile, this pack waits with them. A pack read again ("none") is a late arrival.
       // A signer without a row may still have older packs past the list: once per signer its release reads the
       // feed again from the lowest unlisted position.
-      let waitingHere = try store.heldRow(signer)?.first(entry.storageClass) != nil
-      let pastTheList = try !waitingHere && !unlistedCleared.contains(signer) && store.unlistedHeldFirst(entry.storageClass) != nil
+      // d24 U3 (24 Dec: the release of 13,000 packs stood still): a pack of the waiting list that lies before the release's
+      // position has no older pack waiting. It was handed back to the release, which moved back to it at every fetch.
+      let firstWaiting = try store.heldRow(signer)?.first(entry.storageClass)
+      let waitingHere = firstWaiting.map { !fromWaitingList || $0 <= entry.seq } ?? false
+      let pastTheList = try firstWaiting == nil && !unlistedCleared.contains(signer) && store.unlistedHeldFirst(entry.storageClass) != nil
       if waitingHere || pastTheList {
-        receipts += try await releaseTrustedHeld(only: [signer])
-        if try store.heldRow(signer)?.first(entry.storageClass) != nil {
+        // fix10 (live 0.23.7.11): the release a pack of this signer starts (here from catch-up, 24,463 packs) gives
+        // way at this fetch's slice too; this pack then waits with the rest and goes in order when the release goes on.
+        receipts += try await releaseTrustedHeld(only: [signer], yieldAt: releaseYieldAt)
+        // The release may have taken this very pack and gone on past it.
+        if cursorKey == "none", try store.applied(id: descriptor.segmentId, seq: entry.seq, digest: descriptor.sha256) { return receipts }
+        if let first = try store.heldRow(signer)?.first(entry.storageClass), !fromWaitingList || first <= entry.seq {
           try holdEntry(entry, device: signer, cursorKey: cursorKey)
           return receipts
         }
@@ -1745,6 +2889,70 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// A judged pack of a trusted signer: opened and applied. The origin handed to adapters is the verified signer,
   /// never the pack's own origin field; `late` marks an arrival out of feed order (its position and commit time
   /// stay the original ones).
+  private var prioritizingArrival = false
+  private static let pendingOwnFeedPrefix = "pending-own-feed:"
+  /// 26 Dec (s39, measured: 10 % of a core for as long as a first upload runs): the own waiting packs whose bytes were
+  /// decoded and compared since the app started, with their class. The bytes of a pack without a receipt never change in the
+  /// store, so once is enough. Holds only packs that wait now; one that did not match is never in it.
+  private var ownWaitingChecked: [String: CloudStorageClass] = [:]
+  /// Tests: how many packs were decoded for it.
+  private(set) var ownWaitingDecoded = 0
+  /// These rows wait for this Mac's outgoing ACK, not for an incoming download.
+  /// Only durable markers created after exact own-pack verification qualify.
+  func pendingOwnFeedSequences() throws -> Set<String> {
+    var skipped = Set<String>(), waiting: [String: CloudStorageClass] = [:]
+    for mark in try store.rows("SELECT key,value FROM metadata WHERE key LIKE 'pending-own-feed:%'") {
+      let key = String(decoding: mark[0], as: UTF8.self), seq = String(String(decoding: mark[0], as: UTF8.self).dropFirst(Self.pendingOwnFeedPrefix.count))
+      guard let n = UInt64(seq), n > 0, let id = try? JSONDecoder().decode(String.self, from: mark[1]),
+        let row = try store.rows("SELECT receipt FROM segments WHERE segmentId=? AND EXISTS (SELECT 1 FROM segment_bindings b WHERE b.segmentId=segments.segmentId AND b.deviceId=?)",
+          [Data(id.utf8), Data(deviceId.utf8)]).first,
+        row[0].isEmpty else {
+        try store.execute("DELETE FROM metadata WHERE key=?", [Data(key.utf8)])
+        continue
+      }
+      let storageClass = try ownWaitingChecked[id] ?? checkOwnWaiting(id)
+      // d24 U9: a pack that is never sent again waits for no acknowledgement (saved passwords: as before).
+      if storageClass == .brain, try !store.goesUpAgain(id, deviceId: deviceId) {
+        try store.execute("DELETE FROM metadata WHERE key=?", [Data(key.utf8)])
+        continue
+      }
+      waiting[id] = storageClass
+      skipped.insert(seq)
+    }
+    ownWaitingChecked = waiting
+    return skipped
+  }
+  /// The pack's bytes against its own description, remembered only when they match.
+  private func checkOwnWaiting(_ id: String) throws -> CloudStorageClass {
+    guard let row = try store.rows("SELECT bytes FROM segments WHERE segmentId=?", [Data(id.utf8)]).first else { throw CloudFailure.unavailable }
+    ownWaitingDecoded += 1
+    let segment = try JSONDecoder().decode(CloudSegment.self, from: row[0])
+    let bytes = try CloudSyncBytes.unbase64(segment.ciphertext)
+    guard segment.descriptor.segmentId == id, Int64(bytes.count) == segment.descriptor.bytes,
+      CloudSyncBytes.hash(bytes) == segment.descriptor.sha256 else { throw CloudFailure.checksumMismatch }
+    ownWaitingChecked[id] = segment.descriptor.storageClass
+    return segment.descriptor.storageClass
+  }
+  /// A locally sealed pack without an ACK must never echo through an adapter,
+  /// including after a lost answer/restart. The feed only lists its position;
+  /// acknowledgement still requires the existing byte-for-byte readback.
+  /// d24 U9: only while that acknowledgement can come (`goesUpAgain`); else the entry takes the ordinary path and never
+  /// waits for ever. Saved passwords keep the earlier rule.
+  private func isOwnPendingEntry(_ entry: CloudChangeEntry) throws -> Bool {
+    guard entry.deviceId?.lowercased() == deviceId.lowercased(), let id = entry.segmentId,
+      let row = try store.rows("SELECT bytes,receipt FROM segments WHERE segmentId=?", [Data(id.utf8)]).first,
+      row[1].isEmpty, try entry.storageClass != .brain || store.goesUpAgain(id, deviceId: deviceId) else { return false }
+    let local = try JSONDecoder().decode(CloudSegment.self, from: row[0])
+    let descriptor = local.descriptor
+    guard descriptor.segmentId == id, descriptor.sha256 == entry.sha256, descriptor.bytes == entry.bytes,
+      descriptor.storageClass == entry.storageClass, descriptor.keyEpoch == entry.keyEpoch,
+      descriptor.domains == entry.domains, descriptor.requestId == entry.requestId,
+      descriptor.opCount == entry.opCount, descriptor.format == entry.format,
+      descriptor.purpose == entry.purpose, descriptor.signature == entry.signature else { throw CloudFailure.checksumMismatch }
+    let bytes = try CloudSyncBytes.unbase64(local.ciphertext)
+    guard Int64(bytes.count) == descriptor.bytes, CloudSyncBytes.hash(bytes) == descriptor.sha256 else { throw CloudFailure.checksumMismatch }
+    return true
+  }
   private func applyJudged(_ entry: CloudChangeEntry, _ descriptor: CloudSegmentDescriptor, signer: String, late: Bool, cursorKey: String) async throws -> [CloudImportReceipt] {
     // A position read again (release, check again) that was applied earlier: nothing is downloaded.
     if cursorKey == "none", try store.applied(id: descriptor.segmentId, seq: entry.seq, digest: descriptor.sha256) { return [] }
@@ -1760,12 +2968,42 @@ public actor CloudSyncEngine: CloudOutboxPort {
         if try store.settleOwnSentPack(seq: entry.seq, segmentId: descriptor.segmentId, sha256: descriptor.sha256,
                                        committedAt: entry.createdAt, cursorKey: cursorKey) { return [] }
       } catch { _ = CloudSyncDiagnostics.shared.report("fetch: settling this Mac's own sent pack", error) }
+      let pendingOwn: String? = try store.value(Self.pendingOwnFeedPrefix + entry.seq.rawValue)
+      let sentOverlapping: Bool? = try store.value(Self.sentOverlappingPrefix + descriptor.segmentId)
+      if onItsWay(descriptor.segmentId) || pendingOwn != nil || sentOverlapping == true,
+         try isOwnPendingEntry(entry) {
+        try store.set(Self.pendingOwnFeedPrefix + entry.seq.rawValue, descriptor.segmentId)
+        try waitForKind(entry, device: signer, domains: descriptor.domains, cursorKey: cursorKey)
+        return []
+      }
     }
     // N2: a trusted pack of a kind this Mac does not take now (memory off here, or a kind this build does not
     // know) WAITS: nothing is downloaded, it is kept by position and applied as a late arrival once every kind it
     // names is taken here. It is never refused or passed over, and it stops nothing: the position moves on and
     // later packs (other kinds, other devices, saved passwords) go on. The kinds are the signed descriptor's.
     if !kindsNotTaken(descriptor.domains).isEmpty {
+      try waitForKind(entry, device: signer, domains: descriptor.domains, cursorKey: cursorKey)
+      return []
+    }
+    if discoveringProjectHeads, descriptor.domains.contains("project-folders") {
+      try waitForKind(entry, device: signer, domains: descriptor.domains, cursorKey: cursorKey)
+      return []
+    }
+    // The durable waiting list lets a fresh Mac discover project context behind old chat packs first.
+    // No content is skipped: the selected history is replayed by priority once the feed has been discovered.
+    if prioritizingArrival, cursorKey == "brainSeq", Self.waitingPriority(descriptor.domains) >= 5 {
+      try waitForKind(entry, device: signer, domains: descriptor.domains, cursorKey: cursorKey)
+      pullRequested = true
+      return []
+    }
+    // d24: the owner's own job runs, or older packs of this kind were passed over for it: this one waits behind them.
+    if cursorKey == "brainSeq", !passedOver.isDisjoint(with: descriptor.domains) {
+      try waitForKind(entry, device: signer, domains: descriptor.domains, cursorKey: cursorKey)
+      if busyOwners.isDisjoint(with: descriptor.domains) { pullRequested = true }
+      return []
+    }
+    if await !ownersFree(descriptor.domains) {
+      passedOver.formUnion(descriptor.domains)
       try waitForKind(entry, device: signer, domains: descriptor.domains, cursorKey: cursorKey)
       return []
     }
@@ -1783,14 +3021,25 @@ public actor CloudSyncEngine: CloudOutboxPort {
   private struct CloudSyncTrustWithdrawn: Error {}
   /// Trust is read again at the moment of applying, and so also when a prepared pack is replayed from the
   /// journal after a restart: stopping a device takes effect for everything not yet applied.
-  private func stillTrusted(_ deviceId: String) async -> Bool {
+  private func stillTrusted(_ deviceId: String, writtenAt: Int64? = nil) async -> Bool {
     guard case .list(let list) = trust else { return true }
-    return await list.trustedSigningKey(deviceId: deviceId) != nil
+    if await list.trustedSigningKey(deviceId: deviceId) != nil { return true }
+    return await list.historicalSigningKey(deviceId: deviceId)?.permits(writtenAt) == true
+  }
+  private func canReleaseHistory(_ deviceId: String, list: any CloudDeviceTrustPort) async -> Bool {
+    if await list.trustedSigningKey(deviceId: deviceId) != nil { return true }
+    return await list.historicalSigningKey(deviceId: deviceId) != nil
   }
   /// Releases the waiting packs of every device this Mac's list trusts NOW (all waiting devices, or `named`).
   /// Called at the start of every pull, so a release starts by itself after a trust click and resumes first after
   /// a restart, and before a newer pack of such a device is applied (`receive`).
-  private func releaseTrustedHeld(only named: Set<String>? = nil) async throws -> [CloudImportReceipt] {
+  /// fix10: true when the last release pass stopped at `yieldAt` for this Mac's own work; its devices stay marked as
+  /// releasing (each pack already applied moved its row on), so the next pull resumes the pass where it stopped.
+  private var releaseGaveWay = false
+  /// fix10: the slice end of the fetch that is running (nil outside one): a release started by a pack inside it uses it.
+  private var releaseYieldAt: Date?
+  private func releaseTrustedHeld(only named: Set<String>? = nil, yieldAt: Date? = nil) async throws -> [CloudImportReceipt] {
+    releaseGaveWay = false
     guard case .list(let list) = trust else { return [] }
     // Whom to ask the list about. Named devices (a trust click, or a pack of that signer about to apply); or, at
     // the start of a pull, the devices whose release already began (resumed first after a restart) plus a few
@@ -1807,7 +3056,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     }
     var devices = Set<String>(), withdrawn = Set<String>()
     for device in Set(candidates) {
-      guard await list.trustedSigningKey(deviceId: device) != nil else {
+      guard await canReleaseHistory(device, list: list) else {
         if resuming.contains(device) { withdrawn.insert(device) }
         continue
       }
@@ -1821,10 +3070,12 @@ public actor CloudSyncEngine: CloudOutboxPort {
     unlistedCleared.formUnion(devices)
     var receipts: [CloudImportReceipt] = []
     // With no memory kind switched on here the memory feed is not read at all, so no memory pack is released.
-    if !brainDomains.isEmpty { receipts += try await releasePass(devices, storageClass: .brain) }
+    if !brainDomains.isEmpty { receipts += try await releasePass(devices, storageClass: .brain, yieldAt: yieldAt) }
+    if releaseGaveWay { pullRequested = true; return receipts }
     // Saved passwords have their own position; their pass runs once this Mac can open them.
     if let secretsContent, await secretsContent.state(storageClass: .secrets).available {
-      receipts += try await releasePass(devices, storageClass: .secrets)
+      receipts += try await releasePass(devices, storageClass: .secrets, yieldAt: yieldAt)
+      if releaseGaveWay { pullRequested = true }
     }
     return receipts
   }
@@ -1840,7 +3091,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// the pass stopped; when the pass reaches this Mac's position the row's position is cleared. A device stopped
   /// during the pass keeps its remaining packs waiting. Nothing is recorded per pack: whatever verifies now is
   /// applied.
-  private func releasePass(_ devices: Set<String>, storageClass: CloudStorageClass) async throws -> [CloudImportReceipt] {
+  /// fix10: `yieldAt` (the slice): once a pack of these devices was taken and the slice is over, the pass stops before the
+  /// next position when this Mac's own work waits (beside a send: once that send's answer is in), `releaseGaveWay`.
+  private func releasePass(_ devices: Set<String>, storageClass: CloudStorageClass, yieldAt: Date? = nil) async throws -> [CloudImportReceipt] {
     var active: [String: CloudSequence] = [:]
     for row in try store.heldRows() where devices.contains(row.deviceId) {
       if let first = row.first(storageClass) { active[row.deviceId] = first }
@@ -1849,21 +3102,45 @@ public actor CloudSyncEngine: CloudOutboxPort {
     let end: CloudSequence = try store.value(storageClass == .brain ? "brainSeq" : "secretsSeq") ?? .zero
     var secretsEpoch = 0
     if storageClass == .secrets, let secretsContent { secretsEpoch = await secretsContent.state(storageClass: .secrets).epoch }
-    var cursor = CloudSequence(from - 1), receipts: [CloudImportReceipt] = []
+    var cursor = CloudSequence(from - 1), receipts: [CloudImportReceipt] = [], tookOne = false
+    // d24 U3: the release fetched one pack at a time and waited for each; the next packs are now fetched ahead as in the
+    // feed (`prefetchEntries`, the same two download places), and still judged and applied one by one in feed order. Not in
+    // a turn beside a send that gives way after one pack: those downloads would be thrown away.
+    let ahead = storageClass == .brain && (!outgoingNetworkActive || besideSendShareEnd != nil)
+    defer { if ahead { discardPrefetchedEntries() } }
     scan: while cursor < end, !active.isEmpty {
       let page = try await transport.changes(after: cursor, limit: Self.feedPageLimit)
       guard !page.segments.isEmpty else { throw CloudFailure.invalidRequest }
-      for entry in page.segments {
+      var fetchedAhead = 0
+      for (index, entry) in page.segments.enumerated() {
+        // fix11 D04: the release stops at its slice even when none of his own work waits, so the rest of the fetch (his
+        // other devices' chats, memory and saved passwords) is read in the same turn; the release goes on next turn.
+        if let yieldAt, tookOne, outgoingNetworkActive ? besideSendOver() : Date() >= yieldAt { releaseGaveWay = true; return receipts }
         guard let previous = UInt64(cursor.rawValue), previous < UInt64.max - 1, entry.seq == CloudSequence(previous + 1) else { throw CloudFailure.invalidRequest }
         if entry.seq > end { break scan }
         cursor = entry.seq
         // A saved-password pack the service now serves as locked names no device: it is parked (kept and
         // retried) as in the ordinary pull, and judged when it can be read with its descriptor.
+        // A cleared position holds no password pack at all: nothing to keep or retry.
+        if entry.isClearedPosition { continue }
         if storageClass == .secrets, entry.storageClass == .secrets, entry.locked == true {
           try parkPack(entry.seq, reason: "This saved-password pack cannot be opened on this Mac (an older or unknown key).")
           continue
         }
         guard entry.storageClass == storageClass, let device = entry.deviceId, let first = active[device], entry.seq >= first else { continue }
+        tookOne = true
+        if ahead {
+          if fetchedAhead == 0 {
+            let next = page.segments[index...].filter { later in
+              guard later.storageClass == storageClass, later.seq <= end, let from = later.deviceId.flatMap({ active[$0] }) else { return false }
+              return later.seq >= from
+            }.prefix(Self.parallelEntryDownloads)
+            discardPrefetchedEntries()
+            await prefetchEntries(Array(next))
+            fetchedAhead = next.count
+          }
+          fetchedAhead -= 1
+        }
         var stopped = false
         if storageClass == .secrets, let older = entry.keyEpoch, older < secretsEpoch {
           // Sealed with a saved-password key the newer key replaced: recorded once, as in the ordinary pull.
@@ -1875,7 +3152,14 @@ public actor CloudSyncEngine: CloudOutboxPort {
           case .refused(let reason):
             try refuseEntry(entry, reason: reason, cursorKey: "none")
           case .apply(let descriptor, let signer):
-            do { receipts += try await applyJudged(entry, descriptor, signer: signer, late: true, cursorKey: "none") }
+            do {
+              receipts += try await applyJudged(entry, descriptor, signer: signer, late: true, cursorKey: "none")
+              // d24 U3: a pack that also stood on the list of waiting packs leaves it once it is applied.
+              if try store.kindWaiting(entry.seq), try store.applied(id: descriptor.segmentId, seq: entry.seq, digest: descriptor.sha256) {
+                try store.dropKindWaiting(entry.seq)
+                try store.execute("DELETE FROM metadata WHERE key=?", [Data((Self.kindWaitingRetryPrefix + entry.seq.rawValue).utf8)])
+              }
+            }
             catch is CloudSyncTrustWithdrawn {
               try store.dropPrepared(descriptor.segmentId)
               stopped = true
@@ -1932,6 +3216,37 @@ public actor CloudSyncEngine: CloudOutboxPort {
   private func kindsNotTaken(_ domains: [String]) -> Set<String> {
     Set(domains.filter { $0 != Self.coverageDomain && (adapters[$0] == nil || held.contains($0)) })
   }
+  /// d24 (24 Dec, his Mac): one waiting pack of his project files waited 72 s (76 and 41 s before) for the folders' own look,
+  /// and with it the fetch, the read-back of the pack that had just gone up and every pack behind it: one pack went up in six
+  /// minutes. An owner whose job runs gets a moment; then its packs wait by position, like those of a kind not taken now, and
+  /// are asked for the moment that job ends. Nothing counts as a failed try. Kinds named here are busy until `ownerIsFree`.
+  private var busyOwners: Set<String> = []
+  /// Kinds with packs passed over this way: a later pack of the kind goes behind them until none waits (order within a kind).
+  private var passedOver: Set<String> = []
+  private var ownerPatience: Duration = .seconds(1)
+  /// Tests: a short moment.
+  func setOwnerPatience(_ patience: Duration) { ownerPatience = patience }
+  private func ownersFree(_ domains: [String]) async -> Bool {
+    for domain in domains {
+      if busyOwners.contains(domain) { return false }
+      guard let owner = adapters[domain] as? any CloudImportTurn else { continue }
+      // Named before it is asked, so its "free" can never come before the name.
+      busyOwners.insert(domain)
+      if await owner.importTurn(within: ownerPatience, free: { [weak self] in Task { await self?.ownerIsFree(domain) } }) {
+        busyOwners.remove(domain)
+        continue
+      }
+      guard busyOwners.contains(domain) else { continue }
+      stateLine("busy:" + domain, domain + " is busy on this Mac; its arriving packs wait in order, everything else goes on")
+      return false
+    }
+    return true
+  }
+  private func ownerIsFree(_ domain: String) {
+    guard busyOwners.remove(domain) != nil else { return }
+    pullRequested = true
+    scheduleSend()
+  }
   /// N2: keeps a trusted pack whose kind this Mac does not take; the position moves on in the same transaction.
   private func waitForKind(_ entry: CloudChangeEntry, device: String, domains: [String], cursorKey: String) throws {
     guard cursorKey == "none" || ["brainSeq", "secretsSeq"].contains(cursorKey) else { throw CloudFailure.invalidRequest }
@@ -1957,71 +3272,233 @@ public actor CloudSyncEngine: CloudOutboxPort {
   private var ownListedQuietAt: Int?
   private var kindWaitingQuiet: (listsAdded: Int, taking: Set<String>, held: Set<String>)?
   /// Tests: how often the waiting lists and the send queue were really read.
-  struct QuietReads: Equatable, Sendable { var kindWaiting = 0, ownListed = 0, queue = 0 }
+  struct QuietReads: Equatable, Sendable { var kindWaiting = 0, ownListed = 0, queue = 0, epoch = 0 }
   private(set) var quietReads = QuietReads()
   var kindWaitingPerPull = CloudSyncEngine.kindWaitingPerPullDefault
   /// Tests: a small bound shows the catch-up going on over several pulls.
   func setKindWaitingPerPull(_ count: Int) { kindWaitingPerPull = max(1, count) }
   /// Review M2: where the next fetch resumes (in memory). Rows that cannot be opened stay listed, so always starting
   /// from the lowest position could take the same ones for ever and never reach the rows behind them.
-  private var kindWaitingResumeAfter: UInt64 = 0
+  private var kindWaitingResumeAfter: [Int: UInt64] = [:]
+  private var appliedWaitingSweepPending = true
+  private struct KindWaitingRetry: Codable { let reason: String; let nextAt: Int64; let attempts: Int }
+  private struct KindWaitingEntryMissing: Error {}
+  private struct KindWaitingOwnerNotReady: Error {}
+  static let kindWaitingRetryPrefix = "kind-waiting-retry:"
+  /// The first key after every `kind-waiting-retry:` key (';' follows ':'), so the range read uses the key index.
+  static let kindWaitingRetryEnd = "kind-waiting-retry;"
+  /// fix9 C03: failures that say nothing about one pack: no network, a local pause, a transfer, or the service unavailable,
+  /// slowing down or refusing the account.
+  static func isAccountWideFailure(_ error: Error) -> Bool {
+    // A read link that ran out (or an object gone) belongs to that pack: it keeps its own back-off.
+    if (error as NSError).domain == NSURLErrorDomain { return true }
+    guard let failure = error as? CloudFailure else { return false }
+    switch failure {
+    case .unavailable, .budgetPaused, .deviceRevoked, .gateClosed, .storageRequired: return true
+    case .remote(let detail): return detail.retryable || CloudSyncTransport.accountCodes.contains(detail.code)
+    default: return false
+    }
+  }
+  /// fix9 C03: the earliest per-pack catch-up back-off, so a timer wakes the fetch when it ends.
+  func nextKindWaitingRetry() -> Int64? {
+    guard let rows = try? store.rows("SELECT value FROM metadata WHERE key>=? AND key<?",
+      [Data(Self.kindWaitingRetryPrefix.utf8), Data(Self.kindWaitingRetryEnd.utf8)]) else { return nil }
+    let now = CloudSyncBytes.now()
+    return rows.compactMap { try? JSONDecoder().decode(KindWaitingRetry.self, from: $0[0]).nextAt }.filter { $0 > now }.min()
+  }
+  /// First arrival: usable project context before old memory and conversations. Order within each
+  /// priority stays the feed order (including the existing resume rotation after a bounded pass).
+  static func waitingPriority(_ domains: [String]) -> Int {
+    domains.map { domain in
+      switch domain {
+      case "brain/memory/i01": return 0
+      case "projects", "dev-processes", "project-folders", "brain/files/i09", "brain/files/i26": return 1
+      case "agents", "routines": return 2
+      case "accounts", "settings": return 3
+      case "brain/memory/i04", "brain/memory/i05": return 4
+      case "brain/memory/i02", "brain/memory/i03", "brain/memory/i06": return 5
+      case "brain/files/i08", "brain/files/i20", "sessions", "chats", "conversations": return 6
+      default: return 4
+      }
+    }.min() ?? 4
+  }
+  /// One descriptor page, bounded by feedPageLimit. Reused across passes; signed download URLs are refreshed soon.
+  private var kindWaitingPage: (entries: [String: CloudChangeEntry], range: ClosedRange<UInt64>, expires: Date)?
   #if DEBUG
+  struct CatchupPass: Sendable {
+    let started: Date
+    let finished: Date
+    let attempted: Int
+    let removed: Int
+    let remaining: Int
+  }
+  private(set) var debugCatchupPasses: [CatchupPass] = []
+  private(set) var debugScheduledSendTurns = 0
+  private var debugCatchupTracking = false
+  func debugTrackCatchup() { debugCatchupTracking = true }
+  /// Changes only the slice length. The real scheduler, Date clock and tasks still run themselves.
+  func debugSetCatchupSeconds(_ seconds: TimeInterval) { scheduledCatchupSeconds = max(0, seconds) }
   var debugPullRequested: Bool { pullRequested }
   func debugClearPullRequested() { pullRequested = false }
+  /// fix9 tests: the next project-file list may go up now (no gap or back-off), and this Mac has its own work waiting.
+  func debugAllowProjectHeadsPublish() {
+    projectHeadsPublishRetryAt = 0
+    try? store.execute("DELETE FROM metadata WHERE key=?", [Data(CloudProjectHeadsRound.key.utf8)])
+  }
+  func debugSetProjectHeadsPortion(_ files: Int) { projectHeadsPortion = files }
+  func debugRequestSend() { sendRequested = true }
+  var debugKindWaitingStamps: Int {
+    (try? store.rows("SELECT key FROM metadata WHERE key>=? AND key<?", [Data(Self.kindWaitingRetryPrefix.utf8), Data(Self.kindWaitingRetryEnd.utf8)]).count) ?? -1
+  }
   /// A fetch with the scheduler's time slice, as `scheduleSend` runs it (tests).
-  func debugPull(slice: TimeInterval) async throws -> [CloudImportReceipt] { try await pull(waiting: false, pageLimit: nil, slice: slice) }
+  func debugPull(slice: TimeInterval, catchupSlice: TimeInterval? = nil) async throws -> [CloudImportReceipt] {
+    try await pull(waiting: false, pageLimit: nil, slice: slice, catchupSlice: catchupSlice)
+  }
   #endif
-  /// `until`: the scheduler's slice end. 14 Dec (MacBook, 0.23.6.7): up to 1,024 waiting packs were taken in one
-  /// fetch with no time limit; with a slow owner (8 minutes a pack) that one step held every send for over an hour
-  /// (35,927 records queued, no send). Like the feed pages, the catch-up now yields when its slice is over and this
-  /// Mac has its own work waiting; it goes on from the next row right after that work.
-  private func retryKindWaiting(until: Date? = nil) async throws -> [CloudImportReceipt] {
+  /// Catch-up has its own longer slice, still at most kindWaitingPerPull packs and in the same order. Coverage
+  /// refreshes once in pullOwned after that batch. Slow owners still yield to this Mac's waiting work at the bound.
+  private func retryKindWaiting(until: Date? = nil, yieldAt: Date? = nil, maximumPriority: Int? = nil) async throws -> [CloudImportReceipt] {
+    if kindWaitingStampsClearPending {
+      try store.execute("DELETE FROM metadata WHERE key>=? AND key<?", [Data(Self.kindWaitingRetryPrefix.utf8), Data(Self.kindWaitingRetryEnd.utf8)])
+      kindWaitingStampsClearPending = false
+    }
+    if appliedWaitingSweepPending {
+      // d24 U3: rows an earlier build left behind for packs its release had applied (867 on the Mac mini). Once per launch.
+      let gone = try store.dropAppliedKindWaiting()
+      appliedWaitingSweepPending = false
+      if gone > 0 { CloudSyncDiagnostics.shared.info("catch-up: \(gone) waiting packs were already taken; their waiting notes are cleared") }
+    }
     // 15 Dec 2026 (CPU-SAMPLE-0.23.6.15): with 28,000 packs waiting for kinds this Mac does not take, every fetch read and
     // decoded all of them to find none to take. Which ones can be taken changes only when a row is added, a kind is
     // taken or let go (`adapters`), or a kind is held or taken again (`held`): while none of these moved since a read
     // that found nothing, the pass is the empty pass below, without the read.
     let listsAdded = store.waitingListsAdded, taking = Set(adapters.keys)
     if let quiet = kindWaitingQuiet, quiet.listsAdded == listsAdded, quiet.taking == taking, quiet.held == held {
-      kindWaitingResumeAfter = 0
+      kindWaitingResumeAfter = [:]
       firstReads.rounds += 1
       return []
     }
+    let started = Date()
     quietReads.kindWaiting += 1
     var receipts: [CloudImportReceipt] = []
-    let rows = try store.kindWaitingRows().filter { kindsNotTaken($0.domains).isEmpty }
-    kindWaitingQuiet = rows.isEmpty ? (listsAdded: listsAdded, taking: taking, held: held) : nil
+    let pendingOwn = try pendingOwnFeedSequences()
+    let releasing = try releaseWaitsFrom()
+    let takenKinds = try store.kindWaitingRows().filter { !pendingOwn.contains($0.seq.rawValue) && kindsNotTaken($0.domains).isEmpty }
+    let eligible = takenKinds.filter { !Self.waitsInRelease(releasing, device: $0.deviceId, storageClass: $0.storageClass, seq: $0.seq) }
+    let rows = eligible.filter { row in maximumPriority.map { Self.waitingPriority(row.domains) <= $0 } ?? true }
+    // Rows left for a running release are not "nothing to take": the quiet mark looks at every row of a taken kind.
+    kindWaitingQuiet = takenKinds.isEmpty ? (listsAdded: listsAdded, taking: taking, held: held) : nil
     // From just after the last row taken, then round to the start.
-    let resume = kindWaitingResumeAfter
-    let ordered = rows.filter { (UInt64($0.seq.rawValue) ?? 0) > resume } + rows.filter { (UInt64($0.seq.rawValue) ?? 0) <= resume }
-    var page: [String: CloudChangeEntry] = [:], pageRange: ClosedRange<UInt64>? = nil
-    var taken = 0, left = 0, lastTaken: UInt64 = 0, stoppedEarly = false
-    for row in ordered {
+    let groups = Dictionary(grouping: rows) { Self.waitingPriority($0.domains) }
+    let ordered = groups.keys.sorted().flatMap { priority in
+      let group = groups[priority]!, resume = kindWaitingResumeAfter[priority] ?? 0
+      return group.filter { (UInt64($0.seq.rawValue) ?? 0) > resume } + group.filter { (UInt64($0.seq.rawValue) ?? 0) <= resume }
+    }
+    var taken = 0, left = 0, stoppedEarly = false, ownerBusy = false
+    defer { discardPrefetchedEntries() }
+    for (index, row) in ordered.enumerated() {
       if taken >= kindWaitingPerPull { stoppedEarly = true; break }
-      if let until, taken > 0, Date() >= until, ownWorkWaiting() { stoppedEarly = true; pullRequested = true; break }
+      if let until, taken > 0, Date() >= until { stoppedEarly = true; break }
+      // fix9 C04: as in 0.23.7, this Mac's own waiting work goes after the 10-s slice; the rest follows at once.
+      if let yieldAt, taken > 0, incomingSliceOver(yieldAt) { stoppedEarly = true; pullRequested = true; break }
       if row.storageClass == .secrets {
         guard let secretsContent, await secretsContent.state(storageClass: .secrets).available else { continue }
       }
       guard let n = UInt64(row.seq.rawValue), n > 0 else { try store.dropKindWaiting(row.seq); left += 1; continue }
-      if pageRange.map({ !$0.contains(n) }) ?? true {
-        // One page from this position on; later waiting rows inside it are served from it.
-        let read = try await transport.changes(after: CloudSequence(n - 1), limit: Self.feedPageLimit)
-        page = Dictionary(read.segments.map { ($0.seq.rawValue, $0) }, uniquingKeysWith: { first, _ in first })
-        pageRange = n...max(n, read.segments.compactMap { UInt64($0.seq.rawValue) }.max() ?? n)
-      }
-      taken += 1; lastTaken = n
-      guard let entry = page[row.seq.rawValue], entry.storageClass == row.storageClass else { continue }
+      let retryKey = Self.kindWaitingRetryPrefix + row.seq.rawValue
+      if let retry: KindWaitingRetry = try store.value(retryKey), retry.nextAt > CloudSyncBytes.now() { continue }
+      // d24: an owner in the middle of its own job: its packs keep their place, the other kinds are taken.
+      guard await ownersFree(row.domains) else { ownerBusy = true; continue }
+      taken += 1
+      // Advance before any fallible work, so a failure cannot reset this pass to its first row.
+      let priority = Self.waitingPriority(row.domains), resumeBefore = kindWaitingResumeAfter[priority]
+      kindWaitingResumeAfter[priority] = n
       do {
-        receipts += try await receive(entry, cursorKey: "none")
-        // Applied, waiting for its device's trust, or refused: each is kept in its own place now.
+        if kindWaitingPage.map({ !$0.range.contains(n) || $0.expires <= Date() }) ?? true {
+          let read = try await transport.changes(after: CloudSequence(n - 1), limit: Self.feedPageLimit)
+          let expiry = read.segments.compactMap(\.expiresAt).min().map {
+            Date(timeIntervalSince1970: Double($0) / 1000 - 5)
+          } ?? Date().addingTimeInterval(60)
+          kindWaitingPage = (Dictionary(read.segments.map { ($0.seq.rawValue, $0) }, uniquingKeysWith: { first, _ in first }),
+            n...max(n, read.segments.compactMap { UInt64($0.seq.rawValue) }.max() ?? n), expiry)
+        }
+        if prefetchedEntries[row.seq.rawValue] == nil {
+          discardPrefetchedEntries()
+          let candidates = ordered[index..<min(ordered.count, index + Self.parallelEntryDownloads)]
+            .compactMap { kindWaitingPage?.entries[$0.seq.rawValue] }
+          await prefetchEntries(candidates)
+        }
+        if row.storageClass == .brain, kindWaitingPage?.entries[row.seq.rawValue]?.isClearedPosition == true {
+          // The service gave this pack's space back (every computer had named it): there is nothing left to take.
+          try dropClearedWaiting(row.seq, retryKey: retryKey); left += 1; continue
+        }
+        guard let entry = kindWaitingPage?.entries[row.seq.rawValue], entry.storageClass == row.storageClass else {
+          throw KindWaitingEntryMissing()
+        }
+        // Keep a durable pending own row until its idempotent commit is ACKed.
+        // Do not let the ordinary eligible-kind cleanup drop this deferred row.
+        if try isOwnPendingEntry(entry) { continue }
+        // fix9 join: an owner that is not ready for this one pack ("unavailable" from its apply) is this pack's own
+        // back-off; it must never end the pass and hold every later pack behind it.
+        do { receipts += try await receive(entry, cursorKey: "none", fromWaitingList: true) }
+        catch CloudFailure.unavailable { throw KindWaitingOwnerNotReady() }
+        // Its job began while this pack was fetched: the pack waits on, and this kind starts again at it.
+        if !busyOwners.isDisjoint(with: row.domains) { kindWaitingResumeAfter[priority] = resumeBefore; ownerBusy = true; continue }
         if kindsNotTaken(row.domains).isEmpty { try store.dropKindWaiting(row.seq); left += 1 }
-      } catch let failure as CloudFailure where failure == .checksumMismatch || failure == .unsupportedFormat {}
+        try store.execute("DELETE FROM metadata WHERE key=?", [Data(retryKey.utf8)])
+      } catch let error as CancellationError { throw error }
+      catch where Self.isAccountWideFailure(error) {
+        // fix9 C03: the network, a pause or the service's own answer for the whole account is not this pack's fault.
+        // The pass ends without stamping rows (as in 0.23.7); the feed below meets the same failure and its retry.
+        // The next pass starts again at this row, so the packs keep their feed order.
+        kindWaitingResumeAfter[priority] = resumeBefore
+        stoppedEarly = true
+        CloudSyncDiagnostics.shared.info("Catch-up paused at pack " + row.seq.rawValue + " (" + CloudSyncDiagnostics.kind(error) + "); it goes on with the next fetch.")
+        break
+      }
+      catch {
+        let previous: KindWaitingRetry? = try store.value(retryKey)
+        let reason = "Waiting pack " + row.seq.rawValue + " could not finish (" + CloudSyncDiagnostics.kind(error) + "). Later packs continue."
+        let attempts = (previous?.attempts ?? 0) + 1
+        try store.set(retryKey, KindWaitingRetry(reason: reason, nextAt: CloudSyncBytes.now() + Self.parkedGap(attempts), attempts: attempts))
+        if previous?.reason != reason { CloudSyncDiagnostics.shared.info(reason) }
+      }
     }
-    kindWaitingResumeAfter = stoppedEarly ? lastTaken : 0
+    // Not a whole round while an owner was passed over: nobody's first read ends by it.
+    if ownerBusy { stoppedEarly = true }
+    if !stoppedEarly { kindWaitingResumeAfter = [:] }
+    if !passedOver.isEmpty {
+      let own = try pendingOwnFeedSequences()
+      for domain in passedOver where try !store.kindWaitingHolds(domain, after: 0, skipping: own, taken: { _ in true }) { passedOver.remove(domain) }
+    }
     firstReads.taken += taken
     if !stoppedEarly { firstReads.rounds += 1 }
-    // Asked for again at once only when this fetch moved something; otherwise the next ordinary fetch goes on from here.
-    if stoppedEarly && left > 0 { pullRequested = true }
+    // A productive batch continues immediately while eligible rows remain, including rows added
+    // during an adapter await. A failed/backed-off batch never asks itself to spin again.
+    let stillPendingOwn = try pendingOwnFeedSequences()
+    let remaining = try takeableWaiting(skipping: stillPendingOwn)
+    if left > 0 && remaining > 0 {
+      pullRequested = true
+      // Do not turn an otherwise empty send into a full settled-record maintenance walk.
+      // A real queued edit still goes before the next catch-up (enqueue also requests it).
+      if try store.hasQueued() { sendRequested = true }
+    }
+    #if DEBUG
+    if debugCatchupTracking {
+      debugCatchupPasses.append(.init(started: started, finished: Date(), attempted: taken, removed: left, remaining: remaining))
+    }
+    #endif
+    if taken > 0 {
+      CloudSyncDiagnostics.shared.info("catch-up: \(left) waiting packs taken in \(Int(Date().timeIntervalSince(started).rounded())) s; \(remaining) of the kinds this Mac takes still wait")
+    }
     return receipts
+  }
+  private func dropClearedWaiting(_ seq: CloudSequence, retryKey: String) throws {
+    try store.transaction {
+      try store.dropKindWaiting(seq)
+      try store.execute("DELETE FROM metadata WHERE key=?", [Data(retryKey.utf8)])
+    }
+    CloudSyncDiagnostics.shared.info("space: waiting pack " + seq.rawValue + " was cleared in the Cloud (only replaced versions); it leaves the waiting list")
   }
   private func decodeEnvelope(_ bytes: Data) throws -> CloudContentEnvelope {
     try CloudWire.decode(CloudContentEnvelope.self, from: bytes,
@@ -2033,6 +3510,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
   private func apply(id: String, seq: CloudSequence, digest: String, origin: CloudImportOrigin, operations: [CloudOperation], cursorKey: String = "brainSeq") async throws -> [CloudImportReceipt] {
     if try store.applied(id: id, seq: seq, digest: digest) { return [] }
     try validateClasses(operations)
+    if operations.contains(where: { $0.domain == "project-folders" }) { projectHeadsPublishNeeded = true }
     let parked = try await parkedIndex()
     if !operations.contains(where: { parked.blocks($0) != nil }) {
       do { return try await applyWhole(id: id, seq: seq, digest: digest, origin: origin, operations: operations, cursorKey: cursorKey) }
@@ -2048,7 +3526,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     do { try store.checkIdentity(operations) }
     catch let failure as CloudFailure where failure == .idReused || failure == .invalidRequest { throw CloudSyncIdentityRefused() }
     // Device trust: read again before anything of the pack takes effect, a coverage correction included.
-    guard await stillTrusted(origin.deviceId) else { throw CloudSyncTrustWithdrawn() }
+    guard await stillTrusted(origin.deviceId, writtenAt: origin.committedAt) else { throw CloudSyncTrustWithdrawn() }
     // Own records whose files already left this Mac are not handed back to the adapter (no download back);
     // coverage corrections are the engine's own records.
     try applyCoverageCorrections(operations, signer: origin.deviceId)
@@ -2083,7 +3561,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       guard let adapter = adapters[domain] else { throw CloudFailure.unsupportedFormat }
       for file in prepared.files { _ = try await sealedFile(file.reference, sourceId: file.sourceId) }
       // Device trust: read again at the moment of applying (also when this journal is replayed after a restart).
-      guard await stillTrusted(origin.deviceId) else { throw CloudSyncTrustWithdrawn() }
+      guard await stillTrusted(origin.deviceId, writtenAt: origin.committedAt) else { throw CloudSyncTrustWithdrawn() }
       let receipt = try await adapterStep(id) { try await adapter.applyPrepared(prepared, origin: origin) }
       try fault(.duringApply)
       guard receipt.preparationId == prepared.preparationId, receipt.results.map(\.entityId).sorted() == prepared.operations.map(\.entityId).sorted() else { throw CloudFailure.unavailable }
@@ -2156,14 +3634,13 @@ public actor CloudSyncEngine: CloudOutboxPort {
     }
   }
   private func parkedIndex() async throws -> ParkedIndex {
-    var index = ParkedIndex(), trusted: [String: Bool] = [:]
+    var index = ParkedIndex()
     // A conflict park makes nothing wait (round 6 M3): it can never heal, so waiting behind it would be for ever.
     for row in try store.rows("SELECT domain,entityId,opId,origin FROM parked_ops WHERE conflict=0") {
       // Device trust: a parked record of a device that is not trusted now is not retried, so it makes nothing
       // wait either; a trusted device's later change to the same record applies.
       if let origin = try? JSONDecoder().decode(CloudImportOrigin.self, from: row[3]) {
-        if trusted[origin.deviceId] == nil { trusted[origin.deviceId] = await stillTrusted(origin.deviceId) }
-        if trusted[origin.deviceId] == false { continue }
+        if !(await stillTrusted(origin.deviceId, writtenAt: origin.committedAt)) { continue }
       }
       index.ids.insert(String(decoding: row[2], as: UTF8.self))
       index.entities.insert(String(decoding: row[0], as: UTF8.self) + "\u{0}" + String(decoding: row[1], as: UTF8.self))
@@ -2249,7 +3726,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     let clearJournal = { try self.store.execute("DELETE FROM prepare_journal WHERE segmentId=?", [Data(journalKey.utf8)]) }
     for file in prepared.files { _ = try await sealedFile(file.reference, sourceId: file.sourceId) }
     // Device trust: read again at the moment of applying.
-    guard await stillTrusted(origin.deviceId) else { try clearJournal(); throw CloudSyncTrustWithdrawn() }
+    guard await stillTrusted(origin.deviceId, writtenAt: origin.committedAt) else { try clearJournal(); throw CloudSyncTrustWithdrawn() }
     let receipt: CloudImportReceipt
     do { receipt = try await adapterStep(journalKey) { try await adapter.applyPrepared(prepared, origin: origin) } }
     catch let refusal as CloudRecordRefusal { try clearJournal(); throw refusal }
@@ -2274,7 +3751,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       ["queued", "parked"].contains(String(decoding: row[0], as: UTF8.self)),
       let local = try store.rows("SELECT bytes FROM records WHERE opId=?", [Data(op.opId.utf8)]).first else { return }
     for segment in try store.rows("SELECT so.segmentId FROM segment_ops so JOIN segments s ON s.segmentId=so.segmentId WHERE so.opId=? AND s.receipt IS NULL", [Data(op.opId.utf8)]) {
-      try store.retireSegment(String(decoding: segment[0], as: UTF8.self))
+      try retirePack(String(decoding: segment[0], as: UTF8.self))
     }
     try parkSend(try JSONDecoder().decode(CloudOperation.self, from: local[0]),
       reason: "Another device saved a different record under this edit's id; this edit is kept here and not sent.", permanent: true)
@@ -2292,7 +3769,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
   private func applyIndividually(_ operations: [CloudOperation], origin: CloudImportOrigin, journalPrefix: String) async throws -> ([CloudImportReceipt], Set<String>) {
     var index = try await parkedIndex(), receipts: [CloudImportReceipt] = [], conflicts = Set<String>()
     let existingConflicts = Set(try store.rows("SELECT opId FROM parked_ops WHERE conflict=1").map { String(decoding: $0[0], as: UTF8.self) })
-    guard await stillTrusted(origin.deviceId) else { throw CloudSyncTrustWithdrawn() }
+    guard await stillTrusted(origin.deviceId, writtenAt: origin.committedAt) else { throw CloudSyncTrustWithdrawn() }
     try applyCoverageCorrections(operations, signer: origin.deviceId)
     for op in operations {
       if op.domain == Self.coverageDomain { continue }
@@ -2323,12 +3800,23 @@ public actor CloudSyncEngine: CloudOutboxPort {
   private var oldParkedSaid: Set<String> = []
   static let parkedOldAfter: Int64 = 86_400_000
   private var forcedParkedDomains: Set<String>? = nil
+  private var parkedReadiness: [String: String] = [:]
   /// Retries parked records, oldest first: at launch (all), when an adapter reports a change (its domains),
   /// and when their back-off is due. A record applies only once nothing earlier of the same record (or that
   /// it depends on) is still parked; success releases the records waiting behind it in order.
   private func retryParkedOwned() async throws -> [CloudImportReceipt] {
     let packs = try await retryParkedPacks(force: launchRetryPending || forcedParkedDomains?.isDisjoint(with: secretsDomains) == false)
     let records = try parkedRecords()
+    // A password that arrived before its profile is kept with the other refused records. A new profile is a
+    // local readiness change: retry that domain now, without retrying unchanged refusals or adding a poll.
+    for domain in Set(records.map { $0.op.domain }).intersection(secretsDomains).sorted() {
+      guard let owner = adapters[domain] as? any CloudImportRetryReadiness,
+        let stamp = try? await owner.importRetryReadiness() else { continue }
+      if let previous = parkedReadiness[domain], previous != stamp {
+        forcedParkedDomains = (forcedParkedDomains ?? []).union([domain])
+      }
+      parkedReadiness[domain] = stamp
+    }
     let retryDevices = forcedParkedDevices
     forcedParkedDevices.removeAll()
     guard !records.isEmpty else { launchRetryPending = false; forcedParkedDomains = nil; return packs }
@@ -2336,8 +3824,14 @@ public actor CloudSyncEngine: CloudOutboxPort {
     launchRetryPending = false; forcedParkedDomains = nil
     var remaining = ParkedIndex(), receipts: [CloudImportReceipt] = []
     let now = CloudSyncBytes.now()
+    let releasing = try releaseWaitsFrom()
     for record in records {
       let op = record.op
+      // fix11 D04: a record of a pack its device's release still holds waits for that release (order of that device).
+      if Self.waitsInRelease(releasing, device: record.origin.deviceId, storageClass: .brain, seq: record.origin.sequence)
+        || Self.waitsInRelease(releasing, device: record.origin.deviceId, storageClass: .secrets, seq: record.origin.sequence) {
+        remaining.add(op); continue
+      }
       // Parked memory (14 Nov): two arrivals sat parked on the MacBook all day and the log said nothing after the
       // morning. One plain line per run for an arrival parked more than a day, so a watch after an install sees it.
       if record.parkedAt > 0, now - record.parkedAt > Self.parkedOldAfter, oldParkedSaid.insert(op.opId).inserted {
@@ -2351,8 +3845,14 @@ public actor CloudSyncEngine: CloudOutboxPort {
       // N2: a record of a kind this Mac does not take now stays parked (later versions wait behind it) and
       // stops nothing; it is retried once that kind is taken here. The same for a kind on hold.
       if adapters[op.domain] == nil || held.contains(op.domain) { remaining.add(op); continue }
+      // d24: its owner's own job runs; a retry asked for by hand or at launch is kept for the next turn.
+      guard await ownersFree([op.domain]) else {
+        if forceAll || forced.contains(op.domain) { forcedParkedDomains = (forcedParkedDomains ?? []).union([op.domain]) }
+        if retryDevices.contains(record.origin.deviceId) { forcedParkedDevices.insert(record.origin.deviceId) }
+        remaining.add(op); continue
+      }
       // Device trust: a parked record of a device that is not trusted now is not retried; it stays parked.
-      guard await stillTrusted(record.origin.deviceId) else { continue }
+      guard await stillTrusted(record.origin.deviceId, writtenAt: record.origin.committedAt) else { continue }
       do {
         let receipt = try await applyOne(op, origin: record.origin, journalKey: "parked:" + op.opId)
         try store.transaction {
@@ -2422,7 +3922,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     // list), so the release runs first in the next pull, before anything newer of these devices is applied.
     do { try await admit() } catch {
       var marked = Set<String>()
-      for device in Set(deviceIds) where await list.trustedSigningKey(deviceId: device) != nil {
+      for device in Set(deviceIds) where await canReleaseHistory(device, list: list) {
         if try store.adoptUnlisted(device) { marked.insert(device) }
       }
       if !marked.isEmpty { try store.setReleasing(marked, true) }
@@ -2431,7 +3931,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     }
     defer { endBusy(); scheduleSend() }
     do {
-      let receipts = try await releaseTrustedHeld(only: Set(deviceIds))
+      let receipts = try await releaseTrustedHeld(only: Set(deviceIds), yieldAt: Date().addingTimeInterval(scheduledSliceSeconds))
       try releaseSettled()
       return receipts
     } catch { throw try await recordFailure(error, "trust device") }
@@ -2473,6 +3973,8 @@ public actor CloudSyncEngine: CloudOutboxPort {
         var reason = refused.reason, applied = false
         if let n = UInt64(refused.sequence.rawValue), n > 0,
           let entry = try await transport.changes(after: CloudSequence(n - 1), limit: 1).segments.first, entry.seq == refused.sequence {
+          // Cleared in the Cloud since: there is nothing left to check.
+          if refused.storageClass == .brain, entry.isClearedPosition { try store.dropRefused(seq: refused.sequence); continue }
           // MAC-NEXT-7 (1): this check catches exactly what `receiveInFeed` catches. Any failure of THIS Mac's own
           // (not the network, not the service), whether judging, opening or applying, keeps the pack listed with its
           // reason and the next row, and the pull, go on. Before, an error that was neither a network nor a content
@@ -2582,6 +4084,18 @@ public actor CloudSyncEngine: CloudOutboxPort {
         }, firstSeenAt: row.firstSeenAt, counting: counting)
     }
   }
+  /// A record already parked before a device was retired has no held pack to trigger history
+  /// recovery on a new Mac. Return its verified pack signer, never its payload's origin field.
+  public func migrationHistoryDeviceIds() async throws -> [String] {
+    var devices = Set<String>()
+    for record in try parkedRecords() where !record.conflict {
+      if !(await stillTrusted(record.origin.deviceId, writtenAt: record.origin.committedAt)) {
+        devices.insert(record.origin.deviceId)
+      }
+    }
+    return devices.sorted()
+  }
+
   /// Contract addition: the record's cloud receipt once its pack was committed and read back (own records),
   /// applied from the feed, or imported from an inventory; nil before that (queued, in flight, held, parked).
   public func cloudReceipt(operationId: String) async throws -> CloudOperationReceipt? {
@@ -2671,6 +4185,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       let attempts = (try store.rows("SELECT attempts FROM parked_sends WHERE opId=?", [Data(op.opId.utf8)]).first).flatMap { Int(String(decoding: $0[0], as: UTF8.self)) } ?? 0
       let now = CloudSyncBytes.now()
       try store.execute("UPDATE outbox SET state='parked' WHERE opId=?", [Data(op.opId.utf8)])
+      store.forgetMeasured()
       try store.execute("INSERT OR REPLACE INTO parked_sends(opId,reason,parkedAt,attempts,nextAt,permanent) VALUES (?,?,CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(? AS INTEGER),CAST(? AS INTEGER))", [
         Data(op.opId.utf8), Data(reason.utf8), Data(String(now).utf8), Data(String(attempts + 1).utf8),
         Data(String(permanent ? 0 : now + Self.parkedGap(attempts)).utf8), Data((permanent ? "1" : "0").utf8)])
@@ -2684,7 +4199,11 @@ public actor CloudSyncEngine: CloudOutboxPort {
     try store.transaction {
       for row in try store.rows("SELECT p.opId,o.domain,p.nextAt FROM parked_sends p JOIN outbox o ON o.opId=p.opId WHERE o.state='parked' AND p.permanent=0") {
         let due = force || (Int64(String(decoding: row[2], as: UTF8.self)) ?? 0) <= now || (domains?.contains(String(decoding: row[1], as: UTF8.self)) ?? false)
-        if due { try store.execute("UPDATE outbox SET state='queued' WHERE opId=?", [row[0]]) }
+        if due {
+          try store.execute("UPDATE outbox SET state='queued' WHERE opId=?", [row[0]])
+          store.noteToCheckEpoch(String(decoding: row[0], as: UTF8.self), domain: String(decoding: row[1], as: UTF8.self))
+        }
+        store.forgetMeasured()
       }
     }
   }
@@ -2782,11 +4301,39 @@ public actor CloudSyncEngine: CloudOutboxPort {
       throw CloudFailure.unsupportedFormat
     }
   }
+  /// A protected restore yields even when there are no local sends. Otherwise thousands of owner reads can
+  /// hold the engine for minutes and prevent waiting memory packs and first reads from taking their next turn.
+  var protectedPacksPerPull = 128
+  var protectedSlice: TimeInterval = 10
+  func setProtectedSlice(_ seconds: TimeInterval, packs: Int = 128) { protectedSlice = seconds; protectedPacksPerPull = max(1, packs) }
+  private func restoreProtected(through head: CloudSequence) async throws -> [CloudImportReceipt] {
+    do {
+      let receipts = try await pullSecretsOwned(through: head)
+      if (try store.value("secretsPending") as Bool?) == false {
+        try store.execute("DELETE FROM metadata WHERE key=?", [Data("protectedFailure".utf8)])
+      }
+      return receipts
+    } catch {
+      CloudSyncDiagnostics.shared.info("saved passwords restore (protected feed): " + CloudSecretsLog.caseName(error))
+      if error is CancellationError { throw error }
+      try store.set("secretsPending", true)
+      try store.set("protectedFailure", "Saved passwords are waiting to finish restoring.")
+      return []
+    }
+  }
   private func pullSecretsOwned(through head: CloudSequence) async throws -> [CloudImportReceipt] {
     guard let secretsContent, await secretsContent.state(storageClass: .secrets).available else { return [] }
     let currentEpoch = await secretsContent.state(storageClass: .secrets).epoch
     var cursor: CloudSequence = try store.value("secretsSeq") ?? .zero
+    var savedCursor = cursor
+    func savePosition() throws {
+      guard cursor != savedCursor else { return }
+      try store.set("secretsSeq", cursor)
+      savedCursor = cursor
+    }
     var receipts: [CloudImportReceipt] = []
+    let until = Date().addingTimeInterval(protectedSlice)
+    var taken = 0, positions = 0
     while cursor < head {
       let page = try await transport.changes(after: cursor, limit: Self.feedPageLimit)
       guard page.headSeq >= head, page.nextAfter >= cursor, page.nextAfter <= page.headSeq else { throw CloudFailure.invalidRequest }
@@ -2806,8 +4353,20 @@ public actor CloudSyncEngine: CloudOutboxPort {
         try store.set("secretsSeq", cursor)
       }
       for entry in page.segments where entry.seq <= head {
+        try Task.checkCancellation()
+        if positions > 0, taken >= protectedPacksPerPull || positions >= 8_192 || Date() >= until || (outgoingNetworkActive && outgoingNetworkFinished) {
+          try savePosition()
+          try store.set("secretsPending", true)
+          pullRequested = true
+          return receipts
+        }
+        positions += 1
         guard let n = UInt64(cursor.rawValue), n < UInt64.max, entry.seq == CloudSequence(n + 1) else { throw CloudFailure.invalidRequest }
         if entry.storageClass == .secrets {
+          // Memory-only positions have no password work. Save their contiguous prefix together, before a
+          // fallible protected pack and at each page boundary, with the same FULL durability as before.
+          try savePosition()
+          taken += 1
           // This Mac holds the current saved-password key (checked above). A pack it still cannot open (the
           // service hides an older-key pack as locked, or opening fails) is parked and retried, never a stall.
           // An integrity failure of a current-key pack still stops here (nothing unverified applies, S06).
@@ -2822,8 +4381,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
           }
         }
         cursor = entry.seq
-        try store.set("secretsSeq", cursor)
+        if entry.storageClass == .secrets { try savePosition() }
       }
+      try savePosition()
       guard cursor > before, cursor >= head || page.hasMore, page.nextAfter > head || page.nextAfter == cursor else { throw CloudFailure.invalidRequest }
     }
     try store.set("secretsPending", false)
@@ -2835,15 +4395,29 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// adapter, while a pull's coverage refresh is in this loop) is in `adapters` afterwards without having been asked.
   /// `secretsToo` false: the saved-password owners are not asked (see `secretsInventoryGap`); what they said stays.
   /// `passOver` (after a fetch): an owner that cannot answer is passed over; it is not in `asked`, so what it said before stays.
-  private func askedInventory(secretsToo: Bool = true, passOver: Bool = false) async throws -> (sources: [String: CloudSourceInventory], asked: Set<String>) {
+  private func askedInventory(secretsToo: Bool = true, passOver: Bool = false, sparing: Bool = false, kept: Bool = false) async throws -> (sources: [String: CloudSourceInventory], asked: Set<String>) {
     var result: [String: CloudSourceInventory] = [:], asked: Set<String> = []
     for (domain, adapter) in adapters {
       if secretsDomains.contains(domain) {
         guard secretsToo, let secretsContent, await secretsContent.state(storageClass: .secrets).available else { continue }
         secretsInventoryAt = CloudSyncBytes.now()
-        do { for source in try await adapter.sourceInventory() { result[source.sourceId] = source } }
+        askingDomain = domain
+        // s67: every look at the code backups asks for this count; a source that did not move says its last one (`kept`:
+        // never at setup, nor when a person or an owner asked for a retry).
+        do {
+          let sources: [CloudSourceInventory]
+          if kept, let keeping = adapter as? any CloudKeptInventory { sources = try await keeping.keptInventory() } else { sources = try await adapter.sourceInventory() }
+          for source in sources { result[source.sourceId] = source }
+        }
         catch { continue }
+        // Their time counts from the answer: a look longer than the gap would be due again the moment it ends.
+        secretsInventoryAt = CloudSyncBytes.now()
       } else {
+        if sparing, let at = inventoryAt[domain], (0..<Self.backlogInventoryGapMilliseconds).contains(CloudSyncBytes.now() - at) {
+          inventoryOwed = true
+          continue
+        }
+        askingDomain = domain
         do { for source in try await adapter.sourceInventory() { result[source.sourceId] = source } }
         catch let error where passOver {
           // This step itself was stopped: that is not the owner's answer.
@@ -2854,11 +4428,31 @@ public actor CloudSyncEngine: CloudOutboxPort {
           continue
         }
         unansweredDomains.remove(domain)
+        inventoryAt[domain] = CloudSyncBytes.now()
       }
       asked.insert(domain)
     }
     return (result, asked)
   }
+  /// d24 perf: every owner was asked what it holds after EVERY fetch that applied something. The AI files and the chats look
+  /// through their folders for that (measured: about 0.5 s of processor time each), and with thousands of project-file packs
+  /// waiting a fetch ends every few seconds. While another fetch follows by itself, an owner asked less than a minute ago
+  /// is not asked again and its last answer stays; what is owed is asked at the latest by the fetch that ends the backlog.
+  /// Setup, a retry and an owner's own change still ask everyone at once.
+  static let backlogInventoryGapMilliseconds: Int64 = 60_000
+  private var inventoryAt: [String: Int64] = [:]
+  private var inventoryOwed = false
+  /// Another fetch is already asked for and runs by itself.
+  private var moreFollows: Bool {
+    #if DEBUG
+    if let debugMoreFollows { return debugMoreFollows }
+    #endif
+    return automatic && pullRequested
+  }
+  #if DEBUG
+  private var debugMoreFollows: Bool?
+  func debugSetMoreFollows(_ value: Bool?) { debugMoreFollows = value }
+  #endif
   /// Owners that did not answer the last time they were asked (one log line each, until they answer again).
   private var unansweredDomains: Set<String> = []
   // MARK: Coverage: what the verified inventory says (published) and what this Mac's adapter says (local) are
@@ -2915,24 +4509,102 @@ public actor CloudSyncEngine: CloudOutboxPort {
     guard !coverageRefreshRequested, let at = secretsInventoryAt else { return true }
     let since = CloudSyncBytes.now() - at
     if since >= secretsInventoryGap || since < 0 { return true }
-    let rows = Set(adapters.filter { secretsDomains.contains($0.key) }.flatMap { $0.value.inventoryRows })
-    return receipts.contains { !rows.isDisjoint(with: $0.inventoryRow.split(separator: ",").map(String.init)) }
+    return bringsSavedPasswords(receipts)
   }
   /// `after`: what a fetch just brought, or nothing when an owner's own look changed; nil at setup: everything is asked.
   /// 15 Dec 2026 (MacBook; SYNC-WRITES.md): after a fetch one owner that cannot answer is passed over. On his Mac EVERY
   /// fetch that applied something ended as a failed step here, after all its work was done: 2, 4, ... 60 s of back-off each
   /// time with nothing sent meanwhile, the applied position never reported, and no log line (the chats owner answers with a
   /// cancellation while it is stopped, and a cancellation wrote none). At setup the answer of every owner is still needed.
-  private func refreshKnownCoverage(after receipts: [CloudImportReceipt]? = nil) async throws {
+  private func refreshKnownCoverage(after receipts: [CloudImportReceipt]? = nil, sparing: Bool = false) async throws {
     var secretsToo = true
     if let receipts { secretsToo = secretsInventoryDue(after: receipts) }
+    let spare = sparing && !coverageRefreshRequested, kept = receipts != nil && !coverageRefreshRequested
     coverageRefreshRequested = false
-    let (current, asked) = try await askedInventory(secretsToo: secretsToo, passOver: receipts != nil)
+    inventoryOwed = false
+    let current: [String: CloudSourceInventory], asked: Set<String>
+    do { (current, asked) = try await askedInventory(secretsToo: secretsToo, passOver: receipts != nil, sparing: spare, kept: kept) }
+    catch { inventoryOwed = true; throw error }
+    // The engine was stopped while an owner answered: nothing is written any more.
+    if receipts != nil, Task.isCancelled { inventoryOwed = true; throw CancellationError() }
     for source in current.values {
       try setLocalCoverage(source)
       try correctPublishedGapIfHealed(source)
     }
     try dropVanishedCoverage(listed: Set(current.keys), asked: asked)
+  }
+  /// d24 (24 Dec, his Mac): after a fetch the engine waited here, with the send, until EVERY owner had said what it holds.
+  /// Nine times in one afternoon that took 30 to 243 s, once 929 s, and nothing went up meanwhile. The answers are only the
+  /// numbers of the Cloud page, so an owner gets a moment; after that sync goes on and its answer is written when it comes.
+  /// One look at a time: what a fetch brings during a look is asked for once that look has ended.
+  private func refreshCoverageBesideSync(after receipts: [CloudImportReceipt], sparing: Bool) async throws {
+    guard coverageLook == nil else {
+      inventoryOwed = true
+      if bringsSavedPasswords(receipts) { coverageRefreshRequested = true }
+      return
+    }
+    let id = UUID(), began = Date()
+    let look = Task {
+      var failure: (any Error)?
+      do { try await refreshKnownCoverage(after: receipts, sparing: sparing) } catch { failure = error }
+      coverageLookEnded(id, failure, began: began)
+    }
+    coverageLook = CoverageLook(id: id, task: look)
+    let patience = Task { try? await Task.sleep(for: inventoryPatience); wakeCoverageWait(id) }
+    let slow = Task {
+      try? await Task.sleep(for: .seconds(30))
+      if !Task.isCancelled, coverageLook?.id == id {
+        CloudSyncDiagnostics.shared.info("what this Mac holds: \(askingDomain ?? "an owner") still reads after 30 s; sync goes on")
+      }
+    }
+    coverageLook?.slow = slow
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { (wait: CheckedContinuation<Void, Never>) in
+        if coverageLook?.id == id { coverageLook?.wait = wait } else { wait.resume() }
+      }
+    } onCancel: { look.cancel(); Task { await self.wakeCoverageWait(id) } }
+    patience.cancel()
+    if coverageLook?.id == id {
+      coverageLook?.passed = true
+      try Task.checkCancellation()
+      return
+    }
+    if let failure = coverageLookFailure { coverageLookFailure = nil; throw failure }
+  }
+  private struct CoverageLook {
+    let id: UUID
+    let task: Task<Void, Never>
+    var slow: Task<Void, Never>?
+    var wait: CheckedContinuation<Void, Never>?
+    /// Sync went on without it.
+    var passed = false
+  }
+  private var coverageLook: CoverageLook?
+  /// The failure of a look the fetch still waited for: it fails that fetch, as before.
+  private var coverageLookFailure: (any Error)?
+  /// The owner being asked now (one log line).
+  private var askingDomain: String?
+  private var inventoryPatience: Duration = .seconds(1)
+  /// Tests: a short moment.
+  func setInventoryPatience(_ patience: Duration) { inventoryPatience = patience }
+  private func wakeCoverageWait(_ id: UUID) {
+    guard coverageLook?.id == id else { return }
+    let wait = coverageLook?.wait; coverageLook?.wait = nil; wait?.resume()
+  }
+  private func coverageLookEnded(_ id: UUID, _ failure: (any Error)?, began: Date) {
+    guard let look = coverageLook, look.id == id else { return }
+    coverageLook = nil
+    look.slow?.cancel()
+    guard look.passed else { coverageLookFailure = failure; look.wait?.resume(); return }
+    let took = Int(Date().timeIntervalSince(began).rounded())
+    if let failure, !(failure is CancellationError) { CloudSyncDiagnostics.shared.report("fetch: what this Mac holds", failure) }
+    else if failure == nil, took >= 30 { CloudSyncDiagnostics.shared.info("what this Mac holds: read in \(took) s; sync went on meanwhile") }
+    // Something came in during the look: one more fetch asks for it. A failed look waits for the next ordinary fetch.
+    if failure == nil, inventoryOwed || coverageRefreshRequested { pullRequested = true; scheduleSend() }
+  }
+  private func bringsSavedPasswords(_ receipts: [CloudImportReceipt]) -> Bool {
+    let rows = Set(adapters.filter { secretsDomains.contains($0.key) }.flatMap { $0.value.inventoryRows })
+    return receipts.contains { !rows.isDisjoint(with: $0.inventoryRow.split(separator: ",").map(String.init)) }
   }
   /// Contract addition (13 Nov leftover): an adapter's sources changed outside a pull (boot files: a folder chosen and
   /// the waiting files written). The coverage the Cloud page reads is taken again now. Nothing is sent or fetched.
@@ -3132,7 +4804,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
       uploads.append(.init(uploadId: uploadId, blobId: ref.blobId, storageClass: ref.storageClass, purpose: ref.purpose,
         keyEpoch: ref.keyEpoch, bytes: ref.bytes, sha256: ref.sha256, md5: ref.md5))
     }
-    let tickets = try await transport.prepareBlobs(uploads)
+    let sendingTransport = transport
+    let preparing = uploads
+    let tickets = try await outgoingNetwork { _ in try await sendingTransport.prepareBlobs(preparing) }
     guard tickets.count == uploads.count, zip(tickets, uploads).allSatisfy({ $0.uploadId == $1.uploadId && $0.blobId == $1.blobId }) else { throw CloudFailure.checksumMismatch }
     var finalize: [CloudBlobFinalize] = [], single: [CloudBlobRef] = [], deferred: [(CloudBlobRef, Data)] = []
     // Round 5 S5: finalize while the oldest ticket is still young. Once the upload window (default three
@@ -3143,7 +4817,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     for ((ref, bytes), (ticket, upload)) in zip(batch, zip(tickets, uploads)) {
       if !ticket.alreadyPresent, !finalize.isEmpty, CloudSyncBytes.now() - preparedAt > window { deferred.append((ref, bytes)); continue }
       if !ticket.alreadyPresent {
-        do { fileUploadStarted = true; try await objects.upload(bytes, ticket: ticket) }
+        do { fileUploadStarted = true; let io = objects, uploadTicket = ticket; try await outgoingNetwork { _ in try await io.upload(bytes, ticket: uploadTicket) } }
         catch CloudSyncTransferFailure.uploadExpired { single.append(ref); continue }
       }
       try fault(.afterUpload)
@@ -3151,7 +4825,8 @@ public actor CloudSyncEngine: CloudOutboxPort {
     }
     var finalized: [CloudBlobRef] = []
     if !finalize.isEmpty {
-      let results = try await transport.finalizeBlobs(finalize)
+      let finalizing = finalize
+      let results = try await outgoingNetwork { _ in try await sendingTransport.finalizeBlobs(finalizing) }
       guard results.count == finalize.count else { throw CloudFailure.checksumMismatch }
       for (item, result) in zip(finalize, results) {
         guard result.uploadId == item.uploadId, let ref = batch.first(where: { $0.0.blobId == item.blobId })?.0 else { throw CloudFailure.checksumMismatch }
@@ -3200,17 +4875,19 @@ public actor CloudSyncEngine: CloudOutboxPort {
       keyEpoch: ref.keyEpoch, bytes: ref.bytes, sha256: ref.sha256, md5: ref.md5)
     var results: [CloudBlobResult] = []
     for attempt in 0..<2 {
-      guard var ticket = try await transport.prepareBlobs([upload]).first, ticket.uploadId == uploadId, ticket.blobId == ref.blobId else { throw CloudFailure.checksumMismatch }
+      let sendingTransport = transport
+      guard var ticket = try await outgoingNetwork({ _ in try await sendingTransport.prepareBlobs([upload]) }).first, ticket.uploadId == uploadId, ticket.blobId == ref.blobId else { throw CloudFailure.checksumMismatch }
       if !ticket.alreadyPresent {
-        do { fileUploadStarted = true; try await objects.upload(bytes, ticket: ticket) }
+        do { fileUploadStarted = true; let io = objects, uploadTicket = ticket; try await outgoingNetwork { _ in try await io.upload(bytes, ticket: uploadTicket) } }
         catch CloudSyncTransferFailure.uploadExpired {
-          guard let renewed = try await transport.prepareBlobs([upload]).first, renewed.uploadId == uploadId, renewed.blobId == ref.blobId else { throw CloudFailure.checksumMismatch }
+          guard let renewed = try await outgoingNetwork({ _ in try await sendingTransport.prepareBlobs([upload]) }).first, renewed.uploadId == uploadId, renewed.blobId == ref.blobId else { throw CloudFailure.checksumMismatch }
           ticket = renewed
-          if !ticket.alreadyPresent { fileUploadStarted = true; try await objects.upload(bytes, ticket: ticket) }
+          if !ticket.alreadyPresent { fileUploadStarted = true; let io = objects, uploadTicket = ticket; try await outgoingNetwork { _ in try await io.upload(bytes, ticket: uploadTicket) } }
         }
       }
       try fault(.afterUpload)
-      results = try await transport.finalizeBlobs([.init(uploadId: uploadId, blobId: ref.blobId, ticket: ticket.ticket)])
+      let finalizing = CloudBlobFinalize(uploadId: uploadId, blobId: ref.blobId, ticket: ticket.ticket)
+      results = try await outgoingNetwork { _ in try await sendingTransport.finalizeBlobs([finalizing]) }
       guard results.count == 1, results[0].uploadId == uploadId else { throw CloudFailure.checksumMismatch }
       guard let detail = results[0].error else { break }
       // An expired ticket or a vanished staging copy is repaired here: re-prepare and re-upload once.
@@ -3599,7 +5276,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       // B (13 Nov, the joining MacBook): this Mac's own records go up FIRST. They are marked as its baseline and lose
       // to what Cloud already holds (rule J), so nothing needs the download first; before, a joining Mac's 56 records
       // waited behind its whole ~300-pack download (and for ever when that stalled).
-      _ = try await flushOwned(); _ = try await pullOwned(pageLimit: Self.scheduledFeedPages, slice: Self.scheduledSlice); _ = try await flushOwned()
+      _ = try await flushOwned(); _ = try await pullOwned(pageLimit: Self.scheduledFeedPages, slice: scheduledSliceSeconds, catchupSlice: scheduledCatchupSeconds); _ = try await flushOwned()
       try await budget.succeeded()
       try store.set("blocked", false)
     } catch { _ = try await recordFailure(error, "first saved copy (baseline)") }
@@ -4012,6 +5689,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
           for operation in pageOperations where !conflicts.contains(operation.opId) {
             try store.execute("INSERT OR IGNORE INTO verified_ops(opId) VALUES (?)", [Data(operation.opId.utf8)])
             try store.execute("UPDATE outbox SET state='acknowledged' WHERE opId=?", [Data(operation.opId.utf8)])
+            store.forgetMeasured()
             // From an inventory: in Cloud as of its covered sequence; the original commit time is not carried.
             try store.recordReceipt(operation.opId, seq: checkpoint.throughSeq, committedAt: nil)
           }
@@ -4052,6 +5730,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// Network returned or the Mac woke (round 5 S4): catch up, and restart the event stream if it had ended.
   private func wakeFromNetwork() {
     guard automatic else { return }
+    projectHeadsReadPending = true
     pullRequested = true; sendRequested = true
     if pump == nil { startEvents() }
     scheduleSend()
@@ -4069,7 +5748,10 @@ public actor CloudSyncEngine: CloudOutboxPort {
           if Task.isCancelled { break }
           if event.type == "gate" { try await setPaused(true); break }
           eventsRetryStreak = 0
-          if ["hello", "changed"].contains(event.type) { pullRequested = true; sendRequested = true; scheduleSend() }
+          if ["hello", "changed"].contains(event.type) {
+            projectHeadsReadPending = true
+            pullRequested = true; sendRequested = true; incomingTurnNeeded = true; scheduleSend()
+          }
         }
       } catch {
         // A: an event stream that failed is blocked only with a timer that reconnects it.
@@ -4102,6 +5784,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     placementReaders.removeAll()
     automatic = false; reconnectTask?.cancel(); reconnectTask = nil
     wakeTask?.cancel(); wakeTask = nil; retryTask?.cancel(); retryTask = nil; sendTask?.cancel(); sendTask = nil; pump?.cancel(); pump = nil
+    coverageLook?.task.cancel(); coverageLook?.slow?.cancel()
     await transport.stop()
   }
 }

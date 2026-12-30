@@ -22,7 +22,8 @@ public actor BackendFilesystemService {
     }
     public func read(root: String, relative: String, context: NativeRPCContext, refuseCredentials: Bool = false) async throws -> NativeRPCValue {
         let target = try await authority.resolve(root: root, relative: relative, context: context)
-        if refuseCredentials && (BackendFilesystemIgnore.credentialPath(relative) || BackendFilesystemIgnore.credentialPath(target.relative)) {
+        try await authority.refuseClosedToKey([root + "/" + relative, target.path.path], context: context)
+        if refuseCredentials && (BackendFilesystemIgnore.credentialPath(relative) || BackendFilesystemIgnore.credentialPath(target.path.path)) {
             throw NativeRPCError(code: "access-denied", message: "Credential-shaped files are not returned through tools")
         }
         let result = try await detached { try Self.read(target, relative: relative) }
@@ -119,7 +120,7 @@ public actor BackendFilesystemService {
         }
     }
 
-    private func detached<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    func detached<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         let task = Task.detached(priority: .utility, operation: work)
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
@@ -232,7 +233,7 @@ public actor BackendFilesystemService {
         return .object(fields)
     }
 
-    private static func read(_ target: BackendFilesystemAuthority.Target, relative: String) throws -> NativeRPCValue {
+    static func read(_ target: BackendFilesystemAuthority.Target, relative: String) throws -> NativeRPCValue {
         let fd = try BackendFilesystemAuthority.openStable(target)
         defer { Darwin.close(fd) }
         var info = stat()

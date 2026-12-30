@@ -42,6 +42,23 @@ final class SessionHandoverReadTests: XCTestCase {
         BackendSessionAIHandover.enough(BackendSessionAIHandover.turns(pieces, ai: "", account: ""))
     }
 
+    /// A set-up screen answered after more than 120 tries (it was ten minutes) still gets the conversation; a session
+    /// that ended is left alone.
+    func testTheConversationIsOfferedForAsLongAsTheSessionLives() async {
+        let tries = BackendF4Box(0)
+        await BackendSessionAIHandover.untilTaken(alive: { true }, pause: .milliseconds(1)) {
+            tries.update { $0 += 1 }
+            if tries.value < 200 { throw NativeRPCError(code: "setup-needed", message: "A trust screen is showing.") }
+        }
+        XCTAssertEqual(tries.value, 200)
+        tries.value = 0
+        await BackendSessionAIHandover.untilTaken(alive: { tries.value < 3 }, pause: .milliseconds(1)) {
+            tries.update { $0 += 1 }
+            throw NativeRPCError(code: "brief-not-delivered", message: "The session ended.")
+        }
+        XCTAssertEqual(tries.value, 3)
+    }
+
     func testMalformedInBudgetGeminiRecordRefusesHandover() throws {
         let malformed = try record("session.json", [], half: "{" + String(repeating: " ", count: 1_048_575), provider: "gemini")
         let read = try DeckMemoryFlowTranscripts.readNew(malformed.target, record: nil)

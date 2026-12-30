@@ -13,6 +13,7 @@ public actor BackendCloudProviderLogins: CloudSecretsLogicalStore {
     let profile: BackendAccountProfile
     let slots: [String: String]
     let needsSignIn: Bool
+    var routing: BackendCloudAccountRouting? = nil
   }
   private let profiles: BackendAccountProfileStore?
   private let vault: BackendAccountVault?
@@ -59,7 +60,23 @@ public actor BackendCloudProviderLogins: CloudSecretsLogicalStore {
   private func encoded(_ record: CloudSecretRecord) throws -> NativeRPCValue {
     try NativeRPCValue.parseJSON(JSONEncoder().encode(record))
   }
+  /// 22 Dec (Stage A): 0.23.7 decodes these records strictly (re-encodes and requires the same bytes), so a record
+  /// carrying "routing" is refused there and that profile's sign-ins stop. While this gate is closed the field is left
+  /// out, and a record that existed only for its routing is not sent; nil (tests, the host side) sends it as is.
+  private var routingGate: (@Sendable () async -> Bool)?
+  public func setRoutingGate(_ gate: (@Sendable () async -> Bool)?) { routingGate = gate }
   public func capture() async throws -> [CloudSecretRecord] {
+    let records = try await captureAll()
+    guard let routingGate, !(await routingGate()) else { return records }
+    return try records.compactMap { record in
+      var value = try BackendCloudSecretsRecords.decode(Value.self, record, source: sourceId, domain: domain)
+      guard value.routing != nil else { return record }
+      value.routing = nil
+      if value.slots.isEmpty && !value.needsSignIn { return nil }
+      return try BackendCloudSecretsRecords.record(sourceId, record.recordId, domain, value)
+    }
+  }
+  private func captureAll() async throws -> [CloudSecretRecord] {
     if let forward {
       let value = try await forward("capture", [])
       return try CloudWire.decode([CloudSecretRecord].self, from: value.encodedJSON(), maximumBytes: 2 * 1024 * 1024)
@@ -69,13 +86,15 @@ public actor BackendCloudProviderLogins: CloudSecretsLogicalStore {
     var result: [CloudSecretRecord] = []
     for profile in try await profiles.list() where ["claude", "codex", "gemini"].contains(profile.provider) {
       // API account identities and their files already have the released API owner.
-      if BackendAPIAccountRecord.isOwnedAPIProfile(profile, configuration: profiles.configuration) { continue }
-      let kind = try await evidence(profile)
+      let ownedAPI = BackendAPIAccountRecord.isOwnedAPIProfile(profile, configuration: profiles.configuration)
+      // A local model without a key never travels, so its "who uses what" would wait for it on every other Mac for ever.
+      if ownedAPI, let local = try? BackendAPIAccountRecord.read(profile), !local.requiresKey { continue }
+      let kind = ownedAPI ? nil : try await evidence(profile)
       if kind == .unavailable { throw CloudFailure.unavailable }
       var needsSignIn = kind == .machineBoundRotating
       let provider: BackendAccountBroker.CloudCredentialSnapshot?
       let names: [String]
-      if needsSignIn { provider = nil; names = [] }
+      if needsSignIn || ownedAPI { provider = nil; names = [] }
       else { provider = try await broker?.cloudCredentialSnapshot(profile); names = await vault.summary(profile.id)?.slots ?? [] }
       var slots: [String: String] = provider?.slots ?? [:]
       for slot in names {
@@ -98,9 +117,11 @@ public actor BackendCloudProviderLogins: CloudSecretsLogicalStore {
       var portable = profile
       portable.configDir = ""
       // This is a provider's own file store when no live broker is holding its login.
-      if !slots.isEmpty || needsSignIn {
+      let routing = try await profiles.cloudRouting(profile)
+      // fix9 join C23: a choice cleared or moved to another account still travels (its edit time), so the record stays.
+      if !slots.isEmpty || needsSignIn || !routing.carriesNothing {
         result.append(try BackendCloudSecretsRecords.record(sourceId, profile.id, domain,
-          Value(profile: portable, slots: slots, needsSignIn: needsSignIn)))
+          Value(profile: portable, slots: slots, needsSignIn: needsSignIn, routing: routing.carriesNothing ? nil : routing)))
       }
     }
     return result
@@ -108,6 +129,7 @@ public actor BackendCloudProviderLogins: CloudSecretsLogicalStore {
   private func decode(_ record: CloudSecretRecord) throws -> Value {
     let value = try BackendCloudSecretsRecords.decode(Value.self, record, source: sourceId, domain: domain)
     let p = value.profile
+    try value.routing?.validate()
     guard p.id == record.recordId, !p.id.isEmpty, !p.id.contains("/"), !p.id.contains(".."),
       p.configDir.isEmpty, ["claude", "codex", "gemini"].contains(p.provider),
       p.system ? p.id == BackendAccountProfile.systemID(p.provider) : p.id != "system",
@@ -139,6 +161,11 @@ public actor BackendCloudProviderLogins: CloudSecretsLogicalStore {
     let target = try await profiles.cloudImportLoginProfile(value.profile)
     if !value.slots.isEmpty, try await evidence(target) == .machineBoundRotating { throw CloudFailure.invalidRequest }
     var changed = false, conflict = false
+    if let routing = value.routing {
+      let status = try await profiles.cloudImportRouting(routing, profile: target)
+      changed = status == .applied
+      conflict = status == .keptBoth
+    }
     for (slot, credential) in value.slots {
       if slot.hasPrefix("keychain:"), let broker,
         let result = try await broker.cloudMergeKeychain(target, slot: slot, value: credential, requireWriter: requireWriter) {
@@ -232,6 +259,8 @@ public actor BackendCloudProviderLogins: CloudSecretsLogicalStore {
     guard let profiles, let vault else { throw CloudFailure.unavailable }
     guard let target = try await profiles.list().first(where: { $0.id == value.profile.id && $0.provider == value.profile.provider }) else { return false }
     if outcome == .keptBoth { return true }
+    // fix9 join C23: a level where a newer choice made here won is settled too.
+    if let required = value.routing, !(try await profiles.cloudRoutingSettled(required, profile: target)) { return false }
     for (slot, credential) in value.slots {
       if slot.hasPrefix("file:") {
         let file = directory(target, owner: profiles).appendingPathComponent(String(slot.dropFirst(5)))

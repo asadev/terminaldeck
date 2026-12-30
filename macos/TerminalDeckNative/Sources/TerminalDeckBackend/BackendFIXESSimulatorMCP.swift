@@ -109,6 +109,9 @@ public struct BackendFIXESSimulatorMCP: Sendable {
                             if let ticket, let attachments, ["start", "restart"].contains(verb), let nextID = value["id"].string, nextID != ticket.deviceID {
                                 _ = try await attachments.booted(ticket, as: nextID)
                             }
+                            if let words = ["start": "started it", "restart": "restarted it", "open": "opened it"][verb] {
+                                await devices.used(value["id"].string ?? id, by: .of(context), .init(words))
+                            }
                         }
                         return .init(value, .object([.init("deviceId", .string(id)), .init("action", .string(verb)), .init("ok", .bool(true))]))
                     }

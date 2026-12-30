@@ -36,17 +36,20 @@ struct SidebarView: View {
             pagePins.initialize(existingUser: Sidebar21Store.isUpgrade(defaults: .standard,
                 dataRoot: model.engine.configuration.engineDataDirectory, state: state), pages: Sidebar21Pages.catalogue(state, cloud: NativeCloudDisplayGate.shared.shows))
             if NativeCloudDisplayGate.shared.shows { pagePins.addCloudOnce() }
+            if NativeScreensModel.shared.macHasDevices { pagePins.addScreensOnce() }
         }
         .navigationSplitViewColumnWidth(min: 240, ideal: 264, max: 340)
         // Cloud joins the side panel once, the first time this copy can use Cloud (a sign-in later counts too).
-        .onChange(of: NativeCloudAccount.shared.snapshot.phase) { _, _ in
+        .onChange(of: NativeCloudAccount.shared.phase) { _, _ in
             if NativeCloudDisplayGate.shared.shows { pagePins.addCloudOnce() }
         }
+        // Screens too, once this Mac has a simulator or an emulator.
+        .onChange(of: NativeScreensModel.shared.macHasDevices) { _, has in if has { pagePins.addScreensOnce() } }
         .onChange(of: model.visibleSidebar?.projects.map(\.id)) { _, _ in if model.canRun { store.refresh() } }
         .task(id: model.canRun) {
             names.start()
             if model.canRun {
-                store.start(); AGTAgentsStore.shared.start(); TasksStore.shared.start()
+                store.start(); NativeScreensModel.shared.start(); AGTAgentsStore.shared.start(); TasksStore.shared.start()
                 await AGTTeamChatHistory.shared.start()
             }
         }
@@ -97,10 +100,10 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
     @State private var moreOpen = false
     @State private var hootLineVisible = true
     /// A waiting page no session row and no group header shows (Hoot's, a Hoot task's, a background agent's).
-    private var hootLinePage: String? {
-        NativeWaitingPages.pageForHootLine(sessionRows: Set(running.map(\.id)).union(NativeChatArchives.shared.ids))
+    private func hootLinePage(_ running: Set<String>) -> String? {
+        NativeWaitingPages.pageForHootLine(sessionRows: running.union(NativeChatArchives.shared.ids))
     }
-    private var pages: [Sidebar21Page] { Sidebar21Pages.catalogue(state, cloud: NativeCloudDisplayGate.shared.shows) }
+    private var pages: [Sidebar21Page] { Sidebar21Pages.catalogue(state, cloud: NativeCloudAccount.shared.cloudPageShows, screens: NativeScreensModel.shared.macHasDevices) }
     private var pinnedPages: [Sidebar21Page] { pagePins.ids.compactMap { id in pages.first { $0.id == id } } }
 
     private var folderProjects: [SidebarProject] { state.projects.filter { $0.id.hasPrefix("/") } }
@@ -123,19 +126,23 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
     /// The registered projects: this store's copy once read, else the list the app published at start.
     private var registry: [PROJProject] { store.projects.isEmpty ? PROJProjects.defaults : store.projects }
     private var running: [SidebarItem] {
-        let cloud = NativeCloudChats.shared
+        // Read once here (`all` joins and sorts every Cloud row), and once per redraw: the body hands the list on.
+        let cloud = NativeCloudChats.shared, cloudRows = cloud.all, links = NativeMachineLinks.shared.snapshot
         return NativeSessionRailContinuity.shared.project(NativeRemoteSessionRows.running(state, localIDs: store.liveIDs ?? [],
-            links: NativeMachineLinks.shared.snapshot, liveRefs: cloud.liveRefs, cloudRows: cloud.all, moves: cloud.moves,
+            links: links, liveRefs: cloud.liveRefs, cloudRows: cloudRows, moves: cloud.moves,
             started: NativeSessionRailContinuity.shared.started(store.started))).filter {
                 !NativeChatArchives.shared.contains($0.id) && NativeRemoteSessionRows.listed($0,
-                    links: NativeMachineLinks.shared.snapshot, liveRefs: cloud.liveRefs, cloudRows: cloud.all, moves: cloud.moves)
+                    links: links, liveRefs: cloud.liveRefs, cloudRows: cloudRows, moves: cloud.moves)
             }
     }
     /// These exact rows are drawn below Running; their Retry uses the same key-only action as the renderer.
     var heldRows: [SIDEBARHeldSessionRow] {
-        SIDEBARLayout.held(state).filter {
+        let held = SIDEBARLayout.held(state)
+        guard !held.isEmpty else { return [] }
+        let cloudRows = NativeCloudChats.shared.all
+        return held.filter {
             NativeRemoteSessionRows.listed($0, links: NativeMachineLinks.shared.snapshot,
-                liveRefs: NativeCloudChats.shared.liveRefs, cloudRows: NativeCloudChats.shared.all)
+                liveRefs: NativeCloudChats.shared.liveRefs, cloudRows: cloudRows)
         }.map { item in
             let project = SIDEBARLayout.project(for: item.id, in: state)
             let folder = project.map { URL(fileURLWithPath: $0.id).lastPathComponent }
@@ -152,13 +159,14 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                      status: existing?.status, subtitle: nil, help: existing?.help)
     }
     var body: some View {
-        let sessionAgents = SIDEBARSessionAgents.all()
-        let sessions = visibleRunning
+        let own = running, runningIDs = Set(own.map(\.id))
+        let sessions = pinnedFirst(own), held = heldRows
+        let waitingPage = hootLinePage(runningIDs)
         return VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     newSessionRow
-                    row(item("hoot"))
+                    row(item("hoot"), waiting: waitingPage)
                         // B1: Hoot's line out of sight moves its raised hand to the line below the list.
                         .onScrollVisibilityChange(threshold: 0.5) { hootLineVisible = $0 }
                     ForEach(pinnedPages.filter { $0.id != Sidebar21Pages.projectsID }) { page in
@@ -177,7 +185,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                             Sidebar21More(pages: pages, pins: pagePins, choose: { choose($0) }, dismiss: { moreOpen = false })
                                 .padding(4)
                         }
-                    if pinnedPages.contains(where: { $0.id == Sidebar21Pages.projectsID }) { projectsSection }
+                    if pinnedPages.contains(where: { $0.id == Sidebar21Pages.projectsID }) { projectsSection(projectCounts(own)) }
                     // Sessions in the Cloud (15 Nov): his other machines' sessions sit with this Mac's own, each beside
                     // the same project's. 18 Nov (Asad: "we don't need this earlier chats here"): no "Earlier chats" lines in
                     // this list; their page is opened from a session's or a project's menu.
@@ -187,7 +195,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                         ForEach(lines, id: \.id) { line in
                             switch line.entry {
                             case .own:
-                                if let item = line.item { sessionRow(item, agents: sessionAgents, press: livePress(line)) }
+                                if let item = line.item { sessionRow(item, running: runningIDs, press: livePress(line)) }
                             case .other(let row):
                                 SIDEBARCloudSessionRow(row: row, project: registry.first { $0.id == row.project?.cloudRef },
                                                        highlighted: Sidebar21Pages.selection(selected) == line.entry.id,
@@ -198,9 +206,9 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                             }
                         }
                     }
-                    if !heldRows.isEmpty {
+                    if !held.isEmpty {
                         header("Not reopened")
-                        ForEach(heldRows) { row in row }
+                        ForEach(held) { row in row }
                     }
                 NativeChatArchivedRows(state: state, open: choose,
                                        waiting: NativeWaitingPages.page(forSessions: Set(NativeChatArchives.shared.ids)))
@@ -209,7 +217,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                 .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 8)
             }
             .frame(minHeight: 0)
-            if !hootLineVisible, let page = hootLinePage { SIDEBARWaitingLine(page: page) }
+            if !hootLineVisible, let page = waitingPage { SIDEBARWaitingLine(page: page) }
             DeploySidebarPill()   // DEPLOY-PIPELINE: only while something deploys
             NativeUpdateCard()    // release 27: a newer GitHub release, just above Settings; only while there is one
             // The bottom bar: his profile and the gear, unchanged. Owner, 15 Nov: "I don't want to have this big sentence
@@ -249,7 +257,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                 .contentShape(.rect)
         }.buttonStyle(DeckSidebarRowStyle()).help("New session (⌘T)")
     }
-    @ViewBuilder private var projectsSection: some View {
+    @ViewBuilder private func projectsSection(_ counts: [String: Int]) -> some View {
         header("Projects", add: newProject)
             .draggable("sidebar-page:" + Sidebar21Pages.projectsID)
             .dropDestination(for: String.self) { values, _ in reorder(values, to: Sidebar21Pages.projectsID) }
@@ -259,12 +267,12 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                     .frame(maxWidth: .infinity, minHeight: DeckSidebar.rowHeight, alignment: .leading).contentShape(.rect)
             }.buttonStyle(DeckSidebarRowStyle())
         }
-        ForEach(projectFolders) { project in projectRow(project) }
+        ForEach(projectFolders) { project in projectRow(project, counts: counts) }
     }
     private func pageItem(_ page: Sidebar21Page) -> SidebarItem {
         let existing = state.item(id: page.id)
         // The Cloud item's small mark is all the side panel says about Cloud: only when something really needs him.
-        let cloudMark = cloudLine && page.id == Sidebar21Pages.cloudID ? NativeCloudStatusWatch.mark(NativeCloudStatusLineModel.shared.current()) : nil
+        let cloudMark = cloudLine && page.id == Sidebar21Pages.cloudID ? NativeCloudStatusLineModel.shared.frame().marked.flatMap(NativeCloudStatusWatch.mark) : nil
         return .init(id: page.id, title: page.title, symbol: page.symbol, kind: .panel,
                      unread: existing?.unread ?? false, status: cloudMark?.status ?? existing?.status, help: cloudMark?.help ?? existing?.help)
     }
@@ -275,9 +283,9 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
     /// Every row in drawn order, for keyboard stepping.
     private var pins: SIDEBARPins { sessionPins }
     /// The Running section and keyboard navigation share this exact order.
-    private var visibleRunning: [SidebarItem] {
-        let sessions = running
-        return sessions.filter { pins.isPinned($0.id) } + sessions.filter { !pins.isPinned($0.id) }
+    private var visibleRunning: [SidebarItem] { pinnedFirst(running) }
+    private func pinnedFirst(_ sessions: [SidebarItem]) -> [SidebarItem] {
+        sessions.filter { pins.isPinned($0.id) } + sessions.filter { !pins.isPinned($0.id) }
     }
     /// One line of the Running list: this Mac's own session (keeping its continuity identity, so a rename or a restart
     /// never redraws it as a new row), another machine's, or a project's "Earlier chats".
@@ -288,7 +296,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
         let cloud = NativeCloudChats.shared
         // One row per session (15 Nov): a Cloud row whose live twin is open here already is not listed again.
         // 19 Nov free plan: a free account's other computers' sessions come live from its computers (below), never Cloud rows.
-        let free = NativeCloudAccount.shared.snapshot.subscription.limitsRemoteToSessions
+        let free = NativeCloudAccount.shared.subscription.limitsRemoteToSessions
         let others = NativeCloudLiveChoice.shownOthers(NativeCloudOffers.shows(.otherComputerSessions) && !free ? cloud.others : [], ownIDs: Set(sessions.map(\.id)), links: NativeMachineLinks.shared.snapshot, liveRefs: cloud.liveRefs)
         let entries = SIDEBARCloudRows.merge(own: sessions.map { (id: $0.id, project: sessionProject($0.id)?.id) }, others: others,
                                               earlier: [])
@@ -305,12 +313,18 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
         guard line.live, let item = line.item else { return nil }
         return { NativeMachineSessionRoute.open(tabId: item.id) }
     }
-    /// Running sessions that are not pinned (a pinned session shows only under Pinned).
-    private var unpinnedRunning: [SidebarItem] { running.filter { !pins.isPinned($0.id) } }
+    /// The number on each project's row: its running sessions that are not pinned (a pinned session shows only under
+    /// Pinned). Counted once for all the rows.
+    private func projectCounts(_ running: [SidebarItem]) -> [String: Int] {
+        running.reduce(into: [:]) { counts, session in
+            guard !pins.isPinned(session.id), let project = sessionProject(session.id)?.id else { return }
+            counts[project, default: 0] += 1
+        }
+    }
 
     /// A session: its type icon and its own name (Asad, 15 Nov); the orange dot only while it needs him, ⋯ (and
     /// right-click) for the same menu.
-    private func sessionRow(_ session: SidebarItem, agents: [String: AGTAgent], press: (() -> Void)? = nil) -> some View {
+    private func sessionRow(_ session: SidebarItem, running: Set<String>, press: (() -> Void)? = nil) -> some View {
         let title = SIDEBARSessionLine.title(session, store: store)
         return SIDEBARSessionRow(session: session, title: title,
                           chat: store.sessionChats.contains(session.id) || NativeRemoteSessionRows.chat(session.id, links: NativeMachineLinks.shared.snapshot)
@@ -326,11 +340,11 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                               if renamingID == session.id { renamingID = nil }
                               if let typed { renameInPlace?(session, typed) }
                           }) {
-            sessionMenu(session)
+            sessionMenu(session, running: running)
         }
         .driveAnchor(DriveAnchor.sessionRow(sessionId: session.id).id)
         .nativePaneDrag(.tab(tabId: session.id), title: title)
-        .contextMenu { sessionMenu(session) }
+        .contextMenu { sessionMenu(session, running: running) }
     }
 
     /// Sessions on this Mac or a paired one; not a shell on a server (it shows the server's name), not a held row.
@@ -341,7 +355,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
     }
 
     /// The one session menu, for right-click and ⋯ alike.
-    @ViewBuilder private func sessionMenu(_ session: SidebarItem) -> some View {
+    @ViewBuilder private func sessionMenu(_ session: SidebarItem, running: Set<String>) -> some View {
         Button(pins.isPinned(session.id) ? "Unpin" : "Pin") { pins.toggle(session.id) }
         Divider()
         Button("Open in new window") { openWindow(session) }
@@ -356,7 +370,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
             NativeWhatsAppSubmenu(here: .session(id: id, name: SIDEBARSessionLine.title(session, store: store)))
         }
         Divider()
-        if running.contains(where: { $0.id == session.id }) { Button("Stop") { stop(session.id) } }
+        if running.contains(session.id) { Button("Stop") { stop(session.id) } }
         Button("Delete", role: .destructive) { close(session.id) } // the app's own close, with its confirmation
     }
 
@@ -399,11 +413,10 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
             }
         }.frame(height: 28).padding(.top, 12).padding(.horizontal, 8)
     }
-    private func row(_ item: SidebarItem) -> some View {
+    private func row(_ item: SidebarItem, waiting: String? = nil) -> some View {
         let on = isSelected(item.id)
         // A page waiting for him that no session row shows (Hoot's, a Hoot task's, a background agent's): Hoot's line
         // carries the raised hand, and his click on it opens exactly that page (NativeWaitingPages).
-        let waiting = item.isHoot ? hootLinePage : nil
         return Button { choose(item.id) } label: {
             HStack(spacing: 8) {
                 Group {
@@ -414,8 +427,10 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                 Spacer(minLength: 0)
                 if let waiting {
                     SIDEBARWaitingHand(page: waiting)
-                } else if item.id == "agents-all", AGTAgentsStore.shared.counts.working > 0 {
-                    Text("\(AGTAgentsStore.shared.counts.working) working").font(.system(size: 11)).foregroundStyle(on ? Color.white.opacity(0.85) : Color.secondary)
+                } else if item.id == "agents-all", AGTAgentsStore.shared.workingCount > 0 {
+                    Text("\(AGTAgentsStore.shared.workingCount) working").font(.system(size: 11)).foregroundStyle(on ? Color.white.opacity(0.85) : Color.secondary)
+                } else if item.id == Sidebar21Pages.screensID, NativeScreensModel.shared.uses.aiInUse {
+                    NativeScreensDot(onAccent: on)
                 } else if item.id == "tasks", let tasks = TasksStore.shared.state?.tasks {
                     // 15 Nov: the same rule the Tasks page lists by in its widest view, never a second copy.
                     let count = TaskList.openInWidestView(tasks).count
@@ -434,12 +449,10 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
         }
         .accessibilityAddTraits(Sidebar21Pages.selection(selected) == item.id ? .isSelected : [])
     }
-    private func projectRow(_ project: SidebarProject) -> some View {
+    private func projectRow(_ project: SidebarProject, counts: [String: Int]) -> some View {
         let id = "project:" + project.id
         let projectID = PROJProjects.resolve(projectID: nil, folder: project.id, projects: registry)
-        let count = unpinnedRunning.filter {
-            sessionProject($0.id)?.id == projectID
-        }.count
+        let count = counts[projectID] ?? 0
         let on = isSelected(id)
         let listed = folderProjects.contains { $0.id == project.id }
         return Button {

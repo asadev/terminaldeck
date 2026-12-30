@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import TerminalDeckNativeCore
+import TerminalDeckBackend
 
 /// DEPLOY-PIPELINE: the one deployment record in the app, for the tools and every view that shows it (the project's
 /// Deployments card, the side-panel pill, the live strip beside where the person asked). Kept in
@@ -51,7 +52,7 @@ final class DeployBoard {
                 let snapshot = ledger, previous = writing
                 let write = Task.detached(priority: .utility) {
                     await previous?.value
-                    do { try DeployLedgerFile.save(snapshot, to: file) }
+                    do { try DeployLedgerFile.save(snapshot, to: file); BackendCloudPortableChanges.changed("deployment-history") }
                     catch { NSLog("[deploy] the record was not saved: %@", error.localizedDescription) }
                 }
                 writing = write; saveCount += 1
@@ -62,6 +63,33 @@ final class DeployBoard {
     }
 
     func waitForSave() async { await pendingSave?.value }
+
+    /// The sealed Cloud owner reads and applies through the live board, so a
+    /// background save cannot overwrite newly arrived history.
+    func cloudHistoryBytes() async throws -> Data {
+        await waitForSave()
+        guard file != nil, writable else { throw CloudFailure.unavailable }
+        return try DeployCloudHistory.encode(ledger)
+    }
+
+    func cloudHistoryApply(_ bytes: Data, requiringWriter: @Sendable () throws -> Void = {}) async throws -> CloudApplyStatus {
+        let incoming = try DeployCloudHistory.decode(bytes)
+        await waitForSave()
+        guard let file, writable else { throw CloudFailure.unavailable }
+        try requiringWriter()
+        let next = DeployCloudHistory.merging(incoming, into: ledger)
+        if next == ledger {
+            // Everything that arrived is here already or newer here: not a conflict. Only the same
+            // run with the same time but different content is a real concurrent change.
+            let mine = DeployCloudHistory.portable(ledger)
+            let concurrent = incoming.runs.contains { run in mine.runs.contains { $0.id == run.id && $0.updatedAt == run.updatedAt && $0 != run } }
+            return concurrent ? .keptBoth : .alreadyPresent
+        }
+        // Persist before publishing; failures leave the visible owner unchanged.
+        try DeployLedgerFile.save(next, to: file)
+        ledger = next
+        return .applied
+    }
 
     static var now: Double { Date().timeIntervalSince1970 }
 

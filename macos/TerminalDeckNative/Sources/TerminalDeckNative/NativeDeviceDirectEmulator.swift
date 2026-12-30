@@ -3,6 +3,7 @@ import CoreVideo
 import ImageIO
 import IOSurface
 import Metal
+import TerminalDeckBackend
 import TerminalDeckNativeCore
 
 // Finding 3, part B: the Android emulator's direct path (`EmulatorDirect.swift` has the wire rules).
@@ -323,6 +324,20 @@ final class EmulatorFrames: @unchecked Sendable {
         let b = EmulatorWire.pixel(x: second.x, y: second.y, width: size.width, height: size.height)
         let down = phase != "up"
         return post(EmulatorWire.touchEvent([.init(x: a.x, y: a.y, id: 0, down: down), .init(x: b.x, y: b.y, id: 1, down: down)]))
+    }
+
+    /// A device tool's gesture, one or two fingers; false when this path cannot take it now (a turned screen).
+    func playFromTool(_ steps: [BackendAppDeviceTouchStep]) -> Bool {
+        guard canTouch else { return false }
+        for step in steps {
+            let event = EmulatorWire.touchEvent(step.fingers.enumerated().map { index, finger in
+                let at = EmulatorWire.pixel(x: finger.x, y: finger.y, width: size.width, height: size.height)
+                return .init(x: at.x, y: at.y, id: index, down: !step.up)
+            })
+            if step.atMs <= 0 { guard post(event) else { return false }; continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + step.atMs / 1000) { MainActor.assumeIsolated { _ = self.post(event) } }
+        }
+        return true
     }
 
     // MARK: Inside

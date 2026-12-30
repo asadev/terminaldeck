@@ -33,7 +33,9 @@ public actor BackendNativeLedger: BackendSessionLedger {
 
     public func started(_ session: BackendSessionMeta, input: BackendCreateSessionInput, context: BackendLaunchContext) async throws {
         guard context.rememberTab, Self.hasUsableBoundary(context) else { return }
-        try await store.ledgerNote(session.id, saved: Self.savedLaunch(session, input: input, deviceKey: context.deviceBoundary?.deviceKey))
+        // At an app start this also hears of sessions the helper still lists although their program has ended.
+        try await store.ledgerNote(session.id, saved: Self.savedLaunch(session, input: input, deviceKey: context.deviceBoundary?.deviceKey),
+                                   endedWith: session.exitCode)
     }
 
     /// The saved launch (folder, AI, conversation, agent) a restore starts the session again from. The ledger writes

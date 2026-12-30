@@ -20,8 +20,11 @@ struct BackendRemoteLinkFrame: Sendable {
 ///   pictures), in the order it came.
 /// Newest only, among frames still waiting in `stream`: a whole list sent again on change (`sessions`, `folders`), an
 /// unasked `panel.rows` for the same panel, path and view (also dropped when any answer for that list arrives), and a
-/// browser window's picture (`browser.frame`): a newer one replaces the waiting one, at the back.
-/// A session whose live output waits here past `mostSessionBacklogBytes` or `mostSessionBacklogMs` has that output
+/// browser window's picture (`browser.frame`): a newer one replaces the waiting one, at the back. A chat's newest page
+/// (`chats.events` / `hoot.events` with `reset`, the whole page again on every change): in the waiting one's place, so
+/// a page that changes many times a second still gets its turn.
+/// A session whose live output waits here past `mostSessionBacklogBytes` or `mostSessionBacklogMs` (not counting the time
+/// a fresh screen in front of it needs to leave, `behindScreen`) has that output
 /// dropped for this connection only, and the host sends the session afresh (`attached`, its screen, its status: what a
 /// re-open sends), after which its live output goes on. More than `mostWaitingBytes` waiting in all ends the link (the
 /// phone reconnects as after any link failure). No new frame type or field: an older phone sees only frames it knows.
@@ -54,6 +57,8 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
     static let waitLogEveryMs: Double = 10_000
     /// Whole lists sent again on change, unasked: only the newest waiting one goes.
     static let newestOnly: Set<String> = ["sessions", "folders"]
+    /// Chat pages: a waiting newest page is replaced in its place; a page from before (`older`) never is.
+    static let chatPages: Set<String> = ["chats.events", "hoot.events"]
 
     struct Item {
         let frame: BackendRemoteLinkFrame
@@ -86,6 +91,11 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
     private var waitLoggedAt: Double = -.infinity
     /// A session's `attached` that left, waiting for its `status` (the end of the screen): when it was put.
     private var screens: [String: Double] = [:]
+    /// The live output that waited behind a fresh screen, until none of it waits any more: when that screen had left, and
+    /// how long the output may still wait from then. Without this a screen that needed over `mostSessionBacklogMs` to
+    /// travel made what was printed meanwhile too old by itself, so it was dropped and the whole screen sent again, for
+    /// ever. As long as the screen itself took is allowed: sending that screen again would not be quicker.
+    private var behindScreen: (left: Double, most: Double)?
     private let log: @Sendable (String) -> Void
     private let label: @Sendable () -> String
     private let send: @Sendable (Data) -> Bool
@@ -135,6 +145,7 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
             if !answer { replaceKey = listKey.map { "panel.rows\u{0}" + $0 } }
         default:
             if Self.newestOnly.contains(type) { replaceKey = type }
+            if Self.chatPages.contains(type), !answer, value?["reset"].bool == true { replaceKey = type + "\u{0}" + (value?["id"].string ?? "") }
         }
         let live = type == "output" && !text.contains(#""replay":true"#)
         return Item(frame: frame, data: Data(text.utf8), type: type, answer: answer, session: session, live: live,
@@ -167,6 +178,11 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
             if entry.type == "output", let session = entry.session, resyncing.contains(session) { return true }
             // Any answer for a list makes a waiting unasked copy of it stale: it must never land after the answer.
             if let listKey = entry.listKey { remove { $0.type == "panel.rows" && !$0.answer && $0.listKey == listKey } }
+            if let key = entry.replaceKey, Self.chatPages.contains(entry.type), let place = stream.firstIndex(where: { $0.replaceKey == key }) {
+                total += entry.data.count - stream[place].data.count
+                stream[place] = entry
+                return true
+            }
             if let key = entry.replaceKey { remove { $0.replaceKey == key } }
             if entry.answer { answers.append(entry) } else {
                 if stream.isEmpty { streamMovedAt = entry.at }
@@ -205,6 +221,13 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
             }
             return true
         }
+    }
+
+    /// Whether live output waited too long (under the lock): never while a screen in front of it is still leaving, and
+    /// counted from when that screen had left.
+    private func tooOld(_ item: Item, at: Double) -> Bool {
+        guard screens.isEmpty else { return false }
+        return at - max(item.at, behindScreen?.left ?? item.at) > (behindScreen?.most ?? Self.mostSessionBacklogMs)
     }
 
     /// The session's queued output for this connection goes (under the lock); the host sends it afresh.
@@ -254,7 +277,7 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
                 else if let head = stream.first {
                     // Over `starvedMark` while starving: one frame a `starveMs`, whatever the channel reads.
                     if inChannel > Self.starvedMark { forcedAt = at }
-                    if head.live, let session = head.session, now() - head.at > Self.mostSessionBacklogMs {
+                    if head.live, let session = head.session, tooOld(head, at: at) {
                         dropBacklog(session); stale.append(session); continue
                     }
                     next = stream.removeFirst()
@@ -262,6 +285,7 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
                     if next.live, let session = next.session {
                         let left = (backlog[session] ?? 0) - next.data.count
                         backlog[session] = left > 0 ? left : nil
+                        if backlog.isEmpty { behindScreen = nil }
                     }
                     if at - next.at > Self.waitLogMs, at - waitLoggedAt > Self.waitLogEveryMs {
                         waitLoggedAt = at
@@ -270,6 +294,7 @@ final class BackendRemoteLinkOutbox: @unchecked Sendable {
                     if let session = next.session {
                         if next.type == "attached" { screens[session] = next.at }
                         if next.type == "status", let put = screens.removeValue(forKey: session) {
+                            behindScreen = backlog.isEmpty ? nil : (left: at, most: max(Self.mostSessionBacklogMs, at - put))
                             notes.append("open: screen \(session.prefix(8)) left for \(label()) in \(Int(at - put)) ms")
                         }
                     }

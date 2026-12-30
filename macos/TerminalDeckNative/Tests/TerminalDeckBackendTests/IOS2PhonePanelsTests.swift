@@ -425,6 +425,40 @@ struct PhonePanelFaultsTests {
         #expect(guest.value["rows"].elements?.isEmpty == true && Self.carriesNoRefusal(guest.value))
     }
 
+    @Test("the MCP and Store panels are the owner's: a guest at Full reads nothing and changes nothing") func toolServersAreTheOwners() async throws {
+        actor Asked { var names: [String] = []; func add(_ name: String) { names.append(name) } }
+        let asked = Asked(), registry = BackendRemotePanelRegistry()
+        let server = BackendRemotePanelMCPServer(id: "user:mine", name: "mine", scope: "user", transport: "http", url: "https://tools.example/mcp?key=fixture", enabled: true)
+        try await registry.register(.mcp, provider: BackendRemotePanelMCP.provider(.init(list: { _, _ in await asked.add("list"); return [server] },
+            add: { _, _ in await asked.add("add"); return .object([.init("message", .string("Added."))]) },
+            remove: { _, _, _ in await asked.add("remove"); return .object([.init("message", .string("Removed."))]) },
+            connect: { _, _ in await asked.add("connect"); return .object([.init("state", .string("ready"))]) })))
+        try await registry.register(.store, provider: BackendRemotePanelStore.provider(servers: .init(read: { _, _ in
+            await asked.add("store")
+            return .object([.init("writer", .object([.init("found", .bool(true))])), .init("rows", .array([.object([.init("id", .string("files")), .init("name", .string("Files")), .init("state", .string("available"))])]))])
+        }, install: { _, _ in await asked.add("install"); return .object([.init("ok", .bool(true))]) }), categoryNames: [:]))
+        let folder = "/Projects/Shared", guest = Self.context(.guest, [folder]), mine = Self.context(.mine, [folder])
+        func act(_ panel: String, _ action: String, id: String? = nil) throws -> BackendRemoteClientMessage {
+            var fields: [V.Field] = [.init("t", .string("panel.act")), .init("panel", .string(panel)), .init("path", .string(folder)), .init("action", .string(action))]
+            if let id { fields.append(.init("id", .string(id))) }
+            else { fields.append(.init("fields", .object([.init("name", .string("x")), .init("command", .string("/usr/bin/true")), .init("scope", .string("user"))]))) }
+            guard case .message(let message) = BackendRemoteProtocol.parseClientMessage(.object(fields)) else { throw NativeRPCError(code: "fixture", message: "panel.act refused by the parser") }
+            return message
+        }
+        let orders = [try act("mcp", "add"), try act("mcp", "connect", id: "user:mine"), try act("mcp", "remove", id: "user:mine"), try act("store", "install", id: "server:files")]
+        for panel in ["mcp", "store"] {
+            let answer = try await registry.handle(try Self.read(panel, path: folder), context: guest)
+            #expect(answer.value["rows"].elements?.isEmpty == true && answer.value["actions"].elements?.isEmpty == true, "\(panel)")
+        }
+        for order in orders { await #expect(throws: NativeRPCError.self) { _ = try await registry.handle(order, context: guest) } }
+        #expect(await asked.names.isEmpty)
+        // The person's own device keeps all of it.
+        #expect(try await registry.handle(try Self.read("mcp", path: folder), context: mine).value["rows"].elements?.count == 1)
+        for order in orders { _ = try await registry.handle(order, context: mine) }
+        let names = Set(await asked.names)
+        #expect(names.isSuperset(of: ["add", "connect", "remove", "install"]))
+    }
+
     @Test("one refused part of a page is left out; the rest stays") func refusedPartLeftOut() async throws {
         // Connected tasks: two systems, the second refused. Only the first's tasks; no sentence about the second.
         let tasksPort = BackendIOS2PanelPort(call: { tool, args, _, _, _ in

@@ -8,6 +8,8 @@ final class Sidebar21Store {
     static let key = "sidebar.pagePins.v1"
     /// Owner, 14 Nov: Cloud joins the side panel once (after Tasks), only where this copy can use Cloud.
     static let cloudAddedKey = "sidebar.pagePins.cloudAdded.v1"
+    /// 26 Dec: Screens joins the side panel once, the same way, only on a Mac with a simulator or an emulator.
+    static let screensAddedKey = "sidebar.pagePins.screensAdded.v1"
     private(set) var ids: [String]
     private(set) var initialized: Bool
     @ObservationIgnored private let defaults: UserDefaults
@@ -43,6 +45,13 @@ final class Sidebar21Store {
         var next = ids
         next.insert(Sidebar21Pages.cloudID, at: ids.firstIndex(of: "tasks").map { $0 + 1 } ?? ids.count)
         return next
+    }
+    /// Pins Screens once (after Cloud); unpinning it later sticks. Only called on a Mac that has a device to show.
+    func addScreensOnce() {
+        guard initialized, !defaults.bool(forKey: Self.screensAddedKey) else { return }
+        defaults.set(true, forKey: Self.screensAddedKey)
+        guard !ids.contains(Sidebar21Pages.screensID) else { return }
+        ids = Sidebar21Pages.addingScreens(ids); save()
     }
     func initialize(existingUser: Bool, pages: [Sidebar21Page]) {
         guard !initialized else { return }

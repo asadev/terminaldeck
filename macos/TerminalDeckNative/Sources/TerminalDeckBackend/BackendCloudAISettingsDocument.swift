@@ -36,6 +36,13 @@ enum BackendCloudAISettingsDocument {
       CloudBootFilesRules.refusal(kind: kind, relative: relative) == nil else { return nil }
     return relative.lowercased().hasSuffix(".toml") ? .toml : .json
   }
+  /// Older releases sent settings inside provider caches and trash. The current
+  /// inventory still excludes them, but their sealed history must not block arrivals.
+  static func providerOwned(_ kind: CloudBootFilesPlaceKind, relative: String) -> Bool {
+    CloudBootFilesRules.cleanRelative(relative)
+      && CloudBootFilesRules.settingsFile(kind: kind, relative: relative)
+      && CloudBootFilesRules.appsOwn(kind: kind, relative: relative)
+  }
   static func files(_ place: BackendCloudBootFilesPlace) throws -> [String: Fields.Format] {
     var result = names(place.kind)
     let includes = CloudBootFilesRules.patterns(place.kind)
@@ -60,6 +67,11 @@ enum BackendCloudAISettingsDocument {
     remade: Bool = false) throws -> Document {
     guard let format = format(place.kind, relative: relative) else { throw CloudFailure.invalidRequest }
     let provider = try provider(place.kind, relative: relative)
+    // Setting names and values travel without this Mac's home folder. What this Mac held before is read the same way,
+    // so the new spelling is no change of his and keeps its stamp.
+    let homes = context.homes, whole = bytes, held = previous
+    let bytes = try homes.travelling(whole, format: format)
+    let previous = try held.map { try homes.travelling($0, device: device, heldHere: true) }
     let file = try context.paths().export(place.root.appendingPathComponent(relative).path)
     let source = Settings.Source(id: id(place, relative: relative), provider: provider,
       profileId: place.kind == .project ? "project" : place.identity, scope: place.kind == .project ? .project : .profile,
@@ -80,54 +92,66 @@ enum BackendCloudAISettingsDocument {
       let value: CloudValue
       if format == .json {
         value = CloudValue(try normalize(originalValue.raw, local: "", pointer: pointer, key: keys.last ?? "",
-          source: source, paths: paths, appID: context.appID, bindings: &bindings))
+          source: source, paths: paths, appID: context.appID, homes: homes, bindings: &bindings))
       } else {
         var token = try Fields.withoutAuthentication(originalValue).value
         for leaf in try Fields.tokenLeaves(token) {
           guard let text = try Fields.tomlString(leaf.value),
-            let projection = try inferred(text, pointer: pointer + leaf.pointer, key: leaf.keys.last ?? keys.last ?? "", source: source, paths: paths) else { continue }
+            let projection = try inferred(text, pointer: pointer + leaf.pointer, key: leaf.keys.last ?? keys.last ?? "", source: source, paths: paths) else {
+            if let text = try Fields.tomlString(leaf.value), homes.portable(text) != text {
+              token = try Fields.replacingToken(token, pointer: leaf.pointer, with: Fields.stringToken(homes.portable(text)))
+            }
+            continue
+          }
           token = try Fields.replacingToken(token, pointer: leaf.pointer, with: Fields.stringToken(Settings.placeholder(projection)))
           bindings.append(.init(pointer: leaf.pointer, projection: projection))
         }
         value = token
       }
       bindings.sort { $0.pointer < $1.pointer }
-      if let old = previous?.fields[pointer], !old.isRemoved, old.value == value, old.bindings == bindings { fields[pointer] = old }
+      // A name with another Mac's home folder that is his own line is still held under that name.
+      let known = try previous?.fields[pointer] ?? held?.fields[pointer].map { try homes.travelling($0, format: format, pointer: pointer, device: device) }
+      if let old = known, !old.isRemoved, old.value == value, old.bindings == bindings { fields[pointer] = old }
       else {
-        fields[pointer] = .init(value: value, changedAt: max(at, (previous?.fields[pointer]?.changedAt ?? -1) + 1), by: device, bindings: bindings)
+        fields[pointer] = .init(value: value, changedAt: max(at, (known?.changedAt ?? -1) + 1), by: device, bindings: bindings)
       }
     }
+    // A held name that only now lost another Mac's home folder and is not in this file under its new name was never a
+    // setting of this Mac: it is left out, never sent as a removal (the other Mac has it under its own home folder).
+    var before = previous?.fields ?? [:]
+    for pointer in before.keys where held?.fields[pointer] == nil && fields[pointer] == nil && !omitted.contains(pointer)
+      && before[pointer]?.isRemoved == false { before[pointer] = nil }
     // A setting this Mac held that its file no longer has was removed here: the newer change wins on every Mac.
     // A setting this Mac never held is not touched, so a file that has not yet received it removes nothing.
     // A file this Mac recorded missing (deleted by hand, which is this Mac only) and that is now made again
     // removes nothing: its old settings are neither stamped removed nor carried on as this Mac's, so a later
     // look does not remove them either. Only earlier removals are kept.
     if remade {
-      fields = try Fields.merge((previous?.fields ?? [:]).filter { $0.value.isRemoved }, fields)
+      fields = try Fields.merge(before.filter { $0.value.isRemoved }, fields)
     } else {
-      for (pointer, old) in previous?.fields ?? [:] where fields[pointer] == nil && !omitted.contains(pointer) {
+      for (pointer, old) in before where fields[pointer] == nil && !omitted.contains(pointer) {
         fields[pointer] = old.isRemoved ? old : .removal(changedAt: max(at, old.changedAt + 1), by: device)
       }
-      fields = try Fields.merge(previous?.fields ?? [:], fields)
+      fields = try Fields.merge(before, fields)
     }
     let template = try Fields.render(parsed, values: Fields.live(fields), omitted: omitted.union(Fields.removed(fields)))
     let record = try Settings.makeRecord(id: source.id, provider: provider, profileId: source.profileId, scope: source.scope,
       format: format, file: file, fields: fields, document: template, beforeSession: true, executable: false,
-      rawBytes: Int64(bytes.count), rawSha256: CloudSecretsCrypto.hash(bytes), original: nil)
+      rawBytes: Int64(whole.count), rawSha256: CloudSecretsCrypto.hash(whole), original: nil)
     return .init(kind: place.kind, identity: place.identity, relative: relative, record: record)
   }
   private static func normalize(_ value: NativeRPCValue, local: String, pointer: String, key: String,
-    source: Settings.Source, paths: BackendArrivalPaths, appID: String, bindings: inout [Fields.Binding]) throws -> NativeRPCValue {
+    source: Settings.Source, paths: BackendArrivalPaths, appID: String, homes: BackendCloudAISettingsHomes, bindings: inout [Fields.Binding]) throws -> NativeRPCValue {
     if let children = value.fields {
       return .object(try children.map { field in
         .init(field.key, try normalize(field.value, local: local + "/" + Fields.escape(field.key),
-          pointer: pointer + "/" + Fields.escape(field.key), key: field.key, source: source, paths: paths, appID: appID, bindings: &bindings))
+          pointer: pointer + "/" + Fields.escape(field.key), key: field.key, source: source, paths: paths, appID: appID, homes: homes, bindings: &bindings))
       })
     }
     if let children = value.elements {
       return .array(try children.enumerated().map { index, child in
         try normalize(child, local: local + "/" + String(index), pointer: pointer + "/" + String(index),
-          key: key, source: source, paths: paths, appID: appID, bindings: &bindings)
+          key: key, source: source, paths: paths, appID: appID, homes: homes, bindings: &bindings)
       })
     }
     guard let text = value.string else { return value }
@@ -140,9 +164,50 @@ enum BackendCloudAISettingsDocument {
     } else {
       projection = try inferred(text, pointer: pointer, key: key, source: source, paths: paths)
     }
-    guard let projection else { return value }
+    guard let projection else {
+      // C84: a hook command written as a shell line (tests, `;`, pipes) travels as its text. This Mac's home folder in
+      // it becomes ${HOME}, which the shell fills in on every Mac, so another Mac never receives this Mac's /Users/<name>.
+      // Any other text that names it says ${TD_HOME}, and each Mac writes its own home folder there.
+      let shell = key == "command" && (try? Fields.components(pointer).first) == "hooks"
+      let portable = shell ? homeShellPortable(text, home: homes.own) : homes.portable(text)
+      return portable != text ? .string(portable) : value
+    }
     bindings.append(.init(pointer: local, projection: projection))
     return .string(Settings.placeholder(projection))
+  }
+  /// C84: every place a shell line names `home` as a whole folder (`home` alone or `home/...`, starting a word) is
+  /// written `${HOME}` with quoting that keeps its meaning: `"${HOME}"` outside quotes, `${HOME}` inside double quotes,
+  /// `'"${HOME}"'` inside single quotes. Anything else in the line is left exactly as it is.
+  static func homeShellPortable(_ text: String, home: String) -> String {
+    let home = home.hasSuffix("/") ? String(home.dropLast()) : home
+    guard home.hasPrefix("/"), home.count > 1, text.contains(home) else { return text }
+    let characters = Array(text), mark = Array(home)
+    var output = "", index = 0, quote: Character? = nil, escaped = false
+    while index < characters.count {
+      let character = characters[index]
+      if escaped { output.append(character); escaped = false; index += 1; continue }
+      if quote != "'", character == "\\" { output.append(character); escaped = true; index += 1; continue }
+      let before: Character? = index == 0 ? nil : characters[index - 1]
+      let startsWord = before == nil || " \t\n\"'=:;|&(".contains(before!)
+      if startsWord, index + mark.count <= characters.count, Array(characters[index..<(index + mark.count)]) == mark {
+        let after: Character? = index + mark.count < characters.count ? characters[index + mark.count] : nil
+        if after == nil || " \t\n\"'/;|&)".contains(after!) {
+          switch quote {
+          case nil: output += "\"${HOME}\""
+          case "\"": output += "${HOME}"
+          default: output += "'\"${HOME}\"'"
+          }
+          index += mark.count
+          continue
+        }
+      }
+      if character == "'" || character == "\"" {
+        if quote == nil { quote = character } else if quote == character { quote = nil }
+      }
+      output.append(character)
+      index += 1
+    }
+    return output
   }
   private static func inferred(_ text: String, pointer: String, key: String, source: Settings.Source,
     paths: BackendArrivalPaths) throws -> Fields.Projection? {
@@ -158,7 +223,9 @@ enum BackendCloudAISettingsDocument {
     }
   }
   static func validate(_ document: Document) throws {
-    guard let format = format(document.kind, relative: document.relative), format == document.record.format,
+    let historicalFormat: Fields.Format? = providerOwned(document.kind, relative: document.relative)
+      ? (document.relative.lowercased().hasSuffix(".toml") ? .toml : .json) : nil
+    guard let format = format(document.kind, relative: document.relative) ?? historicalFormat, format == document.record.format,
       !document.identity.isEmpty,
       document.id == "file/" + BackendCloudBootFiles.sourceId(kind: document.kind, identity: document.identity) + "/" + document.relative,
       document.record.provider == (try provider(document.kind, relative: document.relative)),

@@ -20,6 +20,9 @@ public actor BackendPCDecisions {
     private let writer: (@Sendable (NativeRPCValue) throws -> Void)?
     private let nudge: @Sendable (String, String) async throws -> Bool
     private var policies = NativeRPCValue.object([]), decisions = NativeRPCValue.object([]), receipts = NativeRPCValue.object([])
+    /// Records this app could not read, kept in the file as they were found. Their tasks are held one by one (a task
+    /// that needs a decision and has no readable record is held); every other decision goes on working.
+    private var setAside = NativeRPCValue.object([])
     private var loaded = false, busy = false, problem: String?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     public init(persistence: BackendTaskPersistence, tasks: BackendTaskStore, local: BackendTaskLocalService, access: BackendPCDecisionAccess,
@@ -34,16 +37,37 @@ public actor BackendPCDecisions {
             if let value = try persistence.read("pc-decisions.json", maximumBytes: 16 * 1024 * 1024) {
                 guard value["v"].number == 1, value["policies"].fields != nil, value["decisions"].fields != nil, value["receipts"].fields != nil,
                       value["policies"].spreadFields.count <= 100, value["decisions"].spreadFields.count <= 2000, value["receipts"].spreadFields.count <= 5000 else { throw NativeRPCError.malformed("Unsupported decision state") }
-                for entry in value["decisions"].spreadFields {
-                    guard entry.value["task"].string == entry.key, entry.value["revision"].number != nil, entry.value["proposalRevision"].number != nil,
-                          ["draft", "submitted", "approved", "rejected", "changes-requested", "off"].contains(entry.value["state"].string ?? ""), entry.value["history"].elements != nil else { throw NativeRPCError.malformed("Damaged decision record") }
-                }
-                policies = value["policies"]; decisions = value["decisions"]; receipts = value["receipts"]
+                let rows = value["decisions"].spreadFields
+                policies = value["policies"]; decisions = .object(rows.filter(Self.readable))
+                receipts = .object(value["receipts"].spreadFields.map { .init($0.key, Self.slim($0.value)) })
+                setAside = value["setAside"].merging(.object(rows.filter { !Self.readable($0) }))
             }
         } catch { problem = "Required decision storage is unreadable. Its files were kept; opted-in work is held." }
     }
+    private static func readable(_ entry: NativeRPCValue.Field) -> Bool {
+        entry.value["task"].string == entry.key && entry.value["revision"].number != nil && entry.value["proposalRevision"].number != nil
+            && ["draft", "submitted", "approved", "rejected", "changes-requested", "off"].contains(entry.value["state"].string ?? "") && entry.value["history"].elements != nil
+    }
+    /// A receipt names the task it was for, never the whole view: a replay reads the task again. Older files hold the
+    /// complete proposal and history in every receipt; they shrink at the next save.
+    private static func slim(_ receipt: NativeRPCValue) -> NativeRPCValue {
+        guard receipt["result"].fields != nil else { return receipt }
+        let task = receipt["result"]["task"].string.map { [NativeRPCValue.Field("task", .string($0))] } ?? []
+        return receipt.setting("result", .object(task))
+    }
+    /// Saves; when the file would pass its size limit, what the count limits already drop goes first (entries of finished
+    /// or missing tasks, then the oldest receipts), and the save is tried once more. `task` is the one being decided.
+    private func save(keeping key: String, task: String?) async throws {
+        do { try flush() }
+        catch let error as NativeRPCError where error.code == "decision-storage-full" {
+            try await pruneFinished(keeping: task, receipt: key)
+            trimReceipts(keeping: key, limit: max(1, receipts.spreadFields.count / 2))
+            try flush()
+        }
+    }
     private func flush() throws {
-        let value = NativeRPCValue.object([.init("v", .number(1)), .init("policies", policies), .init("decisions", decisions), .init("receipts", receipts)])
+        var value = NativeRPCValue.object([.init("v", .number(1)), .init("policies", policies), .init("decisions", decisions), .init("receipts", receipts)])
+        if !setAside.spreadFields.isEmpty { value = value.setting("setAside", setAside) }
         let bytes = try value.encodedJSON()
         guard bytes.count <= 16 * 1024 * 1024 else { throw NativeRPCError(code: "decision-storage-full", message: "Decision history reached its 16 MB limit. Nothing was released.") }
         if let writer { try writer(value) } else { try persistence.writeBytes("pc-decisions.json", data: bytes) }
@@ -138,7 +162,7 @@ public actor BackendPCDecisions {
                 if savedReceipt["status"].string == "creating" { intent = savedReceipt }
                 else {
                     intent = .object([.init("args", args), .init("status", .string("creating")), .init("operation", .string(UUID().uuidString.lowercased())), .init("decision", .string(UUID().uuidString.lowercased()))])
-                    receipts = receipts.setting(receiptKey, intent); try flush(); old = (policies, decisions, receipts)
+                    receipts = receipts.setting(receiptKey, intent); try await save(keeping: receiptKey, task: id); old = (policies, decisions, receipts)
                 }
                 let matches = try await tasks.all(includeTrash: true).filter { $0.value["decisionCreateRequest"] == intent["operation"] }
                 guard matches.count <= 1 else { throw NativeRPCError(code: "decision-create-incomplete", message: "This creation request has conflicting task records. No second task was created.") }
@@ -159,7 +183,8 @@ public actor BackendPCDecisions {
                     target = try await bind(current, policy: policy, author: author)
                 } else {
                     clearMarker = true
-                    decisions = decisions.setting(id, prior.setting("required", .bool(false)).setting("state", .string("off")).setting("revision", .number(Double(expected + 1))))
+                    // A task that never had a workflow has no record to switch off, and none is made up for it.
+                    if prior.fields != nil { decisions = decisions.setting(id, prior.setting("required", .bool(false)).setting("state", .string("off")).setting("revision", .number(Double(expected + 1)))) }
                 }
             } else {
                 guard prior.fields != nil, prior["required"].bool == true, current.value["decisionID"] == prior["id"] else { throw NativeRPCError.invalidArguments("Bind this task to a required workflow first.") }
@@ -199,15 +224,20 @@ public actor BackendPCDecisions {
                         release = true
                     } else { capabilityHeld = true }
                 }
-                let event = NativeRPCValue.object([.init("action", .string(action)), .init("by", .string(ownerAction ? "owner" : author)), .init("at", .number(BackendTaskValues.time())), .init("text", .string(note)), .init("proposalRevision", record["proposalRevision"]), .init("title", record["title"]), .init("body", record["body"]), .init("rationale", record["rationale"])])
                 let history = prior["history"].elements ?? []
+                var event = NativeRPCValue.object([.init("action", .string(action)), .init("by", .string(ownerAction ? "owner" : author)), .init("at", .number(BackendTaskValues.time())), .init("text", .string(note)), .init("proposalRevision", record["proposalRevision"])])
+                // The proposal's words are kept once, at the first step that has them; later steps name its revision.
+                let words = ["title", "body", "rationale"], told = history.last { $0["body"].string != nil }
+                if told == nil || (words + ["proposalRevision"]).contains(where: { told?[$0] != record[$0] }) {
+                    for word in words { event = event.setting(word, record[word]) }
+                }
                 guard history.count < 200 else { throw NativeRPCError.invalidArguments("This decision history is full. Preserve it and create a new workflow task.") }
                 record = record.setting("history", .array(history + [event])); decisions = decisions.setting(id, record)
             }
             result = view(target).setting("started", .bool(false)).setting("task", .string(target.id))
             if receipts.spreadFields.count >= Self.receiptLimit { try await pruneFinished(); trimReceipts(keeping: receiptKey) }
-            receipts = receipts.setting(receiptKey, .object([.init("args", args), .init("result", result), .init("at", .number(BackendTaskValues.time()))])); guard receipts.spreadFields.count <= Self.receiptLimit else { throw NativeRPCError.invalidArguments("Decision request history is full.") }
-            try flush()
+            receipts = receipts.setting(receiptKey, .object([.init("args", args), .init("result", .object([.init("task", .string(target.id))])), .init("at", .number(BackendTaskValues.time()))])); guard receipts.spreadFields.count <= Self.receiptLimit else { throw NativeRPCError.invalidArguments("Decision request history is full.") }
+            try await save(keeping: receiptKey, task: id)
         } catch {
             (policies, decisions, receipts) = old
             if action == "create", target.id != current.id {
@@ -274,33 +304,33 @@ public actor BackendPCDecisions {
         }
         guard policies.spreadFields.count < 100 || prior.fields != nil, prior.isNullish || prior["project"].string == project else { throw NativeRPCError.invalidArguments("That workflow is outside this project or its limit.") }
         guard !decisions.spreadFields.contains(where: { $0.value["policy"].string == id && $0.value["required"].bool == true }) else { throw NativeRPCError(code: "decision-policy-bound", message: "This workflow is bound to tasks. Create a new named workflow, then deliberately bind unassigned tasks to it.") }
-        let old = (policies, receipts)
+        let old = (policies, decisions, receipts)
         do {
             policies = policies.setting(id, .object([.init("id", .string(id)), .init("project", .string(project)), .init("name", .string(name)), .init("mode", .string(mode)), .init("revision", .number(Double(revision + 1)))]))
             trimReceipts(keeping: key)
             receipts = receipts.setting(key, .object([.init("args", args), .init("at", .number(BackendTaskValues.time()))]))
-            try flush()
-        } catch { (policies, receipts) = old; throw error }
+            try await save(keeping: key, task: nil)
+        } catch { (policies, decisions, receipts) = old; throw error }
         return result()
     }
     static let receiptLimit = 5000, decisionLimit = 2000
     /// Review paperclip #7: the lifetime caps no longer wedge the feature. Records and receipts of finished or
     /// missing tasks are dropped (a reopened task keeps its marker and stays held, so nothing runs unreviewed).
-    private func pruneFinished() async throws {
-        var open = Set<String>()
+    private func pruneFinished(keeping current: String? = nil, receipt: String? = nil) async throws {
+        var open = Set([current].compactMap { $0 })
         for task in try await tasks.all(includeTrash: true) where task.value["result"].isNullish && task.value["completedAt"].isNullish { open.insert(task.id) }
         decisions = .object(decisions.spreadFields.filter { open.contains($0.key) })
         receipts = .object(receipts.spreadFields.filter { field in
-            field.value["status"].string == "creating" || open.contains(field.value["args"]["task"].string ?? "") || open.contains(field.value["result"]["task"].string ?? "")
+            field.key == receipt || field.value["status"].string == "creating" || open.contains(field.value["args"]["task"].string ?? "") || open.contains(field.value["result"]["task"].string ?? "")
         })
     }
     /// Then the oldest finished receipts go: a replayed old request id still meets the revision check, so nothing runs twice.
-    private func trimReceipts(keeping key: String) {
+    private func trimReceipts(keeping key: String, limit: Int = BackendPCDecisions.receiptLimit) {
         let rows = receipts.spreadFields
-        guard rows.count >= Self.receiptLimit else { return }
+        guard rows.count >= limit else { return }
         let dropped = Set(rows.filter { $0.value["status"].string != "creating" && $0.key != key }
             .sorted { ($0.value["at"].number ?? 0) < ($1.value["at"].number ?? 0) }
-            .prefix(rows.count - Self.receiptLimit * 4 / 5).map(\.key))
+            .prefix(rows.count - limit * 4 / 5).map(\.key))
         receipts = .object(rows.filter { !dropped.contains($0.key) })
     }
     private func bind(_ task: BackendTaskRecord, policy: NativeRPCValue, author: String, decisionID: String? = nil) async throws -> BackendTaskRecord {

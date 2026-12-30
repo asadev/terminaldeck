@@ -43,6 +43,19 @@ struct CloudDeviceSignOutTests {
         #expect(shown.contains(Self.mini))
     }
 
+    /// A free account may sign its devices out but is refused the status read: that read is never asked for.
+    @Test func aFreeAccountSignsADeviceOutWithoutTheStatusRead() async throws {
+        let f = try CloudAccountFixture.make()
+        try await f.server.setSubscription(.init(paywall: .on, state: .none, tier: .free, canBuyStorage: false))
+        _ = try await f.signin()
+        await f.server.setOthers([device(Self.phone, "iPhone", .ios), device(Self.mini, "Mac mini", .macos)])
+        #expect(try await f.account.signOutDevice(Self.phone) == .signedOut)
+        #expect(await f.server.signedOut.map(\.id) == [Self.phone])
+        #expect(await f.server.signedOut.first?.version == .zero)
+        #expect(await f.transport.stateCalls == 0)
+        #expect(await f.account.state().devices.first { $0.deviceId == Self.phone }?.status == .revoked)
+    }
+
     @Test func thisMacIsNeverSignedOutHere() async throws {
         let f = try await signedIn()
         let mine = try await f.identity.deviceRegistration().deviceId

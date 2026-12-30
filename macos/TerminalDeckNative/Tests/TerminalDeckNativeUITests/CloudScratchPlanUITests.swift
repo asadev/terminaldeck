@@ -30,7 +30,7 @@ struct CloudScratchPlanUITests {
     }
     #if DEBUG
     private func folder() throws -> URL {
-        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112").resolvingSymlinksInPath()
+        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112").resolvingSymlinksInPath()
         let made = approved.appendingPathComponent("a-scratch-plan-" + UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: made, withIntermediateDirectories: true)
         return made

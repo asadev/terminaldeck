@@ -842,10 +842,24 @@ final class AppModel {
         var state = TabsState(tabs: merged, canNewTerminal: page.canNewTerminal,
                               canNewBrowser: BrowserTabsHook.provider != nil || page.canNewBrowser,
                               layout: page.layout, accountSwitch: page.accountSwitch)
+        // C20 (23 Dec): a session's tab takes the side panel's own name for that session first, whatever the page calls it.
+        var standIns: [String: String] = [:]
+        for tab in state.tabs where tab.kind == "session" {
+            if let name = standInName(tab.id, title: tab.title) { standIns[tab.id] = name }
+        }
+        state = SessionNames.applied(standIns, to: state)
         // A session still named after its project's folder reads as the project (display only, NativeProjectNames).
         state = SessionNames.applied(NativeProjectNames.folderNamed(state.tabs, in: sidebar), to: state)
         guard !state.tabs.isEmpty || state.canNewTerminal || state.canNewBrowser else { return nil }
         return state
+    }
+
+    /// C20: the side panel's name for a session tab (SIDEBARSessionLine.standIn); nil keeps the page's title.
+    private func standInName(_ id: String, title: String) -> String? {
+        let store = SIDEBARProjectStore.shared
+        return SIDEBARSessionLine.standIn(title, given: NativeSessionNames.shared.names[id], own: store.sessionTitles[id],
+                                          folder: store.sessionProjects[id]?.cwd ?? nil,
+                                          retained: NativeSessionRailContinuity.shared.title(id))
     }
 
     /// A tab of the strip is what the window shows (a session, a browser or device tab). False on every page: the strip
@@ -1012,7 +1026,8 @@ final class AppModel {
         if let screen = currentScreen, screen.kind == "session",
            let title = buttonActions.tabs.tabs.first(where: { $0.id == screen.id })?.title ?? sidebar?.item(id: screen.id)?.title,
            !title.isEmpty {
-            return NativeProjectNames.sessionTitle(title, folder: sessionGroup(screen.id)?.id)
+            // C20: the same name as its tab and its side panel row, never the page's stand-in "Session 1".
+            return NativeProjectNames.sessionTitle(standInName(screen.id, title: title) ?? title, folder: sessionGroup(screen.id)?.id)
         }
         if let heading = nativeHeading { return heading.title }
         // Owner, 14 Nov: the title names what the window shows. A page drawn here (Cloud, Projects, a project, Code…)
@@ -1471,6 +1486,10 @@ final class AppModel {
     func prepareShutdown() async -> Bool {
         let trace: @Sendable (String) -> Void = { NativeCompositionRoot.note("quit: " + $0) }
         trace("prepare shutdown")
+        // C88 (23 Dec): a quit in the first seconds after opening (Quit, an update, a script, a restart or log-out) waits
+        // for startup to end, then quits as usual. Only a startup still running after 30 s leaves today's held quit.
+        let startupEnded = await NativeCompositionRoot.shared.startupDrained(within: .seconds(30))
+        if !startupEnded { trace("startup is still running after 30 s; the quit goes on") }
         #if TD_HOST_ACCOUNT_BRIDGE && TD_HOST_INTEGRATED
         // Drain only the app's account sign-in commands, while their original
         // UI authority and helper relay still exist. Kept sessions are untouched.

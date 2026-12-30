@@ -108,6 +108,8 @@ public actor BackendRemoteWorkers {
                 guard !runList.contains(where: { $0.connectionID == id && $0.state.isActive }) else {
                     throw RemoteWorkerFailure("This worker still has runs in progress. Stop or abandon them, or wait until they finish, before changing its address.")
                 }
+                // The token was given for the old address only; it must never travel to the new one.
+                try secrets.remove(id)
                 existing.revision += 1; existing.lastCheck = nil
             }
             existing.label = name; existing.baseURL = url.absoluteString; existing.profile = owner
@@ -343,7 +345,17 @@ public actor BackendRemoteWorkers {
     /// several consecutive not-found answers AND some minutes since the start attempt, so a late start is not run twice.
     static let notFoundAnswers = 3, notFoundGrace: TimeInterval = 300
 
-    /// Returns false when the worker could not be reached. `changed` is false when the answer changed nothing.
+    /// After this many refusals in a row a run is ended here: about half an hour at the backed-off pace, long enough
+    /// to enter a new token or for a restarting worker to come back.
+    static let refusedAnswers = 30
+    private static func countRefusal(_ run: inout RemoteWorkerRun, _ ending: String) {
+        let count = (run.refused ?? 0) + 1
+        guard count >= refusedAnswers else { run.refused = count; return }
+        run.state = .failed; run.refused = nil; run.notFound = nil; run.note = nil
+        run.error = ending + " It is no longer followed here; the worker may still be running it."
+    }
+
+    /// Returns false when the worker could not be reached or refused to answer. `changed` is false when the answer changed nothing.
     private func refreshOne(_ id: String) async throws -> (reachable: Bool, changed: Bool) {
         let run = try self.run(id)
         guard run.state.isActive else { return (true, false) }
@@ -361,6 +373,7 @@ public actor BackendRemoteWorkers {
             reachable = false
         case .answer(let status, let json):
             if status != 404 { current.notFound = nil }
+            if ![401, 403, 404].contains(status) { current.refused = nil }
             if (200..<300).contains(status) {
                 if let problem = acceptAnswer(&current, json, expectRequest: false) { current.note = problem }
                 reachable = true
@@ -374,9 +387,13 @@ public actor BackendRemoteWorkers {
                         current.note = "The worker has no record of this request yet. Checking again before calling it never started."
                     }
                 }
-                else { current.state = current.state.isActive ? .unknown : current.state; current.note = "The worker no longer knows this run." }
-                reachable = true
-            } else { current.note = "Observation interrupted: " + Self.refusal(status); reachable = status < 500 }
+                else { current.state = current.state.isActive ? .unknown : current.state; current.note = "The worker no longer knows this run."; Self.countRefusal(&current, "The worker no longer knows this run.") }
+                reachable = false
+            } else {
+                current.note = "Observation interrupted: " + Self.refusal(status)
+                if status == 401 || status == 403 { Self.countRefusal(&current, Self.refusal(status)); reachable = false }
+                else { reachable = status < 500 }
+            }
         }
         // Review paperclip #5: runs.json is written only when the run really changed.
         var unstamped = current; unstamped.updated = before.updated
@@ -471,12 +488,13 @@ public actor BackendRemoteWorkers {
     /// back at a bounded, backed-off pace and ends itself when nothing is active. No timer per run.
     private func ensureObserver() {
         load()
-        guard observer == nil, runList.contains(where: { $0.state.isActive && !busy.contains($0.id) && !detached($0) }) else { return }
+        // A run that is still busy counts: Start, Stop and Continue call this before they clear their busy mark.
+        guard observer == nil, hasActive() else { return }
         let base = baseDelay, limit = maxDelay
         observer = Task { [weak self] in
             var delay = base
             while !Task.isCancelled {
-                guard let self, await self.hasActive() else { await self?.observerEnded(); return }
+                guard let self, await self.observerGoesOn() else { return }
                 do { try await self.sleepFor(delay) } catch { await self.observerEnded(); return }
                 let reachable = await self.tick()
                 delay = reachable ? base : min(delay * 2, limit)
@@ -486,6 +504,11 @@ public actor BackendRemoteWorkers {
     }
     private func hasActive() -> Bool { runList.contains { $0.state.isActive && !detached($0) } }
     private func observerEnded() { observer = nil }
+    /// In one step, so a run started meanwhile never finds a loop that is just ending.
+    private func observerGoesOn() -> Bool {
+        if hasActive() { return true }
+        observer = nil; return false
+    }
     private func sleepFor(_ nanoseconds: UInt64) async throws { try await sleep(nanoseconds) }
 
     /// Reads back up to 16 active runs once (also used directly by tests and by Refresh all). #506: each read-back starts

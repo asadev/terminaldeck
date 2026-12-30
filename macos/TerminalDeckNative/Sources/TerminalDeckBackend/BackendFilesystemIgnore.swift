@@ -95,6 +95,6 @@ public struct BackendFilesystemIgnore: Sendable {
             #"(secrets?\.(json|ya?ml|toml|env)|[^/]*\.secrets?\.(json|ya?ml|toml))$"#, #"service-account[^/]*\.json$"#]
         let prefix = "(?:^|.*/)"
         if [#"\.env\.(example|sample|template|defaults|dist)$"#, #"\.env\.d\.ts$"#].contains(where: { relative.range(of: prefix + $0, options: .regularExpression) != nil }) { return false }
-        return fragments.contains { relative.range(of: prefix + $0, options: .regularExpression) != nil }
+        return BackendSignInStores.holds(relative) || fragments.contains { relative.range(of: prefix + $0, options: .regularExpression) != nil }
     }
 }

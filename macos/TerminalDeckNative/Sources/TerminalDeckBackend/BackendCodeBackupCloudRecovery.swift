@@ -27,22 +27,24 @@ enum BackendCodeBackupCloudRecovery {
       var info = stat()
       guard lstat(folder.appendingPathComponent(marker).path, &info) != 0, errno == ENOENT else { throw CloudBackupError.destinationChanged }
     }
-    try current()
-    var kept: [String] = []
-    try BackendCodeBackupGetCode.merge(from: work.path, into: folder.path, relative: "", kept: &kept, gitDirectories: Set(markers))
-    for marker in markers.sorted(by: { $0.count > $1.count }) {
+    return try CloudArrivalWriteLifetime.withCurrentMutation {
       try current()
-      let destination = folder.appendingPathComponent(marker)
-      // Prove every parent is a real directory, so a kept local link cannot route
-      // a nested repository outside this registered project.
-      var parent = folder
-      for part in marker.split(separator: "/").dropLast() {
-        parent.appendPathComponent(String(part))
-        var info = stat()
-        guard lstat(parent.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw CloudBackupError.unsafePath }
+      var kept: [String] = []
+      try BackendCodeBackupGetCode.merge(from: work.path, into: folder.path, relative: "", kept: &kept, gitDirectories: Set(markers))
+      for marker in markers.sorted(by: { $0.count > $1.count }) {
+        try current()
+        let destination = folder.appendingPathComponent(marker)
+        // Prove every parent is a real directory, so a kept local link cannot route
+        // a nested repository outside this registered project.
+        var parent = folder
+        for part in marker.split(separator: "/").dropLast() {
+          parent.appendPathComponent(String(part))
+          var info = stat()
+          guard lstat(parent.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { throw CloudBackupError.unsafePath }
+        }
+        guard renamex_np(work.appendingPathComponent(marker).path, destination.path, UInt32(RENAME_EXCL)) == 0 else { throw CloudBackupError.destinationChanged }
       }
-      guard renamex_np(work.appendingPathComponent(marker).path, destination.path, UInt32(RENAME_EXCL)) == 0 else { throw CloudBackupError.destinationChanged }
+      return kept.sorted()
     }
-    return kept.sorted()
   }
 }

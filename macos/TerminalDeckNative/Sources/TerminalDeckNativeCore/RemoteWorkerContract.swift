@@ -187,9 +187,11 @@ public struct RemoteWorkerRun: Codable, Equatable, Sendable {
     public var updated: Date
     /// Consecutive "no record of this request" answers while it is not known whether the run started.
     public var notFound: Int?
+    /// Consecutive answers refusing this run: its token (401, 403), or a run the worker no longer knows (404).
+    public var refused: Int?
     public var executionKind: String { "remote_http" }
     private enum CodingKeys: String, CodingKey {
-        case id, connectionID, endpoint, configRevision, requestID, remoteID, title, model, state, revision, result, resultTruncated, error, note, usage, attempt, previous, stopRequestID, stopConfirmed, created, updated, notFound
+        case id, connectionID, endpoint, configRevision, requestID, remoteID, title, model, state, revision, result, resultTruncated, error, note, usage, attempt, previous, stopRequestID, stopConfirmed, created, updated, notFound, refused
     }
     public init(id: String, connectionID: String, endpoint: String, configRevision: Int, requestID: String, title: String, model: String?, now: Date, attempt: Int = 1, previous: String? = nil) {
         self.id = id; self.connectionID = connectionID; self.endpoint = endpoint; self.configRevision = configRevision; self.requestID = requestID

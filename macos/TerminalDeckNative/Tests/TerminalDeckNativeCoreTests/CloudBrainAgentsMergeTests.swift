@@ -797,8 +797,8 @@ private extension CloudBrainAgentsMergeTests.Mac {
 }
 
 extension CloudBrainAgentsMergeTests {
-  /// Fixture folder for slice-1b stores: only under ~/Deck Dev/notes/cloud-test-20261112/a2.
+  /// Fixture folder for slice-1b stores: only under ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2.
   static func fixtureFolder(_ name: String) -> URL {
-    FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/a2/\(name)-\(UUID().uuidString.lowercased())")
+    FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2/\(name)-\(UUID().uuidString.lowercased())")
   }
 }

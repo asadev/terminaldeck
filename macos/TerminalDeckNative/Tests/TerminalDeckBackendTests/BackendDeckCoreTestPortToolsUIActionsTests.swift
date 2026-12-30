@@ -72,7 +72,7 @@ final class BackendDeckCoreTestPortToolsUIActionsTests: XCTestCase {
     // TSCASE actions/devices.test.ts:87
     func testDeviceActionsL87OnlyTwoBookkeepingSkips() { XCTAssertEqual(devices.filter { $0.skip != nil }.map(\.action),["devices:watch","annotate:sent"]) }
     // TSCASE actions/devices.test.ts:97
-    func testDeviceActionsL97AllDeviceToolsReachableExceptTwoNarrowReaders() throws { let reached = Set(devices.flatMap { $0.tools ?? [] }); XCTAssertEqual(try deviceIDs().subtracting(reached).sorted(),["devices.annotations","devices.find"]) }
+    func testDeviceActionsL97AllDeviceToolsReachableExceptTheAgentsOwn() throws { let reached = Set(devices.flatMap { $0.tools ?? [] }); XCTAssertEqual(try deviceIDs().subtracting(reached).sorted(),["devices.annotations","devices.find","devices.log","devices.set","devices.steps"]) }
     // TSCASE actions/fixed.test.ts:20
     func testFixedActionsL20ExactlyHandlerRegisteredChannels() throws { let actual = try Source.capture(Source.text("src/main/staysfixed/ipc.ts"),pattern:#"ipcMain\.handle\('([^']+)'"#); XCTAssertEqual(fixed.map(\.action).sorted(),actual.sorted()) }
     // TSCASE actions/fixed.test.ts:24

@@ -299,7 +299,7 @@ extension DeckMemoryStore {
         // are placed when their project is known (cloudRetryWaitingProjects). Walking them again for every arrived
         // file re-read and re-held all of them each time: 40,728 rows per file, one file per 20 s, fetching stalled.
         let waiting = try cloudWaitingTable()
-        while let r = try db.first("SELECT rowid,resource_key,revision,inventory,body,parents,content_hash FROM cloud_memory_versions v WHERE store_id=? AND (projection IS NULL OR projection='\(Self.cloudLabelAwaitingArchivedFile)') AND resource_key LIKE 'row/%' AND inventory IN ('I04','I05') AND rowid>? AND json_extract(CAST(v.body AS TEXT),'$.references.path.id.value')=? AND NOT EXISTS (SELECT 1 FROM \(waiting) w WHERE w.store_id=v.store_id AND w.resource_key=v.resource_key AND w.revision=v.revision) ORDER BY rowid LIMIT 1", [.text(storeId),.int(last),.text(path)]) {
+        while let r = try db.first("SELECT rowid,resource_key,revision,inventory,body,parents,content_hash FROM cloud_memory_versions v WHERE store_id=? AND (projection IS NULL OR projection='\(Self.cloudLabelAwaitingArchivedFile)') AND resource_key>='row/' AND resource_key<'row0' AND inventory IN ('I04','I05') AND rowid>? AND json_extract(CAST(v.body AS TEXT),'$.references.path.id.value')=? AND NOT EXISTS (SELECT 1 FROM \(waiting) w WHERE w.store_id=v.store_id AND w.resource_key=v.resource_key AND w.revision=v.revision) ORDER BY rowid LIMIT 1", [.text(storeId),.int(last),.text(path)]) {
             last = r.int(0)
             cloudRevisits += 1
             guard let body = r.data(4) else { throw CloudFailure.invalidRequest }
@@ -368,7 +368,16 @@ extension DeckMemoryStore {
         if let pi = index("path"), case .text(let originalPath) = original[pi] {
             let fileKey = "file/" + originalPath
             guard let reference = logical.references["path"], reference.table == "file", reference.id == DeckMemoryCloudSchema.cell(original[pi]), UUID(uuidString: reference.storeId) != nil else { throw CloudFailure.invalidRequest }
-            if let mapped = try db.first("SELECT projection FROM cloud_memory_versions WHERE store_id=? AND resource_key=? AND projection IS NOT NULL ORDER BY rowid DESC LIMIT 1", [.text(reference.storeId),.text(fileKey)])?.string(0) { values[pi] = .text(mapped) }
+            if let mapped = try db.first("SELECT projection FROM cloud_memory_versions WHERE store_id=? AND resource_key=? AND projection IS NOT NULL ORDER BY rowid DESC LIMIT 1", [.text(reference.storeId),.text(fileKey)])?.string(0) {
+                // Empty means the file was deliberately kept without a live destination.
+                // Its index is history too, never an empty filename or a reason to restore
+                // a removed/losing file. The existing label reconcile retries it if the
+                // file later gets a destination.
+                if mapped.isEmpty {
+                    return try cloudKeepVersion(p, projection: Self.cloudLabelAwaitingArchivedFile, bytes: body, status: .alreadyPresent)
+                }
+                values[pi] = .text(mapped)
+            }
             else if archivedOnly {
                 // 15 Nov: an archived project's index entry whose file is not here (the Mac mini's 8 file and 2 topic
                 // entries point to files that exist on no Mac; or the file is still on its way). Kept with the

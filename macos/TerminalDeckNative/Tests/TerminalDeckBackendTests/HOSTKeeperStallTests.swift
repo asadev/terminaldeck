@@ -30,6 +30,16 @@ final class HOSTKeeperStallTests: XCTestCase {
         XCTAssertFalse(gate.inFlight)
     }
 
+    // A replaced session host numbers its events from 1 again, so the app has to read them from the start.
+    func testAReplacedHostIsReadFromItsFirstEvent() {
+        var gate = BackendHOSTHookFetchGate()
+        let first = UUID(), second = UUID()
+        XCTAssertFalse(gate.moved(to: first)); XCTAssertFalse(gate.moved(to: first))
+        XCTAssertTrue(gate.begin()); gate.end()
+        XCTAssertTrue(gate.moved(to: second), "the new host's events were asked for after the old host's number")
+        XCTAssertFalse(gate.moved(to: second))
+    }
+
     private func scratch() throws -> URL {
         let directory = URL(fileURLWithPath: "/tmp", isDirectory: true).resolvingSymlinksInPath().appendingPathComponent("tdk-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

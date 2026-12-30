@@ -471,7 +471,10 @@ final class BackendDeckCoreTestPortS1CatalogueCostTests: BackendDeckCoreTestPort
         XCTAssertEqual(cost["tools"].number, 20, cost.compact)
         let chars = cost["chars"].number ?? 0
         XCTAssertGreaterThan(chars, 15_700, cost.compact)
-        XCTAssertLessThan(chars, 20_100, cost.compact)
+        // 26 Dec: + about 800 for what a connected agent must know about its own browser windows (names, a point, pop-ups,
+        // the hand-over's notification). The budget itself (maxCatalogueTokens) is unchanged.
+        // Twelve lanes joined: 20,413 measured, and 300 to spare.
+        XCTAssertLessThan(chars, 20_713, cost.compact)
     }
 
     // TSCASE catalogue-cost.test.ts:148
@@ -517,6 +520,24 @@ final class BackendDeckCoreTestPortS1CatalogueCostTests: BackendDeckCoreTestPort
         XCTAssertFalse(cost.overBudget)
     }
 
+    /// 26 Dec: a key with Full control sees the daily tools themselves, each with its own mark. It costs more than the
+    /// ordinary list on purpose; the bounds only catch a list that runs away.
+    func testAKeyWithFullControlIsListedTheDailyToolsAndNotEverything() async throws {
+        let a = try await assembly()
+        let full = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "full", askFirst: false, agentDoor: true)
+        let new = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "new", askFirst: false, compactList: true, agentDoor: true)
+        // commands.run and files.upload come from areas this stand-in list does not assemble everywhere.
+        let there = Set(a.shipped.map { $0.tool.wireName }), daily = Describe.dailyNames.intersection(there)
+        XCTAssertGreaterThan(daily.count, 20, "\(Describe.dailyNames.subtracting(there).sorted())")
+        for (caller, most) in [(full, 60), (new, 60)] {
+            let rows = try Describe.wireListing(metadata: a.shipped, caller: caller, granted: nil)
+            let names = Set(rows.compactMap { $0["name"].string })
+            XCTAssertEqual(daily.subtracting(names), [], caller.keyID ?? "")
+            XCTAssertLessThanOrEqual(rows.count, most, "\(names.sorted())")
+            XCTAssertLessThan(NativeRPCValue.array(rows).compact.utf8.count, 100_000)
+        }
+    }
+
     // TSCASE catalogue-cost.test.ts:192
     func testCatalogueCostL192CostsASessionLessStill() async throws {
         let a = try await assembly()
@@ -527,7 +548,8 @@ final class BackendDeckCoreTestPortS1CatalogueCostTests: BackendDeckCoreTestPort
         XCTAssertGreaterThan(held.count, Describe.inlineIndexMax)
         let listing = try advertised(visible), cost = Cost.measure(listing)
         XCTAssertEqual(cost.tools, 10, "\(listing.map { $0.tool.wireName })")
-        XCTAssertLessThan(cost.tokens, 3_000)
+        // 26 Dec: twelve lanes joined, 3,227 measured, and 75 to spare (browser windows and device testing lines).
+        XCTAssertLessThan(cost.tokens, 3_300)
         XCTAssertFalse(cost.overBudget)
         // The index includes the held session reads beside the existing browser, device and agent tools.
         let description = listing.first { $0.tool.id == Describe.id }?.tool.description ?? ""

@@ -51,7 +51,11 @@ public final class BackendCompositionEvents: @unchecked Sendable {
                 switch process {
                 case .data(let id, let bytes):
                     // Raw terminal bytes go only to the person's app stream.
-                    try await registry.publish("session:data", arguments: [.string(id), .string(bytes)], ownerID: BackendCompositionRoot.appOwnerID)
+                    // With its number while a terminal reads the session's history (25 Dec, `BackendTerminalNumbering`).
+                    let numbered = BackendTerminalNumbering.read(bytes)
+                    var arguments: [NativeRPCValue] = [.string(id), .string(numbered?.text ?? bytes)]
+                    if let numbered { arguments.append(.number(Double(numbered.sequence))) }
+                    try await registry.publish("session:data", arguments: arguments, ownerID: BackendCompositionRoot.appOwnerID)
                 case .exit(let id, let code):
                     try await registry.publish("session:exit", arguments: [.string(id), .number(Double(code))])
                     await owners.0?.noteExit(sessionID: id, exitCode: code)

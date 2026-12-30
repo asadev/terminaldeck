@@ -130,6 +130,47 @@ final class APIAccountPolicyTests: XCTestCase {
         XCTAssertFalse(text.contains("fixture-private-credential"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: record.home.appendingPathComponent("auth.json").path))
     }
+    // 25 Dec: the account folder is Codex's and Gemini's own settings folder; saving the account keeps what they store there.
+    func testSavingTheAccountKeepsCodexsOwnSettings() throws {
+        let (root, _, record) = try fixture(.compatible, endpoint: "https://models.example.invalid/v1", model: "vendor/model")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try BackendAPIAccountCLI.configure(record)
+        let file = record.home.appendingPathComponent("config.toml")
+        func text() throws -> String { try String(contentsOf: file, encoding: .utf8) }
+        let own = "\n# mine\n[mcp_servers.docs]\ncommand = \"docs\"\nargs = [\"--all\"]\n\n[projects.\"/Users/a/site\"]\ntrust_level = \"trusted\"\n"
+        let chosen = try text().replacingOccurrences(of: "model = \"vendor/model\"", with: "model = \"vendor/chosen\"\nmodel_reasoning_effort = \"high\"")
+        try Data((chosen + own).utf8).write(to: file)
+        var changed = record
+        changed.baseURL = "https://other.example.invalid/v1"
+        try BackendAPIAccountCLI.configure(changed, previous: record)
+        XCTAssertTrue(try text().hasSuffix(own))
+        XCTAssertTrue(try text().contains("model_reasoning_effort = \"high\""))
+        XCTAssertTrue(try text().contains("model = \"vendor/chosen\""))
+        XCTAssertTrue(try text().contains("base_url = \"https://other.example.invalid/v1\"")); XCTAssertFalse(try text().contains("models.example.invalid"))
+        XCTAssertTrue(try text().contains("exclude = [\"*KEY*\", \"*TOKEN*\", \"*SECRET*\"]"))
+        var model = changed
+        model.model = "vendor/new"
+        try BackendAPIAccountCLI.configure(model, previous: changed)
+        XCTAssertTrue(try text().contains("model = \"vendor/new\"")); XCTAssertTrue(try text().hasSuffix(own))
+        // Damaged: set aside, never lost, and the account works again.
+        try Data("not toml at all".utf8).write(to: file)
+        try BackendAPIAccountCLI.configure(model, previous: model)
+        XCTAssertTrue(try text().contains("model_provider = \"terminal_deck_api\""))
+        let aside = try FileManager.default.contentsOfDirectory(atPath: record.home.path).filter { $0.hasPrefix("config.toml.bak-") }
+        XCTAssertEqual(aside.count, 1)
+    }
+    func testSavingTheAccountKeepsGeminisOwnSettings() throws {
+        let (root, _, record) = try fixture(.gemini)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = record.home.appendingPathComponent(".gemini/settings.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"mcpServers":{"docs":{"command":"docs"}},"security":{"auth":{"selectedType":"oauth-personal"},"folderTrust":{"enabled":true}}}"#.utf8).write(to: file)
+        try BackendAPIAccountCLI.configure(record, previous: record)
+        let saved = try NativeRPCValue.parseJSON(Data(contentsOf: file))
+        XCTAssertEqual(saved["mcpServers"]["docs"]["command"].string, "docs")
+        XCTAssertEqual(saved["security"]["folderTrust"]["enabled"].bool, true)
+        XCTAssertEqual(saved["security"]["auth"]["selectedType"].string, "gemini-api-key")
+    }
     func testLocalConnectionNeverReadsOrInjectsAKey() throws {
         let (root, _, record) = try fixture(.compatibleLocal, endpoint: "http://127.0.0.1:12345/v1", model: "local-model")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -238,6 +279,115 @@ final class APIAccountPolicyTests: XCTestCase {
         } catch {}
         let left = (try? FileManager.default.contentsOfDirectory(atPath: configuration.accountLoginsRoot.path)) ?? []
         XCTAssertTrue(left.filter { $0.hasPrefix("api-") }.isEmpty, "left behind: \(left)")
+    }
+    // 25 Dec: a broken Codex earlier on the PATH is not used for the login when the session runs another copy.
+    func testTheAPILoginUsesTheCodexTheSessionRuns() async throws {
+        let (root, _, record) = try fixture(.openai)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = root.appendingPathComponent("old/codex"), good = root.appendingPathComponent("good/codex")
+        for file in [old, good] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("#!/bin/sh\nexit 1\n".utf8).write(to: file)
+            XCTAssertEqual(chmod(file.path, 0o700), 0)
+        }
+        // Already logged in with the good copy: using that one needs no second login, using the old one would fail.
+        try BackendAccountFiles.writeAtomic(JSONEncoder().encode(BackendAPIAccountCLI.Receipt(executable: good.path, revision: record.credentialRevision)),
+            to: record.home.appendingPathComponent(BackendAPIAccountCLI.receiptName))
+        try await BackendAPIAccountCLI.prepare(record, executable: good.path, path: old.deletingLastPathComponent().path, inherited: [:])
+    }
+    // 25 Dec: the Codex an account logged in with is gone. Another one logs it out; with none, a note, never a refusal.
+    func testRemovingALoginWhoseCodexIsGoneNeverStops() async throws {
+        let (root, _, record) = try fixture(.openai)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = record.home.appendingPathComponent(BackendAPIAccountCLI.receiptName)
+        let gone = try JSONEncoder().encode(BackendAPIAccountCLI.Receipt(executable: root.appendingPathComponent("old/codex").path))
+        try BackendAccountFiles.writeAtomic(gone, to: file)
+        let none = try await BackendAPIAccountCLI.removeLogin(record, inherited: [:], path: root.appendingPathComponent("empty").path)
+        XCTAssertEqual(none, BackendAPIAccountCLI.loginKept)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        let bin = root.appendingPathComponent("bin"), codex = bin.appendingPathComponent("codex")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\necho \"$1\" > \"$CODEX_HOME/ran\"\n".utf8).write(to: codex)
+        XCTAssertEqual(chmod(codex.path, 0o700), 0)
+        try BackendAccountFiles.writeAtomic(gone, to: file)
+        let other = try await BackendAPIAccountCLI.removeLogin(record, inherited: [:], path: bin.path)
+        XCTAssertNil(other)
+        XCTAssertEqual(try String(contentsOf: record.home.appendingPathComponent("ran"), encoding: .utf8), "logout\n")
+        // The noted Codex is still there but does not start any more: the other one does it, and alone it is a note.
+        let broken = root.appendingPathComponent("broken/codex")
+        try FileManager.default.createDirectory(at: broken.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 127\n".utf8).write(to: broken)
+        XCTAssertEqual(chmod(broken.path, 0o700), 0)
+        let noted = try JSONEncoder().encode(BackendAPIAccountCLI.Receipt(executable: broken.path))
+        try BackendAccountFiles.writeAtomic(noted, to: file)
+        let second = try await BackendAPIAccountCLI.removeLogin(record, inherited: [:], path: bin.path)
+        XCTAssertNil(second)
+        try BackendAccountFiles.writeAtomic(noted, to: file)
+        let failed = try await BackendAPIAccountCLI.removeLogin(record, inherited: [:], path: root.appendingPathComponent("empty").path)
+        XCTAssertEqual(failed, BackendAPIAccountCLI.loginNotCleared)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+    // 25 Dec: the last step of Add fails: the row and the folder go again, and a broken account hides no other one.
+    func testAddThatFailsAtItsLastStepTakesTheRowAway() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("api-account-undo-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = try BackendAccountConfiguration(dataDirectory: root.appendingPathComponent("data"), homeDirectory: root.appendingPathComponent("home"),
+            appName: "API Account Fixture", appID: "terminaldeck", helperExecutable: URL(fileURLWithPath: "/usr/bin/true"), inheritedEnvironment: [:])
+        final class Rows: @unchecked Sendable {
+            let lock = NSLock(); var removed: [String] = []
+            func remove(_ id: String) { lock.withLock { removed.append(id) } }
+            var all: [String] { lock.withLock { removed } }
+        }
+        let rows = Rows(), id = "api-key-" + String(repeating: "b", count: 24)
+        let service = BackendAPIAccountService(configuration: configuration, access: .init(
+            find: { _, _ in nil }, list: { _ in [] },
+            create: { _, provider, folder, _ in
+                // A folder where the settings file belongs: writing it must fail.
+                try FileManager.default.createDirectory(atPath: folder + "/" + BackendAPIAccountRecord.fileName + "/x", withIntermediateDirectories: true)
+                return .init(id: id, name: "pending", provider: provider, configDir: folder, system: false, color: "--accent", createdAt: 0)
+            },
+            rename: { id, name, _ in
+                let folder = try FileManager.default.contentsOfDirectory(atPath: configuration.accountLoginsRoot.path).first { $0.hasPrefix("api-") } ?? ""
+                return .init(id: id, name: name, provider: "codex", configDir: configuration.accountLoginsRoot.appendingPathComponent(folder).path,
+                             system: false, color: "--accent", createdAt: 0)
+            },
+            remove: { id, _ in rows.remove(id); return .object([.init("removed", .bool(true))]) }), authorizeMutation: { _ in })
+        do {
+            _ = try await service.invoke("profiles:api:add", args: [.object([.init("name", .string("Work")), .init("kind", .string("openai"))])],
+                                         context: NativeRPCContext(caller: .nativeApp, ownerID: "api-account-test"))
+            XCTFail("An account without its settings must not be added.")
+        } catch {}
+        XCTAssertEqual(rows.all, [id])
+        let left = (try? FileManager.default.contentsOfDirectory(atPath: configuration.accountLoginsRoot.path)) ?? []
+        XCTAssertTrue(left.filter { $0.hasPrefix("api-") }.isEmpty, "left behind: \(left)")
+    }
+    // 25 Dec: a refused change says why: a field that is not part of it, a session that uses it, or an account that is gone.
+    func testARefusedConnectionChangeNamesItsOwnReason() async throws {
+        let (root, profile, _) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = try BackendAccountConfiguration(dataDirectory: root, homeDirectory: root.appendingPathComponent("home"),
+            appName: "API Account Fixture", appID: "terminaldeck", helperExecutable: URL(fileURLWithPath: "/usr/bin/true"), inheritedEnvironment: [:])
+        let mine = BackendAccountProfile(id: profile.id, name: profile.name, provider: profile.provider,
+            configDir: configuration.accountLoginsRoot.appendingPathComponent("api-home").path, system: false, color: "--accent", createdAt: 0)
+        try FileManager.default.createDirectory(atPath: mine.configDir, withIntermediateDirectories: true)
+        try BackendAPIAccountRecord(profile: mine, appName: "API Account Fixture", kind: .anthropic, baseURL: nil, model: nil).save()
+        func refusal(_ field: String, _ value: String, busy: Bool) async throws -> String {
+            let service = BackendAPIAccountService(configuration: configuration, access: .init(
+                find: { _, _ in mine }, list: { _ in [mine] }, create: { _, _, _, _ in throw BackendAccountFailure("unused") },
+                rename: { _, _, _ in throw BackendAccountFailure("unused") }, remove: { _, _ in .null }), authorizeMutation: { _ in },
+                inUse: { _ in BackendAccountUse(sessions: busy ? ["Work"] : []) })
+            do {
+                _ = try await service.invoke("profiles:api:update", args: [.object([.init("id", .string(mine.id)), .init(field, .string(value))])],
+                                             context: NativeRPCContext(caller: .nativeApp, ownerID: "api-account-test"))
+                return ""
+            } catch { return error.localizedDescription }
+        }
+        let name = try await refusal("name", "New", busy: false), extra = try await refusal("colour", "red", busy: false)
+        let busy = try await refusal("model", "other", busy: true), fine = try await refusal("model", "other", busy: false)
+        XCTAssertTrue(name.contains("Settings"), name); XCTAssertFalse(name.contains("sessions"), name)
+        XCTAssertFalse(extra.isEmpty); XCTAssertFalse(extra.contains("sessions"), extra)
+        XCTAssertTrue(busy.contains("sessions"), busy)
+        XCTAssertEqual(fine, "")
     }
     // 18 Oct (#521): a Codex API account logs Codex in once per key, not at every start.
     func testCodexAPILoginRunsOncePerKeyRevision() async throws {

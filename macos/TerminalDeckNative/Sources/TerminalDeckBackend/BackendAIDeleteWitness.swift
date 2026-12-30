@@ -48,6 +48,8 @@ public final class BackendAIDeleteWitness: @unchecked Sendable {
         /// `find … -name/-iname P -delete`: only entries whose own name matches P (fnmatch, as find does).
         var name: String? = nil
         var caseless: Bool? = nil
+        /// `find … -name P -exec rm/mv …`: a matching folder goes with everything in it.
+        var deep: Bool? = nil
     }
 
     struct Window: Codable, Equatable {
@@ -121,7 +123,10 @@ public final class BackendAIDeleteWitness: @unchecked Sendable {
     /// 2. link: the command names the path (exact, or a glob that matches it), or names a folder above it and
     ///    removes recursively, or (only when the removing command's targets cannot be read from its text:
     ///    variables or substitutions in targets of plain rm/rmdir/unlink/trash/find -delete/mv) the command
-    ///    ran in that folder or a folder above it. Git/build tools never count; scripts are unknown.
+    ///    ran in that folder or a folder above it. That last, weakest link says nothing about WHICH file went, so
+    ///    it counts only for a foreground command that covers the whole time asked about; otherwise he may have
+    ///    removed the file himself (Finder, a branch switch) and the answer is `cannotKnow`.
+    ///    Git/build tools never count; scripts are unknown.
     /// A bare time overlap is never enough: he may be deleting in Finder while an AI works elsewhere.
     /// Among several matches the strongest link wins, then the latest start.
     public func verdict(path: String, lastSeen: Date, goneAt: Date, now: Date = Date()) -> BackendAIDeleteVerdict {
@@ -147,6 +152,8 @@ public final class BackendAIDeleteWitness: @unchecked Sendable {
             guard strength > 0 else { continue }
             // Its start is unknown, so its time cannot be matched: cannot know, never by an AI.
             if window.startUnseen == true { unseenLink = true; continue }
+            // Only "it ran in this folder": enough while nothing else can have happened, never for a longer span.
+            if strength == 1, window.background || from < window.start - Self.tolerance || to > end + Self.tolerance { unseenLink = true; continue }
             if let current = best, (current.strength, current.window.start, current.window.session) >= (strength, window.start, window.session) { continue }
             best = (strength, window)
         }
@@ -643,20 +650,36 @@ public final class BackendAIDeleteWitness: @unchecked Sendable {
             return classify(verb: (inner.text as NSString).lastPathComponent, args: Array(args[(at + 1)...]), cwd: cwd, home: home, depth: depth, allowFallback: false)
         case "find":
             let texts = args.map(\.text)
-            let removing = texts.contains("-delete") || texts.indices.contains { index in
-                ["-exec", "-execdir", "-ok", "-okdir"].contains(texts[index]) && index + 1 < texts.count
-                    && (removers.contains((texts[index + 1] as NSString).lastPathComponent) || (texts[index + 1] as NSString).lastPathComponent == "mv")
+            /// The remover (or mv) handed the entries at this word, if any.
+            func handed(_ index: Int) -> String? {
+                guard ["-exec", "-execdir", "-ok", "-okdir"].contains(texts[index]), index + 1 < texts.count else { return nil }
+                let verb = (texts[index + 1] as NSString).lastPathComponent
+                return removers.contains(verb) || verb == "mv" ? verb : nil
             }
-            guard removing else { return [] }
-            let starts = Array(args.prefix { !$0.text.hasPrefix("-") && $0.text != "(" && $0.text != "!" })
+            // A folder goes with its contents only when mv, a trash command or `rm -r` gets it.
+            let deep = texts.indices.contains { index in
+                guard let verb = handed(index) else { return false }
+                guard verb == "rm" else { return !flatRemovers.contains(verb) && verb != "rmdir" }
+                return texts[(index + 2)...].prefix { $0 != ";" && $0 != "+" }.contains {
+                    $0 == "--recursive" || $0.hasPrefix("-") && !$0.hasPrefix("--") && ($0.contains("r") || $0.contains("R"))
+                }
+            }
             let fallback = texts.contains("-delete")
-            if fallback, let found = findName(args) {
-                // Only entries named like the pattern count (the start folders as written, or cwd when hidden).
-                func named(_ covers: [Cover]) -> [Cover] { covers.map { var c = $0; c.subtree = true; c.name = found.name; c.caseless = found.caseless ? true : nil; return c } }
-                if starts.isEmpty { return named(allowFallback ? wide(cwd) : []) }
-                return named(targets(starts, subtree: true, at: cwd, fallback: true))
+            guard let action = texts.indices.first(where: { texts[$0] == "-delete" || handed($0) != nil }) else { return [] }
+            let starts = Array(args.prefix { !$0.text.hasPrefix("-") && $0.text != "(" && $0.text != "!" })
+            let found = findName(args)
+            // Which entries passed an age, size or -o test is not in the text: only "it ran in this folder" is known.
+            let some = narrows(texts[starts.count..<action], named: found != nil)
+            func linked(_ covers: [Cover]) -> [Cover] {
+                covers.map { some && $0.kind == .path ? Cover(kind: .folder, value: $0.value, subtree: true) : $0 }
             }
-            return starts.isEmpty ? (fallback && allowFallback ? wide(cwd) : []) : targets(starts, subtree: true, at: cwd, fallback: fallback)
+            if let found {
+                // Only entries named like the pattern count (the start folders as written, or cwd when hidden).
+                func named(_ covers: [Cover]) -> [Cover] { covers.map { var c = $0; c.subtree = true; c.name = found.name; c.caseless = found.caseless ? true : nil; c.deep = deep ? true : nil; return c } }
+                if starts.isEmpty { return named(fallback && allowFallback ? wide(cwd) : []) }
+                return named(linked(targets(starts, subtree: true, at: cwd, fallback: fallback)))
+            }
+            return starts.isEmpty ? (fallback && allowFallback ? wide(cwd) : []) : linked(targets(starts, subtree: true, at: cwd, fallback: fallback))
         case "rsync":
             let texts = args.map(\.text)
             let deleting = texts.contains { $0.hasPrefix("--delete") }, moving = texts.contains("--remove-source-files")
@@ -675,6 +698,24 @@ public final class BackendAIDeleteWitness: @unchecked Sendable {
         default:
             return []
         }
+    }
+
+    /// Whether the tests in front of a find's action pick only some of the files in the start folder (`named`: beside
+    /// its readable name pattern).
+    static func narrows(_ tests: ArraySlice<String>, named: Bool) -> Bool {
+        var rest = tests
+        while let test = rest.popFirst() {
+            switch test {
+            case "-depth", "-d", "-xdev", "-mount", "-print", "-print0", "-a", "-and", "(", ")": continue
+            case "-mindepth": rest = rest.dropFirst()
+            case "-type":
+                guard named || rest.first == "f" else { return true }
+                rest = rest.dropFirst()
+            case "-name" where named, "-iname" where named: rest = rest.dropFirst()
+            default: return true
+            }
+        }
+        return false
     }
 
     /// The `-name`/`-iname` pattern of a find expression that is a plain AND of tests. nil (folder rule, J-2)
@@ -709,9 +750,17 @@ public final class BackendAIDeleteWitness: @unchecked Sendable {
     static func strength(_ cover: Cover, _ path: String) -> Int {
         if let name = cover.name {
             // find -name: the entry's own name must match; then the start folder link decides (never above 2).
-            guard fnmatch(name, (path as NSString).lastPathComponent, cover.caseless == true ? FNM_CASEFOLD : 0) == 0 else { return 0 }
-            var plain = cover; plain.name = nil; plain.caseless = nil
-            return min(strength(plain, path), 2)
+            func named(_ entry: String) -> Bool { fnmatch(name, (entry as NSString).lastPathComponent, cover.caseless == true ? FNM_CASEFOLD : 0) == 0 }
+            var plain = cover; plain.name = nil; plain.caseless = nil; plain.deep = nil
+            if named(path) { return min(strength(plain, path), 2) }
+            guard cover.deep == true else { return 0 }
+            // A folder of that name below the start folder was handed to rm/mv, and the file was in it.
+            var entry = (path as NSString).deletingLastPathComponent
+            while entry.count > 1, (1...2).contains(strength(plain, entry)) {
+                if named(entry) { return strength(plain, entry) }
+                entry = (entry as NSString).deletingLastPathComponent
+            }
+            return 0
         }
         switch cover.kind {
         case .path:

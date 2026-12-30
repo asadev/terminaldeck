@@ -146,6 +146,37 @@ struct CloudBrainFilesTests {
         #expect(Set(ops.map { $0.opId }).count == ops.count)
     }
 
+    /// d24 perf: named paths are looked at without walking the folder, with the answer a whole look gives for them.
+    @Test func namedPathsGiveTheAnswerOfAWholeLook() async throws {
+        let f = try F(); defer { f.close() }
+        var engines: [BackendCloudBrainFiles] = []
+        for mac in ["a", "b"] {
+            for name in ["same.md", "deep/er/changed.md", "deep/gone.md", "left.md"] { try f.write(mac + "/notes/" + name, "one\n") }
+            let engine = try f.notes(mac, device: f.deviceA)
+            #expect(try await engine.reconcile().journaled == 4)
+            #expect(try await engine.reconcile().journaled == 0)
+            try f.write(mac + "/notes/deep/er/changed.md", "two, longer\n")
+            try f.write(mac + "/notes/new/one.md", "new\n")
+            try FileManager.default.removeItem(at: f.url(mac + "/notes/deep/gone.md"))
+            try FileManager.default.createSymbolicLink(at: f.url(mac + "/notes/link.md"), withDestinationURL: f.url(mac + "/notes/same.md"))
+            engines.append(engine)
+        }
+        let named = ["same.md", "deep/er/changed.md", "deep/gone.md", "new/one.md", "link.md", "never/was.md", "Left.md"]
+        let some = try await engines[0].reconcile(paths: named), whole = try await engines[1].reconcile()
+        #expect(some.journaled == 2 && some.archived == 1 && some.blocked.isEmpty)
+        #expect(some.journaled == whole.journaled && some.archived == whole.archived)
+        // Nothing is left for a whole look afterwards, and a file that was not named is not touched by a named one.
+        let after = try await engines[0].reconcile()
+        #expect(after.journaled == 0 && after.archived == 0)
+        try FileManager.default.removeItem(at: f.url("a/notes/left.md"))
+        #expect(try await engines[0].reconcile(paths: ["same.md"]).archived == 0)
+        #expect(try await engines[0].reconcile().archived == 1)
+        // A folder that cannot be read never turns a named file into a removal.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: f.url("a/notes/deep").path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.url("a/notes/deep").path) }
+        #expect(try await engines[0].reconcile(paths: ["deep/er/changed.md"]).archived == 0)
+    }
+
     @Test func aLocalRemovalBecomesAnArchiveMarkerNotADeletion_S15() async throws {
         let f = try F(); defer { f.close() }
         try f.write("a/notes/old.md", "history\n"); try f.write("a/notes/keep.md", "still here\n")

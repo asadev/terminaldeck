@@ -565,6 +565,8 @@ enum BackendAccountVaultServer {
         return .exit(Answer(code: last.code, stdout: out.joined(separator: "\n"), stderr: last.stderr))
     }
 
+    /// `security -i` reads at most 4,096 bytes of one line and silently cuts off the rest; Claude Code keeps the same margin.
+    static let interactiveLineLimit = 4096 - 64
     /// TS `keychainCommand`: the argv and stdin for one keychain step — the CLI's own commands.
     static func keychainCommand(_ request: BackendAccountKeychainRequest, service: String, user: String) -> (argv: [String], stdin: String?) {
         switch request {
@@ -573,9 +575,12 @@ enum BackendAccountVaultServer {
         case .delete:
             return (["delete-generic-password", "-a", user, "-s", service], nil)
         case .add(_, _, let value):
-            // Over stdin in interactive mode, never on a command line: argv is visible to every process.
+            // Over stdin in interactive mode, not on a command line: argv is visible to every process. Only a login too
+            // long for that line goes as arguments, exactly as Claude Code itself saves it: cut off, it would be lost.
             let hex = Data(value.utf8).map { String(format: "%02x", $0) }.joined()
-            return (["-i"], "add-generic-password -U -a \"\(user)\" -s \"\(service)\" -X \"\(hex)\"\n")
+            let line = "add-generic-password -U -a \"\(user)\" -s \"\(service)\" -X \"\(hex)\"\n"
+            guard line.utf8.count > interactiveLineLimit else { return (["-i"], line) }
+            return (["add-generic-password", "-U", "-a", user, "-s", service, "-X", hex], nil)
         case .locked:
             return (["show-keychain-info"], nil)
         }
@@ -601,6 +606,8 @@ enum BackendAccountVaultServer {
                 }
                 let command = keychainCommand(step.request, service: service, user: user)
                 last = await runReal(command.argv, command.stdin)
+                // As for the vault (`notNow`): the CLI keeps its login and saves again, never a plaintext copy.
+                if step.request.isAdd, last.code != 0 { last = notNow }
                 if adopt, let slot = step.request.slot {
                     let provider = await deps.providerOf(step.account)
                     let value = last.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1050,7 +1057,7 @@ public actor BackendAccountBroker {
                 answer = BackendAccountShimAnswer(kind: "exit", code: 0, stdout: "", stderr: "")
             case .string("captured"):
                 // TS `/keychain/captured`: `ok` / `no`; the shim ignores which.
-                answer = BackendAccountShimAnswer(kind: "exit", code: await captured(raw) ? 0 : 1, stdout: "", stderr: "")
+                answer = BackendAccountShimAnswer(kind: "exit", code: await captured(raw, peerPID: peerPID) ? 0 : 1, stdout: "", stderr: "")
             default:
                 answer = .pass
             }
@@ -1066,11 +1073,12 @@ public actor BackendAccountBroker {
         var delivered: [BackendAccountVaultServer.Delivery] = []
         let request = BackendAccountVaultServer.readBody(raw)
         // #533: a ticket can be read from the process list, so once a seat is bound to its
-        // provider process, a password lookup must also come from that process's own tree.
-        if let request, let token = tickets.canonical(request.ticket), let processPID = tickets.seatOf(token)?.processPID,
-           BackendAccountShimParsing.call(request.argv, stdin: request.stdin)?.contains(where: \.wantsPassword) == true,
-           !Self.isDescendant(peerPID, of: processPID) {
-            return BackendAccountVaultServer.wire(.exit(BackendAccountVaultServer.notFound))
+        // provider process, a password lookup, a save or a delete must also come from that process's own tree.
+        if let request, foreign(request.ticket, peerPID: peerPID),
+           let asked = BackendAccountShimParsing.call(request.argv, stdin: request.stdin) {
+            // Never "not found" for a save or a delete: "not now" makes the CLI keep its login.
+            if asked.contains(where: { $0.isAdd || $0.isDelete }) { return BackendAccountVaultServer.wire(.exit(BackendAccountVaultServer.notNow)) }
+            if asked.contains(where: \.wantsPassword) { return BackendAccountVaultServer.wire(.exit(BackendAccountVaultServer.notFound)) }
         }
         var wire = await BackendAccountVaultServer.answerShim(request, deps: deps, delivered: &delivered)
         if case .steps(let ticket, let steps) = wire {
@@ -1082,11 +1090,16 @@ public actor BackendAccountBroker {
         }
         return reply
     }
-    private func captured(_ raw: NativeRPCValue) async -> Bool {
+    /// The ticket belongs to a seat bound to its provider process, and the caller is not in that process's tree.
+    private func foreign(_ ticket: String, peerPID: Int32) -> Bool {
+        guard let token = tickets.canonical(ticket), let processPID = tickets.seatOf(token)?.processPID else { return false }
+        return !Self.isDescendant(peerPID, of: processPID)
+    }
+    private func captured(_ raw: NativeRPCValue, peerPID: Int32) async -> Bool {
         guard let elements = raw["argv"].elements, elements.count <= 64, let code = raw["code"].number, code == code.rounded(),
               abs(code) < 1_000_000 else { return false }
         let argv = elements.compactMap(\.string)
-        guard argv.count == elements.count else { return false }
+        guard argv.count == elements.count, !foreign(raw["ticket"].string ?? "", peerPID: peerPID) else { return false }
         let report = BackendAccountVaultServer.CaptureReport(ticket: raw["ticket"].string ?? "", code: Int(code), argv: argv, stdout: raw["stdout"].string ?? "")
         return await BackendAccountVaultServer.acceptCapture(report, deps: deps)
     }
@@ -1186,7 +1199,7 @@ extension BackendAccountBroker {
         let command = BackendAccountVaultServer.keychainCommand(.add(slot: slot, suffix: nil, value: value), service: destination.service, user: destination.user)
         try requireWriter()
         // Add only: a key written by its provider during the read cannot be overwritten.
-        _ = await realSecurity(command.argv, command.stdin?.replacingOccurrences(of: "add-generic-password -U ", with: "add-generic-password "))
+        _ = await realSecurity(command.argv.filter { $0 != "-U" }, command.stdin?.replacingOccurrences(of: "add-generic-password -U ", with: "add-generic-password "))
         let actual = try await cloudCredentialSnapshot(profile)
         guard let held = actual.slots[slot] else { throw CloudFailure.unavailable }
         return held == value ? .applied : .keptBoth

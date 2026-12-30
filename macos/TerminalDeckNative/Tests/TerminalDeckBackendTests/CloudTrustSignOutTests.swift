@@ -174,6 +174,21 @@ struct CloudTrustSignOutTests {
         await f.account.sendLeaveNotes()
         #expect(await f.server.leaveTaken == [first])
     }
+    /// A free account has no sync connection: its sign-out still asks Cloud to remove this Mac, or keeps the note.
+    @Test(arguments: [false, true])
+    func aFreeAccountsSignOutRemovesThisMacOrKeepsTheNote(_ offline: Bool) async throws {
+        let f = try CloudAccountFixture.make()
+        try await f.server.setSubscription(.init(paywall: .on, state: .none, tier: .free, canBuyStorage: false))
+        _ = try await f.signin()
+        let mine = try await f.identity.deviceRegistration().deviceId
+        await f.server.setRemovalOffline(offline)
+        await f.server.setLeaveOffline(offline)
+        try await f.account.signOut()
+        #expect(await f.server.removals == (offline ? 0 : 1))
+        #expect(try await f.identity.leaveNotes().map(\.deviceId) == (offline ? [mine] : []))
+        #expect(try await f.identity.existing() == nil)
+        #expect(await f.transport.stateCalls == 0)
+    }
     @Test func aLeaveNoteOutlivesTheNextSignInAndIsSentThen() async throws {
         let f = try CloudAccountFixture.make()
         await f.account.setTrustMode(.account)

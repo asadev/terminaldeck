@@ -13,7 +13,10 @@ public typealias BackendHOSTRPCDeferred = BackendSessionSwitchDeferred
 /// read/write/create operations through the same lifecycle instance.
 public actor BackendSessionLifecycleRPC {
     public static let channels: Set<String> = ["session:switch-plan", "session:switch-account", "session:switch-later", "session:switch-cancel", "session:switch-armed",
-        "sessions:held", "session:held-retry", "session:held-forget", "session:account"]
+        "sessions:held", "session:held-retry", "session:held-forget", "session:account", "session:continue"]
+    /// Those that start, change or forget something: only for a caller that may, and never for a move between Macs.
+    private static let changing: Set<String> = ["session:switch-account", "session:switch-later", "session:switch-cancel", "session:held-retry",
+        "session:held-forget", "session:continue"]
     private let lifecycle: BackendSessionLifecycleCoordinator
     private let switches: BackendHOSTRPCSwitches
     private let restore: BackendSessionRestoreCoordinator
@@ -38,13 +41,10 @@ public actor BackendSessionLifecycleRPC {
         // The switch/restore owners have async process and ledger commits and
         // no Arrival final capability parameter. Do not let inherited Arrival
         // authority silently fall through to their ordinary session routes.
-        if BackendArrivalAccountCall.isArrival,
-           ["session:switch-account", "session:switch-later", "session:switch-cancel", "session:held-retry", "session:held-forget"].contains(channel) {
-            throw CloudFailure.unavailable
-        }
+        if BackendArrivalAccountCall.isArrival, Self.changing.contains(channel) { throw CloudFailure.unavailable }
         func value(_ index: Int) -> NativeRPCValue { args.indices.contains(index) ? args[index] : .missing }
         func id(_ index: Int) throws -> String { try value(index).requireString("session/account id", nonempty: true) }
-        if ["session:switch-account", "session:switch-later", "session:switch-cancel", "session:held-retry", "session:held-forget"].contains(channel) { try authorize(context) }
+        if Self.changing.contains(channel) { try authorize(context) }
         // 13 Oct (Asad's recording): the account a session is on now is the one an in-place switch handed it, from
         // the moment the switch is made, even before the agent's next request proves it; else its record's. Picking
         // that account again does nothing and says so; it never reaches the host, whose older refusal for it is
@@ -84,6 +84,8 @@ public actor BackendSessionLifecycleRPC {
         case "session:held-retry":
             return try await Self.retryHeld(restore: restore, args: args)
         case "session:held-forget": return .array(try await restore.forgetHeld(id(0)).map(\.wireValue))
+        // "Continue this conversation" on an ended session's page.
+        case "session:continue": return try NativeRPCValue.parseJSON(JSONEncoder().encode(try await restore.continueEnded(id(0))))
         case "session:account":
             // An in-place switch shows the account it handed the session at once, marked pending until proven.
             let sessionID = try id(0), reading = await lifecycle.sessionAccount(sessionID: sessionID)

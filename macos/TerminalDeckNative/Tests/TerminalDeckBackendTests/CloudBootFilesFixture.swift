@@ -8,8 +8,9 @@ struct CloudBootFilesFixture: Sendable {
     let base: URL
     let deviceA = UUID().uuidString.lowercased()
     let deviceB = UUID().uuidString.lowercased()
-    init() throws {
-        base = CloudBrainMemoryFixture.approvedRoot.appendingPathComponent("files/f-" + UUID().uuidString.lowercased(), isDirectory: true)
+    /// `root`: a scratch place of the test's own (project folders need one his folder rule allows, see ProjectFoldersTests).
+    init(root: URL? = nil) throws {
+        base = (root ?? CloudBrainMemoryFixture.approvedRoot).appendingPathComponent("files/f-" + UUID().uuidString.lowercased(), isDirectory: true)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
     }
     func close() { try? FileManager.default.removeItem(at: base) }

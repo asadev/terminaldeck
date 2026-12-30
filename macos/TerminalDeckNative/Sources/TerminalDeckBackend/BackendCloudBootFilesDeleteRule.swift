@@ -259,6 +259,8 @@ extension BackendCloudBootFiles: CloudDeleteOwning {
             } catch {
                 first = first ?? error
                 failed.append(item.name)
+                // Its mark went first: the next look visits the place, and a file that is gone here gets its mark back.
+                if let place = try? target(item).0 { looked[place.sourceId] = nil }
                 // The answer names what was not removed: the page reads it per row from `rowErrors()`.
                 try? CloudFileDeleteRecords.setRowError(item.id, CloudFileDeleteRecords.notRemovedLine, at: now(), in: state())
             }

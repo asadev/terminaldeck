@@ -82,6 +82,12 @@ public struct AiAccessKey: Equatable, Sendable, Identifiable {
     /// Owner-granted scopes reported by the backend; nil reads older key views.
     public var grantedScopes: [String]? = nil
     public var compact: Bool = false
+    /// fix9 C35: this key's settings came from another Mac; no app can use it here until a key with this name is made here.
+    public var waitingForKeyHere: Bool = false
+    /// This key stands in for Hoot now (the backend's own rule, sent only while it holds).
+    public var everythingHootCan: Bool = false
+    /// Settings offers the switch only for a Full control key without a folder limit.
+    public var offersEverythingHootCan: Bool { level == .full && folders == nil }
 }
 
 public struct AiDelivery: Equatable, Sendable {
@@ -165,7 +171,9 @@ public struct AiAppsState: Equatable, Sendable {
             notifyURL: notify["url"].text,
             hasSecret: notify["hasSecret"].isTrue,
             grantedScopes: raw["grantedScopes"].array.map { $0.compactMap(\.string) },
-            compact: raw["compact"].isTrue
+            compact: raw["compact"].isTrue,
+            waitingForKeyHere: raw["waitingForKeyHere"].isTrue,
+            everythingHootCan: raw["agentDoor"].isTrue
         )
     }
 
@@ -370,7 +378,8 @@ public enum AiAppsLines {
 
     /// What a key may do, as its row's second line.
     public static func mayDo(_ key: AiAccessKey) -> String {
-        key.folders == nil ? key.level.label : "\(key.level.label) · \(folders(key.folders))"
+        if key.waitingForKeyHere { return "From your other Mac. To use it here, make a new key with this name." }
+        return key.folders == nil ? key.level.label : "\(key.level.label) · \(folders(key.folders))"
     }
 
     /// The switch's (i).

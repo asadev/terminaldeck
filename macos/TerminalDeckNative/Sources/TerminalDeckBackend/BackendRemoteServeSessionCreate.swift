@@ -87,11 +87,24 @@ public struct BackendRemoteServeSessionCreate: Sendable {
     }
     public static func refusal(_ error: any Error) -> Refusal {
         switch error {
+        case let said as Refusal: return said
+        // A start the Mac refused in its own plain words (an agent that is not installed). Never one that names a path.
+        case BackendSessionFailure.unsupported(let words) where !words.contains("/"): return .init(code: "unavailable", message: words)
         case SpawnFailure.confinement:
             return .init(code: "unavailable", message: "This Mac could not keep a session inside that folder, so it did not start one. Settings → Remote on that Mac says what it can hold.")
         case SpawnFailure.agent(let message):
             return .init(code: "unauthorized", message: message + " Install it on that Mac, or choose a different one in its settings.")
+        // A choice this device may not make says so in its own words (NativePhoneStart.sharedLogin).
+        case let refused as NativeRPCError where refused.code == "unauthorized": return .init(code: refused.code, message: refused.message)
         default: return .init(code: "unavailable", message: "This Mac could not start a session there. The folder may have moved.")
+        }
+    }
+    /// Reads a phone's New session choices: what it refuses (a login, agent, model or effort this Mac no longer has) is
+    /// already a plain sentence for the person, so it reaches the phone as it is.
+    public static func choices<T: Sendable>(_ read: @Sendable () async throws -> T) async throws -> T {
+        do { return try await read() }
+        catch let said as NativeRPCError where (said.code == "unavailable" || said.code == "unauthorized") && !said.message.contains("/") { // never one that names a path
+            throw Refusal(code: said.code, message: said.message)
         }
     }
     public func create(_ request: Request) async -> Outcome {
@@ -113,7 +126,7 @@ public struct BackendRemoteServeSessionCreate: Sendable {
             return .created(meta)
         } catch {
             if case SpawnFailure.confinement(let detail) = error { report("[remote] refusing to start an unconfined session: " + detail) }
-            else { report("[remote] could not start a session: " + error.localizedDescription) }
+            else { report("[remote] could not start a session: " + ((error as? Refusal)?.message ?? error.localizedDescription)) }
             return .refused(Self.refusal(error))
         }
     }

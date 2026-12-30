@@ -152,6 +152,42 @@ struct CloudSecretsAutoHandoverTests {
         #expect(await b.client.local.value?.root == a.client.local.value?.root)
     }
 
+    // A new Mac that missed the one notice (lid closed, network gone, the app opened again) takes the waiting answer at
+    // its next connection; it does not ask again, which the other Mac would not answer by itself a second time.
+    @Test func aMacThatMissedTheNoticeTakesTheWaitingAnswer() async throws {
+        let server = CloudSecretsFixtureServer()
+        let a = try await device(server), b = try await device(server)
+        await a.graph.catchUp()
+        pair(a, b)
+        await b.graph.catchUp()
+        await a.graph.event(notice("approval"))                   // A answers; B never hears the "vault" notice
+        #expect(await server.usedApprovals.count == 1)
+        #expect(await b.client.local.value == nil)
+        await b.graph.event(notice("hello"))                      // B is back
+        #expect(await b.client.local.value?.root == a.client.local.value?.root)
+        #expect(await b.client.local.value?.acknowledged != false)
+        #expect(await server.approvals.count == 1)                // not asked a second time
+        #expect(await nothingShown(b))
+    }
+
+    // The waiting copy opens only when a computer on this Mac's own list sealed it. Otherwise it is left alone, this Mac
+    // asks, and the page says that a click on another device is needed (that Mac answered by itself once already).
+    @Test func aWaitingAnswerFromAnUnlistedMacIsLeftAndThePageAsksForAClick() async throws {
+        let server = CloudSecretsFixtureServer()
+        let a = try await device(server), b = try await device(server)
+        await a.graph.catchUp()
+        pair(a, b)
+        _ = try await b.client.coordinator.requestApproval()      // the app is quit after asking
+        await a.graph.event(notice("approval"))
+        #expect(await server.usedApprovals.count == 1)
+        b.trust.stop(a.client.device.deviceId)
+        #expect(try await b.client.coordinator.takeWaitingAnswer() == false)
+        #expect(await b.client.local.value == nil)
+        _ = try await b.client.coordinator.requestApproval()
+        #expect(BackendCloudSecretsWords.state(await b.graph.page()) == BackendCloudSecretsWords.waitingForClick)
+        #expect(await nothingShown(b))
+    }
+
     // Point 4: the first Mac answers straight after its own set-up (the second asked while it was setting up).
     @Test func theFirstMacAnswersStraightAfterItsSetUp() async throws {
         let server = CloudSecretsFixtureServer()

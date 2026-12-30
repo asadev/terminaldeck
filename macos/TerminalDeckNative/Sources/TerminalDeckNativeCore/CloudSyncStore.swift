@@ -17,12 +17,17 @@ public final class CloudSyncStore: @unchecked Sendable {
   /// count and the lowest unlisted position are kept (CloudSyncTrustStore.swift). Changed only by tests.
   var refusedRowLimit = 1_000
   var heldRowLimit = 500
+  /// How many pieces of its slow round one `stubSettledRecords` may take (10,000 rows, or 20 ms). Changed only by tests.
+  var settledSlicesPerStep = 20
+  /// The service clock's offset beside the lock: asking the time never waits for this store's work.
+  let clockMemory: CloudSyncServiceClockMemory
 
   public init(root: URL, subject: CloudSubject, journalFault: @escaping CloudSyncFault = { _ in }) throws {
     guard root.isFileURL else { throw CloudFailure.unsafeConfiguration }
     self.root = root
     self.subject = subject
     self.journalFault = journalFault
+    clockMemory = .at(root)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     var opened: OpaquePointer?
     guard sqlite3_open_v2(root.appendingPathComponent("sync.sqlite").path, &opened, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let opened else {
@@ -62,6 +67,12 @@ public final class CloudSyncStore: @unchecked Sendable {
       try execute("CREATE INDEX IF NOT EXISTS segment_ops_op ON segment_ops(opId)")
       try execute("CREATE TABLE IF NOT EXISTS verified_ops (opId TEXT PRIMARY KEY)")
       try execute("CREATE TABLE IF NOT EXISTS segments (segmentId TEXT PRIMARY KEY, bytes BLOB NOT NULL, operationIds BLOB NOT NULL, receipt BLOB)")
+      // s30 (25 Dec): the packs still waiting for their receipt, in row order (0 to 3 rows of 30,000). Every step of a
+      // send read the whole table for them. Made once, 0.02 s on a store of the Mac mini's size.
+      try execute("CREATE INDEX IF NOT EXISTS segments_unsent ON segments(receipt) WHERE receipt IS NULL")
+      // s54 (26 Dec, measured on the Mac mini): the packs that arrived in the Cloud and still hold their content (3 rows of
+      // 74,286). `stripSettledSegments` asks for them after every step of a send or a fetch. Made once, 0.03 s there.
+      try execute("CREATE INDEX IF NOT EXISTS segments_unstripped ON segments(segmentId) WHERE receipt IS NOT NULL AND length(bytes)>4096")
       try execute("CREATE TABLE IF NOT EXISTS prepare_journal (segmentId TEXT PRIMARY KEY, bytes BLOB NOT NULL)")
       try execute("CREATE TABLE IF NOT EXISTS snapshot_records (snapshotId TEXT NOT NULL, opId TEXT NOT NULL, domain TEXT NOT NULL, bytes BLOB NOT NULL, UNIQUE(snapshotId,opId))")
       try execute("CREATE INDEX IF NOT EXISTS snapshot_domain_lookup ON snapshot_records(snapshotId,domain)")
@@ -110,6 +121,7 @@ public final class CloudSyncStore: @unchecked Sendable {
         if let old: CloudSubject = try value("subject"), old != subject { throw CloudFailure.unsafeConfiguration }
         try set("subject", subject)
       }
+      try? clockMemory.learn { try value("serviceClockOffset") }
       try splitCheckpointReceipts()
       try migrateGraphIndex()
       try collapseLocalOnlyHeads()
@@ -134,6 +146,7 @@ public final class CloudSyncStore: @unchecked Sendable {
       try execute(depth == 0 ? "COMMIT" : "RELEASE SAVEPOINT " + savepoint)
       return result
     } catch {
+      measured = [:]
       if depth == 0 { try? execute("ROLLBACK") }
       else { try? execute("ROLLBACK TO SAVEPOINT " + savepoint); try? execute("RELEASE SAVEPOINT " + savepoint) }
       throw error
@@ -224,8 +237,19 @@ public final class CloudSyncStore: @unchecked Sendable {
           guard child[0] == Data(op.domain.utf8), child[1] == Data(op.entityId.utf8) else { throw CloudFailure.invalidRequest }
         }
       }
+      // Follow only this record's ancestors. Materializing the union of every saved link for
+      // every operation made a catch-up pack rebuild the whole graph hundreds of times.
+      try execute("CREATE INDEX IF NOT EXISTS graph_probe_child ON graph_probe(child,parent)")
       for op in operations {
-        let cycles = try rows("WITH RECURSIVE edges(child,parent) AS (SELECT child,parent FROM record_links UNION SELECT child,parent FROM graph_probe), ancestry(id) AS (SELECT parent FROM edges WHERE child=? UNION SELECT edges.parent FROM edges JOIN ancestry ON edges.child=ancestry.id) SELECT id FROM ancestry WHERE id=? LIMIT 1", [Data(op.opId.utf8), Data(op.opId.utf8)])
+        let id = Data(op.opId.utf8)
+        let cycles = try rows("""
+          WITH RECURSIVE ancestry(id) AS (
+            SELECT parent FROM record_links WHERE child=?
+            UNION SELECT parent FROM graph_probe WHERE child=?
+            UNION SELECT l.parent FROM record_links l JOIN ancestry a ON l.child=a.id
+            UNION SELECT p.parent FROM graph_probe p JOIN ancestry a ON p.child=a.id
+          ) SELECT id FROM ancestry WHERE id=? LIMIT 1
+          """, [id, id, id])
         guard cycles.isEmpty else { throw CloudFailure.invalidRequest }
       }
       try execute("DELETE FROM graph_probe")
@@ -298,6 +322,7 @@ public final class CloudSyncStore: @unchecked Sendable {
       // (that would write each piece twice); nothing builds an inventory from these rows in this version.
       if stub != bytes, !Self.releasedOnAcknowledge.contains(op.domain), try !rows("SELECT opId FROM records WHERE opId=? AND bytes=?", [Data(op.opId.utf8), stub]).isEmpty {
         try execute("UPDATE records SET bytes=? WHERE opId=?", [bytes, Data(op.opId.utf8)])
+        measured = [:]
         try execute("DELETE FROM record_stubs WHERE opId=?", [Data(op.opId.utf8)])
       }
       try indexOperation(op)
@@ -317,12 +342,88 @@ public final class CloudSyncStore: @unchecked Sendable {
   func queuedCount() throws -> Int { Int(String(decoding: try rows("SELECT count(*) FROM outbox WHERE state='queued'")[0][0], as: UTF8.self)) ?? 0 }
   /// 15 Dec 2026 (CPU-SAMPLE-0.23.6.15): whether any record waits to go up (one row of the waiting-rows index).
   func hasQueued() throws -> Bool { try !rows("SELECT 1 FROM outbox WHERE state='queued' LIMIT 1").isEmpty }
+  /// fix12: how many records of each kind wait to go up (the waiting-rows index only; ~10 ms for 32,000 rows).
+  /// `upTo` (s30): counting stops there, so the question before every pack costs the same however long the queue is.
+  func queuedCounts(upTo: Int? = nil) throws -> [String: Int] {
+    var counts: [String: Int] = [:]
+    if let upTo {
+      for domain in try queuedDomains() {
+        counts[domain] = Int(String(decoding: try rows("SELECT count(*) FROM (SELECT 1 FROM outbox INDEXED BY outbox_queued_domain WHERE state='queued' AND domain=? LIMIT \(upTo))", [Data(domain.utf8)])[0][0], as: UTF8.self)) ?? 0
+      }
+      return counts
+    }
+    for row in try rows("SELECT domain,count(*) FROM outbox INDEXED BY outbox_queued_domain WHERE state='queued' GROUP BY domain") {
+      counts[String(decoding: row[0], as: UTF8.self)] = Int(String(decoding: row[1], as: UTF8.self)) ?? 0
+    }
+    return counts
+  }
+  /// fix9 C79: whether any record of these kinds waits to go up, by the waiting-rows index (one index probe per kind),
+  /// so the send loop skips the in-order walk of a tier that has nothing queued.
+  func hasQueued(domains: Set<String>) throws -> Bool {
+    guard !domains.isEmpty else { return false }
+    let names = domains.sorted()
+    return try !rows("SELECT 1 FROM outbox INDEXED BY outbox_queued_domain WHERE state='queued' AND domain IN (" +
+      names.map { _ in "?" }.joined(separator: ",") + ") LIMIT 1", names.map { Data($0.utf8) }).isEmpty
+  }
+  /// fix11 C05: how many rows of these kinds wait to go up, read through the waiting-rows index. `outbox.domain` is
+  /// stored as a BLOB, so the kinds are bound as Data (as `hasQueued(domains:)` does); a text compare finds nothing.
+  func queuedCount(domains: Set<String>) throws -> Int {
+    guard !domains.isEmpty else { return 0 }
+    let names = domains.sorted()
+    return Int(String(decoding: try rows("SELECT count(*) FROM outbox INDEXED BY outbox_queued_domain WHERE state='queued' AND domain IN (" +
+      names.map { _ in "?" }.joined(separator: ",") + ")", names.map { Data($0.utf8) })[0][0], as: UTF8.self)) ?? 0
+  }
   /// 15 Dec 2026 (CPU-SAMPLE-0.23.6.15): counts every row ADDED to the waiting lists (`kind_waiting_packs`,
   /// `refused_packs`) by this store since it opened. A read of those lists that found nothing to do stays true until a
   /// row is added (a row going away never gives work), so the engine reads them again only when this moved.
   var waitingListsAdded: Int { lock.lock(); defer { lock.unlock() }; return addedToWaitingLists }
   func noteAddedToWaitingLists() { lock.lock(); addedToWaitingLists &+= 1; lock.unlock() }
   private var addedToWaitingLists = 0
+  /// s54 (26 Dec, measured on the Mac mini: 36 % of a core): the saved-password records that entered the send queue since
+  /// it was last looked through for an older key. Which key a record is sealed with never changes, so one look per record
+  /// and key is enough; every step of a send read and opened all of them (4,978 records, 57 MB). In memory only: a new
+  /// launch, a new key and other kinds look through the whole queue again.
+  struct EpochCheck: Sendable { let epoch: Int, domains: Set<String>; var whole = true, added: Set<String> = [] }
+  private var epochCheck: EpochCheck?
+  /// What is still to be looked at for `epoch`: everything (`whole`), or the records added since the last look.
+  func toCheckEpoch(_ epoch: Int, domains: Set<String>) -> EpochCheck {
+    lock.lock()
+    defer { lock.unlock() }
+    if let known = epochCheck, known.epoch == epoch, known.domains == domains { return known }
+    let fresh = EpochCheck(epoch: epoch, domains: domains)
+    epochCheck = fresh
+    return fresh
+  }
+  /// `done` was looked at and what is older has left the queue. What was added meanwhile stays for the next look.
+  func checkedEpoch(_ done: EpochCheck) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard epochCheck?.epoch == done.epoch, epochCheck?.domains == done.domains else { return }
+    epochCheck?.whole = false
+    epochCheck?.added.subtract(done.added)
+  }
+  /// A record enters the send queue: a new one, or one that was parked. Inside a save that is taken back it is only looked
+  /// for once more and not found.
+  func noteToCheckEpoch(_ opId: String, domain: String) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard epochCheck?.domains.contains(domain) == true else { return }
+    epochCheck?.added.insert(opId)
+  }
+  /// The content of the queued records a look must open.
+  func queuedToCheckEpoch(_ check: EpochCheck) throws -> [Data] {
+    let names = check.domains.sorted()
+    guard !names.isEmpty else { return [] }
+    if check.whole {
+      return try rows("SELECT r.bytes FROM outbox JOIN records r ON r.opId=outbox.opId WHERE outbox.state='queued' AND outbox.domain IN (" + names.map { _ in "?" }.joined(separator: ",") + ")",
+        names.map { Data($0.utf8) }).map { $0[0] }
+    }
+    return try check.added.sorted().compactMap {
+      try rows("SELECT r.bytes FROM outbox JOIN records r ON r.opId=outbox.opId WHERE outbox.opId=? AND outbox.state='queued'", [Data($0.utf8)]).first?[0]
+    }
+  }
+  /// The receipts' index by position is there (`settleOwnListedPacks`).
+  var receiptsIndexed = false
   /// 14 Dec (SYNC-DRAIN.md): queued records of `domain` whose record id `leftOut` names leave the send queue: state
   /// 'left-out', which nothing sends, counts as waiting or lists as a gap. Nothing is deleted (the rows stay) and no
   /// removal is made, here or in the Cloud. A record sealed into a pack that still waits for its receipt is not touched:
@@ -343,6 +444,7 @@ public final class CloudSyncStore: @unchecked Sendable {
       guard !named.isEmpty else { continue }
       try transaction {
         for id in named { try execute("UPDATE outbox SET state='left-out' WHERE opId=? AND state='queued'", [id]) }
+        measured = [:]
       }
       total += named.count
     }
@@ -358,61 +460,166 @@ public final class CloudSyncStore: @unchecked Sendable {
       if let snapshotPage, !unattributed.isEmpty {
         try set("unattributedProtectedFiles:" + snapshotPage, unattributed)
       }
+      var added: [String] = []
       for op in operations {
         let verified = try !rows("SELECT opId FROM verified_ops WHERE opId=?", [Data(op.opId.utf8)]).isEmpty
         let state = verified ? "acknowledged" : "queued"
         try execute("INSERT OR IGNORE INTO outbox(opId,domain,entityId,parents,payloadRef,state) VALUES (?,?,?,?,?,CAST(? AS TEXT))",
           [Data(op.opId.utf8), Data(op.domain.utf8), Data(op.entityId.utf8), try CloudSyncCanonical.encode(op.parents), Data(), Data(state.utf8)])
+        if sqlite3_changes(db) > 0, state == "queued" { added.append(op.opId); noteToCheckEpoch(op.opId, domain: op.domain) }
       }
       // Mac-next 2: setup pages discard this receipt; counting and summing the whole queue for each of thousands
       // of pages made the first saved copy quadratic.
-      if snapshotPage != nil { return .init(operationIds: operations.map(\.opId), queued: 0, bytes: 0, savedAt: CloudSyncBytes.now()) }
+      if snapshotPage != nil { measured = [:]; return .init(operationIds: operations.map(\.opId), queued: 0, bytes: 0, savedAt: CloudSyncBytes.now()) }
       // 0.23.4 (fault 2): the same shortcut for every handover. Summing the bytes of the WHOLE queue at each call
       // read every waiting record (7 GB on the Mac mini) for each 16 project-folder pieces: 111 % CPU and a crawl.
       // `bytes` is now what THIS call queued (nobody reads the old total); `queued` is a count over the waiting
       // rows' own index.
       var mine = files.reduce(Int64(0)) { $0 + $1.bytes }
+      let new = Set(added)
       for op in operations {
-        mine += Int64(String(decoding: try rows("SELECT length(bytes) FROM records WHERE opId=?", [Data(op.opId.utf8)]).first?[0] ?? Data(), as: UTF8.self)) ?? 0
+        let length = Int64(String(decoding: try rows("SELECT length(bytes) FROM records WHERE opId=?", [Data(op.opId.utf8)]).first?[0] ?? Data(), as: UTF8.self)) ?? 0
+        mine += length
+        if new.contains(op.opId) { noteQueued(op.domain, bytes: length) }
       }
       return .init(operationIds: operations.map(\.opId), queued: try queuedCount(), bytes: mine, savedAt: CloudSyncBytes.now())
     }
   }
   /// 0.23.4 (fault 1): bytes of `domain`'s records waiting to go up (every kind when nil), counted in pages only until
   /// they pass `stopAfter`: asking costs a bounded walk of the waiting rows, however long the queue is.
+  /// s31 (26 Dec, measured): the owner of a full queue asked every 10 s, for days, and each time up to 6,000 waiting
+  /// records were looked up. The walk now ends with the whole number when the queue ends within `measureOn` more bytes,
+  /// and that number is carried on: what is queued adds to it, what is acknowledged leaves it. Every other change of the
+  /// queue, a rolled back save, `measuredRows` changes or half an hour drop it, and the next question walks again.
+  static let measureOn: Int64 = 16 * 1024 * 1024
+  static let measuredRows = 4_096
+  static let measuredFor: TimeInterval = 1_800
+  private struct Measured { var bytes: Int64; var changes = 0; let since: TimeInterval }
+  private var measured: [String: Measured] = [:]
+  /// The queue of every kind is walked again at the next question.
+  func forgetMeasured() { lock.lock(); measured = [:]; lock.unlock() }
+  func noteQueued(_ domain: String, bytes: Int64) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard var known = measured[domain] else { return }
+    known.bytes += bytes; known.changes += 1
+    measured[domain] = known.bytes >= 0 && known.changes < Self.measuredRows ? known : nil
+  }
   func queuedBytes(domain: String?, stopAfter: Int64) throws -> Int64 {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let domain else {
+      // Kind by kind (s30): the walk of all kinds in row order passes every record already sent.
+      var all: Int64 = 0
+      for kind in try queuedDomains() where all <= stopAfter { all += try queuedBytes(domain: kind, stopAfter: stopAfter - all) }
+      return all
+    }
+    let now = ProcessInfo.processInfo.systemUptime
+    if let known = measured[domain], now - known.since < Self.measuredFor { return known.bytes }
+    measured[domain] = nil
+    let end = stopAfter > .max - Self.measureOn || stopAfter <= 0 ? stopAfter : stopAfter + Self.measureOn
     var total: Int64 = 0, after: Int64 = 0
-    let scope = domain == nil ? "" : " AND o.domain=?"
-    while total <= stopAfter {
-      let page = try rows("SELECT o.rowid,length(r.bytes) FROM outbox o JOIN records r ON r.opId=o.opId WHERE o.state='queued'" + scope +
-        " AND o.rowid>CAST(? AS INTEGER) ORDER BY o.rowid LIMIT 512", (domain.map { [Data($0.utf8)] } ?? []) + [Data(String(after).utf8)])
+    while total <= end {
+      let page = try rows("SELECT o.rowid,length(r.bytes) FROM outbox o INDEXED BY outbox_queued_domain JOIN records r ON r.opId=o.opId WHERE o.state='queued' AND o.domain=?" +
+        " AND o.rowid>CAST(? AS INTEGER) ORDER BY o.rowid LIMIT 512", [Data(domain.utf8), Data(String(after).utf8)])
       for row in page { total += Int64(String(decoding: row[1], as: UTF8.self)) ?? 0 }
-      guard page.count == 512, let last = page.last, let next = Int64(String(decoding: last[0], as: UTF8.self)) else { break }
+      guard page.count == 512, let last = page.last, let next = Int64(String(decoding: last[0], as: UTF8.self)) else {
+        // Inside a save the rows may still be taken back: only what is saved is carried on.
+        if transactionDepth == 0 { measured[domain] = .init(bytes: total, since: now) }
+        break
+      }
       after = next
     }
     return total
   }
   /// `sendable` leaves out records handed over with a file that is not on this Mac: they stay queued (and are
   /// reported) until the file arrives, instead of failing every send of the queue behind them.
-  func pending(limit: Int? = nil, domains: Set<String>? = nil, deviceId: String? = nil, sendable: Bool = false) throws -> [CloudOperation] {
-    let query = try pendingQuery(limit: limit, domains: domains, deviceId: deviceId, sendable: sendable)
-    return try rows(query.sql, query.args).map { try JSONDecoder().decode(CloudOperation.self, from: $0[0]) }
+  /// `skippingSegments` (d24 U2): records sealed in these own packs, whose read-back still runs, are not read again.
+  func pending(limit: Int? = nil, domains: Set<String>? = nil, deviceId: String? = nil, sendable: Bool = false, skippingSegments: [String] = []) throws -> [CloudOperation] {
+    lock.lock()
+    let contents: [Data]
+    do {
+      defer { lock.unlock() }
+      contents = try pendingRows(limit: limit, domains: domains, deviceId: deviceId, sendable: sendable, skippingSegments: skippingSegments).map { try pendingContent($0.row) }
+    }
+    return try contents.map { try JSONDecoder().decode(CloudOperation.self, from: $0) }
   }
-  /// The send loop's read of the queue, in queue order. 0.23.4 CPU (23 Nov): `NOT INDEXED` keeps it a walk of the outbox
-  /// in row order that stops after `limit` rows. The waiting-rows index (`outbox_queued_domain`) otherwise led SQLite to
-  /// take EVERY waiting record of the named kinds (208,000 on the Mac mini), ask the parked and pack questions for each,
-  /// and sort them all with their content (9 GB) to return 256: about 35-50 minutes of CPU per pack of 5 pieces.
-  func pendingQuery(limit: Int? = nil, domains: Set<String>? = nil, deviceId: String? = nil, sendable: Bool = false) throws -> (sql: String, args: [Data]) {
+  /// s30 (25 Dec): the records of one pack. `first` are read; when they hold `enough` bytes they are enough, otherwise
+  /// the read goes on where it stopped, up to 256 records or `most` bytes (what a pack may hold), so nothing is read or
+  /// decoded twice. `oneKind` counts only the leading records of the first record's kind (a pack holds one kind).
+  func pendingForPack(first: Int, enough: Int, most: Int, oneKind: Bool, domains: Set<String>, deviceId: String?, skippingSegments: [String]) throws -> [CloudOperation] {
+    lock.lock()
+    var contents: [Data] = []
+    do {
+      defer { lock.unlock() }
+      let few = try pendingRows(limit: first, domains: domains, deviceId: deviceId, sendable: true, skippingSegments: skippingSegments)
+      contents = try few.map { try pendingContent($0.row) }
+      if few.count == first, let kind = few.first?.domain {
+        let leading = oneKind ? few.prefix { $0.domain == kind }.count : few.count
+        if contents.prefix(leading).reduce(0, { $0 + $1.count }) < enough {
+          var held = zip(few, contents).reduce(0) { $0 + ($1.0.domain == kind ? $1.1.count : 0) }
+          for next in try pendingRows(limit: 256, domains: domains, deviceId: deviceId, sendable: true, skippingSegments: skippingSegments).dropFirst(first) {
+            guard held <= most else { break }
+            let bytes = try pendingContent(next.row)
+            contents.append(bytes)
+            if next.domain == kind { held += bytes.count }
+          }
+        }
+      }
+    }
+    return try contents.map { try JSONDecoder().decode(CloudOperation.self, from: $0) }
+  }
+  private func pendingContent(_ row: Int64) throws -> Data {
+    guard let bytes = try rows("SELECT r.bytes FROM outbox JOIN records r ON r.opId=outbox.opId WHERE outbox.rowid=CAST(? AS INTEGER)", [Data(String(row).utf8)]).first else { throw CloudFailure.unavailable }
+    return bytes[0]
+  }
+  /// The kinds that have records waiting to go up: one probe of the waiting-rows index per kind.
+  func queuedDomains() throws -> [String] {
+    var names: [String] = [], last: Data?
+    while let row = try rows("SELECT domain FROM outbox INDEXED BY outbox_queued_domain WHERE state='queued'" + (last == nil ? "" : " AND domain>?") + " ORDER BY domain LIMIT 1", last.map { [$0] } ?? []).first {
+      names.append(String(decoding: row[0], as: UTF8.self)); last = row[0]
+    }
+    return names
+  }
+  /// The waiting rows to send next, in queue order across the kinds, without their content.
+  /// s30 (25 Dec, profile of 0.23.7.26): the walk of the whole outbox in row order passed every record already sent
+  /// (175,000 on the Mac mini) for each pack. The waiting-rows index holds (kind, row), so ONE kind's waiting rows come
+  /// from it in queue order, unsorted, and end at the limit; the few kinds are then merged by row. Each kind is asked on
+  /// its own: asked for several at once, SQLite takes every waiting row and sorts them all (0.23.4, 23 Nov).
+  func pendingRows(limit: Int? = nil, domains: Set<String>? = nil, deviceId: String? = nil, sendable: Bool = false, skippingSegments: [String] = []) throws -> [(row: Int64, domain: String)] {
     if let limit, !(1...256).contains(limit) { throw CloudFailure.invalidRequest }
-    let names = domains?.sorted()
-    let predicate = (names.map { " AND outbox.domain IN (" + $0.map { _ in "?" }.joined(separator: ",") + ")" } ?? "") +
-      (sendable ? " AND NOT EXISTS (SELECT 1 FROM outbox_files f WHERE f.opId=outbox.opId AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.blobId=f.blobId))" +
+    lock.lock()
+    defer { lock.unlock() }
+    var found: [(row: Int64, domain: String)] = []
+    for domain in try queuedDomains() where domains?.contains(domain) ?? true {
+      // With enough rows in hand, a later kind only counts with rows before the last of them.
+      let before = limit.flatMap { found.count == $0 ? found.last?.row : nil } ?? Int64.max
+      let query = pendingQuery(limit: limit, domain: domain, before: before, deviceId: deviceId, sendable: sendable, skippingSegments: skippingSegments)
+      let more = try rows(query.sql, query.args)
+      guard !more.isEmpty else { continue }
+      for row in more {
+        guard let id = Int64(String(decoding: row[0], as: UTF8.self)) else { throw CloudFailure.unavailable }
+        found.append((id, domain))
+      }
+      found.sort { $0.row < $1.row }
+      if let limit { found = Array(found.prefix(limit)) }
+    }
+    return found
+  }
+  func pendingQuery(limit: Int?, domain: String, before: Int64 = .max, deviceId: String? = nil, sendable: Bool = false, skippingSegments: [String] = []) -> (sql: String, args: [Data]) {
+    let files = sendable ? " AND NOT EXISTS (SELECT 1 FROM outbox_files f WHERE f.opId=outbox.opId AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.blobId=f.blobId))" +
         // Round 5 S1: later edits of the same record wait behind one parked on the send side.
         // A permanent (id-conflict) park makes nothing wait (round 6 M3).
-        " AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.state='parked' AND p.domain=outbox.domain AND p.entityId=outbox.entityId AND p.rowid<outbox.rowid AND NOT EXISTS (SELECT 1 FROM parked_sends ps WHERE ps.opId=p.opId AND ps.permanent=1))" : "")
+        " AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.state='parked' AND p.domain=outbox.domain AND p.entityId=outbox.entityId AND p.rowid<outbox.rowid AND NOT EXISTS (SELECT 1 FROM parked_sends ps WHERE ps.opId=p.opId AND ps.permanent=1))" : ""
     let ownership = deviceId == nil ? "" : " AND NOT EXISTS (SELECT 1 FROM segment_ops so LEFT JOIN segment_bindings sb ON so.segmentId=sb.segmentId WHERE so.opId=outbox.opId AND coalesce(sb.retired,0)=0 AND (sb.deviceId IS NULL OR sb.deviceId!=?))"
+    let sealed = skippingSegments.isEmpty ? "" : " AND NOT EXISTS (SELECT 1 FROM segment_ops sent WHERE sent.opId=outbox.opId AND sent.segmentId IN (" +
+      skippingSegments.map { _ in "?" }.joined(separator: ",") + "))"
+    var args = [Data(domain.utf8), Data(String(before).utf8)]
+    if let deviceId { args.append(Data(deviceId.utf8)) }
+    args += skippingSegments.map { Data($0.utf8) }
     // The queue names records; their content is the single copy in `records` (round 5 item B).
-    return ("SELECT r.bytes FROM outbox NOT INDEXED JOIN records r ON r.opId=outbox.opId WHERE outbox.state='queued'" + predicate + ownership + " ORDER BY outbox.rowid" + (limit.map { " LIMIT \($0)" } ?? ""), (names ?? []).map { Data($0.utf8) } + (deviceId.map { [Data($0.utf8)] } ?? []))
+    return ("SELECT outbox.rowid FROM outbox INDEXED BY outbox_queued_domain WHERE outbox.state='queued' AND outbox.domain=? AND outbox.rowid<CAST(? AS INTEGER)" +
+      " AND EXISTS (SELECT 1 FROM records r WHERE r.opId=outbox.opId)" + files + ownership + sealed + " ORDER BY outbox.rowid" + (limit.map { " LIMIT \($0)" } ?? ""), args)
   }
   func saveSegment(_ segment: CloudSegment, operationIds: [String], deviceId: String? = nil) throws {
     try transaction {
@@ -431,7 +638,7 @@ public final class CloudSyncStore: @unchecked Sendable {
       let previous: String? = try value("activeOutboxDevice")
       if previous != device {
         if previous != nil { try set("changedOutboxRegistration", device) }
-        if try queuedCount() > 0 { try set("deviceReconciliation", device) }
+        if try hasQueued() { try set("deviceReconciliation", device) }
         try set("activeOutboxDevice", device)
       }
     }
@@ -444,15 +651,25 @@ public final class CloudSyncStore: @unchecked Sendable {
   func retireSegment(_ id: String) throws {
     try execute("INSERT INTO segment_bindings(segmentId,deviceId,retired) VALUES (?,CAST('legacy' AS BLOB),1) ON CONFLICT(segmentId) DO UPDATE SET retired=1", [Data(id.utf8)])
   }
+  /// d24 U9: whether the send loop still sends this own pack (the rule of `unacknowledged` below). A pack that was retired,
+  /// sealed for another device id, or whose records all left the queue never gets an acknowledgement.
+  func goesUpAgain(_ id: String, deviceId: String) throws -> Bool {
+    try !rows("SELECT 1 FROM segments s JOIN segment_bindings b ON b.segmentId=s.segmentId WHERE s.segmentId=? AND s.receipt IS NULL AND b.deviceId=? AND b.retired=0 AND EXISTS (SELECT 1 FROM segment_ops so JOIN outbox o ON o.opId=so.opId WHERE so.segmentId=s.segmentId AND o.state='queued')",
+      [Data(id.utf8), Data(deviceId.utf8)]).isEmpty
+  }
   /// `skippingDomains` (13 Dec, SYNC-PARK.md): packs of these kinds are passed over (a held Code backup pack and any
   /// later pack of its kind, so the order inside the kind stays).
-  func unacknowledged(allowSecrets: Bool = true, deviceId: String? = nil, skippingDomains: Set<String> = []) throws -> [(CloudSegment, [String])] {
+  /// `skippingSegments` (d24 U2): packs the Cloud already took whose read-back still runs; the next pack after them.
+  func unacknowledged(allowSecrets: Bool = true, deviceId: String? = nil, skippingDomains: Set<String> = [], skippingSegments: [String] = []) throws -> [(CloudSegment, [String])] {
     var offset = 0
     while true {
       let ownership = deviceId == nil ? "" : " AND EXISTS (SELECT 1 FROM segment_bindings own WHERE own.segmentId=segments.segmentId AND own.deviceId=?)"
-      let page = try rows("SELECT bytes,operationIds FROM segments WHERE receipt IS NULL" + ownership + " AND NOT EXISTS (SELECT 1 FROM segment_bindings WHERE segment_bindings.segmentId=segments.segmentId AND retired=1) AND EXISTS (SELECT 1 FROM segment_ops JOIN outbox ON segment_ops.opId=outbox.opId WHERE segment_ops.segmentId=segments.segmentId AND outbox.state='queued') ORDER BY rowid LIMIT 64 OFFSET \(offset)", deviceId.map { [Data($0.utf8)] } ?? [])
+      // Which packs first, then the content (up to 350 KB each) of the one that goes.
+      let page = try rows("SELECT segmentId FROM segments WHERE receipt IS NULL" + ownership + " AND NOT EXISTS (SELECT 1 FROM segment_bindings WHERE segment_bindings.segmentId=segments.segmentId AND retired=1) AND EXISTS (SELECT 1 FROM segment_ops JOIN outbox ON segment_ops.opId=outbox.opId WHERE segment_ops.segmentId=segments.segmentId AND outbox.state='queued') ORDER BY rowid LIMIT 64 OFFSET \(offset)", deviceId.map { [Data($0.utf8)] } ?? [])
       if page.isEmpty { return [] }
       for row in page {
+        if skippingSegments.contains(String(decoding: row[0], as: UTF8.self)) { continue }
+        guard let row = try rows("SELECT bytes,operationIds FROM segments WHERE segmentId=?", [row[0]]).first else { continue }
         let segment = try JSONDecoder().decode(CloudSegment.self, from: row[0])
         if !skippingDomains.isDisjoint(with: segment.descriptor.domains) { continue }
         if allowSecrets || segment.descriptor.storageClass == .brain {
@@ -469,6 +686,9 @@ public final class CloudSyncStore: @unchecked Sendable {
     try transaction {
       try execute("UPDATE segments SET receipt=? WHERE segmentId=?", [try CloudSyncCanonical.encode(receipt), Data(receipt.segmentId.utf8)])
       for id in ids {
+        if !measured.isEmpty, let row = try rows("SELECT o.domain,length(r.bytes) FROM outbox o JOIN records r ON r.opId=o.opId WHERE o.opId=? AND o.state='queued'", [Data(id.utf8)]).first {
+          noteQueued(String(decoding: row[0], as: UTF8.self), bytes: -(Int64(String(decoding: row[1], as: UTF8.self)) ?? 0))
+        }
         try execute("UPDATE outbox SET state='acknowledged' WHERE opId=?", [Data(id.utf8)])
         try recordReceipt(id, seq: receipt.seq, committedAt: receipt.receipt.committedAt)
       }
@@ -552,6 +772,7 @@ public final class CloudSyncStore: @unchecked Sendable {
       // receipted: this Mac's own record with that id was never sent.
       for op in remembering ?? operations {
         try execute("UPDATE outbox SET state='acknowledged' WHERE opId=?", [Data(op.opId.utf8)])
+        if sqlite3_changes(db) > 0 { measured = [:] }
         try execute("INSERT OR IGNORE INTO verified_ops(opId) VALUES (?)", [Data(op.opId.utf8)])
         try recordReceipt(op.opId, seq: seq, committedAt: committedAt)
       }

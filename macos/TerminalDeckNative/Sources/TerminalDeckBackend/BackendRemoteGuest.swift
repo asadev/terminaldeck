@@ -53,6 +53,8 @@ public actor BackendRemoteGuest {
     private var generation = UUID()
     private var attempts = 0
     private var everWelcomed = false
+    /// The other machine said this one is not allowed in (removed, or never let in): not the same as waiting for an approval.
+    private var refusedThere = false
     private var connectedAt: Double = 0
     private var windowTasks: [String: Task<Void, Never>] = [:]
     private var phase: BackendMachineConnectionPhase = .offline
@@ -83,7 +85,9 @@ public actor BackendRemoteGuest {
     /// The host said `link.only`: nothing app-level comes on the relay, nothing is held for its marker.
     private var hostOnly = false
     private var hostMoved = false
-    private var held: [String] = []
+    private var held: [String] = [], heldBytes = 0
+    /// Handles the link's messages one by one, in the order they came (`linkInbox`).
+    private var linkReader: Task<Void, Never>?
     private var waiting: [String] = []
     private var waitingBytes = 0
     private var ownCandidates: [String]? = []
@@ -148,12 +152,17 @@ public actor BackendRemoteGuest {
     }
     /// Tests: one host frame as if it arrived on the current link.
     func feedForTest(_ text: String) async throws { stopped = false; try await frame(text, epoch: generation) }
+    /// Tests: a direct link that is up (`hostOnly`: nothing waits for the host's marker); answers where its messages arrive.
+    func linkForTest(hostOnly only: Bool) -> @Sendable (Data, BackendLinkLane) -> Void {
+        stopped = false; stage = .moved; hostOnly = only
+        return linkInbox(generation)
+    }
     private func frame(_ text: String, epoch: UUID, viaLink: Bool = false) async throws {
         guard epoch == generation, !stopped else { return }
         // The link's own frames (contract §2, §5): on the relay; from a link-only host late candidates also on the link.
         if text.hasPrefix(#"{"t":"link."#), let value = try? NativeRPCValue.parseJSON(Data(text.utf8)) {
             if viaLink, !(hostOnly && value["t"].string == "link.peer") { return }
-            if value["t"].string == "link.moved" { hostMovedArrived(epoch); return }
+            if value["t"].string == "link.moved" { await hostMovedArrived(epoch); return }
             if value["t"].string == "link.peer" { await signal(value, epoch: epoch) }
             return
         }
@@ -167,7 +176,7 @@ public actor BackendRemoteGuest {
         }
         switch type {
         case "welcome":
-            phase = .online; reason = nil; retryAt = nil; everWelcomed = true; connectedAt = Date().timeIntervalSince1970 * 1000
+            phase = .online; reason = nil; retryAt = nil; everWelcomed = true; refusedThere = false; connectedAt = Date().timeIntervalSince1970 * 1000
             sessions = value["sessions"].elements ?? []; folders = value["folders"].elements?.compactMap(\.string)
             machineRef = Self.machineHeader(value) ?? machineRef
             capabilities = Set(value["capabilities"].elements?.compactMap(\.string) ?? [])
@@ -237,8 +246,13 @@ public actor BackendRemoteGuest {
             // Only a refusal of the link itself (no rid: the hello, a revoked device) ends it. A refusal that answers one
             // request (it carries that request's rid: "this Mac needs Full control to click") fails that request only;
             // dropping the link for it made the viewer ask again on reconnect, forever (Reviewer, 31 Oct).
-            if value["rid"] == .missing, ["unauthorized", "unauthenticated"].contains(value["code"].string ?? "") {
-                phase = value["code"].string == "unauthorized" && !everWelcomed ? .awaitingApproval : .error
+            // After the welcome "unauthorized" is always about one message, also without a rid: a Mac that gave this one
+            // Look only or Work refuses `window.holds` that way right after every welcome. A host that no longer wants
+            // this device closes the connection itself.
+            let refused = value["code"].string
+            if value["rid"] == .missing, refused == "unauthenticated" || refused == "unauthorized" && phase != .online {
+                refusedThere = refused == "unauthorized" && Self.saysNotAllowed(message)
+                phase = refused == "unauthorized" && !everWelcomed && !refusedThere ? .awaitingApproval : .error
                 reason = message; await announce()
                 await drop(message, reconnect: true, preservePhase: true)
             }
@@ -410,7 +424,8 @@ public actor BackendRemoteGuest {
         // The link belongs to this sealed connection and goes with it.
         linkTimer?.cancel(); linkTimer = nil; pongDue?.cancel(); pongDue = nil
         let ending = link; link = nil; ending?.close()
-        stage = .none; hostOnly = false; hostMoved = false; held = []; waiting = []; waitingBytes = 0; ownCandidates = []; linkPath = ""
+        linkReader?.cancel(); linkReader = nil
+        stage = .none; hostOnly = false; hostMoved = false; held = []; heldBytes = 0; waiting = []; waitingBytes = 0; ownCandidates = []; linkPath = ""
         for task in windowTasks.values { task.cancel() }; windowTasks = [:]
         await channel?.close(); channel = nil
         for request in pending.values { request.timeout.cancel(); request.continuation.resume(throwing: NativeRPCError(code: "machine-offline", message: message)) }; pending = [:]
@@ -418,14 +433,24 @@ public actor BackendRemoteGuest {
         if connectedAt != 0 && Date().timeIntervalSince1970 * 1000 - connectedAt >= 60000 { attempts = 0 }; connectedAt = 0
         reason = stopped ? nil : message; sessions = []; ports = []; copilot = .null
         if !stopped && reconnect {
-            // Never more than 30 s between tries (learning 10).
-            let ceiling = phase == .awaitingApproval ? 2000 : min(30000, 1000 * (1 << min(attempts, 5)))
+            let ceiling = Self.retryCeiling(attempts: attempts, awaitingApproval: phase == .awaitingApproval, refused: refusedThere && phase == .error)
             let delay = Int.random(in: (ceiling / 2)...ceiling); attempts += 1
             retryAt = Date().timeIntervalSince1970 * 1000 + Double(delay)
             retry?.cancel(); retry = Task { [weak self] in try? await Task.sleep(for: .milliseconds(delay)); guard !Task.isCancelled else { return }; await self?.beginDial() }
         } else { retryAt = nil }
         await announce()
     }
+    /// The most milliseconds before the next try. Never more than 30 s (learning 10), except where only a person at the
+    /// other machine can change the answer: an approval is asked for every 2 s while somebody is likely there (the first
+    /// minute), then ever more slowly, and a refusal too, both at most every five minutes. A wake, a new network
+    /// (`nudge`) and a press on Connect always try at once.
+    static func retryCeiling(attempts: Int, awaitingApproval: Bool, refused: Bool) -> Int {
+        if awaitingApproval { return attempts < 40 ? 2_000 : min(300_000, 2_000 << min(attempts - 40, 8)) }
+        return min(refused ? 300_000 : 30_000, 1_000 << min(attempts, refused ? 9 : 5))
+    }
+    /// The words a host uses for a device it does not let in (`BackendRemoteTrustStore.verify`, the reach hello).
+    static func saysNotAllowed(_ message: String) -> Bool { message.contains("not allowed in") || message.contains("can no longer reach") }
+
     private func announce() async { await onState(state()) }
     /// The network came back or the Mac woke: a link that is waiting to retry dials now, with a fresh backoff.
     /// Never a second dial: `beginDial` sets `channel` before it suspends, and a retry task that already woke runs
@@ -470,10 +495,7 @@ extension BackendRemoteGuest {
                 candidate: { [weak self] sdp, mid, index in Task { await self?.ownCandidate(sdp, mid: mid, index: index, epoch: epoch) } },
                 open: { [weak self] path in Task { await self?.linkOpened(path, epoch: epoch) } },
                 closed: { [weak self] why in Task { await self?.linkClosedByPeer(why, epoch: epoch) } },
-                message: { [weak self] data, lane in
-                    let text = String(decoding: data, as: UTF8.self)
-                    Task { await self?.linkMessage(text, lane: lane, epoch: epoch) }
-                })
+                message: linkInbox(epoch))
             let made: any BackendLinkAnswerConnection
             do { made = try answerer.answer(servers: Array(servers), policy: policy, events: events) }
             catch { await linkUnreachable(epoch, why: "this Mac could not start a direct link"); return }
@@ -536,24 +558,57 @@ extension BackendRemoteGuest {
         await announce()
     }
 
+    /// Where the link's messages arrive (the library calls one at a time, in order): one stream with one reader, as the
+    /// host's side of the link has it. A task per message could run them in another order, which swapped pieces of a
+    /// terminal's output or of a forwarded port.
+    private func linkInbox(_ epoch: UUID) -> @Sendable (Data, BackendLinkLane) -> Void {
+        let (stream, feed) = AsyncStream<(Data, BackendLinkLane)>.makeStream()
+        let inbox = BackendRemoteLinkInbox()
+        linkReader?.cancel()
+        linkReader = Task { [weak self] in
+            for await (data, lane) in stream {
+                guard let self, !Task.isCancelled else { return }
+                await self.linkMessage(String(decoding: data, as: UTF8.self), lane: lane, epoch: epoch)
+                inbox.remove(data.count)
+            }
+        }
+        return { [weak self] data, lane in
+            if inbox.add(data.count) > Self.mostInboxBytes {
+                feed.finish()   // nothing after the gap is handled
+                Task { await self?.linkFailed(epoch, why: "too much waited to be handled") }
+                return
+            }
+            feed.yield((data, lane))
+        }
+    }
+
     /// One message off the link: video at once; `td.ctl` after the host's marker (an older host), at once (link only).
     private func linkMessage(_ text: String, lane: BackendLinkLane, epoch: UUID) async {
         guard epoch == generation, stage == .answering || stage == .moved else { return }
+        // Anything that came proves the link lives; the pong itself may still wait behind a burst.
+        pongDue?.cancel(); pongDue = nil
         if lane != .control {
             guard text.hasPrefix(#"{"t":"sims.video""#) else { return }
             try? await frame(text, epoch: epoch, viaLink: true)
             return
         }
-        if !hostOnly, !hostMoved { held.append(text); return }
+        if !hostOnly, !hostMoved {
+            heldBytes += text.utf8.count
+            guard heldBytes <= Self.mostInboxBytes else { await linkFailed(epoch, why: "too much waited for the hand-over"); return }
+            held.append(text)
+            return
+        }
         try? await frame(text, epoch: epoch, viaLink: true)
     }
 
-    fileprivate func hostMovedArrived(_ epoch: UUID) {
-        guard epoch == generation, !hostMoved else { return }
-        hostMoved = true
-        let waiting = held
-        held = []
-        Task { for text in waiting { try? await self.frame(text, epoch: epoch, viaLink: true) } }
+    /// What was held goes first; what comes meanwhile is held behind it, so the order stays.
+    fileprivate func hostMovedArrived(_ epoch: UUID) async {
+        while epoch == generation, !hostMoved {
+            if held.isEmpty { hostMoved = true; return }
+            let waiting = held
+            held = []; heldBytes = 0
+            for text in waiting { try? await frame(text, epoch: epoch, viaLink: true) }
+        }
     }
 
     fileprivate func linkDeadline(_ epoch: UUID, stage expected: LinkStage) async {

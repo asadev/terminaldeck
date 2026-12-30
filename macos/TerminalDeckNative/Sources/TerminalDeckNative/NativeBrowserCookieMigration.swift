@@ -235,7 +235,9 @@ final class NativeBrowserCookieMigration {
     private struct AttributeFailure: Error {}
 
     /// Cloud imports use the same validated attributes as the one-time migration.
-    func cloudCookie(_ row: CloudBrowserCookie) throws -> HTTPCookie { try makeCookie(.init(cloud: row)) }
+    func cloudCookie(_ row: CloudBrowserCookie) throws -> HTTPCookie {
+        try makeCookie(.init(cloud: row))
+    }
     func cloudAttributesMatch(_ saved: HTTPCookie, _ wanted: HTTPCookie) -> Bool { sameAttributes(saved, wanted) }
 
     private func makeCookie(_ row: TerminalDeckCookieMigration.Cookie) throws -> HTTPCookie {
@@ -248,13 +250,15 @@ final class NativeBrowserCookieMigration {
         if row.secure { properties[.secure] = "TRUE" }
         if row.httpOnly { properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
         if let expiry = row.expires { properties[.expires] = expiry }
-        else { properties[.discard] = "TRUE" }
+        // Decision: an expiry makes a cookie persistent; only undated cookies are session cookies.
+        let sessionOnly = row.expires == nil
+        if sessionOnly { properties[.discard] = "TRUE" }
         if row.sameSite != .unspecified { properties[.sameSitePolicy] = row.sameSite.rawValue }
         guard let cookie = HTTPCookie(properties: properties),
               cookie.domain.lowercased() == (row.domainCookie ? "." : "") + row.host.lowercased(),
               cookie.name == row.name, cookie.value == row.value, cookie.path == row.path,
               cookie.isSecure == row.secure, cookie.isHTTPOnly == row.httpOnly,
-              cookie.isSessionOnly == (row.expires == nil),
+              cookie.isSessionOnly == sessionOnly,
               expirationMatches(cookie.expiresDate, row.expires),
               site(cookie) == (row.sameSite == .unspecified ? nil : row.sameSite.rawValue) else { throw AttributeFailure() }
         return cookie

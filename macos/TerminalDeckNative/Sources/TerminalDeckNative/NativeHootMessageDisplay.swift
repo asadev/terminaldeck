@@ -118,13 +118,34 @@ enum HootTurnEnd: Equatable {
     static func thumbnail(path: String, localCapture: Bool, dataRoot: URL? = nil) -> NSImage? {
         guard localCapture else { return nil }
         let root = dataRoot ?? AppModel.shared.engine.configuration.engineDataDirectory
-        guard let canonical = allowedPath(path, folders: allowedFolders(dataRoot: root)) else { return nil }
+        let folders = allowedFolders(dataRoot: root)
+        let requested = allowedPath(path, folders: folders) ?? arrivedScreenshotPath(path, dataRoot: root)
+        guard let requested, let canonical = allowedPath(requested, folders: folders) else { return nil }
         if let image = cache[canonical] { return image }
-        if missing.contains(canonical) { return nil }
+        if missing.contains(canonical) {
+            guard FileManager.default.fileExists(atPath: canonical) else { return nil }
+            missing.remove(canonical)
+        }
         guard let image = load(canonical) else { missing.insert(canonical); return nil }
         if cache.count > 40 { cache.removeAll() }
         cache[canonical] = image
         return image
+    }
+
+    /// A restored local Hoot chat may still spell the old Mac's data folder.
+    /// Only its screenshot suffix is mapped; the normal allowed-folder and link
+    /// checks run again before any image is opened.
+    static func arrivedScreenshotPath(_ path: String, dataRoot: URL) -> String? {
+        guard path.hasPrefix("/") else { return nil }
+        let locations = [("/hoot/screenshots/", RNMHootPaths(dataRoot: dataRoot).screenshots),
+                         ("/browser-screenshots/", dataRoot.appendingPathComponent("browser-screenshots", isDirectory: true))]
+        for (marker, folder) in locations {
+            guard let range = path.range(of: marker, options: .backwards) else { continue }
+            let relative = String(path[range.upperBound...])
+            guard CloudBootFilesRules.cleanRelative(relative) else { return nil }
+            return folder.appendingPathComponent(relative).path
+        }
+        return nil
     }
 
     private static func load(_ path: String) -> NSImage? {

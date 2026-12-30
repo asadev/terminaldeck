@@ -202,11 +202,16 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
     public func nativePolicy(_ definition: BackendDeckToolsDefinition) -> BackendDeckCoreSecurityToolPolicy {
         mcpPolicy(definition.catalogueMetadata, handler: definition.handler)
     }
+    /// Working on a device and running commands is many small steps: they spend the 300 in five minutes, not the
+    /// allowance for changes to the app (26 Dec: 82 taps of his connected agent were refused in one day).
+    public static let deviceAllowance: Set<String> = ["devices.tap", "devices.swipe", "devices.type", "devices.button",
+        "devices.open_app", "devices.record", "devices.steps", "devices.set", BackendCommandTools.id]
     /// Any native MCP handler (deck-tools, Safari, tasks, servers) behind the ONE core door,
     /// with its source catalogue row; the same invocation/redaction/summary rules for all.
     public func mcpPolicy(_ metadata: BackendDeckCoreCatalogueMetadata, handler: @escaping BackendNativeMCPServer.Handler) -> BackendDeckCoreSecurityToolPolicy {
         let tool = metadata.tool
         return wrapped(BackendDeckCoreSecurityToolPolicy(tool: tool, aliases: metadata.aliases, audience: metadata.audience,
+            spendsDeviceInput: Self.deviceAllowance.contains(tool.id),
             summary: { _, _ in metadata.title.isEmpty ? "Run " + tool.id : metadata.title },
             redactArgs: { args in Self.redacted(tool.id, args) },
             run: { [self] args, context in
@@ -235,7 +240,7 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
         if id == "ai_apps.change", args.has("agentDoor") { return args.removing("id") }
         if id.hasPrefix("assets.") { return BackendDeckToolsAssets.redact(args) }
         if id == "browser.page" { return BackendBrowserFactories.loggedPageArguments(args) }
-        if id == "devices.type" || id == "servers.manage" { return BackendDeckToolsMachinesFactory.loggedArguments(toolID: id, arguments: args) }
+        if ["devices.type", "devices.steps", "devices.set", "devices.open_app", "servers.manage"].contains(id) { return BackendDeckToolsMachinesFactory.loggedArguments(toolID: id, arguments: args) }
         if id == "files.upload", let content = args["contentBase64"].string {
             return args.setting("contentBase64", .string("[\(content.count) base64 characters]"))
         }
@@ -373,8 +378,18 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
             input = Self.chatJobInput(input, sender: sender, title: raw["title"].string)
         }
         // An AI's own start: a chat unless it asked for a terminal (mode: "terminal").
-        let session = try await sessions().lifecycle.create(input, context: .init(rememberTab: true, fromAI: true))
+        // A terminal carries the title it was given (a chat has it in its job above).
+        let session = try await sessions().lifecycle.create(input, context: .init(rememberTab: true, fromAI: true),
+            named: Self.terminalTitle(input, title: raw["title"].string))
         return try NativeRPCValue.parseJSON(JSONEncoder().encode(session))
+    }
+    static func terminalTitle(_ input: BackendCreateSessionInput, title: String?) -> String? {
+        let given = (title ?? "").split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        return input.teamJob != nil || given.isEmpty ? nil : String(given.prefix(80))
+    }
+    /// The starter of a command that outlived the app, for the news of its end.
+    public func noteStarted(sessionID: String, starter: String) {
+        lock.withLock { coreControl }?.noteStarted(sessionID: sessionID, starter: starter)
     }
     static func chatJobInput(_ original: BackendCreateSessionInput, sender: BackendTeamChatSender, title: String?) -> BackendCreateSessionInput {
         guard original.chat != false, BackendCreateSessionInput.chatProviders.contains(original.provider ?? "claude") else { return original }
@@ -466,7 +481,8 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
             case .session: paths = caller.projectRoot.map { [$0] } ?? []
             case .remote: throw missing("remote filesystem authority")
             }
-            return .init(readRoots: caller.tiers.contains(.read) ? paths.map { URL(fileURLWithPath: $0) } : [], writeRoots: [])
+            return .init(readRoots: caller.tiers.contains(.read) ? paths.map { URL(fileURLWithPath: $0) } : [], writeRoots: [],
+                         keyClosed: BackendCompositionAuthority.keyClosed(caller, dataRoot: configuration.dataDirectory))
         }
         throw missing("evidence caller")
     }

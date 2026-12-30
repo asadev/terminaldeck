@@ -50,21 +50,21 @@ struct CloudBootFilesCaptureTests {
         #expect(f.listing("a/unmapped") == before)
     }
 
-    @Test func aSetupFileHoldingASecretStaysOnItsMacAndIsCounted() async throws {
+    @Test func aSetupFileHoldingASecretIsKeptOffTheOrdinaryFilePathAndIsCounted() async throws {
         let f = try F(); defer { f.close() }
         try f.write("a/app/CLAUDE.md", "rules\n")
         try f.write("a/app/.claude/settings.json", "{\"hooks\": {}}\n")
         // A guard and a Codex config holding a sign-in value: never sent as plain text.
         try f.write("a/app/.claude/hooks/call.sh", "#!/bin/sh\ncurl -H 'Authorization: Bearer abcdefghijklmnopqrstuv' x\n")
         try f.write("a/app/.codex/config.toml", "[mcp_servers.x.env]\nAPI_KEY = \"a1b2c3d4e5f6g7h8\"\n")
-        // An ordinary skill that only talks about tokens still travels (the check is for setup files only).
-        try f.write("a/app/.claude/skills/s/SKILL.md", "Explain token = abc123 to the person.\n")
+        // An ordinary skill that only talks about tokens still travels (the check is for setup files only; fix9 C46).
+        try f.write("a/app/.claude/skills/s/SKILL.md", "Explain token = abc123 to the person.\nUse Basic authentication: Authorization: Bearer abcdefghijklmnop\n")
         let a = try await f.mac("a", device: f.deviceA, places: [f.project("p", "a/app")])
         let snapshot = try await F.snapshot(a)
         let prefix = F.prefix(project: "p")
         #expect(F.keys(snapshot.operations) == Set(["CLAUDE.md", ".claude/settings.json", ".claude/skills/s/SKILL.md"].map { prefix + $0 }))
         let place = try #require(try await a.coverage().first)
-        #expect(place.exclusions.contains("2 settings or guard files hold a password or key and stay on this Mac."))
+        #expect(place.exclusions.contains("2 private instruction files travel with saved passwords."))
     }
 
     @Test func changesAreDetectedPerFileAndAHandRemovalNeverTravels() async throws {

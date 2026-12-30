@@ -130,6 +130,8 @@ import TerminalDeckNativeCore
             let answer = try await record("stop")
             guard let path = (answer as? [String: Any])?["path"] as? String else { throw Self.failure("The recorder did not say where the video is.") }
             var video = URL(fileURLWithPath: path)
+            let lacking = (answer as? [String: Any])?["problem"] as? String
+            if let lacking { problem = lacking }
             let voice = await heard
             if let audio = voice?.audio {
                 // His voice under the picture, saved over the recording itself.
@@ -139,7 +141,7 @@ import TerminalDeckNativeCore
                     _ = try FileManager.default.replaceItemAt(video, withItemAt: mixed)
                 } catch {
                     try? FileManager.default.removeItem(at: mixed)
-                    problem = "The video was saved without your voice: \(Self.sentence(error))"
+                    problem = (lacking.map { $0 + " " } ?? "") + "The video was saved without your voice: \(Self.sentence(error))"
                 }
             }
             video = URL(fileURLWithPath: path)

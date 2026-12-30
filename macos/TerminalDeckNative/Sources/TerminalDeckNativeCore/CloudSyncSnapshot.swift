@@ -90,35 +90,94 @@ extension CloudSyncStore {
   /// record applied), and this Mac holds an imported inventory (so it never builds an inventory from these rows),
   /// its content leaves `records`: the row keeps the skeleton (id, parents, author, source, hashes). Queued, held,
   /// parked, retired and unfinished-setup records keep their content.
-  func stubSettledRecords() throws {
-    // Lean first version: with no first upload ("feed" baseline) no inventory is ever built from these rows.
-    let imported: Bool = try value("inventoryVerified") ?? false
-    let baseline: String? = try value("baseline")
-    guard imported || baseline == "feed", (try value("bootstrapInProgress") as String?) == nil else { return }
-    var cursor: Int64 = 0
-    while true {
-      let page = try rows("""
-        SELECT r.rowid,r.opId,r.bytes FROM records r JOIN verified_ops v ON v.opId=r.opId
-        WHERE r.rowid>CAST(? AS INTEGER) AND length(r.bytes)>0
-          AND NOT EXISTS (SELECT 1 FROM record_stubs m WHERE m.opId=r.opId)
-          AND NOT EXISTS (SELECT 1 FROM parked_ops p WHERE p.opId=r.opId)
-          AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.opId=r.opId AND o.state IN ('queued','parked','retired'))
-        ORDER BY r.rowid LIMIT 256
-        """, [Data(String(cursor).utf8)])
-      if page.isEmpty { return }
+  ///
+  /// s64 (27 Dec, his Mac mini: 1,186,000 records): this walked every record from the first after every send and fetch,
+  /// a minute and more with the store locked. `verified_ops` gains its rows in the order records settle, so a step now
+  /// looks at two things only: the rows added since the last step, and a short piece of a slow round over all rows.
+  /// The round is what makes sure of the end: a record that was queued, parked or retired when it was passed, one
+  /// whose content was put back, one settled before this version, one renumbered by a compaction. It starts again from
+  /// the first row a day after it last started, so no position kept here can ever leave a record out for good.
+  func stubSettledRecords(now: Int64 = CloudSyncBytes.now()) throws {
+    guard try releaseAllowed() else { return }
+    func highest(_ table: String) throws -> Int64 {
+      Int64(String(decoding: try rows("SELECT coalesce(max(rowid),0) FROM " + table)[0][0], as: UTF8.self)) ?? 0
+    }
+    let last = try highest("verified_ops")
+    let saved: CloudSyncSettledWalk? = try value(Self.settledWalkKey)
+    // A store an earlier version has walked already (most settled records are marked) starts at its end: what that
+    // version left is the round's. Any other store starts at its first row, as before.
+    var walk = try saved ?? .init(seen: highest("record_stubs") * 2 >= last ? last : 0, round: nil, roundStartedAt: 0)
+    walk.seen = min(walk.seen, last)
+    while walk.seen < last {
+      let through = min(walk.seen + Self.settledSlice, last)
+      try releaseSettledRecords(after: walk.seen, through: through)
+      walk.seen = through
+    }
+    if walk.round == nil, now < walk.roundStartedAt || now - walk.roundStartedAt >= Self.settledRoundGap {
+      walk.round = 0; walk.roundStartedAt = now
+    }
+    let started = DispatchTime.now().uptimeNanoseconds
+    var slices = 0
+    while let after = walk.round {
+      guard after < last else { walk.round = nil; break }
+      guard slices < settledSlicesPerStep, DispatchTime.now().uptimeNanoseconds - started < 20_000_000 else { break }
+      let through = min(after + Self.settledSlice, last)
+      try releaseSettledRecords(after: after, through: through)
+      walk.round = through; slices += 1
+    }
+    if walk != saved { try set(Self.settledWalkKey, walk) }
+  }
+  static let settledWalkKey = "settledWalk-v1"
+  /// Rows looked at in one hold of the store's lock.
+  static let settledSlice: Int64 = 500
+  static let settledRoundGap: Int64 = 24 * 60 * 60_000
+  /// WHICH records leave their content (`r` = the record, already known to be in `verified_ops`).
+  private static let settledCondition = """
+    length(r.bytes)>0
+      AND NOT EXISTS (SELECT 1 FROM record_stubs m WHERE m.opId=r.opId)
+      AND NOT EXISTS (SELECT 1 FROM parked_ops p WHERE p.opId=r.opId)
+      AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.opId=r.opId AND o.state IN ('queued','parked','retired'))
+    """
+  /// The mark is asked for by `v` first: a settled record costs one look into one index and its row is not read.
+  static let settledSliceQuery = """
+    SELECT v.opId FROM verified_ops v CROSS JOIN records r ON r.opId=v.opId
+      WHERE v.rowid>CAST(? AS INTEGER) AND v.rowid<=CAST(? AS INTEGER)
+      AND NOT EXISTS (SELECT 1 FROM record_stubs s WHERE s.opId=v.opId) AND \(settledCondition) ORDER BY v.rowid
+    """
+  /// Finds without the lock held over more than one statement, decodes with no lock at all, then writes a few records
+  /// per transaction. The whole condition is asked again there, for each record, with the content that was decoded.
+  private func releaseSettledRecords(after: Int64, through: Int64) throws {
+    var batch: [(id: Data, full: Data, stub: Data)] = [], weight = 0
+    func write() throws {
+      guard !batch.isEmpty else { return }
       try transaction {
-        for row in page {
-          let op = try JSONDecoder().decode(CloudOperation.self, from: row[2])
-          let stub = try CloudSyncCanonical.encode(Self.skeleton(op))
-          if stub != row[2] { try execute("UPDATE records SET bytes=? WHERE opId=?", [stub, row[1]]) }
+        guard try releaseAllowed() else { return }
+        for row in batch {
+          guard try !rows("SELECT 1 FROM records r JOIN verified_ops v ON v.opId=r.opId WHERE r.opId=? AND r.bytes=? AND " + Self.settledCondition,
+            [row.id, row.full]).isEmpty else { continue }
+          if row.stub != row.full { try execute("UPDATE records SET bytes=? WHERE opId=?", [row.stub, row.id]) }
           // Marked once (round 6 S2): later passes do not read or decode this row again.
-          try execute("INSERT OR IGNORE INTO record_stubs(opId) VALUES (?)", [row[1]])
+          try execute("INSERT OR IGNORE INTO record_stubs(opId) VALUES (?)", [row.id])
         }
       }
-      guard let last = page.last, let next = Int64(String(decoding: last[0], as: UTF8.self)) else { return }
-      cursor = next
+      batch = []; weight = 0
     }
+    for found in try rows(Self.settledSliceQuery, [Data(String(after).utf8), Data(String(through).utf8)]) {
+      guard let full = try rows("SELECT bytes FROM records WHERE opId=?", [found[0]]).first?[0], !full.isEmpty else { continue }
+      let op = try JSONDecoder().decode(CloudOperation.self, from: full)
+      batch.append((found[0], full, try CloudSyncCanonical.encode(Self.skeleton(op)))); weight += full.count
+      if batch.count >= 32 || weight >= 1 << 20 { try write() }
+    }
+    try write()
   }
+}
+/// Where `stubSettledRecords` stands, as rows of `verified_ops`. An earlier version does not know it and needs nothing.
+struct CloudSyncSettledWalk: Codable, Equatable {
+  /// Every row up to here was looked at when it was new.
+  var seen: Int64
+  /// The slow round's position; nil between two rounds.
+  var round: Int64?
+  var roundStartedAt: Int64
 }
 
 extension CloudSyncStore {

@@ -1,3 +1,4 @@
+@preconcurrency import Carbon.HIToolbox
 import CoreVideo
 import Darwin
 import Foundation
@@ -82,6 +83,14 @@ struct MacReachBackendTests {
         let broken = BackendMacReachTrust.screenAllowed(trustDirectory: fixture.source, owner: getuid())
         #expect(!broken)
     }
+    @Test func remoteAccessSwitchedOffAlsoClosesTheWayInBeforeSignIn() throws {
+        let fixture = try Fixture(); defer { fixture.close() }
+        let path = fixture.source.deletingLastPathComponent().appendingPathComponent("settings.json")
+        for (enabled, expected) in [(false, false), (true, true)] {
+            try NativeRPCValue.object([.init("values", .object([.init("remote.enabled", .bool(enabled))]))]).encodedJSON().write(to: path)
+            #expect(BackendMacReachTrust.screenAllowed(trustDirectory: fixture.source, owner: getuid()) == expected)
+        }
+    }
     @Test func boundedRawPixelsRoundTripWithoutAFile() throws {
         var buffer: CVPixelBuffer?
         #expect(CVPixelBufferCreate(nil, 4, 2, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
@@ -112,6 +121,34 @@ struct MacReachBackendTests {
             let expected: BackendPhoneDeviceInput
             if case .key(let name) = input { expected = .shortcut(name, modifiers: []) } else { expected = input }
             #expect(decoded == expected)
+        }
+    }
+    @Test func everyKeyThePhoneMaySendHasAKeyNumber() {
+        for name in BackendPhoneDevices.macKeys + BackendPhoneDevices.keys + "abcdefghijklmnopqrstuvwxyz0123456789".map(String.init) {
+            #expect(BackendMacReachInput.codes[name] != nil, "\(name) would be dropped without a word")
+        }
+        #expect(BackendMacReachInput.codes["f5"] == 96 && BackendMacReachInput.codes["f12"] == 111)
+    }
+    /// Select All reached a French Mac as ⌘Q, Undo as ⌘W; on a German one Undo and Redo were swapped.
+    @MainActor @Test func aShortcutPressesTheKeyOfTheMacsOwnLayout() throws {
+        func layout(_ id: String) throws -> Data {
+            let wanted = [kTISPropertyInputSourceID as String: id] as CFDictionary
+            let found = TISCreateInputSourceList(wanted, true)?.takeRetainedValue() as? [TISInputSource]
+            let source = try #require(found?.first)
+            return try #require(BackendMacKeyLayout.data(source))
+        }
+        let expected: [(String, [String: CGKeyCode])] = [
+            ("com.apple.keylayout.US", ["a": 0, "q": 12, "z": 6, "w": 13, "y": 16, "m": 46]),
+            ("com.apple.keylayout.French", ["a": 12, "q": 0, "z": 13, "w": 6, "y": 16, "m": 41, "c": 8]),
+            ("com.apple.keylayout.German", ["a": 0, "q": 12, "z": 16, "y": 6, "c": 8])]
+        for (id, letters) in expected {
+            let data = try layout(id)
+            for (letter, code) in letters { for command in [true, false] {
+                #expect(BackendMacKeyLayout.code(for: letter, command: command, layout: data) == code, "\(id) \(letter)")
+            } }
+            // Digits and named keys keep their number (⌘⇧3 is the same key everywhere).
+            #expect(BackendMacKeyLayout.code(for: "3", command: true, layout: data) == nil)
+            #expect(BackendMacKeyLayout.code(for: "return", command: false, layout: data) == nil)
         }
     }
     @Test func passwordIsAMacOnlyBoundedTransientMessage() {

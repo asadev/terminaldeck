@@ -265,7 +265,7 @@ struct CloudTrustUITests {
         let twin = CloudDeviceTrustRow(deviceId: "10000000-0000-4000-8000-00000000000d", name: "Fixture MacBook Air", standing: .new, code: new.code,
                                        keyId: BackendCloudDeviceCode.keyId(twinKey), signKey: twinKey, sameCode: true)
         // Rendered proof goes under the agreed scratch root whatever launched the tests.
-        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112").resolvingSymlinksInPath()
+        let approved = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112").resolvingSymlinksInPath()
         let root = approved.appendingPathComponent("a-trust-render-" + UUID().uuidString + "/proof")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let state = NativeCloudSetupSheetState(rows: [new, twin], among: [own, known, new, twin], use: { _ in }, cancel: {})

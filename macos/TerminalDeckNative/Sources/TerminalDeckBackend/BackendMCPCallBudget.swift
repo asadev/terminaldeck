@@ -14,8 +14,8 @@ public enum BackendMCPCallBudget {
         return name.lowercased().contains("wait") || inner.lowercased().contains("wait")
     }
 
-    /// The operation's value, or nil if it is still running after `seconds` (it then keeps running unobserved).
-    public static func within<T: Sendable>(_ seconds: Double = seconds,
+    /// The operation's value, or nil if it is still running after `seconds`. It then keeps running, and `late` gets its value.
+    public static func within<T: Sendable>(_ seconds: Double = seconds, late: (@Sendable (T) async -> Void)? = nil,
                                            _ operation: @escaping @Sendable () async -> T) async -> T? {
         let job = Task { await operation() }
         let once = Once()
@@ -27,13 +27,13 @@ public enum BackendMCPCallBudget {
             Task {
                 let value = await job.value
                 timer.cancel()
-                if once.claim() { done.resume(returning: value) }
+                if once.claim() { done.resume(returning: value) } else { await late?(value) }
             }
         }
     }
 
     /// The structured "still running" answer: a handle the caller can follow up on, never an error.
-    public static func stillRunning(tool: String, arguments: NativeRPCValue, startedAt: Double) -> NativeRPCValue {
+    public static func stillRunning(tool: String, arguments: NativeRPCValue, startedAt: Double, after seconds: Double = seconds) -> NativeRPCValue {
         let inner = arguments["name"].string
         let shown = inner.map { tool + " → " + $0 } ?? tool
         return .object([

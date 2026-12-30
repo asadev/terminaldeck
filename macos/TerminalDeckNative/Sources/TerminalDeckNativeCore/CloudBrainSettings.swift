@@ -225,7 +225,7 @@ public enum CloudBrainSettings {
     .init(.choice, "settingsWindow.size.v2", windowReason),
     .init(.choice, "paneArrangement.v1", windowReason),
     .init(.choice, "native.window.buttons.v1", windowReason),
-    .init(.choice, "nativeBrowser.tabs.v1", "The browser tabs open in this device's windows."),
+    .init(.choice, "nativeBrowser.tabs.v1", "Browser tabs travel with saved passwords because page addresses can contain private links."),
     .init(.choice, "td.feedback.targets.v2", "Names browser tabs and phone panels open on this device."),
     .init(.choice, "landing.lastStart.v1", signInReason),
     .init(.choice, "landing.models.v1", "The models this device's installed AI apps report."),
@@ -236,7 +236,25 @@ public enum CloudBrainSettings {
   /// The travelling rule for one setting, or nil: it stays on this device.
   /// 15 Nov (owner: "every single setting should be same"): a key of the settings file, the preferences or a project's
   /// own settings that is on neither list travels as one plain value; a screen's choice travels only when listed.
-  public static func rule(_ source: Source, _ key: String) -> Travels? {
+  public static func rule(_ source: Source, _ key: String) -> Travels? { rules.answer(source, key) { decidedRule(source, key) } }
+  /// s31 (26 Dec, profile): the answer depends on the name alone, and every setting's was worked out again every 10 s
+  /// (twenty text searches each). Kept per name; an unlikely flood of names starts over.
+  private static let rules = KnownRules()
+  private final class KnownRules: @unchecked Sendable {
+    private let lock = NSLock()
+    private var known: [String: Travels?] = [:]
+    func answer(_ source: Source, _ key: String, _ decide: () -> Travels?) -> Travels? {
+      let name = "\(source)\n" + key
+      if let kept = lock.withLock({ known[name] }) { return kept }
+      let rule = decide()
+      lock.withLock {
+        if known.count >= 4_096 { known = [:] }
+        known[name] = .some(rule)
+      }
+      return rule
+    }
+  }
+  static func decidedRule(_ source: Source, _ key: String) -> Travels? {
     let setting = source == .project ? projectParts(key)?.key : key
     guard let setting, !stays.contains(where: { $0.matches(source, key) }), !looksMachineOrSecret(setting), !isBookkeeping(setting) else { return nil }
     if let listed = travels.first(where: { $0.matches(source, setting) || (source == .project && $0.source == .project && $0.key == setting) }) {
@@ -293,12 +311,13 @@ public enum CloudBrainSettings {
   /// 15 Nov: more than one value can mean "never chosen" (the side panel's first pages, with or without Cloud added).
   public static func isDefault(_ source: Source, _ key: String, _ value: NativeRPCValue) -> Bool {
     if source == .choice, key == "sidebar.pagePins.v1" {
-      // The first pages of a new install or of an upgrade, each with or without Cloud added after Tasks.
+      // The first pages of a new install or of an upgrade, each with or without Cloud added after Tasks
+      // and with or without Screens added after those (26 Dec).
       var shipped: [[String]] = []
       for first in [Sidebar21Pages.defaults, Sidebar21Pages.upgradeOrder] {
         var withCloud = first
         if !first.contains(Sidebar21Pages.cloudID) { withCloud.insert(Sidebar21Pages.cloudID, at: (first.firstIndex(of: "tasks").map { $0 + 1 }) ?? first.count) }
-        shipped += [first, withCloud]
+        shipped += [first, withCloud, Sidebar21Pages.addingScreens(first), Sidebar21Pages.addingScreens(withCloud)]
       }
       return shipped.contains { value == .array($0.map { .string($0) }) }
     }

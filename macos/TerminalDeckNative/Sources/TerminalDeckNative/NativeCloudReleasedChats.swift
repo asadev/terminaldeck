@@ -31,10 +31,11 @@ actor NativeCloudReleasedChats {
           await refresh?()
         }, mayUpload: {
           guard let store = await MainActor.run(body: { DeckMemoryCenter.shared.isReady ? DeckMemoryCenter.shared.store as? DeckMemoryStore : nil }) else { return false }
-          _ = try? await store.cloudFeatureAnnounce("native-chat-files", format: 1)
-          return await store.cloudFeatureEveryMacUnderstands("native-chat-files", format: 1)
+          _ = try? await store.cloudFeatureAnnounce("native-chat-files", format: 2)
+          return await store.cloudFeatureEveryMacUnderstands("native-chat-files", format: 2)
         }, chatCut: { try await NativeCloudChats.shared.releasedChatCut() },
-        isListed: { sessions, refs in await NativeCloudChats.shared.releasedChatIsListed(sessions: sessions, refs: refs) }))
+        isListed: { sessions, refs in await NativeCloudChats.shared.releasedChatIsListed(sessions: sessions, refs: refs) },
+        picturesMayUpload: { await NativeCloudFileKindsGate.appSourcesOpen() }))
     }
     // Only the AI apps' own raw history files are held back (the switch); Hoot's chats, job chats, drafts and knowledge travel.
     let raw = BackendCloudReleasedChats.isOn()

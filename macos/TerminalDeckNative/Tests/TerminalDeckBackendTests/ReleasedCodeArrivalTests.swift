@@ -6,6 +6,20 @@ import XCTest
 @testable import TerminalDeckBackend
 @testable import TerminalDeckNativeCore
 
+private actor CodeArrivalFetchMeter {
+  private var active = 0
+  private var peak = 0
+  private var calls: [String: Int] = [:]
+  func fetch(_ reference: CloudBlobRef, source: String, engine: CloudSyncEngine) async throws -> CloudLocalBlob {
+    active += 1; peak = max(peak, active); calls[reference.blobId, default: 0] += 1
+    defer { active -= 1 }
+    // Real elapsed latency, rather than advancing a fixture clock.
+    try await Task.sleep(for: .milliseconds(40))
+    return try await engine.sealedFile(reference, sourceId: source)
+  }
+  func result() -> (peak: Int, calls: [String: Int]) { (peak, calls) }
+}
+
 /// Two isolated Macs use the real account return, signed/encrypted released SYNC,
 /// sealed backup engine, nested-object downloads and get-code disk publisher.
 /// The saved-password key is fixture custody: account-key recovery is another job.
@@ -44,7 +58,7 @@ final class ReleasedCodeArrivalTests: XCTestCase, @unchecked Sendable {
     }
   }
 
-  private func pair(projectReady: Bool = true) async throws -> Pair {
+  private func pair(projectReady: Bool = true, fetchMeter: CodeArrivalFetchMeter? = nil) async throws -> Pair {
     let root = Self.fixtureRoot.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     // Each Mac's device keys are known before it signs in, so both trusted lists can
@@ -54,7 +68,7 @@ final class ReleasedCodeArrivalTests: XCTestCase, @unchecked Sendable {
     let da = try Self.registration(ka), db = try Self.registration(kb)
     let service = CloudUpgradeFixtureService(device: da.deviceId)
     let a = try await mac(root: root.appendingPathComponent("a"), fixture: fa, device: da, peers: [], service: service, projectReady: true)
-    let b = try await mac(root: root.appendingPathComponent("b"), fixture: fb, device: db, peers: [da], service: service, projectReady: projectReady)
+    let b = try await mac(root: root.appendingPathComponent("b"), fixture: fb, device: db, peers: [da], service: service, projectReady: projectReady, fetchMeter: fetchMeter)
     return .init(root: root, a: a, b: b, service: service)
   }
   private static func fixture(keys: BackendCloudAccountKeys) throws -> CloudAccountFixture {
@@ -76,7 +90,8 @@ final class ReleasedCodeArrivalTests: XCTestCase, @unchecked Sendable {
       signPublicJwk: jwk(sign), wrapPublicJwk: jwk(wrap))
   }
   private func mac(root: URL, fixture: CloudAccountFixture, device: CloudDeviceRegistration,
-    peers: [CloudDeviceRegistration], service: CloudUpgradeFixtureService, projectReady: Bool) async throws -> Mac {
+    peers: [CloudDeviceRegistration], service: CloudUpgradeFixtureService, projectReady: Bool,
+    fetchMeter: CodeArrivalFetchMeter? = nil) async throws -> Mac {
     let data = root.appendingPathComponent("data"), home = root.appendingPathComponent("home")
     let source = home.appendingPathComponent("Work/Original")
     try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
@@ -110,7 +125,10 @@ final class ReleasedCodeArrivalTests: XCTestCase, @unchecked Sendable {
     // The released project-folders root owner, as the app wires it.
     let roots = BackendCloudProjectFolderRoots(registry: registry, folders: folders, file: data.appendingPathComponent("project-folder-roots.json"), protected: [data.path])
     let code = try BackendCloudCodeBackup(directory: data.appendingPathComponent("code"), deviceId: device.deviceId,
-      brain: brain, secrets: secrets, outbox: engine, fetch: { ref, source in try await engine.sealedFile(ref, sourceId: source) },
+      brain: brain, secrets: secrets, outbox: engine, fetch: { ref, source in
+        if let fetchMeter { return try await fetchMeter.fetch(ref, source: source, engine: engine) }
+        return try await engine.sealedFile(ref, sourceId: source)
+      },
       projects: { try PROJProjects.registeredProjects(await registry.snapshot()) }, roots: { try await roots.resolve($0) },
       recover: { _, path, package, scratch, current in
         _ = try await BackendCodeBackupCloudRecovery.place(package: package, folder: URL(fileURLWithPath: path), scratch: scratch, current: current)
@@ -228,7 +246,10 @@ final class ReleasedCodeArrivalTests: XCTestCase, @unchecked Sendable {
       let mapA = try await pair.a.roots.roots(), main = CloudProjectFoldersRules.key(projectId: "project-code")
       let mainA = try XCTUnwrap(mapA[main])
       let (otherKey, otherA) = try XCTUnwrap(mapA.first { $0.key.hasPrefix(main + "-r") })
-      try await upload(pair)
+      // d24: one code copy waits in the queue at a time, so the second folder goes at the look after the first is up.
+      try await pair.a.signIn(); try await flushA(pair)
+      await pair.a.code.look(); try await flushA(pair)
+      await pair.a.engine.stop(); await pair.service.switchDevice(pair.b.device.deviceId)
       try await pair.b.signIn()
       let mapB = try await pair.b.roots.roots()
       let mainB = try XCTUnwrap(mapB[main]), otherB = try XCTUnwrap(mapB[otherKey])
@@ -287,6 +308,52 @@ final class ReleasedCodeArrivalTests: XCTestCase, @unchecked Sendable {
       XCTAssertEqual(try read(pair.b.source, "AGENTS.md"), "B keeps its own\n")
       XCTAssertEqual(try read(pair.b.source, "source.swift"), "unfinished\n")
       XCTAssertFalse(try git(pair.b.source, ["rev-parse", "HEAD"]).isEmpty)
+    } catch { await stop(pair); throw error }
+    await stop(pair)
+  }
+
+  /// The old sealed backup is about 72 MB, with hundreds of unfinished files.
+  /// Half already exist as newer local work on B. A is offline throughout arrival.
+  func testSeventyTwoMBBackupArrivesWithinMinutesAndKeepsEveryNewerLocalFile() async throws {
+    let meter = CodeArrivalFetchMeter(), pair = try await pair(fetchMeter: meter)
+    func bytes(_ index: Int, local: Bool) -> Data {
+      var value = Data(repeating: local ? 0x7e : 0x35, count: 100_000)
+      let prefix = Data((String(index) + (local ? "-newer-local" : "-old-backup")).utf8)
+      value.replaceSubrange(0..<prefix.count, with: prefix)
+      return value
+    }
+    do {
+      try seed(pair.a.source)
+      let oldFiles = pair.a.source.appendingPathComponent("unfinished"), localFiles = pair.b.source.appendingPathComponent("unfinished")
+      try FileManager.default.createDirectory(at: oldFiles, withIntermediateDirectories: true)
+      try FileManager.default.createDirectory(at: localFiles, withIntermediateDirectories: true)
+      for index in 0..<720 {
+        let name = String(format: "%04d.bin", index)
+        try bytes(index, local: false).write(to: oldFiles.appendingPathComponent(name))
+        if index.isMultiple(of: 2) {
+          let file = localFiles.appendingPathComponent(name)
+          try bytes(index, local: true).write(to: file)
+          try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: file.path)
+        }
+      }
+      try await upload(pair)
+      let clock = ContinuousClock(), start = clock.now
+      try await pair.b.signIn()
+      let elapsed = start.duration(to: clock.now)
+      XCTAssertLessThan(elapsed, .seconds(120), "72 MB local fixture arrival must complete within two minutes")
+      for index in 0..<720 {
+        XCTAssertEqual(try Data(contentsOf: localFiles.appendingPathComponent(String(format: "%04d.bin", index))), bytes(index, local: index.isMultiple(of: 2)))
+      }
+      XCTAssertEqual(try read(pair.b.source, "source.swift"), "unfinished\n")
+      XCTAssertFalse(try git(pair.b.source, ["rev-parse", "HEAD"]).isEmpty)
+      let fetched = await meter.result()
+      XCTAssertGreaterThan(fetched.peak, 1, "independent sealed objects must overlap on the real clock")
+      XCTAssertLessThanOrEqual(fetched.peak, 6)
+      XCTAssertTrue(fetched.calls.values.allSatisfy { $0 == 1 }, "packed small files fetch/open their shared object once")
+      let progress = await pair.b.engine.placementProgress().first { $0.kind == .code }
+      XCTAssertEqual(progress?.counts.arrivedItems.value, 1)
+      XCTAssertEqual(progress?.counts.arrivingItems.value, 0)
+      print("code arrival fixture: 720 files, 72,000,000 bytes, 360 newer files kept; elapsed \(elapsed); peak fetches \(fetched.peak)")
     } catch { await stop(pair); throw error }
     await stop(pair)
   }

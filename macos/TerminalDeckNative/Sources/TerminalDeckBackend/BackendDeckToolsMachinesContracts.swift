@@ -9,17 +9,25 @@ public struct BackendDeckToolsMachinesContext: Sendable {
     public let sessionID: String?
     public let machineID: String
     public let keyID: String?
+    /// The connected agent's name, as the person named its key.
+    public let keyName: String?
     public let deviceID: String?
     public let folders: [String]?
+    /// A key that stands in for Hoot (`BackendDeckCoreSecurityCaller.standsInForHoot`); never set from arguments.
+    public let standsInForHoot: Bool
     public let rpc: NativeRPCContext
     public let startedByCopilot: @Sendable (String) async -> Bool
     public let noteStarted: @Sendable (String) async -> Void
-    public init(kind: Kind, attended: Bool, sessionID: String? = nil, machineID: String = "", keyID: String? = nil,
-                deviceID: String? = nil, folders: [String]? = nil, rpc: NativeRPCContext,
+    /// Which work a connected agent says this call is for (its `for` argument), and the way to its news.
+    public var label: String?
+    public var news: (@Sendable (NativeRPCValue) async -> Void)?
+    public init(kind: Kind, attended: Bool, sessionID: String? = nil, machineID: String = "", keyID: String? = nil, keyName: String? = nil,
+                deviceID: String? = nil, folders: [String]? = nil, standsInForHoot: Bool = false, rpc: NativeRPCContext,
                 startedByCopilot: @escaping @Sendable (String) async -> Bool,
                 noteStarted: @escaping @Sendable (String) async -> Void) {
+        self.standsInForHoot = kind == .key && standsInForHoot
         self.kind = kind; self.attended = attended; self.sessionID = sessionID; self.machineID = machineID
-        self.keyID = keyID; self.deviceID = deviceID; self.folders = folders; self.rpc = rpc
+        self.keyID = keyID; self.keyName = keyName; self.deviceID = deviceID; self.folders = folders; self.rpc = rpc
         self.startedByCopilot = startedByCopilot; self.noteStarted = noteStarted
     }
     public var actsAsOwner: Bool { kind == .local || kind == .key }
@@ -191,6 +199,7 @@ public struct BackendDeckToolsMachinesRegistry: BackendDeckToolsMachinesChannels
         "remote:start",
         "remote:stop",
         "remote:device:revoke",
+        "remote:device:rename",
         "remote:folders:set",
         "remote:accounts:set",
         "remote:sessions:set",

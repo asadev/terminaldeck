@@ -3,10 +3,20 @@ import TerminalDeckNativeCore
 
 public struct BackendAppDeviceViewer: Sendable {
     public let id: String
+    /// The window this screen belongs to. The app's window can show one device on two screens at once (a tile of the
+    /// Screens page and its own floating window): each is a watcher of its own, all are forgotten with the window.
+    public let owner: String
     public let send: @Sendable (String, [NativeRPCValue]) -> Void
     public let isDestroyed: @Sendable () -> Bool
-    public init(id: String, send: @escaping @Sendable (String, [NativeRPCValue]) -> Void, isDestroyed: @escaping @Sendable () -> Bool) {
-        self.id = id; self.send = send; self.isDestroyed = isDestroyed
+    public init(id: String, owner: String? = nil, send: @escaping @Sendable (String, [NativeRPCValue]) -> Void, isDestroyed: @escaping @Sendable () -> Bool) {
+        self.id = id; self.owner = owner ?? id; self.send = send; self.isDestroyed = isDestroyed
+    }
+    /// One screen of this window, by the token it watches with: its pictures carry the token back, so no other screen
+    /// of the same device takes them. Without a token the window is one watcher, as before.
+    public func screen(_ token: String?) -> Self {
+        guard let token, !token.isEmpty, token.utf16.count <= 80 else { return self }
+        let send = self.send
+        return .init(id: id + "#" + token, owner: owner, send: { channel, arguments in send(channel, arguments + [.string(token)]) }, isDestroyed: isDestroyed)
     }
 }
 public enum BackendAppDeviceWatchMode: Sendable, Equatable { case on, off, paused }
@@ -15,7 +25,7 @@ public actor BackendAppDeviceManager {
     public nonisolated let events: AsyncStream<BackendAppDeviceManagerEvent>
     private let emit: AsyncStream<BackendAppDeviceManagerEvent>.Continuation
     private let locate: @Sendable () -> BackendAppDeviceEngineAnswer
-    private let platform: BackendAppDevicePlatform
+    let platform: BackendAppDevicePlatform
     private let clock: any BackendAppSessionClock
     private let writeImage: @Sendable (URL, Data) throws -> Void
     private let eventObserved: @Sendable (String, BackendAppDeviceSessionEvent) -> Void
@@ -74,6 +84,22 @@ public actor BackendAppDeviceManager {
     private var readAhead: Task<Void, Never>?
     private var listWatch: BackendAppDeviceListWatch?
     private var listWatchTried = false
+    /// Screens page: what the app's window is told (one listener, the window's own pump), what it was last told the
+    /// devices are, the devices somebody uses now, and the emulators whose start is being waited for.
+    private var news: (@Sendable (BackendAppDeviceNews) -> Void)?
+    private var announced: [String]?
+    private var inUse: [String: BackendAppDeviceUser] = [:]
+    /// The same record a little longer: an agent that thinks for some minutes still has its phone (`users`).
+    private var lastUse: [String: (user: BackendAppDeviceUser, at: Date)] = [:]
+    static let keepsFor: TimeInterval = 900
+    /// Devices a connected agent records without a session: in use until the recording ends.
+    private var recorded: [String: BackendAppDeviceUser] = [:]
+    /// The app devices_open_app last opened on a device, and when: what devices_log reads without being told.
+    struct AppUnderTest: Sendable { let app: String, since: Date }
+    var underTest: [String: AppUnderTest] = [:]
+    private var booting: Set<String> = []
+    private var awaited: Set<String> = []
+    public func observe(_ news: (@Sendable (BackendAppDeviceNews) -> Void)?) { self.news = news }
 
     public func list(refresh: Bool = false) async -> NativeRPCValue {
         startListWatch()
@@ -100,14 +126,76 @@ public actor BackendAppDeviceManager {
     public func devicesChanged() {
         listGeneration += 1
         listed = nil
-        guard let lastAsked, clock.now().timeIntervalSince(lastAsked) < 60 else { return }
+        let asked = lastAsked.map { clock.now().timeIntervalSince($0) < 60 } ?? false
+        guard asked || news != nil else { return }
         readAhead?.cancel()
         let clock = self.clock
         readAhead = Task { [weak self] in
             do { try await clock.sleep(milliseconds: Self.readAheadAfterMilliseconds) } catch { return }
             guard !Task.isCancelled else { return }
-            await self?.readAheadNow()
+            if asked { await self?.readAheadNow() }
+            guard !Task.isCancelled else { return } // another change came meanwhile: it says it
+            await self?.sayChanged()
         }
+    }
+
+    /// One message for one change: the file events and the end of the same start or shut down are one. Compared with
+    /// what was said last when the list was read again; unread (nobody asked lately), the message goes out as it is.
+    private func sayChanged() {
+        guard let news else { return }
+        if let listed, listed.generation == listGeneration {
+            let rows = Self.signature(listed.value)
+            if rows == announced { return }
+            announced = rows
+        } else { announced = nil }
+        news(.changed)
+    }
+    static func signature(_ list: NativeRPCValue) -> [String] {
+        (list["devices"].elements ?? []).map { row in
+            [row["id"].string ?? "", row["name"].string ?? "", row["state"].string ?? "", row["runtime"].string ?? "",
+             row["available"].bool == true ? "on" : "", row["canBoot"].bool == true ? "off" : ""].joined(separator: "\n")
+        }.sorted()
+    }
+
+    /// An emulator started outside the app has no file event for the moment it is ready: one command waits for it (adb's
+    /// own wait, no asking again and again) and then the change is said once. A simulator writes its own folder then.
+    private func awaitStarting(_ rows: [NativeRPCValue]) {
+        let starting = rows.filter { $0["kind"].string == "emulator" && ["booting", "offline"].contains($0["state"].string ?? "") }
+        let ids = Set(starting.compactMap { $0["id"].string })
+        awaited.formIntersection(ids) // one wait for one start
+        guard news != nil, sources == nil else { return }
+        for id in ids where !booting.contains(id) && awaited.insert(id).inserted {
+            Task { [weak self, platform] in
+                guard await platform.emulatorAnswers(id) else { return }
+                await self?.devicesChanged()
+            }
+        }
+    }
+
+    /// Somebody did something on this device through a tool. The use ends with the device's control link (`touchIdle`,
+    /// 60 seconds without use), whose one clock every use starts again.
+    public func used(_ id: String, by user: BackendAppDeviceUser, _ step: BackendAppDeviceStep) {
+        // The label is said once, when the device was opened: it holds for this agent's next steps on the same device.
+        var user = user
+        if user.label == nil, let last = inUse[id], last.isSame(user) { user.label = last.label }
+        inUse[id] = user
+        lastUse[id] = (user, clock.now())
+        touchIdle(id)
+        var step = step; step.recording = recorded[id] != nil
+        news?(.used(id: id, by: user, step: step, at: clock.now()))
+    }
+    func users() -> [String: BackendAppDeviceUser] {
+        lastUse.filter { inUse[$0.key] != nil || clock.now().timeIntervalSince($0.value.at) < Self.keepsFor }.mapValues(\.user)
+    }
+    func recording(_ id: String, _ on: Bool, by user: BackendAppDeviceUser) {
+        recorded[id] = on ? user : nil
+        used(id, by: user, .init(on ? "started recording" : "stopped recording"))
+    }
+    /// The devices' own list is read again now (one was made).
+    func relist() async { await inventory?.forgetPending(); devicesChanged() }
+    private func useEnded(_ id: String) {
+        guard recorded[id] == nil, inUse.removeValue(forKey: id) != nil else { return }
+        news?(.ended(id: id))
     }
 
     /// Read ahead unless an ask since the change already read it.
@@ -140,6 +228,8 @@ public actor BackendAppDeviceManager {
                 return nil
             })
             lastListed = current
+            for id in gone { lastUse[id] = nil; underTest[id] = nil }
+            awaitStarting(rows)
             if !gone.isEmpty { await BackendAppDeviceLifecycle.shared.exited(gone) }
             return BackendAppDeviceParsing.object([("available", .bool(true)), ("reason", .string("")), ("devices", .array(rows))])
         }
@@ -151,10 +241,13 @@ public actor BackendAppDeviceManager {
         return await platform.diagnosis(engineAnswered: await inventory.engineAnswered).sentence(home: platform.home)
     }
     public func boot(_ id: String) async throws -> NativeRPCValue {
-        let engine = try requireEngine(), result = await platform.boot(id); await inventoryFor(engine).forgetPending(); devicesChanged(); return result
+        let engine = try requireEngine()
+        booting.insert(id) // its end is this call's end, said below
+        let result = await platform.boot(id); booting.remove(id)
+        await inventoryFor(engine).forgetPending(); devicesChanged(); return result
     }
     public func shutDown(_ id: String) async throws -> NativeRPCValue {
-        let engine = try requireEngine(); await closeSession(id); let result = await platform.shutDown(id); await inventoryFor(engine).forgetPending()
+        let engine = try requireEngine(); await closeSession(id); let result = await platform.shutDown(id); lastUse[id] = nil; await inventoryFor(engine).forgetPending()
         devicesChanged()
         if result["ok"].bool == true { await BackendAppDeviceLifecycle.shared.exited([id]) }
         return result
@@ -213,11 +306,13 @@ public actor BackendAppDeviceManager {
         case .closed(let reason):
             watches[id] = nil; sessions[id] = nil; idle.removeValue(forKey: id)?.cancel()
             loops.removeValue(forKey: id)?.cancel()
+            useEnded(id)
             for viewer in windows.values where !viewer.isDestroyed() { viewer.send("devices:closed", [.string(id), .string(reason)]) }
             emit.yield(.closed(id: id, reason: reason))
             // A picture stream ending is not itself a device exit.
             if case .available(let engine) = engine() {
                 let inventory = inventoryFor(engine); await inventory.forgetPending()
+                announced = nil // its pictures ended: said even when the list reads the same, so a screen opens it again
                 devicesChanged()
                 let row = await inventory.list().first { $0["id"].string == id }
                 if row == nil || row?["state"].string == "shutdown" { await BackendAppDeviceLifecycle.shared.exited([id]) }
@@ -277,9 +372,8 @@ public actor BackendAppDeviceManager {
     }
     public func forgetViewer(_ viewerID: String) async {
         windows[viewerID] = nil
-        let viewer = BackendAppDeviceViewer(id: viewerID, send: { _, _ in }, isDestroyed: { true })
-        let deviceIDs = watches.keys.filter { watches[$0]?[viewerID] != nil }
-        for id in deviceIDs { try? await watch(viewer, id: id, mode: .off) }
+        let screens = watches.flatMap { id, viewers in viewers.values.filter { $0.viewer.owner == viewerID }.map { (id, $0.viewer) } }
+        for (id, viewer) in screens { try? await watch(viewer, id: id, mode: .off) }
     }
     private func touchIdle(_ id: String) {
         idle[id]?.cancel()
@@ -290,10 +384,12 @@ public actor BackendAppDeviceManager {
     }
     private func idleElapsed(_ id: String) async {
         idle[id] = nil
+        useEnded(id)
         if (watches[id]?.count ?? 0) == 0 { await closeSession(id) }
     }
     private func closeSession(_ id: String) async {
         let current = sessions.removeValue(forKey: id); loops.removeValue(forKey: id)?.cancel(); idle.removeValue(forKey: id)?.cancel()
+        useEnded(id)
         await current?.close()
     }
     private func inputSession(_ id: String) async throws -> any BackendAppDeviceSessionServing {
@@ -375,7 +471,7 @@ public actor BackendAppDeviceManager {
 /// devices/tool-deps.ts: one manager for both page and MCP. Never expose PNG
 /// buffers in a tool result; the page's facade retains those for its preview.
 public struct BackendAppDeviceToolService: BackendDeckToolsMachinesDeviceService, BackendFIXESDeviceManaging {
-    private let manager: BackendAppDeviceManager
+    let manager: BackendAppDeviceManager
     private let direct: BackendAppDeviceDirectInput
     public init(manager: BackendAppDeviceManager, direct: BackendAppDeviceDirectInput = .shared) { self.manager = manager; self.direct = direct }
     /// Input on an iOS Simulator goes the phone panel's way (BackendAppDeviceDirectInput): true when it was
@@ -389,6 +485,7 @@ public struct BackendAppDeviceToolService: BackendDeckToolsMachinesDeviceService
     public func unavailable() async -> String? { await manager.unavailable() }
     public func list() async throws -> [NativeRPCValue] { await manager.list()["devices"].elements ?? [] }
     public func emptyReason() async -> String? { await manager.emptyReason() }
+    public func used(_ id: String, by user: BackendAppDeviceUser, _ step: BackendAppDeviceStep) async { await manager.used(id, by: user, step) }
     public func boot(_ id: String) async throws -> NativeRPCValue { try await manager.boot(id) }
     public func shutDown(_ id: String) async throws -> NativeRPCValue { try await manager.shutDown(id) }
     public func open(_ id: String) async throws -> NativeRPCValue { try await manager.open(id) }

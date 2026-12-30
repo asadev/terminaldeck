@@ -121,8 +121,8 @@ final class TRUTHBTests: XCTestCase {
 
     // Updates › "Upgrade it": each AI is updated through the route that installed it.
     func testUpgradeFollowsTheRouteThatInstalledIt() {
-        guard case .attempts(let brew) = BackendAIToolInstallPlan.upgradePlan("gemini", installedAt: "/opt/homebrew/bin/gemini", brew: "/opt/homebrew/bin/brew", npm: nil) else { return XCTFail() }
-        XCTAssertEqual(brew.first?.argv, ["/opt/homebrew/bin/brew", "upgrade", "gemini-cli"])
+        guard case .attempts(let brew) = BackendAIToolInstallPlan.upgradePlan("gemini", installedAt: "/opt/homebrew/bin/gemini", brew: "/opt/homebrew/bin/brew", npm: "/opt/homebrew/bin/npm") else { return XCTFail() }
+        XCTAssertEqual(brew.first?.argv, ["/opt/homebrew/bin/npm", "install", "-g", "@google/gemini-cli"])
         guard case .attempts(let npm) = BackendAIToolInstallPlan.upgradePlan("codex", installedAt: "/usr/local/lib/node_modules/@openai/codex/bin/codex.js", brew: nil, npm: "/usr/local/bin/npm") else { return XCTFail() }
         XCTAssertEqual(npm.first?.argv, ["/usr/local/bin/npm", "install", "-g", "@openai/codex@latest"])
         guard case .attempts(let native) = BackendAIToolInstallPlan.upgradePlan("claude", installedAt: "/Users/a/.local/bin/claude", brew: nil, npm: nil) else { return XCTFail() }

@@ -51,7 +51,7 @@ public struct BackendSessionMeta: Codable, Equatable, Sendable, Identifiable {
         cwd = input.cwd
         projectId = input.projectId
         let folder = URL(fileURLWithPath: input.cwd).lastPathComponent
-        title = folder.isEmpty ? input.cwd : folder
+        title = input.commandLine?.title ?? (folder.isEmpty ? input.cwd : folder)
         provider = spawn.provider
         exitCode = nil
         createdAt = now.timeIntervalSince1970 * 1_000
@@ -143,6 +143,8 @@ public struct BackendCreateSessionInput: Codable, Equatable, Sendable {
     public var teamJob: BackendTeamChatJob?
     /// Cloud Continue only (in-process marker; never honoured when decoded).
     public var cloudContinue: BackendCloudContinueMarker?
+    /// commands.run only (in-process; never honoured when decoded): the one command this plain shell runs.
+    public var commandLine: BackendCommandLine?
     /// The AIs that can run as a chat.
     public static let chatProviders: Set<String> = ["claude", "codex", "gemini"]
 
@@ -270,6 +272,10 @@ public enum BackendSessionEnvironment {
         env["PATH"] = spawn.path
         // Account environments can themselves contain configuration.inheritedEnvironment.
         for (name, value) in stripLauncher(spawn.env) { env[name] = value }
+        // The launcher's own CODEX_HOME stays out, but a chosen Codex account is that folder: without it Codex
+        // opens the Mac's own login. (The Mac's own login has a system id and names no folder.)
+        if spawn.provider == "codex", let account = spawn.profile, BackendAccountProfile.systemProvider(account.id) == nil,
+           let folder = spawn.env["CODEX_HOME"], !folder.isEmpty { env["CODEX_HOME"] = folder }
         for (name, value) in spawn.loginShellEnvironment where loginShellSettings.contains(name) { env[name] = value }
         env[sessionVariable] = id
         env["TERM"] = "xterm-256color"

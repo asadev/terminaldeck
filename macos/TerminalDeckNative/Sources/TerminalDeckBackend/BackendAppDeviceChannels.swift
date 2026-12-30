@@ -5,7 +5,9 @@ import UniformTypeIdentifiers
 import TerminalDeckNativeCore
 
 public struct BackendAppDeviceChannels: Sendable {
-    public static let channels: Set<String> = ["devices:list", "devices:boot", "devices:shutdown", "devices:open", "devices:watch", "devices:tap", "devices:touch", "devices:swipe", "devices:type", "devices:key", "devices:button", "devices:rotate", "devices:screenshot", "devices:freeze", "annotate:save", "annotate:sent", "devices:folder", "devices:rename", "devices:reset", "devices:delete", "devices:restart", "devices:cold-start"]
+    public static let channels: Set<String> = Set(["devices:list", "devices:boot", "devices:shutdown", "devices:open", "devices:watch", "devices:tap", "devices:touch", "devices:swipe", "devices:type", "devices:key", "devices:button", "devices:rotate", "devices:screenshot", "devices:freeze", "annotate:save", "annotate:sent", "devices:folder", "devices:rename", "devices:reset", "devices:delete", "devices:restart", "devices:cold-start"]).union(pageChannels)
+    /// The Screens page's own (BackendAppDevicePage.swift): never a session panel's.
+    public static let pageChannels: Set<String> = ["devices:settings", "devices:set", "devices:apps", "devices:app", "devices:about", "devices:models", "devices:create"]
     private let manager: BackendAppDeviceManager
     private let authorize: @Sendable (NativeRPCContext) throws -> Void
     public init(manager: BackendAppDeviceManager, authorizeMutation: @escaping @Sendable (NativeRPCContext) throws -> Void) {
@@ -36,7 +38,7 @@ public struct BackendAppDeviceChannels: Sendable {
     public func invoke(_ channel: String, args: [NativeRPCValue], context: NativeRPCContext, viewer: BackendAppDeviceViewer? = nil) async throws -> NativeRPCValue {
         guard Self.channels.contains(channel) else { throw BackendAppSessionError("The native device facade does not handle this channel.") }
         func value(_ n: Int) -> NativeRPCValue { args.indices.contains(n) ? args[n] : .missing }
-        if channel != "devices:list" && channel != "devices:folder" { try authorize(context) }
+        if !["devices:list", "devices:folder", "devices:settings", "devices:apps", "devices:about", "devices:models"].contains(channel) { try authorize(context) }
         if ["devices:list", "devices:open", "devices:watch"].contains(channel), let viewer { await manager.registerInterest(viewer) }
         switch channel {
         case "devices:list": return await manager.list()
@@ -54,7 +56,8 @@ public struct BackendAppDeviceChannels: Sendable {
         case "devices:watch":
             guard let viewer else { throw BackendAppSessionError("The native device viewer is unavailable, so its screen stream could not be attached.") }
             let mode: BackendAppDeviceWatchMode = value(1).bool == true ? .on : value(1).string == "paused" ? .paused : .off
-            try await manager.watch(viewer, id: Self.deviceID(value(0)), mode: mode)
+            // Each screen of the window (its token) is a watcher of its own: closing one never ends another's picture.
+            try await manager.watch(viewer.screen(value(2).string), id: Self.deviceID(value(0)), mode: mode)
         case "devices:tap": try await manager.tap(Self.deviceID(value(0)), x: Self.unit(value(1)), y: Self.unit(value(2)), holdMilliseconds: value(3).number.map { min($0, 5_000) })
         case "devices:touch":
             guard let phase = value(1).string, ["down", "move", "up"].contains(phase) else { throw BackendAppSessionError("A touch is down, move or up.") }
@@ -80,6 +83,13 @@ public struct BackendAppDeviceChannels: Sendable {
             let shot = try await manager.screenshot(Self.deviceID(value(0)))
             return shot.wireValue.setting("preview", .string(Self.preview(shot.shot.png))).setting("url", .string(""))
         case "devices:freeze": return try await manager.freeze(Self.deviceID(value(0)))
+        case "devices:settings": return await manager.pageSettings(try Self.deviceID(value(0)))
+        case "devices:apps": return try await manager.pageApps(Self.deviceID(value(0)))
+        case "devices:about": return await manager.pageAbout(try Self.deviceID(value(0)))
+        case "devices:models": return try await manager.pageModels()
+        case "devices:set": try await manager.pageSet(Self.deviceID(value(0)), value(1))
+        case "devices:app": try await manager.pageApp(Self.deviceID(value(0)), value(1))
+        case "devices:create": return try await manager.create(.init(owner: "", model: value(0).string, system: value(1).string))
         case "annotate:save": return try await manager.saveRound(png: value(0), round: BackendAppDeviceParsing.round(value(1)))
         case "annotate:sent":
             guard let id = value(0).string else { return .missing }

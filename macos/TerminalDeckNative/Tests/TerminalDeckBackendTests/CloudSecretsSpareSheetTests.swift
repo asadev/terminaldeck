@@ -79,6 +79,28 @@ struct CloudSecretsSpareSheetTests {
         #expect(await b.graph.page().spareWarning == nil)
     }
 
+    // A new Mac asks while the sheet waits for him: refused as busy then, answered as soon as the sheet closes, with no
+    // further notice.
+    @Test func aRequestThatCameWhileTheSheetWasOpenIsAnsweredWhenItCloses() async throws {
+        let server = CloudSecretsFixtureServer()
+        await server.useServiceFacts()
+        let held = FixturePasskey(server: server)
+        await held.hold()
+        let a = try await mac(server, passkey: held)
+        let offer = Task { await a.graph.catchUp() }
+        await held.untilShown()
+        let b = try await mac(server, passkey: nil)
+        a.trust.trust(b.client.device, name: "MacBook Pro"); b.trust.trust(a.client.device, name: "Mac mini")
+        await b.graph.catchUp()                       // it asks
+        await a.graph.event(notice("approval"))
+        #expect(await server.usedApprovals.isEmpty, "the sheet is open: not answered yet")
+        await held.answer()
+        await offer.value
+        #expect(await server.usedApprovals.count == 1)
+        await b.graph.event(notice("vault"))
+        #expect(await b.client.local.value?.root == a.client.local.value?.root)
+    }
+
     // Point 2: a fresh status with a spare on file shows no sheet, by itself or by his press.
     @Test func aSpareOnFileShowsNoSheetByItselfOrByHisPress() async throws {
         let server = CloudSecretsFixtureServer()

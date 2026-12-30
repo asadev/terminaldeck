@@ -129,6 +129,24 @@ final class BackendDeckCoreSecurityGateTests: XCTestCase {
         let start = await control.call(name: "sessions.start", arguments: .object([])); XCTAssertTrue(start.ok)
         clock.set(61_000); let after = await control.call(name: "projects.list", arguments: .object([]), options: .init(caller: key)); XCTAssertTrue(after.ok)
     }
+    /// Forty starts sent at the same moment all wait in the agent-rule check together; the cap still counts each one.
+    func testCallsArrivingTogetherCannotSkipTheirBudgets() async throws {
+        let started = BackendDeckCoreSecurityTestBox<Int>(0), changed = BackendDeckCoreSecurityTestBox<Int>(0)
+        let start = try policy("sessions.start", tier: .act, run: { _, _ in started.edit { $0 += 1 }; return .init(value: .null) })
+        let change = try policy("log.note", tier: .act, run: { _, _ in changed.edit { $0 += 1 }; return .init(value: .null) })
+        let budgets = BackendDeckCoreSecurityBudgets(changes: .init(limit: 7, windowMilliseconds: 300_000), sessionStarts: .init(limit: 2, windowMilliseconds: 600_000))
+        let control = try BackendDeckCoreSecurityControl(log: .init(directory: try temporary()), consent: .init(ask: { _ in false }),
+            policies: [start, change], budgets: budgets, now: { 1000 })
+        await control.setToolUseInspector { _, _, _, _ in try await Task.sleep(for: .milliseconds(100)); return "same" }
+        for (tool, count, limit) in [("sessions.start", started, 2), ("log.note", changed, 7)] {
+            let key = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act], keyID: tool)
+            let refused = await withTaskGroup(of: Bool.self) { group in
+                for _ in 0..<40 { group.addTask { await control.call(name: tool, arguments: .object([]), options: .init(caller: key)).refusal == .rateLimited } }
+                return await group.reduce(0) { $0 + ($1 ? 1 : 0) }
+            }
+            XCTAssertEqual(count.get(), limit, tool); XCTAssertEqual(refused, 40 - limit, tool)
+        }
+    }
     func testAliasesRunTargetLogsInnerOnceAndSchemaEnforced() async throws {
         let log = BackendDeckCoreSecurityActionLog(directory: try temporary())
         let renamed = try policy("hoot.state", tier: .read, aliases: ["copilot.state", "copilot_state"], run: { _, _ in .init(value: .bool(true)) })

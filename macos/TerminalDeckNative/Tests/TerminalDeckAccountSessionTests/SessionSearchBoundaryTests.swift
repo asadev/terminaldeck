@@ -86,6 +86,18 @@ final class SessionSearchBoundaryTests: XCTestCase, @unchecked Sendable {
         let cancelled = try await f.search.search(request, context: f.context, cancellation: cancellation)
         XCTAssertEqual(cancelled["cancelled"].bool, true); XCTAssertTrue(cancelled["hits"].elements?.isEmpty == true)
     }
+    func testOneUnreadableLineDoesNotHideOlderConversations() async throws {
+        let f = try await fixture()
+        let newest = f.root.appendingPathComponent("login/projects").appendingPathComponent(NativeTranscriptPaths.encodeProjectPath(f.project.path))
+            .appendingPathComponent("newest-conversation.jsonl")
+        // Its first line proves its project (a history without one is refused before any search); the second cannot be read.
+        let first = object([("type", .string("user")), ("cwd", .string(f.project.path)), ("message", object([("content", .string("hello"))]))]).compact
+        try (Data((first + "\n").utf8) + Data([0xFF, 0xFE, 0x0A])).write(to: newest)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: newest.path)
+        let result = try await f.search.search(.init(cwd: f.project.path, query: "deploy"), context: f.context)
+        XCTAssertEqual(result["sessionsScanned"].number, 2); XCTAssertEqual(result["hits"].elements?.count, 3)
+        XCTAssertEqual(result["truncated"].bool, true)
+    }
     func testProjectBoundCallersCannotSearchEveryProjectOrAnUnopenedFolder() async throws {
         let f = try await fixture()
         var request = BackendSessionSearchRequest(cwd: f.project.path, query: "deploy"); request.allProjects = true

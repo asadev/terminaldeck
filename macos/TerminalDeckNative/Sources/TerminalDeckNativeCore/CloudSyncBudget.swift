@@ -22,6 +22,8 @@ public struct CloudSyncBudgetSnapshot: Codable, Sendable, Equatable {
 public actor CloudSyncBudget {
   private let store: CloudSyncStore
   private let now: @Sendable () -> Int64
+  /// s31: when the last failure was counted, on the clock that only runs forward.
+  private var countedAt: UInt64 = 0
   public init(store: CloudSyncStore, now: @escaping @Sendable () -> Int64 = CloudSyncBytes.now) {
     self.store = store
     self.now = now
@@ -95,14 +97,19 @@ public actor CloudSyncBudget {
   /// Account answers that are NOT a revocation (a token to renew, a proof the account layer re-registers, a busy
   /// session check): a timed retry like a lost answer, never the person's "Try again" block.
   static let accountRetryCodes: Set<String> = ["sign_in_required", "token_expired", "bad_device_proof", "not_found"]
-  public func failed(_ error: Error, httpStatus: Int? = nil, retryAfter: Int64? = nil) throws {
+  /// `sentAt` (`DispatchTime`, s31): when the request that failed left. Uploads and reads are under way beside each other;
+  /// the ones that were already on their way when a failure was counted fell in the same outage, and that is ONE failure.
+  public func failed(_ error: Error, httpStatus: Int? = nil, retryAfter: Int64? = nil, sentAt: UInt64? = nil) throws {
     // These are comparison outcomes that the caller can reconcile immediately, not network failures.
     if case CloudFailure.remote(let detail) = error, ["baseline_changed", "version_changed", "id_reused"].contains(detail.code) { return }
     // This Mac's own "wait" (a stored short wait refused the request before it left): no answer, so no new failure.
     if error as? CloudFailure == .budgetPaused, httpStatus == nil { return }
     try store.transaction {
       var state = try read()
-      state.failures = min(state.failures + 1, 1000)
+      let sameOutage = sentAt.map { $0 <= countedAt } ?? false
+      let waiting = sameOutage ? state.retryAt : 0
+      state.failures = sameOutage ? max(state.failures, 1) : min(state.failures + 1, 1000)
+      if !sameOutage { countedAt = DispatchTime.now().uptimeNanoseconds }
       var code = ""
       if case CloudFailure.remote(let detail) = error { code = detail.code }
       if Self.allowanceCodes.contains(code) {
@@ -127,6 +134,8 @@ public actor CloudSyncBudget {
         state.retryAt = max(min(retryAfter ?? 0, now() + Self.rateWaitCapMs),
                             now() + delays[min(state.failures - 1, delays.count - 1)] + Int64.random(in: 0...500))
       }
+      // The longest wait any of them was told stays.
+      if state.blocked != "remote" { state.retryAt = max(state.retryAt, waiting) }
       try store.set("budget", state)
     }
   }

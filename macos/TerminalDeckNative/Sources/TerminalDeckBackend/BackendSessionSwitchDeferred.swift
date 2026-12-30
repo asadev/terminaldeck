@@ -68,7 +68,9 @@ public actor BackendSessionSwitchDeferred {
                 if Self.control(ch) { unsure(); return false }
                 insert(ch); return false
             }
-            if ch == Self.cr || ch == Self.lf { return true }
+            if ch == Self.cr { return true }
+            // Ctrl-J is a line break in these prompts, not the sending key: the text goes on, the certainty goes.
+            if ch == Self.lf { insert(Self.lf); exact = false; return false }
             switch ch.value {
             case 0x03: reset()                                                  // Ctrl-C: certain again, on an empty line
             case 0x08, 0x7f:
@@ -95,7 +97,8 @@ public actor BackendSessionSwitchDeferred {
         /// whole; no path out of here appends a byte to the line.
         private mutating func continueEscape(_ ch: Unicode.Scalar) -> Bool {
             // His Enter is never eaten, whatever is half-arrived in front of it.
-            if ch == Self.cr || ch == Self.lf { return true }
+            if ch == Self.cr { return true }
+            if ch == Self.lf { unsure(); insert(Self.lf); return false }
             let pending = Array(escape.unicodeScalars)
             if pending.count == 1 {
                 if ch == Self.esc { return false }                              // a fresh sequence; the abandoned one is dropped
@@ -304,16 +307,16 @@ public actor BackendSessionSwitchDeferred {
             return
         }
         armed[sessionID] = nil
-        let line = editor.text, submit = editor.sendable
+        let line = editor.text, submit = editor.sendable, typed = editor
         editors[sessionID] = Editor(); queueing[sessionID] = result.after + (queueing[sessionID] ?? "")
         // What he typed before the Enter still reaches the old session; the Enter does not.
         if !result.before.isEmpty { try await direct(sessionID, result.before) }
-        work[sessionID] = Task { [weak self] in await self?.fire(change, line: line, submit: submit) }
+        work[sessionID] = Task { [weak self] in await self?.fire(change, line: line, submit: submit, typed: typed) }
     }
 
     /// TS fireSwitch: switch, tell the window, settle, then the line and — only
     /// when the copy is certain — the Enter, as two writes.
-    private func fire(_ change: Armed, line: String, submit: Bool) async {
+    private func fire(_ change: Armed, line: String, submit: Bool, typed: Editor) async {
         defer { work[change.sessionID] = nil }
         let replacement: String
         do {
@@ -322,7 +325,11 @@ public actor BackendSessionSwitchDeferred {
             // The old session is still running with his line in its prompt;
             // what he typed meanwhile goes where it would have gone.
             let later = queueing.removeValue(forKey: change.sessionID) ?? ""
-            if !later.isEmpty { try? await direct(change.sessionID, later) }
+            // The copy keeps that line too: the next armed Enter carries all of it, not only what is added now.
+            var kept = typed
+            if !submit { kept.exact = false; kept.escape = "" }
+            editors[change.sessionID] = kept
+            if !later.isEmpty { try? await write(sessionID: change.sessionID, data: later) }
             emit(.switchFailed(sessionID: change.sessionID, message: error.localizedDescription))
             return
         }

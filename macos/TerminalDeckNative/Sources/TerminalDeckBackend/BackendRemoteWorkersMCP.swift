@@ -19,7 +19,7 @@ public enum BackendRemoteWorkersMCP {
     public static let operations: [Operation] = [
         .init(name: "list", tier: .read, configuration: false, summary: "List remote worker connections and their runs (never shows tokens)."),
         .init(name: "get", tier: .read, configuration: false, summary: "Read one remote run (pass run) or one connection (pass connection)."),
-        .init(name: "connection_set", tier: .alter, configuration: true, summary: "Save a remote worker connection: a name and its https address. Pass connection to edit one."),
+        .init(name: "connection_set", tier: .alter, configuration: true, summary: "Save a remote worker connection: a name and its https address. Pass connection to edit one. A changed address needs its access token entered again."),
         .init(name: "connection_remove", tier: .alter, configuration: true, summary: "Remove a remote worker connection that has no runs in progress."),
         .init(name: "credential_set", tier: .alter, configuration: true, summary: "Save a connection's access token in the Keychain (write-only; never shown again)."),
         .init(name: "credential_remove", tier: .alter, configuration: true, summary: "Remove a connection's saved access token."),

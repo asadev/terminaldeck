@@ -117,7 +117,9 @@ enum NativeCloudApplication {
                          machine: BackendCloudMachineFacts? = nil) throws -> BackendCloudAccount {
         if isTestProcess, case .production = configuration.environment { throw CloudFailure.unsafeConfiguration }
         let http = BackendCloudAccountURLSession()
-        let identity = BackendCloudAccountIdentity(configuration: configuration, store: protectedStore, http: http)
+        let identity = BackendCloudAccountIdentity(configuration: configuration, store: protectedStore, http: http, machine: { subject in
+            machine?.hardwareUUID().flatMap { BackendCloudMachineFacts.machineId(hardwareUUID: $0, subject: subject) }
+        })
         let binding = BackendCloudAccountBinding(identity: identity) { session, registration in
             let subject = CloudSubject(issuer: configuration.issuer, sub: session.user.id)
             let subjectHash = NativeCloudAccountHash.hash(configuration.issuer + "\n" + session.user.id)
@@ -199,7 +201,7 @@ enum NativeCloudApplication {
                 guard stillCurrent.user.id == subject.sub else { throw CloudFailure.gateClosed }
                 let content = try CloudSyncContent(subject: subject.sub, epoch: key.epoch, keyProvider: { epoch in try await keys.key(epoch: epoch) })
                 let secretsDomains = secretsParts.domains
-                let wire: any CloudTransportPort
+                let wire: any CloudSyncEnginePorts
                 // Always through the tap since reach by account (R2): it hands every call through unchanged.
                 wire = BackendCloudSecretsEventTap(upstream: transport, sink: secretsEvents)
                 let engine = try CloudSyncEngine(store: storage, transport: wire, objects: transport, content: content, budget: budget,
@@ -207,6 +209,10 @@ enum NativeCloudApplication {
                     brainDomains: domains, secretsDomains: secretsDomains, secretsContent: secretsParts.content,
                     deviceSigner: { deviceId, payload in BackendCloudAccountIdentity.base64(try await identity.signDevicePayload(payload, deviceId: deviceId)) },
                     trust: trust)
+                // 30 Dec: a Mac with project folders switched off says so, and the clearing of old versions goes on without it.
+                await engine.setProjectFoldersSwitchedOff {
+                    !CloudProjectFoldersRules.isOn() || !NativeCloudBrainRegistration.rowsHere(dataRoot).contains(CloudProjectFoldersRules.inventoryRow)
+                }
                 await engine.startEvents()
                 // Only integrator-proven rows register (none yet). Enabling runs in the one serialised place (M11), off the
                 // engine's construction; it asks the §10 memory question there, never at sign-in (N6).
@@ -223,6 +229,8 @@ enum NativeCloudApplication {
                 await MainActor.run {
                     NativeCloudShelf.shared.attach(send: { method, path, body in try await transport.shelf(method: method, path: path, body: body) },
                                                    file: shelfFile)
+                    // 24 Dec: the Cloud page opens with what it last showed for this identity.
+                    NativeCloudContentsModel.shared.attachLastPage(.at(dataRoot.appendingPathComponent("cloud/" + subjectHash + "/page.plist")))
                     // The "Sessions and chats" switch of Settings › Cloud › Keep in sync on this Mac (same-everywhere).
                     NativeCloudChats.sessionsAndChatsInSync = { NativeCloudSyncChoices.shared.isOn(.sessions) }
                     // Sessions in the Cloud (15 Nov, step 1): this Mac's list and its sessions' chats, through the
@@ -264,7 +272,7 @@ enum NativeCloudApplication {
                         return .init(name: entry.name, signKey: entry.signKey, platform: entry.platform.flatMap(CloudPlatform.init(rawValue:)))
                     }) : nil
                 savedPasswords = await NativeCloudSecretsAssembly.attach(secrets, subject: subject, registration: registration, identity: identity,
-                    control: control, gate: gate, now: now, outbox: outbox, dataRoot: dataRoot, engine: secretsParts, sink: secretsEvents,
+                    control: control, gate: gate, now: now, outbox: outbox, sync: storage, dataRoot: dataRoot, engine: secretsParts, sink: secretsEvents,
                     automatic: automatic)
                 // At start: finish a waiting acknowledgement, or join the sync core and send what changed. Off this path.
                 if let savedPasswords {
@@ -298,6 +306,7 @@ enum NativeCloudApplication {
                     guard NativeCloudBrainRegistration.current === running else { return }
                     NativeCloudBrainRegistration.current = nil
                     NativeCloudShelf.shared.detach()
+                    NativeCloudContentsModel.shared.attachLastPage(nil)
                     NativeCloudChats.shared.detach()
                     BackendCloudChatsMachine.shared.set(nil)
                 }

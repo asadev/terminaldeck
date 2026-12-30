@@ -4,7 +4,7 @@ import TerminalDeckNativeCore
 /// Behaviour seam for the Settings/shell design lanes. It reads observable state; never edits layout or saved choices.
 @MainActor enum NativeCloudOffers {
     static func shows(_ place: CloudPaidPlace, existing: Bool = true) -> Bool {
-        NativeCloudAccount.shared.snapshot.subscription.offers(place, existing: existing)
+        NativeCloudAccount.shared.subscription.offers(place, existing: existing)
     }
     static func showsSession(_ target: SessionTarget?) -> Bool {
         target?.machineId == nil || shows(.otherComputerSessions)

@@ -28,6 +28,7 @@ public struct BackendAGOPTProfileDocuments: Sendable {
         }
         let rpc = try await access.rpc(call)
         let target = try await authority.authorize(path, context: rpc, mustExist: false)
+        try await authority.refuseClosedToKey([path, target.path], context: rpc)
         var info = stat()
         if lstat(target.path, &info) != 0, errno == ENOENT {
             return .object([.init("state", .string("missing")), .init("path", .string(path)), .init("body", .null), .init("revision", .null), .init("can_save", .bool(false))])
@@ -44,6 +45,8 @@ public struct BackendAGOPTProfileDocuments: Sendable {
         guard text.utf8.count <= Self.maximumBytes, !text.contains("\0") else { throw NativeRPCError.invalidArguments("Save plain instructions under 512 KB.") }
         let rpc = try await access.rpc(call)
         let target = try await authority.authorize(path, context: rpc, intent: .write)
+        // The answer below reads the file again, so a file this caller may not read is refused before anything is written.
+        try await authority.refuseClosedToKey([path, target.path], context: rpc)
         let before = try Self.readStable(target)
         guard keepMine || before.hash == hash else { throw conflict() }
         let proposal = NativeRPCValue.object([.init("id", .string(id)), .init("revision", .string(before.hash)), .init("overwrite", .bool(keepMine)), .init("bytes", .number(Double(text.utf8.count)))])

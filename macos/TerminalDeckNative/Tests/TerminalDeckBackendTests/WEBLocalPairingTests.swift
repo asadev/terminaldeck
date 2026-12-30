@@ -60,6 +60,48 @@ struct WEBLocalPairingTests {
         }
     }
 
+    /// Every direct connection has this Mac's own address: a removed browser that keeps trying locks out itself only.
+    @Test func aStaleSignInOnTheDirectPathNeverLocksTheOthersOut() async throws {
+        try await withTrust { trust, _ in
+            var issued: [BackendRemoteCredential] = []
+            for name in ["Old browser", "Laptop"] {
+                issued.append(try await trust.redeemLocalWeb(try await trust.createLocalWebOffer().token, name: name))
+            }
+            _ = try await trust.revoke(issued[0].device.id)
+            func refusal(_ credential: String, _ address: String = "127.0.0.1") async -> String? {
+                do { _ = try await trust.verify(credential, address: address, peerKey: nil); return nil }
+                catch BackendRemoteTrustFailure.denied(let why) { return why } catch { return "\(error)" }
+            }
+            for _ in 0 ..< 6 { _ = await refusal(issued[0].credential) }
+            #expect(await refusal(issued[0].credential) == "Too many failed attempts. Try again later.")
+            #expect(await refusal(issued[1].credential) == nil, "another device is not locked out with it")
+            // Devices this Mac does not know still share one count, and lock out nobody it knows.
+            var last: String?
+            for n in 0 ..< 6 { last = await refusal("AAAAAAAAAAAAAAAAAAAA\(n)A.AAAA") }
+            #expect(last == "Too many failed attempts. Try again later.")
+            #expect(await refusal(issued[1].credential) == nil)
+            // An address of its own keeps its own count, as before.
+            for n in 0 ..< 6 { _ = await refusal("AAAAAAAAAAAAAAAAAAAA\(n)A.AAAA", "100.64.0.9") }
+            #expect(await refusal(issued[1].credential, "100.64.0.9") == "Too many failed attempts. Try again later.")
+        }
+    }
+
+    @Test func aStrangersKeyIsRefusedAndNeverLocksTheNamedDeviceOut() async throws {
+        try await withTrust { trust, _ in
+            let mine = Data(repeating: 7, count: 32), stranger = Data(repeating: 8, count: 32)
+            let offer = try await trust.createPairingOffer()
+            let paired = try await trust.redeem(offer.token, name: "Phone", address: "relay:mine", publicKey: mine)
+            _ = try await trust.approve(paired.device.id, kind: .mine)
+            for n in 0 ..< 6 {
+                do { _ = try await trust.verify(paired.device.id + ".AAAA", address: "relay:stranger-\(n)", peerKey: stranger); Issue.record("A stranger's key was let in") } catch {}
+            }
+            // Even the right password does not pass with a foreign key.
+            do { _ = try await trust.verify(paired.credential, address: "relay:stranger", peerKey: stranger); Issue.record("A foreign key was let in") } catch {}
+            let back = try await trust.verify(paired.credential, address: "relay:mine", peerKey: mine).id
+            #expect(back == paired.device.id)
+        }
+    }
+
     @Test func bootstrapRequiresListenerProvenLocalOriginAndReconnectUsesOrdinaryHello() async throws {
         try await withTrust { trust, directory in
             let capture = Capture(), clock = INT2PhoneHostClock()

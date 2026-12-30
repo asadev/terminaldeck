@@ -74,11 +74,18 @@ public actor BackendCloudAccountOutboxFactory: CloudOutboxPort {
     // Device trust (SYNC contract b8a72011) and retired saved-password records (eb06095e): all reach the engine.
     // The defaults would say "nothing waits" and refuse the three actions.
     public func heldDevices() async throws -> [CloudHeldDevice] { try await resolve().heldDevices() }
+    public func migrationHistoryDeviceIds() async throws -> [String] { try await resolve().migrationHistoryDeviceIds() }
     /// The contents page reads; it never builds the sync core: before it exists nothing is known.
     public func contents(limit: Int) async throws -> CloudSyncContents { try await value?.contents(limit: limit) ?? .empty }
     public func refreshCoverage() async throws { try await value?.refreshCoverage() }
     /// 0.23.4: the queue's size is read only from an engine that exists; before, nothing is queued.
     public func queuedBytes(domain: String, stopAfter: Int64) async throws -> Int64? { try await value?.queuedBytes(domain: domain, stopAfter: stopAfter) ?? 0 }
+    /// fix11 C05: the file pieces in the queue, only from an engine that exists; before, nothing is queued.
+    public func queuedFileParts() async throws -> Int? { try await value?.queuedFileParts() ?? 0 }
+    /// fix12b: reaches the engine (the wiring held this port, not the engine, so the start-time leave-out never ran).
+    public func leaveOutQueued(domain: String, where leftOut: @escaping @Sendable (String) -> Bool) async throws -> Int {
+        try await resolve().leaveOutQueued(domain: domain, where: leftOut)
+    }
     public func trustDevice(deviceId: String, signKey: CloudPublicJWK) async throws -> [CloudImportReceipt] {
         try await resolve().trustDevice(deviceId: deviceId, signKey: signKey)
     }

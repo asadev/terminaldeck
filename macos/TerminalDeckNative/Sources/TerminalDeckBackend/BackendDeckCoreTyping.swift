@@ -3,7 +3,7 @@ import TerminalDeckNativeCore
 
 public enum BackendDeckCoreTyping {
     public struct Key: Sendable, Equatable { public let name: String, label: String, bytes: String }
-    public static let gapMs = 50.0, escapeGapMs = 150.0, maxKeys = 24
+    public static let gapMs = 50.0, escapeGapMs = 150.0, maxKeys = 200
     // Let terminal composers finish detecting a pasted line before Return arrives.
     public static let submitGapMs = 500.0
     public static let namedKeys: [Key] = [
@@ -51,9 +51,10 @@ public enum BackendDeckCoreTyping {
             if index < keys.count - 1 { try await clock.sleep(key.bytes == "\u{1b}" ? escapeGapMs : gapMs) }
         }
     }
-    public static func typeLine(write: @Sendable (String) async throws -> Void, text: String, submit: Bool, bracketed: Bool = false, clock: BackendDeckCoreBriefClock = .real) async throws {
+    public static func typeLine(write: @Sendable (String) async throws -> Void, text: String, submit: Bool, bracketed: Bool = false, exact: Bool = false, clock: BackendDeckCoreBriefClock = .real) async throws {
+        // An AI's composer needs a space to close its @file list; a plain shell gets the line exactly as written.
         // Explicit boundaries keep the CLI paste detector from separating the final bytes of a long message.
-        let line = submit && text.contains("@") ? text + " " : text
+        let line = submit && !exact && text.contains("@") ? text + " " : text
         try Task.checkCancellation(); try await write(TerminalText.pasteData(line, bracketed: bracketed))
         if submit { try await clock.sleep(submitGapMs); try Task.checkCancellation(); try await write("\r") }
     }

@@ -229,6 +229,7 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
         if core.caller.kind == .local || core.caller.kind == .key && core.caller.folders == nil {
             reads.append(configuration.homeDirectory)
         }
+        reads += BackendDeckCoreAnsweredPaths.keyReads(core.caller).map { URL(fileURLWithPath: $0) }
         // A Codex/Gemini chat has project files, not an established Claude transcript account.
         // Requiring that account here stopped its checked saved-agent launches before they could start.
         let provider = prepared.manager.list().first { $0.id == core.caller.sessionID }?.provider
@@ -241,7 +242,22 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
         var writes = folders.map { URL(fileURLWithPath: $0) }
         // Hoot opens any folder in the person's home, not only open projects (Asad, 12 Oct).
         if core.caller.kind == .local { writes.append(configuration.homeDirectory) }
-        return BackendFilesystemScope(readRoots: reads, writeRoots: ticket.effects.isDisjoint(with: [.act, .alter]) ? [] : writes)
+        return BackendFilesystemScope(readRoots: reads, writeRoots: ticket.effects.isDisjoint(with: [.act, .alter]) ? [] : writes,
+            readsAnywhere: Self.readsAnywhere(core.caller), readWords: Self.readWords(core.caller, home: configuration.homeDirectory.path),
+            keyClosed: Self.keyClosed(core.caller, dataRoot: configuration.dataDirectory))
+    }
+    /// 27 Dec: a key with Full control and no folder limit runs commands in any folder (commands_run), so it reads there
+    /// too: a build's output often lies in /private/tmp, /var/folders or on another disk. Every other caller keeps its folders.
+    static func readsAnywhere(_ caller: BackendDeckCoreSecurityCaller) -> Bool { caller.isFullControlKey && caller.folders == nil }
+    /// Every access key, whatever it may do. Hoot, the sessions on this Mac and the person's own devices keep what they had.
+    static func keyClosed(_ caller: BackendDeckCoreSecurityCaller, dataRoot: URL) -> BackendKeyClosedFiles? {
+        caller.kind == .key ? .init(dataRoot: dataRoot) : nil
+    }
+    static func readWords(_ caller: BackendDeckCoreSecurityCaller, home: String) -> String? {
+        guard caller.kind == .key else { return nil }
+        if readsAnywhere(caller) { return "this key may read every folder of this Mac except /dev" }
+        guard let folders = caller.folders else { return "this key may read \(home) and the folders open in Terminal Deck" }
+        return folders.isEmpty ? "this key was given no folder" : "this key may read \(folders.joined(separator: ", "))"
     }
     /// Same credential-resolved context used by domain RPC projections.
     public func rpcCaller(_ context: NativeRPCContext) async throws -> BackendDeckCoreSecurityCaller {
@@ -347,8 +363,10 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
         guard let callerCWD else { return false }
         return try BackendAgentProjectAccess.roots(caller: caller, cwd: callerCWD).contains { BackendAgentProjectAccess.within(cwd, $0) }
     }
+    /// Tests only: the accounts' folders without a running session graph, so the scope of a real call can be made.
+    var accountFoldersInTests: [String]?
     public func transcriptScope(project: String?, context: NativeRPCContext) async throws -> NativeTranscriptScope {
-        let graph = try sessions()
+        let graph = accountFoldersInTests == nil ? try sessions() : nil
         let core: BackendDeckCoreSecurityCallContext?
         if context.caller == .nativeApp { try requireLocalUI(context); core = nil }
         else { core = try await resolve(ticket(context).native) }
@@ -359,18 +377,19 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
         // HELPER DOWN (11 Oct): the account list comes from the session helper; while its line is
         // down the last list it gave is used, so pages that only read files keep reading.
         let accountFolders: [String]
-        do {
+        if let graph { do {
             #if TD_HOST_ACCOUNT_BRIDGE
             accountFolders = try await BackendHOSTProfileScope.withContext(context) { try await graph.profiles.list(provider: "claude") }.map(\.configDir)
             #else
             accountFolders = try await graph.profiles.list(provider: "claude").map(\.configDir)
             #endif
             BackendTranscriptAccountFolders.shared.remember(accountFolders)
-        } catch { accountFolders = try BackendTranscriptAccountFolders.shared.whileHelperIsAway(error) }
+        } catch { accountFolders = try BackendTranscriptAccountFolders.shared.whileHelperIsAway(error) } }
+        else { accountFolders = accountFoldersInTests ?? [] }
         let configuration: String
         var additional: [String] = []
         if let core, core.caller.kind == .session {
-            guard let id = core.caller.sessionID, let row = await graph.lifecycle.metadata(sessionID: id),
+            guard let id = core.caller.sessionID, let row = await graph?.lifecycle.metadata(sessionID: id),
                   row.session.provider == "claude", let established = row.transcriptConfiguration else {
                 throw unavailable("this session's established Claude transcript store")
             }
@@ -421,14 +440,26 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
         _ = try await knownFolder(input.cwd, native: core.native)
         return BackendLaunchContext(rememberTab: true)
     }
+    /// 26 Dec: after an app start a kept session's first status is told again although nothing moved. It counts from when
+    /// something last really happened in the session (`BackendSessionActivity`, kept across restarts), never from this
+    /// start; a turn that ends now marked its end as activity just before, so it still counts from now.
+    static func firstStatusAt(_ status: BackendSessionStatus, lastActivity: Double?, now: Double) -> Double {
+        guard status != .working, let lastActivity, lastActivity > 0 else { return now } // work seen now began now
+        return min(lastActivity, now)
+    }
     public func note(_ event: BackendSessionLifecycleEvent) {
         let now = Date().timeIntervalSince1970 * 1000
+        // Asked before the lock: the manager has its own queue.
+        var first = now
+        if case .status(let id, let status, _) = event, lock.withLock({ statusReceipts[id] == nil }) {
+            first = Self.firstStatusAt(status, lastActivity: prepared.manager.lastActivity(id), now: now)
+        }
         let woken: [CheckedContinuation<Bool, Never>] = lock.withLock {
             let moved: String?
             switch event {
             case .status(let id, let status, _):
                 moved = statusReceipts[id]?.status != status.rawValue ? id : nil
-                if moved != nil { statusReceipts[id] = (status.rawValue, now) }
+                if moved != nil { statusReceipts[id] = (status.rawValue, statusReceipts[id] == nil ? first : now) }
             case .process(.exit(let id, _)): statusReceipts[id] = ("exited", now); moved = id
             case .process(.removed(let id, _)): statusReceipts[id] = nil; moved = id
             default: moved = nil
@@ -460,13 +491,21 @@ public final class BackendCompositionAuthority: @unchecked Sendable {
         waiter?.resume(returning: false)
     }
     public func statusRecord(_ id: String) -> NativeRPCValue? {
-        lock.withLock { statusReceipts[id].map { .object([.init("status", .string($0.status)), .init("at", .number($0.at))]) } }
+        if let receipt = lock.withLock({ statusReceipts[id] }) {
+            return .object([.init("status", .string(receipt.status)), .init("at", .number(receipt.at))])
+        }
+        // Nothing moved since this app started: what the session host said of a kept session, since something last
+        // really happened in it (26 Dec: a waiting time counted from the day the session was created). Not known: not said.
+        guard let known = prepared.manager.knownStatus(id), known != .exited else { return nil }
+        let status = NativeRPCValue.object([.init("status", .string(known.rawValue))])
+        return prepared.manager.lastActivity(id).map { status.setting("at", .number($0)) } ?? status
     }
     public func sessionViews() -> [NativeRPCValue] {
         prepared.manager.list().map { meta in
             let value = BackendSessionDirectory.row(meta)
             guard let record = statusRecord(meta.id) else { return value }
-            return value.setting("attention", record["status"]).setting("statusSince", record["at"])
+            let stated = value.setting("attention", record["status"])
+            return record["at"].isNullish ? stated : stated.setting("statusSince", record["at"])
         }
     }
     public func publish(ownerID: String, channel: String, value: NativeRPCValue, registry: NativeChannelRegistry) async {

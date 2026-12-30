@@ -120,6 +120,7 @@ enum HootStep {
         "tasks_local_change": ("Changed a task", "Changing a task"),
         "tasks_set_status": ("Changed a task's status", "Changing a task's status"), "tasks_agents": ("Looked at the agents", "Looking at the agents"),
         "sessions_list": ("Looked at the sessions", "Looking at the sessions"), "sessions_start": ("Started a session", "Starting a session"),
+        "commands_run": ("Ran a command", "Running a command"),
         "sessions_send": ("Sent a message to a session", "Sending a message to a session"), "sessions_transcript": ("Read a session's conversation", "Reading a session's conversation"),
         "sessions_screen": ("Looked at a session's screen", "Looking at a session's screen"), "sessions_get": ("Read a session", "Reading a session"),
         "sessions_wait": ("Waited for a session", "Waiting for a session"), "sessions_result": ("Read a session's result", "Reading a session's result"),
@@ -129,6 +130,8 @@ enum HootStep {
         "memory_note_add": ("Saved a note", "Saving a note"), "memory_topic_update": ("Updated where we are", "Updating where we are"),
         "playbook_read": ("Read the playbook", "Reading the playbook"), "knowledge_search": ("Searched the project's knowledge", "Searching the project's knowledge"),
         "knowledge_record": ("Recorded a decision", "Recording a decision"), "devices_screenshot": ("Took a phone screenshot", "Taking a phone screenshot"),
+        "devices_steps": ("Worked on a phone", "Working on a phone"), "devices_log": ("Read an app's log", "Reading an app's log"),
+        "devices_set": ("Set a phone up", "Setting a phone up"),
         "devices_open_app": ("Opened an app on a phone", "Opening an app on a phone"), "browser_open": ("Opened a web page", "Opening a web page"),
     ]
     /// An MCP tool's plain title: "mcp__deck-control__sessions_list" → "Looked at the sessions".

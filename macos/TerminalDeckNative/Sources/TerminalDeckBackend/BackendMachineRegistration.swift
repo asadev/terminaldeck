@@ -189,6 +189,10 @@ public enum BackendMachineRegistration {
             guard Set(features.flatMap(\.messageTypes)) == hostTags else { throw unavailable("The native machine host packet groups are incomplete.") }
             let hostLease = try await d.host.install(owner, features) { await runtime.connectionClosed($0) }
             await runtime.retain(hostLease)
+            // remote.status lists the ports each device has open here, and an AI tool closes one by its id (the Devices page has no row for them yet).
+            await runtime.retain(await d.host.endpoint.addConnectionRowsProvider { connection in
+                [.init("tunnels", .array(await d.tunnels.list(connectionID: connection).map(\.value)))]
+            })
             let definitions = d.mcp.definitions.map { definition in wrap(definition, runtime: runtime, authenticate: d.mcp.authenticate) }
             if case .owned = d.mcp.mode {
                 try await server.replaceTools(ownerID: owner, tools: definitions.map { ($0.spec, $0.handler) })

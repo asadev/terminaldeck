@@ -16,14 +16,14 @@ extension NativeCompositionProduction {
         }
         let specs = try? BackendTaskPersistence(directory: root.dataRoot.appendingPathComponent("remote/task-briefs"), ownership: root.state.ownership)
         var engine = BackendPhoneChats.Engine(
-            read: { id in try await chats.read(id, cursor: nil, limit: 500) },
+            read: { id in try await chats.read(id, cursor: nil, limit: BackendPhoneChats.storedPage) },
             isChat: { id in await chats.isChat(id) },
             say: { id, text in _ = try await chats.say(id, text: text) },
             interrupt: { id in _ = try await chats.stopAnswer(id) },
             answer: { id, request, allowed in _ = try await chats.answer(id, request: request, allowed: allowed, answers: .object([])) },
-            start: { [sessions, joins] request in
+            start: { [sessions, joins, trust] request in
                 // The phone's New session choices (agent, model, effort, permission, account), as this Mac's dialog.
-                let input = try await NativePhoneStart.input(request, chat: true, invoke: invoke, specs: specs)
+                let input = try await NativePhoneStart.input(request, chat: true, logins: await trust.sharedAccounts(request.deviceID), invoke: invoke, specs: specs)
                 // At Full control no folder sandbox (Decker D2): the AI reaches its login, the network and its settings.
                 let boundary = try await joins.phoneStartBoundary(deviceID: request.deviceID, folder: request.cwd)
                 NativePhoneStart.prepareFolder(request.cwd)
@@ -38,6 +38,7 @@ extension NativeCompositionProduction {
             options: { id in try await chats.options(id) },
             setOptions: { id, patch in try await chats.setOptions(id, patch) },
             steer: { id, text in _ = try await chats.steer(id, text: text) })
+        engine.readAfter = { id, sequence in try await chats.read(id, cursor: sequence, limit: BackendPhoneChats.storedPage) }
         engine.sendIdentified = { id, text, messageID, steer in
             if steer { _ = try await chats.steer(id, text: text, clientMessageID: messageID) }
             else { _ = try await chats.say(id, text: text, clientMessageID: messageID) }

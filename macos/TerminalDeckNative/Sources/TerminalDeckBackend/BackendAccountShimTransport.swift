@@ -219,8 +219,13 @@ public enum BackendAccountSecurityShimClient {
             let payload = NativeRPCValue.object([.init("ticket", .string(ticket)), .init("argv", .array(argv.map(NativeRPCValue.string))), .init("stdin", .string(input))])
             // (a) A save or delete while the keeper restarts is tried again against the current keeper (same socket
             // path) for a few seconds before it is refused (sec-26 item 2).
-            let writing = Self.isWrite(argv, input: input)
-            let response = try Self.retrying(writing ? Self.writeAttempts : 1, pause: { usleep(500_000) }) {
+            // A lookup of an agent login is asked again too, for a shorter time: a busy app is not "signed out".
+            let attempts = Self.isWrite(argv, input: input) ? Self.writeAttempts
+                : Self.namesAgentLogin(argv.joined(separator: " ") + " " + input) ? Self.readAttempts : 1
+            let started = DispatchTime.now().uptimeNanoseconds
+            let response = try Self.retrying(attempts, pause: { usleep(500_000) }, enough: {
+                attempts == Self.readAttempts && DispatchTime.now().uptimeNanoseconds &- started > Self.readSeconds * 1_000_000_000
+            }) {
                 try exchange(payload, path: named)
             }
             switch response.kind {
@@ -253,8 +258,8 @@ public enum BackendAccountSecurityShimClient {
             // 4. The app did not answer. A session started on a login the agent
             // keeps itself goes to the real command, as it would have without the app.
             if environment[keys[2]] == "agent" { return io.passThrough(argv, piped) }
-            // Anything naming one of the agent's own login items fails closed: a
-            // lookup is "not found", a write or delete is refused. The rest is the real command.
+            // Anything naming one of the agent's own login items fails closed: lookup, write and delete are all
+            // refused as "locked". The rest is the real command.
             let text = argv.joined(separator: " ") + " " + input
             guard namesAgentLogin(text) else { return io.passThrough(argv, piped) }
             if text.contains("add-generic-password") || text.contains("delete-generic-password") {
@@ -263,8 +268,9 @@ public enum BackendAccountSecurityShimClient {
                 io.writeStderr(Data("security: the app that keeps this login is not answering, so nothing was changed.\n".utf8))
                 return BackendAccountShimParsing.exitLocked
             }
-            io.writeStderr(Data((BackendAccountShimParsing.notFoundText + "\n").utf8))
-            return BackendAccountShimParsing.exitNotFound
+            // Nobody said this login is missing: "locked", never "not found" (that reads as signed out).
+            io.writeStderr(Data("security: the app that keeps this login is not answering, so it could not be read.\n".utf8))
+            return BackendAccountShimParsing.exitLocked
         }
     }
 
@@ -275,10 +281,13 @@ public enum BackendAccountSecurityShimClient {
     }
     /// About 10 s at 0.5 s: a keeper restart (swap, idle restart) answers again within that.
     static let writeAttempts = 20
-    static func retrying<T>(_ attempts: Int, pause: () -> Void, _ body: () throws -> T) throws -> T {
+    /// A lookup: up to 5 tries, and no new one once this many seconds have gone (one unanswered try can take 4 s).
+    static let readAttempts = 5
+    static let readSeconds: UInt64 = 5
+    static func retrying<T>(_ attempts: Int, pause: () -> Void, enough: () -> Bool = { false }, _ body: () throws -> T) throws -> T {
         var last: Error?
         for attempt in 0..<max(1, attempts) {
-            do { return try body() } catch { last = error; if attempt + 1 < attempts { pause() } }
+            do { return try body() } catch { last = error; if attempt + 1 < attempts { if enough() { break }; pause() } }
         }
         throw last ?? BackendAccountFailure("The account vault did not answer.")
     }

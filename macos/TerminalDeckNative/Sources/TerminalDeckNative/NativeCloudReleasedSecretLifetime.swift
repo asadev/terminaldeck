@@ -29,9 +29,11 @@ extension NativeCloudReleasedSecretLifetime {
     Task {
       let subscription = try? await registry.subscribeAll(ownerID: "released-secret-sources:" + UUID().uuidString) { event in
         guard lifetime.isActive else { return }
+        if event.channel == "ags:changed" { changed("agent-settings") }
         if ["project-registry:changed", "projects:changed", "proj:changed"].contains(event.channel)
           || event.channel == BackendCloudLeanRecords.displayEvent && event.arguments.first?.string == "projects" {
           changed("key-files")
+          changed("instruction-secrets")
         }
       }
       guard let subscription else { return }

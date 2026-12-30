@@ -18,6 +18,8 @@ public final class BackendHOSTClient: @unchecked Sendable {
     private var stream: BackendHOSTConnection?
     private var generation: UUID?
     private var connected = false
+    /// The attached app reads only the session facts from a pushed snapshot, never its saved output.
+    private var factsOnly = false
     private var snapshots: [String: BackendHOSTProtocol.Snapshot] = [:]
     private var order: [String] = []
     private var epochs: [String: UInt64] = [:]
@@ -65,7 +67,9 @@ public final class BackendHOSTClient: @unchecked Sendable {
         helloLock.withLock { currentHello = next }
     }
 
-    public func attach(onSnapshot: @escaping @Sendable (BackendHOSTProtocol.Snapshot) -> Void,
+    /// `factsOnly`: snapshots arrive without the saved output, the screen and the scrollback (a terminal view asks for
+    /// its own). An older host sends them whole, as before.
+    public func attach(factsOnly: Bool = false, onSnapshot: @escaping @Sendable (BackendHOSTProtocol.Snapshot) -> Void,
                        onEvent: @escaping @Sendable (BackendHOSTProtocol.Event) -> Void,
                        onReady: @escaping @Sendable () -> Void,
                        onDisconnect: @escaping @Sendable () -> Void) throws {
@@ -73,12 +77,12 @@ public final class BackendHOSTClient: @unchecked Sendable {
         try BackendHOSTSocket.secure(connection.fd, timeoutSeconds: 0)
         let token = UUID()
         serialized {
-            stream?.shutdown(); stream = connection; generation = token; connected = false
+            stream?.shutdown(); stream = connection; generation = token; connected = false; self.factsOnly = factsOnly
             snapshots.removeAll(); order.removeAll(); epochs.removeAll(); removed.removeAll(); readmitting.removeAll()
             deliveredRemovals.removeAll(); deliveredExits.removeAll(); terminalFacts.removeAll(); pending.removeAll(); pendingBytes = 0
             callbacks = .init(snapshot: onSnapshot, event: onEvent, ready: onReady, disconnect: onDisconnect)
         }
-        do { try BackendHOSTSocket.write(request(.watch), to: connection.fd, maximum: BackendHOSTProtocol.maximumRequestBytes) }
+        do { try BackendHOSTSocket.write(factsRequest(.watch), to: connection.fd, maximum: BackendHOSTProtocol.maximumRequestBytes) }
         catch {
             setupFailed(token)
             connection.shutdown(); throw error
@@ -126,6 +130,8 @@ public final class BackendHOSTClient: @unchecked Sendable {
     func hostTestingReceive(_ response: BackendHOSTProtocol.Response, generation: UUID) throws {
         _ = try consume(response, token: generation)
     }
+    /// The host lets go of the stream (as when the app reads too slowly); the host itself goes on.
+    func hostTestingDropStream() { serialized { stream?.shutdown() } }
     func hostTestingSetupFailed(generation: UUID) { setupFailed(generation) }
 
     private func install(_ value: BackendHOSTProtocol.Snapshot) throws {
@@ -308,18 +314,18 @@ public final class BackendHOSTClient: @unchecked Sendable {
         var value = request(.resize, id: id); value.cols = cols; value.rows = rows; try success(call(value))
     }
     public func rename(_ id: String, title: String) throws -> Bool {
-        var value = request(.rename, id: id); value.title = title
+        var value = factsRequest(.rename, id: id); value.title = title
         let state = serialized { (generation, epochs[id] ?? 0) }
         let response = try call(value); try apply(response, id: id, state: state)
         guard let success = response.success else { throw BackendHOSTFailure.invalid("Missing rename result.") }; return success
     }
     public func setAccount(_ id: String, account: BackendAccountIdentity, home: String?) throws -> BackendSessionMeta? {
-        var value = request(.account, id: id); value.account = account; value.home = home
+        var value = factsRequest(.account, id: id); value.account = account; value.home = home
         let state = serialized { (generation, epochs[id] ?? 0) }
         let response = try call(value); try apply(response, id: id, state: state); return response.session
     }
     public func setConversation(_ id: String, conversation: String) throws {
-        var value = request(.conversation, id: id); value.conversation = conversation
+        var value = factsRequest(.conversation, id: id); value.conversation = conversation
         let state = serialized { (generation, epochs[id] ?? 0) }
         let response = try call(value); try success(response); try apply(response, id: id, state: state)
     }
@@ -432,6 +438,10 @@ public final class BackendHOSTClient: @unchecked Sendable {
         var value = BackendHOSTProtocol.Request(secret: secret, operation: operation, id: id)
         value.instance = hello.instance; return value
     }
+    private func factsRequest(_ operation: BackendHOSTProtocol.Request.Operation, id: String? = nil) -> BackendHOSTProtocol.Request {
+        var value = request(operation, id: id); if serialized({ factsOnly }) { value.viewportOnly = true }
+        return value
+    }
     private func call(_ request: BackendHOSTProtocol.Request) throws -> BackendHOSTProtocol.Response {
         let fd = try BackendHOSTSocket.connect(paths.socket)
         defer { Darwin.close(fd) }
@@ -452,6 +462,9 @@ public final class BackendHOSTClient: @unchecked Sendable {
     static func replyDeadlineMilliseconds(_ request: BackendHOSTProtocol.Request) -> Int {
         if request.operation == .drain { return request.drainTimeout + 10_000 }
         if request.operation == .create, request.launch?.input.chat == true { return 90_000 }
+        // Stop Everything is answered once every chat has stopped, one after another, each waiting for its AI to end.
+        // Cut off at 10 s with many chats open, the quit was reported as failed while the helper went on and stopped them.
+        if request.operation == .stopAll { return 90_000 }
         if request.operation == .resource, request.resourceMethod == "chats.provider" { return 90_000 }
         // 29 Oct (Asad: Send now failed "POSIX status 60"): Send now stops the answer, waits up to 10 s for the AI to
         // confirm, and may start it again before the message goes in; a send may start the AI. The reply comes when
@@ -459,6 +472,15 @@ public final class BackendHOSTClient: @unchecked Sendable {
         // Chat Enter reaches the same send through chats.type, including its interruption wait.
         if request.operation == .resource, ["chats.steer", "chats.say", "chats.type"].contains(request.resourceMethod ?? "") { return 60_000 }
         if request.operation == .resource, ["chats.interrupt", "chats.stop"].contains(request.resourceMethod ?? "") { return 30_000 }
+        // A start first asks the AI's own program whether its login is signed in: up to 10 s each time, once more when it
+        // says no, and then for each saved login that could take its place.
+        if request.operation == .resource, ["account.resolve", "account.chat.resolve"].contains(request.resourceMethod ?? "") { return 60_000 }
+        // A sign-in's state is answered when it changes, after up to 20 quiet seconds, and then asks the AI's own program.
+        // The usage question (15 s) and a sign-out (its command, then a fresh check: 10 s each) run that program too, so
+        // every account question gets the same time; only the plain lookups in the saved list keep the short one.
+        if request.operation == .resource, request.resourceMethod == "account.facade", let payload = request.resourcePayload,
+           let channel = (try? NativeRPCValue.parseJSON(payload))?["channel"].string,
+           !["profiles:list", "host.profiles.find", "host.profiles.list", "host.profiles.snapshot", "host.profiles.managed"].contains(channel) { return 40_000 }
         return 10_000
     }
     private func serialized<T>(_ work: () throws -> T) rethrows -> T {

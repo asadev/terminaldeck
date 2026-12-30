@@ -201,6 +201,22 @@ public enum DeckMemoryFlowHelperPrompt {
     }
 }
 
+/// fix11 D14: the signed-in account one helper run uses, as the app's own account owner gives it to any
+/// app-composed run (Hoot's routines): the variables that point the AI app at that account's folder or kept
+/// login, the ones to drop, the PATH, and the give-back when the run ends.
+public struct DeckMemoryFlowHelperAccount: Sendable {
+    public var environment: [String: String]
+    public var removeEnvironment: Set<String>
+    public var path: String?
+    public var release: @Sendable () async -> Void
+    public init(environment: [String: String], removeEnvironment: Set<String> = [], path: String? = nil,
+                release: @escaping @Sendable () async -> Void = {}) {
+        self.environment = environment; self.removeEnvironment = removeEnvironment; self.path = path; self.release = release
+    }
+}
+/// The app's default signed-in account for one AI (claude | codex | gemini), given the login PATH. nil: none is chosen.
+public typealias DeckMemoryFlowHelperAccountSource = @Sendable (_ ai: String, _ loginPath: String) async throws -> DeckMemoryFlowHelperAccount?
+
 /// Runs the helper through the AI app the person is already signed in to: Claude Code
 /// (`claude --print`), Codex (`codex exec`) or Gemini (`gemini -p`). No key, no new service.
 /// The run has no tools, loads no settings or hooks, keeps no conversation on disk, and
@@ -211,10 +227,13 @@ public struct DeckMemoryFlowCLIRunner: DeckMemoryFlowHelperRunning {
     private let workFolder: URL
     private let environment: [String: String]
     private let launch: BackendRoutinesLaunch
+    private let account: DeckMemoryFlowHelperAccountSource?
     public init(providers: BackendNativeProviders, workFolder: URL,
-                environment: [String: String] = ProcessInfo.processInfo.environment, launch: BackendRoutinesLaunch? = nil) {
+                environment: [String: String] = ProcessInfo.processInfo.environment, launch: BackendRoutinesLaunch? = nil,
+                account: DeckMemoryFlowHelperAccountSource? = nil) {
         self.providers = providers; self.workFolder = workFolder; self.environment = environment
         self.launch = launch ?? BackendRoutinesNativeLauncher.launch
+        self.account = account
     }
 
     /// A model name only makes sense for the AI it belongs to: "sonnet" given to Codex would fail every run.
@@ -268,10 +287,29 @@ public struct DeckMemoryFlowCLIRunner: DeckMemoryFlowHelperRunning {
         // Never a child of the app's own sessions: no session id, no parent run identity.
         var env = BackendSessionEnvironment.stripInherited(environment)
         env["PATH"] = path
+        // fix11 D14: on the app's signed-in account for this AI, as its sessions are, never on a bare ~/.claude
+        // that may hold no login (every run then failed "Claude Code is not signed in").
+        let chosen: DeckMemoryFlowHelperAccount?
+        do { chosen = try await account?(request.ai, path) }
+        catch {
+            throw NativeRPCError(code: "failed", message: "\(name)'s signed-in account could not be used, so the note helper could not run (\(error.localizedDescription)).")
+        }
+        if let chosen {
+            for key in chosen.removeEnvironment { env[key] = nil }
+            env.merge(chosen.environment) { _, next in next }
+            if let accountPath = chosen.path, !accountPath.isEmpty { env["PATH"] = accountPath }
+        }
         // Marked, so no hook or capture ever treats the helper's own run as a conversation.
         env[DeckMemoryFlowNames.helperRunVariable] = "1"
-        let result = try await launch(.init(command: command, args: plan.arguments, cwd: workFolder.path, env: env, stdin: plan.stdin,
+        let result: BackendRoutinesLaunchResult
+        do {
+            result = try await launch(.init(command: command, args: plan.arguments, cwd: workFolder.path, env: env, stdin: plan.stdin,
                                             cancellation: BackendMCPCancellation(), timeoutMs: request.timeoutMilliseconds))
+        } catch {
+            await chosen?.release()
+            throw error
+        }
+        await chosen?.release()
         let said = Self.firstLine(result.stderr)
         switch request.ai {
         case "claude":

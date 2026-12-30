@@ -55,6 +55,7 @@ public enum BackendDeckCoreEventsTools {
             },precheck:{ args,context in
                 _ = try key(context,tool:id)
                 if id != "notifications.list" { _ = try ids(args,id == "notifications.wait" ? "ack" : "ids") }
+                if id == "notifications.wait" { _ = try ids(args,"ids") }
             },run:{ args,context in
                 let keyID = try key(context,tool:id)
                 guard let hub = await hub() else { throw BackendDeckCoreSecurityRefusal(.notPermitted,"Notifications are not running on this computer right now.") }
@@ -63,8 +64,9 @@ public enum BackendDeckCoreEventsTools {
                 case "notifications.wait":
                     let ack = await hub.acknowledge(keyId:keyID,ids:try ids(args,"ack")), acked = ack["acked"].elements?.count ?? 0
                     let seconds = args["timeoutSeconds"].number.map { min(max($0.rounded(.towardZero),1),120) } ?? 45
-                    let events = await hub.wait(keyId:keyID,timeoutMs:seconds*1_000,cancellation:context.cancellation,max:20), outstanding = await hub.outstanding(keyId:keyID)
-                    let value = BackendDeckCoreEventsSupport.object([("notifications",.array(events)),("timedOut",.bool(events.isEmpty)),("outstanding",.number(Double(outstanding))),("note",.string(events.isEmpty ? "Nothing happened in your sessions or tasks while waiting. Call notifications_wait again." : "Handle these, then pass their ids as ack on your next notifications_wait."))])
+                    let about = Set(try ids(args,"ids"))
+                    let events = await hub.wait(keyId:keyID,timeoutMs:seconds*1_000,cancellation:context.cancellation,max:20,about:about.isEmpty ? nil : about), outstanding = await hub.outstanding(keyId:keyID)
+                    let value = BackendDeckCoreEventsSupport.object([("notifications",.array(events)),("timedOut",.bool(events.isEmpty)),("outstanding",.number(Double(outstanding))),("note",.string(events.isEmpty ? !about.isEmpty ? "No news about these ids while waiting. Call notifications_wait again." : "Nothing happened in your sessions or tasks while waiting. Call notifications_wait again." : "Handle these, then pass their ids as ack on your next notifications_wait."))])
                     return .init(value:value,summary:BackendDeckCoreEventsSupport.object([("received",.number(Double(events.count))),("acked",.number(Double(acked))),("outstanding",.number(Double(outstanding)))]))
                 case "notifications.list":
                     let events = await hub.listing(keyId:keyID); return .init(value:BackendDeckCoreEventsSupport.object([("notifications",.array(events))]),summary:BackendDeckCoreEventsSupport.object([("outstanding",.number(Double(events.count)))]))

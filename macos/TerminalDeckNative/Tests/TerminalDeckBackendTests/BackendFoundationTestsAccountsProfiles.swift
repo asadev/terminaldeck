@@ -97,7 +97,18 @@ final class BackendFoundationTestsAccountsProfiles: XCTestCase, @unchecked Senda
     func testManagedDirectoryIsDeletedWhenAsked() async throws { try await BackendFoundationTestsAccountsWithFixture { f in
         let p = try await f.create("Work"); XCTAssertTrue(FileManager.default.fileExists(atPath: p.configDir))
         _ = try await f.profiles.removeMetadata(id: p.id); let deleted = try await f.profiles.deleteManagedDirectory(p)
-        XCTAssertTrue(deleted); XCTAssertFalse(FileManager.default.fileExists(atPath: p.configDir))
+        XCTAssertTrue(deleted.deleted); XCTAssertFalse(FileManager.default.fileExists(atPath: p.configDir))
+    } }
+    // 25 Dec (rule 17): an account deleted with its files keeps its folder in account-backups, without the login.
+    func testADeletedAccountsFolderIsKeptWithoutItsLogin() async throws { try await BackendFoundationTestsAccountsWithFixture { f in
+        let p = try await f.create("Work"), folder = URL(fileURLWithPath: p.configDir)
+        try Data("my conversation".utf8).write(to: folder.appendingPathComponent("history.jsonl"))
+        try Data("{}".utf8).write(to: folder.appendingPathComponent(".credentials.json"))
+        _ = try await f.profiles.removeMetadata(id: p.id); let deleted = try await f.profiles.deleteManagedDirectory(p)
+        XCTAssertTrue(deleted.deleted); XCTAssertFalse(FileManager.default.fileExists(atPath: p.configDir))
+        let backup = try XCTUnwrap(deleted.backup)
+        XCTAssertEqual(try String(contentsOfFile: backup + "/history.jsonl", encoding: .utf8), "my conversation")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup + "/.credentials.json"))
     } }
     // profiles.test.ts:384
     func testAdoptedDirectorySurvivesDeletion() async throws { try await BackendFoundationTestsAccountsWithFixture { f in
@@ -105,7 +116,7 @@ final class BackendFoundationTestsAccountsProfiles: XCTestCase, @unchecked Senda
         try Data("{}".utf8).write(to: dir.appendingPathComponent(".claude.json"))
         let p = try await f.create("Adopted", directory: dir.path); _ = try await f.profiles.removeMetadata(id: p.id)
         let deleted = try await f.profiles.deleteManagedDirectory(p), missing = try await f.profiles.find(p.id)
-        XCTAssertFalse(deleted); XCTAssertNil(missing); XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(".claude.json").path))
+        XCTAssertFalse(deleted.deleted); XCTAssertNil(missing); XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(".claude.json").path))
     } }
     // profiles.test.ts:399
     func testMetadataDeletionKeepsDirectoryByDefault() async throws { try await BackendFoundationTestsAccountsWithFixture { f in let p = try await f.create("Work"); _ = try await f.profiles.removeMetadata(id: p.id); XCTAssertTrue(FileManager.default.fileExists(atPath: p.configDir)) } }

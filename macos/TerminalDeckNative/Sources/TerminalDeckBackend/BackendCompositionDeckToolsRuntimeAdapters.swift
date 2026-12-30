@@ -15,6 +15,15 @@ public struct BackendCompositionDeckToolsFilesRuntime: BackendDeckToolsFilesRunt
     public func rpc(_ caller: BackendMCPCallContext) async throws -> NativeRPCContext { try await scope.gate.authority.rpc(caller) }
     public func knownFolder(_ path: String, caller: BackendMCPCallContext) async throws -> String { try await scope.knownFolder(path, native: caller) }
     public func requireSession(_ id: String, caller: BackendMCPCallContext) async throws -> NativeRPCValue { try await scope.session(id, native: caller) }
+    /// A file one of our own tools just answered to this same key.
+    public func answered(_ path: String, caller: BackendMCPCallContext) async throws -> Bool {
+        let who = try await scope.resolve(caller).caller
+        guard who.kind == .key, let id = who.keyID else { return false }
+        return BackendDeckCoreAnsweredPaths.shared.contains(path, keyID: id)
+    }
+    public func keyClosed(_ caller: BackendMCPCallContext) async throws -> BackendKeyClosedFiles? {
+        BackendCompositionAuthority.keyClosed(try await scope.resolve(caller).caller, dataRoot: scope.gate.authority.configuration.dataDirectory)
+    }
     /// deck-tools-HANDOFF item 5: this caller's own starter bucket in core.
     public func startedByCopilot(_ id: String, caller: BackendMCPCallContext) async throws -> Bool {
         try await scope.resolve(caller).startedByCopilot(id)
@@ -36,6 +45,13 @@ public struct BackendCompositionDeckToolsFilesRuntime: BackendDeckToolsFilesRunt
     }
     public func completed(_ caller: BackendMCPCallContext, tool: String, summary: NativeRPCValue) async throws {
         await scope.gate.noteResult(caller, summary)
+    }
+    public func devServerStarted(_ state: NativeRPCValue, folder: String, dev: BackendDevServers?, context: NativeRPCContext, caller: BackendMCPCallContext) async -> Bool {
+        guard let dev, let core = try? await scope.resolve(caller), let news = core.news, let session = state["sessionId"].string,
+              ["starting", "ready"].contains(state["status"].string ?? "") else { return false }
+        core.noteStarted(BackendDeckCoreSecurityStarted.serverPrefix + session)
+        await BackendDevServerFollower.follow(dev, state: state, folder: folder, context: context, publish: news)
+        return true
     }
 }
 

@@ -318,6 +318,56 @@ final class WorkingTurnTests: XCTestCase, @unchecked Sendable {
         await trust.close()
     }
 
+    /// A device whose connection takes nothing must not hold the app's one event line (the Mac's own terminals).
+    func testAStatusNeverWaitsForADeviceThatStoppedTakingData() async throws {
+        actor Wire {
+            var frames: [NativeRPCValue] = [], stuck = false, waiting: [CheckedContinuation<Void, Never>] = []
+            func receive(_ text: String) async throws {
+                if stuck { await withCheckedContinuation { waiting.append($0) } }
+                frames.append(try .parseJSON(Data(text.utf8)))
+            }
+            func hold() { stuck = true }
+            func release() { stuck = false; for one in waiting { one.resume() }; waiting = [] }
+            func statuses() -> [String] { frames.filter { $0["t"].string == "status" }.compactMap { $0["status"].string } }
+        }
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("StuckPhone-" + UUID().uuidString + ".noindex")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let trust = BackendRemoteTrustStore(directory: scratch.appendingPathComponent("remote"))
+        let manager = BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in })
+        let meta = try manager.create(.init(cwd: "/tmp", provider: "claude"),
+            spawn: .init(provider: "claude", command: "/bin/sh", args: ["-c", "stty -echo; cat >/dev/null"], path: "/usr/bin:/bin"))
+        let host = BackendRemoteHost(trust: trust, manager: manager, state: NativeStateStore(), home: scratch.path,
+                                     hostName: "Stuck Phone Mac", appVersion: "test", privateRoots: [])
+        try await host.start()
+        let offer = try await trust.createPairingOffer()
+        let phone = try await trust.redeem(offer.token, name: "Phone", address: "fixture", publicKey: nil)
+        _ = try await trust.approve(phone.device.id, kind: .mine)
+        try await trust.setPhoneAccess(phone.device.id, level: .full)
+        let wire = Wire()
+        let accepted = await host.accept(.init(address: "fixture", send: { try await wire.receive($0) }, close: { _, _ in }))
+        let connection = try XCTUnwrap(accepted)
+        await host.receive(connection, text: #"{"t":"hello","protocol":1,"token":"\#(phone.credential)","device":{"name":"Phone","platform":"ios"}}"#)
+        try await host.deliverSession(connection, meta.id, from: manager)
+        await wire.hold()
+        let told = expectation(description: "the event line goes on")
+        let line = Task {
+            await host.noteAcceptedStatus(meta.id, .working)
+            await host.noteAcceptedStatus(meta.id, .input)
+            await host.noteAcceptedStatus(meta.id, .completed)
+            told.fulfill()
+        }
+        await fulfillment(of: [told], timeout: 5)
+        await wire.release()
+        await line.value
+        let limit = ContinuousClock.now + .seconds(5)
+        while await wire.statuses().last != "completed", ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(20)) }
+        let last = await wire.statuses().last
+        XCTAssertEqual(last, "completed", "the device still hears of the newest status")
+        await host.stop(); manager.killAll(); _ = await manager.drain()
+        await trust.close()
+    }
+
     // MARK: "What changed since your last message" (Memory)
 
     func testBoardChangesAreTheNewestOldestFirst() async throws {

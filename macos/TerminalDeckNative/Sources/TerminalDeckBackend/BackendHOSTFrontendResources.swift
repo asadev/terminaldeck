@@ -223,6 +223,8 @@ private actor BackendHOSTFrontendControlState {
         guard observing, !hookObservers.isEmpty, let triggerSession, manager.list().contains(where: { $0.id == triggerSession && $0.exitCode == nil }) else { return }
         guard fetches.begin() else { return }
         repeat {
+            // A replaced session host counts its events from 1 again.
+            if fetches.moved(to: client.hello.instance) { hookSequence = 0 }
             do {
                 let value = try await client.resource("hooks.accepted", arguments: .object([.init("after", .number(Double(hookSequence)))]))
                 let events = try JSONDecoder().decode([BackendHOSTAcceptedHookEvent].self, from: value["events"].encodedJSON())
@@ -313,6 +315,9 @@ public struct BackendHOSTAcceptedHookEvent: Codable, Sendable {
 /// 18 Oct (#47): one fetch at a time; a trigger that arrives meanwhile is kept and read by one more pass.
 struct BackendHOSTHookFetchGate {
     private(set) var inFlight = false, pending = false
+    private var instance: UUID?
+    /// True once for every session host that took the place of the one read before.
+    mutating func moved(to host: UUID) -> Bool { defer { instance = host }; return instance.map { $0 != host } ?? false }
     mutating func begin() -> Bool { if inFlight { pending = true; return false }; inFlight = true; return true }
     mutating func again() -> Bool { defer { pending = false }; return pending }
     mutating func end() { inFlight = false; pending = false }

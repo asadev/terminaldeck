@@ -637,7 +637,6 @@ public enum ServerHostRules {
         public var install: Bool
         public var update: String?
         public var link: Bool
-        public var pair: Bool
         public var remove: Bool
         public var stop: Bool
         public var why: String?
@@ -654,7 +653,6 @@ public enum ServerHostRules {
             install: !busy && !here && offer.canInstall,
             update: busy ? nil : updateAvailable(command: offer.command, version: offer.version, mine: offer.mine),
             link: !busy && here && offer.canLink && (offer.linkedAs == nil || offer.linkedButNotConnected),
-            pair: !busy && here,
             remove: !busy && here,
             stop: busy,
             why: !busy && !here ? offer.why : nil,
@@ -703,7 +701,6 @@ public enum ServerHostRules {
     public static let addressHow = "Paste it into the app on your phone or another computer: Add a server, then sign in with a username and password or key this server already accepts."
     public static let addressNotASecret = "This address is not a secret. It holds a public key and this server’s public name at a relay, and it grants nothing on its own — the login is the gate."
     public static let serverCopilot = "A device you sign in as your own gets Hoot on this server too — its chat, files, routines and settings — driven from here, because the server has no screen of its own. A device you add as a guest never gets it."
-    public static let pairingHelp = "Type it into the app on your phone, or into Machines on another computer. It is good for about a minute. Then check the fingerprint in the terminal below against the one that device shows, and answer y — that check is the whole point of a fingerprint, so nothing here answers it for you."
 
     /// A refusal's sentence (`sentence`, else `message`).
     public static func sentence(_ value: CodingAIJSON) -> String {

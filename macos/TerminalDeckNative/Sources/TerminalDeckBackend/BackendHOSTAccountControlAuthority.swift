@@ -181,7 +181,10 @@ public final class BackendHOSTAccountControlAuthority: @unchecked Sendable {
         // Resolving the default Claude login checks its sign-in state too. These
         // read paths retain the same original-call approval as explicit sign-in.
         let resolution = ["host.profiles.resolve", "profiles:resolve", "profiles:effective"].contains(request.operation.channel)
-        guard resolution || ["profiles:signin", "profiles:signout", "host.usage.probe"].contains(request.operation.channel) else {
+        // Signing in to a saved login the app keeps runs in the helper: its start needs the program, and its
+        // state asks that program again once the login is in.
+        let signingIn = ["profiles:signin-start", "profiles:signin-state"].contains(request.operation.channel)
+        guard resolution || signingIn || ["profiles:signin", "profiles:signout", "host.usage.probe"].contains(request.operation.channel) else {
             throw BackendHOSTFailure.remote("The app cannot resolve a provider for this account operation.")
         }
         guard let providers else { throw BackendHOSTFailure.remote("The app's provider resolver is not connected.") }
@@ -195,6 +198,7 @@ public final class BackendHOSTAccountControlAuthority: @unchecked Sendable {
             guard let provider = request.provider, ["claude", "codex", "gemini"].contains(provider), let path = request.path,
                   path == (try await providers.loginPath()) else { throw BackendHOSTFailure.authentication }
             guard !resolution || provider == "claude" else { throw BackendHOSTFailure.authentication }
+            guard !signingIn || BackendAccountStrategies.strategy(provider)?.signInArgs != nil else { throw BackendHOSTFailure.authentication }
             let arguments = try request.operation.arguments()
             if request.operation.channel == "profiles:signin", arguments.count > 1,
                let wanted = arguments[1]["provider"].string, ["claude", "codex", "gemini", "shell"].contains(wanted), wanted != provider {

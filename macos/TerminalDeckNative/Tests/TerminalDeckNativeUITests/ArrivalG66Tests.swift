@@ -696,7 +696,7 @@ final class ArrivalG66Tests: XCTestCase, @unchecked Sendable {
       gate: { true }, now: { 1_000 })
     await retained.use(keys: .init(epoch: 1, sharedKey: SymmetricKey(data: Data(repeating: 17, count: 32)),
       local: SymmetricKey(data: Data(repeating: 23, count: 32))))
-    _ = try await retained.capture()
+    for known in try await retained.capture() { _ = try await retained.merge(known) } // agreed with Cloud
     native.replaceAfterRead = true
     let record = try BackendCloudSecretsRecords.record(BackendWhatsAppKeysStore.source, G66Fixture.id, .whatsapp,
       WhatsAppKeyValue(key: "synthetic-remote", name: "Existing agent"))
@@ -719,7 +719,7 @@ final class ArrivalG66Tests: XCTestCase, @unchecked Sendable {
         gate: { true }, now: { 1_000 })
       await retained.use(keys: .init(epoch: 1, sharedKey: SymmetricKey(data: Data(repeating: 29, count: 32)),
         local: SymmetricKey(data: Data(repeating: 31, count: 32))))
-      _ = try await retained.capture()
+      for known in try await retained.capture() { _ = try await retained.merge(known) } // agreed with Cloud
       let account = CloudArrivalWriteLifetime(), attachment = CloudArrivalWriteLifetime()
       let authority = BackendArrivalW4AI.Authority(subject: "synthetic-account", deviceId: "device", lifetime: account, check: {})
       native.afterRead = {

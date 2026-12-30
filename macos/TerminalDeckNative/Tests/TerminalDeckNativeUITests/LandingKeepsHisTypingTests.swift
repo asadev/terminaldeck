@@ -71,6 +71,9 @@ final class LandingKeepsHisTypingTests: XCTestCase {
     private func window() -> HisWindow {
         let window = HisWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 1200, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        // macOS moves a titled window back onto the display, so it is transparent there: never seen, never in the way of the mouse.
+        window.alphaValue = 0
+        window.ignoresMouseEvents = true
         window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 760))
         window.orderBack(nil)
         return window
@@ -116,9 +119,9 @@ final class LandingKeepsHisTypingTests: XCTestCase {
 
     private func rail(_ selected: String?) -> SidebarState {
         SidebarState(groups: [SidebarGroup(id: "pages", title: nil, items: [SidebarItem(id: "artifacts", title: "Artifacts", kind: .panel)])],
-            projects: [SidebarProject(id: "/work/imatch", title: "iMatch", expanded: true, sessions: [
+            projects: [SidebarProject(id: "/work/island", title: "Island", expanded: true, sessions: [
                 SidebarItem(id: his, title: "His session", kind: .session), SidebarItem(id: other, title: "Other", kind: .session)])],
-            selectedId: selected, project: "/work/imatch")
+            selectedId: selected, project: "/work/island")
     }
     private func strip(_ active: String) -> TabsState {
         TabsState(tabs: [TabItem(id: his, title: "His session", kind: "session", active: active == his, closable: true),
@@ -169,10 +172,10 @@ final class LandingKeepsHisTypingTests: XCTestCase {
         let count = Count()
         let actions = NativeButtonActions(effects: .init(invoke: { _, _ in NSNull() }, presentSession: { _ in count.presented += 1 },
             prepareSession: { page.prepareForTool(folder: $0, onScreen: false) }, confirm: { _ in true }))
-        actions.ingest(SidebarState(groups: [], projects: [SidebarProject(id: "/work/imatch", title: "iMatch", expanded: true, sessions: [])], selectedId: nil))
-        actions.created(["id": "44444444-4444-4444-8444-444444444444", "cwd": "/work/imatch", "title": "Started by a tool"])
+        actions.ingest(SidebarState(groups: [], projects: [SidebarProject(id: "/work/island", title: "Island", expanded: true, sessions: [])], selectedId: nil))
+        actions.created(["id": "44444444-4444-4444-8444-444444444444", "cwd": "/work/island", "title": "Started by a tool"])
         _ = await actions.runForTool(.newSession).value
-        _ = await actions.runForTool(.newSessionIn("/work/imatch")).value
+        _ = await actions.runForTool(.newSessionIn("/work/island")).value
         page.apply(LandingNewSessionTests.lists(), detected: LandingNewSessionTests.detected, added: .null, pickLead: true)
         await settle(host)
         type("def", into: window)
@@ -240,7 +243,7 @@ final class LandingKeepsHisTypingTests: XCTestCase {
         type("xyz", into: window)
 
         let made = "77777777-7777-4777-8777-777777777777"
-        gate.open(.object([.init("id", .string(made)), .init("cwd", .string("/work/imatch")), .init("title", .string("Fix it"))]))
+        gate.open(.object([.init("id", .string(made)), .init("cwd", .string("/work/island")), .init("title", .string("Fix it"))]))
         for _ in 0..<200 where page.sending { await settle(host) }
         await app.buttonActions.waitForRestartFixture()
         type("!", into: window)
@@ -413,7 +416,7 @@ final class LandingKeepsHisTypingTests: XCTestCase {
             XCTAssertFalse(app.stripTabs?.tabs.contains(where: \.active) ?? true, "\(page): no session is the open tab")
             XCTAssertFalse(app.stripShowsWhatIsOnShow, "\(page): the title names the page beside the strip")
         }
-        XCTAssertEqual(shown(), "His session – iMatch", "a session: its name and its project's")
+        XCTAssertEqual(shown(), "His session – Island", "a session: its name and its project's")
         XCTAssertTrue(app.stripShowsWhatIsOnShow)
 
         app.select(Sidebar21Pages.cloudID)
@@ -432,7 +435,7 @@ final class LandingKeepsHisTypingTests: XCTestCase {
         XCTAssertEqual(shown(), "New session"); noSessionSelected("New session")
         app.selectTab(other)
         await app.buttonActions.waitForRestartFixture()
-        XCTAssertEqual(shown(), "Other – iMatch")
+        XCTAssertEqual(shown(), "Other – Island")
         XCTAssertEqual(app.stripTabs?.tabs.filter(\.active).map(\.id), [other])
     }
 
@@ -442,7 +445,7 @@ final class LandingKeepsHisTypingTests: XCTestCase {
         let third = "77777777-7777-4777-8777-777777777777", fourth = "88888888-8888-4888-8888-888888888888"
         let ids = [his, other, third, fourth]
         let app = try await makeApp(sessions: ids.enumerated().map { index, id in
-            ["id": id, "title": "Session \(index + 1)", "cwd": "/work/imatch", "provider": "claude"] })
+            ["id": id, "title": "Session \(index + 1)", "cwd": "/work/island", "provider": "claude"] })
         app.setOpensOnForTests(.newSession)
         // The page itself knows one tab at first (its automatic choice), and the rail.
         app.web.onMessage?(.tabs(TabsState(tabs: [TabItem(id: his, title: "Session 1", kind: "session", active: true, closable: true)],
@@ -490,6 +493,25 @@ final class LandingKeepsHisTypingTests: XCTestCase {
         XCTAssertEqual(NativeProjectNames.folderRowName("/work/ClaudeCRM/", registry: store.projects), "CRM")
         XCTAssertEqual(NativeProjectNames.folderRowName("/work/ClaudeCRM/src", registry: store.projects), "src", "a subfolder opened on its own")
         XCTAssertEqual(NativeProjectNames.folderRowName("/work/Notes", registry: store.projects), "Notes", "a plain folder")
+    }
+
+    /// C20 (23 Dec): his session read "Session 1" in the tab strip and "Desk App" in the side panel and on the
+    /// phones. The strip and the window title now give it the side panel's name.
+    func testAStandInTabTakesTheSessionsOwnName() async throws {
+        let store = SIDEBARProjectStore.shared, before = (store.projects, store.sessionTitles)
+        defer { store.projects = before.0; store.sessionTitles = before.1 }
+        let id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        store.projects = [PROJProject(id: "desk-app", name: "Desk App", folders: ["/work/Desk App"]), PROJProjects.independent]
+        store.sessionTitles[id] = "Desk App"
+        let app = try await makeApp()
+        app.web.onMessage?(.tabs(TabsState(tabs: [TabItem(id: id, title: "Session 1", kind: "session", active: true, closable: true)],
+                                           canNewTerminal: true, canNewBrowser: true)))
+        app.web.onMessage?(.sidebar(SidebarState(groups: [], projects: [SidebarProject(id: "/work/Desk App", title: "Desk App", expanded: true,
+            sessions: [SidebarItem(id: id, title: "Session 1", kind: .session)])], selectedId: id, project: "/work/Desk App")))
+        app.web.onReady?()
+        await app.buttonActions.waitForRestartFixture()
+        XCTAssertEqual(app.stripTabs?.tabs.map(\.title), ["Desk App"])
+        XCTAssertEqual(app.windowTitle, "Desk App")
     }
 
     /// Owner, 15 Nov: "Hoot chat can be an option to always land". Hoot's chat opens once the engine is up, once per

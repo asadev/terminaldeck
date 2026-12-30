@@ -28,10 +28,25 @@ public protocol BackendDeckToolsMachinesDeviceService: Sendable {
     func catalogue() async throws -> [NativeRPCValue]
     /// Why nothing is listed, in plain words from what is really on this computer; nil when the service cannot tell.
     func emptyReason() async -> String?
+    /// Somebody did this on the device just now (Screens page). Never a question, never a failure.
+    func used(_ id: String, by user: BackendAppDeviceUser, _ step: BackendAppDeviceStep) async
+    /// What the tools ask beyond the calls above (BackendAppDeviceMore.swift).
+    func more(_ id: String, _ request: BackendAppDeviceRequest) async throws -> NativeRPCValue
+    /// Says it when the device's picture changed; nil when nothing can. It ends with whoever reads it.
+    func pictures(_ id: String) async -> AsyncStream<Void>?
+    /// Who uses which device now (the Screens page's record).
+    func users() async -> [String: BackendAppDeviceUser]
+    /// The devices the person has open himself.
+    func hisDevices() async -> Set<String>
+    /// The Screens page says that this device is being recorded.
+    func recording(_ id: String, _ on: Bool, by user: BackendAppDeviceUser) async
+    /// A fresh simulator (id, name, model, system). It is off.
+    func create(_ order: BackendAppDeviceCreate.Order) async throws -> NativeRPCValue
 }
 public extension BackendDeckToolsMachinesDeviceService {
     func catalogue() async throws -> [NativeRPCValue] { try await list() }
     func emptyReason() async -> String? { nil }
+    func used(_ id: String, by user: BackendAppDeviceUser, _ step: BackendAppDeviceStep) async {}
 }
 /// Explicit absent service: list reports why, annotations fails because no store was supplied.
 public struct BackendDeckToolsMachinesUnavailableDevices: BackendDeckToolsMachinesDeviceService {
@@ -240,18 +255,26 @@ public struct BackendDeckToolsMacPictures: Sendable {
     let authorize: @Sendable (BackendDeckToolsMachinesContext) async -> Bool
     let displays: @Sendable () async -> [NativeRPCValue]
     let screenshot: @Sendable (String) async throws -> NativeRPCValue
+    /// The windows of other apps: Hoot and a key that stands in for Hoot (`windows(for:)`), nobody else.
+    private let appWindows: BackendDeckToolsMacAppWindows?
 
     public init(authorize: @escaping @Sendable (BackendDeckToolsMachinesContext) async -> Bool,
                 displays: @escaping @Sendable () async -> [NativeRPCValue],
-                screenshot: @escaping @Sendable (String) async throws -> NativeRPCValue) {
+                screenshot: @escaping @Sendable (String) async throws -> NativeRPCValue,
+                appWindows: BackendDeckToolsMacAppWindows? = nil) {
+        self.appWindows = appWindows
         self.authorize = authorize
         self.displays = displays
         self.screenshot = screenshot
     }
 
     static func permits(_ context: BackendDeckToolsMachinesContext) -> Bool {
-        // Hoot uses the local caller. Paired devices and connected AI-app keys have their own caller kinds.
-        (context.kind == .local || context.kind == .session) && context.machineID.isEmpty && context.deviceID == nil
+        // Hoot uses the local caller. Paired devices and connected AI-app keys have their own caller kinds; of the keys
+        // only one that stands in for Hoot looks at this Mac.
+        (context.kind == .local || context.kind == .session || context.standsInForHoot) && context.machineID.isEmpty && context.deviceID == nil
+    }
+    func windows(for context: BackendDeckToolsMachinesContext) -> BackendDeckToolsMacAppWindows? {
+        BackendDeckToolsMacAppWindows.permits(context) ? appWindows : nil
     }
 }
 
@@ -261,6 +284,8 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
     typealias S = BackendDeckToolsMachinesShared
     public let service: any BackendDeckToolsMachinesDeviceService
     private let macPictures: BackendDeckToolsMacPictures?
+    /// How long a start of a device is waited for before its end becomes news.
+    var startWait = BackendDeckDeviceStart.waits
     public init(service: any BackendDeckToolsMachinesDeviceService, macPictures: BackendDeckToolsMacPictures? = nil) {
         self.service = service
         self.macPictures = macPictures
@@ -269,59 +294,82 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
     private func macTarget(_ tool: String, _ args: V, _ context: BackendDeckToolsMachinesContext) throws -> String? {
         guard tool == "devices.screenshot", macPictures != nil, BackendDeckToolsMacPictures.permits(context),
               let id = args["deviceId"].string, id.hasPrefix("mac:") else { return nil }
+        if macPictures?.windows(for: context) != nil, case .window? = BackendMacAppTarget.parse(id) { return id }
         guard id == BackendDeckToolsMacPictures.appWindowID || MacDisplaySelection.isValidID(id) else {
             throw NativeRPCError.invalidArguments("That is not one of this Mac's displays. Call devices_list for the current IDs.")
         }
         return id
     }
-    public static let ids = ["devices.list", "devices.open", "devices.shutdown", "devices.screenshot", "devices.tap", "devices.swipe", "devices.type", "devices.button", "devices.tree", "devices.find", "devices.annotations"]
+    public static let ids = ["devices.list", "devices.open", "devices.shutdown", "devices.screenshot", "devices.tap", "devices.swipe", "devices.type", "devices.button", "devices.tree", "devices.find", "devices.steps", "devices.log", "devices.set", "devices.annotations"]
     public func definitions(environment: any BackendDeckToolsMachinesEnvironment) throws -> [BackendDeckToolsDefinition] {
         try BackendDeckToolsMachinesFactory.definitions(ids: Self.ids, environment: environment, prepare: { [self] in try await self.policy($0, $1, $2) }, run: { [self] in try await self.run($0, $1, $2) })
     }
     public func policy(_ spec: BackendMCPTool, _ args: V, _ context: BackendDeckToolsMachinesContext) async throws -> BackendDeckToolsMachinesPolicy {
+        if let policy = try await macPictures?.windows(for: context)?.policy(spec, args, context) { return policy }
         if spec.id != "devices.list" && spec.id != "devices.annotations", try macTarget(spec.id, args, context) == nil {
-            if let reason = await service.unavailable() { throw S.refused("\(reason) \(spec.id) cannot work on this computer, and nothing else here drives a phone or a simulator — do not retry. Say what you would have done instead.") }; _ = try R.id(args)
+            if let reason = await service.unavailable() { throw S.refused("\(reason) \(spec.id) cannot work on this computer, and nothing else here drives a phone or a simulator — do not retry. Say what you would have done instead.") }
+            if !Self.creates(spec.id, args) { _ = try R.id(args) }
         }
         switch spec.id {
         case "devices.shutdown": let id = try R.id(args); if id.hasPrefix("android:") && !id.hasPrefix("android:emulator-") { throw S.refused("\(id) is a phone on a cable. A phone is turned off on the phone itself; this app never powers a person’s phone down.") }
         case "devices.screenshot": if context.kind == .session && !context.machineID.isEmpty { throw S.refused("devices.screenshot writes the picture on the computer the device is attached to, so the path it answers with is not a file you can open. Use devices.tree: the element list is what tells you what to tap, and a picture is not.") }
-        case "devices.tap": _ = try R.tapTarget(args); _ = try R.hold(args)
-        case "devices.swipe": _ = try R.swipe(args)
+        case "devices.open":
+            if Self.creates(spec.id, args) {
+                guard context.kind == .local || context.kind == .key else { throw S.refused("A session uses the devices that are there: devices_open_app takes a free one and shows it in the session’s phone panel.") }
+                guard args["deviceId"].isNullish else { throw S.refused("create makes a new simulator, so it takes no deviceId. Leave one of them out.") }
+            } else if !args["model"].isNullish || !args["system"].isNullish { throw S.refused("model and system go with create: true.") }
+        case "devices.tap": _ = try R.tapTarget(args); _ = try R.hold(args); _ = try R.taps(args)
+        case "devices.swipe": if try R.gesture(args) == nil { _ = try R.swipe(args) }
+        case "devices.steps":
+            _ = try R.steps(args)
+            if args["answer"].string == "picture", context.kind == .session && !context.machineID.isEmpty { throw S.refused("The picture is saved on the computer the device is attached to, so it is not a file you can open. Leave answer out: the last screen comes as its elements.") }
+        case "devices.set":
+            if let photo = try R.change(args).photo, !Self.mayRead(photo, context) { throw S.refused("That picture is outside the folders you may read on this Mac.") }
         case "devices.type": _ = try R.typing(args)
-        case "devices.button": _ = try R.button(args)
+        case "devices.button": if let button = try R.button(args).button, BackendMacAppRules.windowButtons.contains(button) { throw S.refused("\(button) is a button of a Mac window; a phone has none. Nothing was pressed.") }
         case "devices.find": if try R.selector(args) == nil { throw S.refused("Give a name, an identifier or a role to look for.") }
+            if !args["seconds"].isNullish { guard args["waitFor"].string != nil else { throw S.refused("seconds goes with waitFor.") }; _ = try R.seconds(args["seconds"], fallback: 30) }
         default: break
         }
-        var logged = args
-        if spec.id == "devices.type", let text = args["text"].string { logged = logged.setting("text", .string("[\(text.utf16.count) characters]")) }
-        return .init(tool: spec, arguments: args, loggedArguments: logged, tier: spec.tier,
+        return .init(tool: spec, arguments: args, loggedArguments: R.logged(spec.id, args), tier: spec.tier,
                      ownerMustAnswer: context.kind == .local && spec.tier != .read,
-                     spends: ["devices.tap", "devices.swipe", "devices.type", "devices.button"].contains(spec.id) ? "device-input" : "changes", sentence: try sentence(spec.id, args))
+                     spends: ["devices.tap", "devices.swipe", "devices.type", "devices.button", "devices.steps", "devices.set"].contains(spec.id) ? "device-input" : "changes", sentence: try sentence(spec.id, args))
     }
     public func sentence(_ tool: String, _ args: V) throws -> String {
         let id = args["deviceId"].string ?? "a device"
         func percent(_ raw: V) -> String { "\(Int(floor((raw.number ?? 0) * 100 + 0.5)))%" }
         switch tool {
         case "devices.list": return "List the phones and simulators on this computer"
-        case "devices.open": return "Start and open device \(id)"
+        case "devices.open": return Self.creates(tool, args) ? "Make a new \(args["model"].string ?? "iPhone") simulator" : "Start and open device \(id)"
+        case "devices.steps": return "Do \(args["steps"].elements?.count ?? 0) steps on \(id)"
+        case "devices.log": return args["crash"].bool == true ? "Read the newest crash on \(id)" : "Read the app’s log on \(id)"
+        case "devices.set": return "Set \(R.words(try R.change(args)).joined(separator: ", ")) on \(id)"
         case "devices.shutdown": return "Shut down \(id)"
         case "devices.screenshot": return "Photograph the screen of \(id)"
-        case "devices.tap": let hold = try R.hold(args), target = try R.tapTarget(args), verb = (hold ?? 0) >= 400 ? "Long-press" : "Tap"; if let point = target.point { return "\(verb) \(id) at \(percent(point["x"])) across, \(percent(point["y"])) down" }; return "\(verb) the \(R.words(target.selector!)) on \(id)"
-        case "devices.swipe": let path = try R.swipe(args); if let direction = path.direction { return "Swipe \(direction) on \(id)" }; return "Swipe on \(id) from \(percent(path.from["x"])), \(percent(path.from["y"])) to \(percent(path.to["x"])), \(percent(path.to["y"]))"
+        case "devices.tap": let hold = try R.hold(args), target = try R.tapTarget(args), verb = (hold ?? 0) >= 400 ? "Long-press" : try R.taps(args) == 2 ? "Double-tap" : "Tap"; if let point = target.point { return "\(verb) \(id) at \(percent(point["x"])) across, \(percent(point["y"])) down" }; return "\(verb) the \(R.words(target.selector!)) on \(id)"
+        case "devices.swipe": if case .pinch(_, _, let apart, _)? = try R.gesture(args) { return "Pinch \(apart ? "out" : "in") on \(id)" }
+            let path = try R.swipe(args); if let direction = path.direction { return "Swipe \(direction) on \(id)" }; return "Swipe on \(id) from \(percent(path.from["x"])), \(percent(path.from["y"])) to \(percent(path.to["x"])), \(percent(path.to["y"]))"
         case "devices.type": let typing = try R.typing(args); var parts: [String] = []; if let text = typing.text { parts.append("type \(text.utf16.count) characters") }; if let key = typing.key { parts.append("press \((typing.modifiers + [key]).joined(separator: "+"))") }; let words = parts.joined(separator: " and "); return words.prefix(1).uppercased() + String(words.dropFirst()) + " on " + id
         case "devices.button": let what = try R.button(args); return what.button.map { "Press \($0) on \(id)" } ?? "Turn \(id) to \(what.rotate!)"
         case "devices.tree": return "Read the screen of \(id)"
-        case "devices.find": return "Find \(try R.selector(args).map(R.words) ?? "elements") on \(id)"
+        case "devices.find": return (args["waitFor"].string == nil ? "Find " : args["waitFor"].string == "goes" ? "Wait until it is gone: " : "Wait for ") + "\(try R.selector(args).map(R.words) ?? "elements") on \(id)"
         default: let count = R.limit(args["count"], fallback: 1, max: 10), kind = args["kind"].string.map { " " + $0 } ?? ""; return count == 1 ? "Read the newest\(kind) annotation round" : "Read the newest \(count)\(kind) annotation rounds"
         }
     }
+    /// Every caller's devices.* call: done, then said once for the Screens page (who, and what in plain words).
     public func run(_ tool: String, _ args: V, _ context: BackendDeckToolsMachinesContext) async throws -> BackendDeckToolsMachinesOutput {
+        let output = try await perform(tool, args, context)
+        if let done = BackendAppDeviceStep.of(tool, args, answer: output.value) { await service.used(done.id, by: .of(context), done.step) }
+        return output
+    }
+    func perform(_ tool: String, _ args: V, _ context: BackendDeckToolsMachinesContext) async throws -> BackendDeckToolsMachinesOutput {
         if tool == "devices.list" {
             let reason = await service.unavailable(), entries: [V]
             if reason == nil { entries = try await service.catalogue() } else { entries = [] }
             let macRows = BackendDeckToolsMacPictures.permits(context) ? await macPictures?.displays() ?? [] : []
             let usable = entries.filter { $0["available"].bool == true }.count + macRows.filter { $0["usable"].bool == true }.count
-            let rows = macRows + entries.map(R.deviceRow)
+            let windows = macPictures?.windows(for: context), windowRows = await windows?.service.list() ?? []
+            let rows = macRows + entries.map(R.deviceRow) + windowRows
             var value = S.object(["available": .bool(reason == nil || !macRows.isEmpty), "devices": .array(rows), "usable": .number(Double(usable))])
             if entries.contains(where: { $0["inThisPanel"].bool != nil }) {
                 // A session sees every device on this Mac; it drives only the ones in its own phone panel.
@@ -335,6 +383,9 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
                 let note = value["note"].string.map { hint + " " + $0 } ?? hint
                 value = value.setting("note", .string(note))
             }
+            if windows != nil {
+                value = value.setting("note", .string([value["note"].string, BackendDeckToolsMacAppWindows.note].compactMap { $0 }.joined(separator: " ")))
+            }
             var why = ""
             if let reason { why = reason + " No phone or simulator can be listed or driven from this computer." }
             else if rows.isEmpty { why = await service.emptyReason() ?? "no iOS Simulator, Android emulator or Android phone was found on this computer. Simulators come with Xcode and emulators with Android Studio; a phone needs USB debugging turned on and this computer allowed on it." }
@@ -346,6 +397,13 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
             let reason = all.isEmpty ? "nobody has annotated anything since the app started. A person makes a round with Annotate, on the Simulators page or in the browser, and it appears here as soon as it is saved." : "nobody has annotated a \(kind == "device" ? "device screen" : "browser page") since the app started; there \(other == 1 ? "is 1 round" : "are \(other) rounds") on \(kind == "device" ? "browser pages" : "device screens") — leave kind out to read them."
             return .init(S.empty(S.object(["rounds": .array(rows), "total": .number(Double(matching.count))]), count: rows.count, reason: reason), S.emptySummary(rows.count).setting("rounds", .number(Double(rows.count))).setting("total", .number(Double(matching.count))))
         }
+        if tool != "devices.screenshot", let windows = macPictures?.windows(for: context), let target = BackendDeckToolsMacAppWindows.target(args) {
+            return try await windows.run(tool, args, target)
+        }
+        if Self.creates(tool, args) { return try await create(args, context) }
+        if tool == "devices.steps" { return try await steps(args, context) }
+        if tool == "devices.log" { return try await log(args) }
+        if tool == "devices.set" { return try await set(args) }
         let macID = try macTarget(tool, args, context)
         let id = try macID ?? R.id(args), base = S.object(["deviceId": .string(id)])
         if tool == "devices.open" {
@@ -355,10 +413,11 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
             let name = entry["name"].string ?? "", state = entry["state"].string ?? ""
             if ["unauthorized", "offline"].contains(state) { throw S.refused("\(name) is \(R.stateWords(state)). \((entry["note"].string ?? "").isEmpty ? "It cannot be opened until that changes." : entry["note"].string!)") }
             var useID = entry["id"].string ?? id, started = false
-            if state == "shutdown" { guard entry["canBoot"].bool == true else { throw S.refused("\(name) is off and cannot be started from here.") }; let boot = try await service.boot(id); guard boot["ok"].bool == true else { throw NativeRPCError(code: "device-fault", message: boot["message"].string ?? "The device did not start.") }; useID = try boot["id"].requireString("started device id"); started = true }
+            if state == "shutdown" { guard entry["canBoot"].bool == true else { throw S.refused("\(name) is off and cannot be started from here.") }; guard let boot = try await BackendDeckDeviceStart.boot(id, name: name, waits: startWait, service: service, context: context) else { return BackendDeckDeviceStart.stillStarting(id, name: name) }; guard boot["ok"].bool == true else { throw NativeRPCError(code: "device-fault", message: boot["message"].string ?? "The device did not start.") }; useID = try boot["id"].requireString("started device id"); started = true }
             let details = try await service.open(useID)
             var value = S.object(["id": .string(useID), "started": .bool(started), "device": details]), summary = S.emptySummary(1).setting("id", .string(useID)).setting("started", .bool(started))
-            if useID != id { value = value.setting("note", .string("\(name) is running now as \(useID). Use that id for every call from here on; \(id) named it only while it was off.")); summary = summary.setting("was", .string(id)) }
+            if started { value = value.setting("note", .string(BackendDeckDeviceStart.screenLater)) }
+            if useID != id { value = value.setting("note", .string("\(name) is running now as \(useID). Use that id for every call from here on; \(id) named it only while it was off." + (started ? " " + BackendDeckDeviceStart.screenLater : ""))); summary = summary.setting("was", .string(id)) }
             return .init(S.empty(value, count: 1, reason: ""), summary)
         }
         if tool == "devices.shutdown" {
@@ -381,23 +440,35 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
             let target = try R.tapTarget(args), hold = try R.hold(args); var point = target.point, element: V = .null
             if let selector = target.selector { let answer = try await service.tree(id, scope: "visible"), node = try R.resolveOne(answer.tree.root, selector); guard let centre = DeviceTreeQuery.centre(of: node) else { throw S.refused("Nothing was tapped: the element has no position.") }; point = S.object(["x": .number(centre.x), "y": .number(centre.y)]); element = R.element(node) }
             let x = point!["x"].number!, y = point!["y"].number!, long = (hold ?? 0) >= 400
-            try await service.tap(id, x: x, y: y, holdMS: hold)
+            let twice = try R.taps(args) == 2
+            if twice { _ = try await service.more(id, .gesture(.doubleTap(x: x, y: y))) } else { try await service.tap(id, x: x, y: y, holdMS: hold) }
             var value = base.setting("tapped", S.object(["x": .number(R.round3(x)), "y": .number(R.round3(y))])).setting("longPress", .bool(long)).setting("element", element), summary = S.emptySummary(1).setting("deviceId", .string(id)).setting("x", .number(R.round3(x))).setting("y", .number(R.round3(y)))
+            if twice { value = value.setting("doubleTap", .bool(true)); summary = summary.setting("doubleTap", .bool(true)) }
             if let hold { value = value.setting("holdMs", .number(Double(hold))) }; if let name = element["name"].string, !name.isEmpty { summary = summary.setting("element", .string(name)) }; if long { summary = summary.setting("longPress", .bool(true)) }; return .init(S.empty(value, count: 1, reason: ""), summary)
         }
         if tool == "devices.swipe" {
-            let path = try R.swipe(args); try await service.swipe(id, from: path.from, to: path.to, durationMS: path.duration)
-            var value = base.setting("from", path.from).setting("to", path.to).setting("durationMs", .number(Double(path.duration))), summary = S.emptySummary(1).setting("deviceId", .string(id)); if let direction = path.direction { value = value.setting("direction", .string(direction)); summary = summary.setting("direction", .string(direction)) }; return .init(S.empty(value, count: 1, reason: ""), summary)
+            let gesture = try R.gesture(args)
+            if case .pinch(let x, let y, let apart, let ms)? = gesture, let gesture {
+                _ = try await service.more(id, .gesture(gesture))
+                return .init(S.empty(base.setting("pinched", .string(apart ? "out" : "in")).setting("from", S.object(["x": .number(x), "y": .number(y)])).setting("durationMs", .number(Double(ms))), count: 1, reason: ""),
+                             S.emptySummary(1).setting("deviceId", .string(id)).setting("pinch", .string(apart ? "out" : "in")))
+            }
+            let path = try R.swipe(args)
+            if let gesture { _ = try await service.more(id, .gesture(gesture)) } else { try await service.swipe(id, from: path.from, to: path.to, durationMS: path.duration) }
+            var value = base.setting("from", path.from).setting("to", path.to).setting("durationMs", .number(Double(path.duration))), summary = S.emptySummary(1).setting("deviceId", .string(id)); if gesture != nil, let hold = try R.hold(args) { value = value.setting("heldMs", .number(Double(hold))) }; if let direction = path.direction { value = value.setting("direction", .string(direction)); summary = summary.setting("direction", .string(direction)) }; return .init(S.empty(value, count: 1, reason: ""), summary)
         }
         if tool == "devices.type" {
             let typing = try R.typing(args), device = try await service.open(id), name = device["name"].string ?? ""
+            // An Android emulator’s keyboard types ASCII only; accents, emoji and other scripts go by its own clipboard.
+            let pastes = id.hasPrefix("android:emulator-") && device["text"].string == "ascii" && typing.text?.unicodeScalars.contains(where: { $0.value > 0x7f }) == true
             if let text = typing.text {
                 if device["text"].string == "none" { throw S.refused("\(name) does not accept typed text. Nothing was typed. Tap its on-screen keyboard instead.") }
-                if device["text"].string == "ascii", text.unicodeScalars.contains(where: { $0.value > 0x7f }) { throw S.refused("\(name) accepts plain ASCII text only, and this text has other characters in it. Nothing was typed.") }
+                if pastes { /* by its own clipboard, below */ }
+                else if device["text"].string == "ascii", text.unicodeScalars.contains(where: { $0.value > 0x7f }) { throw S.refused("\(name) accepts plain ASCII text only, and this text has other characters in it. Nothing was typed.") }
             }
             let keys = device["keys"].elements?.compactMap(\.string) ?? []
             if let key = typing.key, !keys.isEmpty && !keys.contains(key) { throw S.refused("\(name) cannot be sent \(key). It takes: \(keys.joined(separator: ", ")). Nothing was typed.") }
-            if let text = typing.text { try await service.type(id, text: text) }; if let key = typing.key { try await service.key(id, key: key, modifiers: typing.modifiers) }
+            if let text = typing.text { if pastes { _ = try await service.more(id, .paste(text)) } else { try await service.type(id, text: text) } }; if let key = typing.key { try await service.key(id, key: key, modifiers: typing.modifiers) }
             let count = typing.text?.utf16.count ?? 0; var value = base.setting("typedCharacters", .number(Double(count))), summary = S.emptySummary(1).setting("deviceId", .string(id)).setting("chars", .number(Double(count)))
             if let key = typing.key { value = value.setting("pressed", .string(key)); summary = summary.setting("key", .string(key)) }; if !typing.modifiers.isEmpty { value = value.setting("modifiers", .array(typing.modifiers.map(V.string))) }; return .init(S.empty(value, count: 1, reason: ""), summary)
         }
@@ -406,6 +477,7 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
             if let button = what.button { let buttons = device["buttons"].elements?.compactMap(\.string) ?? []; if !buttons.isEmpty && !buttons.contains(button) { throw S.refused("\(name) has no \(button) button. It has: \(buttons.joined(separator: ", ")). Nothing was pressed.") }; try await service.button(id, button: button); return .init(S.empty(base.setting("pressed", .string(button)), count: 1, reason: ""), S.emptySummary(1).setting("deviceId", .string(id)).setting("button", .string(button))) }
             guard device["canRotate"].bool == true else { throw S.refused("\(name) does not turn from here. It was left as it is.") }; let orientation = try await service.rotate(id, to: what.rotate!); return .init(S.empty(base.setting("orientation", .string(orientation)), count: 1, reason: ""), S.emptySummary(1).setting("deviceId", .string(id)).setting("orientation", .string(orientation)))
         }
+        if tool == "devices.find", let way = args["waitFor"].string, let selector = try R.selector(args) { return try await find(id, selector, gone: way == "goes", args) }
         let scope = R.scope(args), answer = try await service.tree(id, scope: scope), source = answer.tree.source == "react-native-fiber" ? "react-native-fiber" : "accessibility"
         let root = R.scoped(answer.tree.root, scope)
         if tool == "devices.find" {

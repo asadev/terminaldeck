@@ -42,6 +42,10 @@ final class NativeCompositionINT2HOSTManaged {
         guard let sessions = owner.sessions, let surface = owner.coreSurface else { throw BackendHOSTFailure.unavailable }
         let rows = sessions.manager.list()
         for row in rows where row.exitCode == nil {
+            // A command line (a build) cannot be put back where it was: the restart waits for its end.
+            guard !BackendCommandKey.isCommand(row.tabKey) else {
+                throw BackendHOSTFailure.invalid("A command is still running (\(row.title)). Wait for its end, or stop it, before the one helper restart.")
+            }
             // The accepted hook/screen record is the same source used by sessions_list and the rail.
             let visible = surface.sessionStatus(row.id)["status"].string ?? "idle"
             guard ["idle", "waiting", "completed"].contains(visible) else {
@@ -80,6 +84,8 @@ final class NativeCompositionINT2HOSTManaged {
             throw BackendHOSTFailure.invalid("The session list changed; the helper was left running. Wait for idle and retry.")
         }
         restartSpent = true; explicitRestart = true
+        replacingHelper = true
+        defer { replacingHelper = false; lookAtEndedSessions() }
         do { try await agentsPlan.restartUsingSavedConversations(sourceHelper: helperURL) }
         catch {
             if managedClient.sameHostAnswers() { restartLaunches = [] }
@@ -99,7 +105,15 @@ final class NativeCompositionINT2HOSTManaged {
     private var appControls: BackendHOSTResourceFactory.AppControls?
     /// The one reconnect under way. Its own task: never part of whoever asked for it (bug A, 28 Oct).
     private var reconnectTask: Task<Void, Never>?
-    private var reconnecting = false
+    private var reconnecting = false { didSet { if !reconnecting { lookAtEndedSessions() } } }
+    private var replacingHelper = false
+    /// The helper answers and nothing is replacing it: a session that ended now ended by itself, and can start again.
+    var holdsSessions: Bool { !reconnecting && !replacingHelper && !detached && managedClient?.isConnected == true }
+    /// Ends that came while the helper was away waited for this moment (`BackendSessionReturns`).
+    private func lookAtEndedSessions() {
+        guard holdsSessions, let returns = liveOwner?.sessions?.returns else { return }
+        Task { await returns.look() }
+    }
     private(set) var reconnects = 0
     private(set) var appAccounts: BackendHOSTAccountControlApp!
     private var appSignIn: BackendHOSTAppAccountSignIn?
@@ -151,7 +165,7 @@ final class NativeCompositionINT2HOSTManaged {
             configuration: BackendHOSTConfiguration(configuration: owner.configuration, tools: specs))
         resourcesConfigured = true
         let active = managedClient!, manager = owner.root.preparedSessions.manager, core = try owner.wired(owner.core, "core").control
-        let tools = BackendHOSTSessionToolRelay(core: core, currentAdoption: { call in
+        let tools = BackendHOSTSessionToolRelay(core: core, toolSet: owner.root.toolSet, currentAdoption: { [weak owner = self.owner] call in
             // 30 Oct (Decker: every tools_run answered "The attached app could not authorize or complete this tool"):
             // the same checks as before, each now naming itself, so a refusal says which one failed.
             func refuse(_ check: String) -> Error {
@@ -169,6 +183,9 @@ final class NativeCompositionINT2HOSTManaged {
             guard actual.session.exitCode == nil, let input = actual.input, let scope = actual.scope else { throw refuse("the session has ended or carries no launch record") }
             guard input.chat == true || (input.taskID == nil && input.taskProject == nil) else { throw refuse("a task terminal session cannot use relayed tools") }
             guard scope.deviceBoundary == nil, scope.appFenceID == nil, !scope.isAppComposed else { throw refuse("the session runs inside a fence or a device boundary") }
+            // The allowed and denied tools of its agent settings: the launch keeps them out of `input`.
+            let launch = await owner?.sessions?.launch
+            let toolRules = await launch?.launchedToolRules(sessionID: actual.session.id, tabKey: actual.session.tabKey) ?? .unknown
             guard !call.context.cancellation.isCancelled else { throw CancellationError() }
             guard grant["callID"].string == call.id.uuidString, grant["toolID"].string == call.toolID,
                   grant["wireName"].string == call.wireName, grant["tier"].string == call.tier.rawValue else { throw refuse("the helper's record of this call names another tool") }
@@ -182,7 +199,7 @@ final class NativeCompositionINT2HOSTManaged {
                 allowed: input.allowedTools, denied: input.deniedTools ?? [])
             // These are the ORIGINAL ordinary lease tiers, further intersected
             // with the authenticated persisted grant by the real relay/core gate.
-            return .init(snapshot: actual, currentTools: original.intersection(currentTools), currentTiers: Set(currentTiers), originalSessionLimits: .missing)
+            return .init(snapshot: actual, currentTools: original.intersection(currentTools), currentTiers: Set(currentTiers), originalSessionLimits: .missing, toolRules: toolRules)
         })
         let handler: BackendHOSTAppRelayClient.Handler = { try await tools.invoke($0) }
         relayHandler = handler
@@ -234,6 +251,7 @@ final class NativeCompositionINT2HOSTManaged {
             })
         appControls = controlsValue
         BackendHOSTResourceFactory.installAppControls(client: relay, controls: controlsValue)
+        followRelay()
         let peer = makeBridge(active), hydrated = BackendHOSTReadyBarrier()
         try coreBridge.addPeer(peer, ready: { hydrated.finish(nil) }); managedBridge = peer
         try await hydrated.wait(timeout: 60)
@@ -296,7 +314,8 @@ final class NativeCompositionINT2HOSTManaged {
         }
         guard !constructionStarted else { return false }
         if managedClient == nil {
-            let agents = try BackendHOSTPaths(dataDirectory: owner.root.dataRoot, namespace: "agents")
+            // Also for a data folder too long for the helper's sockets: that is a reason to run sessions in the app.
+            let agents = try BackendHOSTPaths(dataDirectory: owner.root.dataRoot, namespace: "agents", servesSockets: false)
             guard try !BackendHOSTLaunchAgent.agentsOwnerMayBeHeld(agents) else { return false }
         }
         // A lost configure reply can leave a live account writer. Never infer
@@ -349,6 +368,7 @@ final class NativeCompositionINT2HOSTManaged {
                 try await sessions.ledger.started(snapshot.session, input: input,
                     context: .init(deviceBoundary: scope.deviceBoundary, appFenceID: scope.appFenceID,
                         rememberTab: scope.rememberTab, isAppComposed: scope.isAppComposed, requiresInAppOwner: true))
+                await sessions.manager.takeUpActivity(meta.id, from: sessions.ledger)
             }
         }
         // The old helper already keeps the latest conversation per live session. Hydrate those facts once on
@@ -440,7 +460,7 @@ final class NativeCompositionINT2HOSTManaged {
                 if fresh.hello.instance == managedClient.hello.instance {
                     fresh.detach()
                     // The same helper answers again and nothing was moved yet: a passing drop, nothing was lost.
-                    guard adopted else { return }
+                    guard adopted else { managedBridge.resume(); return }
                 } else {
                     try managedClient.adopt(fresh); fresh.detach(); adopted = true
                 }
@@ -457,6 +477,7 @@ final class NativeCompositionINT2HOSTManaged {
                 let newRelay = try BackendHOSTAppRelayClient(paths: agentsPaths, host: managedClient.hello, handler: relayHandler)
                 BackendHOSTResourceFactory.installAppControls(client: newRelay, controls: appControls)
                 let old = relay; relay = newRelay; old?.detach()
+                followRelay()
                 // The person's sessions the dead helper took: their saved launch (folder, AI, conversation) is put on
                 // hold BEFORE they are marked ended, then each is started again from it below.
                 if !restartLaunches.isEmpty {
@@ -496,6 +517,34 @@ final class NativeCompositionINT2HOSTManaged {
                 try? await Task.sleep(for: .seconds(NativeHOSTReconnectPlan.pause(after: attempt)))
             }
         }
+    }
+    /// The app relay ended by itself while its helper goes on (one connection failed, nothing crashed): it is attached
+    /// again with the same handler and controls, a few tries for each loss. A helper that is gone is `reconnect`'s work.
+    private func followRelay() {
+        guard let watched = relay else { return }
+        watched.onLost { [weak self, weak watched] in
+            Task { @MainActor in if let watched { await self?.reattachRelay(watched) } }
+        }
+    }
+    private func reattachRelay(_ lost: BackendHOSTAppRelayClient) async {
+        guard let agentsPaths, let managedClient, let relayHandler, let appControls else { return }
+        for attempt in 1...5 {
+            try? await Task.sleep(for: .seconds(attempt))
+            if let running = reconnectTask { await running.value } // it brings its own relay when the helper was replaced
+            guard relay === lost, !detached, !AppModel.shared.isTerminating else { return }
+            let next = await Task.detached(priority: .userInitiated) { () -> BackendHOSTAppRelayClient? in
+                guard managedClient.sameHostAnswers() else { return nil }
+                return try? BackendHOSTAppRelayClient(paths: agentsPaths, host: managedClient.hello, handler: relayHandler)
+            }.value
+            guard let next else { continue }
+            guard relay === lost, !detached else { next.detach(); return }
+            BackendHOSTResourceFactory.installAppControls(client: next, controls: appControls)
+            relay = next
+            followRelay()
+            NativeCompositionRoot.note("app relay: attached again to the same session helper")
+            return
+        }
+        NativeCompositionRoot.note("app relay: could not be attached again to the session helper")
     }
     private func makeBridge(_ value: BackendHOSTClient) -> BackendHOSTManagerBridge {
         .init(client: value, write: { try value.write($0, bytes: $1, expectedCreatedAt: $2) },

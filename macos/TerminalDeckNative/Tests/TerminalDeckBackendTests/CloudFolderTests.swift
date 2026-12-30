@@ -75,6 +75,50 @@ struct CloudFolderFixture {
 }
 
 struct CloudFolderTravelTests {
+    /// d24 perf: a look compares only the copies it wrote; a change still goes out at the same look, and the whole copy is
+    /// compared at the first look and every ten minutes.
+    @Test func aLookComparesOnlyTheCopiesItWroteAndAllOfThemEveryTenMinutes() async throws {
+        let f = try CloudFolderFixture(); defer { f.close() }
+        let a = try await f.mac("a", device: f.deviceA)
+        for n in 0..<5 { try f.write("a", "notes/\(n).txt", "one \(n)") }
+        try await f.settle(a)
+        #expect(try await CloudFolderFixture.journal(a).count == 5)
+        #expect(await a.copyLooks == 1)
+        f.clock.advance(60_000)
+        try f.write("a", "notes/3.txt", "three, changed")
+        try f.write("a", "notes/new.txt", "new")
+        try await f.settle(a)
+        #expect(try await CloudFolderFixture.journal(a).count == 7)
+        #expect(await a.copyLooks == 1)
+        // A copy changed behind its back is found by the slow whole look, as every look found it before.
+        let copy = await a.copyRoot.appendingPathComponent("notes/1.txt")
+        try Data("changed behind its back".utf8).write(to: copy)
+        f.clock.advance(4_000); try await a.look()
+        #expect(try await CloudFolderFixture.journal(a).count == 7)
+        f.clock.advance(BackendCloudFolder.copyLookGap); try await a.look()
+        #expect(await a.copyLooks == 2)
+        #expect(try await CloudFolderFixture.journal(a).count == 8)
+    }
+
+    /// d24 perf (review): only the capitals of a synced file and of a synced folder change; the copy keeps the old spelling.
+    /// The next edit, and a new file in that folder, are recorded in the same look, not at the next slow whole compare.
+    @Test func anEditAfterOnlyTheCapitalsChangedIsRecordedInTheSameLook() async throws {
+        let f = try CloudFolderFixture(); defer { f.close() }
+        let a = try await f.mac("a", device: f.deviceA)
+        try f.write("a", "readme.md", "one"); try f.write("a", "docs/a.txt", "a")
+        try await f.settle(a)
+        #expect(try await CloudFolderFixture.journal(a).count == 2)
+        for (old, new) in [("readme.md", "README.md"), ("docs", "Docs")] {
+            #expect(rename(f.folder("a").appendingPathComponent(old).path, f.folder("a").appendingPathComponent(new).path) == 0)
+        }
+        f.clock.advance(4_000); try await f.settle(a)
+        let before = try await CloudFolderFixture.journal(a).count
+        f.clock.advance(60_000)
+        try f.write("a", "README.md", "two, longer"); try f.write("a", "Docs/new.txt", "new")
+        try await f.settle(a)
+        #expect(try await CloudFolderFixture.journal(a).count == before + 2)
+    }
+
     @Test func aFileTravelsToTheOtherMac() async throws {
         let f = try CloudFolderFixture(); defer { f.close() }
         let a = try await f.mac("a", device: f.deviceA), b = try await f.mac("b", device: f.deviceB)

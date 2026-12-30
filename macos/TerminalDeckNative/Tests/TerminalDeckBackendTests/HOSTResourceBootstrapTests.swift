@@ -14,7 +14,8 @@ final class HOSTResourceBootstrapTests: XCTestCase, @unchecked Sendable {
         var host: BackendHOSTProtocol.Hello
         var dto: BackendHOSTConfiguration
     }
-    private func fixture() throws -> Fixture {
+    /// `tool`: an ordinary session may only hold tools of the app's own session list, so a test that prepares a session's lease names one.
+    private func fixture(tool name: String = "fixture.read") throws -> Fixture {
         let root = URL(fileURLWithPath: "/tmp", isDirectory: true).resolvingSymlinksInPath().appendingPathComponent("tdh-boot-" + UUID().uuidString)
         let data = root.appendingPathComponent("data"), home = root.appendingPathComponent("home")
         for folder in [data, home] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
@@ -26,7 +27,7 @@ final class HOSTResourceBootstrapTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: helper); XCTAssertEqual(chmod(helper.path, 0o700), 0)
         let config = try BackendAccountConfiguration(dataDirectory: data, homeDirectory: home, appName: "HOST Scratch Bootstrap", appID: "terminaldeck",
             helperExecutable: helper, inheritedEnvironment: ["HOME": home.path, "USER": "bootstrap-fixture", "UNCHANGED_VALUE": "private fixture value"])
-        let tool = try BackendMCPTool(id: "fixture.read", wireName: "fixture_read", description: "Owned bootstrap read.",
+        let tool = try BackendMCPTool(id: name, wireName: name.replacingOccurrences(of: ".", with: "_"), description: "Owned bootstrap read.",
             inputSchema: .object([.init("type", .string("object")), .init("properties", .object([]))]), tier: .read)
         return .init(root: root, paths: paths, manager: BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in }),
             host: .init(protocolVersion: BackendHOSTProtocol.version, hostVersion: "bootstrap-v1", hostPID: getpid(), instance: UUID()),
@@ -126,6 +127,40 @@ final class HOSTResourceBootstrapTests: XCTestCase, @unchecked Sendable {
         try fixture.manager.write(second.id, data: "end\n")
         let released = await eventually { await owner.mcp.sessionTools.count == 0 }
         XCTAssertTrue(released, "the earlier exit was never released")
+    }
+    /// A chat's launch as the helper binds it: no account, one tool lease of this owner.
+    private func boundLaunch(_ fixture: Fixture, lease: UUID) throws -> BackendHOSTProtocol.Launch {
+        let input = BackendCreateSessionInput(cwd: fixture.root.path, provider: "shell")
+        let spawn = BackendSpawnSpec(provider: "shell", command: "/bin/sh", args: ["-i"], path: "/usr/bin:/bin")
+        var launch = try BackendHOSTProtocol.Launch(id: UUID().uuidString.lowercased(), input: input, spawn: spawn,
+            inheritedEnvironment: ["HOME": fixture.root.path], openShim: nil)
+        launch.mcpLeaseIDs = [lease]
+        return launch
+    }
+    /// 25 Dec: another model or effort (or an AI that ended) starts a chat's AI again under the same session. The second
+    /// binding was refused as "owner busy", and its error path threw away the running chat's account and tools.
+    func testAChatWhoseAIStartsAgainKeepsItsFolderAndTools() async throws {
+        let fixture = try fixture(tool: "browser.read"), owner = try await owner(fixture)
+        let prepared = try await owner.mcp.prepareOrdinary(restricting: ["browser.read"], deniedTools: [], taskID: nil, taskProject: nil)
+        let launch = try boundLaunch(fixture, lease: try XCTUnwrap(prepared).id)
+        try await owner.bindBeforeExec(launch, pid: getpid())
+        try await owner.bindBeforeExec(launch, pid: getppid())
+        let kept = await owner.mcp.sessionTools.count
+        XCTAssertEqual(kept, 1, "the second start must not give the chat's tools back")
+        XCTAssertThrowsError(try BackendArrivalB1FileAuthority.Locks().reserve([fixture.root], arrival: true), "the running chat still owns its folder")
+    }
+    /// 25 Dec: a start that fails half way has no exit, so its folder stayed marked as in use until the helper stopped.
+    func testAStartThatFailsGivesItsFolderBack() async throws {
+        let fixture = try fixture(tool: "browser.read"), owner = try await owner(fixture)
+        let refused = try boundLaunch(fixture, lease: UUID()) // a tool lease this owner never prepared
+        do { try await owner.bindBeforeExec(refused, pid: getpid()); XCTFail("An unknown tool lease must refuse the start.") } catch {}
+        XCTAssertNoThrow(try BackendArrivalB1FileAuthority.Locks().reserve([fixture.root], arrival: true))
+        // Bound, but the start failed afterwards (the time before the program starts ran out).
+        let prepared = try await owner.mcp.prepareOrdinary(restricting: ["browser.read"], deniedTools: [], taskID: nil, taskProject: nil)
+        let late = try boundLaunch(fixture, lease: try XCTUnwrap(prepared).id)
+        try await owner.bindBeforeExec(late, pid: getpid())
+        await owner.launchAbandoned(late)
+        XCTAssertNoThrow(try BackendArrivalB1FileAuthority.Locks().reserve([fixture.root], arrival: true))
     }
     private func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
         for _ in 0..<100 { if await condition() { return true }; try? await Task.sleep(nanoseconds: 50_000_000) }

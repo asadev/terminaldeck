@@ -69,6 +69,9 @@ extension NativeCompositionProduction {
         joins.bindBrowser(release: { [weak browser] id in
             await MainActor.run { browser?.bindings.release(id) }
         })
+        // 26 Dec: his Done, Stop or closing the tab reaches the agent's key through notifications_wait.
+        let notifications = core?.notifications
+        browser.service.news = { key, event in _ = await notifications?.publishNews(keyId: key, event: event) }
         installBrowserSessionContext(browser) // lane BR: agents told of their attached windows (NativeCompositionBRBrowserContext.swift)
     }
 }
@@ -105,7 +108,8 @@ final class NativeCompositionBrowserAuthority {
         guard let saved = contexts[rpc.ownerID], saved.rpc.requestID == rpc.requestID else { throw denied() }
         let core = try await authority.resolve(saved.native)
         return .init(ownerID: rpc.ownerID, sessionID: core.caller.sessionID, machineID: core.caller.machineID ?? "",
-            managesWindows: core.caller.actsAsOwner, routesToOriginatingDevice: core.caller.kind == .remote)
+            managesWindows: core.caller.actsAsOwner, routesToOriginatingDevice: core.caller.kind == .remote,
+            keyID: core.caller.kind == .key ? core.caller.keyID : nil, agentName: core.caller.keyName)
     }
     func browser(_ access: BackendBrowserAccess) async throws {
         if access.principal.ownerID == BackendCompositionRoot.appOwnerID {

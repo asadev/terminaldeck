@@ -9,7 +9,7 @@ public actor BackendHOSTChats {
     private let modelCatalogue: @Sendable () async -> NativeRPCValue
     private var engine: BackendSessionChats?
     private var opening: Task<BackendSessionChats, Error>?
-    private var observers: [UUID: AsyncStream<NativeRPCValue>.Continuation] = [:]
+    private var observers: [UUID: BackendHOSTChatFeed] = [:]
     private var latest: [String: NativeRPCValue] = [:]
     private var processBinding: (@Sendable (String, Int32) async throws -> Void)?
     public func setProcessBinding(_ bind: @escaping @Sendable (String, Int32) async throws -> Void) { processBinding = bind }
@@ -43,7 +43,7 @@ public actor BackendHOSTChats {
         var current = job != nil
         if !current { current = await engine?.isChat(id) ?? false }
         latest[id] = current ? value : nil
-        for observer in observers.values { observer.yield(value) }
+        for observer in observers.values { observer.offer(id, value) }
     }
     /// The operations after which a chat is gone from this helper (a kept team history is read again on subscribe).
     static func endsChat(_ method: String) -> Bool { ["chats.close", "chats.remove", "chats.delete"].contains(method) }
@@ -53,11 +53,10 @@ public actor BackendHOSTChats {
         for meta in manager.list() where meta.chat == true {
             if let snapshot = try? await chats.read(meta.id, cursor: nil, limit: 500) { await changed(meta.id, snapshot) }
         }
-        let id = UUID(), pair = AsyncStream<NativeRPCValue>.makeStream(bufferingPolicy: .bufferingNewest(128))
-        observers[id] = pair.continuation
-        for value in latest.values { pair.continuation.yield(value) }
-        pair.continuation.onTermination = { [weak self] _ in Task { await self?.unsubscribe(id) } }
-        return pair.stream
+        let id = UUID(), feed = BackendHOSTChatFeed()
+        observers[id] = feed
+        for (chat, value) in latest { feed.offer(chat, value) }
+        return feed.stream { [weak self] in Task { await self?.unsubscribe(id) } }
     }
     private func unsubscribe(_ id: UUID) async {
         observers[id] = nil
@@ -171,5 +170,61 @@ public actor BackendHOSTChats {
         // 18 Oct (#76): a gone chat's last snapshot and launch claim are not kept for the helper's life.
         if Self.endsChat(method) { latest[id] = nil; launches[id] = nil }
         return try reply.encodedJSON()
+    }
+}
+
+/// One app's chat updates, in order, each delivered once. A slow app loses the older updates of a chat that has a newer
+/// one waiting, never the only one of a chat: with more than 128 chats, an attaching app was not told about some of them.
+final class BackendHOSTChatFeed: @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var waiting: [(chat: String, value: NativeRPCValue)] = []
+    private var reader: CheckedContinuation<NativeRPCValue?, Never>?
+    private var ended = false
+    init(limit: Int = 128) { self.limit = limit }
+
+    func offer(_ chat: String, _ value: NativeRPCValue) {
+        let direct = lock.withLock { () -> CheckedContinuation<NativeRPCValue?, Never>? in
+            guard !ended else { return nil }
+            if let reader { self.reader = nil; return reader }
+            waiting.append((chat, value))
+            if waiting.count > limit {
+                var newer: Set<String> = [], superseded: Int?
+                for index in waiting.indices.reversed() where !newer.insert(waiting[index].chat).inserted { superseded = index }
+                if let superseded { waiting.remove(at: superseded) }
+            }
+            return nil
+        }
+        direct?.resume(returning: value)
+    }
+    /// `onEnd` is called once, when the app's task is cancelled or lets the stream go.
+    func stream(onEnd: @escaping @Sendable () -> Void) -> AsyncStream<NativeRPCValue> {
+        let reading = Reading { [self] in end(); onEnd() }
+        return AsyncStream<NativeRPCValue>(unfolding: { await reading.next(self) })
+    }
+    private func next() async -> NativeRPCValue? {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<NativeRPCValue?, Never>) in
+                let ready = lock.withLock { () -> NativeRPCValue?? in
+                    if ended || Task.isCancelled { return .some(nil) }
+                    if !waiting.isEmpty { return waiting.removeFirst().value }
+                    reader = continuation; return nil
+                }
+                if let ready { continuation.resume(returning: ready) }
+            }
+        } onCancel: { end() }
+    }
+    private func end() {
+        let left = lock.withLock { () -> CheckedContinuation<NativeRPCValue?, Never>? in
+            ended = true; waiting.removeAll(); let left = reader; reader = nil; return left
+        }
+        left?.resume(returning: nil)
+    }
+    /// Held by the stream alone: when the last holder lets it go, the reading is over.
+    private final class Reading: Sendable {
+        private let ended: @Sendable () -> Void
+        init(ended: @escaping @Sendable () -> Void) { self.ended = ended }
+        func next(_ feed: BackendHOSTChatFeed) async -> NativeRPCValue? { await feed.next() }
+        deinit { ended() }
     }
 }

@@ -135,7 +135,28 @@ final class BackendRemoteServeMachinesTestsDesktopSafari: XCTestCase {
     func testScreenshotTargetsPageOfRequestedWindow() async throws {
         let rig = DesktopRig(); defer { rig.service.shutdown() }; rig.add(id: "browser:1:1", url: "https://example.com/")
         let value = try await answer(rig, "browser.window.shot", [.init("id", .string("browser:1:1"))])
-        XCTAssertEqual(rig.runtime.commands, ["user-screenshot browser:1:1"]); XCTAssertEqual(value["t"].string, "browser.shot")
+        XCTAssertEqual(rig.runtime.commands, ["frame browser:1:1"], "made in memory: user-screenshot saves a file"); XCTAssertEqual(value["t"].string, "browser.shot")
+    }
+    /// An ordinary page is far over one frame of the link at full size: it is made smaller until it fits, never refused.
+    func testAPictureForThePhoneIsMadeSmallerUntilItFits() async throws {
+        let rig = DesktopRig(); defer { rig.service.shutdown() }; rig.add(id: "browser:1:1", url: "https://example.com/")
+        var seed: UInt64 = 1
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1600, height: 1000, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        for x in stride(from: 0, to: 1600, by: 8) { for y in stride(from: 0, to: 1000, by: 8) {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            context.setFillColor(CGColor(gray: CGFloat((seed >> 40) & 255) / 255, alpha: 1)); context.fill(CGRect(x: x, y: y, width: 8, height: 8))
+        } }
+        let out = NSMutableData(), image = try XCTUnwrap(context.makeImage())
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil); CGImageDestinationFinalize(destination)
+        rig.runtime.picture = out as Data
+        let full = try XCTUnwrap(BackendServersThumbnails.make(from: out as Data, maxPixels: 1_200))
+        XCTAssertGreaterThan(full.count, BackendRemoteServeBrowserLimits.shotBytes, "the test's page must be too large at first")
+        let value = try await answer(rig, "browser.window.shot", [.init("id", .string("browser:1:1"))])
+        XCTAssertEqual(value["t"].string, "browser.shot")
+        let picture = try XCTUnwrap(Data(base64Encoded: value["png"].string ?? ""))
+        XCTAssertTrue(!picture.isEmpty && picture.count <= BackendRemoteServeBrowserLimits.shotBytes)
     }
     func testRecordingStartsAndStopsOnRequestedPage() async throws {
         let rig = DesktopRig(); defer { rig.service.shutdown() }; rig.add(id: "browser:1:1", title: "Example", url: "https://example.com/")
@@ -197,6 +218,7 @@ private final class DesktopRuntime: BackendBrowserRuntime {
         return id
     }
     /// A real 1600×1000 PNG, as the live frame of a wide Mac window would be.
+    var picture: Data = DesktopRuntime.pagePicture
     static let pagePicture: Data = {
         let space = CGColorSpaceCreateDeviceRGB()
         let context = CGContext(data: nil, width: 1600, height: 1000, bitsPerComponent: 8, bytesPerRow: 0, space: space,
@@ -223,7 +245,7 @@ private final class DesktopRuntime: BackendBrowserRuntime {
         case "recording": return .object([.init("recording", pages[id]?["recording"] ?? .bool(false)), .init("steps", .array(steps))])
         case "user-screenshot": return .object([.init("path", .string("/scratch/shot.png")), .init("width", .number(2560)), .init("height", .number(1440)),
             .init("preview", .string("data:image/png;base64," + Data([137,80,78,71,13,10,26,10]).base64EncodedString()))])
-        case "frame": return .object([.init("image", .string("data:image/png;base64," + Self.pagePicture.base64EncodedString()))])
+        case "frame": return .object([.init("image", .string("data:image/png;base64," + picture.base64EncodedString()))])
         case "back", "forward", "reload", "state": break
         default: throw NativeRPCError(code: "unavailable", message: "The test runtime does not implement \(operation).")
         }

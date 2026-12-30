@@ -1,4 +1,5 @@
 import Foundation
+import TerminalDeckNativeCore
 
 public enum BackendServersHostLinkOutcome: Sendable {
     case linked(machineId: String, machineName: String, deviceFingerprint: String)
@@ -102,8 +103,9 @@ public actor BackendServersHosts {
         return say(.init(serverId: serverId, step: .done, line: "It is running and showing a code for a phone.", done: done + ["It printed a pairing code."], code: code, weInstalled: true))
     }
     public func link(_ serverId: String, shell: any BackendServersShell, command: String, done: [String] = []) async -> BackendServersHostState {
-        guard let redeem = deps.linkThisComputer else { return await pairDevice(serverId, shell: shell, command: command, done: done) }
         let attempt = attempts[serverId] ?? BackendServersSetupAttempt(serverId: serverId); attempts[serverId] = attempt
+        // Never a code for a phone instead: devices join by signing in.
+        guard let redeem = deps.linkThisComputer else { return fail(serverId, attempt: attempt, line: DevicesPage.joinBySigningIn, done: done) }
         say(.init(serverId: serverId, step: .pairing, line: "Linking it to this computer.", done: done, weInstalled: true))
         let tape = BackendServersSetupTape(shell); defer { tape.close(); attempt.setWake(nil) }
         attempt.setStop { shell.write("\u{03}") }; attempt.setWake { tape.close() }

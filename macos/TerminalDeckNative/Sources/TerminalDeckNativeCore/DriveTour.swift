@@ -292,10 +292,13 @@ public struct DriveNow: Equatable, Sendable {
     public var tabId: String
     public var step: String
     public var url: String
+    /// Every page an AI uses now, with its last action (26 Dec); `tabId` above stays the one shown on the side panel.
+    public var pages: [DrivePage] = []
 
     public static func of(_ raw: Any?) -> DriveNow? {
         guard let s = raw as? [String: Any], let state = (s["state"] as? String).flatMap(State.init(rawValue:)) else { return nil }
-        return DriveNow(state: state, tabId: s["tabId"] as? String ?? "", step: s["step"] as? String ?? "", url: s["url"] as? String ?? "")
+        return DriveNow(state: state, tabId: s["tabId"] as? String ?? "", step: s["step"] as? String ?? "", url: s["url"] as? String ?? "",
+                        pages: DrivePage.read(s["pages"]))
     }
 
     /// "example.com/path" — host without www, and the path when there is one.

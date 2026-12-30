@@ -120,6 +120,9 @@ final class BackendAndroidScreenRecordTests: XCTestCase {
         log.segs[0].end(0) // the time limit: the next segment starts by itself
         for _ in 0..<100 where log.segs.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(log.segs.count, 2)
+        // 25 Dec: the finished part is copied and leaves the device while the next one still records.
+        for _ in 0..<100 where !log.all.contains(where: { $0.contains("rm") }) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(process.running)
         process.interrupt()
         let status = await process.finished()
         XCTAssertEqual(status, 0)
@@ -129,14 +132,40 @@ final class BackendAndroidScreenRecordTests: XCTestCase {
         XCTAssertEqual(log.all, [
             ["start", "-s", "emulator-5554", "shell", "screenrecord", "--time-limit", "180", r0],
             ["start", "-s", "emulator-5554", "shell", "screenrecord", "--time-limit", "180", r1],
-            ["run", "-s", "emulator-5554", "shell", "pkill", "-INT", "screenrecord"],
             ["run", "-s", "emulator-5554", "pull", r0, parts.appendingPathComponent("part-0.mp4").path],
+            ["run", "-s", "emulator-5554", "shell", "rm", "-f", r0],
+            ["run", "-s", "emulator-5554", "shell", "pkill", "-INT", "screenrecord"],
             ["run", "-s", "emulator-5554", "pull", r1, parts.appendingPathComponent("part-1.mp4").path],
-            ["run", "-s", "emulator-5554", "shell", "rm", "-f", r0, r1],
+            ["run", "-s", "emulator-5554", "shell", "rm", "-f", r1],
         ])
         XCTAssertEqual(log.stitchedParts.map(\.lastPathComponent), ["part-0.mp4", "part-1.mp4"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: out.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: parts.path), "the parts folder is cleaned up")
+        XCTAssertNil(process.missing)
+    }
+
+    /// A part that cannot be copied stays on the device, and the recording says that it is not whole.
+    func testAPartThatCannotBeCopiedStaysOnTheDeviceAndIsSaid() async throws {
+        let dir = try folder(), log = AndroidCommandLog(), out = dir.appendingPathComponent("recording.mp4")
+        let process = try BackendAndroidScreenRecordProcess(serial: "emulator-5554", file: out, token: "t3", folder: dir.appendingPathComponent("parts"),
+            start: { _ in let s = AndroidSegmentFake(); log.addSegment(s); return s },
+            run: { args in
+                log.add(["run"] + args)
+                if args.contains("pkill") { log.segs.last?.end(0) }
+                if args.count > 4, args[2] == "pull" {
+                    if args[3].hasSuffix("-0.mp4") { return 1 }
+                    try? Data([1]).write(to: URL(fileURLWithPath: args[4]))
+                }
+                return 0
+            },
+            stitch: { _, file in try Data([1]).write(to: file) })
+        log.segs[0].end(0)
+        for _ in 0..<100 where log.segs.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        process.interrupt()
+        let status = await process.finished()
+        XCTAssertEqual(status, 0)
+        XCTAssertEqual(log.all.filter { $0.contains("rm") }, [["run", "-s", "emulator-5554", "shell", "rm", "-f", "/sdcard/td-recording-t3-1.mp4"]])
+        XCTAssertTrue(process.missing?.hasPrefix("1 of 2 parts") == true)
     }
 
     func testNothingPulledIsAFailedRecording() async throws {

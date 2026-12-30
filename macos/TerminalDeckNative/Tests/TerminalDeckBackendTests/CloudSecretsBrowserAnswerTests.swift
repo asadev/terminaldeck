@@ -162,9 +162,9 @@ struct CloudSecretsBrowserAnswerTests {
         await #expect(throws: (any Error).self) { try await m.client.coordinator.approve(id: pending.approvalId) }
     }
 
-    // 7. A removed browser leaves this Mac's trusted list 30 days after it was stopped; a removed phone or Mac never
-    //    leaves, a browser stopped for another reason never leaves, a trusted browser never leaves.
-    @Test func aRemovedBrowserIsPrunedAfterThirtyDays() async throws {
+    // 7. An ended device leaves this Mac's trusted list 30 days after it was stopped, whatever its kind. A phone he
+    //    removed here, a device the account still lists as active and a trusted device never leave.
+    @Test func anEndedDeviceIsPrunedAfterThirtyDays() async throws {
         let subject = CloudSubject(issuer: "https://identity.test", sub: "11111111-1111-4111-8111-111111111111")
         let day: Int64 = 86_400_000, t0: Int64 = 1_794_000_000_000
         func entry(_ n: Int, platform: CloudPlatform, trust: String, reason: String?, stoppedAt: Int64?) -> BackendCloudTrustedList.Entry {
@@ -179,18 +179,22 @@ struct CloudSecretsBrowserAnswerTests {
             entry(1, platform: .web, trust: "stopped", reason: "removed from account", stoppedAt: t0 - 31 * day),   // goes
             entry(2, platform: .web, trust: "stopped", reason: "removed", stoppedAt: t0 - 30 * day),                // goes
             entry(3, platform: .web, trust: "stopped", reason: "removed from account", stoppedAt: t0 - 29 * day),   // too soon
-            entry(4, platform: .web, trust: "stopped", reason: BackendCloudTrustStore.staleReason, stoppedAt: t0 - 60 * day),
+            entry(4, platform: .web, trust: "stopped", reason: BackendCloudTrustStore.staleReason, stoppedAt: t0 - 60 * day),   // goes
             entry(5, platform: .web, trust: "trusted", reason: nil, stoppedAt: nil),
-            entry(6, platform: .ios, trust: "stopped", reason: "removed from account", stoppedAt: t0 - 60 * day),
-            entry(7, platform: .macos, trust: "stopped", reason: "removed from account", stoppedAt: t0 - 60 * day),
+            entry(6, platform: .ios, trust: "stopped", reason: "removed from account", stoppedAt: t0 - 60 * day),   // goes
+            entry(7, platform: .macos, trust: "stopped", reason: BackendCloudTrustStore.staleReason, stoppedAt: t0 - 60 * day),   // goes
+            entry(8, platform: .ios, trust: "stopped", reason: "removed", stoppedAt: t0 - 60 * day),                // his own Remove
+            entry(9, platform: .web, trust: "stopped", reason: "removed", stoppedAt: t0 - 60 * day),                // still active
         ]
         let slot = CloudTrustFixtureSlot()
         slot.put(try CloudWire.canonical(BackendCloudTrustedList(subject: subject, revision: 1, devices: entries)))
         let store = BackendCloudTrustStore(subject: subject, slot: slot.port(), now: { t0 }, pressRefused: { false })
-        let dropped = try await store.pruneRemovedBrowsers()
-        #expect(Set(dropped) == Set([entries[0].deviceId, entries[1].deviceId]))
-        #expect(try await store.list().devices.map(\.deviceId) == entries[2...].map(\.deviceId))
-        #expect(try await store.pruneRemovedBrowsers().isEmpty)                                // nothing more, nothing written
+        let mine = "60000000-0000-4000-8000-000000000000", active: Set<String> = [mine, entries[4].deviceId, entries[8].deviceId]
+        #expect(try await store.pruneStopped(active: [], thisDeviceId: mine).isEmpty)          // an answer without this Mac
+        let dropped = try await store.pruneStopped(active: active, thisDeviceId: mine)
+        #expect(Set(dropped) == Set([0, 1, 3, 5, 6].map { entries[$0].deviceId }))
+        #expect(try await store.list().devices.map(\.deviceId) == [2, 4, 7, 8].map { entries[$0].deviceId })
+        #expect(try await store.pruneStopped(active: active, thisDeviceId: mine).isEmpty)      // nothing more, nothing written
     }
 }
 

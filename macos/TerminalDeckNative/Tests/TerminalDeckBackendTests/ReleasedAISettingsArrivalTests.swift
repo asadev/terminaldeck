@@ -90,6 +90,38 @@ struct ReleasedAISettingsArrivalTests {
       name: { $0.recordId.split(separator: "/").last.map(String.init) ?? "Settings" }, remove: { try await side.store.remove($0) }, restore: { try await side.store.restore($0) })
   }
 
+  @Test @MainActor func importedSettingsReadOnlyTheirFilesAndDoNotJudgeOtherFilesMissing() async throws {
+    let f = try CloudBootFilesFixture(); defer { f.close() }
+    let side = try await Self.side(f, "scoped", device: f.deviceA)
+    try f.write("scoped/home/.claude/settings.json", #"{"model":"fixture-model"}"#)
+    try f.write("scoped/home/.codex/config.toml", "model = \"fixture-model\"\n")
+    await side.store.use(keys: Self.keys())
+    for index in 0..<200 { try f.write("scoped/home/.claude/extra/folder-\(index)/ordinary.txt", "fixture") }
+    let wholeStart = Date()
+    for _ in 0..<20 { _ = try await side.store.capture() }
+    let wholeSeconds = Date().timeIntervalSince(wholeStart)
+    let before = try await side.store.capture()
+    let chosen = try #require(before.first { $0.recordId.hasSuffix("settings.json") })
+    let other = try #require(before.first { $0.recordId.hasSuffix("config.toml") })
+    // A whole inventory would try this independent blocked settings file; the import read must not.
+    try FileManager.default.removeItem(at: side.root.appendingPathComponent(".codex/config.toml"))
+    try FileManager.default.createSymbolicLink(atPath: side.root.appendingPathComponent(".codex/config.toml").path,
+      withDestinationPath: "/does-not-exist")
+    let started = Date()
+    for _ in 0..<100 {
+      let rows = try await side.store.capture(recordIds: [chosen.recordId])
+      #expect(rows.map(\.recordId) == [chosen.recordId])
+    }
+    let scopedSeconds = Date().timeIntervalSince(started)
+    print("migration settings read-back before: \(wholeSeconds / 20) s per whole inventory; after: \(scopedSeconds / 100) s per record; 200 unrelated folders; 100 scoped reads")
+    // A normal whole inventory retains its refusal; partial reads did not silently forget the other document.
+    await #expect(throws: (any Error).self) { _ = try await side.store.capture() }
+    try FileManager.default.removeItem(at: side.root.appendingPathComponent(".codex/config.toml"))
+    try f.write("scoped/home/.codex/config.toml", "model = \"fixture-model\"\n")
+    let after = try await side.store.capture()
+    #expect(after.contains { $0.recordId == other.recordId })
+  }
+
   @Test @MainActor func aiProgramSettingsArriveOnCleanSignedInMacThroughReleasedSealedGraphWithLocalPathsHooksAndKeys() async throws {
     let f = try CloudBootFilesFixture(); defer { f.close() }
     let service = CloudSecretsFixtureServer(), cloud = ReleasedSettingsCloud()

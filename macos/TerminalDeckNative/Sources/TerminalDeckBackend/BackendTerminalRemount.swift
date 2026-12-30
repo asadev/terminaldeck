@@ -281,7 +281,7 @@ public struct BackendTerminalModes: Sendable, Equatable {
 /// (so a narrower viewer wraps them instead of losing them), a full-screen program's screen cell by cell at the
 /// rows it drew them on, its colours and styles, the scroll region, the modes and the cursor.
 public enum BackendTerminalRemount {
-    public static func render(_ terminal: Terminal, modes: BackendTerminalModes) -> String {
+    public static func render(_ terminal: Terminal, modes: BackendTerminalModes, links: Bool = false) -> String {
         let (cols, rows) = terminal.getDims()
         let buffer = terminal.buffer
         var out = ""
@@ -331,7 +331,7 @@ public enum BackendTerminalRemount {
                     let continues = offset < last && lines[offset + 1].isWrapped
                     // A row that the next one continues is written to its last column, so the wrap falls where it
                     // fell; any other row ends where its paint ends and a line break starts the next.
-                    out += Self.cells(line, terminal: terminal, through: continues ? cols : Self.paintedLength(line, terminal: terminal))
+                    out += Self.cells(line, terminal: terminal, links: links, through: continues ? cols : Self.paintedLength(line, terminal: terminal))
                     if !continues { out += "\u{1b}[0m"; if offset < last { out += "\r\n" } }
                 }
                 if !absoluteCursor {
@@ -373,8 +373,10 @@ public enum BackendTerminalRemount {
             || attribute.style.contains(.inverse) || attribute.style.contains(.underline) || attribute.style.contains(.crossedOut)
     }
 
-    private static func cells(_ line: BufferLine, terminal: Terminal, through end: Int) -> String {
+    /// `links`: with the web addresses and files the program linked (OSC 8).
+    static func cells(_ line: BufferLine, terminal: Terminal, links: Bool = false, through end: Int) -> String {
         var out = ""
+        var link: String?
         var pen = Attribute.empty
         var penSet = false
         var column = 0
@@ -384,11 +386,16 @@ public enum BackendTerminalRemount {
             if !penSet || cell.attribute != pen {
                 out += Self.sgr(cell.attribute); pen = cell.attribute; penSet = true
             }
+            if links {
+                let next = cell.hasPayload ? cell.getPayload() as? String : nil
+                if next != link { out += "\u{1b}]8;\(next ?? ";")\u{1b}\\"; link = next }
+            }
             let character = terminal.getCharacter(for: cell)
             out.append(character == "\0" ? " " : character)
             // A wide character covers the cell after it, which holds nothing of its own.
             column += cell.width == 2 ? 2 : 1
         }
+        if link != nil { out += "\u{1b}]8;;\u{1b}\\" }
         return out
     }
 

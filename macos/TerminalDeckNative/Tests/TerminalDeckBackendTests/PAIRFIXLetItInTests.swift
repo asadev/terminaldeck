@@ -18,6 +18,7 @@ final class PAIRFIXLetItInTests: XCTestCase {
         let host: BackendRemoteHost
         let service: BackendRemoteHostService
         let hootLease: NativeRPCSubscription?
+        let announced: BackendDeckCoreSecurityTestBox<Int>
     }
 
     private func rig(relay: String? = nil, hoot: Bool = false) async throws -> Rig {
@@ -53,9 +54,11 @@ final class PAIRFIXLetItInTests: XCTestCase {
         }
         let service = BackendRemoteHostService(endpoint: host, ownPorts: BackendDevOwnPorts(), relayURL: relay,
                                                webRoot: nil, tailnet: nil, hostName: "PAIRFIX Mac")
+        let announced = BackendDeckCoreSecurityTestBox<Int>(0)
         _ = try await BackendCompositionRemoteChannels.register(registry: root.registry, ownerID: "pairfix-remote", authority: authority,
-            service: service, settings: state, dropConnection: { _ in false })
-        return .init(scratch: scratch, root: root, authority: authority, trust: trust, host: host, service: service, hootLease: hootLease)
+            service: service, settings: state, dropConnection: { _ in false },
+            rosterChanged: { announced.edit { $0 += 1 } })
+        return .init(scratch: scratch, root: root, authority: authority, trust: trust, host: host, service: service, hootLease: hootLease, announced: announced)
     }
 
     private func pendingPhone(_ r: Rig, name: String) async throws -> String {
@@ -141,6 +144,18 @@ final class PAIRFIXLetItInTests: XCTestCase {
                                              arguments: [.string(id), .string("Asad's iPhone")])
         let device = await r.trust.listDevices().first { $0.id == id }
         XCTAssertEqual(device?.name, "Asad's iPhone"); XCTAssertEqual(device?.status, "approved")
+    }
+
+    /// The person's phones show the new device, or its new name, at once: each of the three changes announces the list.
+    func testLettingADeviceInOrRenamingItAnnouncesTheDeviceList() async throws {
+        let r = try await rig(); defer { try? FileManager.default.removeItem(at: r.scratch) }
+        let first = try await pendingPhone(r, name: "iPhone"), second = try await pendingPhone(r, name: "iPad")
+        XCTAssertEqual(r.announced.get(), 0)
+        _ = try await letIn(r, first, "full"); XCTAssertEqual(r.announced.get(), 1)
+        _ = try await r.root.registry.invoke("remote:device:rename", context: try r.authority.localContext(), arguments: [.string(first), .string("My iPhone")])
+        XCTAssertEqual(r.announced.get(), 2)
+        _ = try await r.root.registry.invoke("remote:device:approve", context: try r.authority.localContext(), arguments: [.string(second), .string("mine")])
+        XCTAssertEqual(r.announced.get(), 3)
     }
 
     /// What the submitted phone is told once let in: its sessions, Hoot offered and linked.

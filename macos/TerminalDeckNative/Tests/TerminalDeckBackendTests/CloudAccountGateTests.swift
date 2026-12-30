@@ -49,7 +49,7 @@ struct CloudAccountGateTests {
         #expect(try await f.identity.existing() == nil)
         #expect(await hooks.values.last == .signedOut)
     }
-    @Test(arguments: [("session_not_found", true), ("refresh_token_not_found", true), ("refresh_token_already_used", false)])
+    @Test(arguments: [("session_not_found", true), ("refresh_token_not_found", true), ("refresh_token_already_used", true)])
     func theStoresRealRefusalShapesAreRecognised_G1(code: String, refused: Bool) async throws {
         let f = try CloudAccountFixture.make()
         _ = try await f.signin()

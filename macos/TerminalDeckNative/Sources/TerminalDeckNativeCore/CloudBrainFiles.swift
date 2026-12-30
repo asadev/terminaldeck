@@ -12,6 +12,8 @@ public enum CloudBrainFilesFormat {
         "I28": "routines", "I29": "dev-processes"]
     /// Every row the file engine may run.
     public static var engineRows: [String] { inventoryRows + ownDomainRows.keys.sorted() }
+    /// fix11 C05: every Cloud domain whose queued rows are 32 KB pieces of files (never counted as changes).
+    public static var queuedFileDomains: Set<String> { Set(engineRows.map { domain($0) }) }
     public static let partBytes = CloudBrainMemoryFormat.partBytes
     /// Lower-case per the service's domain rule (`brain/files/i08` …).
     public static func domain(_ row: String) -> String {

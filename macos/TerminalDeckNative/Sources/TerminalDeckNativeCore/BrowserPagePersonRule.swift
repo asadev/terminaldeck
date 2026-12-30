@@ -46,6 +46,15 @@ public enum BrowserPagePersonRule {
         return personOnPage ? .person : .hold
     }
 
+    /// 26 Dec: the page's own alert, confirm or prompt on a window a connected agent opened. The agent gets the page's
+    /// words and answers with browser_page dialogs; the person can still answer it on the tab.
+    public static let agentAnswers = "waiting for your answer"
+    public static func askingAgent(kind: String, words: String) -> String {
+        let said = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "The page is asking\(kind.isEmpty ? "" : " (\(kind))")\(said.isEmpty ? "" : ": \"\(said)\""). Answer it with browser_page dialogs, "
+            + "policy accept or dismiss\(kind == "prompt" ? " and promptText" : ""), on this window. Do not repeat the action that opened it."
+    }
+
     /// The Mac's file chooser never opens for a page a tool drives (its files go in through the upload step; armed
     /// files are answered before this is asked). His own page opens it as before, when it is on screen.
     public static func fileChooserOpens(toolDriving: Bool, onScreen: Bool) -> Bool { !toolDriving && onScreen }

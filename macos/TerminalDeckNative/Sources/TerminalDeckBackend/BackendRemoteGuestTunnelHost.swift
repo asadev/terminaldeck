@@ -7,10 +7,11 @@ import TerminalDeckNativeCore
 public actor BackendRemoteGuestTunnelHost {
     public typealias Push = @Sendable (UUID, BackendRemoteServerMessage) async throws -> Void
     public nonisolated let transport: BackendRemoteServeTransport
-    public init(ownPorts: BackendDevOwnPorts, scan: @escaping @Sendable () async throws -> [BackendDevPort],
-                authorize: @escaping @Sendable (Int, BackendRemoteHostContext) async throws -> Bool, push: @escaping Push) {
-        transport = BackendRemoteServeTransport(ports: BackendRemoteGuestTunnelPortAdapter(ownPorts: ownPorts, scan: scan, authorize: authorize),
-            wire: BackendRemoteServeTransportWireAdapter(send: push))
+    /// `scan` is told whether to look afresh (a list for a device) or may answer from its last look (each piece of data).
+    public init(ownPorts: BackendDevOwnPorts, trust: BackendRemoteTrustStore,
+                scan: @escaping @Sendable (Bool) async throws -> [BackendDevPort], push: @escaping Push, onChange: @escaping @Sendable () -> Void = {}) {
+        transport = BackendRemoteServeTransport(ports: BackendRemoteGuestTunnelPortAdapter(ownPorts: ownPorts, trust: trust, scan: scan),
+            wire: BackendRemoteServeTransportWireAdapter(send: push), onChange: onChange)
     }
     public init(ports: any BackendRemoteServeTransportPortSource, wire: any BackendRemoteServeTransportWire,
                 sockets: any BackendRemoteServeTransportSocketFactory = BackendRemoteServeTransportTCPFactory(), onChange: @escaping @Sendable () -> Void = {}) {
@@ -24,20 +25,36 @@ public actor BackendRemoteGuestTunnelHost {
     public func stop() async { await transport.stop() }
 }
 
-private struct BackendRemoteGuestTunnelPortAdapter: BackendRemoteServeTransportPortSource {
+/// The person's own device sees and opens every port the scan finds. A guest gets only a port whose every program runs
+/// inside a folder it was given; a program nobody can place is not offered. Grants are read live each time.
+struct BackendRemoteGuestTunnelPortAdapter: BackendRemoteServeTransportPortSource {
     let ownPorts: BackendDevOwnPorts
-    let scan: @Sendable () async throws -> [BackendDevPort]
-    let authorize: @Sendable (Int, BackendRemoteHostContext) async throws -> Bool
+    let trust: BackendRemoteTrustStore
+    let scan: @Sendable (Bool) async throws -> [BackendDevPort]
+    var folderOf: @Sendable (Int32) -> String? = { BackendAGTProcessTable.cwd($0) }
     func reservedPorts() async -> Set<Int> { Set(await ownPorts.ports()) }
+    /// Asked for every open and every piece of data, so lowering or removing a device stops what it has open.
     func permits(port: Int, context: BackendRemoteHostContext) async throws -> Bool {
-        let reserved = await reservedPorts()
-        guard !reserved.contains(port) else { return false }; return try await authorize(port, context)
+        guard !(await reservedPorts()).contains(port), await trust.phoneAccess(context.deviceID)?.permits("net.open") == true,
+              await trust.isApproved(context.deviceID) else { return false }
+        if await trust.kindOf(context.deviceID) == .mine { return true }
+        guard let found = try await scan(false).first(where: { $0.port == port }) else { return false }
+        return await offers(found, to: context.deviceID)
     }
     func scan(context: BackendRemoteHostContext) async throws -> [BackendRemoteServeTransportPort] {
-        let found = try await scan(); var result: [BackendRemoteServeTransportPort] = []
-        for port in found {
-            if try await permits(port: port.port, context: context) { result.append(.init(port: port.port, process: port.process, guessed: port.guessed, ipv4: port.ipv4, ipv6: port.ipv6)) }
+        let found = try await scan(true), reserved = await reservedPorts(); var result: [BackendRemoteServeTransportPort] = []
+        for port in found where !reserved.contains(port.port) {
+            if await offers(port, to: context.deviceID) { result.append(.init(port: port.port, process: port.process, guessed: port.guessed, ipv4: port.ipv4, ipv6: port.ipv6)) }
         }
         return result
+    }
+    private func offers(_ port: BackendDevPort, to deviceID: String) async -> Bool {
+        guard await trust.isApproved(deviceID) else { return false }
+        if await trust.kindOf(deviceID) == .mine { return true }
+        guard !port.owners.isEmpty else { return false }
+        for owner in port.owners {
+            guard let folder = folderOf(owner), await trust.canReachFolder(deviceID, folder: folder) else { return false }
+        }
+        return true
     }
 }

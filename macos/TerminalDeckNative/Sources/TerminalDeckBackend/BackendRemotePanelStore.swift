@@ -98,7 +98,8 @@ public enum BackendRemotePanelStore {
             } catch { return "That could not be done\(because(error))." }
             return "This store has no “\(request.action)”."
         }
-        return .init(read: read, act: { request, context in
+        // Owner's devices only (`.machine`): an install here lands in this Mac's own configuration, as in the MCP panel.
+        return .init(scope: .machine, read: read, act: { request, context in
             let id = request.id ?? ""
             let notice = id.hasPrefix("tool:") ? await performTool(String(id.dropFirst(5)), request, context)
                 : id.hasPrefix("server:") ? await performServer(String(id.dropFirst(7)), request, context) : "That row is not in this store."

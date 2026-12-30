@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Security
 
 /// 22 Oct (Reviewer, finding 5): launchd starts the session helper with 256 open files. A running chat holds about
 /// three and a terminal one, so about 75 chats or 220 terminals used them all and the app's connections were refused.
@@ -19,6 +20,42 @@ public enum BackendHOSTOpenFiles {
         let before = limit.rlim_cur
         limit.rlim_cur = target
         return setrlimit(RLIMIT_NOFILE, &limit) == 0 ? target : before
+    }
+}
+
+/// Which program is calling the keeper. The user id and the key file are the same for every program of this Mac user, an
+/// AI's own scripts included, so a signed keeper also takes calls only from this developer's Terminal Deck app or keeper.
+/// A build without a signing team (a dev or test copy) has no developer to compare with and keeps the other two checks.
+enum BackendHOSTPeer {
+    /// Read once, while the keeper's own file is surely still in its place (`BackendHOSTServer.init`).
+    static let requirement: String? = {
+        guard let own = try? BackendMacReachSigning.requirements(), own.keeper else { return nil }
+        return "(" + own.app + ") or (" + own.helper + ")"
+    }()
+    /// Callers already checked, by the kernel's token of that one process. An update replaces the app's files while the
+    /// old app still runs and has to say goodbye: its signature no longer matches the disk then, but it was checked before.
+    private final class Known: @unchecked Sendable {
+        private let lock = NSLock()
+        private var callers: [String] = []
+        func contains(_ caller: String) -> Bool { lock.withLock { callers.contains(caller) } }
+        func add(_ caller: String) { lock.withLock { callers.append(caller); if callers.count > 64 { callers.removeFirst() } } }
+    }
+    private static let known = Known()
+
+    /// Throws for any other program, and when the caller cannot be told.
+    static func verify(_ fd: Int32, requirement: String? = BackendHOSTPeer.requirement) throws {
+        guard let requirement else { return }
+        var token = audit_token_t(), size = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &size) == 0, Int(size) == MemoryLayout<audit_token_t>.size else {
+            throw BackendHOSTFailure.authentication
+        }
+        let process = withUnsafeBytes(of: &token) { Data($0) }, caller = process.base64EncodedString() + requirement
+        if known.contains(caller) { return }
+        var code: SecCode?, compiled: SecRequirement?
+        guard SecRequirementCreateWithString(requirement as CFString, [], &compiled) == errSecSuccess, let compiled,
+              SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit as String: process] as CFDictionary, [], &code) == errSecSuccess,
+              let code, SecCodeCheckValidity(code, [], compiled) == errSecSuccess else { throw BackendHOSTFailure.authentication }
+        known.add(caller)
     }
 }
 

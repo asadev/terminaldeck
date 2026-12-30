@@ -307,15 +307,7 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
         }
         if text.hasPrefix(#"{"t":"link.proven""#) { if !relayIsGone { try await relay(text) }; return }
         if text.hasPrefix(#"{"t":"link.back""#) { if !relayIsGone { try await relay(text) }; return }
-        let held = lock.withLock { () -> Bool in
-            guard returning else { return false }
-            let type = Self.type(of: text) ?? ""
-            if ["link.peer", "ping", "pong"].contains(type) { return false }
-            waiting.append(frame); waitingBytes += frame.text.utf8.count
-            if waitingBytes > Self.mostWaitingBytes { backBroken = true }
-            return true
-        }
-        if held { return }
+        if lock.withLock({ holdForBack(frame) }) { return }
         if text == Self.movedText {
             if !relayIsGone { try? await relay(text) }
             // Everything that waited for the move goes first, in order (§11.2).
@@ -327,9 +319,11 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
             for message in queued { try sendOnLink(message, link, failure) }
             return
         }
-        let route = lock.withLock { () -> (mode: Mode, moved: Bool, link: (any BackendLinkConnection)?, failure: (@Sendable (String) -> Void)?, relayGone: Bool) in
-            (mode, moved, link, failure, relayGone)
+        let found = lock.withLock { () -> (mode: Mode, moved: Bool, link: (any BackendLinkConnection)?, failure: (@Sendable (String) -> Void)?, relayGone: Bool)? in
+            // The link may have ended since the check above: the message then waits with the others, never ahead of them.
+            holdForBack(frame) ? nil : (mode, moved, link, failure, relayGone)
         }
+        guard let route = found else { return }
         switch route.mode {
         case .wire:
             // dc2 terms: control stays on the relay until the Mac moves; signalling always uses the relay.
@@ -370,10 +364,25 @@ final class BackendRemoteLinkPath: @unchecked Sendable {
         }
     }
 
-    private func sendOnLink(_ frame: BackendRemoteLinkFrame, _ link: (any BackendLinkConnection)?, _ failure: (@Sendable (String) -> Void)?) throws {
+    /// Between this side's `link.back` and the other side's, a message waits in order. Called with the lock held.
+    private func holdForBack(_ frame: BackendRemoteLinkFrame) -> Bool {
+        guard returning, !["link.peer", "ping", "pong"].contains(Self.type(of: frame.text) ?? "") else { return false }
+        waiting.append(frame); waitingBytes += frame.text.utf8.count
+        if waitingBytes > Self.mostWaitingBytes { backBroken = true }
+        return true
+    }
+
+    func sendOnLink(_ frame: BackendRemoteLinkFrame, _ link: (any BackendLinkConnection)?, _ failure: (@Sendable (String) -> Void)?) throws {
         // Through this link's outbox (answers first, the channel never handed more than it takes; 14 Nov phone link).
         guard frame.allowed else { return }
         let keeping = keeps
+        // The link ended between choosing it and here (link.keep): not sent on the old channel, where it would be counted
+        // before the older messages its outbox still held; it goes over the relay right after them.
+        let ended = lock.withLock { () -> Bool in
+            guard keep, returning, let link, (self.link as AnyObject?) !== (link as AnyObject) else { return false }
+            leftover.append(frame); return true
+        }
+        if ended { return }
         if let link, let outbox = lock.withLock({ (self.link as AnyObject?) === (link as AnyObject) ? outbox : nil }) {
             if outbox.put(frame) { return }
             if keeping { lock.withLock { leftover.append(frame) }; return }

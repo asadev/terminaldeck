@@ -10,6 +10,162 @@ A release with nothing under Unreleased is refused rather than shipped blank.
 
 ## [Unreleased]
 
+## [0.23.8] — 2026-12-30
+
+- AI settings from another computer no longer carry that computer's home folder, and an older setting never replaces a newer one.
+- Keys for connected AI apps, and their switches, arrive on your other computers.
+- A computer that keeps project folders off no longer holds back the clearing of old file versions in your Cloud.
+- A key file that is a link no longer holds other key files back, and a removed AI instruction file is noticed within the hour.
+- Clearing or resizing a terminal keeps the right text, and drawing it costs less.
+
+## [0.23.7.28] — 2026-12-26
+
+- Your files reach your Cloud faster, and the app does less work while they go up.
+- The app gives disk space back by itself: second copies of the same file share their space, and its own files shrink when they are mostly empty.
+- Your computers can tell your Cloud which older versions of project files are no longer needed. The newest version always stays.
+- Sessions keep their waiting time after a restart, and a model picked before the first message is kept.
+
+## [0.23.7.27] — 2026-12-25
+
+- The app uses less of the computer: the window redraws only when something it shows has changed.
+- Saving to your Cloud is lighter: only what still waits is read, not everything already sent.
+- Key files no longer appear in the phones' list of saved passwords; they stay in your Cloud and on your computers.
+
+## [0.23.7.26] — 2026-12-25
+
+- Empty project files reach your other devices too, and a long upload queue no longer slows down the rest of the app.
+- Key files are saved to your Cloud again, even when one SSH setting points outside your folders.
+- Coming back to the app is lighter: only AI instruction folders that changed are looked at.
+
+## [0.23.7.25] — 2026-12-25
+
+- The phones' list of saved passwords finishes: an entry that did not change is not sent again.
+- A routine that stopped because the Cloud did not answer asks again every 30 seconds until it does.
+- Pressing Command alone or letting go of a key no longer ends what you highlighted in a terminal.
+
+## [0.23.7.24] — 2026-12-25
+
+- Text you highlight in a terminal stays highlighted while the program keeps printing, and Copy always takes what you highlighted.
+- Files and notes with long or numbered names keep their name in the Cloud lists; keys and codes stay hidden.
+
+## [0.23.7.23] — 2026-12-25
+
+- Devices join by signing in only; no pairing code is made any more, and linking a server never asks for one.
+- A new session no longer waits for another chat that is still starting, and a refused one says why.
+- Switching accounts never moves a chat history that is being written, and a missing Codex folder no longer erases a saved login.
+- A phone reads a long chat back to its real beginning, and a long recording leaves the phone part by part.
+- A guest no longer sees the owner's session names, usage or logins, and a revoked key also stops its running calls.
+- Only Terminal Deck itself can open saved logins through its helper, and passwords in commands, links and notes are hidden.
+- Less work in the background: chat messages, big builds, saved output and routine renewals cost far less.
+
+## [0.23.7.22] — 2026-12-25
+
+- One device with an old sign-in no longer locks the other devices out, and a device that is gone no longer holds up the Mac's own terminals.
+- A guest's New session lists and Changes page show only the folders and logins it was given.
+- Lowering a device's access ends the view of the Mac's screen it has open, and a lost phone can be removed while remote access is off.
+- The Windows app opens this Mac's screen again, and a closed screen view leaves nothing behind.
+- A chat being written sends a phone far less data, and a long tool result no longer hides the chat before it.
+
+## [0.23.7.21] — 2026-12-25
+
+- A chat goes on after another model or effort was picked, or after its AI stopped.
+- A new Mac takes everything an earlier sign-in or a signed-out Mac wrote to the Cloud, and a renewed key or password replaces the old one on the other Macs.
+- A Codex session started on a second Codex account runs on that account.
+- A guest device sees and starts only what it was given: folders, logins and ports, never the owner's AI tools or logins.
+- A phone on a weak line gets a session's screen once and then live, and an idle connection uses far less data.
+- Closing a running terminal gives back its open files, and a long Claude login is saved whole.
+
+## [0.23.7.20] — 2026-12-24
+
+- A session drawn too narrow or too wide gets its right size again by itself.
+- A session's page is never empty while its text is known, also on the phone.
+- Session pictures are readable on the dark menu, and the screenshot card says a name and the time.
+
+## [0.23.7.19] — 2026-12-24
+
+- The browser's "Send to" button lists every session with its small picture and the name the side panel shows, with a tick at the chosen one.
+- Uploads no longer stand still for minutes behind the list of saved passwords, and saved passwords reach the phones.
+- After a panel opens or closes, a conversation stands once, also in sessions an AI or a phone started or that came back with the app.
+- A page keeps its picture while its window is minimised.
+- Tables in a chat use the width of the window.
+
+## [0.23.7.18] — 2026-12-24
+
+- A panel, browser or split opened or closed beside a session leaves its text clean, once, at every width.
+- The Cloud page opens at once with what it last showed, in plain words, and the corner button no longer counts things that settle by themselves.
+- Project files go up before every other backlog, three packs at a time, and what waits from another computer comes in without starting again.
+- The app does much less repeated work while it syncs.
+
+## [0.23.7.17] — 2026-12-24
+
+- Minimising the app leaves nothing of the browser on the desktop, also after a display dropped out and came back: a background page can no longer come onto any display.
+- Code copies that never went up no longer stay on the disk. The old ones are removed once at the first start, and a large folder goes up in parts and goes on by itself after a refusal or a restart.
+- A site that keeps the same cookie twice no longer stops the browser data from being saved.
+
+## [0.23.7.16] — 2026-12-24
+
+- The one-time leave-out of key files that are really code now runs on the path the app really uses to collect changes, so the false key-file records stop waiting to be sent and his project files go up sooner.
+
+## [0.23.7.15] — 2026-12-24
+
+- The one-time leave-out of key files that are really code really runs at start, so about 22,000 false key-file records stop waiting to be sent and his project files go up sooner.
+
+## [0.23.7.14] — 2026-12-24
+
+- Project files go up beside the one-time backlog of key files instead of waiting behind it: the two take turns, so his project folders reach his other devices sooner.
+
+## [0.23.7.13] — 2026-12-24
+
+- The corner Cloud button stays quiet unless something really needs you; the Bin works for chats binned on other devices; project files go up beside chats and memory; session tabs keep their right names and are not folded away; a quit at startup no longer gets stuck.
+
+## [0.23.7.12] — 2026-12-23
+
+- Sends go out while a newer pack's history is released inside its apply: the second release pass gives way at the slice too, so his own project files and records go up.
+
+## [0.23.7.11] — 2026-12-23
+
+- Sends go out while a trusted device's history is released; a busy download never pauses the account, so chats and memory are not stuck behind project-folder files.
+
+## [0.23.7.10] — 2026-12-23
+
+- Joined fix batch: project folders decide by ancestry and never put an older version over a newer one, records go out before file parts, account choices and revoked keys travel with their dates.
+
+## [0.23.7.9] — 2026-12-23
+
+- Stop the secret-holding write storm (one sealed save per capture) and keep 0.23.7 Macs' saved-password feed moving.
+
+## [0.23.7.8] — 2026-12-22
+
+- Preserve live browser pages, hand-deleted private files and saved agent resets during sync, and fix joined app regressions.
+
+## [0.23.7.7] — 2026-12-22
+
+- Keep migration catch-up moving and speed up instruction-file arrival.
+
+## [0.23.7.6] — 2026-12-22
+
+- Speed up instruction-file arrival and recover parked message and note history on a new Mac.
+
+## [0.23.7.5] — 2026-12-22
+
+- Help AI account settings and older notes finish arriving on a new Mac.
+
+## [0.23.7.4] — 2026-12-22
+
+- Speed up the arrival of saved passwords, messages and notes during the move to a new Mac.
+
+## [0.23.7.3] — 2026-12-22
+
+- Help notes, messages and saved key files arrive while the move to a new Mac catches up.
+
+## [0.23.7.2] — 2026-12-21
+
+- Keep the move to a new Mac progressing while saved passwords and settings arrive.
+
+## [0.23.7.1] — 2026-12-21
+
+- Improve migration of saved passwords, AI accounts, messages and notes to a new Mac.
+
 ## [0.23.7] — 2026-12-17
 
 - More reliable Cloud sync, saved sessions you can pick up from your phone, synced Hoot chats and connected assistants, clearer signing certificate status, and lower Mac CPU use during sync and while hidden.

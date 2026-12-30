@@ -327,8 +327,9 @@ extension HOOTSIMRoutingTests {
 }
 
 extension HOOTSIMRoutingTests {
-    private func toolAccess(_ kind: BackendDeckToolsAppCaller.Kind) -> BackendDeckToolsAppAccess {
-        .init(caller: { _ in .init(kind: kind) }, knownFolder: { _, folder in folder },
+    private func toolAccess(_ kind: BackendDeckToolsAppCaller.Kind) -> BackendDeckToolsAppAccess { toolAccess(.init(kind: kind)) }
+    private func toolAccess(_ who: BackendDeckToolsAppCaller) -> BackendDeckToolsAppAccess {
+        .init(caller: { _ in who }, knownFolder: { _, folder in folder },
             session: { _, _ in throw NativeRPCError(code: "fixture", message: "No session needed") },
             runnableProject: { _, folder in folder }, rpc: { _ in .init(caller: .nativeApp, ownerID: "scratch") },
             authorize: { _, _, _, tier, _, owner in
@@ -351,6 +352,18 @@ extension HOOTSIMRoutingTests {
         XCTAssertTrue(keyReply.isError)
         let counts = await fixture.counts(); XCTAssertEqual(counts.0, 0); XCTAssertEqual(counts.1, 0)
         let ledger = await fixture.values(); XCTAssertTrue(ledger.isEmpty)
+    }
+    /// 26 Dec: a key that can do everything Hoot can uses the cards; an ordinary Full control key is refused.
+    func testAKeyThatStandsInForHootUsesTheRoutingCardsAndAnOrdinaryKeyDoesNot() async throws {
+        for full in [true, false] {
+            let fixture = HOOTSIMRoutingFixture(), routing = routing(fixture)
+            let who = BackendDeckToolsAppCaller(kind: .key, keyName: "Lark", keyID: "lark", fullControlKey: full)
+            let definitions = try BackendHOOTSIMRoutingMCP.definitions(routing: routing, access: toolAccess(who))
+            let propose = try XCTUnwrap(definitions.first { $0.spec.id == "hoot.route.propose" })
+            let reply = try await propose.handler(toolCaller(definitions), request)
+            XCTAssertEqual(reply.isError, !full)
+            let ledger = await fixture.values(); XCTAssertEqual(ledger.count, full ? 1 : 0)
+        }
     }
     func testDispatchToolCannotUseAnApprovedBoolAsOwnerConsent() async throws {
         let fixture = HOOTSIMRoutingFixture(), routing = routing(fixture)

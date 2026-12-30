@@ -964,10 +964,14 @@ public actor DeckMemoryFlowEngine {
             }
             // 1. No AI: notes of this seat that say exactly the same thing. The older one stays.
             var gone = Set<String>()
-            for step in DeckMemoryFlowRules.exactDuplicates(fresh) {
-                guard case .archive(let id, let replacedBy, let reason) = step else { continue }
-                if try await archive(id, as: fresh.first { $0.id == id }, replacedBy: replacedBy, reason: reason) { gone.insert(id); same += 1 }
-            }
+            await store.cloudCapturesTogether(true)
+            do {
+                for step in DeckMemoryFlowRules.exactDuplicates(fresh) {
+                    guard case .archive(let id, let replacedBy, let reason) = step else { continue }
+                    if try await archive(id, as: fresh.first { $0.id == id }, replacedBy: replacedBy, reason: reason) { gone.insert(id); same += 1 }
+                }
+            } catch { await store.cloudCapturesTogether(false); throw error }
+            await store.cloudCapturesTogether(false)
             fresh.removeAll { gone.contains($0.id) }
             // 2. Each new note beside the older notes most like it (found by the app, no AI).
             var shown = fresh
@@ -1005,25 +1009,29 @@ public actor DeckMemoryFlowEngine {
             }
             // Carried out. Nothing is deleted: a note is archived, linked to what stays.
             let byID = Dictionary(shown.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            for step in steps {
-                switch step {
-                case .archive(let id, let replacedBy, let reason):
-                    guard try await archive(id, as: byID[id], replacedBy: replacedBy, reason: reason) else { continue }
-                    if reason == "merged" || reason == "duplicate" { merged += 1 } else if reason.hasPrefix("done") { closed += 1 } else { replaced += 1 }
-                case .add(let type, let title, let text):
-                    // The second pass needs the same evidence as the turn helper. Keep the diary range for rewind.
-                    let personal = type == .correction || type == .preference
-                    let words = personal ? DeckMemoryFlowRules.hisWords(text, in: missedWords) : nil
-                    let suggestion = personal && words == nil
-                    let shownMisses = misses.suffix(12)
-                    let rows: ClosedRange<Int64>? = shownMisses.map(\.first).min().flatMap { low in shownMisses.map(\.last).max().map { low...max(low, $0) } }
-                    let note = try await store.addNote(.init(title: title, body: words ?? text, type: suggestion ? "suggestion" : type,
-                        stamp: DeckMemoryStamp(owner: owner), source: "tidy-up", diaryRange: rows,
-                        author: suggestion ? (owner == .hoot ? .orchestrator : .agent) : .person))
-                    if note.duplicateOf == nil { added += 1 }
-                case .ask: continue
+            await store.cloudCapturesTogether(true)
+            do {
+                for step in steps {
+                    switch step {
+                    case .archive(let id, let replacedBy, let reason):
+                        guard try await archive(id, as: byID[id], replacedBy: replacedBy, reason: reason) else { continue }
+                        if reason == "merged" || reason == "duplicate" { merged += 1 } else if reason.hasPrefix("done") { closed += 1 } else { replaced += 1 }
+                    case .add(let type, let title, let text):
+                        // The second pass needs the same evidence as the turn helper. Keep the diary range for rewind.
+                        let personal = type == .correction || type == .preference
+                        let words = personal ? DeckMemoryFlowRules.hisWords(text, in: missedWords) : nil
+                        let suggestion = personal && words == nil
+                        let shownMisses = misses.suffix(12)
+                        let rows: ClosedRange<Int64>? = shownMisses.map(\.first).min().flatMap { low in shownMisses.map(\.last).max().map { low...max(low, $0) } }
+                        let note = try await store.addNote(.init(title: title, body: words ?? text, type: suggestion ? "suggestion" : type,
+                            stamp: DeckMemoryStamp(owner: owner), source: "tidy-up", diaryRange: rows,
+                            author: suggestion ? (owner == .hoot ? .orchestrator : .agent) : .person))
+                        if note.duplicateOf == nil { added += 1 }
+                    case .ask: continue
+                    }
                 }
-            }
+            } catch { await store.cloudCapturesTogether(false); throw error }
+            await store.cloudCapturesTogether(false)
             // Questions: never one that was asked before (answered, dismissed or still open), never more than a handful open.
             let existing = (try? await store.questions(owner: owner)) ?? []
             for step in DeckMemoryFlowRules.questionsToAsk(steps, existing: existing) {

@@ -502,6 +502,8 @@ extension NativeCompositionProduction {
     private var attempt: Task<Void, Never>?
     private var trying = false
     private var tries = 0
+    /// The direct screen dropped under this view and its first new try has not answered yet.
+    private var retryDue = false
     private var stoodIn = false
     private var quietUntil = Date.distantPast
     private var stopped = false
@@ -523,6 +525,7 @@ extension NativeCompositionProduction {
                 if self.direct === direct { self.direct = nil }
                 NativeCompositionRoot.note("phone devices: \(id) direct screen ended (\(direct.endReason())); screenshots stand in")
                 direct.stop()
+                retryDue = true
                 tryDirect(after: Self.retries[0])
                 continue
             }
@@ -549,6 +552,9 @@ extension NativeCompositionProduction {
             if case .unchanged = answer { quietUntil = Date().addingTimeInterval(Self.stillPause) }
             if case .unchanged = answer, deadline.timeIntervalSinceNow > 0 { continue }
             if case .ended = answer, direct != nil { continue }
+            // Screenshots fail too (what broke the direct screen often breaks both for a moment): the view ends only
+            // when the direct screen, tried again in seconds, does not come back either.
+            if case .ended = answer, !stopped, trying || retryDue { quietUntil = Date().addingTimeInterval(Self.stillPause); continue }
             return answer
         }
         return .ended
@@ -589,6 +595,7 @@ extension NativeCompositionProduction {
         trying = true
         let found = await screens.stream(row, ignoringCooldown: true)
         trying = false
+        retryDue = false
         defer { wakeAll() }
         guard let found else {
             if stopped { return nil }

@@ -105,6 +105,15 @@ public struct CloudSecretsLog: Sendable {
         let domain = ns.domain.split(separator: ".").last.map(String.init) ?? "system"
         return "system error " + String(domain.prefix(20)) + " " + String(ns.code)
     }
+    /// Fixed cases only: neither associated service values nor an owner's description belongs in restore logs.
+    public static func caseName(_ error: any Error) -> String {
+        if error is CancellationError { return "cancelled" }
+        guard let failure = error as? CloudFailure else { return "owner error" }
+        switch failure {
+        case .remote: return "CloudFailure.remote"
+        default: return "CloudFailure." + String(describing: failure)
+        }
+    }
 }
 
 /// A failure whose plain reason was already worded where it happened (the system's passkey sheet). The reason follows

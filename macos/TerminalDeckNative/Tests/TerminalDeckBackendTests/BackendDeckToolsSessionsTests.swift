@@ -55,7 +55,7 @@ final class BackendDeckToolsSessionsTests: XCTestCase {
         XCTAssertEqual(try BackendDeckToolsSessionsTyping.resolveKey(.string("😀")).name, "char:😀")
         for key in ["ctrl-z", "hyper", "\u{1b}", "\u{9b}", "\u{1b}[2J"] { XCTAssertThrowsError(try BackendDeckToolsSessionsTyping.resolveKey(.string(key))) }
         XCTAssertThrowsError(try BackendDeckToolsSessionsTyping.resolveKeys(.array([])))
-        XCTAssertThrowsError(try BackendDeckToolsSessionsTyping.resolveKeys(.array(Array(repeating: .string("down"), count: 25))))
+        XCTAssertThrowsError(try BackendDeckToolsSessionsTyping.resolveKeys(.array(Array(repeating: .string("down"), count: 201))))
     }
     func testFailedLineWriteDoesNotSendEnter() async {
         let recorder = BackendDeckToolsSessionsTrace()

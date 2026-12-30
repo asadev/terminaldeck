@@ -19,6 +19,10 @@ private struct BackendCloudStoredIdentity: Codable, Sendable {
     let keys: BackendCloudAccountKeys
     /// Leave notes of earlier sign-outs that could not reach Cloud yet (proof 2); kept across a new sign-in.
     var leaveNotes: [BackendCloudLeaveNote]?
+    /// The Mac this was saved on (a one-way id, `BackendCloudMachineFacts.machineId`); nil in records saved before 24 Dec.
+    var machine: String? = nil
+    /// The person paused sync on this Mac: true until they resume it, also after a restart. nil: not paused.
+    var paused: Bool? = nil
 }
 /// What a signed-out Mac keeps: the tombstone, and leave notes still to send.
 private struct BackendCloudSignedOutRecord: Codable, Sendable {
@@ -47,16 +51,23 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
     private let http: any BackendCloudAccountHTTP
     private let clock: @Sendable () -> Int64
     private let makeKeys: @Sendable () -> BackendCloudAccountKeys
+    /// This Mac's id for an account (its subject); nil when it cannot be read: nothing is then compared.
+    private let machine: @Sendable (_ subject: String) -> String?
     private var saved: BackendCloudStoredIdentity?
     private var pendingLeave: [BackendCloudLeaveNote] = []
     private var generation = 0
     private var arrivalLifetime: CloudArrivalWriteLifetime?
     private var loaded = false
     private var refreshing: Task<CloudAuthSession, Error>?
+    /// How far the service's clock is from this Mac's, learned when a fresh pair is saved (its `iat` is "now" there).
+    /// 0 while they agree, and after a start until the next refresh: the service then answers `token_expired` if needed.
+    private var serviceOffset: Int64 = 0
     public init(configuration: CloudAccountConfiguration, store: BackendCloudAccountProtectedStore,
                 http: any BackendCloudAccountHTTP, clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
-                makeKeys: @escaping @Sendable () -> BackendCloudAccountKeys = { .fresh() }) {
+                makeKeys: @escaping @Sendable () -> BackendCloudAccountKeys = { .fresh() },
+                machine: @escaping @Sendable (_ subject: String) -> String? = { _ in nil }) {
         self.configuration = configuration; self.store = store; self.http = http; self.clock = clock; self.makeKeys = makeKeys
+        self.machine = machine
     }
     private func load() throws {
         guard !loaded else { return }
@@ -69,16 +80,21 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
             guard UUID(uuidString: record.keys.deviceId) != nil else { throw CloudFailure.invalidRequest }
             _ = try P256.Signing.PrivateKey(rawRepresentation: record.keys.signing)
             _ = try P256.KeyAgreement.PrivateKey(rawRepresentation: record.keys.wrapping)
-            saved = record
             pendingLeave = record.leaveNotes ?? []
+            // Migration Assistant copies this item to a new Mac: the other Mac still lives under this device id, its keys
+            // and its refresh token (using that token here would end the other Mac's sign-in). So a copy counts as "not
+            // signed in here": one sign-in makes this Mac a device of its own, with new keys (`install`).
+            if let savedOn = record.machine, let here = machine(record.session.user.id), savedOn != here { loaded = true; return }
+            saved = record
         }
         loaded = true
     }
     /// TLS handoff is followed by server-verified device registration; a decoded JWT alone never opens the UI gate.
     public func install(_ session: CloudAuthSession) throws {
-        try validate(session)
+        let issuedAt = try validate(session)
         try load()
-        let next = BackendCloudStoredIdentity(session: session, keys: saved?.keys ?? makeKeys(), leaveNotes: pendingLeave.isEmpty ? nil : pendingLeave)
+        let next = BackendCloudStoredIdentity(session: session, keys: saved?.keys ?? makeKeys(), leaveNotes: pendingLeave.isEmpty ? nil : pendingLeave,
+                                               machine: machine(session.user.id) ?? saved?.machine, paused: saved?.paused)
         _ = try P256.Signing.PrivateKey(rawRepresentation: next.keys.signing)
         _ = try P256.KeyAgreement.PrivateKey(rawRepresentation: next.keys.wrapping)
         if let previous = saved?.session,
@@ -88,6 +104,8 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
         }
         try store.write(String(decoding: CloudWire.canonical(next), as: UTF8.self))
         saved = next
+        let offset = issuedAt - clock()
+        serviceOffset = abs(offset) > 30_000 ? offset : 0
         generation += 1
     }
     public func arrivalWriteLifetime(subject: String, sessionId: String) throws -> CloudArrivalWriteLifetime {
@@ -100,6 +118,37 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
         return made
     }
     public func existing() throws -> CloudAuthSession? { try load(); return saved?.session }
+    /// Whether the PERSON paused sync here. The engine's own flag cannot tell: a closed account or a sign-out sets it too.
+    public func syncPaused() throws -> Bool { try load(); return saved?.paused == true }
+    public func keepSyncPaused(_ paused: Bool) throws {
+        try load()
+        guard var record = saved, (record.paused == true) != paused else { return }
+        record.paused = paused ? true : nil
+        try store.write(String(decoding: CloudWire.canonical(record), as: UTF8.self))
+        saved = record
+    }
+    /// What this Mac had saved (its sign-in and its device keys) before a fresh sign-in replaced the session (C53).
+    public struct SavedSignIn: Sendable { fileprivate let record: BackendCloudStoredIdentity }
+    public func savedSignIn() throws -> SavedSignIn? { try load(); return saved.map { SavedSignIn(record: $0) } }
+    /// C53: a fresh sign-in over a saved one that could not finish puts the saved sign-in and its device keys back as
+    /// they were, keeping the leave notes this Mac holds now. Only a sign-in that is still saved is put back: a flow
+    /// that ended in a sign-out (refused session, revoked device) stays signed out.
+    public func restore(_ previous: SavedSignIn) throws {
+        try load()
+        guard let current = saved, current.keys.deviceId == previous.record.keys.deviceId else { return }
+        var record = previous.record
+        record.leaveNotes = pendingLeave.isEmpty ? nil : pendingLeave
+        record.paused = current.paused
+        if current.session.user.id != record.session.user.id
+            || (try? BackendArrivalComposition.sessionId(current.session)) != (try? BackendArrivalComposition.sessionId(record.session)) {
+            arrivalLifetime?.invalidate()
+            arrivalLifetime = nil
+        }
+        refreshing?.cancel(); refreshing = nil
+        try store.write(String(decoding: CloudWire.canonical(record), as: UTF8.self))
+        saved = record
+        generation += 1
+    }
     public func clear(leaving note: BackendCloudLeaveNote? = nil) throws {
         arrivalLifetime?.invalidate(); arrivalLifetime = nil
         refreshing?.cancel(); refreshing = nil
@@ -151,19 +200,26 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
     public func credentials(force: Bool) async throws -> CloudAuthSession {
         try load()
         guard let record = saved else { throw CloudFailure.gateClosed }
-        if !force, record.session.expiresAt > clock() + 60_000 { return record.session }
+        if !force, record.session.expiresAt > clock() + serviceOffset + 60_000 { return record.session }
         if let refreshing { return try await refreshing.value }
         let version = generation
-        let task = Task<CloudAuthSession, Error> { [http, configuration, clock] in
+        let task = Task<CloudAuthSession, Error> { [http, configuration] in
             var parts = URLComponents(url: configuration.storeAuthURL.appendingPathComponent("token"), resolvingAgainstBaseURL: false)!
             parts.queryItems = [.init(name: "grant_type", value: "refresh_token")]
             let body = try CloudWire.canonical(CloudValue(.object([.init("refresh_token", .string(record.session.refreshToken))])))
             var headers = ["content-type": "application/json"]
             if !configuration.publishableKey.isEmpty { headers["apikey"] = configuration.publishableKey }
             let response = try await http.send(.init(url: parts.url!, method: "POST", headers: headers, body: body))
-            let raw = try response.decoded(CloudValue.self).raw
+            let raw: NativeRPCValue
+            do { raw = try response.decoded(CloudValue.self).raw }
+            catch CloudFailure.remote(let detail) where detail.code == "refresh_token_already_used" {
+                // The phones' rule: another refresh may have won, so the saved pair is looked at once more. Without a
+                // newer pair the Store's answer stands and the sign-in is over (`sessionRefused`).
+                guard let newer = try await self.newerPair(than: record) else { throw CloudFailure.remote(detail) }
+                return newer
+            }
             guard let access = raw["access_token"].string, let refresh = raw["refresh_token"].string,
-                  let expiry = raw["expires_at"].number, expiry * 1000 > Double(clock()),
+                  let expiry = raw["expires_at"].number, expiry > 0, expiry < 1e12,
                   raw["user"]["id"].string == record.session.user.id else { throw CloudFailure.invalidRequest }
             let session = CloudAuthSession(accessToken: access, refreshToken: refresh, expiresAt: Int64(expiry * 1000), user: record.session.user, capabilities: .closed)
             return try await self.finishRefresh(session, generation: version, previous: record.session.refreshToken)
@@ -172,24 +228,39 @@ public actor BackendCloudAccountIdentity: CloudAuthenticationPort, CloudDeviceKe
         defer { refreshing = nil }
         return try await task.value
     }
+    /// The pair saved after `old`, for the same sign-in and device: in memory, else in the protected store. nil = none.
+    private func newerPair(than old: BackendCloudStoredIdentity) throws -> CloudAuthSession? {
+        guard let current = saved else { throw CloudFailure.gateClosed }
+        var newest = current
+        if current.session.refreshToken == old.session.refreshToken {
+            guard let text = try store.read(),
+                  let stored = try? CloudWire.decode(BackendCloudStoredIdentity.self, from: Data(text.utf8), maximumBytes: 65_536) else { return nil }
+            newest = stored
+        }
+        guard newest.session.refreshToken != old.session.refreshToken, newest.session.user.id == old.session.user.id,
+              newest.keys.deviceId == old.keys.deviceId else { return nil }
+        saved = newest
+        return newest.session
+    }
     private func finishRefresh(_ session: CloudAuthSession, generation expected: Int, previous: String) throws -> CloudAuthSession {
         guard generation == expected, saved?.session.refreshToken == previous else { throw CloudFailure.gateClosed }
         // Every waiter receives only the token pair already committed to the protected store.
         try install(session)
         return session
     }
-    private func validate(_ session: CloudAuthSession) throws {
-        let now = clock()
-        guard UUID(uuidString: session.user.id) != nil, !session.refreshToken.isEmpty,
-              session.expiresAt > now, session.expiresAt <= now + 3_630_000 else { throw CloudFailure.invalidRequest }
+    /// Checks a pair the service has just issued and returns when it was issued, by the service's clock (ms). This Mac's
+    /// own clock decides nothing here: a pair thrown away for a wrong clock leaves this Mac with a spent refresh token.
+    private func validate(_ session: CloudAuthSession) throws -> Int64 {
+        guard UUID(uuidString: session.user.id) != nil, !session.refreshToken.isEmpty else { throw CloudFailure.invalidRequest }
         let parts = session.accessToken.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3, let bytes = Self.unbase64(String(parts[1])) else { throw CloudFailure.invalidRequest }
         let claims = try CloudWire.decode(CloudValue.self, from: bytes, maximumBytes: 32_768).raw
         guard claims["iss"].string == configuration.issuer, claims["sub"].string == session.user.id,
               claims["role"].string == "authenticated", claims["aud"].string == "authenticated",
-              let exp = claims["exp"].number, let iat = claims["iat"].number,
-              exp * 1000 >= Double(now - 30_000), iat * 1000 <= Double(now + 30_000),
-              exp - iat <= 3600, UUID(uuidString: claims["session_id"].string ?? "") != nil else { throw CloudFailure.invalidRequest }
+              let exp = claims["exp"].number, let iat = claims["iat"].number, iat > 0, exp < 1e12, exp > iat, exp - iat <= 3600,
+              Double(session.expiresAt) > iat * 1000, Double(session.expiresAt) <= exp * 1000 + 30_000,
+              UUID(uuidString: claims["session_id"].string ?? "") != nil else { throw CloudFailure.invalidRequest }
+        return Int64(iat * 1000)
     }
     public func deviceRegistration() async throws -> CloudDeviceRegistration {
         try load()

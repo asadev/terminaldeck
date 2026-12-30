@@ -654,9 +654,10 @@ public enum BackendArrivalW3Keys {
     }
     // Start the component's walker with an empty home, then its explicit references. A parsed
     // SSH Include/IdentityFile may introduce another anchored reference through this same owner.
-    let scoped = Keys.DiscoveryPorts(paths: ports.paths, node: ports.node,
+    var scoped = Keys.DiscoveryPorts(paths: ports.paths, node: ports.node,
       children: { path in path == home.localPath ? [] : try ports.children(path) },
-      configuration: ports.configuration, excluded: ports.excluded)
+      configuration: ports.configuration, excluded: ports.excluded, folders: ports.folders)
+    scoped.passesOverOddLines = ports.passesOverOddLines
     return try Keys.discoverLocations(ports: scoped, references: roots)
   }
 

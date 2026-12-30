@@ -169,6 +169,8 @@ public actor BackendCloudArtifacts {
     /// This Mac's device id (lower case).
     public nonisolated let deviceId: String
     private var opened: BackendCloudBrainFilesDatabase?
+    /// Files held back as secret by an earlier look: each is read once more per start, so a mended rule lets it go.
+    private var askedAgain: Set<String> = []
 
     /// - `store`: `<cloud>/<subject>/artifacts-files` (the app's own folder; never his projects).
     /// - `stateRoot`: `<cloud>/<subject>/artifacts` (the owner's state is `<stateRoot>/owner`).
@@ -249,7 +251,8 @@ public actor BackendCloudArtifacts {
             guard root.path.hasPrefix("/"), let stamp = CloudFolderDisk.stamp(root, entry.relPath) else { continue }
             let held = try db.first("SELECT bytes,modified,state FROM artifacts_fed WHERE path=?", [.text(path)])
             // Unchanged since it was last looked at (copied, removed by him, or kept here): nothing to do.
-            if let held, held.int(0) == stamp.bytes, held.int(1) == stamp.modified {
+            let again = held?.text(2) == "secret" && askedAgain.insert(path).inserted
+            if let held, held.int(0) == stamp.bytes, held.int(1) == stamp.modified, !again {
                 if held.text(2) == "fed" {
                     do { try await writeAbout(path, entry) }
                     catch { _ = CloudSyncDiagnostics.shared.report("artifacts", error) }

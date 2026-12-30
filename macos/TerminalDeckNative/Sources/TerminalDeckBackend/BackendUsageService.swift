@@ -33,6 +33,10 @@ public actor BackendUsageService {
     /// TS usage-ipc.ts `lastProbeAt`: when a probe last finished for a login (by config directory), whatever it found.
     private var lastProbeAt: [String: Double] = [:]
     private var pendingBroadcast: Task<Void, Never>?
+    /// 26 Dec (99 pushes in 15 s, to every shown session, whenever one of them printed): what each window was last told of
+    /// each session, without the times of the read. The same again is not sent, except after a session's own status moved,
+    /// a check, or an account change (`tell`): those are what a window waits for.
+    private var told: [String: NativeRPCValue] = [:], tell: Set<String> = []
     private var observer: UUID?, stopped = false
     /// TS usage-ipc `options.probe`: the one probe call, the real BackendUsageProbe unless a test supplies one.
     private let runProbe: @Sendable (BackendUsageAccount, BackendMCPCancellation?) async -> BackendUsageProbe.Outcome
@@ -246,7 +250,7 @@ public actor BackendUsageService {
             case .writeNoLimits: _ = try await store.setAccountLimit(directory, patch: BackendUsageIO.object([("answer", .string("no-limits"))]))
             case .keep: break
             }
-            await broadcast()
+            await broadcast(always: true)
         }
         return result
     }
@@ -255,23 +259,32 @@ public actor BackendUsageService {
         case .data(let id, let text):
             await planLimits.noteOutput(id, text)
             if subscriptions[id] != nil || planSubscriptions[id] != nil { scheduleCapture(id) }
-        case .status(let id, _): if subscriptions[id] != nil { scheduleBroadcast() }
-        case .removed(let id, _): plans[id] = nil; parsedScreens[id] = nil; await planLimits.drop(id); forgetWatches(id); scheduleBroadcast()
-        case .exit: scheduleBroadcast()
+        case .status(let id, _): if subscriptions[id] != nil { tell.insert(id); scheduleBroadcast() }
+        case .removed(let id, _): plans[id] = nil; parsedScreens[id] = nil; lookedAt[id] = nil; await planLimits.drop(id); forgetWatches(id); scheduleBroadcast()
+        case .exit(let id, _): if subscriptions[id] != nil { tell.insert(id) }; scheduleBroadcast()
         }
     }
     /// SCROLL (9 Oct): a busy terminal sends hundreds of output chunks a second; the usage panel
     /// only needs the screen once the burst settles a little, not one screen read per chunk.
+    /// 28 Dec (his Mac, two working sessions): that was still two to three looks a second for as long as an agent works,
+    /// each one asking the session host for the login and the whole screen of every shown session. The first look after a
+    /// quiet moment comes as before; while output goes on, the next one waits `outputLookSpacing`.
+    static let outputLookSpacing: Duration = .seconds(2)
     private var pendingCaptures: [String: Task<Void, Never>] = [:]
+    private var lookedAt: [String: ContinuousClock.Instant] = [:]
+    static func lookDelay(since last: ContinuousClock.Instant?, now: ContinuousClock.Instant) -> Duration {
+        max(.milliseconds(250), last.map { outputLookSpacing - $0.duration(to: now) } ?? .zero)
+    }
     private func scheduleCapture(_ id: String) {
         guard pendingCaptures[id] == nil else { return }
+        let wait = Self.lookDelay(since: lookedAt[id], now: ContinuousClock().now)
         pendingCaptures[id] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: wait)
             await self?.captureScheduled(id)
         }
     }
     private func captureScheduled(_ id: String) async {
-        pendingCaptures[id] = nil
+        pendingCaptures[id] = nil; lookedAt[id] = ContinuousClock().now
         guard !stopped, subscriptions[id] != nil || planSubscriptions[id] != nil else { return }
         await captureScreen(id); scheduleBroadcast()
     }
@@ -312,13 +325,31 @@ public actor BackendUsageService {
         }
         return paths
     }
-    private func broadcast() async {
+    /// A report without when it was put together and when a figure was last seen (the same panel is read again and again);
+    /// `reportedAt` stays: that one moves only with a newer figure.
+    static func substance(_ value: NativeRPCValue) -> NativeRPCValue {
+        let plain = value.removing("assembledAt").removing("capturedAt")
+        guard let readings = value["readings"].elements else { return plain }
+        return plain.setting("readings", .array(readings.map { $0.removing("observedAt") }))
+    }
+    private func sendIfNew(_ owner: String, _ channel: String, _ session: String, _ value: NativeRPCValue, always: Bool) async {
+        let key = channel + "\u{0}" + session + "\u{0}" + owner, next = Self.substance(value)
+        guard always || told[key] != next else { return }
+        told[key] = next
+        await push(owner, channel, value)
+    }
+    private func forgetTold(_ channel: String, _ session: String, _ owner: String? = nil) {
+        let start = channel + "\u{0}" + session + "\u{0}"
+        if let owner { told[start + owner] = nil } else { told = told.filter { !$0.key.hasPrefix(start) } }
+    }
+    private func broadcast(always: Bool = false) async {
+        let moved = tell; tell = []
         for (session, owners) in subscriptions {
             let value: NativeRPCValue
             do { value = try await read(sessionID: session).wireValue } catch { value = BackendUsageIO.object([("sessionId", .string(session)), ("readings", .array([])), ("reason", .string(error.localizedDescription)), ("assembledAt", .number(BackendUsageIO.now()))]) }
-            for owner in owners { await push(owner, "usage:update", value) }
+            for owner in owners { await sendIfNew(owner, "usage:update", session, value, always: always || moved.contains(session)) }
         }
-        for (session, owners) in planSubscriptions { let value = await plan(sessionID: session); for owner in owners { await push(owner, "plan:update", value) } }
+        for (session, owners) in planSubscriptions { let value = await plan(sessionID: session); for owner in owners { await sendIfNew(owner, "plan:update", session, value, always: always) } }
     }
     public func watch(sessionID: String, ownerID: String, planOnly: Bool = false) async throws -> NativeRPCValue {
         if planOnly {
@@ -336,6 +367,7 @@ public actor BackendUsageService {
         return try await read(sessionID: sessionID).wireValue
     }
     public func unwatch(sessionID: String, ownerID: String, planOnly: Bool = false) {
+        forgetTold(planOnly ? "plan:update" : "usage:update", sessionID, ownerID)
         if planOnly {
             planSubscriptions[sessionID]?.remove(ownerID); if planSubscriptions[sessionID]?.isEmpty == true { planSubscriptions[sessionID] = nil }
             let limits = planLimits; Task { await limits.unwatch(sessionID, key: ownerID) }
@@ -346,14 +378,15 @@ public actor BackendUsageService {
     /// 18 Oct (#651): nobody shows a removed session, so its watches end with it, even when an unwatch never came
     /// (a tab shown and hidden quickly could have its unwatch arrive before its watch).
     func forgetWatches(_ sessionID: String) {
-        subscriptions[sessionID] = nil; planSubscriptions[sessionID] = nil
+        subscriptions[sessionID] = nil; planSubscriptions[sessionID] = nil; tell.remove(sessionID)
+        forgetTold("usage:update", sessionID); forgetTold("plan:update", sessionID)
         if subscriptions.isEmpty { watchers.values.forEach { $0.stop() }; watchers.removeAll() }
     }
     func isWatched(_ sessionID: String) -> Bool { subscriptions[sessionID] != nil || planSubscriptions[sessionID] != nil }
     public func disconnect(ownerID: String) { for session in Array(subscriptions.keys) { unwatch(sessionID: session, ownerID: ownerID) }; for session in Array(planSubscriptions.keys) { unwatch(sessionID: session, ownerID: ownerID, planOnly: true) } }
     /// Call from the existing lifecycle accountChanged receipt. Old unchanged
     /// panel text must not be re-attributed to the newly served login.
-    public func accountChanged(sessionID: String) async { plans[sessionID] = nil; switchedScreens[sessionID] = lifecycle.manager.screen(sessionID); await broadcast() }
+    public func accountChanged(sessionID: String) async { plans[sessionID] = nil; switchedScreens[sessionID] = lifecycle.manager.screen(sessionID); await broadcast(always: true) }
     public func noteStatusReceipt() { scheduleBroadcast() }
     public func stop() async { stopped = true; pendingBroadcast?.cancel(); pendingBroadcast = nil; pendingCaptures.values.forEach { $0.cancel() }; pendingCaptures.removeAll(); if let observer { await lifecycle.removeObserver(observer) }; observer = nil; inFlight.values.forEach { $0.cancel() }; inFlight.removeAll(); watchers.values.forEach { $0.stop() }; watchers.removeAll(); subscriptions.removeAll(); planSubscriptions.removeAll() }
     public func contextWindow(sessionID: String, context: NativeRPCContext) async throws -> NativeRPCValue {

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// SYNC supplies verified local ciphertext by BlobRef. This reader has no URL or network access.
 public actor CloudRestoreReader {
@@ -28,6 +29,7 @@ public actor CloudRestoreReader {
     self.fetch = fetch; self.brain = brain; self.secrets = secrets
   }
   public func bytes(_ ref: CloudBlobRef) async throws -> Data {
+    try Task.checkCancellation()
     guard ref.purpose == .backup, ref.bytes > 0, ref.bytes <= CloudWire.maximumBlobBytes else { throw CloudBackupError.limitExceeded }
     let sealed = try await fetch(ref)
     guard sealed.count == ref.bytes, CloudBackupDigest.sha256(sealed) == ref.sha256 else { throw CloudBackupError.readbackFailed }
@@ -37,8 +39,54 @@ public actor CloudRestoreReader {
       envelope.plainBytes >= 0, envelope.plainBytes <= CloudWire.maximumPlainChunkBytes else { throw CloudBackupError.limitExceeded }
     let port = ref.storageClass == .brain ? brain : secrets
     let bytes = try await port.open(envelope)
+    try Task.checkCancellation()
     guard bytes.count == envelope.plainBytes else { throw CloudBackupError.readbackFailed }
     return bytes
+  }
+  /// Code arrivals fetch independent sealed objects together. Each object is still
+  /// authenticated by `bytes`; only a bounded number of plain chunks are in memory.
+  /// The private scratch copy is never published and is removed by the planner.
+  func prefetch(_ references: [CloudBlobRef], into directory: URL, concurrency: Int, reservingBytes: Int64 = 0) async throws -> [String: String] {
+    var unique: [String: CloudBlobRef] = [:]
+    for reference in references {
+      if let old = unique[reference.blobId], old != reference { throw CloudBackupError.invalidManifest }
+      unique[reference.blobId] = reference
+    }
+    let pending = unique.values.sorted { $0.blobId < $1.blobId }
+    // The cache and finished files coexist until publication. Refuse only a real
+    // disk shortage; sealed sizes conservatively include the plaintext cache.
+    var required = max(0, reservingBytes), disk = statfs()
+    for reference in pending {
+      guard reference.bytes > 0, reference.bytes <= CloudWire.maximumBlobBytes else { throw CloudBackupError.limitExceeded }
+      let (sum, overflow) = required.addingReportingOverflow(Int64(reference.bytes))
+      guard !overflow else { throw CloudBackupError.limitExceeded }
+      required = sum
+    }
+    let folder = try CloudBackupDirectory(path: directory.path)
+    guard fstatfs(folder.fd, &disk) == 0, disk.f_bsize > 0,
+      (UInt64(required) + UInt64(disk.f_bsize) - 1) / UInt64(disk.f_bsize) <= UInt64(disk.f_bavail) else { throw CloudBackupError.limitExceeded }
+    var files: [String: String] = [:]
+    try await withThrowingTaskGroup(of: (String, String).self) { group in
+      var next = 0
+      func enqueue(_ reference: CloudBlobRef) {
+        group.addTask {
+          let bytes = try await self.bytes(reference)
+          try Task.checkCancellation()
+          let name = try CloudBackupDigest.of(reference)
+          let folder = try CloudBackupDirectory(path: directory.path)
+          try folder.writeNew(name, bytes: bytes)
+          return (reference.blobId, name)
+        }
+      }
+      while next < min(max(1, min(8, concurrency)), pending.count) {
+        enqueue(pending[next]); next += 1
+      }
+      while let (id, name) = try await group.next() {
+        files[id] = name
+        if next < pending.count { enqueue(pending[next]); next += 1 }
+      }
+    }
+    return files
   }
   public func manifest(_ reference: CloudBlobRef, includeSecrets: Bool = true) async throws -> CloudBackupManifest {
     guard reference.storageClass == .brain else { throw CloudBackupError.invalidManifest }

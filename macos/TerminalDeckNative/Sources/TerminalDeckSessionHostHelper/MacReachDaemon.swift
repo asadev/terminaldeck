@@ -49,6 +49,7 @@ import TerminalDeckPeer
         updateAwake() // Hold before networking, sign-in, or access to the user’s home directory.
         listener.delegate = self
         listener.resume()
+        MacReachChanges.post()
         if configuration.fields != nil { watchTrust(); watchAppExit(); Task { await takeOver() } }
     }
 
@@ -106,6 +107,7 @@ import TerminalDeckPeer
             configuration = value.setting("uid", .number(Double(uid))).setting("appPID", .number(Double(connection.processIdentifier)))
             try saveConfiguration()
             try installScreenAgent(uid: uid)
+            MacReachChanges.post() // A screen agent that was refused before this claim asks again.
             watchTrust(); watchAppExit()
             updateAwake()
             return try status().encodedJSON()
@@ -287,7 +289,11 @@ import TerminalDeckPeer
         do {
             let target = directory.appendingPathComponent("remote", isDirectory: true)
             let roster = try BackendMacReachTrust.stage(from: URL(fileURLWithPath: source), owner: uid, to: target)
-            guard roster.controllers > 0 else { updateAwake(); return }
+            guard roster.controllers > 0 else {
+                // Devices that joined by signing in are known to the app only; Settings says why nothing opens here.
+                problem = "None of your devices can open this Mac before you sign in. Devices that joined with your account reach it once you have signed in."
+                updateAwake(); return
+            }
             boot = host
             let name = configuration["name"].string ?? "Mac", version = configuration["appVersion"].string ?? "unknown"
             let flight = Task { try await host.start(directory: target, name: name, version: version, agent: { [weak self] in await self?.agent }) }

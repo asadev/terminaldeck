@@ -121,9 +121,14 @@ import TerminalDeckNativeCore
 
             let listed = try await f.request("tools/list", token: token)["tools"].elements ?? []
             let meta = listed.first { $0["name"].string == "tools_describe" }?["description"].string ?? ""
-            XCTAssertTrue(meta.contains("devices_tap —"))
-            XCTAssertTrue(meta.contains("devices_tree —"))
+            // With devices_steps, devices_log and devices_set a session holds more than 12 device tools: the areas are
+            // listed, and the area names its tools.
+            XCTAssertTrue(meta.contains("devices —"), meta)
             XCTAssertFalse(meta.contains("devices_shutdown"))
+            let area = try await f.tool("tools_describe", args: .object([.init("area", .string("devices"))]), token: token)
+            let held = (area["structuredContent"]["held"].elements ?? []).compactMap { $0["name"].string }
+            for name in ["devices_tap", "devices_tree", "devices_steps", "devices_log", "devices_set"] { XCTAssertTrue(held.contains(name), "\(name): \(held)") }
+            XCTAssertFalse(held.contains("devices_shutdown"))
             let fetched = try await f.tool("tools_describe", args: .object([.init("tools", .array([.string("devices_tap")]))]), token: token)
             XCTAssertEqual(fetched["structuredContent"]["tools"].elements?.first?["name"].string, "devices_tap")
 

@@ -176,14 +176,17 @@ public actor BackendOSStoreInstaller: BackendCommunityStoreProviding {
         if let withdrawn = BackendAppStoreIndex.revocation(loaded["index"], id: id, version: row["version"].string ?? "") { return Self.result(false, "This has been withdrawn: \(withdrawn["reason"].string ?? "")") }
         let kind = row["kind"].string ?? ""
         let installationID = kind == "skill" && destinationKey != nil ? id + "@" + destinationKey! : id
-        if records.contains(where: { ($0["installationID"].string ?? $0["id"].string) == installationID }) { return Self.result(false, "This is already installed in that location.") }
+        // 25 Dec: an older installation (the row says "Update") is replaced by this one; the same version is refused as before.
+        let old = records.first { ($0["installationID"].string ?? $0["id"].string) == installationID }
+        if let old, old["version"] == row["version"] { return Self.result(false, "This is already installed in that location.") }
+        let others = records.filter { ($0["installationID"].string ?? $0["id"].string) != installationID }
         guard Self.installable.contains(kind) else { return Self.result(false, Self.unsupported[kind] ?? "This app does not install that kind of item.") }
         guard (row["platforms"].elements ?? []).contains(.string("darwin")) else { return Self.result(false, "This item does not run on this kind of computer.") }
         let artifact = row["artifact"]
         guard row["delivery"].string == "repo", !artifact.isNullish, !row["install"].isNullish else { return Self.result(false, "This item is a listing rather than a download, so there is nothing to install.") }
         let known = BackendSharedStoreManifest.agents.filter { (row["agents"].elements ?? []).contains(.string($0)) }
         if kind != "routine" && known.isEmpty { return Self.result(false, "This item names no coding tool this app can write to.") }
-        let asked = choice["agents"].elements?.compactMap(\.string) ?? known, agents = kind == "routine" ? [] : known.filter(asked.contains)
+        let asked = (choice["agents"].elements ?? old?["agents"].elements)?.compactMap(\.string) ?? known, agents = kind == "routine" ? [] : known.filter(asked.contains)
         if kind != "routine" && agents.isEmpty { return Self.result(false, "Choose at least one tool to install this into.") }
         let downloaded = await fetch(artifact["url"].string ?? "", BackendOSStoreArchive.Limits.small.archiveBytes)
         if !downloaded.ok { return Self.result(false, downloaded.message) }
@@ -210,13 +213,20 @@ public actor BackendOSStoreInstaller: BackendCommunityStoreProviding {
         }
         let retainedRoot = try plannedDestination(row: row, agents: agents, at: 0)
         let root = kind == "skill" && destinationKey != nil ? URL(fileURLWithPath: retainedRoot.path + "." + destinationKey!) : retainedRoot
-        var writes: [Write] = []
+        var writes: [Write] = [], kept: Kept?
+        if old != nil, kind == "mcp" { // a missing answer is said while the old version still runs
+            do { _ = try await mcpBuild(manifest: manifest, choice: choice) } catch { return Self.result(false, error.localizedDescription) }
+        }
         do {
             try await beforeWrite()
+            if let old {
+                kept = Self.keep(old, marker: folder)
+                if let problem = try await undoInstallation(old, records: records, beforeWrite: beforeWrite) { return Self.result(false, problem + putBack(kept, others: others, marker: folder)) }
+            }
             if FileManager.default.fileExists(atPath: root.path) { try FileManager.default.removeItem(at: root) }
             writes = try Self.writeTree(root, files: files)
             let applied = await installKind(row: row, manifest: manifest, item: item, folder: folder, files: files, agents: agents, choice: choice, beforeWrite: beforeWrite)
-            if !applied.ok { await rollback(applied.writes, marker: folder); try? FileManager.default.removeItem(at: root); return Self.result(false, applied.message) }
+            if !applied.ok { await rollback(applied.writes, marker: folder); try? FileManager.default.removeItem(at: root); return Self.result(false, applied.message + putBack(kept, others: others, marker: folder)) }
             writes += applied.writes
             let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
             var record = NativeRPCValue.object([])
@@ -226,8 +236,51 @@ public actor BackendOSStoreInstaller: BackendCommunityStoreProviding {
                 .setting("root", .string(root.path)).setting("tree", .string(Self.treeDigest(files))).setting("writes", .array(writes.map(\.wire)))
             record = record.setting("installationID", .string(installationID))
             if kind == "skill", let scopedFolder { record = record.setting("projectFolder", .string(scopedFolder)) }
-            try writeLedger(records + [record]); return Self.result(true, applied.message)
-        } catch { await rollback(writes, marker: folder); try? FileManager.default.removeItem(at: root); return Self.result(false, error.localizedDescription) }
+            try writeLedger(others + [record]); return Self.result(true, applied.message)
+        } catch { await rollback(writes, marker: folder); try? FileManager.default.removeItem(at: root); return Self.result(false, error.localizedDescription + putBack(kept, others: others, marker: folder)) }
+    }
+    /// What an update takes away, kept in memory until the new version stands.
+    private struct Kept { let record: NativeRPCValue; var files: [(path: String, bytes: Data, mode: Int)] = [], blocks: [(path: String, body: String)] = [] }
+    private static func keep(_ record: NativeRPCValue, marker: String) -> Kept {
+        var kept = Kept(record: record)
+        for write in (record["writes"].elements ?? []).compactMap(Write.init) {
+            if write.kind == "file", let bytes = try? Data(contentsOf: URL(fileURLWithPath: write.path)) {
+                let mode = (try? FileManager.default.attributesOfItem(atPath: write.path))?[.posixPermissions] as? Int
+                kept.files.append((write.path, bytes, mode ?? 0o644))
+            } else if write.kind == "block", let text = try? String(contentsOfFile: write.path, encoding: .utf8) {
+                let markers = blockMarkers(marker)
+                if let start = text.range(of: markers.start + "\n"), let end = text.range(of: "\n" + markers.end, range: start.upperBound..<text.endIndex) {
+                    kept.blocks.append((write.path, String(text[start.upperBound..<end.lowerBound])))
+                }
+            }
+        }
+        return kept
+    }
+    /// A failed update puts the old version's files back and says where that leaves the person.
+    private func putBack(_ kept: Kept?, others: [NativeRPCValue], marker: String) -> String {
+        guard let kept else { return "" }
+        // The AI's own command removed the server; its private answers are not kept, so it cannot be added again here.
+        // A server that could not be removed is still on the ledger, and its files come back with it.
+        func key(_ row: NativeRPCValue) -> String? { row["installationID"].string ?? row["id"].string }
+        let was = kept.record["writes"].elements ?? [], remaining = installed().first { key($0) == key(kept.record) }?["writes"].elements ?? []
+        let writes = was.filter { $0["kind"].string != "server" || remaining.contains($0) }
+        guard !was.contains(where: { $0["kind"].string == "server" }) || writes.contains(where: { $0["kind"].string == "server" }) else {
+            return " The old version was removed. Install it again."
+        }
+        do {
+            for file in kept.files {
+                let target = URL(fileURLWithPath: file.path)
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try file.bytes.write(to: target, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: file.mode], ofItemAtPath: file.path)
+            }
+            for block in kept.blocks { try Self.writeBlock(file: URL(fileURLWithPath: block.path), marker: marker, body: block.body, backups: nil) }
+            try writeLedger(others + [kept.record.setting("writes", .array(writes))]); return " The old version is still installed."
+        } catch { return " The old version could not be put back. Install it again." }
+    }
+    private func mcpBuild(manifest: NativeRPCValue, choice: NativeRPCValue) async throws -> BackendMcpClientStoreRules.Install {
+        let entry: NativeRPCValue = .object([.init("name", manifest["name"]), .init("command", .string(BackendSharedStoreManifest.composeMcpCommand(manifest["install"]))), .init("inputs", manifest["install"]["inputs"])])
+        return try BackendMcpClientStoreRules.buildInstall(entry, values: choice["values"], available: try await environmentNames())
     }
     private func installKind(row: NativeRPCValue, manifest: NativeRPCValue, item: String, folder: String, files: [BackendOSStoreArchive.File], agents: [String], choice: NativeRPCValue,
                              beforeWrite: @escaping @Sendable () async throws -> Void) async -> KindResult {
@@ -292,8 +345,7 @@ public actor BackendOSStoreInstaller: BackendCommunityStoreProviding {
                 return .init(ok: true, message: "Installed \(manifest["name"].string ?? ""), switched off.", writes: writes)
             } else if kind == "mcp" {
                 let name = Self.mcpName(row)
-                let entry: NativeRPCValue = .object([.init("name", manifest["name"]), .init("command", .string(BackendSharedStoreManifest.composeMcpCommand(install))), .init("inputs", install["inputs"])])
-                let built = try BackendMcpClientStoreRules.buildInstall(entry, values: choice["values"], available: try await environmentNames()), argv = try BackendMcpClientCommands.tokenize(built.command)
+                let built = try await mcpBuild(manifest: manifest, choice: choice), argv = try BackendMcpClientCommands.tokenize(built.command)
                 for agent in agents {
                     let added: NativeRPCValue
                     if agent == "claude" { added = await claudeAdd(.object([.init("name", .string(name)), .init("scope", .string("user")), .init("transport", .string("stdio")), .init("command", .string(built.command)), .init("url", .string("")), .init("extras", .array(built.extras.map(NativeRPCValue.string))), .init("projectPath", .null)])) }
@@ -318,7 +370,12 @@ public actor BackendOSStoreInstaller: BackendCommunityStoreProviding {
         let records = installed()
         let matches = records.filter { ($0["installationID"].string ?? $0["id"].string) == id || $0["id"].string == id }
         guard matches.count == 1, let record = matches.first else { return Self.result(false, matches.isEmpty ? "That is not installed." : "This skill is installed in more than one location. Remove the selected location from Skills.") }
-        let recordKey = record["installationID"].string ?? record["id"].string ?? id
+        if let problem = try await undoInstallation(record, records: records, beforeWrite: beforeWrite) { return Self.result(false, problem) }
+        return Self.result(true, "Removed \(record["name"].string ?? "").")
+    }
+    /// Undoes one ledger entry and takes it off the ledger. What could not be undone stays recorded and is answered.
+    private func undoInstallation(_ record: NativeRPCValue, records: [NativeRPCValue], beforeWrite: @escaping @Sendable () async throws -> Void) async throws -> String? {
+        let recordKey = record["installationID"].string ?? record["id"].string
         func isSelected(_ row: NativeRPCValue) -> Bool { (row["installationID"].string ?? row["id"].string) == recordKey }
         var left: [NativeRPCValue] = [], problems: [String] = []
         for raw in (record["writes"].elements ?? []).reversed() {
@@ -326,8 +383,8 @@ public actor BackendOSStoreInstaller: BackendCommunityStoreProviding {
             try await beforeWrite()
             if let problem = await undoOne(write, record: record) { left.insert(raw, at: 0); problems.append(problem) }
         }
-        if !left.isEmpty { try writeLedger(records.map { isSelected($0) ? $0.setting("writes", .array(left)) : $0 }); return Self.result(false, "Some of it could not be removed: " + problems.joined(separator: " ")) }
-        try writeLedger(records.filter { !isSelected($0) }); return Self.result(true, "Removed \(record["name"].string ?? "").")
+        if !left.isEmpty { try writeLedger(records.map { isSelected($0) ? $0.setting("writes", .array(left)) : $0 }); return "Some of it could not be removed: " + problems.joined(separator: " ") }
+        try writeLedger(records.filter { !isSelected($0) }); return nil
     }
     /// Retarget only the selected skill's ledger entries, so later removal uses its new folder.
     public func renameSkillGuarded(folder: String, name: String, beforeWrite: @escaping @Sendable () async throws -> Void) async throws {

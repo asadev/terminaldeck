@@ -6,8 +6,17 @@ public struct BackendFilesystemScope: Sendable {
     public let unrestricted: Bool
     public let readRoots: [URL]
     public let writeRoots: [URL]
-    public init(readRoots: [URL], writeRoots: [URL] = [], unrestricted: Bool = false) {
+    /// Reading is allowed wherever this Mac's user can read, except /dev. Writing still needs a write root, and the
+    /// file tools still refuse credential files by their real path.
+    public let readsAnywhere: Bool
+    /// What this caller may read, in words, for the refusal ("this key may read …").
+    public let readWords: String?
+    /// Set for an access key: the files whose content it never gets.
+    public let keyClosed: BackendKeyClosedFiles?
+    public init(readRoots: [URL], writeRoots: [URL] = [], unrestricted: Bool = false, readsAnywhere: Bool = false, readWords: String? = nil,
+                keyClosed: BackendKeyClosedFiles? = nil) {
         self.readRoots = readRoots; self.writeRoots = writeRoots; self.unrestricted = unrestricted
+        self.readsAnywhere = readsAnywhere; self.readWords = readWords; self.keyClosed = keyClosed
     }
     public static let local = Self(readRoots: [], writeRoots: [], unrestricted: true)
 }
@@ -32,14 +41,30 @@ public struct BackendFilesystemAuthority: Sendable {
         let url = try Self.canonical(URL(fileURLWithPath: absolute), mustExist: mustExist)
         if !grants.unrestricted {
             let roots = intent == .write ? grants.writeRoots : grants.readRoots + grants.writeRoots
-            let admitted = roots.contains { root in
+            // /dev is no folder of files: /dev/fd names what this app itself has open.
+            let anywhere = intent == .read && grants.readsAnywhere && !Self.within(url, URL(fileURLWithPath: "/dev"))
+            let admitted = anywhere || roots.contains { root in
                 guard let real = try? Self.canonical(root, mustExist: true) else { return false }
                 return Self.within(url, real)
             }
-            guard admitted else { throw NativeRPCError(code: "access-denied", message: "The path is outside this caller's current folder/device-home grant") }
+            guard admitted else {
+                let words = intent == .read ? grants.readWords.map { "That path is outside this caller's folders: \($0)." } : nil
+                throw NativeRPCError(code: "access-denied", message: words ?? "The path is outside this caller's current folder/device-home grant")
+            }
         }
         try Task.checkCancellation()
         return url
+    }
+
+    /// True when this caller is an access key and one of these spellings of the same file names a secret file. Every reader
+    /// that hands out a file's content asks, with the path as it was written and the real one.
+    public func closedToKey(_ paths: [String], context: NativeRPCContext) async throws -> Bool {
+        guard let closed = try await scope(context).keyClosed else { return false }
+        return paths.contains(where: closed.closes)
+    }
+    public func refuseClosedToKey(_ paths: [String], context: NativeRPCContext) async throws {
+        guard try await closedToKey(paths, context: context) else { return }
+        throw NativeRPCError(code: "access-denied", message: BackendKeyClosedFiles.sentence(paths.first ?? "That file"))
     }
 
     public func resolve(root: String, relative: String, context: NativeRPCContext,
@@ -74,12 +99,17 @@ public struct BackendFilesystemAuthority: Sendable {
         path.path == root.path ? "" : String(path.path.dropFirst(root.path == "/" ? 1 : root.path.count + 1))
     }
 
+    private static let systemLinks: Set<String> = ["/tmp", "/var", "/etc"]
     /// Open canonical path components relative to an owned root descriptor.
     /// No symlink introduced after authorization can redirect the file open.
     static func openStable(_ target: Target, directory: Bool = false) throws -> Int32 {
-        var fd = open(target.root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        var root = target.root.path, parts = target.relative.split(separator: "/").map(String.init)
+        // Foundation writes /private/tmp as /tmp (also /var and /etc), and those three names are macOS's own links,
+        // which O_NOFOLLOW refuses. Only they are written out again.
+        if root == "/", let first = parts.first, systemLinks.contains("/" + first) { parts.insert("private", at: 0) }
+        else if systemLinks.contains(root) { root = "/private" + root }
+        var fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw NativeRPCError(code: "filesystem", message: "The project folder could not be opened (POSIX status \(errno))") }
-        let parts = target.relative.split(separator: "/").map(String.init)
         for (index, component) in parts.enumerated() {
             let last = index == parts.count - 1
             // O_NONBLOCK on the final file: opening a FIFO must never wait for a writer. Regular files are unaffected.

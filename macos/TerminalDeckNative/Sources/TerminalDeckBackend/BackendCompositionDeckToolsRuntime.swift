@@ -108,7 +108,7 @@ public struct BackendCompositionDeckToolsScope: Sendable {
                 ("startedByCopilot", .bool(meta.origin != .app && core.startedByCopilot(meta.id))),
                 ("startedByApp", meta.origin == .app ? .string(meta.originApp ?? "An AI app") : .null),
                 ("windows", .array(windows.map(NativeRPCValue.string))),
-            ]))
+            ] + BackendDeckCoreCatalogueBuiltins.startedByYou(meta.id, tab: meta.tabKey, context: core)))
     }
     /// catalogue.ts requireSession: the caller-visible view, or the source sentence.
     public func session(_ id: String, native: BackendMCPCallContext) async throws -> NativeRPCValue {

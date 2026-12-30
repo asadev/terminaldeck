@@ -46,10 +46,11 @@ final class BackendRemoteServeMachinesTestsChannels: XCTestCase {
             "machines:reach:open", "machines:chats"]
         let actual = await rig.registry.channels(); XCTAssertEqual(actual, expected.sorted()); await rig.close()
     }
-    func testCodeUnavailableWhenNoPublishingHostSupplied() async throws {
+    func testCodeIsRetiredAndSaysDevicesJoinBySigningIn() async throws {
         let rig = try await rig(), outcome = await rig.invoke("machines:code")
         let view = try await rig.coordinator.view()
-        XCTAssertEqual(outcome["ok"].bool, false); XCTAssertEqual(view["links"].elements, [])
+        XCTAssertEqual(outcome["ok"].bool, false); XCTAssertEqual(outcome["message"].string, DevicesPage.joinBySigningIn)
+        XCTAssertEqual(outcome["code"], .missing); XCTAssertEqual(view["links"].elements, [])
         await rig.close()
     }
     func testBlockedReasonVisibleAndAvailableMachineHasNullReason() async throws {
@@ -168,5 +169,20 @@ final class BackendRemoteServeMachinesTestsChannels: XCTestCase {
         _ = await rig.invoke("machines:rename", [.string(id), .string("the other one")])
         let pushed = await events.values(); XCTAssertEqual(pushed.count, 1); XCTAssertEqual(pushed.first?.arguments.first?["machines"].elements?.first?["name"].string, "the other one")
         await subscription.cancelAndWait(); await rig.close()
+    }
+    /// A link let go while the list is being built is left out of it; reading it by its id again ended the app.
+    func testListSurvivesLinksLetGoWhileItIsBuilt() async throws {
+        let rig = try await rig(), coordinator = rig.coordinator
+        var ids: [String] = []
+        for byte in UInt8(1)...12 { ids.append(try await rig.store.remember(name: "Mac \(byte)", secrets: F.secrets(byte: byte), platform: "darwin").id) }
+        for id in ids { try await coordinator.connect(id) }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<40 { group.addTask { _ = try await coordinator.view() } }
+            for id in ids.reversed() { group.addTask { _ = try await coordinator.forget(id) } }
+            try await group.waitForAll()
+        }
+        let view = try await coordinator.view()
+        XCTAssertEqual(view["links"].elements, []); XCTAssertEqual(view["machines"].elements, [])
+        await rig.close()
     }
 }

@@ -165,7 +165,7 @@ extension DeckMemoryStore {
     /// Set by the activation step: the device id written on removals and kept texts made here.
     public func cloudSetDevice(_ deviceId: String) { cloudDeviceId = deviceId.lowercased() }
 
-    // MARK: Phase switch (review round 2, blocker 5; phase 2): no Mac ever receives a record it does not understand
+    // MARK: This Mac's compatibility and safety copy
 
     /// Every memory store of this build announces that it understands removal, move and cleanup records of THIS format:
     /// one shared memory setting per device (`onerule.understands.<device id>` = "v<format>:<service ms>"). That is the
@@ -173,13 +173,10 @@ extension DeckMemoryStore {
     /// `machineLocalSettingsStayLocalAndNeverBlockReadiness_18`. The account's device list cannot tell (its `appVersion`
     /// is written at first sign-in only and never refreshed, service `user.ts:716-730`).
     ///
-    /// Phase 2 (review: "the setting expires"): the value carries the format number and the time it was written, it is
-    /// rewritten at every launch and every 12 hours while the app runs, and it counts only while it is at most 3 days
-    /// old. A Mac rolled back to an older build stops renewing it, so sending switches itself OFF within 3 days; a Mac
-    /// rolled back to the phase-1 build even rewrites it to "1" at once (phase 1 writes "1" whenever its own key is not
-    /// "1"). Phase 1's plain "1" never counts.
+    /// This Mac renews its understanding at launch and every 12 hours. An expired or rolled-back local
+    /// announcement stops this Mac's new-format work, while the other Macs continue independently.
     static let understandsPrefix = DeckMemoryCloudSchema.sharedSettingPrefix
-    /// The format of this build's removal, move and cleanup records. A Mac counts only with a format at least this one.
+    /// The format of this build's removal, move and cleanup records; required for this Mac's work.
     static let oneRuleFormat = 2
     static let understandsFreshFor: Int64 = 3 * 86_400_000
     static let understandsRenewAfter: Int64 = 12 * 3_600_000
@@ -206,30 +203,45 @@ extension DeckMemoryStore {
         return snapshot.devices.filter { $0.status == .active && !$0.isViewer && $0.supersededBy == nil && !stale.contains($0.deviceId.lowercased()) }
             .map { $0.deviceId.lowercased() }
     }
+    /// 22 Dec (Stage A): when the service last saw each Mac of `oneRuleAccountMacs` (ms), for the recent-Macs check.
+    public static func oneRuleAccountMacsSeen(_ snapshot: CloudAccountSnapshot) -> [String: Int64] {
+        var seen: [String: Int64] = [:]
+        for device in snapshot.devices { seen[device.deviceId.lowercased()] = max(device.lastSeenAt, device.lastPulledAt ?? 0) }
+        return seen
+    }
+    /// Compatibility belongs to the Mac reading or writing a record. Another Mac may be off, replaced, or on an
+    /// older build without holding this one up. Keep the complete account list for identity checks; only this Mac's
+    /// own fresh understanding controls its features. SYNC parks unknown kinds on each reader (applyJudged).
+    func cloudCompatibilityMacs() -> Set<String>? {
+        guard cloudMemoryEnabled, let macs = cloudAccountMacs, let me = cloudDeviceId?.lowercased(),
+              macs.contains(me) else { return nil }
+        return [me]
+    }
     /// Set by the account wiring each time it publishes the device list (`NativeCloudAccount`, one call); nil = not known.
     /// Phase 2 review, point 6: `generation` is the account's own count of published statuses; a list that arrives
     /// late (an older status) never overwrites a newer one. nil (tests) always sets.
-    public func cloudOneRuleSetAccountMacs(_ deviceIds: [String]?, generation: UInt64? = nil) {
+    public func cloudOneRuleSetAccountMacs(_ deviceIds: [String]?, generation: UInt64? = nil, seen: [String: Int64]? = nil) {
         if let generation {
             guard generation >= cloudAccountMacsGeneration else { return }
             cloudAccountMacsGeneration = generation
         }
         cloudAccountMacs = deviceIds.map { Set($0.map { $0.lowercased() }) }
+        if let seen { cloudAccountMacsSeen = Dictionary(seen.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: max) }
     }
     /// Tests only: force sending on or off (nil = decide by the account).
     func cloudSetOneRuleSending(_ on: Bool?) { cloudOneRuleSendingForced = on }
     /// THE one switch, checked at every sending site (removals, moves, the settling's moves, cleanup times). Default OFF.
-    /// On only while the account's list is known, holds this Mac, and EVERY Mac in it has a fresh "understands" of this
-    /// format or newer. A new Mac on an old build, a stale setting, an unreadable list, a clock not known yet: off.
+    /// On only while the account lists this Mac and this Mac freshly understands this format. An unreadable list,
+    /// this Mac's stale setting, or a clock not known yet keeps it off. Other Macs decide compatibility for themselves.
     /// Phase 2 review, blocker 4: also OFF until this Mac's phase-2 safety copy exists (`oneRule:safetyCopy2`, made by
-    /// `cloudPrepareSendingCopy` as soon as every Mac understands); a copy that failed keeps sending off.
+    /// `cloudPrepareSendingCopy` as soon as this Mac understands); a copy that failed keeps sending off.
     func cloudOneRuleSends() -> Bool {
         if let forced = cloudOneRuleSendingForced { return forced }
         return cloudOneRuleEveryMacUnderstands() && cloudSafetyCopyReady()
     }
-    /// The account's list is known, holds this Mac, and every Mac in it has a fresh "understands" of this format.
+    /// The account lists this Mac, and this Mac has a fresh understanding of this format.
     func cloudOneRuleEveryMacUnderstands() -> Bool {
-        guard cloudMemoryEnabled, let macs = cloudAccountMacs, !macs.isEmpty, let me = cloudDeviceId, macs.contains(me),
+        guard let macs = cloudCompatibilityMacs(),
               let now = DeckMemoryCloudClocks.shared.now(for: self) else { return false }
         for id in macs where !Self.understandsFresh((try? setting(Self.understandsPrefix + id, owner: nil)) ?? nil, now: now) { return false }
         return true
@@ -1054,10 +1066,13 @@ extension DeckMemoryStore {
             try db.run("INSERT OR REPLACE INTO cloud_memory_control(key,value) VALUES ('oneRule:reported2','done')")
         }
         // Arrivals and conflicts kept while this Mac's own edit was not a revision yet: decided now if it is one.
-        try db.transaction {
-            try db.run("UPDATE cloud_memory_control SET value='1' WHERE key='importing'")
-            defer { try? db.run("UPDATE cloud_memory_control SET value='0' WHERE key='importing'") }
-            try cloudSettlePendingMerges(limit: limit)
+        // s31: nothing waits (nearly always) = nothing is written; this save went through to the disk at every step.
+        if try db.first("SELECT 1 FROM \(try cloudPendingMergeTable()) LIMIT 1") != nil {
+            try db.transaction {
+                try db.run("UPDATE cloud_memory_control SET value='1' WHERE key='importing'")
+                defer { try? db.run("UPDATE cloud_memory_control SET value='0' WHERE key='importing'") }
+                try cloudSettlePendingMerges(limit: limit)
+            }
         }
         work += try cloudApplyCleanups()
         _ = try cloudDailySweep()

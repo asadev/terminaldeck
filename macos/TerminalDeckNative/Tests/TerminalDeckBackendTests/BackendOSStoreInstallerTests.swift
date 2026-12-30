@@ -6,10 +6,10 @@ import TerminalDeckNativeCore
 
 enum BackendOSStoreInstallFixture {
     static func item(kind: String = "skill", install: NativeRPCValue = .object([.init("dir", .string("skill"))]),
-                     extra: [BackendOSStoreArchiveFixture.Entry] = [.init("skill/SKILL.md", "# Skill\n")], tier: Int = 1) throws -> (archive: Data, row: NativeRPCValue) {
+                     extra: [BackendOSStoreArchiveFixture.Entry] = [.init("skill/SKILL.md", "# Skill\n")], tier: Int = 1, version: String = "1.0.0") throws -> (archive: Data, row: NativeRPCValue) {
         let manifest: NativeRPCValue = .object([
             .init("terminaldeck", .number(1)), .init("publisher", .string("pub")), .init("id", .string("thing")), .init("kind", .string(kind)),
-            .init("name", .string("A Thing")), .init("summary", .string("One honest line about it.")), .init("version", .string("1.0.0")),
+            .init("name", .string("A Thing")), .init("summary", .string("One honest line about it.")), .init("version", .string(version)),
             .init("licence", .string("MIT")), .init("category", .string("utility")), .init("tags", .array([])), .init("agents", .array([.string("claude"), .string("codex"), .string("gemini")])),
             .init("platforms", .array([.string("darwin"), .string("win32"), .string("linux")])), .init("delivery", .string("repo")),
             .init("pricing", .object([.init("model", .string("free")), .init("note", .null), .init("url", .null)])), .init("licenceEnv", .null), .init("aiFile", .null),
@@ -22,7 +22,7 @@ enum BackendOSStoreInstallFixture {
         let archive = try BackendOSStoreArchiveFixture.tarGzip(entries)
         let row: NativeRPCValue = .object([
             .init("id", .string("pub/thing")), .init("publisher", .string("pub")), .init("listedBy", .string("pub")), .init("kind", .string(kind)),
-            .init("name", .string("A Thing")), .init("summary", .string("One honest line about it.")), .init("version", .string("1.0.0")), .init("licence", .string("MIT")),
+            .init("name", .string("A Thing")), .init("summary", .string("One honest line about it.")), .init("version", .string(version)), .init("licence", .string("MIT")),
             .init("category", .string("utility")), .init("tags", .array([])), .init("agents", normalized["agents"]), .init("platforms", normalized["platforms"]), .init("tier", .number(Double(tier))),
             .init("needs", .array([])), .init("cost", .string("free")), .init("costNote", .null), .init("delivery", .string("repo")),
             .init("source", .object([.init("repo", .string("https://github.com/pub/thing")), .init("commit", .string(String(repeating: "a", count: 40))), .init("path", .string(".")), .init("host", .string("github.com"))])),
@@ -133,6 +133,30 @@ final class BackendOSStoreInstallerTests: XCTestCase {
         view = try await installer.view(); XCTAssertEqual(view["items"].elements?.first?["state"].string, "damaged")
         let empty = try BackendOSStoreInstaller(userData: root.appendingPathComponent("data"), environment: [:], home: root.path, loadIndex: { BackendOSStoreInstallFixture.loaded([]) })
         view = try await empty.view(); XCTAssertEqual(view["items"].elements?.first?["state"].string, "withdrawn")
+    }
+    /// 25 Dec: the row's Update button runs the same install; it was refused as "already installed".
+    func testUpdateReplacesAnOlderInstallationAndAFailedOneKeepsIt() async throws {
+        let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
+        let choice: NativeRPCValue = .object([.init("agents", .array([.string("codex")]))]), data = root.appendingPathComponent("data")
+        func item(_ body: String, _ version: String, file: String = "rules.md") throws -> (archive: Data, row: NativeRPCValue) {
+            try BackendOSStoreInstallFixture.item(kind: "instructions", install: .object([.init("file", .string("rules.md"))]), extra: [.init(file, body)], version: version)
+        }
+        let one = try item("Be brief.", "1.0.0"), two = try item("Be exact.", "2.0.0"), broken = try item("Be gone.", "3.0.0", file: "other.md")
+        let installed = try await store(root: root, row: one.row, archive: one.archive).install(id: "pub/thing", choice: choice)
+        XCTAssertEqual(installed["ok"].bool, true, installed.compact)
+        let same = try await store(root: root, row: one.row, archive: one.archive).install(id: "pub/thing", choice: choice)
+        XCTAssertEqual(same["message"].string, "This is already installed in that location.")
+        let updated = try await store(root: root, row: two.row, archive: two.archive).install(id: "pub/thing", choice: choice)
+        XCTAssertEqual(updated["ok"].bool, true, updated.compact)
+        let copy = data.appendingPathComponent("community/items/pub.thing/rules.md")
+        XCTAssertEqual(try String(contentsOf: copy, encoding: .utf8), "Be exact.")
+        XCTAssertEqual(BackendOSStoreInstaller.readLedger(data).map { $0["version"].string }, ["2.0.0"])
+        let memory = root.appendingPathComponent("home/.codex/AGENTS.md"), before = try String(contentsOf: memory, encoding: .utf8)
+        let failed = try await store(root: root, row: broken.row, archive: broken.archive).install(id: "pub/thing", choice: choice)
+        XCTAssertEqual(failed["ok"].bool, false)
+        XCTAssertEqual(try String(contentsOf: copy, encoding: .utf8), "Be exact.")
+        XCTAssertEqual(try String(contentsOf: memory, encoding: .utf8), before)
+        XCTAssertEqual(BackendOSStoreInstaller.readLedger(data).map { $0["version"].string }, ["2.0.0"])
     }
     func testMcpExactArgumentsAndMissingInputsRefuse() {
         XCTAssertEqual(BackendOSStoreInstaller.mcpAddArguments(agent: "codex", name: "n", argv: ["npx", "p"], extras: ["K=v"]), ["mcp", "add", "n", "--env", "K=v", "--", "npx", "p"])

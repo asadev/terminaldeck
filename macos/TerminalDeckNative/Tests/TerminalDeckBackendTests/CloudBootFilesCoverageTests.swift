@@ -7,6 +7,17 @@ import TerminalDeckNativeCore
 struct CloudBootFilesCoverageTests {
     typealias F = CloudBootFilesFixture
 
+    /// fix11 D19: the rules said "live process state stays on its Mac" and "Runtime state stays with its owner. Instruction
+    /// assets keep their original bytes." on his Cloud page: code words, and a "stays on its Mac" his rule forbids.
+    @Test func theInstructionFilesRulesArePlainAndNeverSayAKindStaysBehind() {
+        for rule in CloudBootFilesRules.exclusions where !rule.contains("\"local\"") {
+            #expect(!rule.contains("stays on") && !rule.contains("stays with"), "\(rule)")
+            #expect(!rule.contains("Runtime") && !rule.contains("process state") && !rule.contains("assets"), "\(rule)")
+            #expect(BackendCloudPageWords.isPlain(rule), "\(rule)")
+        }
+        #expect(CloudBootFilesRules.exclusions.count == 5)
+    }
+
     @Test func aPlaceInStepIsCompleteAndNamesWhatIsLeftOutOnPurpose() async throws {
         let f = try F(); defer { f.close() }
         try f.write("a/p/CLAUDE.md", "rules\n")

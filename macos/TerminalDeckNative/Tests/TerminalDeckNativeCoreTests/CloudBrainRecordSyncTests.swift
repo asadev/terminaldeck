@@ -58,7 +58,7 @@ actor CloudBrainRecordProjectStoreFixture: CloudBrainRecordOwner {
 
 /// Lane A2, lean item 1: the thin end-to-end. One record type (the project record) captured from a store, sent
 /// through the REAL sync engine over the sync lane's fixture transport, applied on a second store, with the sync
-/// lane's trusted-device fixture. Files only under ~/Deck Dev/notes/cloud-test-20261112/a2.
+/// lane's trusted-device fixture. Files only under ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2.
 final class CloudBrainRecordSyncTests: XCTestCase, @unchecked Sendable {
   /// One clock for both Macs, as the service's clock is: every reading is one second later than the last.
   final class Clock: @unchecked Sendable {

@@ -172,6 +172,32 @@ struct HOSTChatSurvivalTests {
         #expect(!ids.contains(removed))
         await f.cleanup()
     }
+    /// The Fork button on a chat this helper keeps: the new chat starts in the helper too, which copies the messages.
+    @Test func forkOfAKeptChatStartsInTheHelperAndGetsItsMessages() async throws {
+        let f = try await fixture(provider: "claude", team: false), app = try await f.app()
+        defer { Task { await f.cleanup() } }
+        func kept(_ tab: String) throws -> BackendSessionMeta {
+            var input = BackendCreateSessionInput(cwd: f.root.path, provider: "claude"); input.chat = true
+            let spawn = BackendSpawnSpec(provider: "claude", command: f.root.appendingPathComponent("claude").path, args: [], path: "/usr/bin:/bin",
+                                         profile: BackendAccountIdentity(id: "scratch-login", name: "Scratch"), tabKey: tab)
+            return try f.client.create(try BackendHOSTProtocol.Launch(id: UUID().uuidString.lowercased(), input: input, spawn: spawn, inheritedEnvironment: [:]))
+        }
+        let source = try kept("fork-source")
+        try await app.adoptHostedSession(source)
+        try f.release()
+        _ = try await app.say(source.id, text: "Keep this message")
+        try await wait { try await app.turn(source.id).state == .done(answer: "Scratch job complete") }
+        let inApp = await BackendChatForkLaunchScope.$sourceID.withValue(source.id) { await app.prefersLocalEngine(tabKey: "fork-child") }
+        #expect(!inApp, "a fork started in the app cannot be given the messages the helper holds")
+        let said = try await app.read(source.id, cursor: 0, limit: 500)["events"].elements ?? []
+        let chosen = try #require(said.first { $0["kind"].string == "user" }?["sequence"].number)
+        let child = try kept("fork-child")
+        try await app.adoptHostedSession(child)
+        try await app.seedFork(child.id, from: source.id, through: Int(chosen))
+        let copied = try await app.read(child.id, cursor: 0, limit: 500)["events"].elements ?? []
+        #expect(copied.contains { $0["kind"].string == "user" && $0["value"]["text"].string == "Keep this message" })
+        await app.endAllForQuit(); await f.cleanup()
+    }
     @Test func helperChatProviderFeaturesUseExistingOwnerAcrossReattach() async throws {
         let f = try await fixture(provider: "codex", team: false), app = try await f.app()
         defer { Task { await f.cleanup() } }

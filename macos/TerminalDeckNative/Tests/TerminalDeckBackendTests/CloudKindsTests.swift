@@ -4,7 +4,7 @@ import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
 
 /// Lane L3 first slice (14 Nov): tasks (I12) and his settings (I21) in the Cloud, on the record rule. Scratch stores
-/// only (under ~/Deck Dev/notes/cloud-test-20261112/a2), fixture clocks only: no test waits on real time.
+/// only (under ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2), fixture clocks only: no test waits on real time.
 @Suite("Cloud kinds — tasks and settings travel; what is about this Mac stays")
 struct CloudKindsTests {
     /// One Mac: its task list, settings file, app state and the two owners, on the lean fixture's bookkeeping.

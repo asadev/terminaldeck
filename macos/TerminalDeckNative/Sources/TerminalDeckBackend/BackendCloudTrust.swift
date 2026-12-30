@@ -243,6 +243,7 @@ public actor BackendCloudTrustStore: CloudDeviceTrustPort {
     /// No default (security review S2): whoever builds a list must say how a press is checked.
     private let pressRefused: @Sendable () -> Bool
     private var cached: BackendCloudTrustedList?
+    private var historical: [String: CloudHistoricalDeviceKey] = [:]
     public init(subject: CloudSubject, slot: BackendCloudTrustSlot,
                 now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
                 pressRefused: @escaping @Sendable () -> Bool) {
@@ -397,23 +398,25 @@ public actor BackendCloudTrustStore: CloudDeviceTrustPort {
         try save(devices, after: old)
         return stopped
     }
-    /// 15 Nov (passwords in the browser): a browser entry (kind "web") that was stopped because the account removed it
-    /// (or he removed it here) is dropped from the list 30 days after it was stopped. A browser never comes back under
-    /// the same id (a new key box is a new device), so nothing can return by itself; it only keeps private windows and
-    /// cleared browsers from filling the list (limit 256). Computers and phones are never dropped. Returns the ids dropped.
-    public static let browserKeptDays: Int64 = 30
+    /// Every sign-in is a new device with an entry of its own, so ended ones would fill the list (limit 256) and then no
+    /// new device could join. A STOPPED entry leaves the list 30 days after it was stopped, and only while the account
+    /// does not list that device as active (`active`): so nothing the person or a rule stopped can be trusted again by
+    /// itself. Taken: every ended browser, and a computer or phone that left the account or was an earlier sign-in.
+    /// Kept: a computer or phone he removed HERE (when he did so still bounds what is taken of its older changes),
+    /// and every trusted entry. Nothing is dropped from an answer that does not list this Mac itself. Returns the ids dropped.
+    public static let stoppedKeptDays: Int64 = 30
     @discardableResult
-    public func pruneRemovedBrowsers() throws -> [String] {
+    public func pruneStopped(active: Set<String>, thisDeviceId: String?) throws -> [String] {
+        guard let thisDeviceId, active.contains(thisDeviceId) else { return [] }
         let old = try list()
-        let cutoff = now() - Self.browserKeptDays * 86_400_000
-        let dropped = old.devices.filter { entry in
-            entry.platform == CloudPlatform.web.rawValue && !entry.trusted && entry.how != "self"
-                && (entry.stopReason == "removed" || entry.stopReason == "removed from account")
-                && (entry.stoppedAt ?? Int64.max) <= cutoff
-        }.map(\.deviceId)
+        let cutoff = now() - Self.stoppedKeptDays * 86_400_000
+        let dropped = Set(old.devices.filter { entry in
+            !entry.trusted && !active.contains(entry.deviceId) && (entry.stoppedAt ?? Int64.max) <= cutoff
+                && (entry.platform == CloudPlatform.web.rawValue || entry.stopReason == "removed from account" || entry.stopReason == Self.staleReason)
+        }.map(\.deviceId))
         guard !dropped.isEmpty else { return [] }
         try save(old.devices.filter { !dropped.contains($0.deviceId) }, after: old)
-        return dropped
+        return dropped.sorted()
     }
     /// MAC-NEXT-11 (an entry settled at 08:17 came back at 18:26 when the newer entry it was matched to left the list):
     /// an entry this rule once stopped STAYS stopped, remembered by its device id (its stop reason). It never comes
@@ -525,6 +528,63 @@ public actor BackendCloudTrustStore: CloudDeviceTrustPort {
         guard let found = entry(deviceId: deviceId), found.trusted else { return nil }
         return found.signKey
     }
+    /// Only account mode calls this, using the account's authenticated retired-device response. No active key is
+    /// added or replaced. A conflicting saved key, duplicate registration/key, or missing retirement time fails shut.
+    public func rememberHistoricalDevices(_ rows: [CloudDevice]) throws -> [String] {
+        // History only adds access to held packs; it never changes current device trust.
+        let stored = try list()
+        let byID = Dictionary(grouping: rows, by: \.deviceId)
+        let byKey = Dictionary(grouping: rows, by: { BackendCloudDeviceCode.keyId($0.signPublicJwk) })
+        var found: [String: CloudHistoricalDeviceKey] = [:]
+        for row in rows {
+            guard BackendCloudDeviceCode.isDeviceId(row.deviceId), byID[row.deviceId]?.count == 1,
+                  let keyID = BackendCloudDeviceCode.keyId(row.signPublicJwk), byKey[keyID]?.count == 1 else { continue }
+            if let known = stored.devices.first(where: { $0.deviceId == row.deviceId }), known.keyId != keyID { continue }
+            // A device's key must not have been assigned to another identity on this Mac either.
+            guard !stored.devices.contains(where: { $0.deviceId != row.deviceId && $0.keyId == keyID }) else { continue }
+            guard row.status == .revoked || row.supersededBy != nil || row.removedAt != nil else { continue }
+            var stops: [Int64] = []
+            if let removed = row.removedAt {
+                guard removed > 0 else { continue }
+                stops.append(removed)
+            } else if row.supersededBy == nil {
+                // Removed with no time and not replaced: nothing bounds its history. (A replaced row without a removal
+                // time, the service's shape for a new sign-in on the same machine, is bounded by its replacement.)
+                continue
+            }
+            if let replacement = row.supersededBy {
+                // The service's own time of the replacement; the working registration of a machine can be older than
+                // the one it replaced. An older service sends none: the replacing registration's own time then.
+                guard let newer = byID[replacement], newer.count == 1, let registered = newer.first?.registeredAt, registered > 0 else { continue }
+                let replaced = row.supersededAt ?? registered
+                guard replaced > 0 else { continue }
+                stops.append(replaced)
+            }
+            // An explicit Remove here may predate the service's removal or replacement.
+            if let known = stored.devices.first(where: { $0.deviceId == row.deviceId }), known.stopReason == "removed" {
+                guard let removed = known.stoppedAt, removed > 0 else { continue }
+                stops.append(removed)
+            }
+            guard let stopped = stops.min(), stopped > 0,
+                  row.registeredAt.map({ $0 > 0 && stopped > $0 }) ?? true else { continue }
+            found[row.deviceId] = .init(key: row.signPublicJwk, registeredAt: row.registeredAt, stoppedAt: stopped)
+        }
+        historical = found
+        return found.keys.sorted()
+    }
+    public func clearHistoricalDevices() { historical.removeAll() }
+    public func historicalSigningKey(deviceId: String) async -> CloudHistoricalDeviceKey? {
+        guard let stored = try? list(), let key = historical[deviceId] else { return nil }
+        if let known = stored.devices.first(where: { $0.deviceId == deviceId }) {
+            guard known.signKey == key.key else { return nil }
+            // Remove can also happen after the history read, before a held pack is checked.
+            if known.stopReason == "removed" {
+                guard let removed = known.stoppedAt, removed > 0 else { return nil }
+                return .init(key: key.key, registeredAt: key.registeredAt, stoppedAt: min(key.stoppedAt, removed))
+            }
+        }
+        return key
+    }
     /// Has the person confirmed, by a press in THIS Mac's own window, at least one device other than this Mac that
     /// this Mac takes changes from? True only when the stored list holds a trusted entry made by the trust sheet
     /// ("click") or the new-Mac sheet ("restore"); this Mac's own identities ("self") never count. Answered from
@@ -556,7 +616,9 @@ public enum BackendCloudTrustRows {
     /// answer uses this form and never the raw text.
     public static func plainName(_ raw: String) -> String {
         var cleaned = ""
-        for scalar in raw.unicodeScalars.prefix(400) {
+        for typed in raw.unicodeScalars.prefix(400) {
+            // macOS names a Mac "Asad’s MacBook Pro" with a curly apostrophe: it is an apostrophe, not a space.
+            let scalar: Unicode.Scalar = typed == "\u{2019}" || typed == "\u{2018}" ? "'" : typed
             let plain = scalar.properties.isAlphabetic || scalar.properties.numericType != nil || "-_.,'()&+".unicodeScalars.contains(scalar)
             cleaned.unicodeScalars.append(plain && !scalar.properties.isDefaultIgnorableCodePoint ? scalar : " ")
         }
@@ -610,6 +672,8 @@ public enum BackendCloudTrustRows {
     /// least 2 hours after it and it has been quiet for 2 hours (the service's own quiet window): its newer partner may
     /// have left the list since (the service retires replaced rows), which must not bring the earlier entry back.
     /// The quiet window applies to full devices only, never to viewers (phones, browsers).
+    /// Two real Macs can have one name (a new Mac set up from the old one's backup): where the service says which
+    /// machine a row is (`machineGroup`), only a row of the SAME machine can make it an earlier sign-in.
     public static let quietMilliseconds: Int64 = 2 * 3_600_000
     public static func stale(devices: [CloudDevice], thisDeviceId: String?, now: Int64? = nil) -> Set<String> {
         var found: Set<String> = []
@@ -619,6 +683,7 @@ public enum BackendCloudTrustRows {
             let replaced = devices.contains { newer in
                 newer.deviceId != old.deviceId && newer.status == .active && newer.platform == old.platform && plainName(newer.label) == name
                     && BackendCloudDeviceCode.keyId(newer.signPublicJwk) != key && newer.supersededBy == nil
+                    && (old.machineGroup == nil || old.machineGroup == newer.machineGroup)
                     && ((newer.registeredAt ?? Int64.min) > old.lastSeenAt
                         // The quiet window is for full devices only (Macs, PCs: they hold a copy). Viewers (phones,
                         // browsers) are often quiet for hours, and two phones both called "iPhone" are two real phones.

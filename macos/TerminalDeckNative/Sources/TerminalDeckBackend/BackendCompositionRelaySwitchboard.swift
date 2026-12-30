@@ -9,7 +9,12 @@ public actor BackendCompositionRelaySwitchboard: BackendDeckCoreRelayInstallatio
     private var link: (@Sendable () async -> BackendRemoteRelayState?)?
     private var watching: (keys: BackendDeckCoreSecurityAccessKeys, id: UUID)?
     private let serving: BackendRelayMCPServing
-    public init(serving: BackendRelayMCPServing = .shared) { self.serving = serving }
+    /// 27 Dec: while the app's tools are still being registered the relay hears "back in a moment" and holds the callers.
+    private let toolSet: BackendDeckCoreToolSetGate?
+    public init(serving: BackendRelayMCPServing = .shared, toolSet: BackendDeckCoreToolSetGate? = nil) {
+        self.serving = serving; self.toolSet = toolSet
+        toolSet?.onOpen { Task { await serving.changed() } }
+    }
     /// 15 Nov: installing the core's server also tells the relay clients whether to serve, now and on every switch change.
     public func install(_ server: BackendDeckCoreSecurityServer?) async throws {
         if let old = watching { await old.keys.removeObserver(old.id); watching = nil }
@@ -22,7 +27,14 @@ public actor BackendCompositionRelaySwitchboard: BackendDeckCoreRelayInstallatio
     }
     /// "Let AI apps use this Mac" is on and the key door is open: the relay may forward to this Mac.
     public func isServing() async -> Bool {
-        guard let door = server?.keys else { return false }
+        guard toolSet?.isOpen != false, let door = server?.keys else { return false }
+        return await door.serving()
+    }
+    /// 26 Dec: no core is installed, so the app is starting or quitting: "back in a moment", not "switched off".
+    /// 27 Dec: the same while its tools are not all registered yet, when the switch is on.
+    public func isPausing() async -> Bool {
+        guard let server else { return true }
+        guard let toolSet, !toolSet.isOpen, let door = server.keys else { return false }
         return await door.serving()
     }
     /// TS useLink: the host service's relay state, read per call.
@@ -37,7 +49,7 @@ public actor BackendCompositionRelaySwitchboard: BackendDeckCoreRelayInstallatio
             return .init(status: 404, contentType: "application/json", body: Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"Nothing answered at this address. The computer may be off or not connected, or this link may have been turned off.\"}}".utf8))
         }
         let answer = await server.answerRelayMarked(authorization: head.authorization, pathKey: head.pathKey,
-            userAgent: head.userAgent, protocolVersion: head.protocolVersion, body: body, cancellation: BackendMCPCancellation())
+            userAgent: head.userAgent, protocolVersion: head.protocolVersion, body: body, heldMilliseconds: head.heldMilliseconds, cancellation: BackendMCPCancellation())
         return .init(status: answer.response.status, contentType: answer.response.headers["content-type"], body: answer.response.body, refused: answer.refused)
     }
 }

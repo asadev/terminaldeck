@@ -88,7 +88,7 @@ extension BackendTaskMCPRequest {
             if existing != nil, try await authority.widensAgents?(caller) ?? false {
                 saved = try await view.config.saveAgentsAsCaller(request: .object([.init("do", .string("save")), .init("agent", input)]), inheritedPermissionMode: await authority.inheritedPermissionMode?() ?? "default", ownerMode: true).first ?? .null
             } else {
-                saved = try await view.config.saveAgentNarrowed(input, inheritedPermissionMode: await authority.inheritedPermissionMode?() ?? "default", callerKeyID: try await authority.callerKeyID?(caller))
+                saved = try await view.config.saveAgentNarrowed(input, inheritedPermissionMode: await authority.inheritedPermissionMode?() ?? "default", callerKeyID: profileKey)
             }
             await hired([saved])
             value = BackendTaskMCP.value([("saved", saved)])
@@ -106,15 +106,17 @@ extension BackendTaskMCPRequest {
 
     func agentsImport() async throws -> NativeRPCValue {
         let value: NativeRPCValue
+        // Hoot, and a key that stands in for Hoot, imports as Hoot; an ordinary key signs what it brings in.
+        let importKey = try await authority.widensAgents?(caller) ?? false ? nil : try await authority.callerKeyID?(caller)
         if args.has("batches") {
             value = try await BackendPROJAgentBatches.importBatches(configuration: view.config, request: args, projects: PROJProjects.defaults,
                 narrowOnly: true, inheritedPermissionMode: await authority.inheritedPermissionMode?() ?? "default",
-                callerKeyID: try await authority.callerKeyID?(caller), authorizeProject: { try await authority.project(caller, $0) })
+                callerKeyID: importKey, authorizeProject: { try await authority.project(caller, $0) })
         } else {
             let folder = try args["folder"].requireString("folder", nonempty: true)
             try await authority.project(caller, folder)
             try await authority.project(caller, BackendTAGAgentImport.directory(folder).path)
-            value = try await view.config.importAgents(folder: folder, narrowOnly: true, inheritedPermissionMode: await authority.inheritedPermissionMode?() ?? "default", callerKeyID: try await authority.callerKeyID?(caller), options: args["options"], authorizeProject: { try await authority.project(caller, $0) })
+            value = try await view.config.importAgents(folder: folder, narrowOnly: true, inheritedPermissionMode: await authority.inheritedPermissionMode?() ?? "default", callerKeyID: importKey, options: args["options"], authorizeProject: { try await authority.project(caller, $0) })
         }
         return value
     }

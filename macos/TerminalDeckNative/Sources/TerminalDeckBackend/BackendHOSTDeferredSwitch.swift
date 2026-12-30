@@ -51,6 +51,8 @@ public actor BackendHOSTDeferredSwitch {
     private var pending: [String: Pending] = [:]
     private var work: [String: Task<Row?, Never>] = [:]
     private var entrants: Set<String> = []
+    /// Sessions whose AI went idle while a request for them was still being checked; told again when that request ends.
+    private var idleMeanwhile: [String: BackendSessionStatus] = [:]
     private var lookupObserver: UUID?
     private var processObserver: NativeRPCSubscription?
     private var observing = false
@@ -77,7 +79,12 @@ public actor BackendHOSTDeferredSwitch {
         guard !stopped, work[sessionID] == nil, entrants.insert(sessionID).inserted else {
             throw BackendSessionFailure.unsupported("This session is already changing account, or the app is closing. Try again in a moment.")
         }
-        defer { _ = entrants.remove(sessionID) }
+        defer {
+            entrants.remove(sessionID)
+            if let status = idleMeanwhile.removeValue(forKey: sessionID), pending[sessionID]?.row.phase == .queued {
+                Task { await self.noteStatus(sessionID: sessionID, status: status) }
+            }
+        }
         guard pending[sessionID] == nil || pending[sessionID]?.row.phase == .queued || pending[sessionID]?.row.phase == .awaitingReread else {
             throw BackendSessionFailure.unsupported("This session is applying an account change. Try again in a moment.")
         }
@@ -124,6 +131,12 @@ public actor BackendHOSTDeferredSwitch {
         return row
     }
     public func noteStatus(sessionID: String, status: BackendSessionStatus) async {
+        // A newer pick is being checked: starting the waiting one now would leave the session "applying" for good, with
+        // the newer pick written over work that is already under way. The idle moment is kept for whatever still waits.
+        if entrants.contains(sessionID) {
+            idleMeanwhile[sessionID] = [.idle, .waiting, .completed].contains(status) ? status : nil
+            return
+        }
         guard !stopped, pending[sessionID]?.row.phase == .queued,
               [.idle, .waiting, .completed].contains(status) else { return }
         _ = await launchWork(sessionID)
@@ -168,12 +181,18 @@ public actor BackendHOSTDeferredSwitch {
     public func stop() async throws {
         stopped = true
         var first: Error?
-        for id in Array(pending.keys) {
-            do { try await cancel(sessionID: id) } catch { if first == nil { first = error } }
-        }
+        do { try await cancelAll() } catch { first = error }
         refusals.removeAll()
         if let lookupObserver { await operations.removeLookup(lookupObserver) }; lookupObserver = nil
         if let processObserver { await processObserver.cancelAndWait() }; processObserver = nil
+        if let first { throw first }
+    }
+    /// Every pending switch is cancelled; the register keeps taking new ones (a stop that is not confirmed yet).
+    public func cancelAll() async throws {
+        var first: Error?
+        for id in Array(pending.keys) {
+            do { try await cancel(sessionID: id) } catch { if first == nil { first = error } }
+        }
         if let first { throw first }
     }
     private func launchWork(_ id: String) async -> Row? {

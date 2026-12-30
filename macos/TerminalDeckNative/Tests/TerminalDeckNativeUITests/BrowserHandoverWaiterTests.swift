@@ -8,8 +8,9 @@ import TerminalDeckNativeCore
 /// then the person presses Carry on. An isolated, never-loaded tab; no engine, no saved pages.
 @MainActor
 final class BrowserHandoverWaiterTests: XCTestCase {
+    private lazy var scratchTabs = NativeBrowserTabs(persist: false)
     func testSecondCallKeepsItsWaiterAndCarryOnResumes() async throws {
-        let tabs = NativeBrowserTabs.shared, map = BackendBrowserBindings()
+        let tabs = scratchTabs, map = BackendBrowserBindings()
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("td-handover-\(UUID().uuidString)")
         let runtime = NativeSafariRuntime(tabs: tabs, bindings: map, dataRoot: scratch, screenshotDirectory: scratch,
                                           browserData: { _, _ in NSNull() }, authorizePopup: { _, _, _ in }, publish: { _, _ in })

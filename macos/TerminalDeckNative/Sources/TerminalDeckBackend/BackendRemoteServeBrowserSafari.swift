@@ -158,6 +158,12 @@ public final class BackendRemoteServeBrowserSafari: BackendRemoteServeBrowserOpe
     /// The live frame the phone's watch already reads (no file on this Mac), shrunk to a card picture that fits one
     /// frame of the link: the largest of a few sizes under the budget.
     public func thumbnail(id: String, context: NativeRPCContext) async throws -> Data {
+        try await fitting([520, 400, 300, 220], id: id, context: context)
+    }
+    public func picture(id: String, context: NativeRPCContext) async throws -> Data {
+        try await fitting([1_200, 1_000, 800, 650, 520, 400, 300, 220], id: id, context: context)
+    }
+    private func fitting(_ sizes: [Int], id: String, context: NativeRPCContext) async throws -> Data {
         _ = try await principal(context)
         let frame = try await service.nativePage(context, id: id, operation: "frame", arguments: .object([]))
         _ = try await principal(context)
@@ -165,7 +171,7 @@ public final class BackendRemoteServeBrowserSafari: BackendRemoteServeBrowserOpe
         guard encoded.hasPrefix(prefix), let png = Data(base64Encoded: String(encoded.dropFirst(prefix.count))) else {
             throw NativeRPCError(code: "unavailable", message: "The browser returned no picture of that page.")
         }
-        for size in [520, 400, 300, 220] {
+        for size in sizes {
             if let small = BackendServersThumbnails.make(from: png, maxPixels: size), small.count <= BackendRemoteServeBrowserLimits.shotBytes { return small }
         }
         throw NativeRPCError(code: "unavailable", message: "That page's picture is too large for this link.")

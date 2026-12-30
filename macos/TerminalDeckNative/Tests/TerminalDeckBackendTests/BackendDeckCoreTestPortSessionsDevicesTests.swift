@@ -16,10 +16,10 @@ final class BackendDeckCoreTestPortSessionsDevicesTests: XCTestCase {
         else if let array = expected.elements { XCTAssertEqual(actual.elements?.count, array.count, file: file, line: line); for (index, entry) in array.enumerated() { if let actual = actual.elements, index < actual.count { assertSubset(entry, actual[index], file: file, line: line) } } }
         else { XCTAssertEqual(expected, actual, file: file, line: line) }
     }
-    func testExactElevenToolsTiersWiresIndexesDescriptionsAndNoBuiltinCollision() throws {
+    func testExactFourteenToolsTiersWiresIndexesDescriptionsAndNoBuiltinCollision() throws {
         let rows = try BackendDeckToolsMachinesCatalogue.rows().filter { ($0["id"].string ?? "").hasPrefix("devices.") }
         let tiers = Dictionary(uniqueKeysWithValues: rows.map { ($0["id"].string!, $0["tier"].string!) })
-        XCTAssertEqual(tiers, ["devices.list":"read", "devices.open":"act", "devices.shutdown":"act", "devices.screenshot":"read", "devices.tap":"act", "devices.swipe":"act", "devices.type":"act", "devices.button":"act", "devices.tree":"read", "devices.find":"read", "devices.annotations":"read"])
+        XCTAssertEqual(tiers, ["devices.list":"read", "devices.open":"act", "devices.shutdown":"act", "devices.screenshot":"read", "devices.tap":"act", "devices.swipe":"act", "devices.type":"act", "devices.button":"act", "devices.tree":"read", "devices.find":"read", "devices.annotations":"read", "devices.steps":"act", "devices.log":"read", "devices.set":"act"])
         let builtins = Set(try BackendDeckCoreCatalogueLiterals.builtins().map { $0.tool.id })
         for row in rows {
             let id = row["id"].string!, wire = row["wire"].string!, index = row["index"].string ?? ""
@@ -33,7 +33,7 @@ final class BackendDeckCoreTestPortSessionsDevicesTests: XCTestCase {
         XCTAssertNoThrow(try BackendDeckCoreSecurityControl(log: .init(directory: FileManager.default.temporaryDirectory.appendingPathComponent("BackendDeckCoreTestPortSessions-definition-only")),
             consent: .init(ask: { _ in false }), policies: policies))
     }
-    func testInputBudgetIsOnlyForFourFingerTools() async throws {
+    func testInputBudgetIsOnlyForFingerToolsStepsAndSettings() async throws {
         let f = F(), devices = BackendDeckToolsMachinesDevices(service: f)
         for id in BackendDeckToolsMachinesDevices.ids {
             let sample: V
@@ -43,10 +43,12 @@ final class BackendDeckCoreTestPortSessionsDevicesTests: XCTestCase {
             case "devices.type": sample = args([("text", .string("hi"))])
             case "devices.button": sample = args([("button", .string("home"))])
             case "devices.find": sample = args([("name", .string("Pay"))])
+            case "devices.steps": sample = args([("steps", .array([S.o([("do", .string("tap")), ("name", .string("Pay"))])]))])
+            case "devices.set": sample = args([("appearance", .string("dark"))])
             default: sample = args()
             }
             let policy = try await devices.policy(S.spec(id), sample, S.context())
-            XCTAssertEqual(policy.spends, ["devices.tap", "devices.swipe", "devices.type", "devices.button"].contains(id) ? "device-input" : "changes", id)
+            XCTAssertEqual(policy.spends, ["devices.tap", "devices.swipe", "devices.type", "devices.button", "devices.steps", "devices.set"].contains(id) ? "device-input" : "changes", id)
         }
     }
     private var engineTools: [(String, V)] { [

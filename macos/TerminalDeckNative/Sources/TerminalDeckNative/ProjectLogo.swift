@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 import TerminalDeckBackend
@@ -14,12 +15,15 @@ enum ProjectLogos {
         AppModel.shared.engine.configuration.dataRoot.appendingPathComponent(BackendPROJLogos.folderName, isDirectory: true)
     }
     private static let cache = NSCache<NSString, NSImage>()
+    static func picturesArrived() { cache.removeAllObjects() }
 
-    static func image(_ project: PROJProject?) -> NSImage? {
+    static func image(_ project: PROJProject?) -> NSImage? { image(project, directory: nil) }
+    static func image(_ project: PROJProject?, directory root: URL?) -> NSImage? {
         guard let name = project?.logo, isSafe(name) else { return nil }
-        if let hit = cache.object(forKey: name as NSString) { return hit }
-        guard let image = NSImage(contentsOf: directory.appendingPathComponent(name)), image.isValid else { return nil }
-        cache.setObject(image, forKey: name as NSString)
+        let key = root.map { $0.path + "/" + name } ?? name
+        if let hit = cache.object(forKey: key as NSString) { return hit }
+        guard let image = NSImage(contentsOf: (root ?? directory).appendingPathComponent(name)), image.isValid else { return nil }
+        cache.setObject(image, forKey: key as NSString)
         return image
     }
 
@@ -104,12 +108,20 @@ enum ProjectLogos {
 
 /// The project's logo at a small size with rounded corners, or a neutral tile with its first letter.
 struct ProjectLogoView: View {
+    @ObservedObject private var pictureChanges = ProjectLogoChanges.shared
     let project: PROJProject?
     /// Used for the letter when there is no registry project.
     var name: String? = nil
     var size: CGFloat = 16
     /// On a blue selected row: a lighter tile and white letter.
     var onAccent = false
+    /// A scratch preview can use its own picture owner without opening the real app graph.
+    var pictureDirectory: URL? = nil
+    init(project: PROJProject?, name: String? = nil, size: CGFloat = 16, onAccent: Bool = false,
+         pictureDirectory: URL? = nil) {
+        self.project = project; self.name = name; self.size = size; self.onAccent = onAccent
+        self.pictureDirectory = pictureDirectory
+    }
 
     static func letter(_ name: String) -> String {
         String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
@@ -118,7 +130,7 @@ struct ProjectLogoView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: max(3, size * 0.25), style: .continuous)
         Group {
-            if let image = ProjectLogos.image(project) {
+            if let image = ProjectLogos.image(project, directory: pictureDirectory) {
                 Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
                     .frame(width: size, height: size)
                     .clipShape(shape)
@@ -133,5 +145,53 @@ struct ProjectLogoView: View {
             }
         }
         .accessibilityHidden(true)
+        .onAppear {
+            if let pictureDirectory { pictureChanges.start(directory: pictureDirectory) }
+            else { pictureChanges.start() }
+        }
+    }
+}
+
+
+/// A logo can arrive after its registry row. Observe the two owner directories so
+/// existing tiles redraw as soon as the picture file is placed, without a timer.
+@MainActor
+final class ProjectLogoChanges: ObservableObject {
+    static let shared = ProjectLogoChanges()
+    @Published private(set) var revision: UInt64 = 0
+    private var parentWatch: DispatchSourceFileSystemObject?
+    private var pictureWatch: DispatchSourceFileSystemObject?
+    private var directory: URL?
+    func start() { start(directory: ProjectLogos.directory) }
+    func start(directory next: URL) {
+        guard directory != next else { return }
+        stop()
+        directory = next
+        parentWatch = watch(next.deletingLastPathComponent()) { [weak self] in
+            self?.attachPictures(); self?.changed()
+        }
+        attachPictures()
+    }
+    func stop() {
+        parentWatch?.cancel(); pictureWatch?.cancel()
+        parentWatch = nil; pictureWatch = nil; directory = nil
+    }
+    private func attachPictures() {
+        guard pictureWatch == nil, let directory else { return }
+        pictureWatch = watch(directory) { [weak self] in self?.changed() }
+    }
+    private func changed() {
+        ProjectLogos.picturesArrived()
+        revision &+= 1
+    }
+    private func watch(_ folder: URL, changed: @escaping @MainActor @Sendable () -> Void) -> DispatchSourceFileSystemObject? {
+        let handle = open(folder.path, O_EVTONLY)
+        guard handle >= 0 else { return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: handle,
+            eventMask: [.write, .rename, .delete], queue: .main)
+        source.setEventHandler { Task { @MainActor in changed() } }
+        source.setCancelHandler { close(handle) }
+        source.resume()
+        return source
     }
 }

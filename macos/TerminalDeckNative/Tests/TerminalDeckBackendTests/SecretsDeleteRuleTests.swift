@@ -123,6 +123,29 @@ private struct SecretsDeleteAIWitness: CloudDeleteWitness {
         #expect(marks.count == 5 && marks.allSatisfy { $0.mark == .notOnThisMac })
         #expect(await owner.keeperSavesForTests() - before == ordinary + 1, "one save for the five")
     }
+    /// 22 Dec (0.23.7.8 write storm, Mac mini 1.5 TB): a capture of many records re-sealed the whole holding once per
+    /// record. Now one pass = ONE sealed save, written before the rows go back; a pass with nothing new writes nothing.
+    @Test func captureOfManyRecordsSavesTheHoldingOnce() async throws {
+        let f = try SecretsDeleteFixture(); defer { f.close() }
+        let values = SecretsDeleteValues()
+        for n in 0..<300 { try await values.set("value \(n)", id: "id\(n)") }
+        let owner = await f.saved("A", values: values)
+        var before = await owner.keeperSavesForTests()
+        let rows = try await owner.capture()
+        #expect(rows.count == 300)
+        #expect(await owner.keeperSavesForTests() - before == 1, "one save for 300 records (was 300)")
+        // What was remembered is on disk: a fresh owner on the same holding knows every record.
+        let reopened = await f.saved("A", values: values)
+        #expect(await reopened.lastExchanged("id299") != nil)
+        #expect(await reopened.lastExchanged("id0") != nil)
+        before = await owner.keeperSavesForTests()
+        _ = try await owner.capture()
+        #expect(await owner.keeperSavesForTests() == before, "nothing changed: nothing written")
+        try await values.set("changed", id: "id7")
+        before = await owner.keeperSavesForTests()
+        _ = try await owner.capture()
+        #expect(await owner.keeperSavesForTests() - before == 1)
+    }
     @Test func projectEverywhereKeepsBytesBeforeUnlinkAndPutBackIs0600() async throws {
         let f = try SecretsDeleteFixture(); defer { f.close() }
         let a = try await f.project("A")
@@ -388,6 +411,8 @@ private struct SecretsDeleteAIWitness: CloudDeleteWitness {
             #expect(rules.contains(name))
         }
         #expect(rules.components(separatedBy: "(deny file-read* file-write*").count - 1 == 5)
+        // Also the folder that holds `safety` and `sealed-bin`, whatever its name, cannot be moved out from under them.
+        #expect(rules.contains("(/[^/]+(/[^/]+)?)?$"))
         #expect(BackendMacConfinement.recordsFenceProfile(f.root).hasSuffix(rules))
         #expect(!rules.contains("ask") && !rules.contains("prompt"))
     }

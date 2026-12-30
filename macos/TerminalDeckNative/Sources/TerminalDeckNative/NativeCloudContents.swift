@@ -4,6 +4,19 @@ import SwiftUI
 import TerminalDeckBackend
 import TerminalDeckNativeCore
 
+/// Where the Cloud page's last known state is kept (`BackendCloudLastPage`). A test hands in its own.
+struct NativeCloudLastPageStore: Sendable {
+    let load: @Sendable () -> BackendCloudLastPage?
+    let save: @Sendable (BackendCloudLastPage) -> Void
+    static func at(_ file: URL) -> NativeCloudLastPageStore {
+        .init(load: { BackendCloudLastPage.load(file) }, save: { page in
+            do { try page.save(file) } catch {
+                CloudSyncDiagnostics.shared.info("Your Cloud: the page's last state could not be kept (\((error as NSError).domain) \((error as NSError).code))")
+            }
+        })
+    }
+}
+
 /// "See what is in your Cloud" (owner, 13 Nov): a window of its own, opened from Settings → Cloud, in three parts:
 /// Devices at the top, the browser of everything in your Cloud in the middle, Activity at the bottom.
 /// It reads only this Mac's local state (the sync store's `contents` read and the account snapshot the Cloud page
@@ -25,6 +38,18 @@ final class NativeCloudContentsModel {
     @ObservationIgnored private(set) var reads = 0
     /// Each refresh's turn: only the newest one shows what it built.
     @ObservationIgnored private var builds = 0
+    /// 24 Dec: the page as it was last shown on this Mac, kept beside this identity's sync store. Only the page's own
+    /// model has one (`attachLastPage`); the probes of the tools and the phones' copy never read or write it.
+    @ObservationIgnored private var lastPage: NativeCloudLastPageStore?
+    /// The list on screen is the last known one; the real read is still running behind it.
+    private(set) var showingLast = false
+    /// Moves when the identity goes: whatever was still being read for the old one is never shown.
+    @ObservationIgnored private var identityTurn = 0
+    @ObservationIgnored private var lastPageStale = false
+    @ObservationIgnored private var lastPageSavedAt: Date?
+    @ObservationIgnored private(set) var lastPageSaving: Task<Void, Never>?
+    /// While the page stays open its last state is written at most this often, and once more on leaving.
+    static let lastPageSeconds: TimeInterval = 600
 
     /// Status-line lane: space used per kind, from the one source (`NativeCloudPageCounts`).
     var space: BackendCloudSpace?
@@ -45,15 +70,20 @@ final class NativeCloudContentsModel {
     /// Lane L4: an instruction file's versions, read from its keeper when it is opened (by item id).
     var fileVersions: [String: [BackendCloudContents.Version]] = [:]
     @ObservationIgnored var keptHashes: [String: String] = [:]
-    /// Lane L4: changes waiting out their 5 seconds ("Removing… Undo"), each with its own Undo line. Leaving the page
-    /// cancels them all.
+    /// Lane L4: changes waiting out their 10 seconds ("Removing… Undo"), each with its own Undo line. Only Undo cancels
+    /// one; leaving the page makes them at once (fix11 C10, `finishWaiting`).
     var pending: [NativeCloudUndo.What: NativeCloudUndo] = [:]
     @ObservationIgnored var pendingTasks: [NativeCloudUndo.What: Task<Void, Never>] = [:]
+    /// fix11 C10: each waiting change's own work, so leaving the page can make it at once.
+    @ObservationIgnored var pendingActs: [NativeCloudUndo.What: @MainActor (NativeCloudContentsModel) async -> Void] = [:]
     /// Delete rule: memory changes are always offered (the old switch is gone); the "Cloud" button follows the gate.
     @ObservationIgnored var memoryChanges = true
     var deleteGateOpen = false
     /// Owner routes that cannot delete right now (secret kinds: locked, no sealed Bin, an older Mac): no buttons.
     var deleteRefusedRoutes: Set<String> = []
+    /// fix11 C08: the routes that have an owner on this Mac (nil = not read yet): a row of any other route gets no bin
+    /// buttons, so no press is offered that cannot act.
+    var deleteOwnerRoutes: Set<String>?
     @ObservationIgnored private var saidNotices: Set<String> = []
     var selection: Set<String> = []
     var binGroups: [CloudBinGroup] = []
@@ -138,14 +168,47 @@ final class NativeCloudContentsModel {
         }
         return moved
     }
+    /// The identity's own copy, or nil when the identity goes (then nothing of it stays on the page).
+    func attachLastPage(_ store: NativeCloudLastPageStore?) {
+        identityTurn += 1
+        lastPage = store
+        lastPageStale = false
+        lastPageSavedAt = nil
+        showingLast = false
+        lastLook = nil
+        model = nil; handles = [:]; binGroups = []; deleteGateOpen = false
+        // The page is already open and waiting: show what is known now, not at its next look.
+        if store != nil, loop != nil { Task { await showLast() } }
+    }
+    /// With nothing to show yet, the last known page at once; the refresh behind it replaces it.
+    func showLast() async {
+        guard let store = lastPage, model == nil, signedIn else { return }
+        let turn = identityTurn
+        let kept = await Task.detached(priority: .userInitiated) { store.load()?.page() }.value
+        guard let kept, turn == identityTurn, model == nil, signedIn else { return }
+        showingLast = true
+        show(kept.contents, handles: kept.handles)
+        lastPageStale = false
+    }
+    private func keepLast(leaving: Bool = false) {
+        guard let store = lastPage, lastPageStale, !showingLast, let model else { return }
+        if !leaving, let at = lastPageSavedAt, Date().timeIntervalSince(at) < Self.lastPageSeconds { return }
+        lastPageStale = false
+        lastPageSavedAt = Date()
+        let handles = self.handles, before = lastPageSaving
+        lastPageSaving = Task.detached(priority: .utility) {
+            await before?.value
+            store.save(BackendCloudLastPage(model, handles: handles))
+        }
+    }
     func refresh(includeBin: Bool = true) async {
         // Taken before anything is read, so a change that lands during this refresh still moves the next look.
         lastLook = (signal: lookSignal, at: Date())
         arrivalAllowsBinRead = includeBin
-        guard signedIn else { model = nil; handles = [:]; binGroups = []; deleteGateOpen = false; return }
+        guard signedIn else { model = nil; handles = [:]; binGroups = []; deleteGateOpen = false; showingLast = false; return }
         reads += 1
         builds += 1
-        let mine = builds
+        let mine = builds, turn = identityTurn
         // Proof 2 (13 Nov): "On 1 of 2 devices" stayed stale because the device list (who has read how far) was read
         // only by the Cloud page. While this window refreshes its lists it asks for the device list too, at most every
         // 30 seconds; the counts follow on the next refresh.
@@ -156,6 +219,9 @@ final class NativeCloudContentsModel {
         let contents = await read() ?? .empty
         // A failed read shows an empty page here; the phones' copy must never be made from it (`NativeCloudShelf.round`).
         contentsRead = contents.wasRead
+        // Nothing could be read yet (no sync core, or a failed read): the last known page stays, and the next look tries
+        // again. Empty lists never take its place.
+        if !contentsRead, showingLast { lastLook = nil; return }
         // Page-names lane: every number from the one source Settings → Cloud reads too; notes by their titles.
         let counts = NativeCloudPageCounts.shared
         await counts.refresh(snapshot: account.snapshot, includeBin: includeBin)
@@ -194,9 +260,9 @@ final class NativeCloudContentsModel {
                                               memoryChanges: changes)
         }.value
         // A newer refresh began meanwhile: it shows its own, never this older one over it.
-        guard mine == builds else { return }
+        guard mine == builds, turn == identityTurn else { return }
         guard signedIn, var built = made else {
-            model = nil; handles = [:]; return
+            model = nil; handles = [:]; showingLast = false; return
         }
         // Sessions in the Cloud: "Sessions and chats", every session's and earlier chat's copy, with the bin buttons.
         let chats = NativeCloudChats.shared.all
@@ -204,23 +270,40 @@ final class NativeCloudContentsModel {
         do {
             built = try await NativeArrivalWavePresentation.shared.contents(built.model, built.handles, includeBin)
             let state = try await deletions.read(includeBin)
-            guard signedIn else { return }
+            guard signedIn, turn == identityTurn else { return }
             deleteGateOpen = state.gateOpen
             deleteRefusedRoutes = state.refusedRoutes
+            if let routes = state.ownerRoutes { deleteOwnerRoutes = routes }
             for line in state.notices where saidNotices.insert(line).inserted { account.say(line) }
             if includeBin { binGroups = state.groups }
-            deleteReadProblem = nil
-            show(BackendCloudDeletePage.applying(state.marks, groups: state.groups, to: built.model, rowErrors: state.rowErrors), handles: built.handles)
+            // fix11 D02: the kinds that answered are shown as read; only the ones that did not are named on one line,
+            // and the log says which and why once each time that changes.
+            let problem = Self.uncheckedLine(state.unchecked)
+            if problem != deleteReadProblem, !state.unchecked.isEmpty {
+                CloudSyncDiagnostics.shared.info("Your Cloud: could not read the marks or Bin of "
+                    + state.unchecked.sorted().map { $0 + " (" + (state.causes[$0] ?? "unknown") + ")" }.joined(separator: ", "))
+            }
+            deleteReadProblem = problem
+            showReal(BackendCloudDeletePage.applying(state.marks, groups: state.groups, to: built.model, rowErrors: state.rowErrors), handles: built.handles)
+            if contentsRead { keepLast() }
         } catch {
+            guard turn == identityTurn else { return }
             deleteGateOpen = false
-            deleteReadProblem = "Some Cloud items could not be checked. Try again."
+            deleteReadProblem = Self.someUnchecked
             // A failed read must not make a marked item look present or empty a known Bin.
-            if model == nil { show(built.model, handles: built.handles) }
+            if model == nil || showingLast { showReal(built.model, handles: built.handles) }
         }
+    }
+    /// What was really read takes the place of the last known page; an item opened meanwhile is read again.
+    private func showReal(_ real: BackendCloudContents, handles: [String: BackendCloudContentsHandle]) {
+        let reopen = showingLast && selected != nil
+        showingLast = false
+        show(real, handles: handles)
+        if reopen, selected != nil { Task { await open() } }
     }
     func show(_ model: BackendCloudContents, handles: [String: BackendCloudContentsHandle] = [:]) {
         self.handles = handles
-        if self.model != model { self.model = model }
+        if self.model != model { self.model = model; lastPageStale = true }
         selection.formIntersection(model.items.map(\.id))
         // Cloud file manager: a folder emptied by a removal or a change on another device closes to its nearest parent.
         if !showingBin, !showingCode {
@@ -254,12 +337,15 @@ final class NativeCloudContentsModel {
         lastLook = nil   // opening the page always builds once
         loop = Task { [weak self] in
             while !Task.isCancelled {
+                await self?.showLast()
                 if let self, self.refreshDue() { await self.refresh() }
                 try? await Task.sleep(for: .seconds(3))
             }
         }
     }
-    func stop() { loop?.cancel(); loop = nil; undoAll() }
+    /// Leaving the page or closing the window: the reading loop stops; presses still in their Undo time are made now
+    /// (fix11 C10: only Undo cancels a press).
+    func stop() { loop?.cancel(); loop = nil; keepLast(leaving: true); finishWaiting() }
     func pendingWhat(for item: BackendCloudContents.Item) -> NativeCloudUndo.What? { pendingRows.first { $0.value.contains(item.id) }?.key }
 
     /// `cloud.contents`: one fresh read, never the window's own state.

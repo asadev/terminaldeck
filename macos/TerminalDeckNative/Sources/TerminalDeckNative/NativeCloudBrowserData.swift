@@ -9,6 +9,8 @@ import TerminalDeckNativeCore
 @MainActor
 final class NativeCloudBrowserData {
   typealias DataStore = BackendCloudBrowserData
+  static let cookieProblem = "Some browser cookies could not be saved from this Mac. Other browser data still travels."
+  static let tabProblem = "Some browser tabs could not be saved from this Mac. Other browser data still travels."
   struct Access {
     let profiles: BackendBrowserProfiles
     let bookmarks: NativeBrowserBookmarksStore
@@ -20,6 +22,7 @@ final class NativeCloudBrowserData {
     let refresh: @MainActor () async throws -> Void
     /// The profile, whether only cookies are written (review P2-S4: a registered service worker does not hold those), the work.
     let reserve: @MainActor (String, Bool, @escaping @MainActor @Sendable () async throws -> CloudApplyStatus) async throws -> CloudApplyStatus
+    var tabs: NativeBrowserTabs? = nil
   }
   private let access: @MainActor @Sendable () throws -> Access
   private var cookies: NativeCloudBrowserCookies?
@@ -55,7 +58,7 @@ final class NativeCloudBrowserData {
         store: { browser.tabs.store(for: $0) }, requireWriter: browser.dependencies.requireWriter,
         refresh: { try await browser.cloudProfilesChanged() }, reserve: { profile, cookies, work in
           try await browser.cloudWithUnloadedProfile(profile, cookiesOnly: cookies, operation: work)
-        })
+        }, tabs: browser.tabs)
     })
     let store = owner.store(root: dataRoot.appendingPathComponent("browser-cloud", isDirectory: true), requireWriter: requireWriter)
     return Owners(store: store, changes: { changed in owner.observe(changed) })
@@ -116,6 +119,7 @@ final class NativeCloudBrowserData {
     cookies = cookieObserver
     watch(await browser.profiles.arrivalB7Changes())
     watch(browser.bookmarks.arrivalB7Changes())
+    if let tabs = browser.tabs { watch(tabs.cloudTabChanges()) }
     let downloads = try await browser.downloads.updates(context: browser.context)
     let id = UUID()
     observers[id] = Task { @MainActor [weak self] in
@@ -155,6 +159,8 @@ final class NativeCloudBrowserData {
         items.append(.init(kind: .profile, profile: raw, id: profile.id,
           material: .bytes(try CloudSyncCanonical.encode(CloudValue(raw)))))
       }
+      // 22 Dec (Stage A): no per-tab items here. Tabs travel in the browser-tabs source; a 0.23.7 Mac cannot decode a
+      // "tab" item and its whole saved-password feed would stop on it.
       let visits = try await browser.profiles.arrivalB7History(profileID: profile.id)
       for visit in visits {
         let value = BackendBrowserProfiles.visitValue(visit)
@@ -164,9 +170,13 @@ final class NativeCloudBrowserData {
         items.append(.init(kind: .bookmark, profile: raw, id: mark.url,
           material: .bytes(BrowserBookmarks.encode([mark]))))
       }
-      for cookie in try await browser.dataBridge.cloudCookies(profileID: profile.id) {
-        try cookie.validate()
-        guard cookie.expires.map({ $0 > Date().timeIntervalSince1970 }) ?? true else { continue }
+      let time = Date().timeIntervalSince1970
+      let live = try await browser.dataBridge.cloudCookies(profileID: profile.id).filter { $0.expires.map { $0 > time } ?? true }
+      let chosen = CloudBrowserCookie.onePerIdentity(live, now: time)
+      if chosen.differing > 0 { problems.append(Self.cookieProblem) }
+      for cookie in chosen.kept {
+        do { try cookie.validate() }
+        catch { problems.append(Self.cookieProblem); continue }
         items.append(.init(kind: .cookie, profile: raw, id: cookie.identity,
           material: .bytes(try CloudSyncCanonical.encode(cookie))))
       }
@@ -210,10 +220,14 @@ final class NativeCloudBrowserData {
     let browser = try access()
     try browser.requireWriter()
     if let lifetime = CloudArrivalWriteLifetime.current { try lifetime.check() }
+    // 22 Dec (Stage A): a "tab" item 0.23.7.8 may have sent is read and ignored (tabs travel in browser-tabs), never refused.
+    if value.kind == .tab { return .alreadyPresent }
     let bytes = value.kind == .download ? Data() : try Data(contentsOf: file)
     // Validate logical identity before creating the target profile. A well-formed transport
     // part is not proof that its native value belongs to the advertised browser owner.
     switch value.kind {
+    case .tab:
+      try Self.validateTab(JSONDecoder().decode(BrowserTabRecord.self, from: bytes), id: value.id, profile: value.profileID)
     case .profile:
       guard value.id == value.profileID,
         CloudValue(try NativeRPCValue.parseJSON(bytes)) == value.profile else { throw CloudFailure.invalidRequest }
@@ -255,6 +269,9 @@ final class NativeCloudBrowserData {
       return try await downloads.cloudMergeFile(value, source: file, context: browser.context)
     }
     switch value.kind {
+    case .tab:
+      guard let tabs = browser.tabs else { throw CloudFailure.unavailable }
+      return try tabs.cloudMergeTab(JSONDecoder().decode(BrowserTabRecord.self, from: bytes))
     case .history:
       let raw = try NativeRPCValue.parseJSON(bytes)
       guard raw["profileId"].string == value.profileID, raw["url"].string == value.id else { throw CloudFailure.invalidRequest }
@@ -287,6 +304,8 @@ final class NativeCloudBrowserData {
     if try await browser.profiles.cloudRemovedHere(value.profileID) { return true }
     let bytes = value.kind == .download ? Data() : try Data(contentsOf: file)
     switch value.kind {
+    case .tab:
+      return true
     case .profile:
       let disk = try BackendBrowserProfiles(dataRoot: browser.profiles.dataRoot, requireWriter: {}, deleteWebsiteData: { _ in })
       try await disk.open()
@@ -312,6 +331,15 @@ final class NativeCloudBrowserData {
       let storage = try NativeCloudBrowserSiteData.decode(bytes, value: value)
       let current = NativeCloudBrowserSiteData.map(try await NativeCloudBrowserSiteData.read(store: browser.store(value.profileID), origin: storage.origin))
       return storage.values.allSatisfy { current[Data($0.key.utf8)] == Data($0.value.utf8) }
+    }
+  }
+  private static func validateTab(_ tab: BrowserTabRecord, id: String, profile: String) throws {
+    guard !tab.isolated, !id.isEmpty, tab.id == id,
+      BackendBrowserProfiles.normalizedID(tab.profile) == profile else { throw CloudFailure.invalidRequest }
+    if !tab.url.isEmpty {
+      guard let address = URLComponents(string: tab.url),
+        ["http", "https"].contains(address.scheme?.lowercased() ?? ""), address.host?.isEmpty == false,
+        address.user == nil, address.password == nil else { throw CloudFailure.invalidRequest }
     }
   }
 }

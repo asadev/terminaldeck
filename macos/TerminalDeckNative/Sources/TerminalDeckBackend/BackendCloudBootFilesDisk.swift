@@ -185,6 +185,10 @@ enum BackendCloudBootFilesDisk {
     /// A setup file (settings, guard, Codex folder) whose text holds a password, key or token never travels as plain text:
     /// it stays on its Mac and is counted ("secret"), asked on the sending Mac and again before a write.
     static func setupHoldsSecret(kind: CloudBootFilesPlaceKind, relative: String, bytes: Data) -> Bool {
+        if CloudBootFilesRules.privateWork(kind: kind, relative: relative) { return true }
+        // The released scope (fix9 C46): only setup and guard files are checked. An ordinary skill, rules or asset file
+        // is never held back; its text ("Basic authentication", "token streaming") matched the patterns and ~956 of his
+        // files stopped travelling both ways.
         guard CloudBootFilesRules.secretChecked(kind: kind, relative: relative) else { return false }
         // Its own pool (15 Dec): the patterns make system strings of the whole text, which otherwise stay until the look ends
         // (2 GB over 26,860 files on the MacBook).
@@ -415,7 +419,7 @@ enum BackendCloudBootFilesDisk {
         case .absent: return
         case .file(let bytes):
             let accepted = CloudBootFilesRules.acceptsContent(kind: kind, relative: relative, bytes: bytes)
-            let checked = accepted && CloudBootFilesRules.secretChecked(kind: kind, relative: relative)
+            let checked = accepted && (CloudBootFilesRules.secretChecked(kind: kind, relative: relative) || CloudBootFilesRules.privateWork(kind: kind, relative: relative))
             let secret: Bool? = checked ? setupHoldsSecret(kind: kind, relative: relative, bytes: bytes) : nil
             let verdict = BackendCloudBootFilesLooks.Verdict(
                 stamp: stamp ?? .init(device: 0, inode: 0, size: Int64(bytes.count), modified: 0, changed: .max),

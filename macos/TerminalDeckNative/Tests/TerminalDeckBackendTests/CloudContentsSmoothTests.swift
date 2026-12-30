@@ -32,6 +32,7 @@ struct CloudContentsSmoothTests {
     }
     static func looksLikeCodeAsBefore(_ text: String) -> Bool {
         BackendCloudContentsWords.codePatternSources.contains { text.range(of: $0, options: .regularExpression) != nil }
+            || BackendCloudContentsWords.hasKeyRun(text)
     }
 
     /// Many skills of one name in many folders (as `.claude/skills/*/SKILL.md` in every project), some folders shared, some

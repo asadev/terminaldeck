@@ -244,6 +244,7 @@ extension DeckMemoryStore {
         guard try db.first("SELECT value FROM cloud_memory_control WHERE key='importing'")?.text(0) != "1" else { return }
         guard let paths else { try cloudMarkFilesDirty(); return }
         cloudFilesExamined = 0
+        cloudFolderLooks += 1
         let scan = try cloudScanSourceFiles(prefixes: paths)
         // Captured first, then the removals: a renamed file's new place is known when its old place's removal is
         // written, so the removal says where it moved (lane memory-one-rule).
@@ -258,16 +259,44 @@ extension DeckMemoryStore {
     }
     func cloudCaptureAfterSave(_ area: DeckMemoryChange.Area, _ owner: DeckMemoryOwner?, _ ref: String?) {
         do {
+            // Indexing an arrival uses the normal writer. It is still an import, not a local edit or move.
+            guard try db.first("SELECT value FROM cloud_memory_control WHERE key='importing'")?.text(0) != "1" else { return }
             // M9: outside edits arrive through the folder watcher, which already captured the named paths (or marked a
             // real rescan); the index and folder notices that follow never send the whole folder round again.
             if area == .index || area == .folder || cloudCaptureFromWatcher { return }
             // Decision 1: the app's own archive/restore is recorded as a move before the capture looks at the old place.
             try? cloudRecordAppMoves(area, ref)
+            // s67: the job that changes these notes looks once, when it is done.
+            if cloudTogether > 0, area == .notes, let owner { cloudTogetherOwners.insert(owner); return }
             if area == .templates, let ref, DeckMemoryCategory(rawValue: ref) != nil { try cloudCaptureChangedFiles(paths: ["templates/" + ref]) }
             else if let owner { try cloudCaptureChangedFiles(paths: [owner.folder]) }
             else if let ref, ref.contains("/"), (try? DeckMemoryCloudSchema.safePath(ref, root: root)) != nil { try cloudCaptureChangedFiles(paths: [ref]) }
             else { try cloudMarkFilesDirty() }
         } catch { try? db.run("INSERT OR REPLACE INTO cloud_memory_control(key,value) VALUES ('captureProblem','capture_failed')") }
+    }
+    /// s67 (28 Dec): the nightly tidy-up looked at a seat's whole folder (and at every known place of it) once for each note
+    /// it put away: a full core for half a minute. Between true and false a changed note only names its seat; the moves are
+    /// recorded at once, as before, and the folders are looked at when the last of the notes is done.
+    /// `async` like the protocol's: without it a call on the store itself takes the protocol's empty default.
+    public func cloudCapturesTogether(_ on: Bool) async {
+        if on { cloudTogether += 1; return }
+        guard cloudTogether > 0 else { return }
+        cloudTogether -= 1
+        guard cloudTogether == 0, !cloudTogetherOwners.isEmpty else { return }
+        let owners = cloudTogetherOwners.sorted { $0.key < $1.key }
+        cloudTogetherOwners = []
+        guard cloudMemoryEnabled else { return }
+        do {
+            // An arrival is being written at this moment: a look says nothing then, so the bounded reconcile does it after.
+            if try db.first("SELECT value FROM cloud_memory_control WHERE key='importing'")?.text(0) == "1" { try cloudMarkFilesDirty() }
+            else { try cloudCaptureChangedFiles(paths: owners.map(\.folder)) }
+        } catch {
+            _ = CloudSyncDiagnostics.shared.report("memory: the look after several changed notes", error)
+            try? db.run("INSERT OR REPLACE INTO cloud_memory_control(key,value) VALUES ('captureProblem','capture_failed')")
+            try? cloudMarkFilesDirty()
+        }
+        // What was just found is sent now: the notices of the single notes came before it was there.
+        for owner in owners { hub.post(.init(area: .notes, owner: owner, at: now())) }
     }
     func cloudMarkFilesDirty() throws {
         try db.run("INSERT OR REPLACE INTO cloud_memory_control(key,value) VALUES ('filesDirty','1')")
@@ -554,7 +583,7 @@ extension DeckMemoryStore {
         if marked, try cloudMemoryReappeared(path, hash: hash) { return }
         // Rebuilt app state: a Cloud-only head re-establishes the local-only mark before these bytes can upload.
         let returning = try db.first("SELECT 1 FROM cloud_memory_control WHERE key=?", [.text("deleteRule:returning:" + path)]) != nil
-        if !marked, !returning, let head = try cloudNewestMemoryHead(path), try cloudIsRemoval(hash: head.hash), let bytes = try cloudMemoryHeadBytes(head, path: path), let removal = DeckMemoryRemoval.parse(bytes),
+        if !marked, !returning, let head = try cloudNewestMemoryRemoval(path), let bytes = try cloudMemoryHeadBytes(head, path: path), let removal = DeckMemoryRemoval.parse(bytes),
            case .intent(let intent) = try? CloudDeleteTravel.read(removal.travel, place: path, mac: removal.by, at: removal.at), intent.scope == .cloud {
             try state.putMark(.init(place: path, mark: .onlyOnThisMac, at: intent.at))
             return

@@ -42,7 +42,7 @@ final class NativeBrowserBackgroundHost {
         guard !stopped, let tab, let view = tab.webView else { return }
         guard view.window == nil else { return }
         if view.frame.width > 0, view.frame.height > 0 { previousFrame = view.frame }
-        let window = NativeBrowserCaptureWindow(contentRect: NSRect(origin: CGPoint(x: -32_000, y: -32_000), size: size),
+        let window = NativeBrowserCaptureWindow(contentRect: NSRect(origin: NativeOffScreenPlace.origin, size: size),
             styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.hidesOnDeactivate = false

@@ -2,6 +2,56 @@ import Foundation
 import CryptoKit
 import TerminalDeckNativeCore
 
+/// A session's grant is written by the session helper when the session starts, from the list of names the helper was
+/// built with, and the helper keeps running for weeks while the app is updated. A tool newer than the helper was
+/// therefore missing for every session on this Mac, new ones too (26 Dec 2026: devices_steps, devices_log and
+/// devices_set, with a helper of 21 Dec). The app adds such a tool itself, only to a grant that already holds
+/// everything the tool does (`needs`); the allowed and denied tools the session was started with are applied after it.
+/// A new name in BackendOrdinarySessionToolGrant gets a line here.
+/// Later: once the helper itself is newer, its own list holds these names. This only adds and never takes away, so an
+/// agent refused only devices_type would then get devices_steps. And a denial written with a dot (devices.set) leaves
+/// the underscore name allowed: BackendTAGToolPolicy.filter, older than this and the same for every tool.
+enum BackendHOSTNewerSessionTools {
+    static let needs: [String: Set<String>] = [
+        "devices.steps": ["devices.tap", "devices.type", "devices.swipe", "devices.button", "devices.find", "devices.tree", "devices.screenshot"],
+        "devices.log": ["devices.tree", "devices.open_app"],
+        "devices.set": ["devices.tap", "devices.type", "devices.open_app"],
+    ]
+    static func adding(to granted: Set<String>, rules: BackendLaunchedToolRules) -> Set<String> {
+        var added: Set<String> = []
+        for (tool, held) in needs where BackendOrdinarySessionToolGrant.names.contains(tool) && held.isSubset(of: granted) {
+            added.insert(tool); added.insert(tool.replacingOccurrences(of: ".", with: "_"))
+        }
+        switch rules {
+        case .unknown: return granted
+        case .plain: return granted.union(added)
+        case .settings(let allowed, let denied):
+            return granted.union(BackendTAGToolPolicy.filter(added, server: "deck-control", allowed: allowed, denied: denied))
+        }
+    }
+}
+
+/// The allowed and denied tools a session was started with when it was started with agent settings. The launch empties
+/// both lists in its input, and the helper only gets the list that is left, so a name the helper does not know leaves no
+/// trace there: the rule is read from the settings the app saved at launch.
+public enum BackendLaunchedToolRules: Equatable, Sendable {
+    /// Started without agent settings: its own input has the lists.
+    case plain
+    case settings(allowed: [String]?, denied: [String])
+    /// It cannot be told, or its settings cannot be read. Nothing is added then.
+    case unknown
+
+    /// For a session this run of the app did not start. Every session with agent settings and a tab has a saved choice
+    /// (a launch that cannot save it is stopped); without a tab nothing was saved, so it cannot be told.
+    static func saved(tabKey: String?, choices: BackendAGSSessionChoices?) async -> Self {
+        guard let tabKey, let choices else { return .unknown }
+        do {
+            guard let found = try await choices.choice(tabKey: tabKey) else { return .plain }
+            return .settings(allowed: found.allowedTools, denied: found.deniedTools)
+        } catch { return .unknown }
+    }
+}
+
 /// App-dependent tools re-enter the current core gate with one sealed helper-session proof.
 /// No app endpoint token is created, and neither tool arguments nor session-looking metadata
 /// can mint this proof. The original grant is intersected with current helper adoption anew.
@@ -32,15 +82,19 @@ public struct BackendHOSTSessionToolRelay: Sendable {
         public let currentTools: Set<String>
         public let currentTiers: Set<BackendMCPTier>
         public let originalSessionLimits: NativeRPCValue
-        public init(snapshot: BackendHOSTProtocol.Snapshot, currentTools: Set<String>, currentTiers: Set<BackendMCPTier>, originalSessionLimits: NativeRPCValue) {
+        public let toolRules: BackendLaunchedToolRules
+        public init(snapshot: BackendHOSTProtocol.Snapshot, currentTools: Set<String>, currentTiers: Set<BackendMCPTier>, originalSessionLimits: NativeRPCValue,
+                    toolRules: BackendLaunchedToolRules = .unknown) {
+            self.toolRules = toolRules
             self.snapshot = snapshot; self.currentTools = currentTools; self.currentTiers = currentTiers; self.originalSessionLimits = originalSessionLimits
         }
     }
     private let core: BackendDeckCoreSecurityControl
+    private let toolSet: BackendDeckCoreToolSetGate?
     private let current: @Sendable (BackendHOSTAppRelayCall) async throws -> Adoption
-    public init(core: BackendDeckCoreSecurityControl,
+    public init(core: BackendDeckCoreSecurityControl, toolSet: BackendDeckCoreToolSetGate? = nil,
                 currentAdoption: @escaping @Sendable (BackendHOSTAppRelayCall) async throws -> Adoption) {
-        self.core = core; current = currentAdoption
+        self.core = core; self.toolSet = toolSet; current = currentAdoption
     }
     private struct Bound: Sendable {
         let caller: BackendDeckCoreSecurityCaller
@@ -50,6 +104,8 @@ public struct BackendHOSTSessionToolRelay: Sendable {
         let agentProfileID: String?
     }
     public func invoke(_ call: BackendHOSTAppRelayCall) async throws -> BackendMCPToolReply {
+        // 27 Dec: a kept session that calls while the app starts waits for the whole tool set, as at the door.
+        if let toolSet, !toolSet.isOpen { await toolSet.wait(cancellation: call.context.cancellation) }
         guard !call.context.cancellation.isCancelled else { throw CancellationError() }
         let initial = try bind(call, adoption: await current(call))
         // Bind the canonical inner call. tools_run keeps its ordinary gate/alias behavior,
@@ -88,8 +144,8 @@ public struct BackendHOSTSessionToolRelay: Sendable {
               !scope.isAppComposed, scope.appFenceID == nil, scope.deviceBoundary == nil,
               call.taskProject == input.taskProject,
               call.context.projectRoot == (input.taskID == nil ? nil : input.taskProject) else { throw BackendHOSTFailure.authentication }
-        let original = BackendTAGToolPolicy.filter(call.context.allowedTools, server: "deck-control", allowed: input.allowedTools, denied: input.deniedTools ?? [])
-        let granted = original.intersection(proof.currentTools), tiers = call.context.allowedTiers.intersection(proof.currentTiers)
+        let original = BackendTAGToolPolicy.filter(BackendHOSTNewerSessionTools.adding(to: call.context.allowedTools, rules: proof.toolRules), server: "deck-control", allowed: input.allowedTools, denied: input.deniedTools ?? [])
+        let granted = original.intersection(BackendHOSTNewerSessionTools.adding(to: proof.currentTools, rules: proof.toolRules)), tiers = call.context.allowedTiers.intersection(proof.currentTiers)
         guard tiers.contains(call.tier), BackendMCPToolNames.permits(call.toolID, granted: granted)
                 || BackendMCPToolNames.permits(call.wireName, granted: granted) else { throw BackendHOSTFailure.authentication }
         let caller = BackendDeckCoreSecurityCaller(kind: .session, tiers: tiers, sessionID: call.context.sessionID,

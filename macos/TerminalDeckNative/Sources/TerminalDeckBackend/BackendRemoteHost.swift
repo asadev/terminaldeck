@@ -251,10 +251,15 @@ public actor BackendRemoteHost {
     private var serveUninstalling = false
     private var processedPTYSequence: UInt64 = 0
     private var ptyWaiters: [UUID: (UInt64, CheckedContinuation<Void, Never>)] = [:]
+    /// The accepted statuses on their way to the devices (`noteAcceptedStatus`).
+    private var acceptedSends: Task<Void, Never>?
     private var outputCheckEpoch: UInt64 = 0
     private var connectionClosedHandlers: [UUID: @Sendable (UUID) async -> Void] = [:]
+    /// A device's access changed: what a feature keeps open for its connection (this Mac's screen) looks at it again.
+    private var accessChangedHandlers: [UUID: @Sendable (UUID, BackendINT2PhoneAccessLevel?) async -> Void] = [:]
     private var connectionRowsProviders: [UUID: @Sendable (UUID) async throws -> [NativeRPCValue.Field]] = [:]
-    struct Attachment: Sendable { let sequence: UInt64; let ready: Bool }
+    /// `redrawn`: how many clean redraws the screen it was sent has (`BackendRemoteServePTYEvent.redrawn`).
+    struct Attachment: Sendable { let sequence: UInt64; var ready: Bool; var redrawn = 0 }
     struct Connection: Sendable {
         let wire: BackendRemoteHostWire
         /// stream step 2: this connection's link (dc2) and the path its writer writes through.
@@ -292,6 +297,8 @@ public actor BackendRemoteHost {
         var pipeline = Pipeline()
         /// 13 Nov (phone speed): this connection already tried a resume hello (one try, right or wrong).
         var resumeTried = false
+        /// Hellos it has sent (`BackendRemoteReconnectThrottle.mostPerConnection`).
+        var hellos = 0
         /// 19 Nov free plan: this connection was served a paid kind (a browser, screen or tunnel stream may be open).
         var usedPaid = false
     }
@@ -355,7 +362,8 @@ public actor BackendRemoteHost {
     /// Additive atomic join for machines/panels/uploads/tunnels. Its cleanup
     /// never removes remote-serve or another area's handlers/callbacks.
     public func installFeatures(ownerID: String, features additions: [BackendRemoteHostFeature],
-                                connectionClosed: @escaping @Sendable (UUID) async -> Void) throws -> NativeRPCSubscription {
+                                connectionClosed: @escaping @Sendable (UUID) async -> Void,
+                                accessChanged: (@Sendable (UUID, BackendINT2PhoneAccessLevel?) async -> Void)? = nil) throws -> NativeRPCSubscription {
         guard !ownerID.isEmpty, live.isEmpty, !serveUninstalling,
               !featureLeases.values.contains(where: { $0.ownerID == ownerID }) else {
             throw NativeRPCError(code: "composition-conflict", message: "The remote feature area already has an owner or live peers.")
@@ -372,12 +380,14 @@ public actor BackendRemoteHost {
         let id = UUID(), hook = UUID()
         for feature in additions { for tag in feature.messageTypes { features[tag] = feature } }
         connectionClosedHandlers[hook] = connectionClosed
+        accessChangedHandlers[hook] = accessChanged
         featureLeases[id] = .init(ownerID: ownerID, tags: tags, closeHook: hook)
         return NativeRPCSubscription(id: id) { [weak self] in await self?.removeFeatureLease(id) }
     }
     private func removeFeatureLease(_ id: UUID) {
         guard let lease = featureLeases.removeValue(forKey: id) else { return }
         for tag in lease.tags { features[tag] = nil }; connectionClosedHandlers[lease.closeHook] = nil
+        accessChangedHandlers[lease.closeHook] = nil
     }
     /// Never accepts kind/grants/capabilities copied from an old request. The
     /// connection UUID is resolved against the live authenticated owner again.
@@ -465,6 +475,8 @@ public actor BackendRemoteHost {
         let id = UUID(); connectionRowsProviders[id] = provider
         return NativeRPCSubscription(id: id) { [weak self] in await self?.removeConnectionRowsProvider(id) }
     }
+    /// A provider's part of the rows changed (a port opened or closed): the Mac's own pages are told.
+    public func connectionRowsChanged() async { await serveLease?.hooks.connectionsChanged() }
     private func removeConnectionRowsProvider(_ id: UUID) { connectionRowsProviders[id] = nil }
     public func remoteServeConnectedDeviceIDs() -> Set<String> { Set(live.values.compactMap { $0.device?.id }) }
     /// TS remote ipc `remote:connection:disconnect`: close one live connection from the desktop.
@@ -548,6 +560,7 @@ public actor BackendRemoteHost {
             }
             let access = await trust.phoneAccess(deviceID)
             if access?.permits("attach") != true { await detachTerminalSessions(id) }
+            for changed in Array(accessChangedHandlers.values) { await changed(id, access) }
             try? await sendPhoneAccess(id, deviceID: deviceID)
         }
         announce()
@@ -609,17 +622,19 @@ public actor BackendRemoteHost {
         await linkWithdrawAll()
         for id in Array(live.keys) { await disconnect(id, code: 1001, reason: "The host stopped.") }
         await trust.setChangeHandler(nil)
-        await trust.close()
+        await trust.endRun()
     }
     private var sessionSource: [BackendSessionMeta] { ptySource?.list() ?? manager.list() }
+    /// A device is being sent a session it opens: a session's end waits for that (`waitForPTYBoundary`).
+    var sessionsOpening: Bool { live.values.contains { $0.attachmentBoundaries.values.contains { !$0.ready } } }
     private func waitForPTYBoundary() async {
         guard serveLease != nil, !serveUninstalling, let ptySource else { return }
         let target = ptySource.currentSequence()
-        guard processedPTYSequence < target || live.values.contains(where: { $0.attachmentBoundaries.values.contains { !$0.ready } }) else { return }
+        guard processedPTYSequence < target || sessionsOpening else { return }
         await withCheckedContinuation { ptyWaiters[UUID()] = (target, $0) }
     }
     private func signalPTYWaiters() {
-        guard !live.values.contains(where: { $0.attachmentBoundaries.values.contains { !$0.ready } }) else { return }
+        guard !sessionsOpening else { return }
         for id in ptyWaiters.filter({ $0.value.0 <= processedPTYSequence }).map(\.key) { ptyWaiters.removeValue(forKey: id)?.1.resume() }
     }
     private func sequencedEvent(_ item: BackendRemoteServePTYEvent, leaseID: UUID) async {
@@ -637,6 +652,18 @@ public actor BackendRemoteHost {
             attentionMoved = before.map { ($0 == .input) != (current == .input) } ?? (current == .input)
             if before != current { agentsChanged() } // the Agents lists a phone read show this state (fault 2)
             status[id] = current
+        }
+        if let redrawn = item.redrawn, case .data(let id, _) = item.event {
+            // 24 Dec: every device that has it open starts again from the finished screen, unless it has it already.
+            for connection in Array(live.keys) {
+                guard let boundary = live[connection]?.attachmentBoundaries[id], redrawn > boundary.redrawn else { continue }
+                guard boundary.ready else { live[connection]?.pendingAttachmentEvents[id, default: []].append(item); continue }
+                // From here on its output waits for that screen.
+                live[connection]?.attachmentBoundaries[id]?.ready = false
+                live[connection]?.pendingAttachmentEvents[id] = []
+                Task { [weak self] in await self?.redrawnSession(connection, id) }
+            }
+            return
         }
         if case .data(let id, _) = item.event { lastOutput[id] = clock() }
         if case .removed(let id, _) = item.event { lastOutput[id] = nil }
@@ -661,11 +688,22 @@ public actor BackendRemoteHost {
         accepted[id] = value
         guard before != value, manager.list().contains(where: { $0.id == id && $0.exitCode == nil }) else { return }
         agentsChanged() // the Agents lists a phone read show this state (fault 2)
-        // A device still receiving its attach gets the status at the end of it (`deliverSession`).
-        for connection in Array(live.keys) where live[connection]?.attachmentBoundaries[id]?.ready != false {
-            await deliverSessionEvent(.status(id: id, status: value), connectionID: connection)
+        // The app's one event line brought this, and it feeds the Mac's own terminals too: it never waits for a device's
+        // connection. The devices are told from a line of their own, one status after the other.
+        let earlier = acceptedSends, asks = (before == .input) != (value == .input)
+        acceptedSends = Task { [weak self] in
+            await earlier?.value
+            await self?.sendAccepted(id, value, list: asks)
         }
-        if (before == .input) != (value == .input) { try? await broadcastSessions() }
+    }
+    private func sendAccepted(_ id: String, _ value: BackendSessionStatus, list: Bool) async {
+        if accepted[id] == value { // else a newer one follows, or the session ended
+            // A device still receiving its attach gets the status at the end of it (`deliverSession`).
+            for connection in Array(live.keys) where live[connection]?.attachmentBoundaries[id]?.ready != false {
+                await deliverSessionEvent(.status(id: id, status: value), connectionID: connection)
+            }
+        }
+        if list { try? await broadcastSessions() }
     }
     private func deliverSessionEvent(_ event: BackendSessionEvent, connectionID: UUID) async {
         let session: String
@@ -709,29 +747,60 @@ public actor BackendRemoteHost {
     /// The session as it is now, then its live output: `attached`, who has its size (`size`), its screen as history
     /// (flagged `replay`), its `status`. For an attach, and again for a device that takes the session back (`take`):
     /// a device's terminal starts clean from `attached` each time.
+    /// One at a time for a device and session: a redraw's own screen and the one a `take` asks for would cross on the wire.
     func deliverSession(_ id: UUID, _ sessionID: String, from ptySource: any BackendRemoteServePTYSource) async throws {
+        let turn = Delivery(connection: id, session: sessionID)
+        await beginDelivery(turn); defer { endDelivery(turn) }
+        try await deliverInTurn(id, sessionID, from: ptySource)
+    }
+    private struct Delivery: Hashable { let connection: UUID, session: String }
+    private var deliveries: [Delivery: [CheckedContinuation<Void, Never>]] = [:]
+    private func beginDelivery(_ turn: Delivery) async {
+        guard deliveries[turn] != nil else { deliveries[turn] = []; return }
+        await withCheckedContinuation { deliveries[turn]?.append($0) }
+    }
+    private func endDelivery(_ turn: Delivery) {
+        guard deliveries[turn]?.isEmpty == false, let next = deliveries[turn]?.removeFirst() else { deliveries[turn] = nil; return }
+        next.resume()
+    }
+    private func deliverInTurn(_ id: UUID, _ sessionID: String, from ptySource: any BackendRemoteServePTYSource) async throws {
         guard let grant = try await outputGrant(sessionID, connectionID: id, recheck: true) else {
             throw NativeRPCError(code: "unauthorized", message: "This device’s current access does not permit terminal output.")
         }
-        // No await from the owner-queue snapshot to installing this peer's
-        // watermark. Earlier queued events are excluded from its replay.
+        // Reading the screen can take its session host seconds: not on this actor, where every device would wait. What
+        // the session prints from here on waits behind the screen; what turns out to be in it is taken out again.
         let snapAt = clock()
-        guard let snapshot = ptySource.snapshot(sessionID), live[id] != nil else {
+        let again = live[id]?.attached.contains(sessionID) == true, before = live[id]?.attachmentBoundaries[sessionID]
+        live[id]?.attached.insert(sessionID)
+        live[id]?.attachmentBoundaries[sessionID] = .init(sequence: 0, ready: false, redrawn: before?.redrawn ?? 0)
+        live[id]?.pendingAttachmentEvents[sessionID] = []
+        let snapshot: BackendRemoteServePTYSnapshot? = await withCheckedContinuation { reading in
+            DispatchQueue.global(qos: .userInitiated).async { reading.resume(returning: ptySource.snapshot(sessionID)) }
+        }
+        guard live[id]?.attached.contains(sessionID) == true else { signalPTYWaiters(); return } // it left meanwhile
+        guard let snapshot else {
+            let waiting = live[id]?.pendingAttachmentEvents[sessionID] ?? []
+            live[id]?.pendingAttachmentEvents[sessionID] = nil; live[id]?.attachmentBoundaries[sessionID] = before
+            if !again { live[id]?.attached.remove(sessionID) }
+            signalPTYWaiters()
+            if let before, before.ready { for item in waiting where item.redrawn == nil && item.sequence > before.sequence { await deliverSessionEvent(item.event, connectionID: id) } }
             live[id]?.viewSizes[sessionID] = nil; _ = try? pushViewerSizes(sessionID)
             await unknown(id, sessionID); return
         }
         let readMs = Int(clock() - snapAt)
         let deflate = live[id]?.capabilities.contains(Self.historyDeflateCapability) == true
-        live[id]?.attached.insert(sessionID); live[id]?.outputChecked[sessionID] = nil
-        live[id]?.attachmentBoundaries[sessionID] = .init(sequence: snapshot.sequence, ready: false)
-        live[id]?.pendingAttachmentEvents[sessionID] = []
+        live[id]?.outputChecked[sessionID] = nil
+        live[id]?.attachmentBoundaries[sessionID] = .init(sequence: snapshot.sequence, ready: false, redrawn: snapshot.redrawn)
+        live[id]?.pendingAttachmentEvents[sessionID]?.removeAll { item in
+            item.redrawn.map { $0 <= snapshot.redrawn } ?? (item.sequence <= snapshot.sequence)
+        }
         do {
             try await send(id, .init(.attached, fields: [.init("id", .string(sessionID))]), grant: grant)
             // Before the snapshot: who has the size (a phone that shows pictures sizes its picture first).
             try await sendSize(id, sessionID, grant: grant)
             // Flagged as history (27 Oct): the phone's first unflagged frame, or the `status` below, ends its hold.
             let packAt = clock()
-            let frames = try Self.historyFrames(sessionID, snapshot.replay, deflate: deflate)
+            let frames = try Self.historyFrames(sessionID, BackendTerminalRedraw.history(snapshot.replay, again: again), deflate: deflate)
             let packMs = Int(clock() - packAt), sendAt = clock()
             for frame in frames { try await send(id, frame, grant: grant) }
             let current = accepted[sessionID] ?? snapshot.status
@@ -750,12 +819,33 @@ public actor BackendRemoteHost {
         while live[id]?.attached.contains(sessionID) == true {
             guard let next = live[id]?.pendingAttachmentEvents[sessionID]?.first else { break }
             live[id]?.pendingAttachmentEvents[sessionID]?.removeFirst()
+            if let redrawn = next.redrawn {
+                // It got another size while this screen was on its way: the finished one follows at once.
+                if redrawn > snapshot.redrawn { try await deliverInTurn(id, sessionID, from: ptySource); return }
+                continue
+            }
             await deliverSessionEvent(next.event, connectionID: id)
         }
         live[id]?.pendingAttachmentEvents[sessionID] = nil
-        if live[id]?.attached.contains(sessionID) == true { live[id]?.attachmentBoundaries[sessionID] = .init(sequence: snapshot.sequence, ready: true) }
+        if live[id]?.attached.contains(sessionID) == true { live[id]?.attachmentBoundaries[sessionID] = .init(sequence: snapshot.sequence, ready: true, redrawn: snapshot.redrawn) }
         signalPTYWaiters()
         announce()
+    }
+    /// 24 Dec: the session was redrawn for a new size: this device is sent it afresh, unasked (`sequencedEvent`).
+    private func redrawnSession(_ id: UUID, _ session: String) async {
+        let turn = Delivery(connection: id, session: session)
+        await beginDelivery(turn); defer { endDelivery(turn) }
+        // It was sent the session meanwhile (it took it): it has this screen.
+        guard live[id]?.attachmentBoundaries[session]?.ready == false else { return }
+        if live[id]?.attached.contains(session) == true, let ptySource, serveLease != nil {
+            try? await deliverInTurn(id, session, from: ptySource)
+        }
+        // It could not be sent (its access changed, the session went): not attached any more, and nothing waits for it.
+        if live[id]?.attachmentBoundaries[session]?.ready == false {
+            live[id]?.attached.remove(session); live[id]?.attachmentBoundaries[session] = nil
+            live[id]?.pendingAttachmentEvents[session] = nil
+            signalPTYWaiters()
+        }
     }
     /// 14 Nov phone link: this connection's waiting output for `session` fell behind a slow link and was dropped from its
     /// outbox (`BackendRemoteLinkOutbox`): it is sent the session afresh, as a re-open or `take` sends it (`attached`, its
@@ -764,7 +854,8 @@ public actor BackendRemoteHost {
     func forgetPushedLists(_ id: UUID) { live[id]?.pushedLists = [:] }
     /// 14 Nov phone link: a chat page's size for this connection while its link is slow (nil: the usual frame limit).
     /// The phone already pages back from whatever page it is given (`first`/`total`, `chats.older`).
-    public static let slowPageBytes = 64 * 1024
+    /// 25 Dec: a quarter of the usual page (it was the usual 64 KB, so nothing got smaller); the newest event always goes.
+    public static let slowPageBytes = 16 * 1024
     public func pageBudget(_ id: UUID) -> Int? { live[id]?.link.path.isSlow == true ? Self.slowPageBytes : nil }
     func resyncSession(_ id: UUID, _ session: String) async {
         guard let row = live[id] else { return }
@@ -1028,12 +1119,14 @@ public actor BackendRemoteHost {
                 claim(id, sessionID, size)
                 if try pushViewerSizes(sessionID, joining: id, user: id, keep: message["keep"].bool == true) {
                     let settleAt = clock()
-                    await settle(sessionID)
+                    if await !ptySource.cleanScreen(sessionID) { await settle(sessionID) }
                     BackendRemoteRelayClient.note("open: attach \(sessionID.prefix(8)) settle \(Int(clock() - settleAt)) ms (\(live[id]?.device?.name ?? "a device"))")
                     // Another device leaving meanwhile forgets the sizes of sessions not yet attached: asked again.
                     claim(id, sessionID, size)
                 }
             }
+            // 24 Dec: what it is sent is clean text for the size the session has, also when that did not change.
+            _ = await ptySource.cleanScreen(sessionID)
             try await deliverSession(id, sessionID, from: ptySource)
         case "detach":
             let session = message["id"].string!
@@ -1049,7 +1142,7 @@ public actor BackendRemoteHost {
             guard try await visible(session, context: context) else { await unknown(id, session); return }
             guard let ptySource, serveLease != nil else { await unavailable(id, "The atomic native PTY replay source is unavailable."); return }
             claim(id, session, .init(cols: Int(message["cols"].number!), rows: Int(message["rows"].number!)))
-            if try pushViewerSizes(session, user: id) { await settle(session) }
+            if try pushViewerSizes(session, user: id) { if await !ptySource.cleanScreen(session) { await settle(session) } }
             try await deliverSession(id, session, from: ptySource)
         case "input", "resize":
             let session = message["id"].string!
@@ -1150,6 +1243,11 @@ public actor BackendRemoteHost {
     }
     private func hello(_ id: UUID, _ message: BackendRemoteClientMessage) async throws {
         guard let row = live[id], row.device == nil else { throw BackendRemoteTrustFailure.denied("This connection already said hello.") }
+        guard row.hellos < BackendRemoteReconnectThrottle.mostPerConnection else {
+            await refuse(id, code: "unavailable", message: "This connection said hello too often. Connect again.", close: 1008)
+            return
+        }
+        live[id]?.hellos += 1
         // Timings only (13 Nov, phone speed): since the sealed connection opened, and the hello's own answer time.
         let helloAt = clock()
         defer { BackendRemoteRelayClient.note("conn: hello answered in \(Int(clock() - helloAt)) ms, \(Int(helloAt - row.connectedAt)) ms after the channel opened") }
@@ -1176,14 +1274,14 @@ public actor BackendRemoteHost {
                 return
             }
             // The same reconnect pace as a full hello from this device.
-            if let wait = reconnects.admit(BackendRemoteReconnectThrottle.key(token: device.id + ".", address: row.wire.address), now: Date().timeIntervalSince1970) {
+            if let wait = reconnects.admit(BackendRemoteReconnectThrottle.key(token: device.id + ".", address: row.wire.address, peerKey: row.wire.peerPublicKey), now: Date().timeIntervalSince1970) {
                 await refuse(id, code: "unavailable", message: BackendRemoteReconnectThrottle.slowDown(wait), close: 1013)
                 return
             }
             resumed = device
         }
         // Before any scrypt: a device (or pairing address) reconnecting too often is told to slow down and waits.
-        if resumed == nil, let wait = reconnects.admit(BackendRemoteReconnectThrottle.key(token: token, address: row.wire.address), now: Date().timeIntervalSince1970) {
+        if resumed == nil, let wait = reconnects.admit(BackendRemoteReconnectThrottle.key(token: token, address: row.wire.address, peerKey: row.wire.peerPublicKey), now: Date().timeIntervalSince1970) {
             await refuse(id, code: "unavailable", message: BackendRemoteReconnectThrottle.slowDown(wait), close: 1013)
             return
         }
@@ -1349,7 +1447,8 @@ public actor BackendRemoteHost {
         var supplied: [String: Set<String>] = [:]
         for feature in features.values where feature.policy != .ownerOnly || context.kind == .mine {
             if feature.capability == "credential" { continue }
-            if feature.capability == "account", context.reach.accounts?.isEmpty == true { continue }
+            // Usage readings and login switching run with the owner's authority: the person's own devices only.
+            if ["account", "usage"].contains(feature.capability), context.kind != .mine { continue }
             if feature.capability == "logins", context.kind != .mine { continue }
             // hostwindows describes this host's implemented verbs. The current
             // window permission is checked at dispatch, not advertisement.
@@ -1574,7 +1673,11 @@ public actor BackendRemoteHost {
             guard let context = try? await context(id) else { continue }
             if context.phoneAccess?.permits("attach") != true { await detachTerminalSessions(id) }
             for session in live[id]?.attached ?? [] where (try? await visible(session, context: context)) != true {
-                live[id]?.attached.remove(session); try? await send(id, .init(.detached, fields: [.init("id", .string(session))]))
+                live[id]?.attached.remove(session)
+                // It may be opening right now: its not-ready mark would hold every session's end on the Mac.
+                live[id]?.attachmentBoundaries[session] = nil; live[id]?.pendingAttachmentEvents[session] = nil
+                signalPTYWaiters()
+                try? await send(id, .init(.detached, fields: [.init("id", .string(session))]))
             }
             if context.phoneListGrant != nil {
                 try? await sendSessions(id, context: context)

@@ -225,15 +225,23 @@ private struct BackendHOSTAccountSignInDependencies: BackendAppAccountSignInDepe
         guard let receipt = BackendHOSTAccountScope.receipt else { throw BackendHOSTFailure.authentication }
         try receipt.requireCurrent(); return receipt
     }
+    /// The launch being resolved in this task, when no account request is open: it reads what is local to the helper and
+    /// asks the launch's own program, never the app.
+    private var launch: BackendHOSTLaunchProgram? { BackendHOSTAccountScope.receipt == nil ? BackendHOSTLaunchProgram.current : nil }
     func find(_ id: String) async throws -> BackendAccountProfile? {
         let receipt = try current(), value = try await accounts.profiles.find(id); try receipt.requireCurrent(); return value
     }
     func managed(_ profile: BackendAccountProfile) async -> Bool { await accounts.profiles.managed(profile) }
     func summaries() async throws -> [BackendAccountVaultSummary] {
+        if launch != nil { return try await accounts.vault.summaries() }
         let receipt = try current(), value = try await accounts.vault.summaries(); try receipt.requireCurrent(); return value
     }
     func vaultUsable() async -> Bool { await accounts.vault.openState() == .ready }
     func loginPath() async throws -> String {
+        if let launch {
+            guard launch.command.hasPrefix("/"), !launch.command.contains("\0") else { throw BackendHOSTFailure.unavailable }
+            return launch.path
+        }
         do {
             let receipt = try current(); guard let providerResolver else { throw BackendHOSTFailure.unavailable }
             let answer = try await providerResolver(.init(operation: receipt.request, kind: .path))
@@ -243,6 +251,10 @@ private struct BackendHOSTAccountSignInDependencies: BackendAppAccountSignInDepe
         } catch { BackendHOSTAccountScope.receipt?.noteProviderFailure(error); throw error }
     }
     func binary(_ provider: String, path: String, refresh: Bool) async -> BackendNativeProviders.Binary {
+        if let launch, launch.provider == provider {
+            return .init(id: provider, onPath: launch.command, runnable: launch.command, version: nil, broken: false,
+                said: nil, usedAlternate: false, checkedAt: Date())
+        }
         do {
             let receipt = try current(); guard let providerResolver else { throw BackendHOSTFailure.unavailable }
             let answer = try await providerResolver(.init(operation: receipt.request, kind: .binary, provider: provider, path: path, refresh: refresh))
@@ -262,14 +274,14 @@ private struct BackendHOSTAccountSignInDependencies: BackendAppAccountSignInDepe
         let receipt = try current(); await accounts.codex.capture(profile); try receipt.requireCurrent()
     }
     func readJSON(_ file: URL) -> NativeRPCValue {
-        guard (try? current()) != nil, let data = try? Data(contentsOf: file), let value = try? NativeRPCValue.parseJSON(data) else { return .null }; return value
+        guard launch != nil || (try? current()) != nil, let data = try? Data(contentsOf: file), let value = try? NativeRPCValue.parseJSON(data) else { return .null }; return value
     }
     func nonEmptyFile(_ file: URL) -> Bool {
         guard (try? current()) != nil else { return false }
         return (((try? FileManager.default.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.int64Value ?? 0) > 0
     }
     func probeEnvironment(_ profile: BackendAccountProfile, provider: String, path: String) async throws -> [String: String] {
-        let receipt = try current()
+        let receipt = launch == nil ? try current() : nil
         var overrides: [String: String] = [:], shim: String?
         if !profile.system, provider == profile.provider, provider == "claude", await accounts.profiles.managed(profile) {
             let broker = await accounts.broker
@@ -277,7 +289,7 @@ private struct BackendHOSTAccountSignInDependencies: BackendAppAccountSignInDepe
         } else if !profile.system, provider == profile.provider, provider == "codex", await accounts.profiles.managed(profile) {
             try await accounts.codex.settle(profile)
         }
-        try receipt.requireCurrent()
+        try receipt?.requireCurrent()
         return BackendAppAccountSignInParsing.accountEnvironment(profile, provider: provider, inherited: configuration.inheritedEnvironment,
             path: path, vaultVariables: configuration.vaultVariables, overrides: overrides, shimDirectory: shim)
     }

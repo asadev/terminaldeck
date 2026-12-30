@@ -25,6 +25,8 @@ final class NativeBrowserAutomation {
         let answer: String
         let by: String
         let at: Date
+        /// A pop-up that is the calling agent's own window now ("W8").
+        var window: String? = nil
     }
     private(set) var dialogs: [DialogRecord] = []
 
@@ -53,6 +55,13 @@ final class NativeBrowserAutomation {
     func toolTouched() { toolTouchedAt = Self.clock() }
     func personTouched() { personTouchedAt = Self.clock() }
     var toolDriving: Bool { BrowserPagePersonRule.toolDriving(toolAt: toolTouchedAt, personAt: personTouchedAt, now: Self.clock()) }
+
+    /// The person's own click or key came after the last tool action, however long ago either was. What the page does
+    /// next (a pop-up, a question) is then his. Unlike `toolDriving` it has no time limit: a slow page answers late.
+    var personActedLast: Bool {
+        guard let personTouchedAt else { return false }
+        return toolTouchedAt.map { personTouchedAt >= $0 } ?? true
+    }
 
     /// The agent's standing answer for this dialog, or nil to ask the person.
     func autoAnswer() -> DialogPolicy? {

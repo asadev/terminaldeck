@@ -99,7 +99,8 @@ extension NativeCompositionProduction {
         let os = try NativeCompositionOS.make(backend: root, home: configuration.homeDirectory.path,
             executor: files.processExecutor, cipher: BackendAccountKeychainCipher(appName: configuration.appName),
             bundleIdentifier: Bundle.main.bundleIdentifier)
-        try await NativeCompositionOS.install(backend: root, services: os, oldOwnersDisabled: true)
+        try await NativeCompositionOS.install(backend: root, services: os, authority: try wired(self.authority, "authority"),
+            oldOwnersDisabled: true)
         osServices = os
         guard let access = browserAccess, let surface = coreSurface, let restore = restoreContext, let stage = tourStage,
               let hoot, let serversOwner, let routinesOwner, let dev = files.dev, let artifacts = files.artifacts,
@@ -129,6 +130,7 @@ extension NativeCompositionProduction {
         definitions += try chatLibraryToolDefinitions(gate: gate, runtime: runtime)
         definitions += try sessionChatToolDefinitions(gate: gate, runtime: runtime)
         definitions += try teamConversationToolDefinitions(gate: gate, runtime: runtime)
+        definitions += try commandToolDefinitions(gate: gate)
 
         // Root: files, projects, assets, tour.
         let filesRuntime = BackendCompositionDeckToolsFilesRuntime(scope: scope, restoreContext: restore)
@@ -279,6 +281,7 @@ extension NativeCompositionProduction {
             sessionRecording: sessionSimulator?.recording,
             macPictures: .init(authorize: { [lifecycle = sessions.lifecycle, runtime = hoot.runtime] caller in
                 if caller.kind == .session, let id = caller.sessionID { return await lifecycle.isUnconfinedLocalSession(id) }
+                if caller.standsInForHoot { return true }
                 guard caller.kind == .local else { return false }
                 guard let id = caller.sessionID else { return true }
                 guard runtime.isCopilotSession(id), let chat = runtime.structuredChat else { return false }
@@ -286,9 +289,10 @@ extension NativeCompositionProduction {
             }, displays: { await NativeMacScreen.sessionPictureRows() }, screenshot: { id in
                 let shot = try await NativeMacScreen.shot(id, forLocalSession: true)
                 try Task.checkCancellation()
-                let name = id == BackendDeckToolsMacPictures.appWindowID ? BackendSharedBrand.name : id
+                var name = id == BackendDeckToolsMacPictures.appWindowID ? BackendSharedBrand.name : id
+                if case .window(let number)? = BackendMacAppTarget.parse(id), let app = await NativeMacAppWindows.shared.appName(number) { name = app }
                 return try await installedDevices.manager.saveScreenshot(shot, name: name, suffix: "-" + UUID().uuidString).wireValue
-            }),
+            }, appWindows: .init(service: NativeMacAppWindows.shared)),
             workers: browser.workers, workerMetadata: BackendCompositionDeckToolsWorkerMetadata(browser: {
                 try await MainActor.run { try NativeCompositionRoot.shared.browserForComposition().service }
             }, signIns: browser.signIns), liftRequest: lift)

@@ -543,7 +543,8 @@ public actor BackendCloudChatsUploader {
         guard let head = try? JSONDecoder().decode(HeadAnswer.self, from: data) else { return }
         for held in head.sessions ?? [] {
             var session = state.sessions[held.session] ?? Session()
-            if held.binned == true { session.binned = true }
+            // Also false: a chat put back from the Bin on another device is copied again.
+            if let binned = held.binned { session.binned = binned }
             for (name, stream) in held.streams ?? [:] {
                 var mine = session.streams[name] ?? Stream()
                 let gen = stream.gen ?? mine.gen, length = stream.length ?? 0
@@ -1123,6 +1124,28 @@ public actor BackendCloudChatsUploader {
         }
         return true
     }
+    /// fix11 C12: the account's chats in the Bin, wherever they were binned (names and times only, never text), for the
+    /// Bin page by hand. nil = not read (offline, or a service that does not list them yet).
+    /// Fails open: the Bin then shows this Mac's own removed chats, as before; the log says why, once per launch.
+    public func binned() async -> [BackendCloudChatsBinned]? {
+        struct Answer: Decodable { let chats: [BackendCloudChatsBinned]? }
+        let why: String
+        switch await call("GET", "/chats/bin") {
+        case .ok(let data):
+            if let answer = try? JSONDecoder().decode(Answer.self, from: data) { return answer.chats ?? [] }
+            why = "its answer was not understood"
+        case .refused(let status, let code, _):
+            why = "the service answered \(status)" + (code.map { " " + $0 } ?? "")
+        case .lost:
+            return nil   // offline: the next look asks again
+        }
+        if !binnedProblemSaid {
+            binnedProblemSaid = true
+            CloudSyncDiagnostics.shared.info("chats: the Cloud's Bin list could not be read (" + why + "); the Bin shows this Mac's own removed chats")
+        }
+        return nil
+    }
+    private var binnedProblemSaid = false
 
     // MARK: Step 2: switching a session to another Mac
 

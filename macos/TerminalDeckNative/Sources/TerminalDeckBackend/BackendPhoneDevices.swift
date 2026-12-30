@@ -191,9 +191,15 @@ public actor BackendPhoneDevices {
     /// One switch: Asad may still choose to let Look-only phones watch (add `.look`).
     public static let macWatchLevels: Set<BackendINT2PhoneAccessLevel> = [.work, .full]
     public static let macWatchRefused = "Watching this Mac's screen needs Work or Full control. Change this phone's access on the Mac (Devices)."
+    static let watchRefused = "This phone's access no longer lets it watch this. Change it on the Mac (Devices)."
     /// The level check for watching or taking a still of this Mac; a Mac without levels admits only the person's own device.
     static func mayWatchMac(_ context: BackendRemoteHostContext) -> Bool {
         context.phoneAccess.map { macWatchLevels.contains($0) } ?? (context.kind == .mine)
+    }
+    /// The same for a view already open, by the device's level now (nil: its access is off).
+    static func mayWatch(_ device: String, _ level: BackendINT2PhoneAccessLevel?) -> Bool {
+        guard let level, level.permits("sims.watch") else { return false }
+        return !isMac(device) || macWatchLevels.contains(level)
     }
     static func mayWakeMac(_ context: BackendRemoteHostContext) -> Bool {
         context.phoneAccess.map { $0 == .full } ?? (context.kind == .mine)
@@ -301,6 +307,8 @@ public actor BackendPhoneDevices {
     /// One phone watching one device.
     struct WatchKey: Hashable, Sendable { let connection: UUID; let device: String }
     struct Watch {
+        /// This view and no other of the same screen: a closed view's worker may still run when the phone opened it again.
+        let token = UUID()
         var fps: Int
         var stream: (any BackendPhoneDeviceStream)?
         var pump: Task<Void, Never>?
@@ -364,10 +372,17 @@ public actor BackendPhoneDevices {
 
     let source: Source
     var watches: [WatchKey: Watch] = [:]
-    private var stills: [String: Still] = [:]
+    private(set) var stills: [String: Still] = [:]
+    /// How long a still is kept for annotating (ms). Not dropped with the connection: a phone that reconnects while the
+    /// person still draws sends the same still. (Changed only by tests.)
+    var stillLife = 15.0 * 60_000
+    func keepStills(milliseconds: Double) { stillLife = milliseconds }
+    private func dropStill(_ token: String) { stills[token] = nil }
     private var inputs: [String: Task<Void, Never>] = [:]
     private(set) var pendingInputs: [String: Int] = [:]
     private var signIns: [WatchKey: BackendMacSignInAttempt] = [:]
+    /// The level a connection's device was set to while connected (nothing for one never changed).
+    private var changedAccess: [UUID: BackendINT2PhoneAccessLevel?] = [:]
     /// Mouse buttons (with where they went down) and key codes another Mac holds down on this Mac, per connection and
     /// display (Reviewer, 31 Oct): when its view ends for any reason, they are let go, so nothing stays pressed here.
     struct Held: Sendable { var buttons: [String: (x: Double, y: Double)] = [:]; var keys: Set<Int> = []; var at = (x: 0.5, y: 0.5) }
@@ -631,8 +646,13 @@ public actor BackendPhoneDevices {
         }
         let name = row["name"].string ?? id
         let phone = await source.phoneName(context)
+        // Lowered while the list and the name were read: not opened after all.
+        if let now = changedAccess[context.connectionID], !Self.mayWatch(id, now) {
+            throw NativeRPCError(code: "access-denied", message: Self.isMac(id) ? Self.macWatchRefused : Self.watchRefused)
+        }
         guard watches[key] == nil else { return [try state(id, "live", note: "")] }
-        watches[key] = Watch(fps: fps, started: source.clock(), name: phone, deviceName: name)
+        let view = Watch(fps: fps, started: source.clock(), name: phone, deviceName: name), token = view.token
+        watches[key] = view
         if Self.isMac(id) { watches[key]?.mac = true }
         let cursor = Self.isMac(id) && message["cursor"].bool == true && source.pointer != nil
         watches[key]?.cursor = cursor
@@ -649,15 +669,15 @@ public actor BackendPhoneDevices {
                         try await source.stream(id, row)
                     }
                 }
-                guard let self, await self.opened(key, stream) else { await stream.stop(); return }
+                guard let self, await self.opened(key, token, stream) else { await stream.stop(); return }
                 if cursor { await stream.drawsPointer(true) }
                 try? await source.send(key.connection, try self.state(id, "live", note: ""))
-                await self.pump(key, stream)
+                await self.pump(key, token, stream)
             } catch is CancellationError {
             } catch {
                 guard let self else { return }
                 let words = (error as? NativeRPCError)?.message ?? (error as? MacScreenAvailability.Failure)?.message ?? error.localizedDescription
-                await self.ended(key, why: words)
+                await self.ended(key, token, why: words)
             }
         }
         watches[key]?.pump = pump
@@ -668,25 +688,32 @@ public actor BackendPhoneDevices {
         try .init(.simsState, fields: [.init("id", .string(id)), .init("state", .string(state)), .init("note", .string(String(note.prefix(400))))])
     }
 
-    private func opened(_ key: WatchKey, _ stream: any BackendPhoneDeviceStream) -> Bool {
-        guard watches[key] != nil else { return false }
+    /// The view a worker was started for is still there.
+    private func mine(_ key: WatchKey, _ token: UUID) -> Bool { watches[key]?.token == token }
+
+    private func opened(_ key: WatchKey, _ token: UUID, _ stream: any BackendPhoneDeviceStream) -> Bool {
+        guard mine(key, token) else { return false }
         watches[key]?.stream = stream
         return true
     }
 
-    /// The stream ended by itself (or never opened): the phone is told, the watch forgotten.
-    private func ended(_ key: WatchKey, why: String) async {
+    /// The stream ended by itself (or never opened): the phone is told, the watch forgotten. `token`: the view whose
+    /// worker says so; nothing happens when another view took its place.
+    private func ended(_ key: WatchKey, _ token: UUID? = nil, why: String) async {
+        if let token, !mine(key, token) { return }
         signIns[key]?.cancel()
         guard let watch = watches.removeValue(forKey: key) else { return }
         watch.waiter?.resume.resume()
         watch.pointerTask?.cancel()
         if watch.recording { discardRecording(key, watch) }
         await watch.stream?.stop()
-        try? await source.send(key.connection, try state(key.device, "ended", note: why.isEmpty ? "The device stopped." : why))
+        // Opened again while this one stopped: "ended" would close the new view on the phone.
+        if watches[key] == nil { try? await source.send(key.connection, try state(key.device, "ended", note: why.isEmpty ? "The device stopped." : why)) }
         if Self.isMac(key.device) { releaseHeld(key); await reportMac() }
     }
 
-    func stopWatch(_ key: WatchKey) async {
+    func stopWatch(_ key: WatchKey, _ token: UUID? = nil) async {
+        if let token, !mine(key, token) { return }
         signIns[key]?.cancel()
         guard let watch = watches.removeValue(forKey: key) else { return }
         watch.pump?.cancel()
@@ -729,7 +756,7 @@ public actor BackendPhoneDevices {
             watch.waiter?.resume.resume()
             watch.pointerTask?.cancel()
             await watch.stream?.stop()
-            try? await source.send(key.connection, try state(key.device, "ended", note: why))
+            if watches[key] == nil { try? await source.send(key.connection, try state(key.device, "ended", note: why)) }
             releaseHeld(key)
         }
         await reportMac()
@@ -740,6 +767,22 @@ public actor BackendPhoneDevices {
         for key in Array(touches.keys) { liftFinger(key) }
         for key in Array(watches.keys) { await stopWatch(key) }
         for key in Array(held.keys) { releaseHeld(key) }
+        stills = [:]
+    }
+
+    /// This device's access was changed on the Mac: a view its new level no longer allows ends now, with the reason, and
+    /// nothing it held down on this Mac stays pressed.
+    func accessChanged(_ connection: UUID, level: BackendINT2PhoneAccessLevel?) async {
+        changedAccess.updateValue(level, forKey: connection)
+        for key in Array(watches.keys) where key.connection == connection {
+            guard Self.mayWatch(key.device, level) else {
+                liftFinger(key)
+                watches[key]?.pump?.cancel()
+                await ended(key, why: Self.isMac(key.device) ? Self.macWatchRefused : Self.watchRefused)
+                continue
+            }
+            if level != .full, Self.isMac(key.device) { releaseHeld(key) }
+        }
     }
 
     /// The connection closed: everything it watched stops.
@@ -750,18 +793,19 @@ public actor BackendPhoneDevices {
         // Held without a watch (the watch ended first): let go too.
         for key in held.keys where key.connection == connection { releaseHeld(key) }
         for key in lanes.keys where key.connection == connection { lanes[key] = nil }
+        changedAccess[connection] = nil
     }
 
     /// The screen for one viewer: hardware H.264 on the link (item 61), or the watch ends.
-    private func pump(_ key: WatchKey, _ stream: any BackendPhoneDeviceStream) async {
+    private func pump(_ key: WatchKey, _ token: UUID, _ stream: any BackendPhoneDeviceStream) async {
         if Self.isMac(key.device), let control = source.macControlNow,
            let phase = await source.macState?(), ["locked", "signing-in"].contains(phase), !(await control(key.connection)) {
-            await ended(key, why: "The lock screen needs your own device with Full control.")
+            await ended(key, token, why: "The lock screen needs your own device with Full control.")
             return
         }
         let first = await stream.pixels(within: 2)
-        if case .unsupported = first { await ended(key, why: Self.cannotShow); return }
-        await pumpVideo(key, stream, first: first)
+        if case .unsupported = first { await ended(key, token, why: Self.cannotShow); return }
+        await pumpVideo(key, token, stream, first: first)
     }
 
     /// Item 61 (Asad: "only the changed part updates … when I move something it shows after some time"): every new
@@ -770,7 +814,7 @@ public actor BackendPhoneDevices {
     /// sent part by part, so the next change overtakes it — Reviewer M1/M2); then nothing until the screen changes. A
     /// phone asking again gets a keyframe at once, even on a still screen. An encoder that keeps failing ends the watch
     /// (Reviewer S2; no pictures since 3 Nov).
-    private func pumpVideo(_ key: WatchKey, _ stream: any BackendPhoneDeviceStream, first: BackendPhoneDevicePixelsAnswer) async {
+    private func pumpVideo(_ key: WatchKey, _ token: UUID, _ stream: any BackendPhoneDeviceStream, first: BackendPhoneDevicePixelsAnswer) async {
         var pending: BackendPhoneDevicePixels?
         var last: BackendPhoneDevicePixels?
         var owesStill = false
@@ -782,18 +826,18 @@ public actor BackendPhoneDevices {
         var retried: CVPixelBuffer?
         switch first {
         case .pixels(let pixels): pending = pixels
-        case .ended: await ended(key, why: await stream.endReason()); return
+        case .ended: await ended(key, token, why: await stream.endReason()); return
         default: break
         }
-        guard let watch = watches[key] else { return }
+        guard let watch = watches[key], watch.token == token else { return }
         let encoder = BackendPhoneVideoEncoder(bitrate: watch.pacer.bitrate, fps: watch.fps)
         watches[key]?.videoEncoder = encoder
         defer { encoder.invalidate() }
-        while !Task.isCancelled, watches[key] != nil {
+        while !Task.isCancelled, mine(key, token) {
             if Self.isMac(key.device), let state = await source.macState?() {
                 if state == MacReach.State.locked.rawValue || state == MacReach.State.signingIn.rawValue {
                     if let control = source.macControlNow, !(await control(key.connection)) {
-                        await ended(key, why: "The lock screen needs your own device with Full control.")
+                        await ended(key, token, why: "The lock screen needs your own device with Full control.")
                         return
                     }
                 }
@@ -802,6 +846,7 @@ public actor BackendPhoneDevices {
                     try? await source.send(key.connection, .init(.simsState, fields: [.init("id", .string(key.device)),
                         .init("state", .string(state)), .init("note", .string(phase.words))]))
                 }
+                guard mine(key, token) else { return }
             }
             if watches[key]?.videoResend == true, pending == nil, let cached = last {
                 watches[key]?.videoResend = false
@@ -811,7 +856,7 @@ public actor BackendPhoneDevices {
                 if case .pixels(let pixels) = await stream.pixels(within: 0) { pending = pixels; continue }
                 if await stream.isStarting() { last = nil; owesStill = false; encoder.requestKey(); continue }
                 // A phone asked again on a still screen: the last picture as a keyframe.
-                switch await sendStill(key, encoder, cached, stream: stream) {
+                switch await sendStill(key, token, encoder, cached, stream: stream) {
                 case .gone: return
                 case .overtaken(let pixels): pending = pixels
                 case .sent: owesStill = false
@@ -824,27 +869,28 @@ public actor BackendPhoneDevices {
                 case .unchanged:
                     if await stream.isStarting() { last = nil; owesStill = false; encoder.requestKey(); continue }
                     guard owesStill, let last else { continue }
-                    await room(key)
-                    guard !Task.isCancelled, watches[key] != nil else { return }
+                    await room(key, token)
+                    guard !Task.isCancelled, mine(key, token) else { return }
                     if case .pixels(let pixels) = await stream.pixels(within: 0) { pending = pixels; continue }
                     owesStill = false
-                    switch await sendStill(key, encoder, last, stream: stream) {
+                    switch await sendStill(key, token, encoder, last, stream: stream) {
                     case .gone: return
                     case .overtaken(let pixels): pending = pixels
                     case .sent: break
                     }
                     continue
                 case .ended, .unsupported:
-                    await ended(key, why: await stream.endReason()); return
+                    await ended(key, token, why: await stream.endReason()); return
                 }
             }
-            await room(key)
-            guard !Task.isCancelled, let plan = plan(key) else { return }
+            await room(key, token)
+            guard !Task.isCancelled, mine(key, token), let plan = plan(key) else { return }
             let wait = plan.next - source.clock()
             if wait > 1 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000)) }
             guard !Task.isCancelled, let pace = watches[key]?.pacer else { return }
             // The newest picture by now.
             if case .pixels(let pixels) = await stream.pixels(within: 0) { pending = pixels }
+            guard mine(key, token) else { return }
             guard let pixels = pending else { continue }
             pending = nil
             watches[key]?.videoResend = false
@@ -855,8 +901,8 @@ public actor BackendPhoneDevices {
                 if !produced, failures >= Self.videoFailuresBeforeEnd {
                     // VideoToolbox cannot encode here (a virtual machine, an odd pixel format): said plainly, no pictures.
                     encoder.invalidate()
-                    watches[key]?.videoEncoder = nil
-                    await ended(key, why: Self.cannotShow)
+                    if mine(key, token) { watches[key]?.videoEncoder = nil }
+                    await ended(key, token, why: Self.cannotShow)
                     return
                 }
                 encoder.requestKey()
@@ -865,7 +911,7 @@ public actor BackendPhoneDevices {
             produced = true
             last = pixels
             owesStill = true
-            if !(await pushVideo(key, frame, capturedAt: pixels.capturedAt)) { return }
+            if !(await pushVideo(key, token, frame, capturedAt: pixels.capturedAt)) { return }
         }
     }
 
@@ -874,12 +920,12 @@ public actor BackendPhoneDevices {
     /// The still frame of `pixels`: at most about two link-seconds and never more than `stillHardCap` (Reviewer M2), sent
     /// part by part at the link's pace; a new picture before the last part abandons it (the phone drops a frame whose
     /// parts did not all come) and is handed back to go at once (Reviewer M1). The next moving frame is a keyframe.
-    private func sendStill(_ key: WatchKey, _ encoder: BackendPhoneVideoEncoder, _ pixels: BackendPhoneDevicePixels,
+    private func sendStill(_ key: WatchKey, _ token: UUID, _ encoder: BackendPhoneVideoEncoder, _ pixels: BackendPhoneDevicePixels,
                            stream: any BackendPhoneDeviceStream) async -> StillOutcome {
-        guard let pace = watches[key]?.pacer else { return .gone }
+        guard mine(key, token), let pace = watches[key]?.pacer else { return .gone }
         let budget = Self.stillBudget(bitrate: pace.bitrate)
         guard let frame = await encoder.stillFrame(pixels.buffer, maxBytes: budget) else { return .sent }
-        guard var watch = watches[key] else { return .gone }
+        guard var watch = watches[key], watch.token == token else { return .gone }
         let messages = Self.videoMessages(id: key.device, seq: watch.seq + 1, frame, capturedAt: pixels.capturedAt, partChars: Self.stillPartChars)
         guard !messages.isEmpty else { return .sent }
         watch.seq += 1
@@ -895,10 +941,11 @@ public actor BackendPhoneDevices {
                 // ahead of the next change's first frame (seen 2 Nov at twice the rate).
                 let seconds = chars * 0.75 * 8 / max(500_000, watches[key]?.pacer.bitrate ?? pace.bitrate)
                 if case .pixels(let newer) = await stream.pixels(within: seconds) {
+                    guard mine(key, token) else { return .gone }
                     watches[key]?.sentAt[seq] = nil; watches[key]?.sentBytes[seq] = nil; watches[key]?.stillSeqs.remove(seq)
                     return .overtaken(newer)
                 }
-                guard !Task.isCancelled, watches[key] != nil else { return .gone }
+                guard !Task.isCancelled, mine(key, token) else { return .gone }
                 // M5: on the link, never more than about one part waiting on `td.rel`: the still then crosses at the
                 // link's own pace (on a slow or lossy path that can be far below the believed bitrate), and a keyframe
                 // that follows it waits behind one part at most, not the whole picture (measured 2 Nov, 2 % loss
@@ -907,14 +954,16 @@ public actor BackendPhoneDevices {
                 while let video = await source.linkVideo?(key.connection), video.queuedStill > UInt64(Self.stillPartChars),
                       source.clock() < waitUntil {
                     if case .pixels(let newer) = await stream.pixels(within: 0.01) {
+                        guard mine(key, token) else { return .gone }
                         watches[key]?.sentAt[seq] = nil; watches[key]?.sentBytes[seq] = nil; watches[key]?.stillSeqs.remove(seq)
                         return .overtaken(newer)
                     }
-                    guard !Task.isCancelled, watches[key] != nil else { return .gone }
+                    guard !Task.isCancelled, mine(key, token) else { return .gone }
                 }
+                guard mine(key, token) else { return .gone }
             }
             // The still's own channel on the link: it must arrive whole.
-            do { try await deliver(key, message, lane: .still) } catch { await stopWatch(key); return .gone }
+            do { try await deliver(key, message, lane: .still) } catch { await stopWatch(key, token); return .gone }
         }
         return .sent
     }
@@ -927,8 +976,8 @@ public actor BackendPhoneDevices {
 
     /// Sends one encoded moving picture (in parts when large); false when the connection is gone. A frame the phones
     /// could not join (more than `mostParts` parts) is never sent: the next one is a keyframe instead (Reviewer M2).
-    private func pushVideo(_ key: WatchKey, _ frame: BackendPhoneVideoEncoder.Frame, capturedAt: Double) async -> Bool {
-        guard var watch = watches[key] else { return false }
+    private func pushVideo(_ key: WatchKey, _ token: UUID, _ frame: BackendPhoneVideoEncoder.Frame, capturedAt: Double) async -> Bool {
+        guard var watch = watches[key], watch.token == token else { return false }
         let messages = Self.videoMessages(id: key.device, seq: watch.seq + 1, frame, capturedAt: capturedAt)
         guard !messages.isEmpty else { watch.videoEncoder?.requestKey(); return true }
         watch.seq += 1
@@ -946,8 +995,10 @@ public actor BackendPhoneDevices {
         let video = await source.linkVideo?(key.connection)
         let split = video != nil && video?.reliableOnly == false && !watch.reliableVideo   // deltas on td.rt, keyframes on td.rel
         var onLink = false
+        guard mine(key, token) else { return false }
         do { for message in messages { onLink = try await deliver(key, message, lane: frame.key || !split ? .still : .moving) } }
-        catch { await stopWatch(key); return false }
+        catch { await stopWatch(key, token); return false }
+        guard mine(key, token) else { return false }
         if onLink, split {
             if frame.key { watches[key]?.keyGate = watch.seq } else { watches[key]?.movingSeqs.insert(watch.seq) }
         }
@@ -1026,9 +1077,9 @@ public actor BackendPhoneDevices {
     /// On the link (M5) also until the phone acked the last keyframe (`keyGate`) and while more than about 100 ms of
     /// the bitrate waits on the channel the moving frames take: a frame is then held before it is made, never made and
     /// left to expire in a queue (which the phone would only see as a gap, if a later frame got through at all).
-    private func room(_ key: WatchKey) async {
+    private func room(_ key: WatchKey, _ token: UUID) async {
         var waitedForQueue = false
-        while let watch = watches[key], !Task.isCancelled {
+        while let watch = watches[key], watch.token == token, !Task.isCancelled {
             let now = source.clock()
             // M5: deltas `td.rt` gave up on never come back acked, and a slow path may let none through at all, so the
             // phone never sees a gap to ask about (measured 2 Nov, 5 % loss through TURN: one frame shown in 8 s, no ask).
@@ -1057,6 +1108,8 @@ public actor BackendPhoneDevices {
                 watches[key]?.keyGate = nil
             }
             if watch.videoEncoder != nil, let video = await source.linkVideo?(key.connection) {
+                // Closed (or opened anew) while the link was asked: nothing is left to wait for.
+                guard mine(key, token) else { return }
                 let backlog = video.reliableOnly || watch.reliableVideo ? video.queuedStill : video.queuedMoving
                 if backlog > UInt64(max(16_000, watch.pacer.bitrate / 8 * 0.1)) {
                     waitedForQueue = true
@@ -1065,6 +1118,7 @@ public actor BackendPhoneDevices {
                 }
                 watches[key]?.backlogged = waitedForQueue
             }
+            guard mine(key, token) else { return }
             let lost = watch.sentAt.filter { now - $0.value > Self.lostAfter }.map(\.key)
             for seq in lost { watches[key]?.sentAt[seq] = nil; watches[key]?.sentBytes[seq] = nil; watches[key]?.stillSeqs.remove(seq) }
             if let now = watches[key] {
@@ -1082,6 +1136,8 @@ public actor BackendPhoneDevices {
     private func waitForAck(_ key: WatchKey, longest: UInt64 = 500_000_000) async {
         let token = UUID()
         await withCheckedContinuation { (resume: CheckedContinuation<Void, Never>) in
+            // No view to keep the wait on: nothing would ever end it.
+            guard watches[key] != nil else { resume.resume(); return }
             watches[key]?.waiter?.resume.resume()
             watches[key]?.waiter = (token, resume)
             Task { [weak self] in
@@ -1556,19 +1612,30 @@ public actor BackendPhoneDevices {
     /// A full-size still kept for annotating, and a picture of it small enough to cross.
     func shot(rid: String, id: String) async throws -> BackendRemoteServerMessage {
         let shot = try await source.shot(id)
-        guard let image = Self.image(shot.png) else { throw NativeRPCError(code: "unavailable", message: "The screenshot could not be read.") }
         let wide = Self.isMac(id) ? 1_600 : 1_080
-        guard let preview = Self.encode(image, maxWidth: wide, quality: 75, maxBytes: Self.frameBudget) else {
+        // Reading the full-size picture and up to twelve JPEG tries: beside this actor, so no phone's screen waits.
+        let read = await Self.offActor { () -> (width: Int, height: Int, jpeg: Data?)? in
+            guard let image = Self.image(shot.png) else { return nil }
+            return (image.width, image.height, Self.encode(image, maxWidth: wide, quality: 75, maxBytes: Self.frameBudget)?.jpeg)
+        }
+        guard let made = read else { throw NativeRPCError(code: "unavailable", message: "The screenshot could not be read.") }
+        guard let preview = made.jpeg else {
             throw NativeRPCError(code: "unavailable", message: "The screenshot could not be made small enough to send.")
         }
         let token = Self.token()
         let now = source.clock()
-        stills = stills.filter { now - $0.value.at < 15 * 60_000 }
+        stills = stills.filter { now - $0.value.at < stillLife }
         if stills.count >= 8, let oldest = stills.min(by: { $0.value.at < $1.value.at })?.key { stills[oldest] = nil }
-        stills[token] = Still(device: id, png: shot.png, width: image.width, height: image.height, at: now)
+        stills[token] = Still(device: id, png: shot.png, width: made.width, height: made.height, at: now)
+        // Gone when its time is over, not only at the next still.
+        let life = stillLife
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(life))
+            await self?.dropStill(token)
+        }
         return try .init(.simsShot, fields: [.init("rid", .string(rid)), .init("id", .string(id)), .init("shot", .string(token)),
-            .init("w", .number(Double(image.width))), .init("h", .number(Double(image.height))),
-            .init("data", .string(preview.jpeg.base64EncodedString()))])
+            .init("w", .number(Double(made.width))), .init("h", .number(Double(made.height))),
+            .init("data", .string(preview.base64EncodedString()))])
     }
 
     /// Keeps what Pick offers on a still and makes its `sims.elements` frame.
@@ -1636,7 +1703,7 @@ public actor BackendPhoneDevices {
         let source = self.source, connection = context.connectionID
         Task {
             do {
-                guard let png = Self.drawn(still.png, marks: marks) else { throw NativeRPCError(code: "unavailable", message: "The marks could not be drawn.") }
+                guard let png = await Self.offActor({ Self.drawn(still.png, marks: marks) }) else { throw NativeRPCError(code: "unavailable", message: "The marks could not be drawn.") }
                 let said = try await source.deliver(.init(deviceID: id, deviceName: row?["name"].string ?? "", platform: row?["platform"].string ?? "ios",
                     kind: row?["kind"].string ?? "simulator", png: png, width: still.width, height: still.height, note: note, to: to,
                     picks: picks, app: still.inspection.app, screen: still.inspection.screen))
@@ -1754,6 +1821,9 @@ public actor BackendPhoneDeviceStillStream: BackendPhoneDeviceStream {
     private var last = Data()
     private var stopped = false
     private var why = ""
+    /// Failed screenshots in a row, over every call (the callers ask in short slices), and when the last one counted.
+    private var failures = 0
+    private var failedAt: ContinuousClock.Instant?
 
     public init(interval milliseconds: Int = 200, capture: @escaping @Sendable () async throws -> Data) {
         self.capture = capture; interval = UInt64(milliseconds) * 1_000_000
@@ -1762,18 +1832,25 @@ public actor BackendPhoneDeviceStillStream: BackendPhoneDeviceStream {
     /// The screenshot as raw pixels for the video encoder, when the screen changed (a still device sends nothing new).
     public func pixels(within seconds: Double) async -> BackendPhoneDevicePixelsAnswer {
         let deadline = Date().addingTimeInterval(seconds)
-        var failures = 0
         while !stopped, !Task.isCancelled {
             do {
                 let data = try await capture()
-                failures = 0
+                failures = 0; failedAt = nil
                 if data != last, let image = BackendPhoneDevices.image(data), let buffer = BackendPhoneDeviceStillStream.buffer(image) {
                     last = data
                     return .pixels(BackendPhoneDevicePixels(buffer, capturedAt: Date().timeIntervalSince1970 * 1_000))
                 }
             } catch {
-                failures += 1
-                if failures >= 3 { why = (error as? BackendAppSessionError)?.localizedDescription ?? error.localizedDescription; stopped = true; return .ended }
+                // Counted at most once per `interval`: a few quick asks during one hiccup are one failure.
+                let now = ContinuousClock.now
+                if failedAt.map({ now - $0 >= .nanoseconds(Int64(interval)) }) ?? true { failures += 1; failedAt = now }
+                // The caller decides whether the view ends with it (`stop`) or still waits for the direct screen; asked
+                // again, it counts from the start.
+                if failures >= 3 {
+                    why = (error as? BackendAppSessionError)?.localizedDescription ?? error.localizedDescription
+                    failures = 0; failedAt = nil
+                    return .ended
+                }
             }
             if Date() >= deadline { return .unchanged }
             try? await Task.sleep(nanoseconds: min(interval, UInt64(max(0, deadline.timeIntervalSinceNow) * 1_000_000_000) + 1))
@@ -1817,7 +1894,8 @@ extension BackendPhoneDevices {
         let devices = BackendPhoneDevices(source: source)
         let lease = try await endpoint.installFeatures(ownerID: ownerID, features: [await devices.feature()] + (source.record == nil ? [] : [await devices.recordFeature()])
                                                            + (source.touch == nil ? [] : [await devices.touchFeature()]),
-                                                       connectionClosed: { [weak devices] id in await devices?.connectionClosed(id) })
+                                                       connectionClosed: { [weak devices] id in await devices?.connectionClosed(id) },
+                                                       accessChanged: { [weak devices] id, level in await devices?.accessChanged(id, level: level) })
         return Installation(devices: devices, lease: lease)
     }
 }
@@ -1845,8 +1923,10 @@ extension BackendRemoteProtocol {
             return m.setting("rid", .string(try rid())).setting("id", .string(try device())).setting("on", .bool(try r.boolean("on", reason: "sims.power without on")))
         case "sims.watch":
             m = m.setting("id", .string(try device()))
-                .setting("maxWidth", .number(min(2560, max(160, floor(try r.finite("maxWidth", reason: "sims.watch without a width") + 0.5)))))
-                .setting("quality", .number(min(90, max(10, floor(try r.finite("quality", reason: "sims.watch without a quality") + 0.5)))))
+            // Both from the JPEG pictures' time (gone since 3 Nov) and read by nothing: Windows sends no `quality`, and a
+            // refused frame closes the whole connection.
+            try r.optional("maxWidth", into: &m) { .number(min(2560, max(160, floor(try r.finite("maxWidth", reason: "sims.watch with an unusable width") + 0.5)))) }
+            try r.optional("quality", into: &m) { .number(min(90, max(10, floor(try r.finite("quality", reason: "sims.watch with an unusable quality") + 0.5)))) }
             // At most 60 a second (the phone asks 30 for this Mac). 9 Nov: a simulator or emulator too (it was at most 24,
             // Reviewer 31 Oct, from the JPEG pictures' time; it is hardware H.264 paced by the link now, like this Mac).
             try r.optional("fps", into: &m) { .number(min(Double(BackendPhoneDevices.mostPace), max(1, floor(try r.finite("fps", reason: "sims.watch with an unusable fps"))))) }

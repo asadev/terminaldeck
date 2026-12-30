@@ -217,6 +217,11 @@ public enum BackendCloudManagerTools {
         return (try? await access.knownFolder(context, folder)) != nil
     }
 
+    /// The copy of a file in the Cloud is as closed to an access key as the file itself.
+    static func closedToKey(_ item: BackendCloudContents.Item) -> Bool {
+        guard [.instructionFiles, .cloudFolder, .artifacts].contains(item.kind) else { return false }
+        return BackendKeyClosedFiles().closes((item.place.map { $0 + "/" } ?? "") + item.name)
+    }
     static func run(_ id: String, _ args: NativeRPCValue, caller: BackendDeckToolsAppCaller, access: BackendDeckToolsAppAccess,
                     context: BackendMCPCallContext, actions: Actions, door: BackendCloudDeleteDoor) async throws -> NativeRPCValue {
         func done(_ value: NativeRPCValue) async throws -> NativeRPCValue {
@@ -275,6 +280,9 @@ public enum BackendCloudManagerTools {
             let opened = try await actions.read(try ref(args), text(args, "version"))
             guard !BackendCloudNoteIdentity.isBin(opened.item.state) else { throw notFound(try ref(args)) }
             if opened.item.kind == .passwords { return BackendDeckToolsSupport.object([("item", itemWire(opened.item)), ("text", .null)]) }
+            if caller.kind == .key, closedToKey(opened.item) {
+                return BackendDeckToolsSupport.object([("item", itemWire(opened.item)), ("text", .null), ("note", .string(BackendKeyClosedFiles.sentence(opened.item.name)))])
+            }
             // CLOUD-FILES-5: an instruction file's text only for a caller whose reach includes that project's folder (the
             // person here always; an AI app's key only for the folders it was given). Otherwise no text (as a saved password).
             if opened.item.kind == .instructionFiles, opened.text != nil,
@@ -391,6 +399,8 @@ public struct BackendCloudDeleteDoor: Sendable {
         case "project-secret-files": return "Project secret files"
         case "saved-passwords": return "Saved passwords"
         case "mcp-servers": return "MCP servers"
+        case "custom-cli-agents": return "Custom AI programs"
+        case "dashboard-layouts": return "Dashboard layouts"
         case BackendCloudChatsDeleteOwner.kind: return "Sessions and chats"
         default: return kind
         }

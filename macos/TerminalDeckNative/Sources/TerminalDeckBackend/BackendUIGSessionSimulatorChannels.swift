@@ -19,7 +19,11 @@ public enum BackendUIGSessionSimulatorChannels {
                 try requireLocalUI(context)
                 let args = context.argument(0, in: arguments)
                 let sessionID = try args["sessionId"].requireString("sessionId", nonempty: true)
-                try await attachments.refresh(service: service)
+                if channel == "session-simulator:device" {
+                    // Touches, keys and pictures never wait for a device list: a device that ends says so itself
+                    // (`deviceExited`), and a missed end is found by this look beside them, at most twice a minute.
+                    Task { try? await attachments.refresh(service: service, maximumAge: 30) }
+                } else { try await attachments.refresh(service: service) }
                 // The session's first or second device; any other number is refused, never converted.
                 guard let slot = args["slot"].isNullish ? 0 : NativeNumber.integer(args["slot"].number, in: BackendUIGSessionSimulatorAttachments.slots) else {
                     throw BackendUIGSessionSimulatorAttachments.refused("A session can show at most two devices.")

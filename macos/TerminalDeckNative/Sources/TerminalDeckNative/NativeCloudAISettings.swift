@@ -22,9 +22,9 @@ enum NativeCloudAISettings {
     init(_ production: NativeCompositionProduction) { self.production = production }
   }
   static func factory(production: NativeCompositionProduction,
-    requireWriter: @escaping @Sendable () throws -> Void) -> @Sendable (String, String) -> any CloudSecretsLogicalStore {
+    requireWriter: @escaping @Sendable () throws -> Void) -> @Sendable (String, String, CloudSyncStore) -> any CloudSecretsLogicalStore {
     let source = Source(production), dataRoot = production.root.dataRoot
-    return { subjectHash, device in
+    return { subjectHash, device, sync in
       let stateRoot = NativeProjectSecretFiles.stateRoot(dataRoot)
       let foldersFile = dataRoot.appendingPathComponent("cloud/" + subjectHash + "/boot-folders.json")
       let owner = BackendCloudAISettingsStore(stateRoot: stateRoot.appendingPathComponent("ai-settings"),
@@ -36,6 +36,10 @@ enum NativeCloudAISettings {
         }, resolveProject: { project, root in
           _ = try await NativeCloudBootPlaces.resolveProject(project, root: root, file: foldersFile)
         }, requireWriter: requireWriter, serviceClock: { await NativeProjectSecretFiles.deleteIdentity()?.at },
+          level: {
+            let catchingUp = await MainActor.run { NativeCloudAccount.shared.snapshot.catchingUp }
+            return BackendCloudAISettingsStore.level(catchingUp: catchingUp, sync: sync)
+          },
           availability: { on in await setAvailable(on, subjectHash: subjectHash) })
       let vanished = BackendCloudKeysVanished(who: { id, seen, gone in
         guard let path = await owner.path(id) else { return .cannotKnow }
@@ -52,7 +56,7 @@ enum NativeCloudAISettings {
   }
   private static func context(source: Source, foldersFile: URL, device: String) async throws -> BackendCloudAISettingsStore.Context {
     guard let production = source.production, let sessions = production.sessions else { throw CloudFailure.unavailable }
-    guard NativeCloudBrainRegistration.rowsHere(production.root.dataRoot).contains(CloudBootFilesFormat.inventoryRow) else { throw CloudFailure.gateClosed }
+    // AI program settings belong to saved passwords. The Instruction files switch controls boot files only.
     guard let registry = BackendPROJRegistry.installed else { throw CloudFailure.unavailable }
     _ = try await registry.projects()
     _ = try await NativeCloudBootPlaces.checkedProfileList()

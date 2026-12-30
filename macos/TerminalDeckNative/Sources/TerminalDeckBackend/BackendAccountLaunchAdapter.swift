@@ -31,9 +31,11 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
     }
     /// 18 Oct (#89, #527): the sessions running as this account (its login or its home), with the title they started
     /// under, and whether a launch with it is still starting. A session whose agent has ended no longer counts, even
-    /// while its helpers finish and before its seat is released.
+    /// while its helpers finish and before its seat is released. A session switched onto this account in place counts
+    /// too: its seat is served as this account now, whatever it was started with.
     public func sessionsUsing(_ id: String) -> (sessions: [(id: String, title: String)], starting: Bool) {
-        let running = sessions.filter { !endedSessions.contains($0.key) && ($0.value.login.id == id || $0.value.home.id == id) }
+        let running = sessions.filter { !endedSessions.contains($0.key) && ($0.value.login.id == id || $0.value.home.id == id
+            || broker.tickets.sessionSeat($0.key)?.serving == id) }
         return (running.keys.sorted().map { (id: $0, title: sessionTitles[$0] ?? "") },
                 reservations.values.contains { $0.login.id == id || $0.home.id == id })
     }
@@ -84,8 +86,11 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         for profile in try await profiles.list(provider: "codex") {
             guard !BackendAPIAccountRecord.isAPIAccountID(profile.id) else { continue }
             guard await profiles.managed(profile) else { continue }
-            try await codex.settle(profile)
-            if try await vault.read(accountID: profile.id, slot: "file:auth.json") != nil { try await profiles.markSlotKept(id: profile.id, slot: "file:auth.json") }
+            // One account's folder that cannot be written is that account's trouble, never every session's.
+            do {
+                try await codex.settle(profile)
+                if try await vault.read(accountID: profile.id, slot: "file:auth.json") != nil { try await profiles.markSlotKept(id: profile.id, slot: "file:auth.json") }
+            } catch { NSLog("%@", "a Codex account's saved login could not be prepared, the others go on: " + error.localizedDescription) }
         }
     }
     /// 12 Oct: a broker that started with the vault off comes up as soon as the saved logins open
@@ -133,6 +138,17 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         }
         return false
     }
+    /// The settings files Claude Code itself reads for a session: the account's own, this Mac's managed ones, and the
+    /// session folder's two, where a project names its own key helper, Bedrock or Vertex.
+    static func claudeSettings(folder: String, project: String?) -> [NativeRPCValue] {
+        var files = [folder + "/settings.json", "/Library/Application Support/ClaudeCode/managed-settings.json"]
+        if let project, project.hasPrefix("/") { files += [project + "/.claude/settings.json", project + "/.claude/settings.local.json"] }
+        return files.map { path in
+            guard let data = try? BackendAccountFiles.boundedRead(URL(fileURLWithPath: path), maximum: 1_048_576),
+                  let value = try? NativeRPCValue.parseJSON(data), value.fields != nil else { return .object([]) }
+            return value
+        }
+    }
     /// The refusal, decided in order: the cached state says signed out; no other way in is present; a fresh read
     /// (never the cache) still says signed out.
     public static func refusal(_ login: BackendAccountProfile, check: SignInCheck, environment: [String: String],
@@ -164,7 +180,9 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         // the agent-settings step prepared for, or BackendAGSLaunchBinding.requireAccount refuses the launch).
         let login = try await BackendDefaultClaudeLogin.$environmentOverrides.withValue(context.environmentOverrides) {
             try await BackendDefaultClaudeLogin.$asksForChoice.withValue(context.fromWindow) {
-                try await profiles.resolve(sessionProfileID: input.profileId, projectPath: input.cwd, provider: provider.id)
+                try await BackendDefaultClaudeLogin.$sessionFolder.withValue(input.cwd) {
+                    try await profiles.resolve(sessionProfileID: input.profileId, projectPath: input.cwd, provider: provider.id)
+                }
             }
         }
         guard login.provider == provider.id else { throw BackendAccountFailure("This account belongs to a different agent.") }
@@ -174,21 +192,17 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
             guard BackendAccountSignInStorage.ownsFolder(login, configuration: configuration), api.appName == configuration.appName else {
                 throw BackendAccountFailure("This API account belongs to another copy of the app.")
             }
-            try await BackendAPIAccountCLI.prepare(api, path: loginPath, inherited: configuration.inheritedEnvironment)
+            try await BackendAPIAccountCLI.prepare(api, executable: provider.command, path: loginPath, inherited: configuration.inheritedEnvironment)
             if api.requiresKey { _ = try BackendAPIAccountKeychain.read(api) }
             remove.formUnion(BackendAPIAccountEnvironment.stripped)
         }
         if api == nil, provider.id == "claude", let check = signInCheck {
             // What this session's Claude Code will see: the app's inherited environment and the launch's overrides
             // (the login shell adds only display settings, BackendSessionEnvironment.loginShellSettings), and the
-            // account's own settings files plus the machine's managed settings.
+            // account's own settings files, the session folder's, and the machine's managed settings.
             let seen = configuration.inheritedEnvironment.merging(context.environmentOverrides) { _, override in override }
             let folder = login.system ? configuration.systemDirectory("claude") : login.configDir
-            let settings = [folder + "/settings.json", "/Library/Application Support/ClaudeCode/managed-settings.json"].map { path -> NativeRPCValue in
-                guard let data = try? BackendAccountFiles.boundedRead(URL(fileURLWithPath: path), maximum: 1_048_576),
-                      let value = try? NativeRPCValue.parseJSON(data), value.fields != nil else { return .object([]) }
-                return value
-            }
+            let settings = Self.claudeSettings(folder: folder, project: input.cwd)
             if let refused = await Self.refusal(login, check: check, environment: seen, settings: settings) { throw refused }
         }
         let loginManaged = await profiles.managed(login)
@@ -303,7 +317,9 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         sessions[session.id] = reservation; reservations[id] = nil
         sessionTitles[session.id] = session.title; endedSessions.remove(session.id)
         boundReservations[id] = session.id
-        try await profiles.markUsed(id: reservation.login.id, projectPath: session.cwd)
+        // The session runs already: a "last used" note that cannot be saved never takes it down.
+        do { try await profiles.markUsed(id: reservation.login.id, projectPath: session.cwd) }
+        catch { NSLog("%@", "the account's last use could not be saved: " + error.localizedDescription) }
     }
     public func abandon(_ account: BackendAccountLaunch) async {
         guard let id = account.reservationID else { return }
@@ -344,7 +360,7 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
         }
         return profile
     }
-    public struct DeleteResult: Sendable { public let removed: Bool; public let filesDeleted: Bool; public let credentialsRetained: Bool; public let warning: String? }
+    public struct DeleteResult: Sendable { public let removed: Bool; public let filesDeleted: Bool; public let credentialsRetained: Bool; public let warning: String?; public var backup: String? = nil }
     public func deleteProfile(id: String, deleteFiles: Bool = false) async throws -> DeleteResult {
         let call = BackendArrivalAccountCall.current
         if BackendArrivalAccountCall.isArrival, call == nil { throw CloudFailure.unavailable }
@@ -376,12 +392,21 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
             if call != nil, try owner.find(id) != profile { throw CloudFailure.versionChanged }
             return try owner.removeMetadata(id: id)
         }
-        let deleted = deleteFiles ? try await profiles.arrivalCommit(call, context: context) { owner in
-            if call != nil, try owner.find(id) != nil { throw CloudFailure.versionChanged }
-            return try owner.deleteManagedDirectory(profile)
-        } : false
-        let retained = BackendAccountProfileStatus.credentialsRetained(keptInApp: keptInApp, forgot: warning == nil, filesDeleted: deleted, isolation: isolation)
-        return DeleteResult(removed: true, filesDeleted: deleted, credentialsRetained: retained, warning: warning)
+        let forgot = warning == nil
+        var folder = BackendAccountProfileStore.RemovedFolder(deleted: false, backup: nil)
+        if deleteFiles {
+            do {
+                folder = try await profiles.arrivalCommit(call, context: context) { owner in
+                    if call != nil, try owner.find(id) != nil { throw CloudFailure.versionChanged }
+                    return try owner.deleteManagedDirectory(profile)
+                }
+            } catch {
+                if call != nil { throw error }
+                warning = [warning, "The account was removed, but its folder stays at \(profile.configDir). " + error.localizedDescription].compactMap { $0 }.joined(separator: " ")
+            }
+        }
+        let retained = BackendAccountProfileStatus.credentialsRetained(keptInApp: keptInApp, forgot: forgot, filesDeleted: folder.deleted, isolation: isolation)
+        return DeleteResult(removed: true, filesDeleted: folder.deleted, credentialsRetained: retained, warning: warning, backup: folder.backup)
     }
     /// A folded copy is removed only after its folder can be kept in a backup.
     /// A failed vault forget leaves the entry and folder in place.
@@ -405,12 +430,13 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
             }
         }
         let backup = try BackendAccountCopyBackup.archive(profile, configuration: configuration)
+        let removed: (removed: Bool, backup: String?)
         do {
             if profile.promised { try await vault.forget(accountID: id) }
             if profile.provider == "codex" { try await codex.forget(profile) }
             _ = try await profiles.removeMetadata(id: id)
             await broker.revoke(accountID: id)
-            return (true, backup?.path)
+            removed = (true, backup?.path)
         } catch {
             // Only this account's old slots are restored; another account's
             // concurrent refresh is never overwritten by a whole-vault rollback.
@@ -424,6 +450,9 @@ public actor BackendAccountLaunchAdapter: BackendAccountLaunchResolver {
             }
             throw error
         }
+        // Only now: a removal that failed above needs the login back in its folder.
+        if let backup { try BackendAccountCopyBackup.stripLogin(profile.provider, in: backup) }
+        return removed
     }
 
     /// Root stops owned CLI children first, then calls this, then closes the

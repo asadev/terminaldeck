@@ -26,6 +26,11 @@ struct CloudRecordsWiringUITests {
         #expect(model.records == nil)
         let entries = try await model.toolEntries(visible: { true })
         #expect(entries.isEmpty)
+        // 27 Dec: rows that are being built on this Mac have their tool in the list already; closed Cloud has none.
+        let coming = try await model.toolEntries(expected: true, visible: { true })
+        #expect(coming.map(\.0.id) == ["cloud.versions"])
+        let closed = try await model.toolEntries(expected: true, visible: { false })
+        #expect(closed.isEmpty)
         // A refresh with nothing built changes nothing.
         let parts = NativeCloudFeatureParts()
         model.refresh()

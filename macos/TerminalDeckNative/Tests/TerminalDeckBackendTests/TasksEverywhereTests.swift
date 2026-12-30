@@ -34,12 +34,12 @@ struct TasksEverywhereTests {
 
     @Test func aTaskWhoseProjectHadNoFolderHereIsFiledUnderItAndGetsTheFolderLater() async throws {
         let clock = CloudLeanFixture.Clock()
-        let projectsA = CloudLeanFixture.Box([BackendCloudKindsProject(id: "imatch", folders: ["/Users/a/imatch"])])
-        let projectsB = CloudLeanFixture.Box([BackendCloudKindsProject(id: "imatch", folders: [])])
+        let projectsA = CloudLeanFixture.Box([BackendCloudKindsProject(id: "island", folders: ["/Users/a/island"])])
+        let projectsB = CloudLeanFixture.Box([BackendCloudKindsProject(id: "island", folders: [])])
         let a = try await Self.side(CloudLeanFixture.deviceA, clock, projects: projectsA)
         let b = try await Self.side(CloudLeanFixture.deviceB, clock, projects: projectsB)
         defer { CloudKindsTests.cleanup(a, b) }
-        _ = try await a.tasks.put(CloudKindsTests.task("f", title: "Filed", project: "/Users/a/imatch/app"), now: true)
+        _ = try await a.tasks.put(CloudKindsTests.task("f", title: "Filed", project: "/Users/a/island/app"), now: true)
         let startedA = try await CloudLeanFixture.start(a.adapters, on: a.mac)
         let startedB = try await CloudLeanFixture.start(b.adapters, on: b.mac)
         try await CloudKindsTests.settle(a, startedA.activation, b, startedB.activation, first: (startedA.sent, startedB.sent))
@@ -47,21 +47,21 @@ struct TasksEverywhereTests {
         // No folder on B yet: still filed under its project (never Independent, never another project).
         let arrived = try #require(try await b.tasks.byID("local:f"))
         #expect(arrived.value["project"].string == "")
-        #expect(BackendTaskStateView.taskView(arrived, agents: [], all: [])["projectId"].string == "imatch")
+        #expect(BackendTaskStateView.taskView(arrived, agents: [], all: [])["projectId"].string == "island")
 
         // A task that arrived before this build (project ref kept, no projectId, no folder) is filed by the ref.
         try await b.tasks.cloudKindsWrite(CloudKindsTests.task("old", title: "Older arrival").setting("project", .string(""))
-            .setting("cloudProjectRef", .object([.init("projectId", .string("imatch"))])).setting("sessionId", .null), trash: false)
+            .setting("cloudProjectRef", .object([.init("projectId", .string("island"))])).setting("sessionId", .null), trash: false)
         let older = try #require(try await b.tasks.byID("local:old"))
-        #expect(BackendTaskStateView.taskView(older, agents: [], all: [])["projectId"].string == "imatch")
+        #expect(BackendTaskStateView.taskView(older, agents: [], all: [])["projectId"].string == "island")
 
         // The project gets its folder on B: both tasks take it at the next pass, and nothing of local:f travels back.
-        projectsB.value = [BackendCloudKindsProject(id: "imatch", folders: ["/Users/b/imatch"])]
+        projectsB.value = [BackendCloudKindsProject(id: "island", folders: ["/Users/b/island"])]
         let back = try await CloudLeanFixture.sync(startedB.activation, on: b.mac)
         #expect(!CloudLeanFixture.text(back).contains("local:f "))
         for id in ["local:f", "local:old"] {
             let row = try #require(try await b.tasks.byID(id)?.value)
-            #expect(row["project"].string == "/Users/b/imatch" && row["projectId"].string == "imatch", "\(id)")
+            #expect(row["project"].string == "/Users/b/island" && row["projectId"].string == "island", "\(id)")
         }
         #expect(!CloudLeanFixture.text(back).contains("/Users/b"), "A folder path never travels")
     }
@@ -189,6 +189,83 @@ struct TasksEverywhereTests {
         try await CloudLeanFixture.deliver(try await CloudLeanFixture.sync(startedA.activation, on: a.mac), from: a.mac.device, to: b.taskAdapter)
         #expect(try await systemsB.cloudConnectionRows().isEmpty)
         #expect(try tokensB.read("cts-0123456789") == nil)
+    }
+
+    /// C83 (22 Dec 2026): a connection that arrives while Cloud has not finished starting on this Mac (the delete-rule
+    /// gate is closed) is not dropped without a word: it waits with a plain line and is placed at the next pass after
+    /// the gate opens. Its token never comes with it.
+    @Test func aConnectionThatArrivesBeforeCloudIsReadyWaitsAndIsPlacedOnceItIs() async throws {
+        let clock = CloudLeanFixture.Clock()
+        let gateB = CloudLeanFixture.Box(false)
+        let a = try await Self.side(CloudLeanFixture.deviceA, clock)
+        let b = try await CloudKindsTests.side(CloudLeanFixture.deviceB, clock: clock)
+        b.taskOwner.configureDeleteRule(gate: { gateB.value }, macNames: Self.names)
+        defer { CloudKindsTests.cleanup(a, b) }
+        let tokensB = BackendConnectedTasksMemorySecrets()
+        let systemsA = try await Self.connected(a, secrets: BackendConnectedTasksMemorySecrets())
+        let systemsB = try await Self.connected(b, secrets: tokensB)
+        try await systemsA.cloudPutConnection(.object([.init("id", .string("cts-c83waits01")), .init("name", .string("Tracker")),
+            .init("url", .string("https://tasks.example.com/mcp")), .init("enabled", .bool(true)), .init("changes", .string("ask")),
+            .init("markDone", .bool(false)), .init("createdAt", .number(1))]))
+        await a.taskOwner.setConnectedSystems(systemsA, links: nil)
+        await b.taskOwner.setConnectedSystems(systemsB, links: nil)
+        let startedA = try await CloudLeanFixture.start(a.adapters, on: a.mac)
+        let startedB = try await CloudLeanFixture.start(b.adapters, on: b.mac)
+        let entity = BackendCloudKindsTasks.systemKind.entity("cts-c83waits01")
+        #expect(startedA.sent.contains { $0.entityId == entity })
+        _ = try await CloudLeanFixture.deliver(startedA.sent, from: a.mac.device, to: b.taskAdapter)
+
+        // Gate closed on B: not placed yet, and it says why in plain words (no id, no code).
+        #expect(try await systemsB.cloudConnectionRows().isEmpty)
+        let waiting = try await b.taskAdapter.listing().waiting.filter { $0.record == entity }
+        #expect(waiting.map(\.reason) == [BackendCloudKindsTasks.waitsForCloudHere])
+
+        // Cloud finishes starting on B: the next pass places it by itself, and the waiting line goes.
+        gateB.value = true
+        _ = try await CloudLeanFixture.sync(startedB.activation, on: b.mac)
+        let rows = try await systemsB.cloudConnectionRows()
+        #expect(rows.count == 1 && rows.first?["url"].string == "https://tasks.example.com/mcp" && rows.first?["name"].string == "Tracker")
+        #expect(try tokensB.read("cts-c83waits01") == nil, "The token never comes with the connection")
+        #expect(try await b.taskAdapter.listing().waiting.allSatisfy { $0.record != entity })
+    }
+
+    /// C83, the state an earlier version left on the Mac mini: the connection's version is in this Mac's sync store,
+    /// but it was never placed and nothing waits. The fixed build looks at it again by itself and places it.
+    @Test func aConnectionAnEarlierVersionDroppedSilentlyIsPlacedByItself() async throws {
+        let clock = CloudLeanFixture.Clock()
+        let projectsB = CloudLeanFixture.Box<[BackendCloudKindsProject]>([])
+        let a = try await Self.side(CloudLeanFixture.deviceA, clock)
+        let b = try await Self.side(CloudLeanFixture.deviceB, clock, projects: projectsB)
+        defer { CloudKindsTests.cleanup(a, b) }
+        let systemsA = try await Self.connected(a, secrets: BackendConnectedTasksMemorySecrets())
+        let systemsB = try await Self.connected(b, secrets: BackendConnectedTasksMemorySecrets())
+        try await systemsA.cloudPutConnection(.object([.init("id", .string("cts-c83stuck01")), .init("name", .string("Tracker")),
+            .init("url", .string("https://tasks.example.com/mcp")), .init("enabled", .bool(true)), .init("changes", .string("ask")),
+            .init("markDone", .bool(false)), .init("createdAt", .number(1))]))
+        await a.taskOwner.setConnectedSystems(systemsA, links: nil)
+        await b.taskOwner.setConnectedSystems(systemsB, links: nil)
+        let startedA = try await CloudLeanFixture.start(a.adapters, on: a.mac)
+        let startedB = try await CloudLeanFixture.start(b.adapters, on: b.mac)
+        let entity = BackendCloudKindsTasks.systemKind.entity("cts-c83stuck01")
+        let op = try #require(startedA.sent.first { $0.entityId == entity })
+
+        // The stuck state: received into B's store (as the older apply did), never shown, no waiting line.
+        let version = try CloudBrainMergeVersion(payload: op.payload.raw)
+        try b.mac.store.receive(try CloudBrainRecordKey(domain: BackendCloudKindsTasks.domain, entity: entity),
+            [CloudBrainMergeRevision(node: .init(opId: op.opId, parents: op.parents, device: a.mac.device, time: op.createdAt,
+                baseline: version.baseline), version: version)], table: BackendCloudKindsTasks.systemKind.table)
+        #expect(try b.mac.store.unplacedEntities(domain: BackendCloudKindsTasks.domain) == [entity])
+        #expect(try await systemsB.cloudConnectionRows().isEmpty)
+        #expect(try await b.taskAdapter.listing().waiting.isEmpty)
+
+        // A new run (or any change of what the plans depend on, here a project) looks at it again: placed.
+        projectsB.value = [BackendCloudKindsProject(id: "island", folders: [])]
+        _ = try await CloudLeanFixture.sync(startedB.activation, on: b.mac)
+        let rows = try await systemsB.cloudConnectionRows()
+        #expect(rows.count == 1 && rows.first?["url"].string == "https://tasks.example.com/mcp")
+        #expect(try b.mac.store.unplacedEntities(domain: BackendCloudKindsTasks.domain).isEmpty)
+        // A plain task is never swept this way (only the kinds an older plan could drop).
+        #expect(await b.taskOwner.cloudLooksAgainIfUnplaced(entity: "task:local:x") == false)
     }
 
     /// A CRM task link of another Mac (tasks sent to that Mac's own address) shows a plain line here, by name.

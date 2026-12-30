@@ -129,7 +129,7 @@ struct CloudContentsUITests {
         let model = NativeCloudContentsModel(account: account, read: { nil })
         let built = try #require(BackendCloudContentsBuilder.build(contents: F.contents(now: now), snapshot: F.snapshot(now: now), names: F.names, now: now))
         model.show(built.model, handles: built.handles)
-        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/cloud-view").resolvingSymlinksInPath()
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/cloud-view").resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let size = NSSize(width: 1120, height: 760)
         let shots: [(String, BackendCloudContents.Kind, String?)] = [

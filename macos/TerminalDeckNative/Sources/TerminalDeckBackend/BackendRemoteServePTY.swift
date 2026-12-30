@@ -6,15 +6,20 @@ import TerminalDeckNativeCore
 public struct BackendRemoteServePTYEvent: Sendable {
     public let sequence: UInt64
     public let event: BackendSessionEvent
-    public init(sequence: UInt64, event: BackendSessionEvent) { self.sequence = sequence; self.event = event }
+    /// 24 Dec: the session was redrawn for a new size, for the how-manieth time: whoever has an earlier screen of it
+    /// open needs its saved screen afresh.
+    public let redrawn: Int?
+    public init(sequence: UInt64, event: BackendSessionEvent, redrawn: Int? = nil) { self.sequence = sequence; self.event = event; self.redrawn = redrawn }
 }
 public struct BackendRemoteServePTYSnapshot: Sendable {
     public let sequence: UInt64
     public let session: BackendSessionMeta
     public let replay: String
     public let status: BackendSessionStatus
-    public init(sequence: UInt64, session: BackendSessionMeta, replay: String, status: BackendSessionStatus) {
-        self.sequence = sequence; self.session = session; self.replay = replay; self.status = status
+    /// 24 Dec: how many clean redraws are in it (`BackendRemoteServePTYEvent.redrawn`).
+    public let redrawn: Int
+    public init(sequence: UInt64, session: BackendSessionMeta, replay: String, status: BackendSessionStatus, redrawn: Int = 0) {
+        self.sequence = sequence; self.session = session; self.replay = replay; self.status = status; self.redrawn = redrawn
     }
 }
 /// Real manager and deterministic fake expose the same serialized boundary.
@@ -35,6 +40,9 @@ public protocol BackendRemoteServePTYSource: Sendable {
     func viewerSizes(_ id: String) -> BackendTerminalViewers?
     /// Called after any change of a session's size or owner.
     func observeSizes(_ callback: @escaping @Sendable (String) -> Void) -> NativeRPCSubscription
+    /// 24 Dec: returns once the session's saved screen is the finished one for its size (`BackendTerminalRedraw`).
+    /// False when nothing was redrawn that way.
+    func cleanScreen(_ id: String) async -> Bool
 }
 
 extension BackendRemoteServePTYSource {
@@ -45,6 +53,7 @@ extension BackendRemoteServePTYSource {
         return true
     }
     public func viewerSizes(_ id: String) -> BackendTerminalViewers? { nil }
+    public func cleanScreen(_ id: String) async -> Bool { false }
     public func observeSizes(_ callback: @escaping @Sendable (String) -> Void) -> NativeRPCSubscription {
         NativeRPCSubscription(id: UUID()) {}
     }

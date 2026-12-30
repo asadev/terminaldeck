@@ -501,9 +501,17 @@ extension NativeCompositionProduction {
                     return ((try? await BackendPROJRegistry.installed?.projects()) ?? []).contains { $0.lead == "agent:" + worker.agentID }
                 }
                 return false
-            }, deleteActor: { [sessions, store] native in
+            }, deleteActor: { [sessions, store, authority] native in
                 // Delete rule (L6 edit 3): a task or agent deleted by an AI carries this Mac, the session's and agent's
                 // NAMES and one group per call.
+                let caller = try await authority.resolve(native).caller
+                if caller.kind == .key, native.sessionID.isEmpty {
+                    // A connected AI app signs with its own name, never as Hoot. One that stands in for Hoot fills the
+                    // session's place too, which the Bin entry of an AI must have.
+                    let name = BackendCloudContentsWords.plain(caller.keyName) ?? "An AI app"
+                    return try await BackendCloudDeleteDoor.aiActor(names: .init(session: caller.standsInForHoot ? name : nil, agent: name),
+                                                                    door: NativeCloudDeleteToolDoor.live())
+                }
                 let session = sessions.manager.list().first { $0.id == native.sessionID }
                 var agent = session?.profileName
                 if agent == nil, !native.sessionID.isEmpty, let worker = try await store.bySession(native.sessionID) { agent = worker.agentID == "hoot" ? "Hoot" : nil }

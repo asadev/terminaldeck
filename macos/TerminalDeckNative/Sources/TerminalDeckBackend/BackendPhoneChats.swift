@@ -16,6 +16,9 @@ public actor BackendPhoneChats {
     /// The app's chat engine, as closures, so the adapter is tested without a live helper.
     public struct Engine: Sendable {
         public var read: @Sendable (String) async throws -> NativeRPCValue
+        /// The stored events after a sequence number, oldest first, at most `storedPage`: what a phone reads back through.
+        /// Nil: only what `read` gives.
+        public var readAfter: (@Sendable (_ chat: String, _ sequence: Int) async throws -> NativeRPCValue)?
         public var isChat: @Sendable (String) async -> Bool
         public var say: @Sendable (String, String) async throws -> Void
         public var interrupt: @Sendable (String) async throws -> Void
@@ -76,6 +79,8 @@ public actor BackendPhoneChats {
     public static let filesCapability = "chats.files"
     /// The most events one frame carries; the phone keeps the newest 600.
     static let maxEvents = 600
+    /// The most events one read of the chat's history gives.
+    public static let storedPage = 500
 
     private let engine: Engine
     private let host: Host
@@ -83,6 +88,10 @@ public actor BackendPhoneChats {
     private let beat: Duration
     private var watching: [UUID: [String: BackendRemoteHostContext]] = [:]
     private var scheduled: Set<String> = []
+    /// When a watched chat's next page may go (connection and chat): the whole page goes on every change, so a large one
+    /// goes less often (`pageBytesPerSecond`); a small one at every beat, as before.
+    private var notBefore: [String: Date] = [:]
+    static let pageBytesPerSecond = 128.0 * 1024
 
     public init(engine: Engine, host: Host, beat: Duration = .milliseconds(200), now: @escaping @Sendable () -> Date = { Date() }) {
         self.engine = engine; self.host = host; self.beat = beat; self.now = now
@@ -122,7 +131,7 @@ public actor BackendPhoneChats {
 
     func handle(_ message: BackendRemoteClientMessage, context: BackendRemoteHostContext) async throws -> [BackendRemoteServerMessage] {
         if message.type == "chats.new" { return [try await start(message, context: context)] }
-        if message.type == "chats.choices" { return [try await choices(message, reach: context.reach)] }
+        if message.type == "chats.choices" { return [try await choices(message, context: context)] }
         let chat = try message["id"].requireString("chat", nonempty: true)
         guard await engine.isChat(chat) else {
             return [try .error(code: "unknown-session", message: "That chat is no longer on this Mac.")]
@@ -269,12 +278,23 @@ public actor BackendPhoneChats {
     /// The New session form's lists for one folder, bounded (a list bomb never reaches a phone).
     /// The Mac's last New session folder is the owner's own path: it goes only to a device that may start there
     /// (the owner's device, or a guest whose given folders hold it), never as news of a folder outside its grant.
-    private func choices(_ message: BackendRemoteClientMessage, reach: BackendRemoteDeviceReach) async throws -> BackendRemoteServerMessage {
-        let rid = try message["rid"].requireString("request", nonempty: true)
+    /// A guest is answered for its given folders only, and hears only of the logins it may pick, by the rule of
+    /// "Switch account" (`account.read`): with Full control those shared with it (`reach.accounts`), below that none.
+    private func choices(_ message: BackendRemoteClientMessage, context: BackendRemoteHostContext) async throws -> BackendRemoteServerMessage {
+        let rid = try message["rid"].requireString("request", nonempty: true), reach = context.reach
+        if let folder = message["cwd"].string, !reach.unrestricted, !reach.folders.contains(where: { BackendRemoteTrustStore.within($0, folder) }) {
+            return try .init(.error, fields: [.init("code", .string("unauthorized")), .init("rid", .string(rid)),
+                .init("message", .string("This Mac is not offering that folder to this device. Pick one from the list it sent."))])
+        }
         let lists = try await engine.choices(message["cwd"].string)
-        func bounded(_ key: String) -> NativeRPCValue { .array(Array((lists[key].elements ?? []).prefix(64))) }
-        var fields: [NativeRPCValue.Field] = [.init("rid", .string(rid)), .init("providers", bounded("providers")),
-                                              .init("accounts", bounded("accounts")), .init("agents", bounded("agents"))]
+        let picks = context.kind == .mine || Self.fullControl(context)
+        func shared(_ login: String?) -> Bool { picks && (reach.accounts?.contains(login ?? "") ?? true) }
+        func bounded(_ rows: [NativeRPCValue]) -> NativeRPCValue { .array(Array(rows.prefix(64))) }
+        let providers = (lists["providers"].elements ?? []).map { row -> NativeRPCValue in
+            shared(row["defaultAccount"].string) ? row : .object((row.fields ?? []).filter { $0.key != "defaultAccount" })
+        }
+        var fields: [NativeRPCValue.Field] = [.init("rid", .string(rid)), .init("providers", bounded(providers)),
+            .init("accounts", bounded((lists["accounts"].elements ?? []).filter { shared($0["id"].string) })), .init("agents", bounded(lists["agents"].elements ?? []))]
         if let preferred = lists["defaultProvider"].string { fields.append(.init("defaultProvider", .string(preferred))) }
         if let mode = lists["openAs"].string, ["chat", "terminal"].contains(mode) { fields.append(.init("openAs", .string(mode))) }
         // 14 Nov (lead's decision: the phone follows the Mac's page): true only when a start's "Before it changes files"
@@ -310,19 +330,33 @@ public actor BackendPhoneChats {
     /// same bounds as Hoot's phone events (one conversation, text up to 64 KiB, tool input up to 16 KiB).
     /// The newest page (`before` nil: the watch and every push, `reset`), or the page that ends just before event
     /// `before` (`older`). Each page says where it starts among all the conversation's events (`first`) and how many
-    /// there are (`total`), so a phone can ask for the page before it.
+    /// there are (`total`), so a phone can ask for the page before it. Places are the chat's own sequence numbers (what
+    /// was stored before this event), so they reach through the whole history and never move when new events come.
     /// `budget` (14 Nov phone link): a smaller frame while the connection's link is slow; the newest event always stays.
     public func conversation(_ chat: String, before: Int? = nil, budget: Int? = nil) async throws -> BackendRemoteServerMessage {
         // A picture's bytes never travel to a phone: each page carries its stand-in (BackendChatMedia), so a chat
         // with pictures still pages back through all of its history (28 Oct).
-        let snapshot = BackendChatMedia.slim(try await engine.read(chat))
+        var start = 0
+        let snapshot: NativeRPCValue
+        if let before, let readAfter = engine.readAfter {
+            let page = try await stored(chat, before: before, readAfter)
+            snapshot = page.snapshot; start = page.start
+        } else {
+            snapshot = BackendChatMedia.slim(try await engine.read(chat))
+            // A full read may not hold the beginning.
+            let rows = snapshot["events"].elements ?? []
+            if rows.count >= Self.storedPage { start = max(0, Self.sequence(rows.first) - 1) }
+        }
         let conversation = snapshot["conversationId"].string.flatMap { $0.isEmpty ? nil : $0 } ?? chat
-        let all = (snapshot["events"].elements ?? []).map { BackendChatMessageActions.phoneEvent(ChatRenderedContent.phoneEvent($0), actions: snapshot["messageActions"].elements ?? []) }.filter { event in
+        let all = (snapshot["events"].elements ?? []).map { BackendChatMessageActions.phoneEvent(ChatRenderedContent.phoneToolResult(ChatRenderedContent.phoneEvent($0)), actions: snapshot["messageActions"].elements ?? []) }.filter { event in
             guard let decoded = try? HootChatEvent(wire: event), decoded.conversationID == conversation else { return false }
             return (event["value"]["text"].string?.utf8.count ?? 0) <= 65536
                 && ((try? event["value"]["input"].encodedJSON().count) ?? 0) <= 16384
         }
-        let end = min(max(before ?? all.count, 0), all.count)
+        // Everything up to `before` when a page before is asked for.
+        let end = before.map { before in all.firstIndex { Self.sequence($0) > before } ?? all.count } ?? all.count
+        let last = max(Self.sequence(all.last), Int(snapshot["sequence"].number ?? 0))
+        func place(_ index: Int) -> Int { index == 0 ? start : index < all.count ? max(0, Self.sequence(all[index]) - 1) : last }
         var first = max(0, end - Self.maxEvents)
         var events = Array(all[first..<end])
         let busy = BackendHootChatStore.foreground(in: snapshot)
@@ -331,7 +365,7 @@ public actor BackendPhoneChats {
             var fields: [NativeRPCValue.Field] = [.init("id", .string(chat)), .init("conversationId", .string(conversation)),
                 .init("reset", .bool(before == nil)), .init("foreground", .bool(busy)), .init("busy", .bool(busy)), .init("events", .array(events)),
                 .init("renderedMessages", includeRendered ? ChatRenderedContent.phoneMessages(events) : .array([])),
-                .init("first", .number(Double(first))), .init("total", .number(Double(all.count)))]
+                .init("first", .number(Double(place(first)))), .init("total", .number(Double(last)))]
             if before != nil { fields.append(.init("older", .bool(true))) }
             return try .init(.chatsEvents, fields: fields)
         }
@@ -360,6 +394,28 @@ public actor BackendPhoneChats {
         return message
     }
 
+    private static func sequence(_ event: NativeRPCValue?) -> Int { event?["sequence"].number.map { Int($0) } ?? 0 }
+
+    /// The stored events up to `before`, read back in the engine's own pages until there is something to show, and the
+    /// place they start at (0: the beginning). A stretch of streamed pieces folds into its messages, as in the newest page.
+    private func stored(_ chat: String, before: Int,
+                        _ readAfter: @Sendable (String, Int) async throws -> NativeRPCValue) async throws -> (snapshot: NativeRPCValue, start: Int) {
+        var low = max(0, before), raw: [NativeRPCValue] = [], rows: [NativeRPCValue] = [], snapshot = NativeRPCValue.object([])
+        for _ in 0..<12 {
+            let from = max(0, low - Self.storedPage)
+            snapshot = BackendChatMedia.slim(try await readAfter(chat, from))
+            raw = (snapshot["events"].elements ?? []).filter { Self.sequence($0) > from && Self.sequence($0) <= low } + raw
+            rows = raw
+            // A history that begins later answers with its newest events instead: nothing is stored before those.
+            low = snapshot["reset"].bool == true ? 0 : from
+            if raw.contains(where: { $0["kind"].string == HootChatKind.textDelta.rawValue }) {
+                rows = BackendHootChatStore.projectedRoutingHistory(raw.compactMap { try? HootChatEvent(wire: $0) }).map(\.wireValue)
+            }
+            if low == 0 || rows.count >= 40 { break }
+        }
+        return (snapshot.setting("events", .array(rows)), low)
+    }
+
     /// The chat engine published a change. Every phone watching that chat gets its current conversation, at most
     /// once per beat while an answer streams.
     public func published(_ chat: String) {
@@ -367,8 +423,9 @@ public actor BackendPhoneChats {
             let key = connection.uuidString + "|" + chat
             guard !scheduled.contains(key) else { continue }
             scheduled.insert(key)
-            Task { [weak self, beat] in
-                try? await Task.sleep(for: beat)
+            let wait = max(beat, .seconds(max(0, notBefore[key]?.timeIntervalSince(now()) ?? 0)))
+            Task { [weak self] in
+                try? await Task.sleep(for: wait)
                 await self?.push(connection, chat)
             }
         }
@@ -382,12 +439,19 @@ public actor BackendPhoneChats {
             return
         }
         guard let frame = try? await conversation(chat, budget: await host.pageBudget?(connection)) else { return }
+        // Closed or no longer watched while the page was read: nothing is sent, and no pace is kept for it.
+        guard watching[connection]?[chat] != nil else { return }
+        let bytes = (try? frame.value.encodedJSON().count) ?? 0
+        notBefore[connection.uuidString + "|" + chat] = now().addingTimeInterval(Double(bytes) / Self.pageBytesPerSecond)
         do { try await host.send(connection, frame) } catch { watching[connection] = nil }
     }
 
     /// Which chats a connection watches (tests and diagnostics).
     func watched(by connection: UUID) -> Set<String> { Set(watching[connection]?.keys.map { $0 } ?? []) }
 
-    public func disconnected(_ connection: UUID) { watching[connection] = nil }
-    public func stop() { watching.removeAll(); scheduled.removeAll() }
+    public func disconnected(_ connection: UUID) {
+        watching[connection] = nil
+        notBefore = notBefore.filter { !$0.key.hasPrefix(connection.uuidString) }
+    }
+    public func stop() { watching.removeAll(); scheduled.removeAll(); notBefore.removeAll() }
 }

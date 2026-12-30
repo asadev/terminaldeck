@@ -26,6 +26,14 @@ final class ChatFileGrantTests: XCTestCase {
             _ = try await NativeGrantedFiles.paths([inside.path], authority: nil, context: context)
             XCTFail("Files were accepted without the app's file access.")
         } catch {}
+        // A picture in a folder of credentials: not for an access key, as before for everybody else.
+        let kept = project.appendingPathComponent("credentials/code.png")
+        try FileManager.default.createDirectory(at: kept.deletingLastPathComponent(), withIntermediateDirectories: true); try Data([1]).write(to: kept)
+        let open = try await NativeGrantedFiles.paths([kept.path], authority: authority, context: context); XCTAssertEqual(open, [kept.path])
+        do {
+            _ = try await NativeGrantedFiles.paths([kept.path], authority: .init { _ in .init(readRoots: [project], keyClosed: .init()) }, context: context)
+            XCTFail("A secret file was attached for an access key.")
+        } catch {}
     }
 
     func testWorktreeActionsReachOnlyTheChatsOwnWorktrees() {

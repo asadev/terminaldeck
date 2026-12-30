@@ -172,6 +172,10 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
             guard Self.lookup(shell, path: loginPath) != nil else {
                 throw BackendSessionFailure.unsupported("The configured login shell is not executable.")
             }
+            if let line = input.commandLine?.line {
+                let launch = BackendCommandLine.launch(shell: shell, line: line, path: loginPath)
+                return BackendProviderSpec(id: "shell", command: launch.command, args: launch.arguments, resumeArgs: [])
+            }
             // AGT: a restored shell tab whose AI was running resumes it, then stays the same login shell.
             let agent = input.shellAgent.map { AGTShellAgent(provider: $0.provider, conversationID: $0.conversationId, cwd: $0.cwd, updatedAt: 0) }
             return BackendProviderSpec(id: "shell", command: shell, args: AGTShellAgents.shellArguments(shell: shell, agent: agent), resumeArgs: [])
@@ -247,6 +251,18 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
         if let onPath {
             let probe = await versionProbe(onPath, environment: env)
             if probe.ok {
+                // C60/D05: Gemini's Upgrade puts the new copy in ~/.local/bin (Homebrew disabled its formula). An older
+                // Homebrew or PATH copy found first must not keep running: the newer official copy is the one used.
+                let official = URL(fileURLWithPath: home).appendingPathComponent(".local/bin/gemini").path
+                if id == "gemini", official != onPath, Self.lookup(official, path: "") != nil {
+                    let fresh = await versionProbe(official, environment: env)
+                    if fresh.ok, Self.isNewer(fresh.line, than: probe.line) {
+                        let result = Binary(id: id, onPath: onPath, runnable: official, version: fresh.line,
+                            broken: false, said: nil, usedAlternate: true, checkedAt: now)
+                        binaryCache[key] = result
+                        return result
+                    }
+                }
                 let result = Binary(id: id, onPath: onPath, runnable: onPath, version: probe.line,
                     broken: false, said: nil, usedAlternate: false, checkedAt: now)
                 binaryCache[key] = result
@@ -289,6 +305,22 @@ public actor BackendNativeProviders: BackendProviderLaunchResolver {
                 .first { !$0.isEmpty && !$0.hasPrefix("at ") }.map { String($0.prefix(200)) }
             return (result.succeeded && !spawnFailure, line)
         } catch { return (false, nil) }
+    }
+
+    /// Is the first dotted version number in `line` (for example "0.21.3") higher than the one in `other`? A line with
+    /// no version number is never newer.
+    nonisolated static func isNewer(_ line: String?, than other: String?) -> Bool {
+        func parts(_ text: String?) -> [Int]? {
+            guard let text, let range = text.range(of: #"\d+(\.\d+)+"#, options: .regularExpression) else { return nil }
+            return text[range].split(separator: ".").map { Int($0) ?? 0 }
+        }
+        guard let a = parts(line) else { return false }
+        guard let b = parts(other) else { return true }
+        for index in 0..<max(a.count, b.count) {
+            let x = index < a.count ? a[index] : 0, y = index < b.count ? b[index] : 0
+            if x != y { return x > y }
+        }
+        return false
     }
 
     public nonisolated static func lookup(_ command: String, path: String) -> String? {

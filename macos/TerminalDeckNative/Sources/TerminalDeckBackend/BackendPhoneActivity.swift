@@ -6,7 +6,9 @@ import TerminalDeckNativeCore
 /// `activity.watch {top}` starts a 2-second stream of `activity.sample` frames to that connection, `activity.unwatch`
 /// (or the connection closing) ends it. Nothing is read while no phone is watching: the clock exists only while
 /// someone has the page (or the Overview) on screen. `top: false` is the Overview's one-line glance, which skips the
-/// process table. A read at every access level, Look only included: watching is not acting.
+/// process table. A read at every access level, Look only included: watching is not acting. What is using the Mac most
+/// is named by session and project, so only the owner's own devices hear it: a guest, and a phone with Hoot only, get
+/// the totals.
 public actor BackendPhoneActivity {
     public static let messages: Set<String> = ["activity.watch", "activity.unwatch"]
     public static let capability = "activity"
@@ -37,10 +39,15 @@ public actor BackendPhoneActivity {
 
     func handle(_ message: BackendRemoteClientMessage, context: BackendRemoteHostContext) async throws -> [BackendRemoteServerMessage] {
         if message.type == "activity.unwatch" { disconnected(context.connectionID); return [] }
-        watchers[context.connectionID] = message["top"].bool ?? true
+        watchers[context.connectionID] = (message["top"].bool ?? true) && context.kind == .mine && context.phoneAccess != .hoot
         startClock()
         // The first frame at once, so the page is not empty for two seconds (its CPU fills in on the next beat).
         return [try Self.frame(await reader.sample(top: watchers[context.connectionID] ?? true))]
+    }
+
+    /// A phone set to Hoot only while it watches keeps the totals.
+    public func accessChanged(_ connection: UUID, level: BackendINT2PhoneAccessLevel?) {
+        if watchers[connection] == true, level == .hoot { watchers[connection] = false }
     }
 
     public func disconnected(_ connection: UUID) {

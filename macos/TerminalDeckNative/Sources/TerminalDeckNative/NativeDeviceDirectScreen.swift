@@ -1,5 +1,6 @@
 import AppKit
 import IOSurface
+import TerminalDeckBackend
 import TerminalDeckDirectMach
 import TerminalDeckNativeCore
 
@@ -305,6 +306,18 @@ import TerminalDeckNativeCore
         default:
             return send(input)
         }
+    }
+
+    /// A device tool's double tap, hold and drag, or pinch, in the frame of the app on screen; false when this path
+    /// cannot take it now.
+    func playFromTool(_ steps: [BackendAppDeviceTouchStep]) -> Bool {
+        guard let ready, !stopped, ready.touchNow else { return false }
+        for step in steps {
+            let line = SimDirectLine.touch(down: !step.up, step.fingers.map { ($0.x, $0.y) }, appFrame: true)
+            if step.atMs <= 0 { guard write(line) else { return false }; continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + step.atMs / 1000) { MainActor.assumeIsolated { _ = self.write(line) } }
+        }
+        return true
     }
 
     /// A named key with modifiers held around it (AI device tools); false when this path cannot take it.

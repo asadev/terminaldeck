@@ -116,7 +116,16 @@ public enum NativeTranscriptPaths {
             }
         }
         var seen = Set<String>()
-        return directories.filter { seen.insert($0).inserted }
+        return directories.filter { seen.insert($0).inserted && staysInDeviceHome($0) }
+    }
+    /// A store under `remote/device-home/<device>` is writable by that device's own sessions, which can swap its folders
+    /// for links at any time. Its history counts only while it really lies in that device's home; a link leading out (to
+    /// the owner's history or another device's) is no store at all. Every other store is unaffected.
+    static func staysInDeviceHome(_ config: String) -> Bool {
+        let parts = resolved(config).components(separatedBy: "/")
+        guard let index = parts.lastIndex(of: "device-home"), index > 0, parts[index - 1] == "remote", index + 1 < parts.count else { return true }
+        let home = canonical(parts[...index].joined(separator: "/")) + "/" + parts[index + 1]
+        return isDescendant(canonical(URL(fileURLWithPath: config).appendingPathComponent("projects").path), of: home)
     }
 
     public static func projectDirectories(_ cwd: String, scope: NativeTranscriptScope) throws -> [String] {
@@ -149,7 +158,8 @@ public enum NativeTranscriptPaths {
         let roots: [String]
         let directories: [String]?
         init(_ scope: NativeTranscriptScope, configs: [String]) throws {
-            roots = configs.map { canonical(URL(fileURLWithPath: $0).appendingPathComponent("projects").path) }
+            // Looked at again here: a device may have swapped its folder since the stores were listed.
+            roots = configs.filter(staysInDeviceHome).map { canonical(URL(fileURLWithPath: $0).appendingPathComponent("projects").path) }
             directories = try scope.projectFolders.map { permitted in
                 try permitted.flatMap { try projectDirectories($0, scope: scope, configs: configs) }.map(canonical)
             }

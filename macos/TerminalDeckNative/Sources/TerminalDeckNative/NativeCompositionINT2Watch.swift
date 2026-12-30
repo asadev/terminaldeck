@@ -9,7 +9,7 @@ extension NativeCompositionProduction {
             try? await registry.publish("agents-watch:changed", arguments: [], ownerID: BackendCompositionRoot.appOwnerID)
         })
         // AGT: the AI typed by hand into a shell tab is remembered on that tab (survives restarts).
-        let shells = BackendAGTShellAgents(dataRoot: root.dataRoot, changed: {
+        let shells = BackendAGTShellAgents(dataRoot: root.dataRoot, rootPID: { [manager = sessions.lifecycle.manager] in manager.pidOf($0) }, changed: {
             Task { try? await registry.publish(BackendAGTShellAgents.changedEvent, arguments: [], ownerID: BackendCompositionRoot.appOwnerID) }
         })
         BackendAGTShellAgents.install(shells)
@@ -63,7 +63,7 @@ extension NativeCompositionProduction {
             case .app(let rpc): try authority.requireLocalUI(rpc)
             case .mcp(let native):
                 let current = try await authority.resolve(native)
-                guard native.machineID.isEmpty, current.caller.actsAsOwner else {
+                guard native.machineID.isEmpty, current.caller.reachesOtherComputers else {
                     return .init(agents: [], tasks: [], notices: ["Connected-machine activity is outside this caller's access."])
                 }
             }
@@ -73,7 +73,7 @@ extension NativeCompositionProduction {
             let snapshot = AWAgentsWatchMachines.project(try await coordinator.view())
             try Task.checkCancellation()
             if case .mcp(let native) = caller {
-                guard try await authority.resolve(native).caller.actsAsOwner else {
+                guard try await authority.resolve(native).caller.reachesOtherComputers else {
                     throw NativeRPCError(code: "not-granted", message: "Connected-machine access was removed.")
                 }
             }

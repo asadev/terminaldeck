@@ -59,6 +59,7 @@ public final class BackendHOSTServer: @unchecked Sendable {
         self.paths = paths; self.manager = manager; self.launch = launch; self.onIdle = onIdle; self.replayWindow = replayWindow
         readSnapshot = snapshot
         self.resource = resource; self.chatUpdates = chatUpdates; self.beforeInput = beforeInput
+        _ = BackendHOSTPeer.requirement
         try paths.prepare(); secret = try paths.secret(create: false)
         ownerLock = try BackendHOSTFileLock(paths.directory.appendingPathComponent("owner.lock"))
         hello = .init(protocolVersion: BackendHOSTProtocol.version, hostVersion: hostVersion,
@@ -121,6 +122,7 @@ public final class BackendHOSTServer: @unchecked Sendable {
             DispatchQueue.global(qos: .utility).async { [self, connection] in
                 defer { withExtendedLifetime(connection) {} }
                 do {
+                    try BackendHOSTPeer.verify(fd)
                     let request = try BackendHOSTSocket.read(BackendHOSTProtocol.Request.self, from: fd,
                                                             maximum: BackendHOSTProtocol.maximumRequestBytes)
                     guard BackendHOSTSocket.sameSecret(request.secret, secret) else { throw BackendHOSTFailure.authentication }
@@ -181,6 +183,15 @@ public final class BackendHOSTServer: @unchecked Sendable {
         return value
     }
 
+    /// What an app that asked for facts alone gets on its stream and in a reply: up to 16 MB of saved output per
+    /// session was built, sent and thrown away at every app start and every rename.
+    private func snapshot(_ id: String, factsOnly: Bool) -> BackendHOSTProtocol.Snapshot? {
+        guard factsOnly else { return snapshot(id) }
+        guard var value = viewportSnapshot(id) ?? snapshot(id) else { return nil }
+        value.replay = ""; value.screen = nil; value.scrollbackText = nil
+        return value
+    }
+
     private func handle(_ request: BackendHOSTProtocol.Request, connection: BackendHOSTConnection) {
         let fd = connection.fd
         guard !lock.withLock({ stopped }) else { finish(fd); return }
@@ -229,7 +240,11 @@ public final class BackendHOSTServer: @unchecked Sendable {
                         }
                     } catch {
                         // 22 Oct: a launch that never started leaves no launch record behind (forgotten after the replay window).
-                        control.async { [self] in if !manager.list().contains(where: { $0.id == value.id }) { markRemoved(value.id) } }
+                        // The leave-when-idle timer was stopped when this launch began; with nothing running it is set again.
+                        control.async { [self] in
+                            if !manager.list().contains(where: { $0.id == value.id }) { markRemoved(value.id) }
+                            scheduleIdle()
+                        }
                         send(.init(error: "The helper could not start this chat: " + error.localizedDescription), connection: connection)
                     }
                 }
@@ -237,12 +252,13 @@ public final class BackendHOSTServer: @unchecked Sendable {
             return
         }
         if request.operation == .watch {
-            let stream = BackendHOSTStream(connection: connection) { [weak self] in self?.finish(fd) }
+            let factsOnly = request.viewportOnly == true
+            let stream = BackendHOSTStream(connection: connection, factsOnly: factsOnly) { [weak self] in self?.finish(fd) }
             lock.withLock { streams[fd] = stream }
             // Events are buffered before snapshots are read. Each session's
             // own watermark excludes bytes already present in its replay.
             let ids = manager.list().map(\.id)
-            stream.begin(ids: ids) { [weak self] id in self?.snapshot(id) }
+            stream.begin(ids: ids) { [weak self] id in self?.snapshot(id, factsOnly: factsOnly) }
             return
         }
         if request.operation == .stopAll, hello.chatService == 1, let resource {
@@ -251,7 +267,7 @@ public final class BackendHOSTServer: @unchecked Sendable {
                 do {
                     _ = try await resource("chats.stopAll", Data("{}".utf8))
                     control.async { [self, connection] in manager.beginShutdown(); send(.init(success: true), connection: connection); scheduleIdle() }
-                } catch { send(.init(error: "The helper could not confirm every chat stopped."), connection: connection) }
+                } catch { control.async { [self] in resumeAfterHeldStop() }; send(.init(error: "The helper could not confirm every chat stopped."), connection: connection) }
             }
             return
         }
@@ -261,8 +277,8 @@ public final class BackendHOSTServer: @unchecked Sendable {
                 if drained {
                     let cleanup = control.sync { drainCleanup }
                     do { try await cleanup?(); send(.init(success: true), connection: connection) }
-                    catch { send(.init(success: false, error: "Owned session descendants have not all stopped; their resources remain protected."), connection: connection) }
-                } else { send(.init(success: false), connection: connection) }
+                    catch { control.async { [self] in resumeAfterHeldStop() }; send(.init(success: false, error: "Owned session descendants have not all stopped; their resources remain protected."), connection: connection) }
+                } else { control.async { [self] in resumeAfterHeldStop() }; send(.init(success: false), connection: connection) }
             }
             return
         }
@@ -356,15 +372,15 @@ public final class BackendHOSTServer: @unchecked Sendable {
             case .rename:
                 guard let title = request.title, title.utf8.count <= 4_096 else { throw BackendHOSTFailure.invalid("Invalid session title.") }
                 let id = try id(request), success = manager.rename(id, title: title)
-                refreshStreams(id); response = .init(snapshot: snapshot(id), success: success)
+                refreshStreams(id); response = .init(snapshot: snapshot(id, factsOnly: request.viewportOnly == true), success: success)
             case .account:
                 guard let account = request.account else { throw BackendHOSTFailure.invalid("Missing account identity.") }
                 let id = try id(request), session = manager.setAccount(id, account: account, home: request.home)
-                refreshStreams(id); response = .init(snapshot: snapshot(id), session: session)
+                refreshStreams(id); response = .init(snapshot: snapshot(id, factsOnly: request.viewportOnly == true), session: session)
             case .conversation:
                 guard let conversation = request.conversation, conversation.utf8.count <= 4_096 else { throw BackendHOSTFailure.invalid("Missing conversation identity.") }
                 let id = try id(request); manager.setAgentSessionId(id, conversationId: conversation)
-                refreshStreams(id); response = .init(snapshot: snapshot(id), success: true)
+                refreshStreams(id); response = .init(snapshot: snapshot(id, factsOnly: request.viewportOnly == true), success: true)
             case .remove:
                 let id = try id(request); markRemoved(id)
                 manager.kill(id, reason: request.reason ?? .stopped); response = .init(success: true)
@@ -417,6 +433,8 @@ public final class BackendHOSTServer: @unchecked Sendable {
     }
     /// Launch records still held (tests read it; the control queue owns them).
     var retainedLaunches: Int { control.sync { digests.count + completed.count + removedAt.count } + lock.withLock { launchFacts.count } }
+    /// The leave-when-idle timer is set (tests read it; the control queue owns it).
+    var leavesWhenIdle: Bool { control.sync { idleGeneration != nil } }
     private func finish(_ fd: Int32) {
         let removed = lock.withLock { () -> BackendHOSTConnection? in
             streams[fd] = nil
@@ -425,27 +443,48 @@ public final class BackendHOSTServer: @unchecked Sendable {
             return clients.removeValue(forKey: fd)
         }
         removed?.shutdown()
+        // 25 Dec: after Stop Everything this host can hold nothing any more. It leaves as soon as the app that asked
+        // is gone, so an app opened right afterwards starts a fresh host instead of adopting this one.
+        if removed != nil { control.async { [weak self] in
+            guard let self, leavingAfterStop else { return }
+            scheduleIdle()
+        } }
+    }
+    /// Read on `control` only: a stop was asked for and no app connection is left.
+    private var leavingAfterStop: Bool { !accepting && lock.withLock { !stopped && clients.isEmpty } }
+    /// A stop that was not confirmed (or whose app went away) leaves this host in service: it takes sessions again,
+    /// so neither the app that is still open nor the next one is attached to a host that refuses everything.
+    private func resumeAfterHeldStop() {
+        guard !accepting, !lock.withLock({ stopped }) else { return }
+        accepting = true; manager.resumeAfterHeldShutdown()
     }
     private func refreshStreams(_ id: String) {
         let subscribers = lock.withLock { Array(streams.values) }
-        for stream in subscribers { stream.refresh(id: id) { [weak self] in self?.snapshot(id) } }
+        for stream in subscribers {
+            let factsOnly = stream.factsOnly
+            stream.refresh(id: id) { [weak self] in self?.snapshot(id, factsOnly: factsOnly) }
+        }
     }
     private func scheduleIdle() {
         idleWork?.cancel(); idleWork = nil; idleGeneration = nil
         guard !manager.list().contains(where: { $0.exitCode == nil }) else { return }
         let generation = UUID(); idleGeneration = generation
+        // After a stop whose app is gone there is nothing left to recover. A new connection meanwhile (the stop's own
+        // next question) goes back to the ordinary grace.
+        let leaving = leavingAfterStop
         let work = DispatchWorkItem { [weak self] in
             guard let self, !manager.list().contains(where: { $0.exitCode == nil }) else { return }
+            guard !leaving || leavingAfterStop else { scheduleIdle(); return }
             Task { [self] in
                 guard await manager.drain(timeoutMilliseconds: 2_000) else {
-                    control.async { [self] in scheduleIdle() }; return
+                    control.async { [self] in idleRefused(generation) }; return
                 }
                 let cleanup = control.sync { () -> (Bool, (@Sendable () async throws -> Void)?) in
-                    (idleGeneration == generation && !manager.list().contains(where: { $0.exitCode == nil }), idleCleanup)
+                    (idleGeneration == generation && (!leaving || leavingAfterStop) && !manager.list().contains(where: { $0.exitCode == nil }), idleCleanup)
                 }
-                guard cleanup.0 else { return }
+                guard cleanup.0 else { if leaving { control.async { [self] in idleRefused(generation) } }; return }
                 do { try await cleanup.1?() }
-                catch { control.async { [self] in scheduleIdle() }; return }
+                catch { control.async { [self] in idleRefused(generation) }; return }
                 control.async { [self] in
                     guard idleGeneration == generation, !manager.list().contains(where: { $0.exitCode == nil }) else { return }
                     _ = unlink(paths.activeFile.path)
@@ -455,7 +494,14 @@ public final class BackendHOSTServer: @unchecked Sendable {
         }
         idleWork = work
         // Startup/last-exit grace allows snapshot recovery of a short command.
-        control.asyncAfter(deadline: .now() + .seconds(30), execute: work)
+        let grace: DispatchTimeInterval = leaving ? .milliseconds(500) : .seconds(30)
+        control.asyncAfter(deadline: .now() + grace, execute: work)
+    }
+    private func idleRefused(_ generation: UUID) {
+        // A later request already planned its own idle check.
+        guard idleGeneration == generation || idleGeneration == nil else { return }
+        if leavingAfterStop { resumeAfterHeldStop() }
+        scheduleIdle()
     }
     public func setIdleCleanup(_ cleanup: @escaping @Sendable () async throws -> Void) {
         control.sync { idleCleanup = cleanup }
@@ -513,7 +559,10 @@ private final class BackendHOSTStream: @unchecked Sendable {
     private var queuedBytes = 0
     private var watermarks: [String: UInt64] = [:]
     private var disconnect: DispatchSourceRead?
-    init(connection: BackendHOSTConnection, finish: @escaping @Sendable () -> Void) { self.connection = connection; self.finish = finish }
+    let factsOnly: Bool
+    init(connection: BackendHOSTConnection, factsOnly: Bool, finish: @escaping @Sendable () -> Void) {
+        self.connection = connection; self.factsOnly = factsOnly; self.finish = finish
+    }
     func begin(ids: [String], snapshot: @escaping @Sendable (String) -> BackendHOSTProtocol.Snapshot?) {
         writer.async { [self] in
             do {

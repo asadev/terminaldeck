@@ -126,21 +126,33 @@ public indirect enum OrderedJSON: Equatable, Sendable {
     }
 
     public static func quote(_ text: String) -> String {
-        var out = "\""
-        for scalar in text.unicodeScalars {
-            switch scalar {
-            case "\"": out += "\\\""
-            case "\\": out += "\\\\"
-            case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            case "\t": out += "\\t"
-            case "\u{08}": out += "\\b"
-            case "\u{0C}": out += "\\f"
-            default:
-                if scalar.value < 0x20 { out += String(format: "\\u%04x", scalar.value) } else { out.unicodeScalars.append(scalar) }
+        // s31: written by runs of bytes; a text without anything to escape is copied whole (before: character by character).
+        var text = text
+        return text.withUTF8 { source in
+            var out: [UInt8] = []
+            out.reserveCapacity(source.count + 2)
+            out.append(0x22)
+            var start = 0
+            for index in source.indices {
+                let byte = source[index]
+                guard byte < 0x20 || byte == 0x22 || byte == 0x5C else { continue }
+                out.append(contentsOf: UnsafeBufferPointer(rebasing: source[start..<index]))
+                start = index + 1
+                switch byte {
+                case 0x22: out.append(contentsOf: [0x5C, 0x22])
+                case 0x5C: out.append(contentsOf: [0x5C, 0x5C])
+                case 0x0A: out.append(contentsOf: [0x5C, 0x6E])
+                case 0x0D: out.append(contentsOf: [0x5C, 0x72])
+                case 0x09: out.append(contentsOf: [0x5C, 0x74])
+                case 0x08: out.append(contentsOf: [0x5C, 0x62])
+                case 0x0C: out.append(contentsOf: [0x5C, 0x66])
+                default: out.append(contentsOf: String(format: "\\u%04x", UInt32(byte)).utf8)
+                }
             }
+            out.append(contentsOf: UnsafeBufferPointer(rebasing: source[start...]))
+            out.append(0x22)
+            return String(decoding: out, as: UTF8.self)
         }
-        return out + "\""
     }
 
     // MARK: Parsing
@@ -207,7 +219,16 @@ public indirect enum OrderedJSON: Equatable, Sendable {
         mutating func string() -> String? {
             guard bytes[at] == UInt8(ascii: "\"") else { return nil }
             at += 1
+            // s31: a text without escapes (most of them, and every file piece) is taken in one step.
+            var end = at
+            while end < bytes.count, bytes[end] != 0x22, bytes[end] != 0x5C { end += 1 }
             var out = [UInt8]()
+            if end < bytes.count, bytes[end] == 0x22 {
+                defer { at = end + 1 }
+                return String(decoding: bytes[at..<end], as: UTF8.self)
+            }
+            out.append(contentsOf: bytes[at..<end])
+            at = end
             while at < bytes.count {
                 let byte = bytes[at]
                 at += 1

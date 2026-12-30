@@ -12,6 +12,7 @@ import TerminalDeckNativeCore
 /// page are attached and working; A's typed text lands in A. Scratch tabs and windows only: no engine, no real data.
 @MainActor
 final class BackgroundToolsStayPutTests: XCTestCase {
+    private lazy var scratchTabs = NativeBrowserTabs(persist: false)
     private struct Place: Equatable {
         let deviceTab: String?, browserSelected: String?
         let key: ObjectIdentifier?, windows: Int
@@ -19,7 +20,7 @@ final class BackgroundToolsStayPutTests: XCTestCase {
     /// AppModel cannot start inside this test bundle: a tool path that reached its selectTab, select or window
     /// opening would build it and stop the run. The rest of the person's place is read here.
     private func place() -> Place {
-        Place(deviceTab: NativeFIXESDeviceTabs.shared.selectedID, browserSelected: NativeBrowserTabs.shared.selectedID,
+        Place(deviceTab: NativeFIXESDeviceTabs.shared.selectedID, browserSelected: scratchTabs.selectedID,
               key: NSApp.keyWindow.map(ObjectIdentifier.init), windows: NSApp.windows.filter { $0.isVisible && !($0 is NativeBrowserCaptureWindow) }.count) // a page's off-screen parking window is not his
     }
 
@@ -39,12 +40,12 @@ final class BackgroundToolsStayPutTests: XCTestCase {
 
     private func runtime() -> NativeSafariRuntime {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("td-stay-put-\(UUID().uuidString)")
-        return NativeSafariRuntime(tabs: NativeBrowserTabs.shared, bindings: BackendBrowserBindings(), dataRoot: scratch, screenshotDirectory: scratch,
+        return NativeSafariRuntime(tabs: scratchTabs, bindings: BackendBrowserBindings(), dataRoot: scratch, screenshotDirectory: scratch,
                                    browserData: { _, _ in NSNull() }, authorizePopup: { _, _, _ in }, publish: { _, _ in })
     }
 
     func testBrowserToolsNeverMoveThePerson() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let savedSelect = tabs.onSelect
         var selected: [String] = []
         tabs.onSelect = { selected.append($0) }
@@ -126,7 +127,7 @@ final class BackgroundToolsStayPutTests: XCTestCase {
     /// nothing comes forward by itself; his click opens exactly that page; the waiting AI hears when he opened it and
     /// when he finished; the mark goes when he hands it back.
     func testEveryWaitingPageHasAMarkThatOpensIt() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let savedSelect = tabs.onSelect
         var selected: [String] = []
         tabs.onSelect = { selected.append($0) }
@@ -147,12 +148,12 @@ final class BackgroundToolsStayPutTests: XCTestCase {
             XCTAssertNotNil(tab.handoverPrompt)
             XCTAssertEqual(selected, [], "the handed page did not come forward by itself")
             XCTAssertTrue(window.firstResponder === terminalA)
-            let mark = tab === fromSession ? NativeWaitingPages.page(forSession: "stay-put-B", bindings: bindings)
-                                           : NativeWaitingPages.pageForHootLine(sessionRows: rows, bindings: bindings)
+            let mark = tab === fromSession ? NativeWaitingPages.page(forSession: "stay-put-B", bindings: bindings, tabs: tabs)
+                                           : NativeWaitingPages.pageForHootLine(sessionRows: rows, bindings: bindings, tabs: tabs)
             XCTAssertEqual(mark, tab.id, "a mark he can click leads to exactly this page")
-            if tab !== fromSession { XCTAssertNil(NativeWaitingPages.page(forSession: "stay-put-B", bindings: bindings)) }
+            if tab !== fromSession { XCTAssertNil(NativeWaitingPages.page(forSession: "stay-put-B", bindings: bindings, tabs: tabs)) }
             // His click on the marked row.
-            NativeWaitingPages.open(try XCTUnwrap(mark))
+            NativeWaitingPages.open(try XCTUnwrap(mark), tabs: tabs)
             for _ in 0..<300 where !selected.contains(tab.id) { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertEqual(selected, [tab.id], "his click opened exactly that page")
             selected = []
@@ -168,8 +169,8 @@ final class BackgroundToolsStayPutTests: XCTestCase {
             tab.endHandover("resumed")
             let finished = await next.value
             XCTAssertEqual(finished, "resumed")
-            XCTAssertNil(NativeWaitingPages.pageForHootLine(sessionRows: rows, bindings: bindings))
-            XCTAssertNil(NativeWaitingPages.page(forSession: "stay-put-B", bindings: bindings))
+            XCTAssertNil(NativeWaitingPages.pageForHootLine(sessionRows: rows, bindings: bindings, tabs: tabs))
+            XCTAssertNil(NativeWaitingPages.page(forSession: "stay-put-B", bindings: bindings, tabs: tabs))
             page.removeFromSuperview()
         }
     }
@@ -177,25 +178,25 @@ final class BackgroundToolsStayPutTests: XCTestCase {
     /// MAC-NEXT-13 B1: a waiting page of a chat folded in Archived chats is carried by that group's header, not lost and
     /// not on Hoot's line; one with no row at all stays on Hoot's line.
     func testAFoldedGroupCarriesItsWaitingPage() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let archived = tabs.create(isolated: true, show: false), loose = tabs.create(isolated: true, show: false)
         defer { for tab in [archived, loose] { tabs.close(tab.id) } }
         let bindings = BRBindingView(sessions: [BRBoundSession(sessionId: "archived-chat", windows: [BRBoundWindow(n: 1, tabId: archived.id)])])
         let call = Task { await run.handOver(archived.id, prompt: "Sign in, please.", windowMs: 20_000) }
         for _ in 0..<300 where archived.handoverWaiter == nil { try await Task.sleep(for: .milliseconds(10)) }
-        XCTAssertEqual(NativeWaitingPages.page(forSessions: ["archived-chat"], bindings: bindings), archived.id)
-        XCTAssertNil(NativeWaitingPages.pageForHootLine(sessionRows: ["archived-chat"], bindings: bindings))
-        XCTAssertEqual(NativeWaitingPages.pageForHootLine(sessionRows: [], bindings: bindings), archived.id, "never nothing")
-        XCTAssertNil(NativeWaitingPages.page(forSessions: [], bindings: bindings))
+        XCTAssertEqual(NativeWaitingPages.page(forSessions: ["archived-chat"], bindings: bindings, tabs: tabs), archived.id)
+        XCTAssertNil(NativeWaitingPages.pageForHootLine(sessionRows: ["archived-chat"], bindings: bindings, tabs: tabs))
+        XCTAssertEqual(NativeWaitingPages.pageForHootLine(sessionRows: [], bindings: bindings, tabs: tabs), archived.id, "never nothing")
+        XCTAssertNil(NativeWaitingPages.page(forSessions: [], bindings: bindings, tabs: tabs))
         archived.endHandover("resumed")
         _ = await call.value
-        XCTAssertNil(NativeWaitingPages.page(forSessions: ["archived-chat"], bindings: bindings))
+        XCTAssertNil(NativeWaitingPages.page(forSessions: ["archived-chat"], bindings: bindings, tabs: tabs))
     }
 
     /// Review, 13 Nov: with his cursor in a plain text field (a find box, the address bar, a text field), a tool's
     /// keys into a page give the keyboard back to that FIELD with his cursor where it was; his next keys land there.
     func testTypingInAPageGivesHisTextFieldBackWithHisCursor() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         tab.ensurePage()
@@ -222,7 +223,7 @@ final class BackgroundToolsStayPutTests: XCTestCase {
 
     /// Review, 13 Nov: a page parked off screen for a tool is silent until he opens it himself.
     func testAParkedPageIsSilentUntilHeOpensIt() async throws {
-        let tabs = NativeBrowserTabs.shared, run = runtime()
+        let tabs = scratchTabs, run = runtime()
         let tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         _ = await run.readyForInput(tab.id)

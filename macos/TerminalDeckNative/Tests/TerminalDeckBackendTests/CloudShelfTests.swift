@@ -184,6 +184,12 @@ struct CloudShelfTests {
         // A clock set back never stops the shelf.
         #expect(Shelf.buildDue(sending: true, launch: false, wanted: true, lastBuild: now + 5_000, now: now))
 
+        // s65: a view that took half a minute is not made again 30 s later; the ten-minute look and a start are never held back.
+        #expect(!Shelf.buildDue(sending: false, launch: false, wanted: true, lastBuild: now - 300_000, took: 30_000, now: now))
+        #expect(Shelf.buildDue(sending: false, launch: false, wanted: true, lastBuild: now - ten, took: 30_000, now: now))
+        #expect(Shelf.buildDue(sending: false, launch: false, wanted: true, lastBuild: now - 10_000, took: 400, now: now))
+        #expect(Shelf.buildDue(sending: false, launch: true, wanted: true, lastBuild: now - 1_000, took: 30_000, now: now))
+
         // The view that went up is the one just built; it does not have to hold still for 30 s while sending.
         #expect(Shelf.putDue(sending: true, rows: 21, lastPut: now - 1, held: nil, fingerprint: "a", now: now))
         #expect(!Shelf.putDue(sending: false, rows: 21, lastPut: now - 1, held: nil, fingerprint: "a", now: now))

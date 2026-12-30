@@ -179,7 +179,8 @@ public actor BackendRemoteServeTransportTunnelHub {
         catch { budget.give(); return [try netClosed(id)] }
         let token = UUID()
         streams[id] = Stream(token: token, tunnel: tunnelID, socket: socket)
-        tunnels[tunnelID]?.streams.insert(id); changed()
+        // Not told as a change: one page opens dozens of streams, and the list shows the open ports.
+        tunnels[tunnelID]?.streams.insert(id)
         streams[id]?.task = Task { [weak self] in await self?.readStream(id, token: token, socket: socket) }
         return []
     }

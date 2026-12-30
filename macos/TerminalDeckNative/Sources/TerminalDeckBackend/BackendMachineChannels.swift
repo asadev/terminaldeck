@@ -47,10 +47,8 @@ public enum BackendMachineChannels {
                 switch channel {
                 case "machines:list": return try await coordinator.view()
                 case "machines:code":
-                    guard let localHost else { return outcome(false, "No native local host is registered for showing a pairing code.") }
-                    let shown = try await localHost.showPairingCode()
-                    guard shown.findable else { await localHost.cancelPairing(); return outcome(false, "This machine could not publish a pairing code on the relay.") }
-                    return .object([.init("ok", .bool(true)), .init("code", .object([.init("token", .string(shown.code.token)), .init("expiresAt", .number(shown.code.expiresAt))]))])
+                    // Retired: the code alone named its meeting place on the relay, so a stranger could find it. No code is made.
+                    return outcome(false, DevicesPage.joinBySigningIn)
                 case "machines:code:cancel": await localHost?.cancelPairing(); return .object([.init("cancelled", .bool(true))])
                 case "machines:pair":
                     guard let typed = arg(0).string else { return outcome(false, "That is not a pairing code.").setting("reason", .string("bad-code")) }  // ipc.ts:810

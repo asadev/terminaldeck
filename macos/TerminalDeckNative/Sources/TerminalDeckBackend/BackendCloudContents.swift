@@ -31,6 +31,10 @@ public struct BackendCloudContents: Sendable, Equatable {
             case .other: return "Other"
             }
         }
+        /// The place's name on the Cloud page. "Saved passwords" there counted every key file, project secret file and
+        /// AI sign-in with them (24 Dec: "Saved passwords 30,307" beside "1 here" in Settings), so the page names what
+        /// it lists. `title` stays the name the tools answer to.
+        public var pageTitle: String { self == .passwords ? "Passwords and keys" : title }
         public var symbol: String {
             switch self {
             case .memory: return "brain"
@@ -534,17 +538,34 @@ public enum BackendCloudContentsWords {
         }
         return looksLikeCode(text) ? nil : text
     }
-    /// True for anything that looks like an id, a key, a hash or a code.
+    /// True for anything that looks like an id, a key, a hash or a code. The one rule, the same as the service
+    /// (`shelf.ts`), the phones and the web (25 Dec): hex mixes digits and letters, a group code mixes them too, and a
+    /// long run is a key unless it is made of words. A long number ("Invoice 000012345678"), a long name written as one
+    /// word ("QuarterlyFinancialReport2026") and four short words in capitals are names.
     public static func looksLikeCode(_ text: String) -> Bool {
         let range = NSRange(text.startIndex..., in: text)
-        return codePatterns.contains { $0.firstMatch(in: text, range: range) != nil }
+        return codePatterns.contains { $0.firstMatch(in: text, range: range) != nil } || hasKeyRun(text)
     }
+    /// One long run is a name only when it is whole words with a capital each (MeetingNotesWithTheTeam), a short number at
+    /// either end at most. All capitals, all small letters or digits in between can be a key (a two-step secret has few
+    /// digits) (26 Dec, the same as the web and the service).
+    static func hasKeyRun(_ text: String) -> Bool {
+        guard let longRun, let wordRun, let runWord else { return true }
+        return longRun.matches(in: text, range: NSRange(text.startIndex..., in: text)).contains { found in
+            guard let range = Range(found.range, in: text) else { return true }
+            let run = String(text[range])
+            guard let words = wordRun.firstMatch(in: run, range: NSRange(run.startIndex..., in: run))?.range(at: 1) else { return true }
+            return found.range.length < runWord.numberOfMatches(in: run, range: words) * 3
+        }
+    }
+    private static let longRun = try? NSRegularExpression(pattern: "[A-Za-z0-9+=]{28,}")
+    private static let wordRun = try? NSRegularExpression(pattern: "^[0-9]{0,8}([A-Z]?[a-z]+(?:[A-Z][a-z]+)+)[0-9]{0,8}$")
+    private static let runWord = try? NSRegularExpression(pattern: "[A-Z]?[a-z]+")
     /// Compiled once (15 Dec, part 15): `range(of:options:.regularExpression)` compiled all four again for every row.
     static let codePatternSources = [
         "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-        "[0-9a-fA-F]{12,}",
-        "[A-Za-z0-9+=]{28,}",
-        "\\b[A-Z0-9]{4}( [A-Z0-9]{4}){3,}\\b",
+        "(?=[0-9]*[a-fA-F])(?=[a-fA-F]*[0-9])[0-9a-fA-F]{12,}",
+        "\\b(?=(?:[A-Z0-9]{4} )*(?:[A-Z]+[0-9]|[0-9]+[A-Z]))[A-Z0-9]{4}( [A-Z0-9]{4}){3,}\\b",
     ]
     nonisolated(unsafe) static let codePatterns: [NSRegularExpression] = codePatternSources.compactMap { try? NSRegularExpression(pattern: $0) }
     /// A reason sentence from the sync core, made plain: no bracketed codes, first clause, lower-case start.
@@ -609,6 +630,19 @@ public enum BackendCloudContentsBuilder {
         "settings": "How your memory works on every device, kept as one set of settings.",
     ]
     static let boardDomain = "brain/memory/i03"
+    /// What a secret kept for a project or an app is, by the source it comes from ("Project password" and "App
+    /// password" were said of key files and AI sign-ins).
+    static let secretNouns: [String: String] = [
+        BackendCloudLooseKeyFiles.looseSourceId: "Key file", BackendProjectSecretFilesRules.sourceId: "Project secret file",
+        "ai-settings": "AI program setting", "provider-logins": "AI sign-in", "github": "GitHub sign-in", "voice": "Voice key",
+        BackendCloudSigningStore.source: "Signing certificate",
+    ]
+    static func passwordNoun(_ domain: String, source: String?) -> String {
+        switch CloudSecretsDomain(rawValue: domain) {
+        case .project?, .app?: return source.flatMap { secretNouns[$0] } ?? passwordNoun(domain)
+        default: return passwordNoun(domain)
+        }
+    }
     static func passwordNoun(_ domain: String) -> String {
         switch CloudSecretsDomain(rawValue: domain) {
         case .apiKey: return "API key"
@@ -712,6 +746,14 @@ public enum BackendCloudContentsBuilder {
             let name = BackendCloudContentsWords.plain(names.agents[id]) ?? "An agent not on this Mac"
             return Shape(kind: .agents, name: name, place: project, group: "agents|" + id, handle: handle(), isText: false, grouped: false)
         }
+        if domain == BackendCloudDeletePage.projectFoldersDomain {
+            // fix11 C09: a project folder's file by its own name and its path in the folder engine (record
+            // `file/projects/<path>`), so its "Not on this Mac · Bring back" sits on this row (it was an unnamed "Item").
+            let prefix = "file/" + CloudFileKind.projectFolders.sourceId + "/"
+            let path = key.recordId.hasPrefix(prefix) ? String(key.recordId.dropFirst(prefix.count)) : key.recordId
+            return Shape(kind: .other, name: BackendCloudContentsWords.plain(fileName(path)) ?? "File", place: project,
+                         group: "other|" + domain + "|" + key.recordId, handle: handle(relative: path), isText: isText(path), grouped: false)
+        }
         if domain == CloudFolderFormat.domain || domain == CloudArtifactsFormat.domain {
             let kind: BackendCloudContents.Kind = domain == CloudFolderFormat.domain ? .cloudFolder : .artifacts
             let prefix = "file/" + (kind == .cloudFolder ? CloudFileKind.cloudFolder.sourceId : CloudFileKind.artifacts.sourceId) + "/"
@@ -733,7 +775,7 @@ public enum BackendCloudContentsBuilder {
         }
         if CloudSecretsDomain(rawValue: domain) != nil {
             // Names only: a saved password's value is never read here.
-            let name = BackendCloudContentsWords.plain(names.passwords[key.recordId]) ?? passwordNoun(domain)
+            let name = BackendCloudContentsWords.plain(names.passwords[key.recordId]) ?? passwordNoun(domain, source: key.sourceId)
             return Shape(kind: .passwords, name: name, place: project, group: "passwords|" + key.recordId, handle: handle(), isText: false, grouped: false)
         }
         return Shape(kind: .other, name: "Item", place: project, group: "other|" + domain + "|" + key.recordId, handle: handle(), isText: false, grouped: false)
@@ -861,7 +903,7 @@ public enum BackendCloudContentsBuilder {
     /// CLOUD-FILES-4 (owner: "SKILL.md" 17 times, "journal.md" 10 times): an instruction file named by what it is, from
     /// its place inside the project (or the AI's settings folder): "ui-ux-pro-max · Skill", "Decker · Agent",
     /// "Decker · Journal", "Instructions for Claude". Where no rule fits: its short path inside the project.
-    static func instructionName(_ relative: String, home: CloudBootFilesPlaceKind? = nil, agents: [String: String] = [:]) -> String {
+    public static func instructionName(_ relative: String, home: CloudBootFilesPlaceKind? = nil, agents: [String: String] = [:]) -> String {
         // CLOUD-FILES-5 (Security blocker 3): a name comes from a Cloud record any signed-in device can write, and it
         // reaches the AI tools' output and the approval sentence the person answers. Every piece of the path must be a
         // short run of letters, digits, ".", "_" and "-" (no line break, no control or invisible character, no space
@@ -1080,6 +1122,7 @@ public enum BackendCloudContentsBuilder {
         var handles: [String: BackendCloudContentsHandle] = [:]
         var counts: [BackendCloudContents.Kind: Int] = [:]
         var usedIds: Set<String> = []
+        var lastCopy: [String: Int] = [:]
         var pendingFor: [String: Int] = [:]
         for (_, entry) in groups.sorted(by: { $0.key < $1.key }) where entry.live {
             var seen: Set<String> = []
@@ -1124,8 +1167,11 @@ public enum BackendCloudContentsBuilder {
             var plainId = [entry.shape.kind.rawValue, entry.shape.place ?? "", entry.shape.handle.relative ?? entry.shape.name].joined(separator: "|")
             if BackendCloudContentsWords.looksLikeCode(plainId) { plainId = [entry.shape.kind.rawValue, entry.shape.place ?? "", entry.shape.name].joined(separator: "|") }
             let base = plainId
-            var copy = 1
+            // s65: thousands of entries share one name (parts of private files, cookies). Each began again at " (2)": on his
+            // Mac one view took 30 s and more of a core, most of it here. It goes on from the last number: the same ids.
+            var copy = lastCopy[base] ?? 1
             while !usedIds.insert(plainId).inserted { copy += 1; plainId = base + " (\(copy))" }
+            if copy > 1 { lastCopy[base] = copy }
             var made = BackendCloudContents.Item(id: plainId, kind: entry.shape.kind, name: entry.shape.name, place: entry.shape.place, changedBy: name(newest.deviceId),
                                                  changedAt: newest.at, presence: presence, onDevices: on, history: Array(history), bytes: entry.bytes,
                                                  entries: entries, note: note, isText: entry.shape.isText && entry.shape.kind != .passwords)
@@ -1168,7 +1214,7 @@ public enum BackendCloudContentsBuilder {
             }
             let memoryPath = entry.shape.kind == .memory && !entry.shape.grouped ? entry.shape.handle.relative : nil
             made.deleteItems = BackendCloudDeletePage.targets(kind: made.kind, name: made.name, handle: handle, grouped: entry.shape.grouped)
-            made.canRemove = !made.deleteItems.isEmpty && made.state == .live
+            made.canRemove = BackendCloudDeletePage.offersBinButtons(made.deleteItems) && made.state == .live
             // One rule phase 2: Put back only for the ONE Bin (the store's keeper; its rows are added below).
             made.canPutBack = false
             if let moved = entry.shape.elsewhere {

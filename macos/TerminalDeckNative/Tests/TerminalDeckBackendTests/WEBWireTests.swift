@@ -83,6 +83,30 @@ struct WEBWireTests {
         #expect(await trace.calls.allSatisfy { !["serve", "link", "stop"].contains($0) })
     }
 
+    @Test func onlyTheFirstPieceOfAPreviewReadsTheProjectsHistory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("WEBPieces-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 40).write(to: directory.appendingPathComponent("page.html"))
+        final class Clock: @unchecked Sendable { var now: Double = 1_000_000 }
+        let clock = Clock(), trace = Trace()
+        var timed = seams(root: directory.path, trace: trace)
+        timed.now = { clock.now }
+        let provider = BackendRemotePanelArtifacts.provider(timed)
+        let other = NativeRPCContext(caller: .pairedDevice, ownerID: "another-device", capabilities: ["filesystem.read"])
+        func piece(_ at: Int, _ context: NativeRPCContext) async throws -> Int {
+            let answer = try await provider.read(.init(path: directory.path, scope: nil, query: nil, preview: "page.html", offset: at, maximum: 8), context)
+            #expect(answer["preview"]["token"].string == "page.html" && answer["preview"]["offset"].number == Double(at))
+            return await trace.calls.filter { $0 == "list" }.count
+        }
+        #expect(try await piece(0, rpc) == 1)
+        for at in [8, 16, 24] { #expect(try await piece(at, rpc) == 1) }
+        #expect(try await piece(32, other) == 2, "another device finds the file for itself")
+        #expect(try await piece(0, rpc) == 3, "opening it again looks again")
+        clock.now += 60_001
+        #expect(try await piece(8, rpc) == 4, "and nothing is kept for long")
+    }
+
     @Test func unavailableAndGonePreviewsFailBeforeByteAccessOrServing() async throws {
         for (gone, bytes) in [(false, false), (true, true)] {
             let trace = Trace(), provider = BackendRemotePanelArtifacts.provider(seams(root: "/fixture", trace: trace, gone: gone, bytes: bytes))

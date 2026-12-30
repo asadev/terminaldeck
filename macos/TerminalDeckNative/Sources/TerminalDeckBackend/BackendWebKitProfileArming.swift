@@ -16,8 +16,12 @@ public struct BackendWebKitProfileArmingRulePlan: Sendable {
         .init("origin", origin.map(NativeRPCValue.string) ?? .null), .init("contentRuleList", .bool(needsInstallation)),
         .init("requestInterception", .bool(false)), .init("fulfillment", .bool(false)), .init("counts", .null)
     ]) }
+    private static let resourceTypes = ["image": "image", "media": "media", "font": "font", "stylesheet": "style-sheet", "script": "script"]
+    /// Whether WebKit can carry out this saved rule. It has no way to block only XHR or only fetch, or to answer in a page's place.
+    static func canApply(_ action: String?, to kind: String) -> Bool {
+        action == "block" ? resourceTypes[kind] != nil : action != "fulfill" && action != "cheap"
+    }
     public static func make(rules raw: NativeRPCValue, pageURL: URL) throws -> Self {
-        let resourceTypes = ["image": "image", "media": "media", "font": "font", "stylesheet": "style-sheet", "script": "script"]
         let kinds = ["image", "media", "font", "stylesheet", "script", "xhr", "fetch"]
         _ = try raw.requireObject("profile request rules")
         var normalized = NativeRPCValue.object([]), blocked: [String] = []
@@ -32,7 +36,7 @@ public struct BackendWebKitProfileArmingRulePlan: Sendable {
             guard action != "fulfill" else {
                 throw BackendBrowserScrapingError.unsupported("WebKit cannot fulfill \(kind) with replacement response bytes. The requested policy was not installed.")
             }
-            if action == "block", resourceTypes[kind] == nil {
+            if !canApply(action, to: kind) {
                 throw BackendBrowserScrapingError.unsupported("WebKit cannot faithfully distinguish and block the source's \(kind) kind. No broader raw-resource rule was substituted.")
             }
             normalized = normalized.setting(kind, .string(action))
@@ -216,10 +220,16 @@ public actor BackendWebKitProfileArming {
     /// Mark held before awaiting any queued work, so a suspended start cannot
     /// install a new observer/rule list behind the agent's claim.
     public func yieldToDrive(_ token: Token) async throws -> NativeRPCValue {
-        guard var held = entry(token) else { throw missing() }
-        try await authorize(held.caller, "yield", held.target)
-        held.held = true; entries[token.tabID] = held
-        return try await enqueue(token) { try await self.disarm(token, state: "yielded", why: "The agent claimed this page.", reason: .humanTakeover) }
+        guard let asked = entry(token) else { throw missing() }
+        try await authorize(asked.caller, "yield", asked.target)
+        // Only the mark: a start that finished during that check has stored its run on the live record.
+        guard entry(token) != nil else { throw missing() }
+        setHeld(token, true)
+        return try await enqueue(token) {
+            // A check queued before this one may have found nobody on the page yet and cleared the mark.
+            await self.setHeld(token, true)
+            return try await self.disarm(token, state: "yielded", why: "The agent claimed this page.", reason: .humanTakeover)
+        }
     }
     public func freedByDrive(_ token: Token) async throws -> NativeRPCValue {
         try await enqueue(token) {
@@ -276,7 +286,12 @@ public actor BackendWebKitProfileArming {
     }
     private func reconcile(_ token: Token) async throws -> NativeRPCValue {
         guard let held = entry(token) else { throw missing() }
-        if held.held || held.closing { return try await report(token) }
+        if held.closing { return try await report(token) }
+        if held.held {
+            // The mark lasts only while somebody has the page: once it is free, the person's settings come back.
+            guard (try? await hooks.baton(held.target)) == .unclaimed, entry(token)?.closing == false else { return try await report(token) }
+            setHeld(token, false)
+        }
         do {
             try await authorize(held.caller, "reconcile", held.target)
             let baton = try await hooks.baton(held.target)

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Security
 import XCTest
 @testable import TerminalDeckBackend
 
@@ -20,6 +21,30 @@ final class HOSTProtocolTests: XCTestCase, @unchecked Sendable {
         return try .init(id: id, input: input, spawn: spec,
                          inheritedEnvironment: ["REMOVE_THIS": "gone", "CLAUDECODE": "parent", "HOME": directory.path],
                          openShim: (directory.path + "/shim", directory.path + "/shim/open"))
+    }
+    /// The keeper's socket is open to every program of this Mac user; a signed keeper answers only Terminal Deck's own.
+    /// A copy without a signing team (this test program) has no requirement and checks user and key alone.
+    func testAnotherProgramOfTheSameUserIsRefusedByItsSignature() throws {
+        let path = try scratch().appendingPathComponent("p.sock").path
+        var address = try BackendHOSTSocket.address(path)
+        let listener = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        defer { Darwin.close(listener) }
+        let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        XCTAssertEqual(bound, 0); XCTAssertEqual(listen(listener, 1), 0)
+        let caller = try BackendHOSTSocket.connect(path), accepted = Darwin.accept(listener, nil, nil)
+        defer { Darwin.close(caller); Darwin.close(accepted) }
+        XCTAssertNoThrow(try BackendHOSTSocket.sameUser(accepted), "the user check alone lets any program of this user in")
+        XCTAssertThrowsError(try BackendHOSTPeer.verify(accepted, requirement: "identifier = \"dev.terminaldeck.some-other-program\""))
+        XCTAssertThrowsError(try BackendHOSTPeer.verify(accepted, requirement: "not a requirement ("), "an unreadable rule refuses")
+        XCTAssertNil(BackendHOSTPeer.requirement)
+        XCTAssertNoThrow(try BackendHOSTPeer.verify(accepted))
+        // The caller here is this test program: its own signature is accepted.
+        var code: SecCode?, disk: SecStaticCode?, own: SecRequirement?, text: CFString?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code, SecCodeCopyStaticCode(code, [], &disk) == errSecSuccess, let disk,
+              SecCodeCopyDesignatedRequirement(disk, [], &own) == errSecSuccess, let own,
+              SecRequirementCopyString(own, [], &text) == errSecSuccess, let text else { throw XCTSkip("This test program is not signed.") }
+        XCTAssertNoThrow(try BackendHOSTPeer.verify(accepted, requirement: text as String))
     }
     func testResolvedLaunchRoundTripKeepsPolicyAndExactAppEnvironment() throws {
         let original = try launch(scratch())
@@ -104,6 +129,31 @@ final class HOSTProtocolTests: XCTestCase, @unchecked Sendable {
             replay: "stale", screen: nil, scrollbackText: nil, status: .idle)), generation: generation)
         XCTAssertTrue(client.cachedSessions().isEmpty)
     }
+    /// 25 Dec: the app's bridge dropped the exit of a tab closed while its program ran, so the app never gave back the
+    /// folder reservation (six or more open files) of any such session.
+    func testTheAppHearsTheExitOfARunningSessionThatWasRemovedFirst() async throws {
+        let root = try scratch(), paths = try BackendHOSTPaths(dataDirectory: root); _ = try paths.secret(create: true)
+        let manager = BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in })
+        let server = try BackendHOSTServer(paths: paths, hostVersion: "receipt-fixture", manager: manager,
+            launch: { $0.metadata }, snapshot: { _ in nil }, onIdle: {})
+        let client = try BackendHOSTClient(paths: paths), trace = HOSTReceiptTrace(), ready = expectation(description: "attached bridge")
+        let bridge = BackendHOSTManagerBridge(client: client, write: { try client.write($0, bytes: $1, expectedCreatedAt: $2) },
+            drain: { try await client.drain(timeoutMilliseconds: $0) }, setWatched: { try client.setWatched($0) },
+            stampIndependent: { $0.ownerIndependent = true })
+        try bridge.attach(snapshot: { _ in trace.append("snapshot") }, event: { trace.append($0.kind.rawValue) }, ready: { ready.fulfill() }, disconnected: {})
+        await fulfillment(of: [ready], timeout: 5)
+        defer { bridge.detach(); server.stopListening() }
+        let generation = try XCTUnwrap(client.hostTestingGeneration()), meta = try launch(root).metadata
+        try client.hostTestingReceive(.init(snapshot: .init(sequence: 1, session: meta, pid: 123,
+            replay: "", screen: nil, scrollbackText: nil, status: .idle)), generation: generation)
+        let removed = BackendHOSTProtocol.Event(sequence: 2, event: .removed(id: meta.id, reason: .stopped))
+        let late = BackendHOSTProtocol.Event(sequence: 3, event: .status(id: meta.id, status: .exited))
+        let exited = BackendHOSTProtocol.Event(sequence: 4, event: .exit(id: meta.id, exitCode: 137))
+        for event in [removed, late, exited, exited] { try client.hostTestingReceive(.init(event: event), generation: generation) }
+        XCTAssertEqual(trace.values, ["snapshot", "removed", "exit"])
+        XCTAssertTrue(bridge.list().isEmpty)
+        XCTAssertFalse(bridge.owns(meta.id))
+    }
     func testRefreshCoveringExitDoesNotSwallowExitOrReplayOldData() async throws {
         let trace = HOSTReceiptTrace(), (server, client, generation, live) = try await attachedFixture(trace: trace)
         defer { client.detach(); server.stopListening() }
@@ -167,6 +217,24 @@ final class HOSTProtocolTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.removeItem(at: paths.secretFile)
         XCTAssertEqual(symlink(other.path, paths.secretFile.path), 0)
         XCTAssertThrowsError(try paths.secret(create: false))
+    }
+    /// A long home folder: both sockets have to fit before a host is started there, and the app can still look at the
+    /// folder to choose its own sessions instead of failing its start.
+    func testADataFolderTooLongForEitherSocketIsKnownBeforeAHostIsStarted() throws {
+        let root = try scratch()
+        func folder(relayPath bytes: Int) -> URL {
+            let rest = root.path.utf8.count + 1 + "/host/agents/app-relay.sock".utf8.count
+            return root.appendingPathComponent(String(repeating: "h", count: bytes - rest))
+        }
+        XCTAssertNoThrow(try BackendHOSTPaths(dataDirectory: folder(relayPath: 103), namespace: "agents"))
+        for bytes in [104, 105, 106, 140] { // up to 105 the control socket alone still fits
+            XCTAssertThrowsError(try BackendHOSTPaths(dataDirectory: folder(relayPath: bytes), namespace: "agents"), "\(bytes)")
+            let named = try BackendHOSTPaths(dataDirectory: folder(relayPath: bytes), namespace: "agents", servesSockets: false)
+            #if TD_HOST_ACCOUNT_BRIDGE && TD_HOST_INTEGRATED
+            XCTAssertFalse(try BackendHOSTLaunchAgent.agentsOwnerMayBeHeld(named))
+            #endif
+            XCTAssertEqual(named.relaySocket.utf8.count, bytes)
+        }
     }
     func testInsecureHostDirectoryIsRefusedWithoutChangingItsMode() throws {
         let paths = try BackendHOSTPaths(dataDirectory: scratch())

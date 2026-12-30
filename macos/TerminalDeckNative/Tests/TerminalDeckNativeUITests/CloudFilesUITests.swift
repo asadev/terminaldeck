@@ -72,7 +72,9 @@ struct CloudFilesUITests {
         try #require(model.model?.items(.memory).first { $0.name == "Plan for the launch" })
     }
 
-    @Test func undoWithinTheTimeAndLeavingThePageCancel() async throws {
+    /// fix11 C10: only his Undo cancels a press. Leaving the page (or closing the window) makes the waiting press at once;
+    /// it used to cancel it without a word (an engineering choice of 15 Nov, not his: a press does what it says).
+    @Test func undoWithinTheTimeCancelsAndLeavingThePageMakesThePress() async throws {
         let done = Done()
         let model = try page(done)
         let plan = try plan(model)
@@ -82,26 +84,36 @@ struct CloudFilesUITests {
         var waiting = Array(model.pendingTasks.values)
         model.undo(.remove(itemId: plan.id))
         #expect(model.pending.isEmpty)
+        #expect(done.all.isEmpty, "Undo cancels")
         model.startRemove(plan)
         waiting += Array(model.pendingTasks.values)
         model.stop() // leaving the page
+        #expect(model.pending.isEmpty)
+        for task in Array(model.pageTasks.values) { await task.value }
         await finish(waiting, first)
-        #expect(done.all.isEmpty, "nothing was removed: Undo and leaving the page both cancel")
+        #expect(done.all.count == 1 && done.all[0].hasPrefix("remove ") && done.all[0].hasSuffix(F.Files.plan),
+                "leaving the page makes the press, once")
         // Left alone, it goes to the Bin after its time, and only then.
         let second = gated(model)
         model.startRemove(plan)
         let left = Array(model.pendingTasks.values)
         await Task.yield()
-        #expect(done.all.isEmpty, "not while the Undo time is open")
+        #expect(done.all.count == 1, "not while the Undo time is open")
         await finish(left, second)
-        #expect(done.all.count == 1 && done.all[0].hasPrefix("remove ") && done.all[0].hasSuffix(F.Files.plan))
+        #expect(done.all.count == 2 && done.all[1].hasPrefix("remove ") && done.all[1].hasSuffix(F.Files.plan))
     }
 
-    @Test func emptyBinIsOneManualPressAndCleanUpKeepsItsUndoTime() async throws {
+    /// fix11 C11: Empty Bin cannot be undone, so it waits out its Undo time like Clean up (as before 15 Nov; no sheet).
+    @Test func emptyBinAndCleanUpEachKeepTheirUndoTime() async throws {
         let done = Done()
         let model = try page(done)
+        let emptying = gated(model)
         model.startEmptyBin()
-        for task in Array(model.pageTasks.values) { await task.value }
+        #expect(model.pending[.emptyBin] == .init(what: .emptyBin, line: BackendCloudFilesWords.emptying))
+        let waitingEmpty = Array(model.pendingTasks.values)
+        await Task.yield()
+        #expect(done.all.isEmpty, "nothing leaves the Bin for good while its Undo time is open")
+        await finish(waitingEmpty, emptying)
         #expect(done.all == ["emptyBin"])
         let other = Done()
         let again = try page(other)
@@ -274,7 +286,7 @@ struct CloudFilesUITests {
         // CLOUD-FILES-4: the same page on his real kind of data.
         let real = try page(Done(), changes: false, real: true)
         let defect = try #require(real.model?.items(.memory).first { $0.name == BackendCloudContentsFixture.Real.defectTitle })
-        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/cloud-view").resolvingSymlinksInPath()
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/cloud-view").resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let sizes: [(String, NSSize)] = [("normal", NSSize(width: 1240, height: 860)), ("narrow", NSSize(width: 820, height: 640))]
         let shots: [(String, () -> Void)] = [

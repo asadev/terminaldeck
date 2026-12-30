@@ -246,6 +246,31 @@ public actor BackendCloudFolder {
     /// 13 Dec: this owner already set a damaged state folder aside once (`openStartingFreshIfDamaged`).
     private var startedFresh = false
     private var knownRecoveryBoundary: BackendCloudStateAside.Boundary?
+    private let joinedAt: Int64
+    var projectBacklogWaits: (@Sendable (CloudSequence?) async -> Bool?)?
+    var projectHistoryFailed: Set<String> = []
+    func setProjectBacklogWaits(_ read: @escaping @Sendable (CloudSequence?) async -> Bool?) { projectBacklogWaits = read }
+    private var projectFiles: Bool { profile.domain == CloudFileKind.projectFolders.domain }
+    /// Old removals belong to history, not to files already present when this Mac joined.
+    /// Persist once so reopening never turns a delayed old removal into a fresh one.
+    private func projectHistoryBoundary() throws -> Int64? {
+        guard projectFiles else { return nil }
+        // Open the state before looking beside it; a brand-new state has no parent directory yet.
+        let saved = try control("projectHistoryBoundary")
+        // A recovered owner already has an authoritative boundary. Joining again must not extend it.
+        // Do not cache recovery here: its first incoming check must still notice unreadable state.
+        switch BackendCloudStateAside.boundary(stateRoot) {
+        case .before(let cutoff): return cutoff
+        case .unreadable: throw CloudFailure.unavailable
+        case .ordinary: break
+        }
+        if let saved, let at = Int64(saved) { return at }
+        // fix9 C12: only a first join sets the boundary. A Mac that read the Cloud under an earlier build joined long
+        // ago: removals made while it was closed are ordinary ones (applied over their exact parent bytes, into the Bin).
+        if try hasReadCloud() { return nil }
+        try setControl("projectHistoryBoundary", String(joinedAt))
+        return joinedAt
+    }
     private func recoveryBoundary() -> BackendCloudStateAside.Boundary {
         if let knownRecoveryBoundary { return knownRecoveryBoundary }
         let boundary = BackendCloudStateAside.boundary(stateRoot)
@@ -343,6 +368,8 @@ public actor BackendCloudFolder {
             try db.run("DELETE FROM folder_arrived WHERE path=?", [.text(path)])
             try db.run("DELETE FROM folder_arrived_old WHERE path=?", [.text(path)])
             try db.run("DELETE FROM folder_arrived_versions WHERE path=?", [.text(path)])
+            try setControl("caseClashBeside:" + path, nil)
+            try setControl("rejoinCloud:" + path, nil)
         }
     }
     private func arrivedOld(_ path: String) throws -> Bool {
@@ -404,8 +431,56 @@ public actor BackendCloudFolder {
     static let sourceId = "folder"
     /// 0.23.6: the shortest time between two whole looks at project folders (see `lookIfDue`).
     static let manyRootsLookGap: Int64 = 60_000
+    /// 25 Dec: the same while the upload queue is full of project files. A look (72,000 files, about 15 s of work) can then
+    /// only find what waits behind that queue anyway, so it comes as often as with no change at all. "Sync now" looks at once.
+    static let fullQueueLookGap: Int64 = 300_000
+    /// s65 (28 Dec: a fifth of a night's processor went into these looks): AI sessions change files in his projects all day,
+    /// so a look was due every minute, whatever it cost. Now it also waits twelve times as long as the last one took (about
+    /// a twelfth of one core at most), never longer than with no change at all (5 minutes). "Sync now" looks at once.
+    static func manyRootsGap(queueFull: Bool, took: Int64) -> Int64 {
+        queueFull ? fullQueueLookGap : min(fullQueueLookGap, max(manyRootsLookGap, took * 12))
+    }
+    /// How long the last timed look took, on this Mac's own steady clock (never the service's).
+    private var lastLookTook: Int64 = 0
+    /// s65: the files the last look found, and when. "Seen at" is asked only for a file that went away
+    /// (`removals`), so the look writes the files that are gone since, with that time, and the new and changed ones; before, it wrote all 72,000 rows
+    /// every minute. All of them are still written at the first look after a start and every `presenceGap`, so a stop of
+    /// the app loses at most that much.
+    private var lastSeenHere: (at: Int64, files: [String: CloudFolderWalk.Entry])?
+    private var presenceWrittenAt: Int64?
+    static let presenceGap: Int64 = 600_000
+    private(set) var presenceRowsWritten = 0
+    /// d24 perf: every look ended by comparing this Mac's whole private copy with the engine's records (60,000 files a minute
+    /// while his projects change). Only this owner writes the copy, through `ordinaryWrite` and `ordinaryDisk`: the paths
+    /// they wrote or removed are noted here and only those are compared. The whole copy is still compared at the first look
+    /// after a start (a crash may have come between the write and the compare), at "Sync now", and every `copyLookGap`.
+    private var copyTouched: Set<String> = []
+    private var copyLookedAt: Int64?
+    static let copyLookGap: Int64 = 600_000
+    /// Tests: how many looks compared the whole copy.
+    private(set) var copyLooks = 0
+    private func compareCopy(_ engine: BackendCloudBrainFiles) async throws {
+        let t = now(), touched = copyTouched
+        // He changed only the capitals of a name: the copy keeps the old spelling, which only the whole compare finds.
+        let whole = hurry || touched.count > 2_000 || (copyLookedAt.map { t < $0 || t - $0 >= Self.copyLookGap } ?? true)
+            || CloudFolderDisk.otherSpelling(copyRoot, touched)
+        guard whole || !touched.isEmpty else { return }
+        copyTouched = []
+        do {
+            while try await engine.reconcile(sourceId: profile.sourceId, paths: whole ? nil : Array(touched), limit: 4096).remaining {}
+        } catch { copyTouched.formUnion(touched); throw error }
+        if whole { copyLookedAt = t; copyLooks += 1 }
+    }
     /// 0.23.6: a file's "seen at" in the look, keeping the newer time when the file was recorded meanwhile.
     static let presenceUpsert = "INSERT INTO folder_presence(path,at) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET at=max(at,excluded.at)"
+    static let seenUpsert = """
+        INSERT INTO folder_seen(path,bytes,modified,changed_at,sent_at,streak) VALUES (?,?,?,?,0,0)
+        ON CONFLICT(path) DO UPDATE SET bytes=excluded.bytes,modified=excluded.modified,changed_at=excluded.changed_at
+        """
+    static let dayUpsert = """
+        INSERT INTO folder_day(path,day,count) VALUES (?,?,1)
+        ON CONFLICT(path) DO UPDATE SET count=CASE WHEN day=excluded.day THEN count+1 ELSE 1 END, day=excluded.day
+        """
     /// The keeper's kind for this folder's versions and Bin (`BackendCloudContents.Kind.cloudFolder`).
     public static let kind = "cloudFolder"
     public static let engineRefusal = "Refused: the record does not match its own description."
@@ -427,6 +502,7 @@ public actor BackendCloudFolder {
         self.roots = roots ?? CloudFolderRoots(single: folder.standardizedFileURL)
         self.versionsRoot = versionsRoot ?? BackendCloudVersionKeeper.root(besideStateRoot: stateRoot)
         self.everyMacUnderstands = everyMacUnderstands; self.now = now; self.arrivalLocks = arrivalLocks
+        self.joinedAt = now()
         self.profile = kind; self.inventoryRows = [kind.inventoryRow]
         let near = stateRoot
         self.freeDisk = freeDisk ?? { Self.freeBytes(near: near) }
@@ -448,11 +524,13 @@ public actor BackendCloudFolder {
     private func enterQueue() async {
         if busy {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in waiters.append(continuation) }
-        } else { busy = true }
+        } else { busy = true; jobs.began() }
     }
     private func leaveQueue() {
-        if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
+        if waiters.isEmpty { busy = false; jobs.ended() } else { waiters.removeFirst().resume() }
     }
+    /// d24: the same "a job runs" for the sync core, which must not wait for a look of minutes with a pack in its hand.
+    nonisolated let jobs = CloudOwnerJobGate()
     func enter() async {
         await enterQueue()
         arrivalJob = arrivalWriter
@@ -522,6 +600,7 @@ public actor BackendCloudFolder {
         guard let destination = CloudFolderDisk.url(roots, path), let place = roots.locate(path) else {
             throw CloudFailure.unavailable
         }
+        if mirror { copyTouched.insert(path) }
         try withOrdinaryFileCommit(at: destination) {
             guard permission?.isCurrent(path, in: roots) != false else { throw CloudFailure.versionChanged }
             if arrivalFileAccess != nil, try deleteState().mark(at: path) != expectedMark { throw CloudFailure.versionChanged }
@@ -537,6 +616,7 @@ public actor BackendCloudFolder {
     /// fence as ordinaryWrite. The delete flow owns its marks; `unmarked` re-checks only a
     /// caller that required no mark before its await.
     private func ordinaryDisk(_ path: String, mirror: Bool, unmarked: Bool = false, _ body: () throws -> Void) throws {
+        if mirror { copyTouched.insert(path) }
         if let destination = CloudFolderDisk.url(roots, path) {
             try withOrdinaryFileCommit(at: destination) {
                 if unmarked, try deleteState().mark(at: path) != nil { throw CloudFailure.versionChanged }
@@ -558,6 +638,11 @@ public actor BackendCloudFolder {
     // MARK: State
 
     static let schema = """
+        CREATE TABLE IF NOT EXISTS folder_history(path TEXT PRIMARY KEY, operation BLOB NOT NULL, signer TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS folder_history_old(path TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS folder_history_order(path TEXT NOT NULL, version TEXT NOT NULL, sequence INTEGER NOT NULL, place INTEGER NOT NULL,
+            signer TEXT NOT NULL, listed INTEGER NOT NULL, old INTEGER NOT NULL, PRIMARY KEY(path,version));
+        CREATE TABLE IF NOT EXISTS folder_current_project_heads(path TEXT PRIMARY KEY, version TEXT NOT NULL, at INTEGER NOT NULL, origin TEXT NOT NULL, signer TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS folder_base(path TEXT PRIMARY KEY, hash TEXT NOT NULL, bytes INTEGER NOT NULL, modified INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS folder_seen(path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, modified INTEGER NOT NULL, changed_at INTEGER NOT NULL,
             sent_at INTEGER NOT NULL DEFAULT 0, streak INTEGER NOT NULL DEFAULT 0);
@@ -569,6 +654,7 @@ public actor BackendCloudFolder {
         CREATE TABLE IF NOT EXISTS folder_arrived_versions(path TEXT NOT NULL, version TEXT NOT NULL, hash TEXT NOT NULL,
             origin TEXT NOT NULL, at INTEGER NOT NULL, case_clash INTEGER NOT NULL, PRIMARY KEY(path,version));
         CREATE TABLE IF NOT EXISTS folder_presence(path TEXT PRIMARY KEY, at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS folder_placed(path TEXT PRIMARY KEY, hash TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS folder_day(path TEXT PRIMARY KEY, day INTEGER NOT NULL, count INTEGER NOT NULL);
         """
     func state() throws -> BackendCloudBrainFilesDatabase {
@@ -606,7 +692,7 @@ public actor BackendCloudFolder {
             guard !startedFresh else { throw damaged }
             startedFresh = true
             knownRecoveryBoundary = nil; leftRowsNoted = false
-            opened?.close(); opened = nil; built = nil; deleteStateMade = nil
+            opened?.close(); opened = nil; built = nil; deleteStateMade = nil; copyLookedAt = nil
             let mine = [folder] + Array(roots.all.values) + (roots.single.map { [$0] } ?? [])
             let aside: URL
             do { aside = try BackendCloudStateAside.setAside(stateRoot, keeping: mine) }
@@ -631,15 +717,29 @@ public actor BackendCloudFolder {
     func base(_ path: String) throws -> Base? {
         try state().first("SELECT hash,bytes,modified FROM folder_base WHERE path=?", [.text(path)]).map { Base(hash: $0.text(0), bytes: $0.int(1), modified: $0.int(2)) }
     }
-    func setBase(_ path: String, _ value: Base?) throws {
+    /// `placed`: sync itself put this file here, at a place where he had none (or over one it had put there before).
+    func setBase(_ path: String, _ value: Base?, placed: Bool = false) throws {
         try (arrivalJob ?? arrivalWriter).withCommit {
-            if let value {
-                try state().run("INSERT OR REPLACE INTO folder_presence(path,at) VALUES (?,?)", [.text(path), .int(now())])
-                try state().run("INSERT OR REPLACE INTO folder_base(path,hash,bytes,modified) VALUES (?,?,?,?)", [.text(path), .text(value.hash), .int(value.bytes), .int(value.modified)])
-            } else {
-                try state().run("DELETE FROM folder_base WHERE path=?", [.text(path)])
+            let db = try state()
+            // Presence and agreed bytes describe one placement. Commit them together under
+            // the same writer fence, retaining FULL durability without two disk syncs per file.
+            try db.transaction {
+                if let value {
+                    try db.run("INSERT OR REPLACE INTO folder_presence(path,at) VALUES (?,?)", [.text(path), .int(now())])
+                    try db.run("INSERT OR REPLACE INTO folder_base(path,hash,bytes,modified) VALUES (?,?,?,?)", [.text(path), .text(value.hash), .int(value.bytes), .int(value.modified)])
+                    if placed { try db.run("INSERT OR REPLACE INTO folder_placed(path,hash) VALUES (?,?)", [.text(path), .text(value.hash)]) }
+                    else { try db.run("DELETE FROM folder_placed WHERE path=? AND hash<>?", [.text(path), .text(value.hash)]) }
+                } else {
+                    try db.run("DELETE FROM folder_base WHERE path=?", [.text(path)])
+                    try db.run("DELETE FROM folder_placed WHERE path=?", [.text(path)])
+                }
             }
         }
+    }
+    /// 26 Dec: whether sync put exactly these bytes at this place itself. His own files, there before this Mac joined or
+    /// edited since, never are; neither is a file an earlier build placed (it kept no such note).
+    func placedHere(_ path: String, hash: String) throws -> Bool {
+        try state().first("SELECT 1 FROM folder_placed WHERE path=? AND hash=?", [.text(path), .text(hash)]) != nil
     }
 
     /// The file engine over this Mac's private copy. Construction performs no I/O beyond making the copy folder.
@@ -692,6 +792,11 @@ public actor BackendCloudFolder {
         guard pump == nil, self.outbox == nil else { return }
         self.outbox = outbox
         self.subjectHash = subjectHash
+        if projectFiles, let engine = outbox as? CloudSyncEngine {
+            let domain = profile.domain
+            projectBacklogWaits = { sequence in try? await engine.backlogWaits(after: sequence, domain: domain) }
+            await engine.projectFilesJoined()
+        }
         do {
             // 13 Dec: a damaged database is found here, before joining, and set aside once.
             try await openBeforeJoining()
@@ -731,7 +836,7 @@ public actor BackendCloudFolder {
         for one in rootWatchers { one.stop() }
         rootWatchers = []
         let running = pump
-        pump = nil; outbox = nil; subjectHash = nil
+        pump = nil; outbox = nil; subjectHash = nil; projectBacklogWaits = nil
         await running?.stop()
     }
     func nudge() { dirty = true; arrivalChanged() }
@@ -775,17 +880,26 @@ public actor BackendCloudFolder {
         // A suspended writer captured under the old mapping can never commit.
         let previous = arrivalWriter
         previous.fence.invalidate()
+        // What sync placed in a project's former folder says nothing about another folder of his.
+        for (key, root) in roots.all where next[key] != root {
+            do { try state().run("DELETE FROM folder_placed WHERE path>=? AND path<?", [.text(key + "/"), .text(key + "0")]) }
+            catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
+        }
         roots.set(next)
         // Access-only (legacy) cuts continue under a fresh fence. A registered G02 cut stays refused
         // until its supplier hands over the new roots; old registered roots are never reused.
         if previous.files == nil { arrivalWriter = .init(access: previous.access) }
         if outbox != nil { watchRoots() }
         dirty = true
+        lastFullLook = 0 // A project came or moved: its files are looked at next, whatever the gap.
         arrivalChanged()
     }
     /// The first pull after start has returned: this Mac has read the Cloud, so its own files may be recorded now.
     /// Kept: a Mac reads the Cloud first only once.
-    public func markCloudRead() throws { try setControl("cloudRead", "1") }
+    public func markCloudRead() throws {
+        _ = try projectHistoryBoundary()
+        try setControl("cloudRead", "1")
+    }
     public func hasReadCloud() throws -> Bool { try control("cloudRead") == "1" }
     /// Sync now: everything waiting goes at once (busy files too).
     public func sendNow() async {
@@ -807,14 +921,19 @@ public actor BackendCloudFolder {
         if swept.map({ t - $0 < 0 || t - $0 >= CloudFolderFormat.day }) ?? true {
             do { if try await sweepDaily() { try setControl("sweptAt", String(t)) } } catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
         }
+        // s31: second copies give their space back in small steps; with little room on the disk that comes before new copies.
+        if await giveDiskBack(at: t, hurried: hurry) { return }
         guard dirty || pending || t - lastFullLook >= 300_000 else { return }
         // 0.23.6 (CPU): project folders (on the Mac mini 4 trees, 71,443 files) are walked whole at most once a minute.
         // A file being written keeps a look due every 10 s, and each look reads every file's details. "Sync now" still
         // looks at once; a change noted meanwhile stays noted for the next look.
-        if roots.isMany, !hurry, lastFullLook > 0, t >= lastFullLook, t - lastFullLook < Self.manyRootsLookGap { return }
+        let gap = Self.manyRootsGap(queueFull: await pump?.queueFull == true, took: lastLookTook)
+        if roots.isMany, !hurry, lastFullLook > 0, t >= lastFullLook, t - lastFullLook < gap { return }
         dirty = false
         lastFullLook = t
+        let began = ContinuousClock.now
         do { try await look() } catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
+        lastLookTook = Int64((ContinuousClock.now - began) / .milliseconds(1))
     }
 
     // MARK: Folder -> copy (this Mac's own changes)
@@ -836,14 +955,15 @@ public actor BackendCloudFolder {
         }
         try setControl("gateWaiting", nil)
         let engine = try core()
+        if projectFiles, await projectBacklogWaits?(nil) == false { try await finishProjectHistory(engine: engine) }
         // An arrived removal half applied before a crash is finished before anything reconciles (MUST 7).
         await finishArrivedRemovals(engine: engine)
-        let walk = CloudFolderWalk.run(roots, kind: profile)
+        let walk = CloudFolderWalk.run(roots, kind: profile, travelling: lastSeenHere?.files ?? [:])
         let db = try state(), t = now()
         // Each saved intent on its own; nothing here can stop the look (MUST 2).
         await recoverDeleteIntents(engine: engine)
         let hadFiles = try db.first("SELECT 1 FROM folder_base LIMIT 1") != nil
-        // Project folders: an unreadable item in one folder never stops the others (removals still need a reliable look).
+        // Project folders: an unreadable item in one folder never stops the others, nor their removals (`removals`).
         let unavailable = roots.isMany ? (roots.all.isEmpty || (walk.files.isEmpty && hadFiles))
                                        : (!walk.present || !walk.reliable || (walk.files.isEmpty && hadFiles))
         try setControl("folderMissing", unavailable ? "1" : nil)
@@ -869,23 +989,36 @@ public actor BackendCloudFolder {
         var busy = 0
         // Paced (project folders): at most `bytesPerLook` recorded per look; the rest goes in the next looks.
         var recordedBytes: Int64 = 0
-        // 0.23.6 (CPU, disk): every file's "seen at" is written in ONE transaction per look. One write per file, each its
-        // own disk-synced transaction (this database uses journal_mode=DELETE, synchronous=FULL), was 71,443 synced
-        // writes per look on the Mac mini, every 10 s while a file in his project folders changed.
-        var present: [String] = []
-        func notePresence() {
-            guard !present.isEmpty else { return }
-            let seen = present
-            present = []
-            do { try db.transaction { for path in seen { try db.run(Self.presenceUpsert, [.text(path), .int(t)]) } } }
-            catch { _ = CloudSyncDiagnostics.shared.report(profile.label + ": noting the files seen", error) }
+        // 0.23.6 (CPU, disk): "seen at" is written in ONE transaction per look (this database is disk-synced per transaction).
+        notePresence(walk.files, in: db, at: t)
+        // fix11 D13: the look's own bookkeeping rows (seen, versions of the day, sent at) are written together, one
+        // transaction per ~200 files and at the end, as "seen at" is; each was its own fully synced commit before. The
+        // agreed bytes (setBase) and the engine's capture keep their own durable commit per file.
+        var seenRows: [(String, Int64, Int64)] = [], dayRows: [String] = [], sentRows: [(String, Int64)] = []
+        func noteRows() {
+            guard !(seenRows.isEmpty && dayRows.isEmpty && sentRows.isEmpty) else { return }
+            let seenNow = seenRows, dayNow = dayRows, sentNow = sentRows
+            seenRows = []; dayRows = []; sentRows = []
+            do {
+                try db.transaction {
+                    for (path, bytes, modified) in seenNow { try db.run(Self.seenUpsert, [.text(path), .int(bytes), .int(modified), .int(t)]) }
+                    for path in dayNow { try db.run(Self.dayUpsert, [.text(path), .int(today)]) }
+                    for (path, next) in sentNow { try db.run("UPDATE folder_seen SET sent_at=?,streak=? WHERE path=?", [.int(t), .int(next), .text(path)]) }
+                }
+            } catch { _ = CloudSyncDiagnostics.shared.report(profile.label + ": noting the files looked at", error) }
         }
-        defer { notePresence() }
+        defer { noteRows() }
         var localPaths = CloudProjectFoldersRules.LocalPaths()
+        // d24 perf: marks and agreed bytes read once for the look; two queries per file before. They only pass over a file
+        // that has no mark and is as agreed; every other file is judged with fresh reads as before.
+        let marked = Set(try deleteState().marks().map(\.place))
+        var agreed: [String: CloudFolderWalk.Entry] = [:]
+        for row in try db.rows("SELECT path,bytes,modified FROM folder_base") { agreed[row.text(0)] = .init(bytes: row.int(1), modified: row.int(2)) }
         for path in walk.files.keys.sorted() {
             if let pace = profile.bytesPerLook, recordedBytes >= pace { dirty = true; break }
             guard let entry = walk.files[path] else { continue }
-            present.append(path)
+            if seenRows.count + dayRows.count + sentRows.count >= 200 { noteRows() }
+            if !marked.contains(path), agreed[path] == entry { continue }
             let mark = try deleteState().mark(at: path)
             if mark?.mark == .onlyOnThisMac { continue }
             if mark != nil {
@@ -899,10 +1032,7 @@ public actor BackendCloudFolder {
             if let known, known.bytes == entry.bytes, known.modified == entry.modified { continue }
             let seen = try db.first("SELECT bytes,modified,changed_at,sent_at,streak FROM folder_seen WHERE path=?", [.text(path)])
             if seen == nil || seen!.int(0) != entry.bytes || seen!.int(1) != entry.modified {
-                try db.run("""
-                    INSERT INTO folder_seen(path,bytes,modified,changed_at,sent_at,streak) VALUES (?,?,?,?,0,0)
-                    ON CONFLICT(path) DO UPDATE SET bytes=excluded.bytes,modified=excluded.modified,changed_at=excluded.changed_at
-                    """, [.text(path), .int(entry.bytes), .int(entry.modified), .int(t)])
+                seenRows.append((path, entry.bytes, entry.modified))
                 if !hurry { continue }
             } else if t - seen!.int(2) < CloudFolderFormat.quiet, !hurry { continue }
             // Fix 15 Nov: a file back at a place whose "Cloud" choice a look cleared is checked once it is still, BEFORE
@@ -926,17 +1056,14 @@ public actor BackendCloudFolder {
             catch CloudFailure.versionChanged { continue }
             if recorded {
                 recordedBytes += entry.bytes
-                try db.run("""
-                    INSERT INTO folder_day(path,day,count) VALUES (?,?,1)
-                    ON CONFLICT(path) DO UPDATE SET count=CASE WHEN day=excluded.day THEN count+1 ELSE 1 END, day=excluded.day
-                    """, [.text(path), .int(today)])
+                dayRows.append(path)
                 captured.append(path)
                 // A file that keeps changing: each send within 10 minutes of the last one lengthens the gap.
                 let next = sentAt > 0 && t - sentAt < CloudFolderFormat.busyLongGap ? streak + 1 : 1
-                try db.run("UPDATE folder_seen SET sent_at=?,streak=? WHERE path=?", [.int(t), .int(Int64(next)), .text(path)])
+                sentRows.append((path, Int64(next)))
             }
         }
-        notePresence()
+        noteRows()
         try setControl("busyFiles", busy > 0 ? String(busy) : nil)
         try db.run("DELETE FROM folder_day WHERE day<?", [.int(today)])
         // Rows of files that stayed still for an hour are dropped (the gap starts afresh).
@@ -950,8 +1077,33 @@ public actor BackendCloudFolder {
             }
         }
         try await removals(walk, engine: engine, at: t)
-        while try await engine.reconcile(sourceId: profile.sourceId, limit: 4096).remaining {}
+        try await compareCopy(engine)
         try await placeArrivals(engine: engine)
+    }
+
+    /// What this look found (see `lastSeenHere`). A write that fails is said, and the next look writes everything.
+    private func notePresence(_ files: [String: CloudFolderWalk.Entry], in db: BackendCloudBrainFilesDatabase, at t: Int64) {
+        var rows: [(String, Int64)] = []
+        if let last = lastSeenHere, let written = presenceWrittenAt, t >= written, t - written < Self.presenceGap {
+            // A file that is new or was changed gets this time at once: after a stop of the app the witness must not look at
+            // a window that still holds the AI's own writing of a file he then deleted by hand (D10: this Mac only).
+            for (path, entry) in files where last.files[path] != entry { rows.append((path, t)) }
+            for path in last.files.keys where files[path] == nil { rows.append((path, last.at)) }
+        } else {
+            rows = files.keys.map { ($0, t) }
+            // Also what went away since the last look of this run.
+            if let last = lastSeenHere { for path in last.files.keys where files[path] == nil { rows.append((path, last.at)) } }
+            presenceWrittenAt = t
+        }
+        lastSeenHere = (t, files)
+        guard !rows.isEmpty else { return }
+        do {
+            try db.transaction { for (path, at) in rows { try db.run(Self.presenceUpsert, [.text(path), .int(at)]) } }
+            presenceRowsWritten += rows.count
+        } catch {
+            presenceWrittenAt = nil
+            _ = CloudSyncDiagnostics.shared.report(profile.label + ": noting the files seen", error)
+        }
     }
 
     // MARK: Cost (review 14 Nov)
@@ -1029,7 +1181,11 @@ public actor BackendCloudFolder {
             // J-7: an old checkout must never publish a rollback over a newer Cloud version. Review 15 Nov (point 10): the
             // mark is cleared only AFTER the check and its write succeeded; an error in between leaves it, so the next look
             // decides again and can never send the old checkout as a new version.
-            if try await wasCloudVersion(path, hash: localHash, engine: engine),
+            let cloudAt = try await engine.currentVersion(sourceId: profile.sourceId, relative: path)?.createdAt ?? 0
+            // fix9 D00: ancestry before clocks. Only a place never agreed on this Mac (no base) may keep a newer file of
+            // his by its time; a place he had here always takes the J-7 rule, whatever the file time (git, stash, copy).
+            let newerProjectFile = try projectFiles && base(path) == nil && (CloudFolderDisk.modified(roots, path) ?? 0) > cloudAt
+            if !newerProjectFile, try await wasCloudVersion(path, hash: localHash, engine: engine),
                case .file(let newest) = CloudFolderDisk.read(copyRoot, path) {
                 guard permission?.isCurrent(path, in: roots) != false else { return false }
                 let hash = BackendCloudBrainMemoryHash.bytes(newest)
@@ -1083,6 +1239,38 @@ public actor BackendCloudFolder {
         return try await bothChanged(path, local: local, localHash: localHash, modified: modified, engine: engine, permission: permission)
     }
 
+    /// fix9 C11: his file at a place never agreed on this Mac (no base, no mark), with other bytes and a newer time than
+    /// a held project-history head: its bytes, else nil. After that head is projected into the copy (the engine row names
+    /// it), `recordNewerLocalOnTop` records his file ON TOP of it, a successor every build accepts; the arrived version
+    /// stays a version he can open.
+    func newerUnagreedLocal(_ path: String, than arrivedAt: Int64, hash: String) throws -> Data? {
+        // Cheapest first: most held heads have no file here at all. (The caller already checked capitals.)
+        guard let before = CloudFolderDisk.stamp(roots, path), before.modified > arrivedAt,
+              try base(path) == nil, try deleteState().mark(at: path) == nil,
+              case .file(let local) = CloudFolderDisk.read(roots, path), CloudFolderDisk.stamp(roots, path) == before,
+              Int64(local.count) == before.bytes, Int64(local.count) <= profile.maximumFileBytes,
+              BackendCloudBrainMemoryHash.bytes(local) != hash else { return nil }
+        return local
+    }
+    func mayRecordLocalNow() async throws -> Bool {
+        guard try hasReadCloud() else { return false }
+        return await everyMacUnderstands()
+    }
+    func recordNewerLocalOnTop(_ path: String, local: Data, arrivedHash: String, engine: BackendCloudBrainFiles,
+                               permission: CloudProjectFoldersRules.LocalPathPermission) async throws -> Bool {
+        guard permission.isCurrent(path, in: roots), try mayRecord(Int64(local.count)),
+              case .file(let copy) = CloudFolderDisk.read(copyRoot, path), BackendCloudBrainMemoryHash.bytes(copy) == arrivedHash,
+              let modified = CloudFolderDisk.modified(roots, path) else { return false }
+        let localHash = BackendCloudBrainMemoryHash.bytes(local)
+        try ordinaryWrite(path, bytes: local, expecting: arrivedHash, cloneFrom: cloneSource(folderFile: path), mirror: true, permission: permission)
+        try spent(Int64(local.count))
+        CloudFolderDisk.setModified(copyRoot, path, modified)
+        try setBase(path, Base(hash: localHash, bytes: Int64(local.count), modified: modified))
+        try state().run("DELETE FROM folder_gone WHERE path=?", [.text(path)])
+        try await engine.captureKnownFiles(sourceId: profile.sourceId, paths: [path])
+        return true
+    }
+
     /// The one rule for one path whose folder file and copy both changed since they last agreed. True when the copy changed.
     func bothChanged(_ path: String, local: Data, localHash: String, modified: Int64, engine: BackendCloudBrainFiles,
                      permission: CloudProjectFoldersRules.LocalPathPermission? = nil) async throws -> Bool {
@@ -1092,13 +1280,14 @@ public actor BackendCloudFolder {
         let agreedAt = try await engine.latestTime(sourceId: profile.sourceId, relative: path, versions: arrived.parents)
         guard permission?.isCurrent(path, in: roots) != false else { return false }
         let t = now()
-        let localAt = CloudBootFilesRules.clamp(modified, agreedAt: agreedAt, now: t)
+        let localAt = CloudBootFilesRules.clamp(modified, agreedAt: projectFiles ? nil : agreedAt, now: t)
         // 14 Dec: after a fresh start neither side counts as a first copy: only the time decides (rule J off; review M1).
-        let fresh = startedFreshHere()
+        let fresh = projectFiles || startedFreshHere()
         let localFirst = CloudBootFilesRules.firstCopy(parentless: try base(path) == nil, startedFresh: fresh)
         let arrivedFirst = CloudBootFilesRules.firstCopy(parentless: arrived.parents.isEmpty, startedFresh: fresh)
-        let pick = CloudBootFilesRules.newest(local: .init(at: localAt, device: deviceId, firstCopy: localFirst),
-                                              arrived: .init(at: arrived.createdAt, device: arrived.originDevice, firstCopy: arrivedFirst), now: t)
+        let pick: CloudBootFilesNewest = projectFiles && modified > arrived.createdAt ? .local :
+            CloudBootFilesRules.newest(local: .init(at: localAt, device: deviceId, firstCopy: localFirst),
+                                      arrived: .init(at: arrived.createdAt, device: arrived.originDevice, firstCopy: arrivedFirst), now: t)
         let item = itemKey(path)
         if pick == .local {
             // His edit here is newer: it is recorded BESIDE the arrived version (same parents), so the other Mac sees two
@@ -1121,6 +1310,7 @@ public actor BackendCloudFolder {
         }
         // The arrived version is newer: his edit is kept 30 days (a version he can open), then the newer one is written.
         guard try ensureSafetyCopy() else { return false }
+        if projectFiles, (CloudFolderDisk.modified(roots, path) ?? 0) > arrived.createdAt { return false }
         // His own losing edit may exist nowhere else: kept under its own key, never trimmed, for its full 30 days.
         let until = try keepMine(path, at: localAt, content: local, now: t)
         try ordinaryWrite(path, bytes: copyBytes, expecting: localHash, cloneFrom: cloneSource(copyFile: path), permission: permission)
@@ -1131,15 +1321,29 @@ public actor BackendCloudFolder {
     }
 
     /// Two reliable looks at a nonempty root. An unknown witness is by hand and never travels.
+    /// 30 Dec: over many project folders one unreadable item anywhere (also a file that went away during the look) held back
+    /// every mark of every project. Each path is asked for by itself below, and only "there is no such file, and every folder
+    /// above it is a real one" is gone: what cannot be read never is. A project that was not walked is passed over whole.
     func removals(_ walk: CloudFolderWalk, engine: BackendCloudBrainFiles, at t: Int64) async throws {
-        guard walk.present, walk.reliable, !walk.files.isEmpty else { return }
+        guard walk.present, walk.reliable || roots.isMany, !walk.files.isEmpty else { return }
         let db = try state()
+        // d24 perf: a file that is here needs its "gone since" row removed only when it has one (60,000 deletes of nothing before).
+        let gone = Set(try db.rows("SELECT path FROM folder_gone").map { $0.text(0) })
+        // s65: the same for the marks: one query for each of the thousands of marked places before. Judged afresh below.
+        let marked = Set(try deleteState().marks().map(\.place))
         for row in try db.rows("SELECT path,hash,modified FROM folder_base") {
             let path = row.text(0)
-            if walk.files[path] != nil { try db.run("DELETE FROM folder_gone WHERE path=?", [.text(path)]); continue }
-            if walk.excludedPaths.contains(path) { try db.run("DELETE FROM folder_gone WHERE path=?", [.text(path)]); continue }
-            guard try deleteState().mark(at: path) == nil,
-                  case .absent = CloudFolderDisk.read(roots, path) else { continue }
+            if walk.files[path] != nil || walk.excludedPaths.contains(path) {
+                if gone.contains(path) { try db.run("DELETE FROM folder_gone WHERE path=?", [.text(path)]) }
+                continue
+            }
+            if !walk.notWalked.isEmpty, walk.notWalked.contains(String(path.prefix { $0 != "/" })) { continue }
+            guard !marked.contains(path), try deleteState().mark(at: path) == nil else { continue }
+            guard case .absent = CloudFolderDisk.read(roots, path) else {
+                // Still there, only not readable: a removal later needs its own two looks.
+                if gone.contains(path) { try db.run("DELETE FROM folder_gone WHERE path=?", [.text(path)]) }
+                continue
+            }
             guard let since = try db.first("SELECT since FROM folder_gone WHERE path=?", [.text(path)])?.int(0) else {
                 try db.run("INSERT INTO folder_gone(path,since) VALUES (?,?)", [.text(path), .int(t)])
                 continue
@@ -1159,7 +1363,11 @@ public actor BackendCloudFolder {
             }
             // By hand, or a newer Cloud edit arrived while the file was absent (it wins), or the AI's removal could not be
             // recorded: the safe side, a local mark.
-            if !travelled { try deleteState().putMark(.init(place: path, mark: .notOnThisMac, at: t)) }
+            if !travelled {
+                // What comes back to this place by hand is his. Before the mark: a stop between them only repeats this look.
+                try db.run("DELETE FROM folder_placed WHERE path=?", [.text(path)])
+                try deleteState().putMark(.init(place: path, mark: .notOnThisMac, at: t))
+            }
             try db.run("DELETE FROM folder_gone WHERE path=?", [.text(path)])
         }
     }
@@ -1197,8 +1405,9 @@ public actor BackendCloudFolder {
             guard let permission = localPaths.permission(path, in: roots) else { continue }
             let versions = try db.rows("SELECT version,hash,origin,at,case_clash FROM folder_arrived_versions WHERE path=? ORDER BY at,version", [.text(path)])
             if try deleteState().mark(at: path)?.mark == .onlyOnThisMac {
-                guard let version = try await engine.currentVersion(sourceId: profile.sourceId, relative: path),
-                      versions.contains(where: { $0.text(0) == version.version }),
+                // Removed again since it arrived: nothing is left to place.
+                guard let version = try await engine.currentVersion(sourceId: profile.sourceId, relative: path) else { try dropArrived(path); continue }
+                guard versions.contains(where: { $0.text(0) == version.version }),
                       permission.isCurrent(path, in: roots) else { continue }
                 let local = CloudFolderDisk.read(roots, path)
                 guard permission.isCurrent(path, in: roots) else { continue }
@@ -1209,11 +1418,25 @@ public actor BackendCloudFolder {
                     try setBase(path, Base(hash: BackendCloudBrainMemoryHash.bytes(bytes), bytes: Int64(bytes.count), modified: at))
                 }
                 try takeFromBin(itemKey(path), now: now())
+                // This arriving successor restores a previous Cloud-only removal. Keep that
+                // placement decision across a stop between clearing the mark and writing it.
+                try setControl("rejoinCloud:" + path, "1")
                 try deleteState().clearMark(at: path)
             }
             let hasClash = CloudFolderDisk.caseClash(copyRoot, path) || CloudFolderDisk.caseClash(roots, path)
             let clashesToPlace = versions.filter { $0.int(4) != 0 }
             if hasClash || !clashesToPlace.isEmpty {
+                if projectFiles, try control("caseClashBeside:" + path) == nil {
+                    for version in clashesToPlace {
+                        if let bytes = await engine.retainedBytes(version.text(1)) {
+                            try keepVersion(itemKey: itemKey(path), name: Self.name(path), place: Self.place(path),
+                                            at: version.int(3), device: version.text(2), content: bytes, now: now())
+                        }
+                    }
+                    clashes.append(Self.name(path))
+                    try dropArrived(path)
+                    continue
+                }
                 var deferred = false
                 for version in clashesToPlace {
                     if old, try onlyListed(path, hash: version.text(1), createdAt: version.int(3)) { continue }
@@ -1258,7 +1481,7 @@ public actor BackendCloudFolder {
             if known != nil { return }
             try ordinaryWrite(path, bytes: copyBytes, expecting: nil, cloneFrom: cloneSource(copyFile: path), permission: permission)
             if let at = try await engine.currentVersion(sourceId: profile.sourceId, relative: path)?.createdAt { CloudFolderDisk.setModified(roots, path, at) }
-            try setBase(path, Base(hash: copyHash, bytes: Int64(copyBytes.count), modified: CloudFolderDisk.modified(roots, path) ?? t))
+            try setBase(path, Base(hash: copyHash, bytes: Int64(copyBytes.count), modified: CloudFolderDisk.modified(roots, path) ?? t), placed: projectFiles)
             try state().run("DELETE FROM folder_gone WHERE path=?", [.text(path)])
             try takeFromBin(itemKey(path), now: t)
         case .file(let local):
@@ -1267,7 +1490,21 @@ public actor BackendCloudFolder {
                 try setBase(path, Base(hash: copyHash, bytes: Int64(local.count), modified: CloudFolderDisk.modified(roots, path) ?? t))
                 return
             }
-            if let known, localHash == known.hash {
+            // fix9 C07: agreement is decided by history, never by the file time. His bytes are the agreed ones when the
+            // arriving version descends from a version with exactly these bytes (this Mac's own or one that arrived): the
+            // other Mac saw them and changed them, so its successor replaces them even after a touch, stash or checkout.
+            // A place never agreed with the other Mac (a first local capture, a hand copy) still compares its actual time.
+            var unchangedAgreement = false
+            if projectFiles, let known, localHash == known.hash, try !arrivedOld(path),
+               let arrived = try await engine.currentVersion(sourceId: profile.sourceId, relative: path), arrived.rawHash == copyHash {
+                unchangedAgreement = try await engine.descends(sourceId: profile.sourceId, relative: path, from: arrived.parents, rawHash: localHash)
+                if !unchangedAgreement { unchangedAgreement = try await unchangedAcrossGap(path, arrived: arrived, localHash: localHash, engine: engine) }
+                // 26 Dec: untouched since sync itself wrote it here: never his edit, so never sent as one.
+                if !unchangedAgreement, CloudFolderDisk.modified(roots, path) == known.modified { unchangedAgreement = try placedHere(path, hash: localHash) }
+            }
+            let seenModified = CloudFolderDisk.modified(roots, path)
+            let rejoiningCloud = try projectFiles && control("rejoinCloud:" + path) == "1"
+            if let known, localHash == known.hash, !projectFiles || rejoiningCloud || unchangedAgreement {
                 // His file is the version both agreed on: the newer one replaces it; his is kept 30 days (a way back).
                 guard try ensureSafetyCopy() else { return }
                 // Bytes that never arrived from another device are HIS (an edit made here that lost to a newer one): kept
@@ -1280,15 +1517,18 @@ public actor BackendCloudFolder {
                     try keepVersion(itemKey: itemKey(path), name: Self.name(path), place: Self.place(path),
                                     at: known.modified, device: deviceId, content: local, now: t)
                 }
+                // Changed while its way back was being kept: the next look decides again.
+                if projectFiles, !rejoiningCloud, CloudFolderDisk.modified(roots, path) != seenModified { return }
+                let placed = try projectFiles && placedHere(path, hash: localHash)
                 try ordinaryWrite(path, bytes: copyBytes, expecting: localHash, cloneFrom: cloneSource(copyFile: path), permission: permission)
                 if let at = try await engine.currentVersion(sourceId: profile.sourceId, relative: path)?.createdAt { CloudFolderDisk.setModified(roots, path, at) }
-                try setBase(path, Base(hash: copyHash, bytes: Int64(copyBytes.count), modified: CloudFolderDisk.modified(roots, path) ?? t))
+                try setBase(path, Base(hash: copyHash, bytes: Int64(copyBytes.count), modified: CloudFolderDisk.modified(roots, path) ?? t), placed: placed)
                 return
             }
             // Both changed (or a file of the same name was here before he joined: rule J, his first copy loses and is kept).
             let modified = CloudFolderDisk.modified(roots, path) ?? t
             if try await bothChanged(path, local: local, localHash: localHash, modified: modified, engine: engine, permission: permission) {
-                while try await engine.reconcile(sourceId: profile.sourceId, paths: [path], limit: 16).remaining {}
+                try await engine.captureKnownFiles(sourceId: profile.sourceId, paths: [path])
             }
         }
     }
@@ -1699,6 +1939,8 @@ extension BackendCloudFolder: CloudDomainAdapter {
     public func coverage() async throws -> [CloudCoverage] {
         let counted = try counts()
         var gaps: [String] = []
+        let pending = try state().first("SELECT (SELECT COUNT(*) FROM folder_history)+(SELECT COUNT(*) FROM folder_arrived)")?.int(0) ?? 0
+        if projectFiles, pending > 0 { gaps.append("\(pending) project files are still being placed on this Mac.") }
         // Review 14 Nov: every line the page says (what holds files back, what stays behind, named).
         let large = try control("tooLarge").flatMap(Int.init) ?? 0
         gaps += try pageLines().filter { large == 0 || $0 != profile.words.tooLarge(large) }
@@ -1758,13 +2000,20 @@ extension BackendCloudFolder: CloudDomainAdapter {
     }
     /// The engine keeps the records and writes the copy; then each touched path is settled into his folder here.
     public func applyPrepared(_ prepared: CloudPreparedImport, origin: CloudImportOrigin) async throws -> CloudImportReceipt {
+        try await applyPrepared(prepared, origin: origin, currentProjectHeads: false)
+    }
+    /// A verified current-file copy can place its final resources immediately;
+    /// ordinary feed imports keep waiting until their history is fully read.
+    func applyPrepared(_ prepared: CloudPreparedImport, origin: CloudImportOrigin,
+                       currentProjectHeads: Bool) async throws -> CloudImportReceipt {
         await enter()
         defer { leave() }
         let engine = try core()
         let old: Bool
+        var cutoff: Int64?
         switch recoveryBoundary() {
         case .ordinary: old = false
-        case .before(let cutoff): old = origin.committedAt.map { $0 < cutoff } ?? true
+        case .before(let at): cutoff = at; old = origin.committedAt.map { $0 < at } ?? true
         case .unreadable:
             throw CloudRecordRefusal(operationIds: prepared.operations.map(\.opId),
                 reason: "Waiting: this Mac could not read when it recovered the folder's sync state.")
@@ -1784,9 +2033,46 @@ extension BackendCloudFolder: CloudDomainAdapter {
                 arrivalJob = arrivalWriter; arrivalJobRoots = roots.all
             }
         }
+        let sequence = Int64(origin.sequence.rawValue) ?? 0
+        let moreProjectHistory = projectFiles && !currentProjectHeads ? await projectBacklogWaits?(origin.sequence) : nil
+        if projectFiles, currentProjectHeads || moreProjectHistory != nil {
+            let receipt = try await CloudFileDeleteRecords.apply(prepared, origin: origin, engine: engine,
+                db: state(), row: profile.inventoryRow, retainingOnly: true)
+            for (index, item) in incoming.enumerated() {
+                if currentProjectHeads { try rememberCurrentProjectHead(item, signer: origin.deviceId) }
+                // fix9 C10: the fresh-start rule follows the held item. A current-file list is published after the fresh
+                // start, so its own time says nothing: each head made before the cutoff counts as old.
+                let itemOld = old || (currentProjectHeads && cutoff.map { item.operation.createdAt < $0 } == true)
+                try holdProjectHistory(item, signer: origin.deviceId, at: .init(sequence: sequence, index: Int64(index)),
+                    listed: currentProjectHeads, old: itemOld)
+            }
+            if currentProjectHeads || moreProjectHistory == false { try await finishProjectHistory(engine: engine) }
+            return receipt
+        }
+        // fix9 C09: while project history is still held, a live removal of a file this Mac holds no version of yet joins
+        // that history: its newest head decides at the finish. Dropped here, the held older put would bring the file back.
+        var heldRemovals = Set<String>(), heldPaths = Set<String>()
+        if projectFiles {
+            var backlog = await projectBacklogWaits?(nil)
+            // Live, while older packs still wait: it takes effect now, and has its place in the order played at the finish.
+            if backlog == true {
+                for (index, item) in incoming.enumerated() {
+                    try noteProjectEvent(item, signer: origin.deviceId, at: .init(sequence: sequence, index: Int64(index)), old: old)
+                }
+            }
+            for item in incoming where item.archive {
+                guard try await engine.currentVersion(sourceId: profile.sourceId, relative: item.relative) == nil else { continue }
+                var held = try state().first("SELECT 1 FROM folder_history WHERE path=?", [.text(item.relative)]) != nil
+                if !held {
+                    if backlog == nil { backlog = false }
+                    held = backlog == true
+                }
+                if held { heldRemovals.insert(item.operation.opId); heldPaths.insert(item.relative) }
+            }
+        }
         let announced = await deleteRuleAnnounced(origin.deviceId.lowercased())
         var travels: [String: CloudDeleteTravelRemoval] = [:], cloudOnly: Set<String> = []
-        for item in incoming where item.archive {
+        for item in incoming where item.archive && !heldRemovals.contains(item.operation.opId) {
             // From before a fresh start: the safe way, his file stays.
             let travel = old ? .intent(CloudFileDeleteRecords.safeIntent(item.operation, place: item.relative, signer: origin.deviceId))
                 : CloudFileDeleteRecords.arrivedRemoval(item.operation, place: item.relative, signer: origin.deviceId,
@@ -1797,13 +2083,14 @@ extension BackendCloudFolder: CloudDomainAdapter {
         // His unsent edits are recorded first, so an arrival can never pass for a successor of an edit it never saw.
         if try hasReadCloud(), await everyMacUnderstands() {
             var localPaths = CloudProjectFoldersRules.LocalPaths()
-            for path in Set(incoming.map(\.relative)) where !cloudOnly.contains(path) {
+            var changed: Set<String> = []
+            for path in Set(incoming.map(\.relative)) where !cloudOnly.contains(path) && !heldPaths.contains(path) {
                 guard profile.refusal(path) == nil, let permission = localPaths.permission(path, in: roots) else { continue }
-                do { _ = try await settle(path, engine: engine, permission: permission) }
+                do { if try await settle(path, engine: engine, permission: permission) { changed.insert(path) } }
                 catch CloudFailure.unsafeConfiguration {}
                 catch CloudFailure.versionChanged {}
             }
-            while try await engine.reconcile(sourceId: profile.sourceId, limit: 4096).remaining {}
+            try await engine.captureKnownFiles(sourceId: profile.sourceId, paths: changed)
         }
         let receipt: CloudImportReceipt
         do { receipt = try await CloudFileDeleteRecords.apply(prepared, origin: origin, engine: engine, db: state(), row: profile.inventoryRow) }
@@ -1816,6 +2103,10 @@ extension BackendCloudFolder: CloudDomainAdapter {
             try noteArrived(item.relative, old: old)
             let mark = try deleteState().mark(at: item.relative)?.mark
             let caseClash = mark == nil && (CloudFolderDisk.caseClash(copyRoot, item.relative) || CloudFolderDisk.caseClash(roots, item.relative))
+            if caseClash, !localPaths.allows(item.relative, in: roots) {
+                // Git prevented the original beside placement. Keep that pending action across a restart.
+                try setControl("caseClashBeside:" + item.relative, "1")
+            }
             if mark == .onlyOnThisMac || caseClash {
                 try state().run("""
                     INSERT OR IGNORE INTO folder_arrived_versions(path,version,hash,origin,at,case_clash) VALUES (?,?,?,?,?,?)
@@ -1826,8 +2117,13 @@ extension BackendCloudFolder: CloudDomainAdapter {
                 try dropArrived(item.relative)
             }
         }
-        var removals = false
-        for item in incoming where seen.insert(item.version + "\n" + item.relative).inserted {
+        var removals = false, heldAny = false
+        for (index, item) in incoming.enumerated() where seen.insert(item.version + "\n" + item.relative).inserted {
+            if item.archive, heldRemovals.contains(item.operation.opId) {
+                try holdProjectHistory(item, signer: origin.deviceId, at: .init(sequence: sequence, index: Int64(index)), old: old)
+                heldAny = true
+                continue
+            }
             if item.archive {
                 let travel = travels[item.operation.opId]
                     ?? .intent(CloudFileDeleteRecords.safeIntent(item.operation, place: item.relative, signer: origin.deviceId))
@@ -1840,7 +2136,11 @@ extension BackendCloudFolder: CloudDomainAdapter {
         }
         // The removals of this pack, applied once (one walk of the folder, not one per removal). Never an error of the pack.
         if removals { await retryRemovalHeads(engine: engine) }
+        if heldAny, await projectBacklogWaits?(nil) == false { try await finishProjectHistory(engine: engine) }
         try await placeArrivals(engine: engine)
+        // 26 Dec: a removal of a version from this same pack applies once that version is placed: now, not at the next look,
+        // or a version that arrives in between is compared with a file that is already deleted.
+        if removals { await retryRemovalHeads(engine: engine) }
         return receipt
     }
     /// A version the engine kept beside the copy (made apart from the copy's version): the newer of the two goes into
@@ -1849,15 +2149,19 @@ extension BackendCloudFolder: CloudDomainAdapter {
         guard let current = try await engine.currentVersion(sourceId: profile.sourceId, relative: item.relative), current.version != item.version,
               current.rawHash != item.hash, case .file(let copyBytes) = CloudFolderDisk.read(copyRoot, item.relative),
               BackendCloudBrainMemoryHash.bytes(copyBytes) == current.rawHash, let arrivedBytes = await engine.retainedBytes(item.hash) else { return }
-        // Arrived on top of the copy's version: the engine already wrote it; nothing was kept beside.
-        if item.parents.contains(current.version) { return }
+        // 26 Dec: parents first, times only between versions made apart. The one in use was made on top of this one: it stays,
+        // also at the same time (an edit with an old file date carries exactly its parent's time).
+        if try await engine.follows(sourceId: profile.sourceId, relative: item.relative, from: current.parents, version: item.version) { return }
+        // Made on top of the one in use, which itself only came into use from this same pack: it replaces it.
+        let successor = item.parents.contains(current.version)
         let t = now()
         // 14 Dec: after a fresh start neither side counts as a first copy: only the time decides (rule J off; review M1).
-        let fresh = startedFreshHere()
+        let fresh = projectFiles || startedFreshHere()
         let currentFirst = CloudBootFilesRules.firstCopy(parentless: current.parents.isEmpty, startedFresh: fresh)
         let arrivedFirst = CloudBootFilesRules.firstCopy(parentless: item.parents.isEmpty, startedFresh: fresh)
-        let pick = CloudBootFilesRules.newest(local: .init(at: current.createdAt, device: current.originDevice, firstCopy: currentFirst),
-                                              arrived: .init(at: item.operation.createdAt, device: item.operation.originDevice, firstCopy: arrivedFirst), now: t)
+        let pick: CloudBootFilesNewest = successor ? .arrived
+            : CloudBootFilesRules.newest(local: .init(at: current.createdAt, device: current.originDevice, firstCopy: currentFirst),
+                                         arrived: .init(at: item.operation.createdAt, device: item.operation.originDevice, firstCopy: arrivedFirst), now: t)
         let key = itemKey(item.relative)
         if pick == .local {
             try keepVersion(itemKey: key, name: Self.name(item.relative), place: Self.place(item.relative), at: item.operation.createdAt,
@@ -1918,6 +2222,11 @@ extension BackendCloudFolder: CloudDomainAdapter {
 
 /// The Cloud folder owns its domain from the start and never takes part in a first saved copy: its records travel as
 /// ordinary packs only (like instruction files).
+extension BackendCloudFolder: CloudImportTurn {
+    public nonisolated func importTurn(within patience: Duration, free: @escaping @Sendable () -> Void) async -> Bool {
+        await jobs.turn(within: patience, free: free)
+    }
+}
 extension BackendCloudFolder: CloudDomainWithoutSetup {
     public nonisolated var declaredDomains: Set<String> { [profile.domain] }
 }
@@ -2326,6 +2635,18 @@ extension BackendCloudFolder: CloudDeleteOwning {
         if case .blocked = local { return }
         var cloudScope = false
         if case .intent(let intent) = travel, intent.scope == .cloud { cloudScope = true }
+        // Older than this Mac's join: his file that was here before stays. One the first read placed itself (the list of
+        // current files can be older than the delete) goes the way of every arrived removal, into the Bin.
+        if let boundary = try projectHistoryBoundary(), head.at < boundary {
+            var placed = false
+            // Also an earlier version sync placed: the removed one arrived in the same pack and is placed first (below).
+            if case .file(let bytes) = local { placed = try placedHere(path, hash: BackendCloudBrainMemoryHash.bytes(bytes)) }
+            if !placed { cloudScope = true }
+        }
+        // Recovery already compares the saved service boundary and the exact parent bytes below.
+        // A later local join/clock must not reclassify a removal committed after that recovery.
+        if projectFiles, !startedFreshHere(), case .file = local,
+           (CloudFolderDisk.modified(roots, path) ?? 0) > head.at { cloudScope = true }
         // 15 Dec: removed on another Mac before this kind's fresh start here, and saved by an earlier build: his file stays.
         switch recoveryBoundary() {
         case .ordinary: break

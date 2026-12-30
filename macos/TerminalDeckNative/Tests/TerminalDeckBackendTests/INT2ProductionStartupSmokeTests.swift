@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import XCTest
+@testable import TerminalDeckBackend
 
 /// Exercises the real @main app and NativeCompositionProduction, rather than a
 /// miniature registry assembled by a unit-test fixture. Run after swift build.
@@ -33,7 +34,10 @@ final class AAINT2ProductionStartupSmokeTests: XCTestCase {
         // Foundation standardizes even /private/var back through the /var
         // symlink, which the production migration deliberately refuses. Keep
         // this disposable fixture under the existing, physical package cache.
-        let scratch = package.appendingPathComponent(".build/INT2-production-startup-" + UUID().uuidString)
+        // A checkout under /private/tmp has the same trouble (/tmp is a link too): there the user's caches folder is used.
+        let place = package.path.hasPrefix("/private/tmp/") || package.path.hasPrefix("/tmp/")
+            ? try fm.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true) : package.appendingPathComponent(".build")
+        let scratch = place.appendingPathComponent("INT2-production-startup-" + UUID().uuidString)
         let app = scratch.appendingPathComponent("INT2 Startup Smoke.app")
         let contents = app.appendingPathComponent("Contents")
         let macOS = contents.appendingPathComponent("MacOS")
@@ -51,8 +55,9 @@ final class AAINT2ProductionStartupSmokeTests: XCTestCase {
             try fm.copyItem(at: source, to: macOS.appendingPathComponent(name))
         }
         for bundle in try fm.contentsOfDirectory(at: products, includingPropertiesForKeys: nil)
-            where bundle.pathExtension == "bundle" {
-            try fm.copyItem(at: bundle, to: resources.appendingPathComponent(bundle.lastPathComponent))
+            where ["bundle", "framework"].contains(bundle.pathExtension) {
+            // The screen view's framework is linked beside the executable (@loader_path) in a SwiftPM build.
+            try fm.copyItem(at: bundle, to: (bundle.pathExtension == "bundle" ? resources : macOS).appendingPathComponent(bundle.lastPathComponent))
         }
         for (source, name) in [("out/renderer", "renderer"), ("out/native-web", "native-web"), ("pwa/dist", "pwa")] {
             try fm.copyItem(at: repository.appendingPathComponent(source),
@@ -131,7 +136,10 @@ final class AAINT2ProductionStartupSmokeTests: XCTestCase {
             "The current session-panel owner must be installed before the engine is ready; missing: \(sessionPanelChannels.subtracting(invokes).sorted())")
         let toolManifest = try Data(contentsOf: data.appendingPathComponent("native-tools.json"))
         let tools = Set(try XCTUnwrap(JSONSerialization.jsonObject(with: toolManifest) as? [String]))
-        let requiredTools: Set<String> = ["sessions.list", "files.read", "git.status"]
+        // This list is the app's own tool server. sessions.list and git.status are built into the core every key talks to.
+        let requiredTools: Set<String> = ["files.read"]
+        let core = Set(try BackendDeckCoreCatalogueLiterals.builtins().map { $0.tool.id })
+        XCTAssertTrue(core.isSuperset(of: ["sessions.list", "git.status"]))
         XCTAssertTrue(requiredTools.isSubset(of: tools),
             "Production assembly dropped AI tools: \(requiredTools.subtracting(tools).sorted())")
         for area in ["sessions.", "files.", "git.", "tasks.", "agents.", "browser."] {

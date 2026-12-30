@@ -8,9 +8,9 @@ final class BackendDeckToolsMachinesPortDeviceReadTests: XCTestCase {
     private let ios = "ios:AAAA-1111"
     private func args(_ fields: [String: V] = [:]) -> V { o(fields).setting("deviceId", .string(ios)) }
     private func metadata() throws -> [V] { try BackendDeckToolsMachinesCatalogue.rows().filter { $0["module"].string == "device-tools" } }
-    func testExactlyElevenDeviceToolsKeepSourceTiers() throws {
+    func testExactlyFourteenDeviceToolsKeepSourceTiers() throws {
         let rows = try metadata(), actual = Dictionary(uniqueKeysWithValues: rows.map { ($0["id"].string!, $0["tier"].string!) })
-        BackendDeckToolsMachinesPortEqual(actual, ["devices.list": "read", "devices.open": "act", "devices.shutdown": "act", "devices.screenshot": "read", "devices.tap": "act", "devices.swipe": "act", "devices.type": "act", "devices.button": "act", "devices.tree": "read", "devices.find": "read", "devices.annotations": "read"])
+        BackendDeckToolsMachinesPortEqual(actual, ["devices.list": "read", "devices.open": "act", "devices.shutdown": "act", "devices.screenshot": "read", "devices.tap": "act", "devices.swipe": "act", "devices.type": "act", "devices.button": "act", "devices.tree": "read", "devices.find": "read", "devices.annotations": "read", "devices.steps": "act", "devices.log": "read", "devices.set": "act"])
     }
     func testOnlyGlassInputSpendsDeviceBudget() async throws {
         let service = BackendDeckToolsMachinesDevices(service: BackendDeckToolsMachinesPortDevices()), context = BackendDeckToolsMachinesPortContext()
@@ -25,7 +25,7 @@ final class BackendDeckToolsMachinesPortDeviceReadTests: XCTestCase {
         for entry in try BackendDeckCoreCatalogueLiterals.builtins() { try await server.registerTool(entry.tool) { _, _ in .failure("fixture handler not invoked") } }
         let definitions = try BackendDeckToolsMachinesDevices(service: BackendDeckToolsMachinesPortDevices()).definitions(environment: BackendDeckToolsMachinesPortEnvironment())
         for definition in definitions { try await server.registerTool(definition.spec, handler: definition.handler) }
-        let tools = try await server.catalogue(); BackendDeckToolsMachinesPortEqual(tools.filter { $0.id.hasPrefix("devices.") }.count, 11)
+        let tools = try await server.catalogue(); BackendDeckToolsMachinesPortEqual(tools.filter { $0.id.hasPrefix("devices.") }.count, 14)
     }
     func testDeviceIDRuleEqualsPagePattern() throws {
         let pattern = #"^(ios|android|avd):[A-Za-z0-9._:-]{1,120}$"#, page = try source("src/main/devices/ipc.ts"), native = try source("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendDeckToolsMachinesDevices.swift")

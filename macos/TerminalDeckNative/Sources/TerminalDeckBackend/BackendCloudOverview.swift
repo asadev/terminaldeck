@@ -246,6 +246,12 @@ public enum BackendCloudOverviewWords {
     public static func goingUp(_ count: Int) -> String {
         count == 1 ? "1 change on this Mac is still going up." : "\(count) changes on this Mac are still going up."
     }
+    /// fix11 C05: pieces of files are not counted as changes (the same count as the status line).
+    public static func goingUp(_ count: Int, files: Bool) -> String {
+        guard files else { return goingUp(count) }
+        if count <= 0 { return "Your files on this Mac are still going up." }
+        return (count == 1 ? "1 change" : "\(count) changes") + " and your files on this Mac are still going up."
+    }
     public static let level = "This Mac has everything your Cloud holds."
     public static let levelExceptUntrusted = "This Mac has everything your Cloud holds, except the changes that wait for a device you have not trusted."
     public static func behind(_ count: Int?) -> String {
@@ -678,7 +684,7 @@ public enum BackendCloudOverviewBuilder {
         if sendsAnything && progressRead {
             if let preparingCopy { lines.append(preparingCopy) }
             else if let firstSave { lines.append("This Mac's first save: " + firstSave + (firstSave.hasSuffix(".") ? "" : ".")) }
-            else if snapshot.waitingRecords > 0 { lines.append(BackendCloudOverviewWords.goingUp(snapshot.waitingRecords)) }
+            else if snapshot.waitingRecords > 0 { lines.append(BackendCloudOverviewWords.goingUp(snapshot.waitingChanges, files: snapshot.waitingFileParts > 0)) }
             else if everyRowComplete { lines.append(BackendCloudOverviewWords.allSaved) }
             else if someRowShort { lines.append(BackendCloudOverviewWords.notAllSaved) }
             if heldUp { lines.append(BackendCloudOverviewWords.heldUp) }

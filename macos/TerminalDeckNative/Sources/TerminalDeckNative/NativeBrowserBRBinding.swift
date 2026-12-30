@@ -62,10 +62,31 @@ final class NativeBRBindings {
         }
     }
 
-    /// The name the rail gives a session, for a chip's hover.
+    /// "Claude clicked Save" for a page an AI uses now; nil when none does.
+    func useLine(of tabId: String) -> String? {
+        guard let page = drive?.pages.first(where: { $0.tabId == tabId }) else { return nil }
+        let agent = page.agent.isEmpty ? view.holder(of: tabId).flatMap { Self.sessionName($0.session.sessionId) } ?? "" : page.agent
+        return BRDriveChip.line(agent: agent, action: page.action)
+    }
+
+    /// One session, one name (24 Dec): the side panel's name for a session, never the hidden page's own title. The page
+    /// guesses one from the words on the terminal's screen ("to start a session…") or only numbers it ("Session 2").
+    /// nil: nothing but such a number is known about it here.
     static func sessionName(_ sessionId: String) -> String? {
-        if let item = AppModel.shared.sidebar?.item(id: sessionId) { return item.title }
-        return AppModel.shared.tabs?.tabs.first { $0.id == sessionId }?.title
+        let page = AppModel.shared.sidebar?.item(id: sessionId)?.title
+            ?? AppModel.shared.tabs?.tabs.first { $0.id == sessionId }?.title
+        return SIDEBARSessionLine.name(of: sessionId, page: page, store: SIDEBARProjectStore.shared)
+    }
+    /// The same for a row that has a label of its own; a session unknown here keeps that label without its number.
+    static func sessionName(_ sessionId: String, orLabel label: String) -> String {
+        sessionName(sessionId) ?? SIDEBARSessionLine.unnumbered(label)
+    }
+}
+
+extension BrowserSessionChoice {
+    /// The row under the side panel's name (`NativeBRBindings.sessionName`).
+    @MainActor var named: BrowserSessionChoice {
+        BrowserSessionChoice(id: id, label: NativeBRBindings.sessionName(id, orLabel: label), cwd: cwd, ended: ended, isChat: isChat)
     }
 }
 
@@ -130,6 +151,14 @@ struct NativeBRBindChips: View {
             NativeBRChip(text: held.window.slot, colour: held.session.colour,
                          tooltip: BRBindChips.windowTooltip(held.window, session: held.session,
                                                            sessionName: NativeBRBindings.sessionName(held.session.sessionId)))
+        } else if kind == "browser", let words = store.useLine(of: id) {
+            // 26 Dec: an AI uses this page; who and what it did last is in the tooltip.
+            Image(systemName: "cursorarrow.rays")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .fixedSize()
+                .help(words)
+                .accessibilityLabel(words)
         } else if kind == "session", let key = BindMenuRow.key(tabId: id, server: server),
                   let session = store.view.session(key.sessionId, machineId: key.machineId), !session.windows.isEmpty {
             let parts = BRBindChips.split(session.windows)
@@ -193,7 +222,7 @@ enum NativeBRConnectMenu {
     static func rows(tabId: String) async -> [BRConnectRow] {
         var sessions: [BrowserSessionChoice] = []
         if EngineBridge.shared.isReady, let list = try? await EngineBridge.shared.invoke("session:list") {
-            sessions = BrowserSessionChoice.read(list)
+            sessions = BrowserSessionChoice.read(list).map { $0.named }
         }
         if EngineBridge.shared.isReady, let value = try? await EngineBridge.shared.invoke("browser:bindings") {
             NativeBRBindings.shared.view = BRBindingView.read(value)
@@ -215,13 +244,14 @@ struct NativeBrowserDriveBand: View {
 
     var body: some View {
         // Only over the page it is about (BrowserWorkspace: drive.tabId === active.id).
-        if let drive = store.drive, drive.state == .agent, drive.tabId == tab.id, tab.handoverPrompt == nil {
+        if let line = store.useLine(of: tab.id), tab.handoverPrompt == nil {
             HStack(spacing: 8) {
                 Circle().fill(Color.accentColor).frame(width: 8, height: 8)
                 HStack(spacing: 0) {
-                    Text(BRDriveChip.text(state: drive.state.rawValue, step: drive.step))
-                    Text(BRDriveChip.site(drive.url)).foregroundStyle(.secondary)
+                    Text(line)
+                    Text(BRDriveChip.site(tab.url?.absoluteString ?? "")).foregroundStyle(.secondary)
                 }
+                .lineLimit(1)
                 Spacer()
             }
             .font(.callout)

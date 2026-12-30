@@ -68,6 +68,20 @@ final class BackendFoundationTestsConfinePlan: XCTestCase {
         XCTAssertTrue(plan.readable.contains(bin)); XCTAssertTrue(plan.readable.contains(lib))
         XCTAssertFalse(plan.readable.contains(URL(fileURLWithPath: bin).deletingLastPathComponent().path))
     }
+    // ~/.local/bin (where Claude Code installs itself) opens what its commands lead to, never all of ~/.local/share or lib.
+    func testHomeLocalBinOpensOnlyItsCommandsFolders() throws {
+        let f = try Fixture(); defer { f.clean() }
+        let bin = try f.directory("owner/.local/bin"), share = f.owner + "/.local/share", lib = f.owner + "/.local/lib"
+        let versions = try f.directory("owner/.local/share/claude/versions"), shims = try f.directory("owner/.local/share/mise/shims")
+        let modules = try f.directory("owner/.local/lib/node_modules"), node = try f.directory("owner/.local/share/terminaldeck/gemini-node")
+        let history = try f.directory("owner/.local/share/fish"), other = try f.directory("owner/.local/share/other-ai"), private_ = try f.directory("owner/.local/lib/private")
+        try Data().write(to: URL(fileURLWithPath: versions + "/2.1.0"))
+        try FileManager.default.createSymbolicLink(atPath: bin + "/claude", withDestinationPath: versions + "/2.1.0")
+        let plan = try f.plan(path: "/usr/bin:" + shims + ":" + bin)
+        func open(_ path: String) -> Bool { plan.readable.contains { path == $0 || path.hasPrefix($0 + "/") } }
+        for path in [bin, versions + "/2.1.0", shims, share + "/mise/installs", modules, node] { XCTAssertTrue(open(path), path) }
+        for path in [share, lib, history, other, private_, share + "/terminaldeck"] { XCTAssertFalse(open(path), path) }
+    }
     // #7: ~/.cargo/bin must not open ~/.cargo (credentials.toml), and the tool
     // root keeps every credential deny.
     func testCargoBinDoesNotOpenCargoFolderAndKeepsCredentialDenies() throws {

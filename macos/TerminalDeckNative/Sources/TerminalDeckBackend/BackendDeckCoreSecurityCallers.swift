@@ -14,6 +14,9 @@ public struct BackendDeckCoreSecurityGrant: Sendable {
     public let noteClient: @Sendable (String?) async -> Void
     public let done: @Sendable () async -> Void
     public let beforeTool: (@Sendable (String, NativeRPCValue) async throws -> Void)?
+    /// Ties one running call to the key for as long as the call runs, also after its exchange was answered with "still
+    /// running": revoking the key cancels it. Returns what lets go. Only a persistent key's door gives one.
+    let holdCall: @Sendable (BackendMCPCancellation) -> @Sendable () -> Void
     public init(identity: String = UUID().uuidString, attended: Bool, tools: Set<String>? = nil, cancellation: BackendMCPCancellation = .init(),
                 caller: @escaping @Sendable () async -> BackendDeckCoreSecurityCaller,
                 events: (any BackendDeckCoreSecurityEvents)? = nil, keyID: String? = nil, via: String? = nil,
@@ -21,7 +24,14 @@ public struct BackendDeckCoreSecurityGrant: Sendable {
                 noteClient: @escaping @Sendable (String?) async -> Void = { _ in }, done: @escaping @Sendable () async -> Void = {}) {
         self.identity = identity; self.attended = attended; self.tools = tools; self.cancellation = cancellation; self.caller = caller
         self.events = events; self.keyID = keyID; self.via = via; self.beforeTool = beforeTool; self.noteClient = noteClient; self.done = done
+        holdCall = { _ in {} }
     }
+    private init(_ other: Self, holdCall: @escaping @Sendable (BackendMCPCancellation) -> @Sendable () -> Void) {
+        identity = other.identity; attended = other.attended; tools = other.tools; cancellation = other.cancellation; caller = other.caller
+        events = other.events; keyID = other.keyID; via = other.via; beforeTool = other.beforeTool; noteClient = other.noteClient; done = other.done
+        self.holdCall = holdCall
+    }
+    func holdingCalls(_ hold: @escaping @Sendable (BackendMCPCancellation) -> @Sendable () -> Void) -> Self { .init(self, holdCall: hold) }
 }
 
 /// Per-run table. Digest comparison always visits every entry, keeping the first match.
@@ -119,6 +129,16 @@ public final class BackendDeckCoreSecurityAccessKeyDoor: @unchecked Sendable {
             caller: { [keys] in await keys.caller(id: keyID, nameAtArrival: name) }, events: service, keyID: keyID, via: via,
             noteClient: { [keys] client in if let client { await keys.noteUsed(id: keyID, via: via, app: client) } },
             done: { [weak self] in self?.finish(id); if let observer { external?.removeObserver(observer) } })
+            .holdingCalls { [weak self] call in
+                guard let self else { return {} }
+                return hold(call, keyID: keyID, via: via)
+            }
+    }
+    private func hold(_ call: BackendMCPCancellation, keyID: String, via: String) -> @Sendable () -> Void {
+        let id = UUID()
+        let accepted = lock.withLock { if stopped { return false }; flights[id] = Flight(id: id, keyID: keyID, via: via, cancellation: call); return true }
+        guard accepted else { call.cancel(); return {} }
+        return { [weak self] in self?.finish(id) }
     }
     /// What a CRM-only key may reach through the MCP doors (this Mac and the relay): the CRM task transport only.
     /// A CRM-only key's whole grant. Both spellings of each tool: the call door checks the NAME the caller sends

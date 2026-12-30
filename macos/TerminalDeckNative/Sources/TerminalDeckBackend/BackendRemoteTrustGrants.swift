@@ -19,6 +19,8 @@ extension BackendRemoteTrustStore {
     public func accountAllowed(_ id: String, account: String) -> Bool {
         kindOf(id) == .mine || accountGrants[id].map { $0.all || $0.ids.contains(account) } ?? true
     }
+    /// The logins this device is limited to, as `accountAllowed` decides them one by one (nil: no limit).
+    public func sharedAccounts(_ id: String) -> [String]? { kindOf(id) == .mine ? nil : accountGrants[id].flatMap { $0.all ? nil : $0.ids } }
     public func hasAnyAccount(_ id: String) -> Bool { kindOf(id) == .mine || accountGrants[id].map { $0.all || !$0.ids.isEmpty } ?? true }
     public func sessionShared(_ id: String, session: String) -> Bool {
         kindOf(id) == .mine || sessionGrants[id].map { $0.all || $0.ids.contains(session) } ?? true
@@ -28,7 +30,7 @@ extension BackendRemoteTrustStore {
         let kind = kindOf(id)
         let folders = kind == .mine ? uniqueFolders(offered.isEmpty ? [home] : offered) : folderGrants[id] ?? []
         return .init(kind: kind, unrestricted: kind == .mine, folders: folders,
-            accounts: kind == .mine ? nil : accountGrants[id].flatMap { $0.all ? nil : $0.ids }, drivesWindows: drivesWindows(id))
+            accounts: sharedAccounts(id), drivesWindows: drivesWindows(id))
     }
     public func canReachFolder(_ id: String, folder: String) -> Bool {
         if kindOf(id) == .mine { return true }
@@ -39,12 +41,35 @@ extension BackendRemoteTrustStore {
             guard existing.kind == kind else { throw BackendRemoteTrustFailure.denied("A device's approved kind cannot be silently changed.") }
             return
         }
-        guard kinds.count < 64 else { throw BackendRemoteTrustFailure.storage("The device kind roster is full.") }
+        if kinds.count >= 64 { try? forgetGoneDevices() }
+        guard kinds.count < 64 else {
+            throw BackendRemoteTrustFailure.storage("This Mac already has 64 devices. Remove one you no longer use on the Devices page, then let this one in again.")
+        }
         var next = kinds; next[id] = KindRecord(kind: kind, decidedAt: clock())
+        try writeKinds(next)
+    }
+    private func writeKinds(_ next: [String: KindRecord]) throws {
         try saveDevices("remote-device-kinds.json", .object(next.sorted(by: { $0.key < $1.key }).map {
             .init($0.key, .object([.init("kind", .string($0.value.kind.rawValue)), .init("decidedAt", .number($0.value.decidedAt))]))
         }))
         kinds = next
+    }
+    /// Part of a device's removal, after `revoke`: whose device it was and its access level go with it. Pairing it
+    /// again gives it a new id and asks again.
+    public func remoteServeForgetKind(_ id: String) throws {
+        try requireOpen()
+        guard !devices.contains(where: { $0.id == id && !$0.revoked }) else { return }
+        if kinds[id] != nil { var next = kinds; next[id] = nil; try writeKinds(next) }
+        if phoneAccessLevels[id] != nil { var next = phoneAccessLevels; next[id] = nil; try writePhoneAccessLevels(next) }
+    }
+    /// Removals before 25 Dec 2026 left these two lines behind, until no further device could be let in. An empty
+    /// device list may be one that could not be read, so then nothing is dropped.
+    func forgetGoneDevices() throws {
+        let known = Set(devices.filter { !$0.revoked }.map(\.id))
+        guard !known.isEmpty else { return }
+        let left = kinds.filter { known.contains($0.key) }, levels = phoneAccessLevels.filter { known.contains($0.key) }
+        if left.count != kinds.count { try writeKinds(left) }
+        if levels.count != phoneAccessLevels.count { try writePhoneAccessLevels(levels) }
     }
     public static func within(_ root: String, _ path: String) -> Bool {
         let folder = URL(fileURLWithPath: root).standardizedFileURL.path, child = URL(fileURLWithPath: path).standardizedFileURL.path

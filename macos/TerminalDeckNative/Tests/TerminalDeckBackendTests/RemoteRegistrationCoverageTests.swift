@@ -49,6 +49,28 @@ struct RemoteRegistrationCoverageTests {
         #expect(!FileManager.default.fileExists(atPath: root.path))
     }
 
+    /// remote.status reads and remote.manage changes these channels with its own call: each asks the read or the change
+    /// rule the app supplied, never the window-only one.
+    @Test func everyGrantChannelAsksItsReadOrChangeRule() async throws {
+        let context = NativeRPCContext(caller: .page, ownerID: "core-call:test")
+        for channel in BackendRemoteServeRegistration.invokeChannels {
+            let read = Calls(), change = Calls()
+            try BackendRemoteServeRegistration.policy(channel, read: { _ in read.note() }, change: { _ in change.note() })(context)
+            let changes = ["remote:folders:set", "remote:accounts:set", "remote:sessions:set", "remote:windows:set"].contains(channel)
+            #expect(read.count == (changes ? 0 : 1) && change.count == (changes ? 1 : 0), "\(channel)")
+        }
+    }
+
+    /// A channel missing from this list answers "unavailable" whatever its rule says.
+    @Test func everyChannelOfTheRemoteToolsIsOnTheirList() {
+        for channel in ["remote:status", "remote:devices", "remote:kinds", "remote:folders", "remote:accounts", "remote:sessions",
+                        "remote:sessions:running", "remote:windows", "power:lid-awake:get", "confine:state", "remote:device:revoke",
+                        "remote:device:rename", "remote:folders:set", "remote:accounts:set", "remote:sessions:set", "remote:windows:set",
+                        "remote:connection:disconnect", "remote:tunnel:stop"] {
+            #expect(BackendDeckToolsMachinesRegistry.allowed.contains(channel), "\(channel)")
+        }
+    }
+
     private final class Calls: @unchecked Sendable {
         private let lock = NSLock()
         private var value = 0

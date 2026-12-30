@@ -43,6 +43,17 @@ final class L6SimMenuTests: XCTestCase {
         XCTAssertEqual(FIXESDeviceContextAction.sendToHoot.title, "Send the screen to Hoot")
     }
 
+    /// 27 Dec: on the Screens page one thing has one place. Start, the picture for Hoot, the folder and the id stand on the page.
+    func testTheScreensPageShowsNothingTwice() {
+        XCTAssertEqual(FIXESDeviceContextAction.screenSections(for: iosOn, inRow: false), [[.restart, .shutDown], [.newWindow], [.rename], [.reset, .delete]])
+        XCTAssertFalse(FIXESDeviceContextAction.screenSections(for: iosOff, inRow: false).joined().contains(.start), "its Start is on the canvas")
+        XCTAssertEqual(FIXESDeviceContextAction.screenSections(for: iosOff, inRow: true).first, [.start])
+        for entry in [iosOn, iosOff, android, phone] {
+            let all = FIXESDeviceContextAction.screenSections(for: entry, inRow: true)
+            XCTAssertTrue(all.joined().allSatisfy { $0.available(for: entry) }, "what it cannot do is absent"); XCTAssertFalse(all.contains([]))
+        }
+    }
+
     func testAvailabilityFencesStateAndPhones() {
         XCTAssertFalse(FIXESDeviceContextAction.start.available(for: iosOn))
         XCTAssertTrue(FIXESDeviceContextAction.shutDown.available(for: iosOn))

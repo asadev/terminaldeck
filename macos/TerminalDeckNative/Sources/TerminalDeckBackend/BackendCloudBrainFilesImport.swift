@@ -123,6 +123,11 @@ extension BackendCloudBrainFiles {
     }
 
     public func applyPrepared(_ prepared: CloudPreparedImport, origin: CloudImportOrigin) async throws -> CloudImportReceipt {
+        try await applyPrepared(prepared, origin: origin, retainingOnly: false)
+    }
+
+    /// Catch-up history is assembled and receipted without replacing the private mirror for every version.
+    func applyPrepared(_ prepared: CloudPreparedImport, origin: CloudImportOrigin, retainingOnly: Bool) async throws -> CloudImportReceipt {
         let again = try await validateIncoming(prepared.operations, files: prepared.files)
         guard again.preparationId == prepared.preparationId else { throw CloudFailure.idReused }
         let db = try database()
@@ -150,7 +155,7 @@ extension BackendCloudBrainFiles {
         for identity in order {
             if let done = try existingStatus(identity) { statuses[identity] = done; continue }
             guard let item = ready[identity] else { continue }
-            let outcome = try await place(item.part, signer: origin.deviceId)
+            let outcome = try await place(item.part, signer: origin.deviceId, retainingOnly: retainingOnly)
             statuses[identity] = outcome.status
             records += 1; written += outcome.wrote ? 1 : 0; bytes += item.part.bytes
         }
@@ -170,20 +175,28 @@ extension BackendCloudBrainFiles {
                            [.text(prepared.preparationId),.text(fields[0]),.text(fields[1]),.text(fields[2])])
             }
         }
-        if lean {
-            // Lane L3 review (cost): the file is assembled (retained) and placed; its part bodies are not needed again.
-            // The row stays (with its fingerprint), so the same record sent again is still known and still checked.
-            try db.transaction {
-                for identity in order {
-                    guard let status = statuses[identity], status.1 != "retained_waiting" else { continue }
-                    let fields = identity.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-                    guard fields.count == 3 else { continue }
-                    try db.run("UPDATE parts SET body=X'',operation=X'' WHERE store_id=? AND key=? AND version=? AND kind='put'",
+        // Lane L3 review (cost): the file is assembled (retained) and placed; its part bodies are not needed again.
+        // The row stays (with its fingerprint), so the same record sent again is still known and still checked.
+        // fix9 C49: pictures (screenshots, project pictures) are freed the same way in every engine; their operations
+        // are made again from the retained copy (`operation(_:index:)`).
+        try db.transaction {
+            for identity in order {
+                guard let status = statuses[identity], status.1 != "retained_waiting" else { continue }
+                guard lean || ready[identity].map({ partsGoAfterPlacing($0.part) }) == true else { continue }
+                let fields = identity.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                guard fields.count == 3 else { continue }
+                if status.1 == "backlog_history" {
+                    // fix9 C48: a held history version keeps only its first operation (all `projectRetainedVersion`
+                    // reads); the bytes are in the retained copy. The rest goes once it is placed.
+                    try db.run("UPDATE parts SET body=X'',operation=CASE WHEN part>0 THEN X'' ELSE operation END WHERE store_id=? AND key=? AND version=? AND kind='put'",
                                [.text(fields[0]),.text(fields[1]),.text(fields[2])])
+                    continue
                 }
+                try db.run("UPDATE parts SET body=X'',operation=X'' WHERE store_id=? AND key=? AND version=? AND kind='put'",
+                           [.text(fields[0]),.text(fields[1]),.text(fields[2])])
             }
         }
-        _ = try await reproject(limit: 64)
+        if !retainingOnly { _ = try await reproject(limit: 64) }
         return receipt
     }
 
@@ -226,7 +239,7 @@ extension BackendCloudBrainFiles {
     /// The reason recorded for an own older version that came back (cause C, 26 Nov).
     static let ownOlderVersion = "own_older_version"
     /// `signer`: the pack's VERIFIED signer (review S3), never the record's own origin field.
-    private func place(_ p: BackendCloudBrainFilesPart, signer: String) async throws -> Outcome {
+    private func place(_ p: BackendCloudBrainFilesPart, signer: String, retainingOnly: Bool = false, replacingRetainedCopy: Bool = false) async throws -> Outcome {
         let db = try database()
         func record(_ status: String, destination: String?, localHash: String?, reason: String?) throws {
             try db.run("""
@@ -263,18 +276,22 @@ extension BackendCloudBrainFiles {
             try record("waiting", destination: nil, localHash: nil, reason: reason)
             return .init(status: (.applied, "retained_waiting"), wrote: false)
         case .write(let destination, let bytes):
+            if retainingOnly {
+                try record("archived", destination: nil, localHash: nil, reason: "backlog_history")
+                return .init(status: (.applied, "backlog_history"), wrote: false)
+            }
             if let lifetime = CloudArrivalWriteLifetime.current {
                 return try lifetime.withMutation {
-                    try write(p, destination: destination, bytes: bytes, signer: signer, record: record)
+                    try write(p, destination: destination, bytes: bytes, signer: signer, replacingRetainedCopy: replacingRetainedCopy, record: record)
                 }
             }
-            return try write(p, destination: destination, bytes: bytes, signer: signer, record: record)
+            return try write(p, destination: destination, bytes: bytes, signer: signer, replacingRetainedCopy: replacingRetainedCopy, record: record)
         }
     }
 
     /// Create-only placement with read-back. Different existing bytes stay; the incoming version is kept beside them (S05).
     private func write(_ p: BackendCloudBrainFilesPart, destination: URL, bytes: Data, signer: String,
-                       record: (String, String?, String?, String?) throws -> Void) throws -> Outcome {
+                       replacingRetainedCopy: Bool = false, record: (String, String?, String?, String?) throws -> Void) throws -> Outcome {
         let db = try database(), fm = FileManager.default
         let target = destination.standardizedFileURL
         guard target.isFileURL, target.path.hasPrefix("/"), !target.path.contains("/../") else { throw CloudFailure.unsafeConfiguration }
@@ -285,6 +302,15 @@ extension BackendCloudBrainFiles {
         let candidates = sources.contains(where: { $0.sourceId == incomingOwner.sourceId }) ? sources : sources + [incomingOwner]
         let owner = candidates.first { target.path.hasPrefix($0.root.standardizedFileURL.path + "/") && $0.included(String(target.path.dropFirst($0.root.standardizedFileURL.path.count + 1))) }
         let ownerRelative = owner.map { String(target.path.dropFirst($0.root.standardizedFileURL.path.count + 1)) }
+        if let owner, let ownerRelative,
+            owner.localOnlyRemovals.contains(where: { BackendCloudBrainFilesGlob.matches($0, ownerRelative) }),
+            !fm.fileExists(atPath: target.path),
+            try db.first("SELECT 1 FROM files WHERE source_id=? AND path=? AND pending=0", [.text(owner.sourceId), .text(ownerRelative)]) != nil {
+            // A known file absent here was removed by hand. Keep the arriving
+            // bytes as history, including after restart and for newer versions.
+            try record("archived", nil, nil, "not_on_this_mac")
+            return .init(status: (.alreadyPresent, "not_on_this_mac"), wrote: false)
+        }
         func remember(pending: Bool) throws {
             guard let owner, let ownerRelative else { return }
             // Recorded before the write so the owner's own watcher never echoes an import as a local edit.
@@ -315,7 +341,7 @@ extension BackendCloudBrainFiles {
             // A sequential newer version over an unchanged older import: the replaced bytes are retained first, so nothing is lost.
             if let existing, let owner, let ownerRelative,
                let row = try db.first("SELECT hash,version,pending FROM files WHERE source_id=? AND path=?", [.text(owner.sourceId),.text(ownerRelative)]),
-               row.text(0) == existing, row.int(2) == 0, p.parents.contains(row.text(1)) {
+               row.text(0) == existing, row.int(2) == 0, (replacingRetainedCopy || p.parents.contains(row.text(1))) {
                 try retain(target, hash: existing)
                 try remember(pending: true)
                 try replace(target, with: bytes, expecting: existing)
@@ -354,6 +380,33 @@ extension BackendCloudBrainFiles {
         try remember(pending: false)
         try record("applied", target.path, localHash, nil)
         return .init(status: (.applied, nil), wrote: true)
+    }
+
+    /// Only the instruction-file owner calls this after choosing the newest held version. The
+    /// private mirror may jump over historical parents; its exact previous bytes are retained first.
+    func projectRetainedVersion(sourceId: String, relative: String, version: String, signer: String, bytes verifiedBytes: Data) async throws {
+        let db = try database()
+        guard let resource = try db.first("SELECT store_id,key FROM resources WHERE source_id=? AND relative=? AND version=? AND reason='backlog_history'",
+            [.text(sourceId), .text(relative), .text(version)]),
+            let bytes = try db.first("SELECT operation FROM parts WHERE store_id=? AND key=? AND version=? ORDER BY part LIMIT 1",
+                [.text(resource.text(0)), .text(resource.text(1)), .text(version)])?.data(0) else { return }
+        let part = try check(JSONDecoder().decode(CloudOperation.self, from: bytes))
+        guard BackendCloudBrainMemoryHash.bytes(verifiedBytes) == part.resourceHash else { throw CloudFailure.checksumMismatch }
+        let retained = retainedURL(part.resourceHash)
+        // The owner can recover a missing engine copy from independently verified, readable history.
+        if !FileManager.default.fileExists(atPath: retained.path) { try createOnly(retained, bytes: verifiedBytes) }
+        _ = try await place(part, signer: signer, replacingRetainedCopy: true)
+        // fix9 C48: placed now (its row no longer reads 'backlog_history'), so its first operation is not needed again.
+        if lean {
+            try db.run("UPDATE parts SET body=X'',operation=X'' WHERE store_id=? AND key=? AND version=? AND kind='put'",
+                       [.text(resource.text(0)), .text(resource.text(1)), .text(version)])
+        }
+    }
+
+    /// fix9 C49: screenshots and project pictures keep no pieces once placed, in a lean engine or not.
+    func partsGoAfterPlacing(_ p: BackendCloudBrainFilesPart) -> Bool {
+        guard let source = try? source(p.sourceId) else { return false }
+        return source.leanParts.contains { BackendCloudBrainFilesGlob.matches($0, p.relative) }
     }
 
     /// Temporary file + link(2): fails instead of replacing anything that appeared meanwhile.
@@ -406,17 +459,52 @@ extension BackendCloudBrainFiles {
         let db = try database()
         guard let saved = try db.first("SELECT body FROM receipts WHERE id=?", [.text(receipt.preparationId)])?.data(0),
               try CloudWire.canonical(receipt) == saved else { return .init(verified: false, counts: receipt.counts, reasons: ["The saved import receipt differs."]) }
-        var reasons: [String] = []
+        var reasons: [String] = [], hashes: [String: String] = [:]
+        func hash(_ url: URL) -> String {
+            if let saved = hashes[url.path] { return saved }
+            let value = (try? BackendCloudBrainMemoryHash.file(url)) ?? ""
+            hashes[url.path] = value
+            return value
+        }
         for r in try db.rows("""
-            SELECT r.raw_hash,r.status,r.destination,r.local_hash,r.kind FROM receipt_resources x JOIN resources r
+            SELECT r.raw_hash,r.status,r.destination,r.local_hash,r.kind,r.source_id,r.relative,r.version FROM receipt_resources x JOIN resources r
             ON r.store_id=x.store_id AND r.key=x.key AND r.version=x.version WHERE x.preparation=?
             """, [.text(receipt.preparationId)]) {
             if r.text(4) == "archive" { continue }
-            if (try? BackendCloudBrainMemoryHash.file(retainedURL(r.text(0)))) != r.text(0) { reasons.append("A retained copy is missing or changed."); continue }
-            guard let destination = r.string(2), let hash = r.string(3) else { continue }
-            if (try? BackendCloudBrainMemoryHash.file(URL(fileURLWithPath: destination))) != hash { reasons.append("A placed file does not match what was saved.") }
+            if hash(retainedURL(r.text(0))) != r.text(0) { reasons.append("A retained copy is missing or changed."); continue }
+            guard let destination = r.string(2), let expected = r.string(3) else { continue }
+            if hash(URL(fileURLWithPath: destination)) != expected,
+               try !verifiedSuccessor(destination: destination, sourceId: r.text(5), relative: r.text(6), version: r.text(7), hash: hash) {
+                reasons.append("A placed file does not match what was saved.")
+            }
         }
         return .init(verified: reasons.isEmpty, counts: receipt.counts, reasons: reasons)
+    }
+
+    /// A pack can carry several versions of one file. Older receipts still prove their retained bytes;
+    /// their destination may now contain a later, fully placed import. Prove that exact replacement,
+    /// including its retained bytes, rather than comparing every historical hash with today's file.
+    func verifiedSuccessor(destination: String, sourceId: String, relative: String, version: String, hash: (URL) -> String) throws -> Bool {
+        guard let current = try database().first("""
+            SELECT f.hash,f.raw_hash,f.imported FROM files f
+            WHERE f.source_id=? AND f.path=? AND f.version!=? AND f.pending=0 AND f.archived=0
+            AND ((f.imported=1 AND EXISTS (SELECT 1 FROM resources r
+                WHERE r.store_id=f.store_id AND r.key=f.key AND r.version=f.version
+                AND r.destination=? AND r.local_hash=f.hash AND r.kind='put'
+                AND r.status IN ('applied','already_present')))
+              OR (f.imported=0 AND EXISTS (SELECT 1 FROM journal j
+                WHERE j.source_id=f.source_id AND j.path=f.path AND j.version=f.version
+                AND j.raw_hash=f.raw_hash AND j.kind='put')))
+            """, [.text(sourceId), .text(relative), .text(version), .text(destination)]) else { return false }
+        if current.int(2) == 0 {
+            // A newer edit captured on this Mac has a durable journal rather than an import receipt.
+            // Only its own source destination can stand for it, never a historical conflict copy.
+            guard let owned = try? source(sourceId) else { return false }
+            let expected = owned.root.appendingPathComponent(relative).standardizedFileURL.path
+            guard URL(fileURLWithPath: destination).standardizedFileURL.path == expected else { return false }
+        }
+        return hash(URL(fileURLWithPath: destination)) == current.text(0)
+            && hash(retainedURL(current.text(1))) == current.text(1)
     }
 
     /// For the context-ready barrier: anything still waiting for a destination or for its remaining parts is not ready.

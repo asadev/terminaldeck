@@ -175,7 +175,37 @@ public actor BackendReachAccountCoordinator {
         await host?.trust.setPairingLockedByReach(live)
         if status == .off || status == .signedOut || status == .notEntitled { await cut(nil) }
         else { await rejudge() }
+        await tellAgain()
         return status
+    }
+
+    /// Removals being told to the account right now (the tick never sends the same one beside a press).
+    private var telling: Set<String> = []
+
+    /// Tells the account that a device was removed here. Not taken: kept (also over a restart) and asked again by
+    /// every sync, until the account has it or no longer knows the device.
+    private func tell(_ deviceId: String) async throws {
+        telling.insert(deviceId)
+        defer { telling.remove(deviceId) }
+        do { try await service.removeDevice(deviceId) }
+        catch CloudFailure.remote(let detail) where detail.code == "not_found" {
+            await gate.told(deviceId: deviceId)
+            throw CloudFailure.remote(detail)
+        }
+        await gate.told(deviceId: deviceId)
+        await gate.rosterChanged()
+    }
+    /// Written down before anything is asked, so a quit in the middle loses nothing.
+    private func mustTell(_ deviceId: String) async {
+        if let account = await service.signedInAccount() { await gate.mustTell(deviceId: deviceId, account: account) }
+    }
+    private func tellAgain() async {
+        guard let account = await service.signedInAccount() else { return }
+        for id in await gate.untold(account: account) where !telling.contains(id) {
+            do { try await tell(id) }
+            catch is CloudFailure { continue }   // the service's own answer about this one device
+            catch { return }                     // the service cannot be reached: the next sync asks again
+        }
     }
 
     /// The switch. On is a trust press (refused within 2 s of remote input); off ends every account channel now.
@@ -192,12 +222,12 @@ public actor BackendReachAccountCoordinator {
     /// "Remove": refused here at once, its live channels end, this Mac stops trusting it for synced data, and the
     /// service is told (final for that device). A trust failure is thrown after the rest is done.
     public func remove(deviceId: String) async throws {
+        await mustTell(deviceId)
         try await gate.remove(deviceId: deviceId)
         await cut([deviceId])
         var trustFailure: (any Error)?
         if let trustLink { do { try await trustLink(deviceId) } catch { trustFailure = error } }
-        try await service.removeDevice(deviceId)
-        await gate.rosterChanged()
+        try await tell(deviceId)
         if let trustFailure { throw trustFailure }
     }
 
@@ -205,11 +235,11 @@ public actor BackendReachAccountCoordinator {
     /// cannot be written), its live channels end, this Mac stops trusting it (best effort), and the service is told.
     /// Throws only when the service was not told: for a browser that removal IS the sign-out, so the caller says so.
     public func signOut(deviceId: String) async throws {
+        await mustTell(deviceId)
         await gate.removeKeepingInMemory(deviceId: deviceId)
         await cut([deviceId])
         if let trustLink { try? await trustLink(deviceId) }
-        try await service.removeDevice(deviceId)
-        await gate.rosterChanged()
+        try await tell(deviceId)
     }
 
     /// The other direction: "Remove" on a device trusted by the account (Cloud page) also takes its reach away, but
@@ -218,10 +248,10 @@ public actor BackendReachAccountCoordinator {
     @discardableResult
     public func removeIfOn(deviceId: String) async throws -> Bool {
         guard await gate.settings().enabled else { return false }
+        await mustTell(deviceId)
         try await gate.remove(deviceId: deviceId)
         await cut([deviceId])
-        try await service.removeDevice(deviceId)
-        await gate.rosterChanged()
+        try await tell(deviceId)
         return true
     }
 

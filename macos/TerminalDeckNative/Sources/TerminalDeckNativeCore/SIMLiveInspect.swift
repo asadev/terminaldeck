@@ -116,6 +116,19 @@ public struct ScreenSignature: Equatable, Sendable {
         self.samples = samples
     }
 
+    /// One plain white sheet under the status bar: an app that is opening and has drawn nothing yet.
+    public var isPlainWhite: Bool {
+        guard columns > 4, rows > 12, samples.count == columns * rows else { return false }
+        var low = UInt8.max, high = UInt8.min
+        for row in (rows / 8)..<(rows - rows / 12) {
+            for column in 2..<(columns - 2) {
+                let sample = samples[row * columns + column]
+                low = min(low, sample); high = max(high, sample)
+            }
+        }
+        return low >= 215 && high - low <= 6
+    }
+
     /// The sample at the centre of every cell of a grid laid over a `width` × `height` picture.
     public static func sample(width: Int, height: Int, columns: Int = ScreenSignature.columns,
                               rows: Int = ScreenSignature.rows,

@@ -230,6 +230,16 @@ struct BrowserExtrasTests {
         #expect(ports.first { $0.port == 5173 }?.summary == "5173 node")
         #expect(ports.first { $0.port == 3000 }?.summary == "3000")
         #expect(BrowserDevPort.read("nope").isEmpty)
+        #expect(BrowserDevPort(port: 5554, process: "adb").label == ":5554", "no thousands comma")
+    }
+
+    @Test func theScreenshotCardSaysANameAndTheTime() throws {
+        let taken = Date(timeIntervalSince1970: 1_766_596_320), zone = try #require(TimeZone(identifier: "Asia/Dubai"))
+        func name(_ locale: String) -> String {
+            BrowserShot.cardName(taken: taken, locale: Locale(identifier: locale), timeZone: zone).replacingOccurrences(of: "\u{202F}", with: " ")
+        }
+        #expect(name("en_US") == "Screenshot, 9:12 PM")
+        #expect(name("de_DE") == "Screenshot, 21:12")
     }
 
     @Test func sessionChoicesAreNamedLikeTheWebPicker() {

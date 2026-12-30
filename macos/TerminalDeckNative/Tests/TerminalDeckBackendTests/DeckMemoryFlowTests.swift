@@ -1295,6 +1295,57 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(DeckMemoryFlowCLIRunner.model("", for: "claude"), "sonnet")
     }
 
+    // fix11 D14: the helper ran on a bare ~/.claude with no login, so every run said "Claude Code is not signed in"
+    // while his sessions, on the app's own account folders, were signed in.
+    func testTheNoteHelperRunsOnTheAppsSignedInAccountNotTheBareHomeFolder() async throws {
+        final class Seen: @unchecked Sendable {
+            private let lock = NSLock(); private var envs: [[String: String]] = []; private var released = 0
+            func add(_ env: [String: String]) { lock.withLock { envs.append(env) } }
+            func release() { lock.withLock { released += 1 } }
+            var all: [[String: String]] { lock.withLock { envs } }
+            var releases: Int { lock.withLock { released } }
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("m2flow-account-" + UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bin = root.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let claude = bin.appendingPathComponent("claude")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: claude)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: claude.path)
+        let binPath = bin.path
+        let providers = try BackendNativeProviders(store: NativeStateStore(), dataRoot: root.appendingPathComponent("data"), inheritedEnvironment: ["PATH": binPath],
+                                                   home: root.path, runner: BackendCommandRunner(), loginPath: { binPath })
+        let seen = Seen()
+        let launch: BackendRoutinesLaunch = { input in
+            seen.add(input.env)
+            return .init(stdout: "{\"result\": \"{}\", \"is_error\": false}", stderr: "", code: 0)
+        }
+        let folder = root.appendingPathComponent("account-logins/a1").path
+        let account: DeckMemoryFlowHelperAccountSource = { ai, _ in
+            XCTAssertEqual(ai, "claude")
+            return .init(environment: ["CLAUDE_CONFIG_DIR": folder], removeEnvironment: ["CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+                         path: "/account/shim:" + binPath, release: { seen.release() })
+        }
+        // The app itself runs with no CLAUDE_CONFIG_DIR (his Mac): only the account can point the helper at a login.
+        let inherited = ["PATH": "/usr/bin", "HOME": root.path, "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/stale"]
+        let runner = DeckMemoryFlowCLIRunner(providers: providers, workFolder: root.appendingPathComponent("helper"),
+                                             environment: inherited, launch: launch, account: account)
+        _ = try await runner.run(.init(ai: "claude", model: "sonnet", system: "s", prompt: "p"))
+        let env = try XCTUnwrap(seen.all.first)
+        XCTAssertEqual(env["CLAUDE_CONFIG_DIR"], folder, "The helper uses the account's own folder, as its sessions do.")
+        XCTAssertNil(env["CLAUDE_SECURESTORAGE_CONFIG_DIR"], "What the account owner drops is dropped.")
+        XCTAssertEqual(env["PATH"], "/account/shim:" + binPath, "The account's PATH (a kept login's shim) is used.")
+        XCTAssertEqual(env[DeckMemoryFlowNames.helperRunVariable], "1")
+        XCTAssertEqual(seen.releases, 1, "The account is given back once after the run.")
+
+        // A run whose account cannot be used says so plainly and never falls back to a folder with no login.
+        let refusing = DeckMemoryFlowCLIRunner(providers: providers, workFolder: root.appendingPathComponent("helper"), environment: inherited,
+                                               launch: launch, account: { _, _ in throw NativeRPCError(code: "unavailable", message: "The kept login is locked.") })
+        do { _ = try await refusing.run(.init(ai: "claude", model: "sonnet", system: "s", prompt: "p")); XCTFail("It must not run on another login.") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("signed-in account could not be used"), error.localizedDescription) }
+        XCTAssertEqual(seen.all.count, 1, "Nothing was launched for the refused run.")
+    }
+
     func testOnlyTheNewRowsWithinTheBudgetGoIntoOneQuestionAndTheCutFallsBetweenTurns() {
         let stamp = DeckMemoryStamp(owner: .hoot, session: "hoot", agent: "hoot"), date = Date(timeIntervalSince1970: 1_791_700_000)
         var rows: [DeckMemoryDiaryEntry] = []

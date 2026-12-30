@@ -9,7 +9,11 @@ enum NativeGrantedFiles {
     static func paths(_ paths: [String], authority: BackendFilesystemAuthority?, context: NativeRPCContext) async throws -> [String] {
         guard let authority else { throw NativeRPCError(code: "not-granted", message: "Reading files needs the app's file access, which is not ready.") }
         var granted: [String] = []
-        for path in paths { granted.append(try await authority.authorize(path, context: context).path) }
+        for path in paths {
+            let real = try await authority.authorize(path, context: context).path
+            try await authority.refuseClosedToKey([path, real], context: context)
+            granted.append(real)
+        }
         return granted
     }
 }

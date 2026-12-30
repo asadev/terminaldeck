@@ -303,7 +303,7 @@ public actor BackendWhatsAppKeysStore: CloudSecretsLogicalStore {
             if mine == incoming.key { return .alreadyPresent }
             // Replace key pressed on another computer: his is still the value last exchanged here, so the newer one
             // replaces it in place. Both changed: his stays.
-            if let last = await exchanged.last(record.recordId), let before = try? value(last), before.key == mine {
+            if let last = await exchanged.unchanged(record.recordId), let before = try? value(last), before.key == mine {
                 do {
                     try await WhatsAppKeyComparison.$expected.withValue(.init(id: record.recordId, key: mine)) {
                         try await keeper.setKey(incoming.key, for: record.recordId)

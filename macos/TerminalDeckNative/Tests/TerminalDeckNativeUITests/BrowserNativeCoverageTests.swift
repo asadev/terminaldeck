@@ -7,8 +7,9 @@ import TerminalDeckNativeCore
 
 @MainActor
 final class BrowserNativeCoverageTests: XCTestCase {
+    private lazy var scratchTabs = NativeBrowserTabs(persist: false)
     func testClosedIsolatedTabReleasesItsPartition() throws {
-        let tabs = NativeBrowserTabs.shared
+        let tabs = scratchTabs
         let first = tabs.create(isolated: true, show: false)
         let second = tabs.create(isolated: true, show: false)
         defer { tabs.close(first.id); tabs.close(second.id) }
@@ -25,7 +26,7 @@ final class BrowserNativeCoverageTests: XCTestCase {
     // done — `inspecting` must drop to false, or the toolbar button reads a
     // stale "on" and the next press silently toggles a picker that is gone.
     func testPickingAnElementEndsTheLivePickerSoAnnotateKeepsResponding() {
-        let tabs = NativeBrowserTabs.shared, tab = tabs.create(isolated: true, show: false)
+        let tabs = scratchTabs, tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
                                    samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -44,7 +45,7 @@ final class BrowserNativeCoverageTests: XCTestCase {
     }
 
     func testRepeatedContentCrashStopsUntilExplicitReload() {
-        let tabs = NativeBrowserTabs.shared, tab = tabs.create(isolated: true, show: false)
+        let tabs = scratchTabs, tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         tab.contentProcessTerminated()
         XCTAssertNil(tab.failure)
@@ -58,7 +59,7 @@ final class BrowserNativeCoverageTests: XCTestCase {
     }
 
     func testAgentPageSettingsStayInSyncWithToolbarSteps() {
-        let tabs = NativeBrowserTabs.shared, tab = tabs.create(isolated: true, show: false)
+        let tabs = scratchTabs, tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         tab.ensurePage()
         let desktopUserAgent = tab.webView?.customUserAgent
@@ -76,7 +77,7 @@ final class BrowserNativeCoverageTests: XCTestCase {
     }
 
     func testPageSchemesStayInsideTheTabAndDownloadsTakePriority() async {
-        let tabs = NativeBrowserTabs.shared, tab = tabs.create(isolated: true, show: false)
+        let tabs = scratchTabs, tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         var opened: [URL] = []
         let delegate = NativeBrowserPageDelegate(tab: tab, openExternal: { opened.append($0) })
@@ -106,7 +107,7 @@ final class BrowserNativeCoverageTests: XCTestCase {
 
     func testLinkModifiersKeepProfileAndChooseBackgroundOrForegroundTab() async {
         let profile = UUID().uuidString.lowercased()
-        let tabs = NativeBrowserTabs.shared, tab = tabs.create(isolated: true, profile: profile, show: false)
+        let tabs = scratchTabs, tab = tabs.create(isolated: true, profile: profile, show: false)
         let existing = Set(tabs.tabs.map(\.id))
         defer {
             for page in tabs.tabs where !existing.contains(page.id) { tabs.close(page.id) }
@@ -140,7 +141,7 @@ final class BrowserNativeCoverageTests: XCTestCase {
     }
 
     func testIsolatedDataPartitionsCannotBeStolenOrReusedAfterCancellation() async throws {
-        let tabs = NativeBrowserTabs.shared
+        let tabs = scratchTabs
         let first = tabs.create(isolated: true, show: false), second = tabs.create(isolated: true, show: false)
         defer { tabs.close(first.id); tabs.close(second.id) }
         first.ensurePage(); second.ensurePage()
@@ -160,7 +161,7 @@ final class BrowserNativeCoverageTests: XCTestCase {
     }
 
     func testDataFetchAsksForTheExactProfileAndURLBeforeSendingAnything() async throws {
-        let tabs = NativeBrowserTabs.shared, tab = tabs.create(isolated: true, show: false)
+        let tabs = scratchTabs, tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         tab.ensurePage()
         var calls: [(String, URL, String)] = []

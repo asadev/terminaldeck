@@ -143,4 +143,50 @@ final class HOSTSessionLimitTests: XCTestCase, @unchecked Sendable {
         try await until { bridge.list().isEmpty }
         try client.stopAll()
     }
+
+    /// 25 Dec: the host lets go of the app's stream when a terminal prints faster than the app reads. The app took that
+    /// for a passing drop and never attached again: nothing new was shown and no kept session could be started.
+    func testAStreamTheHostLetGoIsAttachedAgainAndSaysWhatWasMissed() async throws {
+        let root = try scratch(), paths = try BackendHOSTPaths(dataDirectory: root)
+        _ = try paths.secret(create: true)
+        let helper = BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in })
+        let server = try BackendHOSTServer(paths: paths, hostVersion: "resume", manager: helper,
+            launch: { [self] value in try register(helper, value.metadata); return value.metadata },
+            snapshot: { id in helper.list().first { $0.id == id }.map { BackendHOSTProtocol.Snapshot(sequence: 0, session: $0, pid: nil, replay: "", screen: nil, scrollbackText: nil, status: $0.exitCode == nil ? .working : .completed) } },
+            onIdle: {})
+        defer { server.stopListening() }
+        let client = try BackendHOSTClient(paths: paths), told = HOSTLimitBox<[String]>([]), drops = HOSTLimitBox(0), lost = HOSTLimitBox(0)
+        let bridge = BackendHOSTManagerBridge(client: client, write: { try client.write($0, bytes: $1, expectedCreatedAt: $2) },
+            drain: { try await client.drain(timeoutMilliseconds: $0) }, setWatched: { try client.setWatched($0) },
+            stampIndependent: { $0.ownerIndependent = true })
+        bridge.onHostLost { _ in lost.update { $0 += 1 } }
+        let ready = XCTestExpectation(description: "attached")
+        try bridge.attach(snapshot: { _ in }, event: { value in told.update { $0.append(value.kind.rawValue + " " + value.id) } },
+            ready: { ready.fulfill() }, disconnected: { drops.update { $0 += 1 } })
+        await fulfillment(of: [ready], timeout: 5)
+        defer { bridge.detach() }
+        let running = try client.create(try launch(root)).id, ended = try client.create(try launch(root)).id, closed = try client.create(try launch(root)).id
+        try await until { Set(bridge.list().map(\.id)) == [running, ended, closed] }
+        told.update { $0 = [] }
+        client.hostTestingDropStream()
+        try await until { drops.value == 1 }
+        // While nothing is attached: one session ends and another is closed.
+        helper.finishChat(ended, failed: false)
+        try client.remove(closed)
+        try await until { client.isConnected }
+        try await until { told.value.contains("removed " + closed) }
+        XCTAssertEqual(Set(bridge.list().map(\.id)), [running, ended])
+        XCTAssertNil(bridge.list().first { $0.id == running }?.exitCode, "a session that goes on was marked ended")
+        XCTAssertNotNil(bridge.list().first { $0.id == ended }?.exitCode)
+        XCTAssertTrue(told.value.contains("status " + running))
+        XCTAssertFalse(told.value.contains("exit " + running))
+        XCTAssertEqual(told.value.filter { $0 == "exit " + ended }.count, 1)
+        XCTAssertEqual(told.value.filter { $0 == "exit " + closed }.count, 1)
+        XCTAssertEqual(told.value.filter { $0 == "removed " + closed }.count, 1)
+        XCTAssertEqual(lost.value, 0)
+        // New sessions arrive on the new stream.
+        let next = try client.create(try launch(root)).id
+        try await until { bridge.list().contains { $0.id == next } }
+        try client.stopAll()
+    }
 }

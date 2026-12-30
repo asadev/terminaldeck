@@ -22,8 +22,15 @@ public actor BackendSessionChats {
     private var restoredDraftOffsets: [String: Int] = [:]
     private var carriedJournalRows: [String: (file: String, size: Int, modified: Date, rows: [NativeRPCValue])] = [:]
     private var sendingChats: [String: Int] = [:]
-    public func prefersLocalEngine(tabKey: String?) -> Bool {
-        if let source = BackendChatForkLaunchScope.sourceID, live[source] != nil || hosted?.owns(source) == true || jobs[source] != nil { return true }
+    public func prefersLocalEngine(tabKey: String?) async -> Bool {
+        if let source = BackendChatForkLaunchScope.sourceID {
+            // A chat the current keeper keeps is forked in the keeper: it copies the messages itself (chats.seed-fork).
+            // Only what is copied from the saved journal (Gemini, a finished job, an older keeper's chat) starts here.
+            if hosted?.owns(source) == true {
+                let kept = try? await read(source, cursor: 0, limit: 1)
+                if kept?["provider"].string == "gemini" || kept?["readOnly"].bool == true || kept?["earlierEngine"].bool == true { return true }
+            } else if live[source] != nil || jobs[source] != nil { return true }
+        }
         guard let tabKey else { return false }
         return FileManager.default.fileExists(atPath: Self.tabFolder(directory, key: tabKey).appendingPathComponent("active").path)
     }
@@ -82,7 +89,8 @@ public actor BackendSessionChats {
             staged = store
             var turns: [String: String] = [:]
             if provider == .codex {
-                let plan = try BackendHootChatLaunchPlan(provider: provider, cwd: meta.cwd, sessionID: nil, extra: Self.withoutConversation(cli.arguments), pageServers: [], privateDirectory: nil)
+                // The plan of its ordinary start: Codex's own words (`-c`, `resume`) are not Claude's.
+                let plan = try Self.plan(recipe, cliSession: conversation, again: true)
                 let saved = try await BackendChatForkProcess.readConversation(launch: .init(command: prepared.executable, arguments: cli.wrapper + plan.arguments, cwd: meta.cwd, environment: prepared.environment, setup: plan.setup), id: conversation)
                 turns = try BackendEarlierChatMove.codexTurns(history.events, thread: saved["thread"], conversation: conversation, cwd: meta.cwd)
             }
@@ -265,6 +273,9 @@ public actor BackendSessionChats {
         /// A checked Resume reconnects first. Its caller then explicitly continues the cut-off turn.
         var resumeWaiting = false
         var relaunch = false
+        /// 26 Dec: its AI is being stopped to start again with that pick. For that moment it is not running although nothing
+        /// ended: a job whose model was picked before its first message was closed ("stopped before receiving its brief").
+        var relaunching = false
         /// A 1M pick under the box ("opus[1m]") waits for its first answer: whether this account has the 1M window
         /// cannot be read beforehand, so a failed first answer puts the chat back on the same model without it.
         var millionTrial: String?
@@ -384,8 +395,81 @@ public actor BackendSessionChats {
 
     // MARK: Starting
 
-    /// The launcher's chat dispatch: the session's own resolved launch, started in its chat mode.
+    /// The launcher's chat dispatch: the session's own resolved launch, started in its chat mode. A tab's chat that this
+    /// one replaces (another account or AI) ends only once the new one has started; if it does not start, it goes on.
     public func launch(_ input: BackendCreateSessionInput, spawn: BackendSpawnSpec, hostLaunch: BackendHOSTProtocol.Launch? = nil) async throws -> BackendSessionMeta {
+        var held = HeldTab()
+        do {
+            let meta = try await startChat(input, spawn: spawn, hostLaunch: hostLaunch, held: &held)
+            for item in held.chats { endHeld(item) }
+            return meta
+        } catch {
+            guard !held.chats.isEmpty else { throw error }
+            await goOn(held)
+            guard let refused = error as? NativeRPCError else { throw error }
+            throw NativeRPCError(code: refused.code, message: refused.message + " Nothing was switched: the chat that was open in this tab was kept.", details: refused.details)
+        }
+    }
+    /// The app or the keeper is ending its chats: none is brought back.
+    private var quitting = false
+    /// A tab's chats whose AI is stopped while their replacement starts, and the tab's saved conversation as they left
+    /// it (nil: no such file). One conversation has one file, so the two never run at the same time.
+    private struct HeldTab {
+        var chats: [Live] = []
+        var files: [(url: URL, bytes: Data?)] = []
+    }
+    private func hold(_ key: String, for id: String) async -> HeldTab {
+        var held = HeldTab()
+        for (other, item) in live.filter({ $0.value.key == key }) {
+            guard other != id, jobs[other] == nil, item.externalRuntime == nil else { await close(other); continue }
+            // As closed: no call starts its AI again and no update of it is shown until this is settled.
+            item.featuresClosed = true; changingHistory.insert(other)
+            held.chats.append(item)
+            _ = await closeSideConversation(item)
+            await item.store.markStop("quit")
+            await item.store.stop()
+        }
+        guard !held.chats.isEmpty else { return held }
+        let folder = Self.tabFolder(directory, key: key)
+        for provider in [HootChatProvider.claude, .codex, .gemini] {
+            let file = Self.historyFile(folder, provider: provider)
+            if !FileManager.default.fileExists(atPath: file.path) { held.files.append((file, nil)) }
+            else if let bytes = try? Data(contentsOf: file) { held.files.append((file, bytes)) }
+        }
+        return held
+    }
+    private func endHeld(_ item: Live) {
+        changingHistory.remove(item.id)
+        guard live[item.id] === item else { return }
+        live[item.id] = nil
+        item.watcher?.cancel()
+        manager.kill(item.id)
+    }
+    /// The replacement did not start: the tab's conversation is put back and its chat goes on as it was.
+    private func goOn(_ held: HeldTab) async {
+        // One the person closed meanwhile stays closed, and its history is not brought back.
+        for item in held.chats where live[item.id] !== item { changingHistory.remove(item.id) }
+        let kept = held.chats.filter { live[$0.id] === $0 }
+        guard !kept.isEmpty else { return }
+        // The chat's own file last: the newest one is the AI the tab talks to (`openStore`).
+        var own: Set<String> = []
+        for item in kept { own.insert(await item.store.historyFileURL.path) }
+        for file in held.files.sorted(by: { !own.contains($0.url.path) && own.contains($1.url.path) }) {
+            if let bytes = file.bytes {
+                try? bytes.write(to: file.url, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.url.path)
+            } else { try? FileManager.default.removeItem(at: file.url) }
+        }
+        for item in kept {
+            item.featuresClosed = quitting
+            // Its AI comes back now, or at the next message if it cannot start this moment.
+            if !quitting { try? await ensure(item.id) }
+            item.mirror.set(pid: await item.store.processPID)
+            changingHistory.remove(item.id)
+            await changed(item.id, item, await item.store.snapshot())
+        }
+    }
+    private func startChat(_ input: BackendCreateSessionInput, spawn: BackendSpawnSpec, hostLaunch: BackendHOSTProtocol.Launch?, held: inout HeldTab) async throws -> BackendSessionMeta {
         guard let provider = HootChatProvider(rawValue: spawn.provider) else {
             throw BackendSessionFailure.unsupported("Only Claude Code, Codex and Gemini can run as a chat.")
         }
@@ -399,13 +483,17 @@ public actor BackendSessionChats {
             catch { resumingJobs.remove(source); throw error }
         } else { expectedConversation = nil }
         defer { if let resumeSource { resumingJobs.remove(resumeSource) } }
+        // Resume copied the history into this new session's own folder. Until its job record is saved no list shows
+        // that folder, so a start that fails before then takes the copy away again.
+        var recorded = resumeSource == nil
+        defer { if !recorded { try? FileManager.default.removeItem(at: Self.tabFolder(directory, key: key)) } }
         let prepared = try manager.chatLaunch(id: id, spawn: spawn, cwd: cwd)
         // A phone's chat runs inside its device's folder boundary: `sandbox-exec -p <profile> <cli> <args…>`. The chat
         // mode's flags belong to the CLI (27 Oct, live: they went before `-p`, so sandbox-exec printed its usage and
         // quit, and every Claude and Codex chat started from the phone died "during its handshake").
         let cli = try Self.confinedCLI(executable: prepared.executable, arguments: spawn.args)
-        // One conversation, one place: this tab's chat that is still live (an account or AI switch, a reopen) ends first.
-        for other in live.filter({ $0.value.key == key }).map(\.key) { await close(other) }
+        // One conversation, one place: this tab's chat that is still live (an account or AI switch, a reopen) stops first.
+        held = await hold(key, for: id)
         let store = try await Self.openStore(folder: Self.tabFolder(directory, key: key), provider: provider, retainAllHistory: input.teamJob != nil || hostLaunch != nil)
         // Another account (or folder) than the conversation's last one: its next message carries the conversation.
         try await store.requireContext((spawn.profile?.id ?? "system") + ":" + URL(fileURLWithPath: cwd).standardizedFileURL.path)
@@ -437,6 +525,7 @@ public actor BackendSessionChats {
             record.resumeInput = savedInput
             jobs[id] = record
             do { try saveJob(id) } catch { jobs[id] = nil; await store.stop(); throw error }
+            recorded = true
         }
         let mirror = item.mirror
         do {
@@ -969,8 +1058,10 @@ public actor BackendSessionChats {
         // A model or effort picked under the box: the AI starts again with it now, in the same conversation.
         var relaunched = false
         if item.relaunch, !(await item.store.isBusy) {
-            item.relaunch = false; relaunched = true; _ = await closeSideConversation(item); await item.store.stop()
+            item.relaunch = false; relaunched = true; item.relaunching = true
+            _ = await closeSideConversation(item); await item.store.stop()
         }
+        defer { if relaunched { item.relaunching = false } }
         try await ensure(id)
         let result: NativeRPCValue
         if let runtime = item.externalRuntime { result = try await runtime.sayValidated(text, attachments: attachments, context: context, clientMessageID: clientMessageID) }
@@ -1244,7 +1335,7 @@ public actor BackendSessionChats {
         let key = live[meta.id]?.key ?? meta.tabKey ?? meta.id
         await close(meta.id)
         guard !key.isEmpty else { throw NativeRPCError.invalidArguments("This session has no chat folder to remove.") }
-        let folder = Self.tabFolder(directory, key: key)
+        let folder = Self.tabTopFolder(directory, key: key)
         if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
         try BackendChatDeliveryQueue(directory: directory.appendingPathComponent("delivery-requests")).forgetConversation(meta.id)
     }
@@ -1253,7 +1344,7 @@ public actor BackendSessionChats {
         if hosted?.owns(id) == true { _ = try await hosted!.call("delete", id: id); return }
         guard let job = jobs[id], job.isFinished else { throw NativeRPCError.invalidArguments("Finish the job before deleting its history.") }
         await close(id)
-        let folder = Self.tabFolder(directory, key: job.key)
+        let folder = Self.tabTopFolder(directory, key: job.key)
         if FileManager.default.fileExists(atPath: folder.path) { try FileManager.default.removeItem(at: folder) }
         try BackendChatDeliveryQueue(directory: directory.appendingPathComponent("delivery-requests")).forgetConversation(id)
         jobs[id] = nil; diaryCursors[id] = nil; activeTaskJobs.remove(id); notifiedJobs.remove(id); forgetHistory(id)
@@ -1262,6 +1353,7 @@ public actor BackendSessionChats {
     public func isChat(_ id: String) -> Bool { live[id] != nil || hosted?.owns(id) == true }
     /// Quit detaches the hosted client. Only legacy in-app chats and adopted task runtimes end here.
     public func endAllForQuit() async {
+        quitting = true
         for item in live.values { item.featuresClosed = true }
         _ = await stopTransientVoice()
         hosted?.detach()
@@ -1320,7 +1412,7 @@ public actor BackendSessionChats {
                     try? await finishJob(id, result: reason, failed: true)
                 default: break
                 }
-            } else if item.ready, snapshot["alive"].bool == false, turn.state == .idle {
+            } else if item.ready, !item.relaunching, snapshot["alive"].bool == false, turn.state == .idle, !(await item.store.alive) {
                 try? await finishJob(id, result: "The AI stopped before receiving its brief", failed: true)
             }
         }
@@ -1571,13 +1663,15 @@ public actor BackendSessionChats {
                 NSLog("[chats] a saved chat record could not be read and was skipped: %@", folder.lastPathComponent); continue
             }
             if job.historyPath != nil { continue }
+            let saved = job
             if !job.isFinished || job.result == "The app closed before this job finished" {
                 job.interruptedAt = job.interruptedAt ?? job.finishedAt ?? Date()
                 job.finishedAt = job.finishedAt ?? job.interruptedAt; job.failed = true; job.result = "Ended by restart — Resume"
                 job.session.exitCode = 1
             }
             jobs[job.session.id] = job
-            do { try saveJob(job.session.id) }
+            // Only a record this start changed goes back to disk; there may be thousands of finished ones.
+            do { if job != saved { try saveJob(job.session.id) } }
             catch { NSLog("[chats] a saved chat record could not be restored: %@", error.localizedDescription) }
             if job.interruptedAt != nil {
                 await publish(job.session.id, .object([.init("job", job.wire), .init("restartEvent", job.restartEvent)]))
@@ -2031,10 +2125,15 @@ public actor BackendSessionChats {
     /// One folder per tab: its conversation as each AI held it (`chat.json` for Claude, `chat-codex.json`, `chat-gemini.json`:
     /// the names Hoot's own conversation engine moves between when the AI changes).
     static func tabFolder(_ directory: URL, key: String) -> URL {
-        let safe = key.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" ? String($0) : "_" }.joined()
-        let original = directory.appendingPathComponent(String(safe.prefix(80)), isDirectory: true)
+        let original = tabTopFolder(directory, key: key)
         let moved = original.appendingPathComponent("new-engine", isDirectory: true)
         return FileManager.default.fileExists(atPath: moved.appendingPathComponent("active").path) ? moved : original
+    }
+    /// All a tab keeps. A chat moved from an older keeper goes on in a folder inside it (`tabFolder`) and leaves its
+    /// first conversation here, so what removes a tab's history removes this one.
+    static func tabTopFolder(_ directory: URL, key: String) -> URL {
+        let safe = key.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" ? String($0) : "_" }.joined()
+        return directory.appendingPathComponent(String(safe.prefix(80)), isDirectory: true)
     }
     static func historyFile(_ folder: URL, provider: HootChatProvider) -> URL {
         folder.appendingPathComponent(provider == .claude ? "chat.json" : "chat-\(provider.rawValue).json")

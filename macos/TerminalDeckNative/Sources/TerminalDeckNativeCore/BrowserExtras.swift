@@ -37,6 +37,9 @@ public struct BrowserDevPort: Equatable, Sendable, Identifiable {
         self.ours = ours
     }
 
+    /// `:5173`, never `:5,173`: a number put straight into a SwiftUI text gets the thousands comma.
+    public var label: String { ":" + String(port) }
+
     /// `5173 node` — the row's words.
     public var summary: String { process.isEmpty ? String(port) : "\(port) \(process)" }
 
@@ -95,6 +98,13 @@ public enum BrowserShot {
         func pad(_ value: Int?) -> String { String(format: "%02d", value ?? 0) }
         let stamp = "\(c.year ?? 0)\(pad(c.month))\(pad(c.day))-\(pad(c.hour))\(pad(c.minute))\(pad(c.second))"
         return "\(safe.isEmpty ? "page" : safe)-\(stamp)\(suffix).png"
+    }
+
+    /// What the screenshot card says instead of the file's path: "Screenshot, 9:12 PM", in the Mac's own clock style.
+    public static func cardName(taken: Date, locale: Locale = .autoupdatingCurrent, timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        var clock = Date.FormatStyle(date: .omitted, time: .shortened)
+        clock.locale = locale; clock.timeZone = timeZone
+        return "Screenshot, " + taken.formatted(clock)
     }
 
     /// The one line a session receives: what was typed, then the picture's

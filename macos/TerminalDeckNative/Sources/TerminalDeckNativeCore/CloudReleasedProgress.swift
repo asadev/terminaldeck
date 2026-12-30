@@ -23,7 +23,7 @@ public enum CloudReleasedProgress {
       case .aiSettings: "AI program settings"
       case .aiPrograms: "AI program installs"
       case .aiSignIns: "AI sign-ins"
-      case .providerChats: "Provider chats"
+      case .providerChats: "AI program chats"
       case .appChats: "App and Hoot chats"
       case .background: "Background items"
       case .tasks: "Tasks"

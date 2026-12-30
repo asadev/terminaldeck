@@ -607,7 +607,13 @@ struct ArrivalW8DeleteTests {
       arrival.forEach { $0.resume() }; arrival.removeAll()
       if !released { await withCheckedContinuation { waiting.append($0) } }
     }
-    func waitUntilEntered() async { if !entered { await withCheckedContinuation { arrival.append($0) } } }
+    /// fix9 join: bounded (30 s). A delete refused before its writer (26 Nov: no publication receipts) fails, never hangs.
+    @discardableResult func waitUntilEntered() async -> Bool {
+      let deadline = Date().addingTimeInterval(30)
+      while !entered, Date() < deadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+      if !entered { Issue.record("the delete never reached its writer") }
+      return entered
+    }
     func release() { released = true; waiting.forEach { $0.resume() }; waiting.removeAll() }
   }
 

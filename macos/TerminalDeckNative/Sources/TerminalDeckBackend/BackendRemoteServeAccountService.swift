@@ -145,7 +145,7 @@ public struct BackendRemoteServeAccountService: Sendable {
         guard switchAccount != nil else { return nil }
         return .init(capability: "account", messageTypes: ["account.read", "account.switch"], policy: .grantedDevice) { message, context in
             // Full control only, refused in plain words below it (27 Oct, D3); then run as this Mac's own screens run it.
-            guard BackendRemoteOwnerScope.permits(context) else { return [try .error(code: "unauthorized", message: BackendRemoteOwnerScope.switchNeedsFull)] }
+            guard BackendRemoteOwnerScope.permits(context) else { return [try .error(code: "unauthorized", message: BackendRemoteOwnerScope.refusal(context, needsFull: BackendRemoteOwnerScope.switchNeedsFull))] }
             return try await BackendRemoteOwnerScope.run(owner, fallback: context.rpcContext) { _ in try await answer(message, context, trust: trust, gate: gate) }
         }
     }
@@ -159,7 +159,8 @@ public struct BackendRemoteServeAccountService: Sendable {
             let state = try await read(id)
             var filtered: [NativeRPCValue] = []
             for row in state.accounts { if await trust.accountAllowed(context.deviceID, account: row["id"].string ?? "") { filtered.append(row) } }
-            return [try .init(.accountState, fields: common + [.init("current", state.current), .init("accounts", .array(filtered))])]
+            let shared = await trust.accountAllowed(context.deviceID, account: state.current["id"].string ?? "")
+            return [try .init(.accountState, fields: common + [.init("current", shared ? state.current : Self.unshared(state.current)), .init("accounts", .array(filtered))])]
         }
         let accountID = try message["accountId"].requireString("account id")
         guard await trust.accountAllowed(context.deviceID, account: accountID) else {
@@ -167,6 +168,13 @@ public struct BackendRemoteServeAccountService: Sendable {
         }
         guard let switchAccount else { return [try .error(code: "unavailable", message: "This Mac cannot change a session’s account from here.")] }
         return [try .init(.accountSwitched, fields: common + (try await switchAccount(id, accountID)).fields)]
+    }
+    /// The login a session runs as, for a device it is not shared with: that there is one, never whose it is.
+    static func unshared(_ current: NativeRPCValue) -> NativeRPCValue {
+        guard current.fields != nil else { return current }
+        let name = NativeRPCValue.string("Another login")
+        return .object([.init("id", current["id"]), .init("name", name), .init("provider", current["provider"]), .init("color", .null),
+                        .init("system", .bool(false)), .init("displayName", name)])
     }
     public func loginFeature() -> BackendRemoteHostFeature? {
         guard let login else { return nil }

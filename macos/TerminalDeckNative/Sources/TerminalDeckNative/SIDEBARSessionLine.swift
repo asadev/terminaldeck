@@ -25,6 +25,35 @@ enum SIDEBARSessionLine {
         return name.isEmpty ? "Untitled session" : name
     }
 
+    /// C20 (23 Dec): the name the tab strip and the window title give a session tab: the side panel's own name for it,
+    /// so one session has one name on every screen and device. The page's title is a stand-in: "Session 1", or (24 Dec)
+    /// words it read off the terminal's screen ("to start a session…"). nil keeps the tab's title: it is the side
+    /// panel's name already, or nothing better is known yet.
+    static func standIn(_ tabTitle: String, given: String?, own: String?, folder: String?, retained: String? = nil) -> String? {
+        let known = [given, retained.flatMap { isPlaceholder($0) ? nil : $0 }, own, folder]
+            .contains { !($0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+        guard known else { return nil }
+        let name = title(given: given, own: own, rail: tabTitle, folder: folder, retained: retained)
+        return name == tabTitle ? nil : name
+    }
+
+    /// A list's own label without the number it gave: "Desk App · Session 2" is "Desk App", a bare "Session 2" says nothing.
+    static func unnumbered(_ label: String) -> String {
+        let text = label.replacingOccurrences(of: #"(^|\s+·\s+)Session [0-9]+$"#, with: "", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Untitled session" : text
+    }
+
+    /// The side panel's name of a session by its id; `page` is the hidden page's title for it. nil: nothing but the
+    /// page's number is known.
+    @MainActor
+    static func name(of id: String, page: String?, store: SIDEBARProjectStore) -> String? {
+        let known: [String?] = [NativeSessionNames.shared.names[id], store.sessionTitles[id], store.sessionProjects[id]?.cwd,
+                               NativeSessionRailContinuity.shared.title(id).flatMap { isPlaceholder($0) ? nil : $0 },
+                               page.flatMap { isPlaceholder($0) ? nil : $0 }]
+        guard known.contains(where: { !($0?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }) else { return nil }
+        return title(SidebarItem(id: id, title: page ?? "", kind: .session), store: store)
+    }
+
     private static func isPlaceholder(_ title: String) -> Bool {
         title.trimmingCharacters(in: .whitespacesAndNewlines).range(of: #"^Session [0-9]+$"#, options: .regularExpression) != nil
     }
@@ -86,8 +115,21 @@ struct SIDEBARSessionTypeIcon: View {
     static func words(chat: Bool) -> String { chat ? "Chat" : "Terminal" }
     /// A row's own status word says the AI in it is working.
     static func working(status: String?) -> Bool { StatusMeaning(status) == .working }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.nativePresentationRunning) private var running
 
     var body: some View {
+        if DeckWorkingBreathView.breathes(on: working, reduceMotion: reduceMotion, running: running) {
+            DeckWorkingBreath(content: glyph.accessibilityHidden(true))
+                .frame(width: 18, height: 18)
+                .accessibilityElement()
+                .accessibilityLabel(Self.words(chat: chat) + ", working")
+        } else {
+            glyph.accessibilityLabel(Self.words(chat: chat) + (working ? ", working" : ""))
+        }
+    }
+
+    private var glyph: some View {
         Group {
             if chat {
                 Image(systemName: Self.symbol(chat: true))
@@ -100,8 +142,6 @@ struct SIDEBARSessionTypeIcon: View {
         .foregroundStyle(onAccent ? AnyShapeStyle(Color.white.opacity(working ? 1 : 0.85))
                          : working ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
         .frame(width: 18, height: 18)
-        .modifier(DeckWorkingPulse(on: working))
-        .accessibilityLabel(Self.words(chat: chat) + (working ? ", working" : ""))
     }
 }
 
@@ -123,20 +163,54 @@ struct DeckPromptGlyph: Shape {
 }
 
 /// A slow breath (opacity 1 to 0.35 and back, 1.1 s each way) while something is at work. Still with Reduce Motion.
-struct DeckWorkingPulse: ViewModifier {
-    let on: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    static let pulse = Animation.easeInOut(duration: 1.1).repeatForever(autoreverses: true)
+/// 25 Dec: the breath belongs to the glyph's own layer (as `SessionStatusDot`'s pulse does), so the window server runs it.
+/// A repeating SwiftUI animation made the whole window's view tree update on every display frame while any session worked.
+struct DeckWorkingBreath<Content: View>: NSViewRepresentable {
+    let content: Content
 
-    static func opacity(on: Bool, low: Bool, reduceMotion: Bool) -> Double {
-        on && low && !reduceMotion ? 0.35 : 1
+    func makeNSView(context: Context) -> DeckWorkingBreathView { DeckWorkingBreathView(NSHostingView(rootView: content)) }
+    func updateNSView(_ view: DeckWorkingBreathView, context: Context) {
+        (view.glyph as? NSHostingView<Content>)?.rootView = content
     }
+}
 
-    func body(content: Content) -> some View {
-        NativePresentationRepeat(active: on, animation: on && !reduceMotion ? Self.pulse : .default) { low in
-            content.opacity(Self.opacity(on: on, low: low, reduceMotion: reduceMotion))
-        }
+final class DeckWorkingBreathView: NSView {
+    static let key = "session-working-breath"
+    static let low: Float = 0.35
+    static let seconds: CFTimeInterval = 1.1
+    let glyph: NSView
+
+    init(_ glyph: NSView) {
+        self.glyph = glyph
+        super.init(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+        wantsLayer = true
+        glyph.frame = bounds
+        glyph.autoresizingMask = [.width, .height]
+        addSubview(glyph)
     }
+    required init?(coder: NSCoder) { return nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }   // the row underneath keeps every click
+    // A layer loses its animations when the view leaves the window; put the breath back when it returns.
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); breathe() }
+
+    private func breathe() {
+        guard let layer else { return }
+        layer.removeAnimation(forKey: Self.key)
+        guard window != nil else { return }
+        layer.add(Self.animation(), forKey: Self.key)
+    }
+    static func breathes(on: Bool, reduceMotion: Bool, running: Bool) -> Bool { on && !reduceMotion && running }
+    static func animation() -> CABasicAnimation {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = Float(1); fade.toValue = low
+        fade.duration = seconds
+        fade.autoreverses = true
+        fade.repeatCount = .infinity
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        fade.isRemovedOnCompletion = false
+        return fade
+    }
+    var isBreathing: Bool { layer?.animation(forKey: Self.key) != nil }
 }
 
 /// SR-6: the one signal a session row keeps: a small orange dot while the session needs him (an approval or an

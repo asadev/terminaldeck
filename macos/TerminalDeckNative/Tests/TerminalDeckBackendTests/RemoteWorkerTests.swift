@@ -297,6 +297,16 @@ final class RemoteWorkerServiceTests: XCTestCase {
         await service.stopObserving()
     }
 
+    func testChangingTheAddressNeverSendsTheSavedTokenToTheNewPlace() async throws {
+        let worker = FakeWorker(); standard(worker); let service = make(worker); let id = try await ready(service)
+        try await service.saveConnection(id: id, label: "Renamed only", baseURL: "https://worker.example.com", profile: nil)
+        let kept = await service.hasCredential(id); XCTAssertTrue(kept, "a new name keeps the token")
+        try await service.saveConnection(id: id, label: "Moved", baseURL: "https://other.example.com", profile: nil)
+        let left = await service.hasCredential(id); XCTAssertFalse(left)
+        try await service.check(id)
+        XCTAssertNil(try XCTUnwrap(worker.seen.last).headers["Authorization"])
+    }
+
     func testObserverReadsBackOnceForAllActiveRunsAndEndsItself() async throws {
         let worker = FakeWorker(); let script = Box<[String: Any]>(["runId": "remote-1", "state": "completed", "revision": 2])
         standard(worker, status: { script.value }); let service = make(worker); let id = try await ready(service)
@@ -307,6 +317,49 @@ final class RemoteWorkerServiceTests: XCTestCase {
         _ = await service.tick()
         XCTAssertEqual(worker.count("GET", "/v1/runs/"), reads, "finished runs are not polled")
         await service.stopObserving()
+    }
+
+    func testASingleRunIsFollowedToItsEndWithoutARefresh() async throws {
+        let worker = FakeWorker()
+        standard(worker, status: { ["runId": "remote-1", "state": "completed", "revision": 2, "result": "Done"] })
+        let ids = Counter()
+        let service = BackendRemoteWorkers(root: root, transport: worker, secrets: BackendConnectedTasksMemorySecrets(), newID: { ids.next() },
+                                           sleep: { _ in try await Task.sleep(nanoseconds: 1_000_000) })
+        let id = try await ready(service)
+        let run = try await service.start(connectionID: id, prompt: "Alone")
+        for _ in 0..<500 {
+            if try await service.run(run.id).state == .completed { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let ended = try await service.run(run.id)
+        XCTAssertEqual(ended.state, .completed); XCTAssertEqual(ended.result, "Done")
+        await service.stopObserving()
+    }
+
+    func testARunTheWorkerKeepsRefusingBacksOffAndEnds() async throws {
+        for status in [401, 403, 404] {
+            let worker = FakeWorker(); standard(worker)
+            let service = BackendRemoteWorkers(root: root.appendingPathComponent("refused-\(status)"), transport: worker, secrets: BackendConnectedTasksMemorySecrets(),
+                                               sleep: { _ in try await Task.sleep(nanoseconds: 3_600_000_000_000) })
+            let id = try await ready(service)
+            let run = try await service.start(connectionID: id, prompt: "Forgotten")
+            let base = worker.handler
+            let refuse: @Sendable (Seen) throws -> BackendRemoteWorkerResponse = { seen in
+                if seen.path.hasPrefix("/v1/runs/") { return reply(status, [:]) }
+                return try base(seen)
+            }
+            worker.handler = refuse
+            let pace = await service.tick(); XCTAssertFalse(pace, "a refused read backs off")
+            // One good answer starts the count again.
+            worker.handler = base; _ = await service.tick(); worker.handler = refuse
+            for _ in 0..<(BackendRemoteWorkers.refusedAnswers - 1) { _ = await service.tick() }
+            let still = try await service.run(run.id); XCTAssertTrue(still.state.isActive)
+            _ = await service.tick()
+            let ended = try await service.run(run.id); XCTAssertEqual(ended.state, .failed); XCTAssertNotNil(ended.error)
+            let asked = worker.seen.count
+            _ = await service.tick(); XCTAssertEqual(worker.seen.count, asked, "an ended run is never asked about again")
+            await service.stopObserving()
+        }
     }
 
     /// #506: with more active runs than one read-back covers, the next read-back carries on where the last one stopped.

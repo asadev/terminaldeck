@@ -215,6 +215,21 @@ final class BackendDeckCoreTestPortSecurityStorage: BackendDeckCoreTestPortSecur
     func testActionLogL150() { let value = BackendDeckCoreSecurityActionLog.scrubArguments(o([("note", .string(String(repeating: "x", count: 4000)))]))["note"].string ?? ""; XCTAssertLessThan(value.utf16.count, 2040); XCTAssertTrue(value.contains("chars]")) }
     func testActionLogL156() { XCTAssertEqual(BackendDeckCoreSecurityActionLog.scrubArguments(o([("patch", o([("theme", .string("light")), ("deep", o([("a", .number(1))]))]))])), o([("patch", o([("theme", .string("light")), ("deep", .string("[object]"))]))])) }
     func testActionLogL162() async throws { let log = BackendDeckCoreSecurityActionLog(directory: try scratch()); await log.record(row(o([("args", o([("note", .string(String(repeating: "y", count: 200_000)))]))]))); let written = await log.tail(1); XCTAssertEqual(written[0]["tool"], .string("projects.list")); XCTAssertEqual(written[0]["args"], o([("note", .string("arguments were too large to record"))])) }
+    /// An AI app names a tool that does not exist, with a very long name: the row stays small and the older rows stay.
+    func testAnOversizedNameCannotPushTheHistoryOut() async throws {
+        let dir = try scratch(), log = BackendDeckCoreSecurityActionLog(directory: dir)
+        await log.record(row(o([("id", .string("before"))])))
+        let control = try BackendDeckCoreSecurityControl(log: log, consent: .init(ask: { _ in false }))
+        let key = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read], keyID: "k", keyName: "App")
+        for letter in ["x", "\u{1}"] {
+            let huge = String(repeating: letter, count: 250_000)
+            for _ in 0..<10 { _ = await control.call(name: huge, arguments: o([("sessionId", .string(huge))]), options: .init(caller: key)) }
+            await log.record(row(o([("tool", .string(huge)), ("action", .string(huge)), ("detail", .string(huge)), ("error", .string(huge)), ("sessionId", .string(huge)), ("caller", o([("name", .string(huge))]))])))
+        }
+        for line in try lines(dir.appendingPathComponent("actions.jsonl")) { XCTAssertLessThanOrEqual(line.utf8.count + 1, BackendDeckCoreSecurityActionLog.maximumRowBytes) }
+        let rows = await log.tail(); XCTAssertEqual(rows.count, 23); XCTAssertEqual(rows.first?["id"], .string("before"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("actions.jsonl.1").path), "nothing was pushed out")
+    }
     func testActionLogL175() async throws {
         let dir = try scratch(), file = dir.appendingPathComponent("actions.jsonl"), log = BackendDeckCoreSecurityActionLog(directory: dir, maximumBytes: 4096)
         for index in 0..<200 { await log.record(row(o([("id", .string("call-\(index)"))]))) }

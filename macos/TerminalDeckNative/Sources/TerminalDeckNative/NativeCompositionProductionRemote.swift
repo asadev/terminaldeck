@@ -27,7 +27,7 @@ extension NativeCompositionProduction {
             appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0",
             privateRoots: [root.dataRoot.path], operations: .init(create: { [sessions, joins, root, authority] request, _ in
                 // A phone's New session choices (iOS batch 1), as this Mac's own dialog takes them; none: as before.
-                let input = try await NativePhoneStart.input(request, chat: request.choices.chat == false ? false : nil, invoke: { channel, arguments in
+                let input = try await NativePhoneStart.input(request, chat: request.choices.chat == false ? false : nil, logins: await trust.sharedAccounts(request.deviceID), invoke: { channel, arguments in
                     try await root.registry.invoke(channel, context: authority.localContext(), arguments: arguments)
                 }, specs: try? BackendTaskPersistence(directory: root.dataRoot.appendingPathComponent("remote/task-briefs"), ownership: root.state.ownership))
                 let boundary = try await joins.phoneStartBoundary(deviceID: request.deviceID, folder: request.cwd)
@@ -144,7 +144,7 @@ extension NativeCompositionProduction {
         let nativeGitHub = clients.githubAuth.map { BackendRemoteServeNativeGitHub(authenticator: $0) }
         let github = nativeGitHub.map { BackendRemoteServeGitHub(authenticator: $0) }
         let credentials = BackendRemoteServeCredentials(directory: root.dataRoot.appendingPathComponent("remote"),
-            hostCredential: { await nativeGitHub?.gitCredential() })
+            gitHost: clients.githubAuth?.host ?? "github.com", hostCredential: { await nativeGitHub?.gitCredential() })
         #if TD_HOST_ACCOUNT_BRIDGE
         // Incoming remote owner/core scope must be retained by its actual gate;
         // no nativeApp context is invented for a device or keyed caller here.
@@ -179,7 +179,7 @@ extension NativeCompositionProduction {
         #endif
         let browser = try NativeCompositionRoot.shared.remoteBrowserFeature(machineID: "", isMine: { id in
             guard await trust.isApproved(id) else { return false }; return await trust.kindOf(id) == .mine
-        }, sessions: { [sessions] _ in sessions.manager.list().map { .init(id: $0.id, title: $0.title, ended: $0.exitCode != nil) } },
+        }, sessions: { [sessions, joins] _ in sessions.manager.list().filter { !joins.hidden.contains($0.id) }.map { .init(id: $0.id, title: $0.title, ended: $0.exitCode != nil) } },
             write: { [sessions] id, text, _ in try await sessions.lifecycle.write(sessionID: id, data: text) },
             startPage: { [root] _ in   // SETTINGS-TRUTH row 64: the one start page key (browser.startUrl)
                 let start = await root.settings.value("browser.startUrl").string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -189,6 +189,7 @@ extension NativeCompositionProduction {
         // 15 Nov (AI apps through our server): the relay forwards to this Mac only while "Let AI apps use this Mac" is on.
         // review-fixes 6: set before any relay client of this Mac can start, so none ever says "serving" unread.
         BackendRelayMCPServing.shared.setProvider { [relay] in await relay.isServing() }
+        BackendRelayMCPServing.shared.setPausing { [relay] in await relay.isPausing() }
         remoteHost = try await root.remoteHostService(endpoint: endpoint,
             relayURL: BackendRelayAddress.resolve(),
             webRoot: Bundle.main.resourceURL?.appendingPathComponent("web/pwa"),
@@ -222,6 +223,7 @@ extension NativeCompositionProduction {
         self.contextPush = contextPush
         await contextPush.bind(read: { id, caller in try await usageServe.pushedContext(sessionID: id, caller: caller) },
                                send: { connection, message in try await endpoint.sendToConnection(connection, message: message) })
+        NativePhoneTaskFeeds.keep(await endpoint.addConnectionClosedHandler { await contextPush.disconnected($0) })
         remoteRegistration = try await root.installRemoteServe(dependencies: .init(host: hostAdapter, trust: trust,
             lifecycle: sessions.lifecycle, accounts: accounts, usage: usageServe,
             credentials: credentials, windowGrants: windows, windowAsks: asks,
@@ -246,9 +248,11 @@ extension NativeCompositionProduction {
             spawn: { [sessions, joins, root, authority] request, guest in
                 // #27: a phone's New session choices (login, agent, model, effort; Terminal) reach its terminal as they
                 // reach its chats. This path dropped them, so a login picked on the phone was not the one that ran.
-                let input = try await NativePhoneStart.input(request, chat: request.choices.chat == false ? false : nil, invoke: { channel, arguments in
-                    try await root.registry.invoke(channel, context: authority.localContext(), arguments: arguments)
-                }, specs: try? BackendTaskPersistence(directory: root.dataRoot.appendingPathComponent("remote/task-briefs"), ownership: root.state.ownership))
+                let input = try await BackendRemoteServeSessionCreate.choices {
+                    try await NativePhoneStart.input(request, chat: request.choices.chat == false ? false : nil, logins: await trust.sharedAccounts(request.deviceID), invoke: { channel, arguments in
+                        try await root.registry.invoke(channel, context: authority.localContext(), arguments: arguments)
+                    }, specs: try? BackendTaskPersistence(directory: root.dataRoot.appendingPathComponent("remote/task-briefs"), ownership: root.state.ownership))
+                }
                 // A phone's terminal: at Full control no folder sandbox, as for its chats (27 Oct, Decker D2).
                 let boundary = try await joins.phoneStartBoundary(deviceID: request.deviceID, folder: request.cwd)
                 // #27: the person's own device at Full gets this Mac's own git, SSH and GitHub logins (see forStart).
@@ -263,7 +267,8 @@ extension NativeCompositionProduction {
             }, github: github,
             observeGitHub: { [clients] callback in await clients.githubChanges.observe(callback) },
             enrollment: enrollment, browser: browser, hostLifecycle: nil, // TS: a desktop is its own screen; host.control is the headless host's
-            hidden: joins.hidden, report: report))
+            hidden: joins.hidden, authorizeRead: { [authority] in try authority.authorizeMetadata($0) },
+            authorizeChange: { [authority] in try authority.authorizeMutation($0) }, report: report))
         try await installRemoteSettings(endpoint: endpoint)
         try await prepareMachines(endpoint: endpoint, trust: trust)
         try await installServers()

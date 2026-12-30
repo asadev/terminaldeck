@@ -8,6 +8,7 @@ public enum BackendCompositionFileBytes {
     public static func read(_ path: String, authority: BackendFilesystemAuthority, context: NativeRPCContext,
                             maximumBytes: Int) async throws -> Data {
         let approved = try await authority.authorize(path, context: context)
+        try await authority.refuseClosedToKey([path, approved.path], context: context)
         let descriptor = Darwin.open(approved.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard descriptor >= 0 else { throw NativeRPCError(code: "file-read", message: "The authorized file could not be opened.") }
         defer { Darwin.close(descriptor) }

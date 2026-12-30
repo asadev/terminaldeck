@@ -41,6 +41,7 @@ enum BackendHOSTAppRelayProtocol {
     static let maximumFrame = 24 * 1024 * 1024
     static let maximumHandshake = 4_096
     static let maximumArguments = 256 * 1024
+    static let maximumReply = 16 * 1024 * 1024
     static let maximumCalls = 128
     struct Control: Codable, Sendable {
         var operation: BackendHOSTAppRelayControl.Operation
@@ -71,6 +72,8 @@ enum BackendHOSTAppRelayProtocol {
             self.taskProject = taskProject; attended = context.attended
             allowedTools = context.allowedTools.sorted(); allowedTiers = context.allowedTiers.map(\.rawValue).sorted()
             argumentsJSON = try arguments.encodedJSON()
+            // Written out again, the same arguments can be longer than the request that carried them.
+            guard argumentsJSON.count <= BackendHOSTAppRelayProtocol.maximumArguments else { throw BackendHOSTFailure.invalid(BackendHOSTAppRelayProtocol.tooLargeArguments) }
         }
         func decode(id: UUID, cancellation: BackendMCPCancellation) throws -> BackendHOSTAppRelayCall {
             let tiers = allowedTiers.compactMap(BackendMCPTier.init(rawValue:))
@@ -86,9 +89,12 @@ enum BackendHOSTAppRelayProtocol {
     }
     struct Reply: Codable, Sendable {
         var json: Data
-        init(_ reply: BackendMCPToolReply) throws { json = try reply.wireValue.encodedJSON() }
+        init(_ reply: BackendMCPToolReply) throws {
+            json = try reply.wireValue.encodedJSON()
+            guard json.count <= BackendHOSTAppRelayProtocol.maximumReply else { throw BackendHOSTFailure.invalid(BackendHOSTAppRelayProtocol.tooLargeAnswer) }
+        }
         func decode() throws -> BackendMCPToolReply {
-            let value = try NativeRPCValue.parseJSON(json, maximumBytes: 16 * 1024 * 1024)
+            let value = try NativeRPCValue.parseJSON(json, maximumBytes: BackendHOSTAppRelayProtocol.maximumReply)
             guard let content = value["content"].elements, let isError = value["isError"].bool else { throw BackendHOSTFailure.invalid("Invalid original MCP reply.") }
             return .init(content: content, structuredContent: value["structuredContent"] == .missing ? nil : value["structuredContent"], isError: isError)
         }
@@ -113,4 +119,7 @@ enum BackendHOSTAppRelayProtocol {
     static let unavailable = "Terminal Deck's app is disconnected. This app-dependent tool is unavailable until the app reattaches; the session and its grant were kept."
     /// 18 Oct (#109, #162): a full call table is a busy app, not a gone one; only that call is refused.
     static let busy = "Terminal Deck's app is busy with too many tool calls at once. Try this tool again in a moment; the session and its grant were kept."
+    static let tooLargeArguments = "This tool call is too large. Send less in one call; the session and its grant were kept."
+    static let tooLargeAnswer = "The answer of this tool is too large to hand over. Ask for less at once."
+    static let unreadable = "Terminal Deck's app could not read this call, so nothing was done. If it was very large, send less in one call."
 }

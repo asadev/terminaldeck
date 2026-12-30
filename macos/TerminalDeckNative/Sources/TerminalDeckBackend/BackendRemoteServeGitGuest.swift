@@ -10,6 +10,11 @@ public enum BackendRemoteServeGitGuest {
     public static let helperFile = "askpass.sh"
     public static let configFile = "gitconfig"
 
+    /// This Mac's own git, SSH and GitHub logins as an environment carries them. No session inside a device's fence
+    /// keeps one, however it was started (BackendMacConfinement.resolve takes them out as well).
+    public static let ownerLoginVariables = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+        "GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK", "GIT_CONFIG", "GIT_SSH", "GIT_SSH_COMMAND"]
+
     public struct Link: Sendable {
         public let url: String, key: String, helper: String
         public init(url: String, key: String, helper: String) { self.url = url; self.key = key; self.helper = helper }
@@ -31,6 +36,8 @@ public enum BackendRemoteServeGitGuest {
         }
     }
 
+    /// `root` is the device's own home inside its fence (`<data>/remote/device-home/<device>`), so git there may read
+    /// its settings and helper, and the person may change the settings.
     public static func directory(root: URL, deviceKey: String) -> URL { root.appendingPathComponent(deviceKey, isDirectory: true) }
     /// #27: what a phone-started terminal is given. The stand-in git setup (no owner git login, SSH agent or GitHub
     /// token) is for a start inside a device sandbox; the person's own device at Full runs with this Mac's own git,
@@ -65,9 +72,7 @@ public enum BackendRemoteServeGitGuest {
             set["GIT_ASKPASS"] = link.helper; set["SSH_ASKPASS"] = link.helper
             paths += ["GIT_ASKPASS", "SSH_ASKPASS"]
         }
-        let owned = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-            "GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK", "GIT_CONFIG", "GIT_SSH", "GIT_SSH_COMMAND"]
-        return Environment(set: set, remove: owned.filter { set[$0] == nil }, paths: paths)
+        return Environment(set: set, remove: ownerLoginVariables.filter { set[$0] == nil }, paths: paths)
     }
     public static func configText() -> String {
         ["# Written by Terminal Deck for a session started from another device.",
@@ -104,10 +109,12 @@ public enum BackendRemoteServeGitGuest {
         # --max-time has to outlast the desk's own deadlines, or curl gives up first and
         # the person reads a timeout from the wrong layer. The desk answers every request
         # it is holding; this is only here so a lost reply cannot wedge a git forever.
-        answer=$("$CURL" -s --max-time 180 \
-          -H "x-terminaldeck-credential: ${TERMINALDECK_CREDENTIAL_KEY}" \
+        # The key goes to curl through its standard input: an argument can be read by every user of this machine.
+        request=$(cat)
+        answer=$(printf 'header = "x-terminaldeck-credential: %s"\n' "${TERMINALDECK_CREDENTIAL_KEY}" |
+          "$CURL" -s --max-time 180 -K - \
           -H "x-terminaldeck-pid: $$" \
-          --data-binary @- "${TERMINALDECK_CREDENTIAL_URL}") || {
+          --data-raw "$request" "${TERMINALDECK_CREDENTIAL_URL}") || {
           echo "This session could not reach the app on this machine for a GitHub login." >&2
           exit 1
         }
@@ -129,39 +136,30 @@ public enum BackendRemoteServeGitGuest {
         guard request.directory.isFileURL, request.directory.path.hasPrefix("/") else {
             throw NativeRPCError.invalidArguments("Guest Git needs an absolute device directory")
         }
-        try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let config = request.directory.appendingPathComponent(configFile)
-        if !FileManager.default.fileExists(atPath: config.path) { try write(configText(), file: config, mode: 0o600, exclusive: true) }
-        if let link = request.link { try replace(askpassScript(), file: URL(fileURLWithPath: link.helper), mode: 0o700) }
-        return environment(request, configPath: config.path)
-    }
-    /// #487: the helper is written beside itself and renamed over, so another guest session running the old one at
-    /// that moment keeps reading a whole file instead of one cut short underneath it.
-    private static func replace(_ text: String, file: URL, mode: mode_t) throws {
-        let temporary = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).\(UUID().uuidString).tmp")
-        do {
-            try write(text, file: temporary, mode: mode, exclusive: true)
-            guard Darwin.rename(temporary.path, file.path) == 0 else { throw BackendRemoteTrustStorage.filesystem("write guest Git file") }
-        } catch {
-            Darwin.unlink(temporary.path)
-            throw error
+        // The folder lies in the device's own home, which its sessions may change: like the account folders there
+        // (BackendMacConfinement.prepareDeviceAccountFolder), every step works on open handles and follows no link.
+        let parent = request.directory.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let parentFD = try openFolder(parent); defer { Darwin.close(parentFD) }
+        let folder = try BackendMacConfinement.ownDirectory(in: parentFD, request.directory.lastPathComponent)
+        defer { Darwin.close(folder) }
+        var info = stat()
+        if fstatat(folder, configFile, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            try BackendMacConfinement.replaceFile(in: folder, configFile, Data(configText().utf8))
         }
-    }
-    private static func write(_ text: String, file: URL, mode: mode_t, exclusive: Bool) throws {
-        let fd = Darwin.open(file.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (exclusive ? O_EXCL : O_TRUNC), mode)
-        if fd < 0, exclusive, errno == EEXIST { return }
-        guard fd >= 0 else { throw BackendRemoteTrustStorage.filesystem("write guest Git configuration") }
-        defer { Darwin.close(fd) }
-        let data = Data(text.utf8)
-        try data.withUnsafeBytes { buffer in
-            var offset = 0
-            while offset < buffer.count {
-                let amount = Darwin.write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
-                if amount < 0, errno == EINTR { continue }
-                guard amount > 0 else { throw BackendRemoteTrustStorage.filesystem("write guest Git file") }
-                offset += amount
-            }
+        if let link = request.link {
+            // #487: the helper is written beside itself and renamed over, so another guest session running the old one
+            // at that moment keeps reading a whole file instead of one cut short underneath it.
+            let helper = URL(fileURLWithPath: link.helper), beside = helper.deletingLastPathComponent()
+            let own = beside.path == request.directory.path, target = try own ? folder : openFolder(beside)
+            defer { if !own { Darwin.close(target) } }
+            try BackendMacConfinement.replaceFile(in: target, helper.lastPathComponent, Data(askpassScript().utf8), mode: 0o700)
         }
-        guard Darwin.fchmod(fd, mode) == 0 else { throw BackendRemoteTrustStorage.filesystem("protect guest Git file") }
+        return environment(request, configPath: request.directory.appendingPathComponent(configFile).path)
+    }
+    private static func openFolder(_ directory: URL) throws -> Int32 {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw BackendRemoteTrustStorage.filesystem("open the guest Git folder") }
+        return fd
     }
 }

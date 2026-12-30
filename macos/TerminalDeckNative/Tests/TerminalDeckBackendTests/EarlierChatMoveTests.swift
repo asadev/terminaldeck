@@ -43,6 +43,37 @@ final class EarlierChatMoveTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try BackendEarlierChatMove.codexTurns([event(2, .message)], thread: thread, conversation: "ai", cwd: "/scratch"), [:])
         XCTAssertThrowsError(try BackendEarlierChatMove.codexTurns([message], thread: thread, conversation: "other", cwd: "/scratch"))
     }
+    /// A chat moved from an older keeper goes on in a subfolder; removing its tab removes the first copy too.
+    func testRemovingAMovedChatRemovesItsFirstConversationToo() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("moved-removal-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("chats"), tab = directory.appendingPathComponent("moved-tab"), other = directory.appendingPathComponent("other-tab")
+        for folder in [tab.appendingPathComponent("new-engine"), tab, other] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("{}".utf8).write(to: folder.appendingPathComponent("chat.json"))
+        }
+        try Data("1".utf8).write(to: tab.appendingPathComponent("new-engine/active"))
+        XCTAssertEqual(BackendSessionChats.tabFolder(directory, key: "moved-tab").lastPathComponent, "new-engine")
+        let chats = BackendSessionChats(manager: BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in }), directory: directory, publish: { _, _ in })
+        var input = BackendCreateSessionInput(cwd: root.path, provider: "claude"); input.chat = true
+        let meta = BackendSessionMeta(id: "moved-chat", input: input, spawn: .init(provider: "claude", command: "/never-run", args: [], path: "/usr/bin", tabKey: "moved-tab"))
+        try await chats.removeSession(meta)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tab.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.appendingPathComponent("chat.json").path))
+    }
+    /// The move reads a Codex conversation with the plan of its ordinary start. A Codex launch says `resume <id>` and
+    /// gives its settings with `-c`: the words stay out, the settings stay whole.
+    func testCodexPlanForAMoveTakesTheOrdinaryLaunchWords() throws {
+        let words = ["resume", "saved-conversation", "--model", "a-model", "-c", "model_reasoning_effort=\"high\"", "--sandbox", "read-only"]
+        let recipe = BackendSessionChats.Recipe(provider: .codex, executable: "/usr/bin/codex", arguments: words, environment: [:], cwd: "/scratch", conversation: "saved-conversation")
+        let plan = try BackendSessionChats.plan(recipe, cliSession: "saved-conversation", again: true)
+        XCTAssertEqual(Array(plan.arguments.prefix(4)), ["app-server", "--stdio", "-c", "model_reasoning_effort=\"high\""])
+        XCTAssertFalse(plan.arguments.contains("resume") || plan.arguments.contains("saved-conversation"))
+        XCTAssertEqual(plan.setup?.session["model"].string, "a-model")
+        // What the move used before, Claude's own filter, leaves words that no Codex plan takes.
+        XCTAssertThrowsError(try BackendHootChatLaunchPlan(provider: .codex, cwd: "/scratch", sessionID: nil,
+            extra: BackendSessionChats.withoutConversation(words), pageServers: [], privateDirectory: nil))
+    }
     func testHootForkKeepsChosenMessageAndLeavesSourceBytesUntouched() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("r3-hoot-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

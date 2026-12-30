@@ -375,6 +375,27 @@ actor PCDecisionAuthority {
         XCTAssertEqual(approved["decision"]["state"], .string("approved"))
         XCTAssertEqual(alsoApproved["decision"]["state"], .string("approved"))
     }
+    /// "Use workflow" while the picker says Off, on a task that never had a workflow: nothing broken is saved.
+    func testOffOnATaskWithoutAWorkflowSavesNoRecordAndReopens() async throws {
+        let r = try await rig(), source = try await r.source()
+        _ = try await r.act(source.id, "bind", [.init("policy", .null)])
+        let saved = try XCTUnwrap(try r.persistence.read("pc-decisions.json", maximumBytes: 16 * 1024 * 1024))
+        XCTAssertEqual(saved["decisions"].spreadFields.count, 0)
+        let reopened = BackendPCDecisions(persistence: r.persistence, tasks: r.store, local: r.local, access: .init(verify: { _, _, _ in "owner" }, owner: { _, _, _ in }), nudge: { _, _ in false })
+        await reopened.start(); let value = try await reopened.perform("get", args: .object([.init("task", .string(source.id))]), call: r.call)
+        XCTAssertEqual(value["problem"], .null)
+    }
+    /// One broken record (as that button saved it before) no longer stops every other decision, and it is kept.
+    func testOneBrokenRecordIsSetAsideAndTheOthersKeepWorking() async throws {
+        let broken = NativeRPCValue.object([.init("required", .bool(false)), .init("state", .string("off")), .init("revision", .number(1))])
+        let seed = NativeRPCValue.object([.init("v", .number(1)), .init("policies", .object([])), .init("decisions", .object([.init("broken-task", broken)])), .init("receipts", .object([]))])
+        let r = try await rig(seed: seed), id = try await r.bound()
+        try await r.submit(id)
+        let state = try await r.get(id)
+        XCTAssertEqual(state["decision"]["state"], .string("submitted")); XCTAssertEqual(state["problem"], .null)
+        let saved = try XCTUnwrap(try r.persistence.read("pc-decisions.json", maximumBytes: 16 * 1024 * 1024))
+        XCTAssertEqual(saved["setAside"]["broken-task"], broken); XCTAssertTrue(saved["decisions"]["broken-task"].isNullish)
+    }
     /// Review paperclip #7: full receipt and record caps drop finished/missing tasks' entries instead of refusing forever.
     func testFullDecisionHistoryPrunesEntriesOfMissingTasks() async throws {
         var receipts: [NativeRPCValue.Field] = [], decisions: [NativeRPCValue.Field] = []
@@ -390,6 +411,28 @@ actor PCDecisionAuthority {
         let saved = try XCTUnwrap(try r.persistence.read("pc-decisions.json", maximumBytes: 16 * 1024 * 1024))
         XCTAssertLessThanOrEqual(saved["receipts"].spreadFields.count, 5000)
         XCTAssertEqual(saved["decisions"].spreadFields.count, 1)
+    }
+    /// Each step saves a short receipt, and the proposal's words once per revision, not the whole history every time.
+    func testStepsDoNotRepeatTheProposalInTheFile() async throws {
+        let r = try await rig(), id = try await r.bound()
+        try await r.submit(id); _ = try await r.act(id, "comment", [.init("text", .string("Looks good."))]); _ = try await r.act(id, "approve")
+        let saved = try XCTUnwrap(try r.persistence.read("pc-decisions.json", maximumBytes: 16 * 1024 * 1024))
+        let results = saved["receipts"].spreadFields.compactMap { $0.value["result"].fields }
+        XCTAssertFalse(results.isEmpty); XCTAssertTrue(results.allSatisfy { $0.map(\.key) == ["task"] })
+        let history = try XCTUnwrap(saved["decisions"][id]["history"].elements)
+        XCTAssertEqual(history.filter { $0["body"].string != nil }.count, 1)
+        XCTAssertEqual(saved["decisions"][id]["body"], .string("Implement the requested local work."))
+    }
+    /// At the 16 MB limit the entries of finished or missing tasks make room instead of every save being refused.
+    func testFullFileMakesRoomInsteadOfRefusingEverySave() async throws {
+        let gone = NativeRPCValue.object([.init("task", .string("gone")), .init("revision", .number(1)), .init("proposalRevision", .number(1)),
+            .init("state", .string("draft")), .init("body", .string(String(repeating: "x", count: 16 * 1024 * 1024 - 4096))), .init("history", .array([]))])
+        let seed = NativeRPCValue.object([.init("v", .number(1)), .init("policies", .object([])), .init("decisions", .object([.init("gone", gone)])), .init("receipts", .object([]))])
+        let r = try await rig(seed: seed), id = try await r.bound()
+        _ = try await r.act(id, "draft", [.init("title", .string("Long proposal")), .init("body", .string(String(repeating: "y", count: 20_000))), .init("rationale", .string("Needs the room."))])
+        let saved = try XCTUnwrap(try r.persistence.read("pc-decisions.json", maximumBytes: 16 * 1024 * 1024))
+        XCTAssertEqual(saved["decisions"].spreadFields.map(\.key), [id])
+        XCTAssertEqual(saved["decisions"][id]["title"], .string("Long proposal"))
     }
     func testExplicitProvenHootOwnerStartsOnlyAfterCurrentOwnerRelease() async throws {
         let r = try await rig(hootCapable: true), id = try await r.bound(assigned: false), fleet = r.fleet

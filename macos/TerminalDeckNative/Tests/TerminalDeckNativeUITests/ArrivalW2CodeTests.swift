@@ -831,9 +831,11 @@ struct ArrivalW2CodeTests {
       waiting.removeAll { counts[$0.0, default: 0] >= $0.1 }
       for value in done { value.2.resume() }
     }
+    /// fix9 join: bounded (60 s), so a phase that never comes fails with what did come, never hangs.
     func wait(_ name: String, count: Int = 1) async {
-      if counts[name, default: 0] >= count { return }
-      await withCheckedContinuation { waiting.append((name, count, $0)) }
+      let deadline = Date().addingTimeInterval(60)
+      while counts[name, default: 0] < count, Date() < deadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+      if counts[name, default: 0] < count { Issue.record("never reached \(name) x\(count); seen: \(counts.sorted { $0.key < $1.key })") }
     }
     func setDisposition(_ value: ArrivalLocalDisposition) { disposition = value }
     func bumpGrant() { grant += 1 }

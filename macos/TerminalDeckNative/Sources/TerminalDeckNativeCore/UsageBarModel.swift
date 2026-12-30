@@ -294,6 +294,21 @@ public struct ContextReading: Equatable, Sendable {
 
     var counted: Bool { state == .ok && tokens != nil }
 
+    /// The same reading with another time.
+    public func reported(at: Double) -> ContextReading {
+        ContextReading(state: state, tokens: tokens, window: window, percent: percent, windowBasis: windowBasis, model: model,
+                       modelLabel: modelLabel, sessionId: sessionId, inferred: inferred, rivals: rivals, reportedAt: at)
+    }
+
+    /// Whether two readings draw the same thing now. Every read carries a new time (an empty one the time of the read
+    /// itself), so comparing the whole reading called each of them a change and redrew the session bar about seven times
+    /// a second for a figure that had not moved (25 Dec). The time counts only through its words ("just now", "5m ago").
+    public static func showsSame(_ left: ContextReading?, _ right: ContextReading?, now: Double) -> Bool {
+        guard let left, let right else { return left == nil && right == nil }
+        guard left.reported(at: 0) == right.reported(at: 0) else { return false }
+        return !left.counted || UsageFormat.age(left.reportedAt, now: now) == UsageFormat.age(right.reportedAt, now: now)
+    }
+
     /// `contextIsFresh`: only a figure written just now is shown on the bar.
     public func isFresh(now: Double) -> Bool { counted && UsageFormat.age(reportedAt, now: now) == "just now" }
 

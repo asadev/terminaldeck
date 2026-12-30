@@ -30,6 +30,8 @@ final class DeckMemoryWatcher: @unchecked Sendable {
         FSEventStreamSetDispatchQueue(stream, queue)
         guard FSEventStreamStart(stream) else { stop(); return nil }
     }
+    /// Hands over the events that already happened, now. Never called from the event callback.
+    func flush() { if let reference { FSEventStreamFlushSync(reference) } }
     func stop() {
         guard let reference else { return }
         self.reference = nil

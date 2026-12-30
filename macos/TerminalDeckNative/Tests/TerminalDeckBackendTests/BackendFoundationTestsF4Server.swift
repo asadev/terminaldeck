@@ -524,7 +524,7 @@ final class BackendFoundationTestsF4Server: XCTestCase, @unchecked Sendable {
             await s.broker.close()
             let suffix = Self.suffixOf(Self.configDirs["one"] ?? "")
             let apiKey = await s.shim(["find-generic-password", "-a", "me", "-w", "-s", "Claude Code-\(suffix)"], env)
-            XCTAssertEqual(apiKey.code, 44)
+            XCTAssertEqual(apiKey.code, 36, "no answer is never \"not found\" [af67cf505947]")
             let write = await s.shim(["-i"], env, "add-generic-password -U -a \"me\" -s \"\(Self.serviceOf("one"))\" -X \"\(Self.hex("x"))\"\n")
             // sec-26 item 2: after its retries (about 10 s) a save with no keeper is "locked" (36), not a plain failure
             // (1), so the agent keeps its login in memory instead of a plaintext copy and a failing delete.
@@ -540,7 +540,7 @@ final class BackendFoundationTestsF4Server: XCTestCase, @unchecked Sendable {
             let env = s.vaultEnv("one")
             await s.broker.close()
             let out = await s.shim(["find-generic-password", "-a", "me", "-w", "-s", Self.serviceOf("one")], env)
-            XCTAssertEqual(out.code, 44)
+            XCTAssertEqual(out.code, 36, "no answer is never \"not found\" [af67cf505947]")
             XCTAssertNil(s.fake.log.value)
         }
     }

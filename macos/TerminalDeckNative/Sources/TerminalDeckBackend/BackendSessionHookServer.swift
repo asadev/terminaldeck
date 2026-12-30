@@ -61,6 +61,7 @@ public final class BackendSessionHookServer: @unchecked Sendable {
     private let coordinator: BackendSessionHookCoordinator
     private let additionalContext: @Sendable (BackendSessionHookEvent) async throws -> String?
     private let openLink: (@Sendable (URL, String?) async throws -> BackendSessionHookOpenAnswer)?
+    private let callerBelongs: (@Sendable (String, [Int32]) async -> Bool?)?
     private let lock = NSLock()
     private var stopped = false
     private var clients = Set<Int32>()
@@ -68,12 +69,15 @@ public final class BackendSessionHookServer: @unchecked Sendable {
     private static let contexts: [String: Set<String>] = ["claude": ["SessionStart", "UserPromptSubmit", "PostToolUse"],
         "codex": ["SessionStart", "PostToolUse"], "gemini": ["BeforeAgent", "AfterTool"]]
     private struct Request: Sendable { let path: String; let headers: [String: String]; let body: Data }
+    /// `callerBelongs`: whether these processes (the caller and those above it) run inside that session; nil where
+    /// the owner does not know the session, which is then left to `openLink` and `additionalContext` themselves.
     public init(configuration: BackendAccountConfiguration, sessionEnvironment: String,
                 coordinator: BackendSessionHookCoordinator,
                 additionalContext: @escaping @Sendable (BackendSessionHookEvent) async throws -> String?,
-                openLink: (@Sendable (URL, String?) async throws -> BackendSessionHookOpenAnswer)? = nil) throws {
+                openLink: (@Sendable (URL, String?) async throws -> BackendSessionHookOpenAnswer)? = nil,
+                callerBelongs: (@Sendable (String, [Int32]) async -> Bool?)? = nil) throws {
         guard sessionEnvironment.range(of: "^[A-Z_][A-Z0-9_]*$", options: .regularExpression) != nil else { throw BackendSessionFailure.invalidInput("The native hook session marker is invalid.") }
-        self.coordinator = coordinator; self.additionalContext = additionalContext; self.openLink = openLink
+        self.coordinator = coordinator; self.additionalContext = additionalContext; self.openLink = openLink; self.callerBelongs = callerBelongs
         let directory = configuration.dataDirectory.appendingPathComponent("hook", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var path = directory.appendingPathComponent("hook.sock").path
@@ -118,6 +122,10 @@ public final class BackendSessionHookServer: @unchecked Sendable {
             lock.lock(); let allowed = !stopped && clients.count < 32; if allowed { clients.insert(client) }; lock.unlock()
             guard allowed else { Darwin.close(client); continue }
             _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+            // As in BackendAccountShimTransport: BSD accept() hands back the listener's O_NONBLOCK, and a body still on
+            // its way would read as "nothing yet" and be refused. Blocking, bounded by the timeouts below.
+            let flags = fcntl(client, F_GETFL)
+            guard flags >= 0, fcntl(client, F_SETFL, flags & ~O_NONBLOCK) == 0 else { finish(client); continue }
             var timeout = timeval(tv_sec: 10, tv_usec: 0), noPipe: Int32 = 1
             _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             _ = setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -128,15 +136,22 @@ public final class BackendSessionHookServer: @unchecked Sendable {
             }
         }
     }
+    /// The session id is only what the request says. Another session's caller is answered as one without a session.
+    private func ownSession(_ marker: String?, _ lineage: [Int32]) async -> String? {
+        guard let marker, let callerBelongs else { return marker }
+        return await callerBelongs(marker, lineage) == false ? nil : marker
+    }
     private func respond(_ request: Request, peerPID: Int32, fd: Int32) async {
         let tokenHeader = "x-" + endpoint.appID + "-token"
         guard Self.sameToken(request.headers[tokenHeader] ?? "", token) else { Self.send(fd: fd, status: 403, body: Data()); return }
         guard Self.hostIsLocal(request.headers["host"]) else { Self.send(fd: fd, status: 403, body: Data()); return }
+        // Before anything is awaited or answered: the caller is certainly still there.
+        let lineage = BackendSessionHookCoordinator.lineage(peerPID)
         let segments = request.path.split(separator: "?").first?.split(separator: "/").map(String.init) ?? []
         if segments == ["open"] {
             let text = String(decoding: request.body, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let urlText = (try? NativeRPCValue.parseJSON(request.body))?["url"].string ?? text
-            let marker = request.headers["x-" + endpoint.appID + "-session"].flatMap { $0.isEmpty ? nil : $0 }
+            let marker = await ownSession(request.headers["x-" + endpoint.appID + "-session"].flatMap { $0.isEmpty ? nil : $0 }, lineage)
             var answer = BackendSessionHookOpenAnswer(route: .system, line: "Opening this address in the system browser.")
             if let url = URL(string: urlText), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil,
                let openLink, let opened = try? await openLink(url, marker) { answer = opened }
@@ -147,9 +162,9 @@ public final class BackendSessionHookServer: @unchecked Sendable {
         guard segments.count == 3, segments[0] == "hook", segments[1...].allSatisfy({ $0.range(of: "^[A-Za-z][A-Za-z0-9_-]{0,63}$", options: .regularExpression) != nil }) else { Self.send(fd: fd, status: 404, body: Data()); return }
         let marker = request.headers["x-" + endpoint.appID + "-session"].flatMap { $0.isEmpty ? nil : $0 }
         let event = BackendSessionHookEvent.parse(provider: segments[1], event: segments[2], sessionID: marker, body: request.body,
-            environmentHeader: request.headers["x-" + endpoint.appID + "-agent-env"], peerPID: peerPID)
+            environmentHeader: request.headers["x-" + endpoint.appID + "-agent-env"], peerPID: peerPID, peerLineage: lineage)
         var body = Data(), status = 204
-        if Self.contexts[event.provider]?.contains(event.event) == true,
+        if Self.contexts[event.provider]?.contains(event.event) == true, await ownSession(marker, lineage) == marker,
            let context = await contextWait.answer(session: event.sessionID, { [additionalContext] in try? await additionalContext(event) }), !context.isEmpty {
             let reply = NativeRPCValue.object([.init("hookSpecificOutput", .object([.init("hookEventName", .string(event.event)), .init("additionalContext", .string(context))]))])
             body = (try? reply.encodedJSON()) ?? Data(); status = 200

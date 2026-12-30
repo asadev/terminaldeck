@@ -93,8 +93,9 @@ struct ReleaseAccessGrantTests {
         let id = try #require(made["id"].string)
         let enabled = try await registry.invoke("ai-apps:tasks", context: context, arguments: [.string(id), .bool(true)])
         let view = try #require(enabled["state"]["keys"].elements?.first)
-        // The 9ade543f4 view after the door sets tasks, with the random ID and clock normalized.
-        let baseline = try NativeRPCValue.parseJSON(Data(#"{"id":"fixture","name":"Lark Connector","level":"full","askFirst":false,"folders":null,"tasks":true,"createdAt":42,"compact":true,"lastUsedAt":null,"lastApp":null,"lastVia":null,"notify":{"mode":"wait","url":null,"hasSecret":false},"crmOnly":false,"grantedScopes":["look","work","full","tasks"]}"#.utf8))
+        // The 9ade543f4 view after the door sets tasks, with the random ID and clock normalized. 26 Dec: the list says
+        // which key can do everything Hoot can (`agentDoor`, only while it is so).
+        let baseline = try NativeRPCValue.parseJSON(Data(#"{"id":"fixture","name":"Lark Connector","level":"full","askFirst":false,"folders":null,"tasks":true,"createdAt":42,"compact":true,"lastUsedAt":null,"lastApp":null,"lastVia":null,"notify":{"mode":"wait","url":null,"hasSecret":false},"crmOnly":false,"grantedScopes":["look","work","full","tasks"],"agentDoor":true}"#.utf8))
         #expect(try view.setting("id", .string("fixture")).encodedJSON() == baseline.encodedJSON())
         let reopened = BackendDeckCoreSecurityAccessKeys(directory: root)
         let connection = await reopened.caller(id: id, nameAtArrival: Self.app)
@@ -144,14 +145,13 @@ struct ReleaseAccessGrantTests {
         }
         #expect(try await registry.invoke(channel, context: owner, arguments: [args])["ok"] == .bool(false))
         await #expect(throws: NativeRPCError.self) { try await confirm(args.setting("name", .string("Changed")), on: registry, with: hoot) }
-        await #expect(throws: NativeRPCError.self) { try await confirm(args.setting("agentDoor", .bool(false)), on: registry, with: hoot) }
+        await #expect(throws: NativeRPCError.self) { try await confirm(args.setting("agentDoor", .string("yes")), on: registry, with: hoot) }
         #expect(try await confirm(request("absent"), on: registry, with: hoot)["ok"] == .bool(false))
         #expect(try Data(contentsOf: keyFile) == before)
-        for restricted in [input.setting("level", .string("work")), input.setting("askFirst", .bool(true)),
-                           input.setting("folders", .array([.string(Self.folder)])), input.setting("crmOnly", .bool(true))] {
+        // 26 Dec: a limited key is given everything in the same call (StandsInForHootTests); an integration key never is.
+        for restricted in [input.setting("crmOnly", .bool(true))] {
             let other = try await keys.create(restricted)
             let otherID = try #require(other["view"]["id"].string)
-            if restricted["crmOnly"].bool != true { _ = try await keys.setTasks(id: otherID, on: .bool(true)) }
             #expect(try await confirm(request(otherID), on: registry, with: hoot)["ok"] == .bool(false))
             let records = try NativeRPCValue.parseJSON(Data(contentsOf: keyFile))["keys"].elements
             #expect(records?.first { $0["id"].string == otherID }?["agentDoor"] == .missing)

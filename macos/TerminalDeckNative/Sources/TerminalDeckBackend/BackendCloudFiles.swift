@@ -376,18 +376,36 @@ public enum BackendCloudDeletePage {
         case .passwords:
             // L3 owner routing: the record id, kind by domain, the source as place (`deleteOwner(sourceId:)`).
             guard let source = handle.sourceId else { return [] }
+            // fix11 C08: a project secret file is its own store's item (route "project-secret-files"), never a
+            // "secrets|project-files" route that no owner answers.
+            if source == BackendProjectSecretFilesRules.sourceId { return [.init(id: record, kind: "project-secret-files", name: name)] }
             return [.init(id: record, kind: handle.domain == CloudSecretsDomain.mcp.rawValue ? "mcp-servers" : "saved-passwords",
                           name: name, place: source)]
-        case .settings, .sessions, .other: return []
+        case .other:
+            // fix11 C09: a project folder's file, by the folder engine's own path, so its "Not on this Mac · Bring back"
+            // sits on its row. No bin buttons (`markOnlyKinds`): the app has no delete button for project files.
+            guard handle.domain == projectFoldersDomain, let path = handle.relative else { return [] }
+            id = path; ownerKind = CloudFileKind.projectFolders.keeperKind
+        case .settings, .sessions: return []
         }
         return [.init(id: id, kind: ownerKind, name: name, place: handle.relative)]
     }
     public static func key(_ item: CloudDeleteItem) -> String { item.kind + "|" + item.id }
+    /// fix11 C09 (lead, 23 Dec: "Bin buttons belong only where the app has a delete button"): kinds the app has no delete
+    /// button for. Their rows carry the owner's item for "Not on this Mac · Bring back" only; an AI's delete of one goes
+    /// everywhere into its owner's Bin by itself, and the Bin lists it for Put back by hand.
+    public static let markOnlyKinds: Set<String> = [CloudFileKind.projectFolders.keeperKind]
+    /// The project folders' own Cloud domain (row I26), read once.
+    public static let projectFoldersDomain = CloudBrainFilesFormat.domain(CloudProjectFoldersRules.inventoryRow)
+    /// Whether a row with these items offers the two bin buttons (false for a mark-only kind).
+    public static func offersBinButtons(_ items: [CloudDeleteItem]) -> Bool {
+        !items.isEmpty && !items.contains { markOnlyKinds.contains($0.kind) }
+    }
     /// A Bin row gets its own "Put back" when its owner can put back exactly that one item: memory, the Cloud folder,
     /// artifacts and tasks always; instruction files, agents, projects and the sealed Bin put back by whole removal, so only when the
     /// row is that owner's whole part of it. "Put back all" is always offered.
     public static func canPutBackAlone(_ item: CloudDeleteItem, in group: CloudBinGroup) -> Bool {
-        if ["memory", "cloudFolder", "artifacts", "task", BackendCloudChatsDeleteOwner.kind].contains(item.kind) { return true }
+        if ["memory", "cloudFolder", "artifacts", "task", BackendCloudChatsDeleteOwner.kind, CloudFileKind.projectFolders.keeperKind].contains(item.kind) { return true }
         guard ["boot", "agent", "project", "project-secret-files"].contains(item.kind) || secretKinds.contains(item.kind) else { return false }
         return group.items.filter { route($0) == route(item) }.count == 1
     }
@@ -440,7 +458,7 @@ public enum BackendCloudDeletePage {
             var row = BackendCloudContents.Item(id: "marked|" + key(mark.item), kind: kind,
                 name: BackendCloudContentsWords.plain(mark.item.name) ?? kind.title, place: nil, changedBy: "This Mac", changedAt: mark.at,
                 presence: [], onDevices: [], history: [], bytes: nil, entries: nil, note: nil, isText: false)
-            row.localMark = mark.mark; row.deleteItems = [mark.item]; row.canRemove = true
+            row.localMark = mark.mark; row.deleteItems = [mark.item]; row.canRemove = offersBinButtons([mark.item])
             made.items.append(row)
         }
         for kind in BackendCloudContents.Kind.allCases where kind != .settings {

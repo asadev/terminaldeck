@@ -107,6 +107,54 @@ struct CloudAccountAppReturnTests {
         #expect(await f.account.state() == after)
     }
 
+    @Test(arguments: [Int64(0), Int64(7 * 86_400_000)])
+    func anOldSavedSignInCanBeRenewedWithoutSigningOut(age: Int64) async throws {
+        let f = try CloudAccountFixture.make()
+        try await signIn(f, mode: .account)
+        let registration = try await f.identity.deviceRegistration()
+        f.clock.advance(age)
+        let identity: BackendCloudAccountIdentity
+        let account: BackendCloudAccount
+        if age > 0 {
+            // A fresh process reads the old Keychain-shaped item through the protected-store port.
+            let configuration = f.identity.configuration
+            identity = BackendCloudAccountIdentity(configuration: configuration, store: f.store.port(), http: f.server,
+                clock: { f.clock.now() })
+            account = BackendCloudAccount(configuration: configuration, identity: identity, http: f.server,
+                transport: CloudAccountFixtureTransport(identity: identity, server: f.server), outbox: f.outbox,
+                trust: f.trust, clock: { f.clock.now() }, monotonic: { f.clock.monotonic() })
+        } else { identity = f.identity; account = f.account }
+        let url = try await account.beginAppSignIn()
+        try await f.server.authorize(url)
+        let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        let token = try #require(items.first { $0.name == "callback" }?.value)
+        let state = try #require(items.first { $0.name == "state" }?.value)
+        // Starting does not erase the saved account or its device keys.
+        #expect(try await identity.existing() != nil)
+        #expect(try await identity.deviceRegistration() == registration)
+        #expect(try await account.finishAppReturn(token: token, code: "fixture-code", state: state))
+        #expect(await account.state().visible(at: f.clock.now()))
+        #expect(try await identity.deviceRegistration() == registration)
+        #expect(await account.hasPendingSignIn() == false)
+    }
+
+    @Test func aFailedOrAbandonedRenewalKeepsTheExistingAccountAndGate() async throws {
+        let f = try CloudAccountFixture.make()
+        try await signIn(f, mode: .account)
+        let before = await f.account.state(), saved = try await f.identity.existing()
+        let registration = try await f.identity.deviceRegistration()
+        let started = try await start(f)
+        await #expect(throws: CloudFailure.invalidRequest) {
+            _ = try await f.account.finishAppReturn(token: started.token, code: "wrong-fixture-code", state: started.state)
+        }
+        #expect(await f.account.state() == before)
+        #expect(try await f.identity.existing()?.accessToken == saved?.accessToken)
+        _ = try await start(f)
+        await f.account.abandonSignIn()
+        #expect(await f.account.state() == before)
+        #expect(try await f.identity.deviceRegistration() == registration)
+    }
+
     // MARK: account trust
 
     @Test func automaticTrustAddsExactlyTheAccountsListedDevices() async throws {

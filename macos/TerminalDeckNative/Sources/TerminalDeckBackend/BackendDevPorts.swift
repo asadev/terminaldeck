@@ -13,6 +13,8 @@ public actor BackendDevOwnPorts {
 public struct BackendDevPort: Sendable {
     public let port: Int; public let process: String; public let guessed: Bool; public let ours: Bool
     public let ipv4: Bool; public let ipv6: Bool; public let pid: Int32?; public let parentPID: Int32?
+    /// Every program listening on this port (one may hold IPv4 and another IPv6). Empty when any of them is unknown.
+    public var owners: Set<Int32> = []
     public var wireValue: NativeRPCValue { .object([.init("port", .number(Double(port))), .init("process", .string(process)), .init("guessed", .bool(guessed)), .init("ours", .bool(ours))]) }
 }
 
@@ -83,7 +85,8 @@ public actor BackendDevPortDiscovery {
             let first = rows[0]
             return BackendDevPort(port: port, process: first.name, guessed: first.name == "unknown",
                 ours: claimed.contains(port) || first.pid == getpid() || first.parentPID == getpid() || first.name == "Terminal Deck" || first.name.hasPrefix("Terminal Deck "),
-                ipv4: rows.contains { !$0.ipv6 }, ipv6: rows.contains { $0.ipv6 }, pid: first.pid, parentPID: first.parentPID)
+                ipv4: rows.contains { !$0.ipv6 }, ipv6: rows.contains { $0.ipv6 }, pid: first.pid, parentPID: first.parentPID,
+                owners: rows.contains { $0.pid == nil } ? [] : Set(rows.compactMap(\.pid)))
         }.sorted { Self.rank($0) == Self.rank($1) ? $0.port < $1.port : Self.rank($0) < Self.rank($1) }
     }
     struct Owner: Equatable { let port: Int; let name: String; let ipv6: Bool; let pid: Int32?; let parentPID: Int32? }

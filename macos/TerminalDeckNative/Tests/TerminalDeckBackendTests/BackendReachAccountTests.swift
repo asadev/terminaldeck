@@ -26,6 +26,8 @@ struct BackendReachAccountTests {
         init(roster: BackendReachRoster) { _roster = roster }
         func set(account: String?) { lock.withLock { _account = account } }
         func set(roster: BackendReachRoster) { lock.withLock { _roster = roster } }
+        private var removeFailure: (any Error)?
+        func set(removeFailure: (any Error)?) { lock.withLock { self.removeFailure = removeFailure } }
         func set(entitled: Bool) { lock.withLock { _entitled = entitled } }
         var publishedCount: Int { lock.withLock { published.count } }
         func signedInAccount() async -> String? { lock.withLock { _account } }
@@ -38,7 +40,9 @@ struct BackendReachAccountTests {
         }
         func publish(_ presence: BackendReachPresenceRecord) async throws { lock.withLock { published.append(presence) } }
         func withdraw(deviceId: String) async throws { lock.withLock { withdrawn.append(deviceId) } }
-        func removeDevice(_ deviceId: String) async throws { lock.withLock { removed.append(deviceId) } }
+        func removeDevice(_ deviceId: String) async throws {
+            try lock.withLock { if let removeFailure { throw removeFailure }; removed.append(deviceId) }
+        }
     }
     final class FakeRelay: BackendReachRelayDoor, @unchecked Sendable {
         private let lock = NSLock()
@@ -591,6 +595,39 @@ struct BackendReachAccountTests {
         // The page says it in one plain sentence, with no key or code word.
         #expect(!BackendReachPage.removeMeans.lowercased().contains("key") && !BackendReachPage.removeMeans.lowercased().contains("code"))
         await coordinator.stop()
+    }
+
+    @Test("A Remove the account could not hear of is told later, also after a restart, once and only to that account")
+    func removalToldLater() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("td-reach-" + UUID().uuidString + ".noindex")
+        let service = FakeService(roster: .init(account: "acct-A", version: "1", devices: [.init(deviceId: Self.phoneId, label: "Asad's iPhone", platform: "ios", reachKey: StaticKeyPair.generate().publicKey)]))
+        func make() -> BackendReachAccountCoordinator {
+            .init(directory: dir, service: service, notices: Notices(), host: nil,
+                  card: { .init(hostId: "ABCDEFGHJKLMNPQRSTUVWXYZ23", hostKey: "k", name: "Mac") }, link: BackendReachRelayLink(), inputGuard: Self.inputGuard(posted: false))
+        }
+        let first = make()
+        try await first.setEnabled(true)
+        service.set(removeFailure: URLError(.notConnectedToInternet))
+        await #expect(throws: (any Error).self) { try await first.remove(deviceId: Self.phoneId) }
+        await first.sync()
+        #expect(service.removed.isEmpty)
+        await first.stop()
+        service.set(removeFailure: nil)
+        // Another account signed in on this Mac never hears of it.
+        let second = make()
+        service.set(account: "acct-B")
+        await second.sync()
+        #expect(service.removed.isEmpty)
+        service.set(account: "acct-A")
+        await second.sync()
+        #expect(service.removed == [Self.phoneId])
+        await second.sync()
+        #expect(service.removed == [Self.phoneId], "told once")
+        // A device the account no longer has is not asked about for ever.
+        service.set(removeFailure: CloudFailure.remote(.init(code: "not_found", message: "", retryable: false, requestId: "")))
+        await #expect(throws: (any Error).self) { try await second.remove(deviceId: Self.otherId) }
+        #expect(await second.gate.untold(account: "acct-A").isEmpty)
+        await second.stop()
     }
 
     @Test("Reach ON: no pairing code can be made and no view offers one or a folder question; OFF: as before")

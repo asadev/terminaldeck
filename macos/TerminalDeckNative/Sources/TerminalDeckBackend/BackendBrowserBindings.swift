@@ -32,6 +32,8 @@ public final class BackendBrowserBindings {
     private var ownTabs: [String: String] = [:]
     private var windowNumbers: [String: Int] = [:]
     private var nextWindow = 0
+    /// 26 Dec: which windows each connected agent opened (BackendBrowserAgentWindows).
+    public let agents = BackendBrowserAgentWindows()
     public init() {}
     public func observe(_ window: Window) {
         if windowNumbers[window.tabID] == nil { nextWindow += 1; windowNumbers[window.tabID] = nextWindow }
@@ -69,10 +71,12 @@ public final class BackendBrowserBindings {
         changed?()
     }
     public func release(_ id: String) {
+        agents.drop(id)
         detach(id)
         for owner in Array(ownTabs.keys) where ownTabs[owner] == id { ownTabs[owner] = nil }
     }
     public func closed(_ id: String) {
+        agents.drop(id)
         detach(id); known[id] = nil; windowNumbers[id] = nil
         for owner in Array(ownTabs.keys) where ownTabs[owner] == id { ownTabs[owner] = nil }
     }
@@ -97,10 +101,20 @@ public final class BackendBrowserBindings {
         for row in rows.values { used[row.colour] += 1 }
         return used.indices.min { used[$0] < used[$1] } ?? 0
     }
-    public func reset() { rows.removeAll(); known.removeAll(); ownTabs.removeAll(); windowNumbers.removeAll(); nextWindow = 0; changed?() }
+    public func reset() { rows.removeAll(); known.removeAll(); ownTabs.removeAll(); windowNumbers.removeAll(); nextWindow = 0; agents.reset(); changed?() }
     public func bindings(for principal: BackendBrowserPrincipal) -> BrowserBindings {
         let filtered = rows.filter { principal.managesWindows || $0.value.session == principal.session }
-        return BrowserBindings(windows: filtered.mapValues(\.windows))
+        return BrowserBindings(windows: filtered.mapValues(\.windows), agent: agentWindows(for: principal))
+    }
+    /// What a connected agent may name: the windows it opened, their pop-ups, and those attached to a session.
+    private func agentWindows(for principal: BackendBrowserPrincipal) -> BrowserAgentWindows? {
+        guard let key = principal.keyID else { return nil }
+        let opened = agents.tabs(of: key)
+        let given = principal.managesWindows ? Set(rows.values.flatMap { $0.windows.map(\.tabID) }) : []
+        func numbered(_ ids: Set<String>) -> [BrowserAgentWindows.Window] {
+            ids.compactMap { id in windowNumbers[id].map { (id, $0) } }.sorted { $0.1 < $1.1 }.map { .init(name: "W\($0.1)", tabID: $0.0) }
+        }
+        return .init(windows: numbered(opened.union(given)), opened: numbered(opened).map(\.name))
     }
     public func view(for principal: BackendBrowserPrincipal) -> NativeRPCValue {
         let entries = rows.values.filter { principal.managesWindows || $0.session == principal.session }.sorted { BrowserBindings.key($0.session) < BrowserBindings.key($1.session) }

@@ -10,8 +10,9 @@ import TerminalDeckNativeCore
 /// a live site or reads the person's browser/profile files.
 @MainActor
 final class BrowserUpload28Tests: XCTestCase {
+    private lazy var scratchTabs = NativeBrowserTabs(persist: false)
     private func runtime(_ scratch: URL) -> NativeSafariRuntime {
-        NativeSafariRuntime(tabs: .shared, bindings: BackendBrowserBindings(), dataRoot: scratch.appendingPathComponent("app-data"),
+        NativeSafariRuntime(tabs: scratchTabs, bindings: BackendBrowserBindings(), dataRoot: scratch.appendingPathComponent("app-data"),
                             screenshotDirectory: scratch, browserData: { _, _ in NSNull() },
                             authorizePopup: { _, _, _ in }, publish: { _, _ in })
     }
@@ -145,7 +146,7 @@ final class BrowserUpload28Tests: XCTestCase {
     }
 
     func testNavigationAndHandoverDisarmAndResumeCannotReviveUpload() {
-        let tabs = NativeBrowserTabs.shared, tab = tabs.create(isolated: true, show: false)
+        let tabs = scratchTabs, tab = tabs.create(isolated: true, show: false)
         defer { tabs.close(tab.id) }
         let file = URL(fileURLWithPath: "/tmp/dummy-upload28.txt"), a = "http://127.0.0.1:41001"
         tab.automation.armUpload([file], origin: a, authority: { true })

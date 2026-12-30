@@ -23,7 +23,7 @@ final class SIDEBARProjectStore {
         let next = Set(paths.map(PROJProjects.normalize))
         let closed = openFolders.map { $0.subtracting(next) } ?? []
         saveRemoved(removedFolders.union(closed).subtracting(next))
-        openFolders = next
+        if openFolders != next { openFolders = next }
     }
     private func saveRemoved(_ paths: Set<String>) {
         guard paths != removedFolders else { return }
@@ -53,6 +53,10 @@ final class SIDEBARProjectStore {
         }
         refresh()
     }
+    /// Publishes only a value that differs: a session event re-reads all of these, and each write redraws the side panel.
+    private func keep<Value: Equatable>(_ path: ReferenceWritableKeyPath<SIDEBARProjectStore, Value>, _ next: Value) {
+        if self[keyPath: path] != next { self[keyPath: path] = next }
+    }
     func refresh() {
         generation += 1
         let mine = generation
@@ -60,26 +64,31 @@ final class SIDEBARProjectStore {
             do {
                 let raw = try await EngineBridge.shared.invoke("project-registry:list", [])
                 guard mine == generation else { return }
-                projects = try PROJProjects.registeredProjects(NativeRPCValue.fromFoundation(raw))
-                error = nil
+                try keep(\.projects, PROJProjects.registeredProjects(NativeRPCValue.fromFoundation(raw)))
+                keep(\.error, nil)
             } catch { if mine == generation { self.error = "Couldn’t read project colours." } }
             if let raw = try? await EngineBridge.shared.invoke("session:list", []), let rows = raw as? [[String: Any]] {
                 guard mine == generation else { return }
                 for row in rows { SIDEBARPins.shared.observe(row) }
-                liveIDs = Set(rows.filter { $0["exitCode"] is NSNull || $0["exitCode"] == nil }.compactMap { $0["id"] as? String })
-                started = Dictionary(rows.compactMap { row -> (String, Double)? in
+                keep(\.liveIDs, Set(rows.filter { $0["exitCode"] is NSNull || $0["exitCode"] == nil }.compactMap { $0["id"] as? String }))
+                keep(\.started, Dictionary(rows.compactMap { row -> (String, Double)? in
                     guard let id = row["id"] as? String else { return nil }
                     return (id, row["createdAt"] as? Double ?? 0)
-                }, uniquingKeysWith: { _, latest in latest })
-                sessionProjects = Dictionary(rows.compactMap { row -> (String, (projectID: String?, cwd: String?))? in
+                }, uniquingKeysWith: { _, latest in latest }))
+                let places = Dictionary(rows.compactMap { row -> (String, (projectID: String?, cwd: String?))? in
                     guard let id = row["id"] as? String else { return nil }
                     return (id, (row["projectId"] as? String, row["cwd"] as? String))
                 }, uniquingKeysWith: { _, latest in latest })
-                sessionTitles = Dictionary(rows.compactMap { row in (row["id"] as? String).flatMap { id in (row["title"] as? String).map { (id, $0) } } },
-                                           uniquingKeysWith: { _, latest in latest })
-                sessionChats = Set(rows.filter { $0["chat"] as? Bool == true }.compactMap { $0["id"] as? String })
-                sessionProviders = Dictionary(rows.compactMap { row in (row["id"] as? String).flatMap { id in (row["provider"] as? String).map { (id, $0) } } },
-                                              uniquingKeysWith: { _, latest in latest })
+                let moved = places.contains { id, place in
+                    guard let had = sessionProjects[id] else { return true }
+                    return had.projectID != place.projectID || had.cwd != place.cwd
+                }
+                if moved || places.count != sessionProjects.count { sessionProjects = places }
+                keep(\.sessionTitles, Dictionary(rows.compactMap { row in (row["id"] as? String).flatMap { id in (row["title"] as? String).map { (id, $0) } } },
+                                           uniquingKeysWith: { _, latest in latest }))
+                keep(\.sessionChats, Set(rows.filter { $0["chat"] as? Bool == true }.compactMap { $0["id"] as? String }))
+                keep(\.sessionProviders, Dictionary(rows.compactMap { row in (row["id"] as? String).flatMap { id in (row["provider"] as? String).map { (id, $0) } } },
+                                              uniquingKeysWith: { _, latest in latest }))
             }
             if let rows = try? await EngineBridge.shared.invoke("projects:list", []) as? [[String: Any]], mine == generation {
                 updateOpenFolders(Set(rows.compactMap { $0["path"] as? String }))

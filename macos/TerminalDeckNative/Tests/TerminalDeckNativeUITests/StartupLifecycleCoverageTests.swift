@@ -107,6 +107,31 @@ final class StartupLifecycleCoverageTests: XCTestCase {
         catch let error as NativeRPCError { XCTAssertEqual(error.code, "state-unavailable") }
     }
 
+    /// C88 (23 Dec): a quit that comes while the graph is still assembling waits for that start, then stops it as
+    /// usual; only a start still running past the bound leaves the refusal ("Terminal Deck could not stop yet").
+    func testAQuitDuringStartupWaitsForItAndThenStops() async throws {
+        let (root, config, _, composition, _) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = StartGate()
+        try composition.contribute { _ in await gate.wait() }
+        let start = Task { try await composition.start(configuration: config) }
+        await gate.reached() // the start is inside its assembly
+        let early = await composition.startupDrained(within: .milliseconds(20))
+        XCTAssertFalse(early, "past the bound the start is still running")
+        do { try await composition.stop(); XCTFail("stop must refuse while the start runs") }
+        catch let error as NativeRPCError { XCTAssertEqual(error.code, "composition-starting") }
+        let quit = Task { await composition.startupDrained(within: .seconds(10)) }
+        for _ in 0..<5 { await Task.yield() } // the quit is waiting before the start may end
+        gate.open()
+        let drained = await quit.value
+        XCTAssertTrue(drained)
+        try await start.value
+        try await composition.stop()
+        XCTAssertNil(composition.backend)
+        let idle = await composition.startupDrained(within: .seconds(10))
+        XCTAssertTrue(idle, "no start: nothing to wait for")
+    }
+
     func testUnsupportedEngineNeverOpensTheStore() async throws {
         let (root, _, service, composition, calls) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -142,6 +167,23 @@ final class StartupLifecycleCoverageTests: XCTestCase {
     }
 
     private final class Calls { var values: [String] = [] }
+}
+
+/// Holds a fixture's assembly (and so its start) until the test opens it.
+@MainActor private final class StartGate {
+    private var opened = false, arrived = false
+    private var held: CheckedContinuation<Void, Never>?
+    private var arrival: CheckedContinuation<Void, Never>?
+    func wait() async {
+        arrived = true; arrival?.resume(); arrival = nil
+        guard !opened else { return }
+        await withCheckedContinuation { held = $0 }
+    }
+    func reached() async {
+        guard !arrived else { return }
+        await withCheckedContinuation { arrival = $0 }
+    }
+    func open() { opened = true; held?.resume(); held = nil }
 }
 
 private actor FailFirstDrain {

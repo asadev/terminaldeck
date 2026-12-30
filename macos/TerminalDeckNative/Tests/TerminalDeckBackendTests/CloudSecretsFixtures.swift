@@ -109,6 +109,13 @@ actor CloudSecretsFixtureGate {
 actor CloudSecretsFixtureServer {
     static let sub = "11111111-1111-4111-8111-111111111111"
     static let now: Int64 = 1_800_000_000_000
+    let clock: @Sendable () -> Int64
+    init(clock: @escaping @Sendable () -> Int64 = { CloudSecretsFixtureServer.now }) { self.clock = clock }
+    private var signatureFailures = 0
+    private var signatureLostReplies = 0
+    func failNextRequestSignature(lostReply: Bool = false) {
+        if lostReply { signatureLostReplies += 1 } else { signatureFailures += 1 }
+    }
     static let resetTicket = CloudSecretsCrypto.encode(Data(repeating: 0x42, count: 32))
     var devices: [String: CloudDeviceRegistration] = [:]
     var approved: Set<String> = []
@@ -206,7 +213,7 @@ actor CloudSecretsFixtureServer {
     /// A1/A2: another device signs `id` out while it holds the key: revoked (gone from the list), its copy dropped, due.
     func signOutKeyHolder(_ id: String, name: String) {
         devices[id] = nil; approved.remove(id); envelopes[id] = nil; hashes[id] = nil
-        if rotationDue == nil { rotationDue = (Self.now + Int64(rotations), id, name) }
+        if rotationDue == nil { rotationDue = (clock() + Int64(rotations), id, name) }
     }
     /// The devices the service lists as holding the CURRENT key (68cd59435: approved AND an envelope of this epoch).
     var holders: [String] { approved.filter { envelopes[$0]?.epoch == epoch }.sorted() }
@@ -319,13 +326,13 @@ actor CloudSecretsFixtureServer {
         try capture(request, at: "approvalRequest")
         guard request.targetDeviceId == caller, let device = devices[caller], request.targetKeyHash == (try CloudSecretsCrypto.keyHash(device)) else { throw CloudFailure.invalidRequest }
         let approval = CloudApproval(approvalId: UUID().uuidString.lowercased(), targetDeviceId: caller, targetKeyHash: request.targetKeyHash,
-            challenge: CloudSecretsCrypto.encode(try CloudSecretsCrypto.random(32)), expiresAt: Self.now + 600_000)
+            challenge: CloudSecretsCrypto.encode(try CloudSecretsCrypto.random(32)), expiresAt: clock() + 600_000)
         approvals[approval.approvalId] = approval
         return approval
     }
     func answer(_ caller: String, _ request: CloudApprovalAnswer) throws -> CloudSecretsAnswerReceipt {
         try capture(request, at: "answer")
-        guard let approval = approvals[request.approvalId], approval.expiresAt > Self.now, !usedApprovals.contains(request.approvalId),
+        guard let approval = approvals[request.approvalId], approval.expiresAt > clock(), !usedApprovals.contains(request.approvalId),
               approved.contains(caller), caller != approval.targetDeviceId, request.proof.signerDeviceId == caller,
               request.expectedVersion == sequence, let author = devices[caller], let target = devices[approval.targetDeviceId],
               try CloudSecretsCrypto.keyHash(target) == approval.targetKeyHash else { throw CloudFailure.invalidRequest }
@@ -363,13 +370,13 @@ actor CloudSecretsFixtureServer {
         try capture(request, at: "recoveryReadback")
         guard let recovery, let device = devices[caller], request.targetKeyHash == (try CloudSecretsCrypto.keyHash(device)) else { throw CloudFailure.invalidRequest }
         let challenge = CloudRecoveryChallenge(challengeId: UUID().uuidString.lowercased(), challenge: CloudSecretsCrypto.encode(try CloudSecretsCrypto.random(32)),
-            expiresAt: Self.now + 300_000, epoch: epoch, version: sequence, recoveryEnvelope: recovery)
+            expiresAt: clock() + 300_000, epoch: epoch, version: sequence, recoveryEnvelope: recovery)
         challenges[challenge.challengeId] = (caller, challenge)
         return challenge
     }
     func recover(_ caller: String, _ request: CloudRecoveryCompleteRequest) throws -> CloudSecretsEnvelopeReceipt {
         try capture(request, at: "recover")
-        guard let (owner, challenge) = challenges[request.challengeId], challenge.expiresAt > Self.now, owner == caller, !usedChallenges.contains(request.challengeId),
+        guard let (owner, challenge) = challenges[request.challengeId], challenge.expiresAt > clock(), owner == caller, !usedChallenges.contains(request.challengeId),
               request.expectedVersion == sequence, challenge.version == sequence, let device = devices[caller], let recovery,
               request.targetKeyHash == (try CloudSecretsCrypto.keyHash(device)), request.deviceEnvelope.authorDeviceId == "recovery" else { throw CloudFailure.invalidRequest }
         try envelopeSignature(request.deviceEnvelope, author: recovery.publicSigningJwk, target: caller)
@@ -505,6 +512,7 @@ actor CloudSecretsFixtureServer {
                 .init("challenge", .string(approval.challenge)), .init("expiresAt", .number(Double(approval.expiresAt)))])))
         case "/secrets/approval/answer": result = try CloudSecretsCanonical.encode(answer(caller, input(CloudApprovalAnswer.self)))
         case "/secrets/approval/sign":
+            if signatureFailures > 0 { signatureFailures -= 1; throw CloudFailure.unavailable }
             struct Sign: Codable { let requestId: String; let approvalId: String; let signature: String }
             let body = try input(Sign.self)
             // Only the approval's own device may sign it, with its registered signing key.
@@ -512,6 +520,7 @@ actor CloudSecretsFixtureServer {
             try CloudSecretsCrypto.verify(body.signature, bytes: CloudSecretsProof.request(sub: Self.sub, approval: approval,
                 wrapPublicJwk: device.wrapPublicJwk, epoch: epoch), key: device.signPublicJwk)
             requestSignatures[body.approvalId] = body.signature
+            if signatureLostReplies > 0 { signatureLostReplies -= 1; throw CloudFailure.unavailable }
             result = try CloudSecretsCanonical.encode(["approvalId": body.approvalId])
         case "/secrets/policy":
             guard policyRoute else { throw CloudFailure.remote(.init(code: "not_found", message: "fixture", retryable: false, requestId: requestId)) }
@@ -531,7 +540,7 @@ actor CloudSecretsFixtureServer {
             let id = UUID().uuidString.lowercased(), challenge = CloudSecretsCrypto.encode(try CloudSecretsCrypto.random(32))
             spareChallenges[id] = challenge
             result = try CloudSecretsCanonical.encode(CloudSecretsSpareChallenge(challengeId: id, challenge: challenge,
-                userId: CloudSecretsCrypto.encode(Data(Self.sub.utf8)), expiresAt: Self.now + 300_000, spares: spares.filter { $0.epoch == epoch }))
+                userId: CloudSecretsCrypto.encode(Data(Self.sub.utf8)), expiresAt: clock() + 300_000, spares: spares.filter { $0.epoch == epoch }))
         case "/secrets/spare/add":
             let body = try input(CloudSecretsSpareAddRequest.self)
             // Only an approved computer of the current generation; the registration names the passkey it seals for; ONE
@@ -544,7 +553,7 @@ actor CloudSecretsFixtureServer {
             guard spares.filter({ $0.epoch == epoch }).isEmpty else { throw refused("spare_exists", requestId) }
             try CloudSecretsCrypto.verify(body.signature, bytes: CloudSecretsProof.spare(sub: Self.sub, by: caller, epoch: epoch,
                 credentialId: body.credentialId, spare: body.spare), key: device.signPublicJwk)
-            spares.append(body.spare); spareAdded = (caller, Self.now)
+            spares.append(body.spare); spareAdded = (caller, clock())
             result = try CloudSecretsCanonical.encode(["credentialId": body.credentialId])
         case "/secrets/spare/replace":
             // As secrets.ts spareReplace (7750c816e): approved computer; the stored spare named by `replaces`; at most 3
@@ -564,7 +573,7 @@ actor CloudSecretsFixtureServer {
                     credentialId: body.credentialId, spare: body.spare, replaces: body.replaces), key: device.signPublicJwk)
             } catch { throw refused("spare_signature", requestId) }
             spares = spares.filter { $0.epoch != epoch } + [body.spare]
-            spareAdded = (caller, Self.now); spareReplacedBy = (caller, Self.now)
+            spareAdded = (caller, clock()); spareReplacedBy = (caller, clock())
             replaceRequests.append(body)
             result = try CloudSecretsCanonical.encode(["credentialId": body.credentialId, "replaced": body.replaces])
         case "/secrets/spare/open":
@@ -626,12 +635,13 @@ struct CloudSecretsFixtureClient {
     let device: CloudDeviceRegistration
     let local = CloudSecretsFixtureLocal()
     let ui = CloudSecretsFixtureUI()
-    let gate = CloudSecretsFixtureGate(clock: CloudSecretsFixtureServer.now)
+    let gate: CloudSecretsFixtureGate
     let coordinator: CloudRecoveryCoordinator
     let content: CloudSecretsContent
     let control: BackendCloudSecretsControl
     let policy: CloudSecretsPolicy
-    init(server: CloudSecretsFixtureServer) async throws {
+    init(server: CloudSecretsFixtureServer, now: @escaping @Sendable () -> Int64 = { CloudSecretsFixtureServer.now }) async throws {
+        gate = CloudSecretsFixtureGate(clock: now())
         keys = .init(); device = try keys.registration(UUID().uuidString.lowercased())
         let caller = device.deviceId
         control = .init(send: { method, path, body, requestId in
@@ -639,7 +649,7 @@ struct CloudSecretsFixtureClient {
             return try await server.handle(caller: caller, method: method, path: path, body: body, requestId: requestId)
         }, registeredDevice: { try await server.registration($0) }, deviceNames: { try await server.deviceNames() })
         let capabilityGate = gate
-        policy = .init(capabilities: { await capabilityGate.value() }, now: { CloudSecretsFixtureServer.now })
+        policy = .init(capabilities: { await capabilityGate.value() }, now: now)
         let subject = CloudSubject(issuer: CloudWire.issuer, sub: CloudSecretsFixtureServer.sub)
         coordinator = .init(subject: subject, device: device, keys: keys, local: local, control: control,
             words: BackendCloudRecoveryMnemonic(), interaction: ui, policy: policy, resetTicket: { CloudSecretsFixtureServer.resetTicket })
@@ -675,6 +685,16 @@ actor CloudSecretsFixtureOutbox: CloudOutboxPort {
     var queued: [CloudOperation] = []
     var pulls = 0
     var flushes = 0
+    /// fix12c: what the start-time leave-out took out of `queued` (state left-out: kept, never sent), and how often.
+    var leftOut: [CloudOperation] = []
+    var leaveOutCalls = 0
+    func leaveOutQueued(domain: String, where leftOut: @escaping @Sendable (String) -> Bool) async throws -> Int {
+        leaveOutCalls += 1
+        let named = queued.filter { $0.domain == domain && leftOut($0.source.recordId) }
+        queued.removeAll { op in named.contains { $0.opId == op.opId } }
+        self.leftOut += named
+        return named.count
+    }
     func enqueue(_ operations: [CloudOperation], files: [CloudLocalBlob]) throws -> CloudLocalReceipt {
         guard files.isEmpty, operations.allSatisfy({ $0.payload.raw["class"].string == "secrets" }) else { throw CloudFailure.invalidRequest }
         queued += operations

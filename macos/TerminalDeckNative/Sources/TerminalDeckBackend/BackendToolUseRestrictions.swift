@@ -20,12 +20,22 @@ public struct BackendToolUseRestrictions: Sendable {
     public let profile: @Sendable (String) async throws -> NativeRPCValue?
     public init(subject: @escaping @Sendable (BackendDeckCoreSecurityCallContext) async throws -> Subject,
                 profile: @escaping @Sendable (String) async throws -> NativeRPCValue?) { self.subject = subject; self.profile = profile }
+    /// devices_steps, devices_log and devices_set do the work of older tools without passing the gate for each of them,
+    /// so a rule on one of those tools holds the new one too, unless the new one has a rule of its own.
+    static func require(_ raw: NativeRPCValue, tool: String, arguments: NativeRPCValue) throws {
+        try ToolUseRestrictions.require(raw, tool: tool, arguments: arguments)
+        guard !raw.isNullish, let older = BackendHOSTNewerSessionTools.needs[tool] else { return }
+        let ruled = Set(try ToolUseRestrictions(raw).rules.map(\.tool))
+        guard ruled.contains(tool) || ruled.isDisjoint(with: older) else {
+            throw NativeRPCError(code: "tool-use-restricted", message: "This agent has a rule on a tool that this one uses.")
+        }
+    }
     public func inspect(_ context: BackendDeckCoreSecurityCallContext, tool: String, arguments: NativeRPCValue, expected: String?) async throws -> String {
         let first = try await subject(context)
         if let expected, first.stamp != expected { throw refused() }
         if let id = first.profileID {
             guard let row = try await profile(id), row["id"].string == id else { throw refused() }
-            do { try ToolUseRestrictions.require(row["toolUseRestrictions"], tool: tool, arguments: arguments) }
+            do { try Self.require(row["toolUseRestrictions"], tool: tool, arguments: arguments) }
             catch { throw refused() }
         }
         guard try await subject(context) == first, !context.cancellation.isCancelled else { throw refused() }
@@ -33,7 +43,7 @@ public struct BackendToolUseRestrictions: Sendable {
         // rather than returning an earlier policy snapshot after those waits.
         if let id = first.profileID {
             guard let row = try await profile(id), row["id"].string == id else { throw refused() }
-            do { try ToolUseRestrictions.require(row["toolUseRestrictions"], tool: tool, arguments: arguments) } catch { throw refused() }
+            do { try Self.require(row["toolUseRestrictions"], tool: tool, arguments: arguments) } catch { throw refused() }
         }
         guard !context.cancellation.isCancelled else { throw refused() }
         return first.stamp

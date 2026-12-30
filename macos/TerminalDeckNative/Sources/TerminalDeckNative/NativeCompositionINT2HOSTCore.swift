@@ -92,6 +92,7 @@ final class NativeCompositionINT2HOSTCore {
                 try await sessions.ledger.started(snapshot.session, input: input,
                     context: BackendLaunchContext(deviceBoundary: scope.deviceBoundary, appFenceID: scope.appFenceID,
                         rememberTab: scope.rememberTab, isAppComposed: scope.isAppComposed, requiresInAppOwner: true))
+                await sessions.manager.takeUpActivity(meta.id, from: sessions.ledger)
             }
             if !dispatchInstalled {
                 let originalAccounts: BackendAccountLaunchAdapter?

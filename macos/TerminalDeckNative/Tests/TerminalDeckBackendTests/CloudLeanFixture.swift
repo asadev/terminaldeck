@@ -78,10 +78,11 @@ enum CloudLeanFixture {
       set { lock.withLock { stored = newValue } }
     }
   }
-  /// Files only under ~/Deck Dev/notes/cloud-test-20261112/a2.
+  /// Files only under ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2 (a real path outside the project: the
+  /// bookkeeping store refuses any path through a link, and the project folder travels).
   static func folder() throws -> URL {
     let folder = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Deck Dev/notes/cloud-test-20261112/a2/lean-" + UUID().uuidString.lowercased())
+      .appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2/lean-" + UUID().uuidString.lowercased())
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     return folder
   }

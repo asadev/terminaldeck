@@ -118,6 +118,13 @@ public actor BackendBrowserScrapingStore {
         if FileManager.default.fileExists(atPath: url.path) {
             settings = try NativeRPCValue.parseJSON(BackendBrowserScrapingIO.read(url, maxBytes: 4_194_304))["profiles"].requireObject("scraping profiles")
         } else { settings = .object([]) }
+        // An earlier version saved rules WebKit cannot carry out. One of them stopped every page of its profile.
+        for profile in settings!.fields ?? [] {
+            for rule in profile.value["requests"].fields ?? [] where !BackendWebKitProfileArmingRulePlan.canApply(rule.value.string, to: rule.key) {
+                let current = settings![profile.key]
+                settings = settings!.setting(profile.key, current.setting("requests", current["requests"].removing(rule.key)))
+            }
+        }
         // Read the former block toggle into this SAME settings object only
         // where the newer checkbox has no answer. Never maintain a second live
         // store, rewrite the legacy file or create a website profile for it.
@@ -163,6 +170,9 @@ public actor BackendBrowserScrapingStore {
             if field.value.isNullish { continue }
             let action = field.value.string
             guard let action, ["allow", "block"].contains(action) else { throw BackendBrowserScrapingError.invalid("WebKit request actions are allow or block; fulfillment is unsupported.") }
+            guard BackendWebKitProfileArmingRulePlan.canApply(action, to: field.key) else {
+                throw BackendBrowserScrapingError.unsupported("This browser cannot block only \(field.key) requests, so that rule was not saved. Images, media, fonts, stylesheets and scripts can be blocked.")
+            }
             requests = requests.setting(field.key, .string(action))
         }
         next = next.setting("requests", requests)

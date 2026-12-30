@@ -38,8 +38,13 @@ final class FakeBrowserHost: BrowserDriverHost {
         "viewport": ["width": 1000, "height": 800],
     ]
     var handoverOutcome = "resumed"
+    /// Set: a connected agent is calling, and hears its windows' names.
+    var agentNames: [String: String] = [:]
+    var pageNotes: [[String: Any]] = []
 
     func bindings() async -> BrowserBindings { view }
+    func agentWindowName(_ id: String) -> String? { agentNames[id] }
+    func takePageNotes(_ id: String) -> [[String: Any]] { defer { pageNotes = [] }; return pageNotes }
     func tabExists(_ id: String) -> Bool { tabs[id] != nil }
 
     func createTab(url: URL, isolated: Bool) -> String {

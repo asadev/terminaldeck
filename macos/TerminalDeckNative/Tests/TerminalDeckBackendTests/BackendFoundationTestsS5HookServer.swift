@@ -85,10 +85,11 @@ private final class HookServerHarness: @unchecked Sendable {
     }
     init(scratch existing: BackendFoundationTestsSessionsScratch? = nil,
          context: @escaping @Sendable (BackendSessionHookEvent) async throws -> String? = { _ in nil },
-         open: (@Sendable (URL, String?) async throws -> BackendSessionHookOpenAnswer)? = nil) async throws {
+         open: (@Sendable (URL, String?) async throws -> BackendSessionHookOpenAnswer)? = nil,
+         belongs: (@Sendable (String, [Int32]) async -> Bool?)? = nil) async throws {
         scratch = try existing ?? BackendFoundationTestsSessionsScratch()
         configuration = try Self.configuration(scratch)
-        server = try BackendSessionHookServer(configuration: configuration, sessionEnvironment: "TERMINALDECK_SESSION_ID", coordinator: coordinator, additionalContext: context, openLink: open)
+        server = try BackendSessionHookServer(configuration: configuration, sessionEnvironment: "TERMINALDECK_SESSION_ID", coordinator: coordinator, additionalContext: context, openLink: open, callerBelongs: belongs)
         let box = self.box
         await coordinator.observe { await box.add($0) }
     }
@@ -194,6 +195,35 @@ struct BackendFoundationTestsS5HookEndpoint {
         #expect(throws: (any Error).self) { _ = try HookServerHarness.configuration(scratch).dataDirectory; _ = try BackendSessionHookServer(configuration: HookServerHarness.configuration(scratch), sessionEnvironment: "TERMINALDECK_SESSION_ID", coordinator: .observerOnlyForTesting(), additionalContext: { _ in nil }) }
         let fresh = try await HookServerHarness()
         #expect(FileManager.default.fileExists(atPath: fresh.endpoint.socketPath))
+    }
+    // A tool result far larger than the socket's buffer arrives in many pieces and is still one event.
+    @Test func largeBodyArrivesWhole() async throws {
+        let h = try await HookServerHarness()
+        let text = String(repeating: "x", count: 200 * 1024)
+        let reply = try await h.send(path: "/hook/claude/PostToolUse", body: #"{"session_id":"cli-9","tool_response":""# + text + #""}"#)
+        #expect(reply.status == 204)
+        guard reply.status == 204 else { return }
+        await h.box.wait(count: 1)
+        #expect(await h.box.events[0].payload["tool_response"].string?.count == text.count)
+    }
+    // Who called is known from before the answer: the caller is gone the moment it is answered.
+    @Test func callerIsKnownFromBeforeTheAnswer() async throws {
+        let h = try await HookServerHarness()
+        #expect(try await h.send(session: "session-7").status == 204)
+        await h.box.wait(count: 1); let event = await h.box.events[0]
+        #expect(event.peerLineage.first == getpid()); #expect(event.peerLineage.contains(getppid()))
+    }
+    // The session id is only what the request says: a caller outside that session opens and learns nothing in it.
+    @Test func anotherSessionsCallerGetsNothingOfIt() async throws {
+        let h = try await HookServerHarness(context: { _ in "window titles" },
+            open: { _, session in .init(route: session == nil ? .system : .tab, line: session ?? "none") },
+            belongs: { id, lineage in id == "elsewhere" ? nil : id == "mine" && lineage.contains(getpid()) })
+        #expect(try await h.send(path: "/open", body: "https://example.com", session: "mine").text == "tab\nmine\n")
+        #expect(try await h.send(path: "/open", body: "https://example.com", session: "other").text == "system\nnone\n")
+        #expect(try await h.send(path: "/open", body: "https://example.com", session: "elsewhere").text == "tab\nelsewhere\n")
+        #expect(try await h.send(path: "/hook/claude/PostToolUse", session: "mine").status == 200)
+        #expect(try await h.send(path: "/hook/claude/PostToolUse", session: "other").status == 204)
+        #expect(try await h.send(path: "/hook/claude/PostToolUse").status == 200)
     }
     // The session marker is an environment-variable name; anything else is refused (BackendSessionHookServer init guard)
     @Test func invalidSessionMarkerRefused() throws {

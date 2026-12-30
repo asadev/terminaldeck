@@ -121,6 +121,7 @@ struct CloudDeleteState {
         try createTables()
     }
     private func createTables() throws {
+        if case .files(let files) = database, files.hasDeleteRuleTables { return }
         try exec("""
         CREATE TABLE IF NOT EXISTS \(prefix)cloud_delete_intents(
             place TEXT PRIMARY KEY, scope TEXT NOT NULL CHECK(scope IN ('everywhere','cloud')),
@@ -130,6 +131,8 @@ struct CloudDeleteState {
             place TEXT PRIMARY KEY, mark TEXT NOT NULL CHECK(mark IN ('not-on-this-mac','only-on-this-mac')),
             at INTEGER NOT NULL);
         """)
+        // Made inside a save that is taken back later, they are asked for again.
+        if case .files(let files) = database, !files.insideTransaction { files.hasDeleteRuleTables = true }
     }
     func putIntent(_ intent: CloudDeleteIntent) throws {
         guard UUID(uuidString: intent.group) != nil else { throw CloudDeleteRuleError.invalidState }
@@ -156,6 +159,10 @@ struct CloudDeleteState {
         try marks(where: " WHERE place=?", args: [.text(place)]).first
     }
     func marks() throws -> [CloudDeleteMark] { try marks(where: " ORDER BY at,place", args: []) }
+    /// The marks of one source only (keys are `<source>\n<path>`), by the key's own index.
+    func marks(of source: String) throws -> [CloudDeleteMark] {
+        try marks(where: " WHERE place>=? AND place<?", args: [.text(source + "\n"), .text(source + "\u{0B}")])
+    }
     func clearMark(at place: String) throws {
         try run("DELETE FROM \(prefix)cloud_delete_marks WHERE place=?", [.text(place)])
     }
@@ -425,8 +432,7 @@ public enum CloudDeleteGate {
 extension DeckMemoryStore {
     /// The delete-rule gate, including J-1's `none` opt-out. Other feature gates keep their existing semantics.
     public func cloudDeleteRuleIsOpen() -> Bool {
-        guard cloudMemoryEnabled, let macs = cloudAccountMacs, let me = cloudDeviceId,
-              macs.contains(me.lowercased()) else { return false }
+        guard let macs = cloudCompatibilityMacs() else { return false }
         var announcements: [String: String] = [:]
         for device in macs {
             let key = CloudDeleteGate.key(device: device)

@@ -44,10 +44,15 @@ enum NativeCloudRecordsOwners {
             // project list (SIDEBARProjectStore) and the Agents page (AGTAgentsStore) listen to; it never starts work.
             // Never "tasks:changed" or "project-registry:changed": other parts of the app act on those.
             projectsChanged: {
+                // A newly mapped project can now receive its retained layouts and reports.
+                BackendCloudPortableChanges.changed("dashboard-layouts")
+                BackendCloudPortableChanges.changed("routine-report-history")
+                BackendCloudPortableChanges.changed("agent-launch-settings")
                 try? await channels.publish(BackendCloudLeanRecords.displayEvent, arguments: [])
                 await NativeCloudRecords.shared.refresh()
             },
             agentsChanged: {
+                BackendCloudPortableChanges.changed("agent-launch-settings")
                 try? await channels.publish(BackendCloudLeanRecords.displayEvent, arguments: [])
                 await NativeCloudRecords.shared.refresh()
             })
@@ -74,7 +79,12 @@ final class NativeCloudRecords {
     static let toolOwner = "cloud-records"
     private(set) var records: BackendCloudLeanRecords?
     private var loading: Task<Void, Never>?
+    private let late = NativeCloudLateOwner()
     init() {}
+    private func builtRecords() async -> BackendCloudLeanRecords? {
+        if records == nil { await late.wait() }
+        return records
+    }
 
     /// Page-names 2: a project without a folder here is named by its name only, under the summary's one quiet line.
     nonisolated static func needsFolder(_ name: String) -> String { BackendCloudTrustRows.plainName(name) }
@@ -82,6 +92,7 @@ final class NativeCloudRecords {
 
     func attach(_ made: BackendCloudLeanRecords) {
         records = made
+        late.arrived()
         // "Choose folder…" on the Cloud page: the person picks the folder in this Mac's own window; never a tool.
         NativeCloudFeatureParts.shared.chooseFolder = { [weak self] projectId in self?.chooseFolder(projectId) }
         // Review B-M3: nothing is read yet, so the row says "Checking…", never "nothing waits".
@@ -176,13 +187,15 @@ final class NativeCloudRecords {
     }
     /// The one read-only tool of lane A2 (`cloud.versions`), registered beside the account's tools only while
     /// these rows are built. It lists; it chooses, approves and changes nothing.
-    func toolEntries(visible: @escaping @Sendable () async -> Bool) async throws -> [(BackendMCPTool, BackendNativeMCPServer.Handler)] {
-        guard let records, await visible(), let definition = BackendCloudLeanTools.contribution.tools.first else { return [] }
-        let tools = records.tools
+    func toolEntries(expected: Bool = false, visible: @escaping @Sendable () async -> Bool) async throws -> [(BackendMCPTool, BackendNativeMCPServer.Handler)] {
+        // 27 Dec: listed as soon as it is known that these rows are built on this Mac, not only once they are (about a
+        // minute later): an AI app keeps the first list it gets. A call before that waits for them.
+        guard records != nil || expected, await visible(), let definition = BackendCloudLeanTools.contribution.tools.first else { return [] }
         let spec = try BackendMCPTool(id: definition.id, wireName: definition.id.replacingOccurrences(of: ".", with: "_"),
                                       description: definition.description, inputSchema: definition.inputSchema.raw, tier: .read)
         return [(spec, { _, arguments in
             guard await visible() else { throw CloudFailure.gateClosed }
+            guard let tools = await self.builtRecords()?.tools else { throw NativeCloudLateOwner.notYet }
             let answer = try await tools.invoke(definition.id, arguments: CloudValue(arguments))
             return .value(answer.raw)
         })]

@@ -31,6 +31,13 @@
 static const int64_t TDAXRequestNs = 3 * NSEC_PER_SEC;     // one translator request
 static const double TDAXWalkSeconds = 25;                 // a whole tree; past it the tree says truncated
 static const int TDAXDepth = 120;
+// How long the simulator's home screen (SpringBoard) is given to name the app in front. It answers a few seconds after
+// it was told that its accessibility is on, or after a start (measured 26 Dec 2026: 3 to 4 seconds on a busy Mac).
+static const double TDAXFrontSeconds = 8;
+// A home screen that has just begun to answer lists its icons a moment after itself (3 elements, then 14 within a
+// second): its tree is read again at this pace until it has stopped growing, for this long at most.
+static const useconds_t TDAXSettleMicroseconds = 1000 * 1000;
+static const double TDAXSettleSeconds = 5;
 
 static void emit(id object) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
@@ -255,8 +262,17 @@ int td_sim_ax_run(const char *udidText, const char *verbText, const char *first,
             NSString *token = NSUUID.UUID.UUIDString;
 
             SEL frontSel = NSSelectorFromString(@"frontmostApplicationWithDisplayId:bridgeDelegateToken:");
-            id front = ((id (*)(id, SEL, uint32_t, id))objc_msgSend)(translator, frontSel, 0, token);
-            if (!front) return refuse(@"The simulator did not say which app is in front.");
+            // SpringBoard answers this, for itself on the home screen and in the search too. Nothing comes back while its
+            // accessibility is off or still loading (it says "off" for as long as it runs when nobody told it otherwise:
+            // BackendAppDeviceOwnIOS.turnAccessibilityOn does) and when it is not running at all.
+            id front = nil;
+            BOOL woke = NO;
+            CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + TDAXFrontSeconds;
+            while (!(front = ((id (*)(id, SEL, uint32_t, id))objc_msgSend)(translator, frontSel, 0, token)) && CFAbsoluteTimeGetCurrent() < until) {
+                woke = YES;
+                usleep(250 * 1000);
+            }
+            if (!front) return refuse(@"This simulator does not say what is on its screen: its home screen is not answering. Try again in a moment; if it stays like this, shut the simulator down and start it again.");
             ((void (*)(id, SEL, id))objc_msgSend)(front, NSSelectorFromString(@"setBridgeDelegateToken:"), token);
             pid_t pid = ((int (*)(id, SEL))objc_msgSend)(front, NSSelectorFromString(@"pid"));
             NSDictionary *app = appOf(pid);
@@ -279,6 +295,7 @@ int td_sim_ax_run(const char *udidText, const char *verbText, const char *first,
                 BOOL okX = NO, okY = NO;
                 double x = number(first, &okX), y = number(second, &okY);
                 if (!okX || !okY || x < 0 || x > 1 || y < 0 || y > 1) return refuse(@"a point is x and y from 0 to 1");
+                if (woke) usleep(TDAXSettleMicroseconds);
                 CGPoint at = CGPointMake(screen.origin.x + x * screen.size.width, screen.origin.y + y * screen.size.height);
                 SEL pointSel = NSSelectorFromString(@"objectAtPoint:displayId:bridgeDelegateToken:");
                 id hit = ((id (*)(id, SEL, CGPoint, uint32_t, id))objc_msgSend)(translator, pointSel, at, 0, token);
@@ -292,9 +309,17 @@ int td_sim_ax_run(const char *udidText, const char *verbText, const char *first,
 
             BOOL okMax = NO;
             double wanted = number(first, &okMax);
-            TDAXWalk state = {.nodes = 0, .maxNodes = okMax && wanted >= 1 && wanted <= 5000 ? (int)wanted : 1500, .truncated = NO,
-                              .deadline = CFAbsoluteTimeGetCurrent() + TDAXWalkSeconds, .screen = screen};
+            const TDAXWalk fresh = {.nodes = 0, .maxNodes = okMax && wanted >= 1 && wanted <= 5000 ? (int)wanted : 1500, .truncated = NO,
+                                    .deadline = CFAbsoluteTimeGetCurrent() + TDAXWalkSeconds, .screen = screen};
+            TDAXWalk state = fresh;
             NSDictionary *tree = walk(root, token, &state, 0);
+            for (CFAbsoluteTime settled = CFAbsoluteTimeGetCurrent() + TDAXSettleSeconds; woke && tree && !state.truncated && CFAbsoluteTimeGetCurrent() < settled;) {
+                usleep(TDAXSettleMicroseconds);
+                TDAXWalk later = fresh;
+                NSDictionary *again = walk(root, token, &later, 0);
+                if (!again || later.nodes <= state.nodes) break;
+                tree = again; state = later;
+            }
             if (!tree) return refuse(@"The screen did not describe itself.");
             BOOL thin = state.nodes <= 1 || [tree[@"children"] count] == 0;
             NSString *when = [[NSISO8601DateFormatter new] stringFromDate:NSDate.date];

@@ -166,14 +166,17 @@ final class ArrivalG33Tests: XCTestCase {
     XCTAssertNotNil(problem)
   }
 
-  func testFailedKeySaveStillInvalidatesInMemoryOldGrant() async throws {
+  func testFailedKeySaveChangesNothingInMemoryEither() async throws {
     let directory = try scratch(), (keys, id, caller) = try await key(directory)
     let file = directory.appendingPathComponent(BackendDeckCoreSecurityAccessKeys.fileName)
     try FileManager.default.removeItem(at: file)
     try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
     do { _ = try await keys.setLevel(id: id, level: .string("look")); XCTFail("Save should fail") } catch { XCTAssertFalse(error.localizedDescription.isEmpty) }
     let commit = try XCTUnwrap(caller.arrivalCommit)
-    XCTAssertThrowsError(try commit.withCurrentGrant { XCTFail("Old grant survived failed save") })
+    // Since 17 Dec a changed grant is published only after it is stored: he sees the error, and the key stays what the file says.
+    XCTAssertNoThrow(try commit.withCurrentGrant {})
+    let after = await keys.caller(id: id, nameAtArrival: caller.keyName ?? "")
+    XCTAssertEqual(after.tiers, caller.tiers)
   }
 
   func testOriginalRPCWithoutApprovalCannotCommit() async throws {

@@ -166,7 +166,8 @@ final class BackendRemoteServeBrowserControlTests: XCTestCase {
         fake.shot = .init(path: "/p/shot.png", width: 1280, height: 800, preview: Data(repeating: 0, count: 48 * 1024))
         let large = try await answer(fake, "browser.window.shot", [.init("id", .string("w1"))])
         XCTAssertTrue(notice(large).contains("48 KB, over the 47 KB this link carries"))
-        XCTAssertTrue(notice(large).contains("/p/shot.png"))
+        XCTAssertFalse(notice(large).contains("/p/shot.png"))
+        XCTAssertEqual(fake.captureCalls, 0, "a picture for the phone saves no file")
         fake.hostSessions = [.init(id: "s1", title: "Session 1")]
         let sent = try await answer(fake, "browser.window.shot", [.init("id", .string("w1")), .init("session", .string("s1"))])
         XCTAssertEqual(notice(sent), "Sent Stripe to Session 1.")
@@ -289,6 +290,7 @@ private final class FakeBrowser: BackendRemoteServeBrowserOperations {
     func setRecording(id: String, on: Bool, context: NativeRPCContext) async throws { try guardOperation("record") }
     func recordedSteps(id: String, context: NativeRPCContext) async throws -> [BrowserRecordedStep] { try guardOperation("record"); return steps }
     func capture(id: String, context: NativeRPCContext) async throws -> BackendRemoteServeBrowserCapture { try guardOperation("capture"); captureCalls += 1; return shot }
+    func picture(id: String, context: NativeRPCContext) async throws -> Data { try guardOperation("capture"); return shot.preview }
     func pick(id: String, x: Double, y: Double, up: Int, context: NativeRPCContext) async throws -> BackendRemoteServeBrowserPicked {
         try guardOperation("pick"); pickedPoints.append((x, y, up)); return picked
     }

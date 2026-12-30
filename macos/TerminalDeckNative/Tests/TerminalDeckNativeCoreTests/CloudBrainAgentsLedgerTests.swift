@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import TerminalDeckNativeCore
 
-/// Ledger-level proofs of design D1–D3. Fixture data only; files only under ~/Deck Dev/notes/cloud-test-20261112/a2.
+/// Ledger-level proofs of design D1–D3. Fixture data only; files only under ~/Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2.
 final class CloudBrainAgentsLedgerTests: XCTestCase, @unchecked Sendable {
   private let deviceA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", deviceB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
   private let subjectX = String(repeating: "1", count: 64), subjectY = String(repeating: "2", count: 64)
@@ -36,7 +36,7 @@ final class CloudBrainAgentsLedgerTests: XCTestCase, @unchecked Sendable {
   }
   private func account(_ device: String, _ subject: String? = nil) throws -> CloudBrainAgentsAccount { try .init(subjectHash: subject ?? subjectX, deviceID: device) }
   private func directory() throws -> URL {
-    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/cloud-test-20261112/a2/" + UUID().uuidString.lowercased())
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112/a2/" + UUID().uuidString.lowercased())
     try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     return url
   }

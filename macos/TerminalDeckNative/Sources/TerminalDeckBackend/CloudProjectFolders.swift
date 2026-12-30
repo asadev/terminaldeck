@@ -76,6 +76,11 @@ public enum CloudProjectFoldersRules {
     public static func isCheckout(_ url: URL) -> Bool {
         checkoutMarker(url) == true
     }
+    /// The same for a look over many folders, which has each one's path already.
+    static func isCheckout(path: String) -> Bool {
+        var info = stat()
+        return lstat(path + "/.git", &info) == 0
+    }
 
     /// A read error is distinct from an absent marker when deciding whether replay may touch a path.
     private static func checkoutMarker(_ url: URL) -> Bool? {
@@ -378,20 +383,21 @@ extension CloudFolderDisk {
 
 extension CloudFolderWalk {
     /// One look over every root. One folder: as before. Many: each project's travelling folders, paths under its key.
-    static func run(_ roots: CloudFolderRoots, kind: CloudFileKind) -> CloudFolderWalk {
-        if let single = roots.single { return run(single, kind: kind) }
+    static func run(_ roots: CloudFolderRoots, kind: CloudFileKind, travelling: [String: Entry] = [:]) -> CloudFolderWalk {
+        if let single = roots.single { return run(single, kind: kind, travelling: travelling) }
         var walk = CloudFolderWalk()
         for (key, root) in roots.all.sorted(by: { $0.key < $1.key }) {
             guard CloudProjectFoldersRules.realFolder(root) else { continue }
             // The project folder is a code checkout itself: what git tracks never travels.
             var tracked: Set<String>?
             if CloudProjectFoldersRules.isCheckout(root) {
-                guard let files = CloudProjectFoldersRules.trackedFiles(projectRoot: root) else { walk.reliable = false; continue }
+                guard let files = CloudProjectFoldersRules.trackedFiles(projectRoot: root) else { walk.reliable = false; walk.notWalked.insert(key); continue }
                 tracked = files
             }
-            let part = run(root, kind: kind, prefix: key + "/", tracked: tracked, projectRoots: roots)
+            let part = run(root, kind: kind, prefix: key + "/", tracked: tracked, projectRoots: roots, travelling: travelling)
             walk.merge(part)
-            if walk.files.count > kind.maximumFiles { walk.reliable = false; return walk }
+            if !part.present || (!part.reliable && part.files.isEmpty) { walk.notWalked.insert(key) }
+            if walk.files.count > kind.maximumFiles { walk.reliable = false; walk.notWalked = Set(roots.all.keys); return walk }
         }
         return walk
     }

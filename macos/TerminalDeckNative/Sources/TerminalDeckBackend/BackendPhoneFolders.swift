@@ -7,8 +7,9 @@ import TerminalDeckNativeCore
 /// (`folders.entries`).
 ///
 /// The owner's own device (`reach.unrestricted`) may walk any folder, as the Mac's own New session dialog can; a
-/// guest walks only inside the folders it was given, and never above them. Starting a session in the folder chosen
-/// is the ordinary `create` / `chats.new`, which checks the same reach again.
+/// guest is not offered it: a session starts only in exactly the folders it was given, which it already has as a list,
+/// so a folder picked inside one was always refused at Start. (Asked all the same, `browse` never leaves those folders.)
+/// Starting a session in the folder chosen is the ordinary `create` / `chats.new`, which checks the reach again.
 public struct BackendPhoneFolders: Sendable {
     public static let messages: Set<String> = ["folders.browse"]
     /// The most entries one answer carries.
@@ -18,7 +19,7 @@ public struct BackendPhoneFolders: Sendable {
     public init(home: String) { self.home = home }
 
     public func feature() -> BackendRemoteHostFeature {
-        .init(capability: "folders.pick", messageTypes: Self.messages, policy: .grantedDevice) { message, context in
+        .init(capability: "folders.pick", messageTypes: Self.messages, policy: .ownerOnly) { message, context in
             [try self.browse(message["path"].string, reach: context.reach)]
         }
     }

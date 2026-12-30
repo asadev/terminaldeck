@@ -9,14 +9,20 @@ import Testing
 /// What a sync core holds registered, as far as this owner is concerned: a kind cannot be registered twice.
 private actor RegisteredKinds: CloudOutboxPort {
   private(set) var now: Set<String> = [], ever: [String] = [], reads = 0
+  private var owners: [String: any CloudDomainAdapter] = [:]
   private var fails = false
   func failReads(_ value: Bool) { fails = value }
   func register(adapter: any CloudDomainAdapter) async throws {
     let kinds = (adapter as? any CloudDomainDeclaring)?.declaredDomains ?? []
     guard now.isDisjoint(with: kinds) else { throw CloudFailure.idReused }
     now.formUnion(kinds); ever += kinds.sorted()
+    for kind in kinds { owners[kind] = adapter }
   }
-  func withdraw(domains: Set<String>) async { now.subtract(domains) }
+  func owner(_ domain: String) -> (any CloudDomainAdapter)? { owners[domain] }
+  func withdraw(domains: Set<String>) async {
+    now.subtract(domains)
+    for kind in domains { owners[kind] = nil }
+  }
   func firstRead(owner: String, domains: Set<String>) async throws {
     reads += 1
     guard domains == now else { throw CloudFailure.invalidRequest }
@@ -51,6 +57,25 @@ struct ReleasedChatsStartTests {
   }
   static func wait(_ done: () async -> Bool) async throws {
     for _ in 0..<500 { if await done() { return }; try await Task.sleep(nanoseconds: 10_000_000) }
+  }
+
+  @Test func anOlderMacHoldsInitialScreenshotSnapshotsAndChangeStreams() async throws {
+    let f = try CloudBrainFilesFixture(); defer { f.close() }
+    try f.write("a/data/hoot/screenshots/capture.png", data: Data([0, 0x89, 1]))
+    let outbox = RegisteredKinds()
+    let owner = try Self.owner(f, outbox)
+    let started = Box(false)
+    await owner.keepStarting(watch: false, started: { started.value = true })
+    try await Self.wait { started.value }
+    #expect(started.value)
+    let adapter = try #require(await outbox.owner(CloudBrainFilesFormat.domain("I20")))
+    #expect(try await adapter.sourceInventory().contains { !$0.complete })
+    await #expect(throws: CloudFailure.gateClosed) {
+      for try await _ in await adapter.snapshotPages(cut: .init(snapshotId: UUID().uuidString, at: CloudSyncBytes.now(), watermarks: [:])) {}
+    }
+    var changes = (await adapter.changes(after: nil)).makeAsyncIterator()
+    #expect(try await changes.next() == nil)
+    await owner.stop()
   }
 
   @Test func aRefusedFirstReadIsTriedAgainByItselfAndEachTryIsSaid() async throws {

@@ -161,10 +161,10 @@ import TerminalDeckBackend
         // The rows are drawn only for a free account, and a press opens the live session there.
         let sidebar = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/TerminalDeckNative/SidebarView.swift"), encoding: .utf8)
-        #expect(sidebar.contains("let free = NativeCloudAccount.shared.snapshot.subscription.limitsRemoteToSessions"))
+        #expect(sidebar.contains("let free = NativeCloudAccount.shared.subscription.limitsRemoteToSessions"))
         #expect(sidebar.contains("NativeCloudOffers.shows(.otherComputerSessions) && !free ? cloud.others : []"))
         #expect(sidebar.contains("guard free else { return lines }"))
-        #expect(sidebar.contains("sessionRow(item, agents: sessionAgents, press: livePress(line))"))
+        #expect(sidebar.contains("sessionRow(item, running: runningIDs, press: livePress(line))"))
         #expect(sidebar.contains("return { NativeMachineSessionRoute.open(tabId: item.id) }"))
     }
     @Test func freshUnpaidSignInRemainsDiscoverableAtNextLaunchWithoutCloudStorage() throws {

@@ -6,8 +6,9 @@ import TerminalDeckNativeCore
 /// and dev processes (row I29) travel as files on the Cloud folder's owner; THIS owner decides which of his Macs runs each
 /// one, through the one account-wide claim that exists: the service's `/arrival/background/claim` (with renew and
 /// release), spoken by the existing signed client (`BackendArrivalBackgroundAccountClient`). One Mac at a time: the Mac
-/// holding the claim renews it every 30 seconds; a Mac that is gone stops renewing, its claim lapses after three minutes,
-/// and the next Mac that asks takes it and runs the item. No button, no question, no setting.
+/// holding claims renews all of them with one request a minute (with an older service: each one every 30 seconds); a Mac
+/// that is gone stops renewing, its claims lapse after three minutes, and the next Mac that asks takes them and runs the
+/// items. No button, no question, no setting.
 ///
 /// A fresh no-support reply allows an explicitly requested routine to run locally. Unattended starts need a lease
 /// even during migration, since a second Mac can get the first lease while older clients still see no support.
@@ -79,11 +80,14 @@ public actor BackendReleasedBackgroundClaims {
         public static func == (a: Item, b: Item) -> Bool { a.itemId == b.itemId && a.definitionHash == b.definitionHash }
     }
     public typealias MakeClient = @Sendable () throws -> any BackendArrivalBackgroundClaimsV2
+    /// Sends one renewal for every lease of this Mac. Nil = each item renews by itself.
+    public typealias RenewAll = @Sendable (CloudValue) async throws -> CloudValue
     public typealias Changed = @Sendable (_ itemId: String, _ here: Bool) async -> Void
 
     public nonisolated let states = BackendReleasedBackgroundStates()
     private let deviceId: String
     private let makeClient: MakeClient
+    private let renewAll: RenewAll?
     private let timing: BackendArrivalBackgroundTimingV2
     private let log: @Sendable (String) -> Void
     private let claimSupportFile: URL?
@@ -93,7 +97,14 @@ public actor BackendReleasedBackgroundClaims {
     private var loops: [String: (item: Item, task: Task<Void, Never>)] = [:]
     private var held: [String: (lease: BackendArrivalBackgroundLeaseV2, client: any BackendArrivalBackgroundClaimsV2)] = [:]
     private var generations: [String: String] = [:]
+    /// When the last acknowledged renewal of each held item was SENT (this Mac's clock, sleep included).
+    private var acknowledged: [String: Int64] = [:]
+    private var renewing: Task<Renewal, Never>?
+    private var renewAllPace = BackendReleasedBackgroundRenewAll.paceMs
+    private var oneByOneUntil: Int64 = .min
     private var ranHere: [String: Bool] = [:]
+    /// Items that stopped here because the Cloud did not answer: asked every 30 seconds until it answers.
+    private var cutOff: Set<String> = []
     private var routineRetrySleeps: [String: Task<Void, Error>] = [:]
     private var routineRecheckGeneration: UInt64 = 0
     private var routineStartGeneration: UInt64 = 0
@@ -101,9 +112,9 @@ public actor BackendReleasedBackgroundClaims {
     private var stopped = false
     static let routineCapabilityRecheckMs: Int64 = 15 * 60_000
 
-    public init(deviceId: String, makeClient: @escaping MakeClient, timing: BackendArrivalBackgroundTimingV2 = .live,
-                claimSupportFile: URL? = nil, log: @escaping @Sendable (String) -> Void) {
-        self.deviceId = deviceId; self.makeClient = makeClient; self.timing = timing; self.log = log
+    public init(deviceId: String, makeClient: @escaping MakeClient, renewAll: RenewAll? = nil,
+                timing: BackendArrivalBackgroundTimingV2 = .live, claimSupportFile: URL? = nil, log: @escaping @Sendable (String) -> Void) {
+        self.deviceId = deviceId; self.makeClient = makeClient; self.renewAll = renewAll; self.timing = timing; self.log = log
         self.claimSupportFile = claimSupportFile
         self.supportsClaims = claimSupportFile.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
     }
@@ -117,7 +128,7 @@ public actor BackendReleasedBackgroundClaims {
         wanted[group] = items
         let now = Set(items.map(\.itemId))
         for item in items { ranHere[item.itemId] = item.ranHere }
-        for id in before.subtracting(now) { await drop(id); ranHere[id] = nil }
+        for id in before.subtracting(now) { await drop(id); ranHere[id] = nil; cutOff.remove(id) }
         for item in items {
             if let loop = loops[item.itemId], loop.item == item { continue }
             await drop(item.itemId)
@@ -193,6 +204,8 @@ public actor BackendReleasedBackgroundClaims {
     private func drop(_ itemId: String) async {
         guard let loop = loops.removeValue(forKey: itemId) else { return }
         loop.task.cancel()
+        // A shared renewal under way never holds up an item that is dropped; the other items ask again at once.
+        if held[itemId] != nil { renewing?.cancel() }
         await loop.task.value
         states.set(itemId, nil)
         finishRoutineStartChecks(itemId)
@@ -221,6 +234,11 @@ public actor BackendReleasedBackgroundClaims {
         }
         if (error as? ArrivalFailure) == .featureDisabled { return "the Cloud service has no claim support for this account (featureDisabled)" }
         return nil
+    }
+    /// The Cloud itself said something about the claim. No answer, or a service in trouble (5xx), is not an answer.
+    private static func answered(_ error: Error) -> Bool {
+        if case ArrivalFailure.remote(let status, _) = error { return status < 500 }
+        return false
     }
     private static func reason(_ error: Error) -> String {
         if case ArrivalFailure.remote(_, let detail) = error { return "the Cloud service answered " + detail.code }
@@ -272,7 +290,7 @@ public actor BackendReleasedBackgroundClaims {
             do {
                 if client == nil { client = try makeClient() }
                 guard let claims = client else { return }
-                let requestedGeneration = generation(item.itemId)
+                let requestedGeneration = generation(item.itemId), asked = timing.now()
                 let answer = try await claims.claim(itemId: item.itemId, deviceId: deviceId, requestId: Self.uuid(),
                     definitionHash: item.definitionHash, generation: requestedGeneration)
                 await noteClaimSupport()
@@ -283,11 +301,13 @@ public actor BackendReleasedBackgroundClaims {
                     // times were run, even if this device never received a busy reply.
                     let takeover = isRoutine && requestedGeneration != "0" ? lease.leaseId : nil
                     guard await acquired(item, lease: lease, client: claims, scheduleTakeover: takeover) else { return }
+                    if cutOff.remove(item.itemId) != nil { log("background items: " + item.itemId + " runs here again.") }
                     finishRoutineStartChecks(item.itemId)
-                    try await hold(item, lease: lease, client: claims, renewAfter: renewAfter)
+                    try await hold(item, lease: lease, client: claims, renewAfter: renewAfter, asked: asked)
                     await set(item, .asking)
                 case .busy(let running, let next):
                     remember(item.itemId, next)
+                    cutOff.remove(item.itemId)
                     await set(item, .elsewhere(running.deviceName))
                     finishRoutineStartChecks(item.itemId)
                     // The other Mac renews well before its claim lapses; asking again just after the lapse finds out
@@ -324,50 +344,191 @@ public actor BackendReleasedBackgroundClaims {
                     }
                     await set(item, .local(reason))
                 } else {
-                    if state(item.itemId) == nil || state(item.itemId) == .asking {
+                    // One line per stop, not one every 30 seconds.
+                    if !cutOff.contains(item.itemId), state(item.itemId) == nil || state(item.itemId) == .asking {
                         log("background items: " + item.itemId + " waits for a claim before it starts here: " + reason + ".")
                     }
                     await set(item, .asking)
                 }
-                // Asked again after one lapse (the claim of a Mac that is gone has lapsed by then).
+                // Asked again after one lapse (the claim of a Mac that is gone has lapsed by then). An item that stopped
+                // here for want of an answer asks every 30 seconds until the Cloud answers; the claim still decides.
+                if Self.answered(error) { cutOff.remove(item.itemId) }
+                let wait = cutOff.contains(item.itemId) ? BackendArrivalBackgroundTimingV2.renewMs : BackendArrivalBackgroundTimingV2.lapseMs
                 if isRoutine {
                     finishRoutineStartChecks(item.itemId)
-                    await waitToRecheckRoutine(item.itemId, after: BackendArrivalBackgroundTimingV2.lapseMs, since: recheckGeneration)
+                    await waitToRecheckRoutine(item.itemId, after: wait, since: recheckGeneration)
                 } else {
-                    try? await timing.sleep(BackendArrivalBackgroundTimingV2.lapseMs)
+                    try? await timing.sleep(wait)
                 }
             }
         }
     }
 
-    /// Renews every `renewAfter` ms. Returns when the claim is no longer this Mac's (the service says so, or no renewal
-    /// was acknowledged in time to stay inside the lapse).
+    /// Keeps the claim renewed. Returns when the claim is no longer this Mac's (the service says so, or no renewal was
+    /// acknowledged in time to stay inside the lapse). `asked` = when the claim was sent.
     private func hold(_ item: Item, lease: BackendArrivalBackgroundLeaseV2, client: any BackendArrivalBackgroundClaimsV2,
-                      renewAfter: Int64) async throws {
-        var acknowledged = timing.now(), wait = renewAfter
+                      renewAfter: Int64, asked: Int64) async throws {
+        let id = item.itemId
+        acknowledged[id] = asked
+        defer { acknowledged[id] = nil }
+        var pause: Int64?
         let limit = BackendArrivalBackgroundTimingV2.lapseMs - BackendArrivalBackgroundTimingV2.stopMarginMs
         while true {
+            let together = renewAll != nil && timing.now() >= oneByOneUntil, last = acknowledged[id] ?? asked
+            let wait = pause ?? (last + (together ? renewAllPace : renewAfter) - timing.now())
+            pause = nil
             if wait > 0 { try await timing.sleep(wait) }
-            wait = renewAfter
             try Task.checkCancellation()
+            // A newer loop of this item took over: this one ends and asks nothing any more.
+            guard held[id]?.lease == lease else { throw CancellationError() }
+            if together {
+                // Found out while it waited that the service has no shared renewal.
+                if timing.now() < oneByOneUntil { continue }
+                // Another item's request renewed this one too while it waited.
+                if (acknowledged[id] ?? last) > last { continue }
+                switch await renewTogether() {
+                case .answered(let lost):
+                    if lost.contains(lease.leaseId) {
+                        log("background items: " + id + " now runs on another Mac.")
+                        return
+                    }
+                case .again, .oneByOne:
+                    // Asked again at once, but only when that answer, at its latest moment, still comes inside the lapse.
+                    if timing.now() - (acknowledged[id] ?? last) + BackendReleasedBackgroundRenewAll.answerMs >= limit {
+                        cutOff.insert(id)
+                        log("background items: " + id + " stopped here: its claim could not be renewed in time.")
+                        return
+                    }
+                    pause = 0
+                case .failed(let reason):
+                    // The next try, answered at its latest moment, must still end inside the lapse.
+                    if timing.now() - (acknowledged[id] ?? last) + renewAfter + BackendReleasedBackgroundRenewAll.answerMs >= limit {
+                        cutOff.insert(id)
+                        log("background items: " + id + " stopped here: its claim could not be renewed (" + reason + ").")
+                        return
+                    }
+                    pause = renewAfter
+                }
+                continue
+            }
             do {
-                let seen = try await client.renew(lease, requestId: Self.uuid(), generation: generation(item.itemId))
-                remember(item.itemId, seen.generation)
+                let seen = try await client.renew(lease, requestId: Self.uuid(), generation: generation(id))
+                remember(id, seen.generation)
                 guard seen.current else {
-                    log("background items: " + item.itemId + " now runs on another Mac.")
+                    log("background items: " + id + " now runs on another Mac.")
                     return
                 }
-                acknowledged = timing.now()
+                acknowledged[id] = timing.now()
             } catch is CancellationError { throw CancellationError() }
             catch {
                 // Another Mac's claim moved the item's generation on: renew again at once with the current one.
-                if let current = Self.conflict(error) { remember(item.itemId, current); wait = 0; continue }
-                if timing.now() - acknowledged + renewAfter >= limit {
-                    log("background items: " + item.itemId + " stopped here: its claim could not be renewed (" + Self.reason(error) + ").")
+                if let current = Self.conflict(error) { remember(id, current); pause = 0; continue }
+                if timing.now() - (acknowledged[id] ?? last) + renewAfter >= limit {
+                    cutOff.insert(id)
+                    log("background items: " + id + " stopped here: its claim could not be renewed (" + Self.reason(error) + ").")
                     return
                 }
+                pause = renewAfter
             }
         }
+    }
+
+    private enum Renewal: Sendable {
+        /// The leases this Mac no longer holds; every other one that was asked is renewed.
+        case answered(lost: Set<String>)
+        /// The service has no shared renewal: each item renews by itself for a while.
+        case oneByOne
+        /// Ended by an item that was dropped here; nothing is known about the others.
+        case again
+        case failed(String)
+    }
+
+    /// One request for all held items. Items that come due while it is under way wait for the same answer.
+    private func renewTogether() async -> Renewal {
+        if let renewing { return await renewing.value }
+        let task = Task { await self.askRenewal() }
+        renewing = task
+        return await task.value
+    }
+
+    private func askRenewal() async -> Renewal {
+        defer { renewing = nil }
+        guard let renewAll else { return .oneByOne }
+        // The lapse counts from the moment of sending: the service lengthens a claim after that, never before.
+        let sent = timing.now(), requestId = Self.uuid()
+        let leases = held.values.map { $0.lease }.filter { acknowledged[$0.itemId] != nil }
+            .sorted { (acknowledged[$0.itemId] ?? 0) < (acknowledged[$1.itemId] ?? 0) }
+            .prefix(BackendReleasedBackgroundRenewAll.maximumItems)
+        guard !leases.isEmpty else { return .again }
+        do {
+            let body = try BackendReleasedBackgroundRenewAll.body(Array(leases), requestId: requestId)
+            let answer = try await firstAnswer { try await renewAll(body) }
+            guard let answer else { return .again }
+            let seen = try BackendReleasedBackgroundRenewAll.read(answer.raw, requestId: requestId, leases: Array(leases))
+            renewAllPace = seen.pace
+            var lost: Set<String> = []
+            for (lease, item) in zip(leases, seen.items) {
+                // A claim that ended or changed here meanwhile takes nothing from this answer.
+                guard held[lease.itemId]?.lease == lease, acknowledged[lease.itemId] != nil else { continue }
+                if (Int64(item.generation) ?? 0) > (Int64(generation(lease.itemId)) ?? 0) { remember(lease.itemId, item.generation) }
+                if item.current { acknowledged[lease.itemId] = sent } else { lost.insert(lease.leaseId) }
+            }
+            return .answered(lost: lost)
+        } catch let error where Self.needsOneByOne(error) {
+            oneByOneUntil = timing.now() + BackendReleasedBackgroundRenewAll.askAgainMs
+            return .oneByOne
+        } catch { return .failed(Self.reason(error)) }
+    }
+    /// An older service (404), or an answer this app cannot read: every item asks by itself, as before.
+    private static func needsOneByOne(_ error: Error) -> Bool {
+        if case ArrivalFailure.remote(let status, _) = error { return status == 404 }
+        return (error as? ArrivalFailure) == .invalidWire || error is DecodingError
+    }
+
+    /// The request's answer, or a time-out after `answerMs`, whichever is first. Nil = this renewal was cancelled.
+    private func firstAnswer(_ request: @escaping @Sendable () async throws -> CloudValue) async throws -> CloudValue? {
+        let (answers, first) = AsyncStream<Result<CloudValue, any Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let sleep = timing.sleep
+        let call = Task {
+            do { first.yield(.success(try await request())) } catch { first.yield(.failure(error)) }
+        }
+        let clock = Task {
+            do { try await sleep(BackendReleasedBackgroundRenewAll.answerMs) } catch { return }
+            first.yield(.failure(URLError(.timedOut)))
+        }
+        defer { call.cancel(); clock.cancel(); first.finish() }
+        for await answer in answers { return try answer.get() }
+        return nil
+    }
+}
+
+/// The shared renewal's numbers and wire (`POST /arrival/background/renew-all`).
+enum BackendReleasedBackgroundRenewAll {
+    /// One request a minute: two of them fit well inside the 180-second lapse, and after a failed one the next follows
+    /// after 30 seconds. The lapse itself is unchanged, so a Mac that is gone gives its items up as quickly as before.
+    static let paceMs: Int64 = 60_000
+    /// A renewal without an answer by then counts as failed, so a hanging request cannot outlive the lapse.
+    static let answerMs: Int64 = 20_000
+    /// How long a service without this route is spared the question.
+    static let askAgainMs: Int64 = 3_600_000
+    static let maximumItems = 1000
+
+    static func body(_ leases: [BackendArrivalBackgroundLeaseV2], requestId: String) throws -> CloudValue {
+        let receipts = try leases.map { try JSONDecoder().decode(CloudValue.self, from: CloudWire.canonical($0)).raw }
+        return CloudValue(.object([.init("requestId", .string(requestId)), .init("leases", .array(receipts))]))
+    }
+    /// Exactly the asked items in the asked order; anything else is not an answer to this request.
+    static func read(_ raw: NativeRPCValue, requestId: String, leases: [BackendArrivalBackgroundLeaseV2]) throws
+        -> (pace: Int64, items: [(generation: String, current: Bool)]) {
+        guard raw["v"].number == 2, raw["requestId"].string == requestId,
+              let items = raw["items"].elements, items.count == leases.count else { throw ArrivalFailure.invalidWire }
+        let pace = try BackendArrivalBackgroundWireV2.time(raw["renewAfterMs"])
+        let seen = try zip(leases, items).map { lease, item -> (generation: String, current: Bool) in
+            guard item["itemId"].string == lease.itemId, let current = item["current"].bool else { throw ArrivalFailure.invalidWire }
+            return (try BackendArrivalBackgroundWireV2.generation(item), current)
+        }
+        // The service may ask for a quicker pace, never for one too slow to try twice inside the lapse.
+        return (min(paceMs, max(BackendArrivalBackgroundTimingV2.renewMs, pace)), seen)
     }
 }
 

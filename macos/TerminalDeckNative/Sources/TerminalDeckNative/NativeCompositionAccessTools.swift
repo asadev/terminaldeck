@@ -28,7 +28,7 @@ extension NativeCompositionProduction {
              schema([], required: [])),
             ("ai_apps.create", .alter, "Make a key for an outside AI app (name, level, folders). The secret is shown to the person on screen only, never returned here.",
              schema([("name", text), ("level", text), ("askFirst", flag), ("folders", nullableTexts)], required: ["name", "level"])),
-            ("ai_apps.change", .alter, "Change one outside AI app key. The on-Mac assistant can confirm one existing unrestricted connection with only id and agentDoor: true.",
+            ("ai_apps.change", .alter, "Change one outside AI app key. agentDoor: true gives the key everything Hoot can do in one call (Full control, every folder, tasks on, no Ask first); agentDoor: false takes that back. Send agentDoor with only the id.",
              schema([("id", text), ("name", text), ("level", text), ("askFirst", flag), ("compact", flag), ("tasks", flag), ("folders", nullableTexts), ("agentDoor", flag)], required: ["id"])),
             ("ai_apps.revoke", .alter, "Revoke an outside AI app key: it stops working at once.",
              schema([("id", text)], required: ["id"])),
@@ -95,7 +95,7 @@ extension NativeCompositionProduction {
                             try await EngineBridge.shared.invokeNativeValue("ai-apps:confirm-agent-door", [args])
                         }
                         guard value["ok"].bool == true else {
-                            throw NativeRPCError(code: "refused", message: value["message"].string ?? "The connection was not confirmed.")
+                            throw NativeRPCError(code: "refused", message: value["message"].string ?? "The key was not changed.")
                         }
                         return .value(value)
                     }

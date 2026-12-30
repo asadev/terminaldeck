@@ -73,6 +73,91 @@ struct ArrivalLooseKeysTests {
     #expect(found.complete)
   }
 
+  /// fix12: a git checkout whose name only holds the word "keys" (a worktree "td-keys-lane") is code: its source files are
+  /// not key files, its own .pem still is. A folder without .git named by the word, and one named exactly "keys", keep
+  /// every file as before; the project-folder claim says the same.
+  @Test func aCheckoutNamedLikeKeysIsCodeButRealKeyFoldersStay() throws {
+    let tree: [String: [String]] = [
+      "/fixture/home": ["td-keys-lane", "api-keys", "keys"],
+      "/fixture/home/td-keys-lane": [".git", "Sources", "server.pem"],
+      "/fixture/home/td-keys-lane/Sources": ["Main.swift", "Keys.swift"],
+      "/fixture/home/api-keys": ["token.txt"],
+      "/fixture/home/keys": [".git", "notes.txt"]]
+    let files: Set<String> = ["/fixture/home/td-keys-lane/.git", "/fixture/home/td-keys-lane/server.pem",
+      "/fixture/home/td-keys-lane/Sources/Main.swift", "/fixture/home/td-keys-lane/Sources/Keys.swift",
+      "/fixture/home/api-keys/token.txt", "/fixture/home/keys/.git", "/fixture/home/keys/notes.txt"]
+    let port = Keys.DiscoveryPorts(paths: try paths(), node: { local in
+      tree[local] != nil ? .directory : (files.contains(local) ? .file : .missing)
+    }, children: { tree[$0] ?? [] }, configuration: { _ in throw Keys.Failure.invalidRecord }, excluded: { _ in false })
+    let found = Set(try Keys.discoverLocations(ports: port).locations.map { $0.file.segments.joined(separator: "/") })
+    // Keys.swift still counts by its OWN name (the rule for a name with the word "keys" is unchanged); Main.swift is code.
+    #expect(found == ["td-keys-lane/server.pem", "td-keys-lane/Sources/Keys.swift", "api-keys/token.txt", "keys/notes.txt"])
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("fix12-keys-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root.appendingPathComponent("td-keys-lane/Sources"), withIntermediateDirectories: true)
+    try Data("gitdir: elsewhere".utf8).write(to: root.appendingPathComponent("td-keys-lane/.git"))
+    try FileManager.default.createDirectory(at: root.appendingPathComponent("api-keys"), withIntermediateDirectories: true)
+    #expect(!Keys.keyFilesClaim(relative: "td-keys-lane/Sources/Main.swift", root: root))
+    #expect(Keys.keyFilesClaim(relative: "td-keys-lane/server.pem", root: root))
+    #expect(Keys.keyFilesClaim(relative: "api-keys/token.txt", root: root))
+    #expect(Keys.keyFilesClaim(relative: "keys/notes.txt", root: root))
+  }
+
+  /// fix12 leave-out: which saved key files counted only by a checkout's folder word. Source code in a "td-keys-lane"
+  /// checkout: yes. Its server.pem, its .env and a Keys.swift (own names): no. A file under "api-keys" (no .git) or
+  /// under "keys" (an exact key folder): no.
+  @Test func countsOnlyByCheckoutWordNamesTheFalseOnes() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("fix12-leave-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for folder in ["td-keys-lane/Sources", "api-keys", "keys"] {
+      try FileManager.default.createDirectory(at: root.appendingPathComponent(folder), withIntermediateDirectories: true)
+    }
+    try Data("gitdir: elsewhere".utf8).write(to: root.appendingPathComponent("td-keys-lane/.git"))
+    try Data("gitdir: elsewhere".utf8).write(to: root.appendingPathComponent("keys/.git"))
+    func only(_ relative: String) throws -> Bool {
+      Keys.countsOnlyByCheckoutWord(try PortablePath(anchor: .home, segments: relative.split(separator: "/").map(String.init)), base: root.path)
+    }
+    #expect(try only("td-keys-lane/Sources/Main.swift"))
+    #expect(try only("td-keys-lane/README.md"))
+    #expect(try !only("td-keys-lane/server.pem"))
+    #expect(try !only("td-keys-lane/.env"))
+    #expect(try !only("td-keys-lane/Sources/Keys.swift"))
+    #expect(try !only("api-keys/token.txt"))
+    #expect(try !only("keys/notes.txt"))
+  }
+
+  /// fix12b: the account's outbox port carries the leave-out to the engine it wraps (0.23.7.14: the wiring asked for the
+  /// engine itself, found the port, and the step returned without a line).
+  @Test func theAccountOutboxPortCarriesTheLeaveOut() async throws {
+    actor Engine: CloudOutboxPort {
+      var asked: [(String, [Bool])] = []
+      func enqueue(_ operations: [CloudOperation], files: [CloudLocalBlob]) async throws -> CloudLocalReceipt { throw CloudFailure.unavailable }
+      func coverage(sourceId: String) async throws -> CloudCoverage { throw CloudFailure.unavailable }
+      func flush() async throws -> [CloudReceipt] { [] }
+      func restoreProgress() async throws -> CloudRestoreProgress { throw CloudFailure.unavailable }
+      func contextReady(projectId: String) async throws -> CloudContextReady { throw CloudFailure.unavailable }
+      func register(adapter: any CloudDomainAdapter) async throws {}
+      func bootstrap(_ snapshots: [CloudDomainSnapshot]) async throws -> CloudCheckpointReceipt { throw CloudFailure.unavailable }
+      func bootstrap(sources: [any CloudDomainAdapter], cut: CloudSnapshotCut) async throws -> CloudCheckpointReceipt { throw CloudFailure.unavailable }
+      func pull() async throws -> [CloudImportReceipt] { [] }
+      func setPaused(_ paused: Bool) async throws {}
+      func holdForStartup() async throws {}
+      func leaveOutQueued(domain: String, where leftOut: @escaping @Sendable (String) -> Bool) async throws -> Int {
+        let source = String(repeating: "a", count: 64), pem = String(repeating: "b", count: 64)
+        let answers = [source, source + "/part/3", pem, pem + "/part/0"].map(leftOut)
+        asked.append((domain, answers))
+        return answers.filter { $0 }.count
+      }
+      func calls() -> [(String, [Bool])] { asked }
+    }
+    let engine = Engine()
+    let port = BackendCloudAccountOutboxFactory(make: { engine })
+    let left = try await port.leaveOutQueued(domain: "project", where: CloudSyncEngine.filesAndTheirParts([String(repeating: "a", count: 64)]))
+    #expect(left == 2, "the checkout file and its part; the .pem and its part stay")
+    let calls = await engine.calls()
+    #expect(calls.count == 1 && calls[0].0 == "project" && calls[0].1 == [true, true, false, false])
+  }
+
   @Test func metadataWalkSkipsBuildCachesAndBin() throws {
     let port = Keys.DiscoveryPorts(paths: try paths(), node: { local in
       local == "/fixture/home" ? .directory : .file

@@ -87,7 +87,13 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
   func changesCalls() -> Int { requestedCursors.count }
   var lockedSegments: Set<String> = []
   func lock(segments: Set<String>) { lockedSegments = segments }
+  /// Cloud gives space back: packs whose bytes went; their positions stay, as the service answers them.
+  var clearedSegments: Set<String> = []
+  func clear(segments: Set<String>) { clearedSegments = segments }
   var refusedDomains: Set<String> = []
+  /// s31: the next packs of several records are refused for good.
+  private var refusedPacks = 0
+  func refuse(records packs: Int) { refusedPacks = packs }
   func refusePacks(of domains: Set<String>) { refusedDomains = domains }
   var zeroReceiptOnce = false
   func answerNextCommitAtZero() { zeroReceiptOnce = true }
@@ -137,8 +143,34 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
   /// X2: the order of this fixture's commits and feed reads, by device ("commit:<device>", "changes:<device>").
   var requestLog: [String] = []
   func log() -> [String] { requestLog }
+  /// d24: how long the service takes to answer a commit, a feed read or a download (the road to it), and what happened to
+  /// each pack in order ("commit:<pack id>" when stored, "read:<pack id>" when its bytes were served).
+  var answerDelay: Duration?
+  /// `download`: the bytes of a pack take longer than the other answers (nil: the same).
+  var downloadDelay: Duration?
+  func answerAfter(_ delay: Duration?, download: Duration? = nil) { answerDelay = delay; downloadDelay = download }
+  var packLog: [String] = []
+  /// s31: one upload or feed read of the account at a time, as the real service (each waits `turn`).
+  private var turn: Duration?, turnEnd: Task<Void, Never>?
+  func oneAtATime(_ turn: Duration?) { self.turn = turn }
+  private func takeTurn() async {
+    guard let turn else { return }
+    let before = turnEnd
+    let mine = Task { await before?.value; try? await Task.sleep(for: turn) }
+    turnEnd = mine
+    await mine.value
+  }
+  /// s31: the next uploads take these times to reach the service, so a later one can overtake.
+  private var roads: [Duration] = []
+  func roads(_ next: [Duration]) { roads = next }
+  private(set) var uploadsWaiting = 0, mostUploadsWaiting = 0
   func commit(_ segment: CloudSegment) async throws -> CloudReceipt {
     requestLog.append("commit:" + device)
+    uploadsWaiting += 1; mostUploadsWaiting = max(mostUploadsWaiting, uploadsWaiting)
+    defer { uploadsWaiting -= 1 }
+    if !roads.isEmpty { try await Task.sleep(for: roads.removeFirst()) }
+    await takeTurn()
+    if let answerDelay { try await Task.sleep(for: answerDelay) }
     try admit()
     if let allowance, allowance.device == device, allowance.left <= 0, disk.segments[segment.descriptor.segmentId] == nil { throw CloudFailure.budgetPaused }
     let d = segment.descriptor
@@ -153,6 +185,10 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
     // Validate domain names: every domain name must match ^[a-z0-9][a-z0-9/_-]*$ (<=128).
     guard d.domains.allSatisfy({ $0.range(of: CloudWire.domainNamePattern, options: .regularExpression) != nil && $0.utf8.count <= 128 }) else {
       throw CloudFailure.remote(.init(code: "invalid_request", message: "Fixture refuses this domain name.", retryable: false, requestId: d.requestId))
+    }
+    if refusedPacks > 0, d.opCount > 1 {
+      refusedPacks -= 1
+      throw CloudFailure.remote(.init(code: "unsupported_format", message: "Fixture refuses this pack for good.", retryable: false, requestId: d.requestId))
     }
     if !refusedDomains.isDisjoint(with: d.domains) {
       throw CloudFailure.remote(.init(code: "unsupported_format", message: "Fixture refuses this pack for good.", retryable: false, requestId: d.requestId))
@@ -170,6 +206,7 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
     if let now = allowance, now.device == device { allowance = (now.device, now.left - 1) }
     disk.segmentDevices[d.segmentId] = device
     disk.receipts[d.segmentId] = receipt
+    packLog.append("commit:" + d.segmentId)
     try persist()
     if lostACK { lostACK = false; throw CloudFailure.unavailable }
     return receipt
@@ -189,11 +226,14 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
   func changes(after: CloudSequence, limit: Int) async throws -> CloudChangePage {
     requestedCursors.append(after)
     requestLog.append("changes:" + device)
+    await takeTurn()
+    if let answerDelay { try await Task.sleep(for: answerDelay) }
     try admit()
     let receipts = disk.receipts.values.filter { $0.seq > after }.sorted { $0.seq < $1.seq }.prefix(limit)
     let entries = receipts.map { receipt -> CloudChangeEntry in
       let d = disk.segments[receipt.segmentId]!.descriptor
       // Like the Worker: a saved-password pack this device may not read (e.g. an older key) is listed as locked.
+      if clearedSegments.contains(d.segmentId) { return CloudChangeEntry(seq: receipt.seq, storageClass: .secrets, locked: true, keyEpoch: 0) }
       if lockedSegments.contains(d.segmentId) { return CloudChangeEntry(seq: receipt.seq, storageClass: .secrets, locked: true) }
       return .init(seq: receipt.seq, storageClass: d.storageClass, segmentId: d.segmentId, requestId: d.requestId,
         purpose: d.purpose, domains: d.domains, keyEpoch: d.keyEpoch, sha256: d.sha256, bytes: d.bytes, opCount: d.opCount,
@@ -277,6 +317,7 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
     }
   }
   func download(_ url: URL, maximumBytes: Int) async throws -> Data {
+    if let delay = downloadDelay ?? answerDelay { try await Task.sleep(for: delay) }
     try admit()
     guard url.host == "cloud.test" else { throw CloudFailure.unsafeConfiguration }
     if let corrupt { return corrupt }
@@ -289,6 +330,7 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
       bytes = try CloudSyncBytes.unbase64(segment.ciphertext)
       segmentDownloads += 1
       segmentDownloadLog.append(id)
+      packLog.append("read:" + id)
       if expireLinksAfter > 0, segmentDownloads == expireLinksAfter { linkGeneration += 1 }
     }
     else if let object = disk.objects[id] { bytes = object; objectDownloads += 1; objectDownloadLog.append(id) }
@@ -353,6 +395,11 @@ actor CloudSyncFixtureServer: CloudTransportPort, CloudSyncObjectIO, CloudSyncRe
   func stop() async { for stream in eventStreams { stream.finish() }; eventStreams = [] }
 }
 
+extension CloudSyncFixtureAdapter: CloudImportTurn {
+  nonisolated func importTurn(within patience: Duration, free: @escaping @Sendable () -> Void) async -> Bool {
+    await jobs.turn(within: patience, free: free)
+  }
+}
 actor CloudSyncFixtureAdapter: CloudDomainAdapter {
   /// The owner's own row, on its inventory and on every receipt (a saved-password owner never shares memory's).
   nonisolated let inventoryRows: [String]
@@ -373,12 +420,23 @@ actor CloudSyncFixtureAdapter: CloudDomainAdapter {
     let file = root.appendingPathComponent("fixture-domain.json")
     rows = (try? JSONDecoder().decode([String: CloudOperation].self, from: Data(contentsOf: file))) ?? [:]
   }
+  /// An owner with a long job of its own (`began` / `ended`), as the project folders' look.
+  nonisolated let jobs = CloudOwnerJobGate()
   var inventoryCalls = 0
   /// What this owner answers instead of its inventory (a stopped chats owner answers with a cancellation).
   var inventoryError: (any Error)?
   func failInventory(_ error: (any Error)?) { inventoryError = error }
+  /// An owner that reads for a long time before it can say what it holds.
+  private var holdsInventory = false, heldInventories: [CheckedContinuation<Void, Never>] = []
+  func holdInventory() { holdsInventory = true }
+  func releaseInventory() {
+    holdsInventory = false
+    let held = heldInventories; heldInventories = []
+    for one in held { one.resume() }
+  }
   func sourceInventory() async throws -> [CloudSourceInventory] {
     inventoryCalls += 1
+    if holdsInventory { await withCheckedContinuation { heldInventories.append($0) } }
     if let inventoryError { throw inventoryError }
     return [.init(sourceId: "fixture-source", inventoryRow: row, domain: domain, items: rows.count, bytes: 0, complete: localComplete,
       blockedReasons: localGaps, exclusions: localExclusions)]

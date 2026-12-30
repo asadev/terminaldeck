@@ -145,8 +145,8 @@ struct ServersFlowTests {
          "removes": {"keepData": "Keeps data.", "withData": "Deletes data."}, "state": {"serverId": "s", "step": "idle"}}
         """#))!
         let controls = ServerHostRules.controls(offer, busy: false)
-        #expect(controls.here && !controls.install && controls.update == "0.18.7" && controls.link && controls.pair && controls.remove)
-        #expect(ServerHostRules.controls(offer, busy: true) == ServerHostRules.Controls(here: true, install: false, update: nil, link: false, pair: false, remove: false, stop: true, why: nil, reach: nil, linkedAs: nil, away: false))
+        #expect(controls.here && !controls.install && controls.update == "0.18.7" && controls.link && controls.remove)
+        #expect(ServerHostRules.controls(offer, busy: true) == ServerHostRules.Controls(here: true, install: false, update: nil, link: false, remove: false, stop: true, why: nil, reach: nil, linkedAs: nil, away: false))
         #expect(ServerHostRules.updateAvailable(command: "x", version: "v1.2", mine: "1.2.0") == nil)
         #expect(ServerHostRules.updateAvailable(command: "", version: "0.1", mine: "1.0") == nil)
         #expect(ServerHostRules.updateAvailable(command: "x", version: "1.2.x", mine: "2.0") == nil)

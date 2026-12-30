@@ -26,6 +26,8 @@ public actor BackendDeckCoreEventsHub {
     private struct Waiter {
         let keyID: String
         let max: Int
+        /// Only news about these is for this waiter; nil: all of it.
+        let about: Set<String>?
         let continuation: CheckedContinuation<[NativeRPCValue], Never>
         let cancellation: BackendMCPCancellation?
         var observer: UUID?
@@ -34,6 +36,8 @@ public actor BackendDeckCoreEventsHub {
     private var items: [Item] = []
     private var last: [String: NativeRPCValue] = [:]
     private var turns: [(String, Double)] = []
+    /// Sessions whose newest news to a key is a question: that key may answer them.
+    private var asked: Set<String> = []
     private var waiters: [UUID: Waiter] = [:]
     private var waiterOrder: [UUID] = []
     private let directory: URL?
@@ -68,8 +72,8 @@ public actor BackendDeckCoreEventsHub {
             let event = raw["event"]
             guard let key = raw["keyId"].string, let state = raw["state"].string, ["pending","delivered","undelivered"].contains(state),
                   let attempts = raw["attempts"].number, attempts >= 0, attempts <= Double(Int.max),
-                  event["id"].string != nil, event["sessionId"].string != nil, event["at"].number != nil,
-                  (["finished","needs-input","exited","stuck"].contains(event["type"].string ?? "") || BackendTAGTaskNotifications.valid(event)) else { return nil }
+                  event["id"].string != nil, event["sessionId"].string != nil || BackendDeckKeyNews.valid(event), event["at"].number != nil,
+                  (["finished","needs-input","exited","stuck"].contains(event["type"].string ?? "") || BackendTAGTaskNotifications.valid(event) || BackendDeckKeyNews.valid(event)) else { return nil }
             let next = raw["nextAt"].number ?? (state == "pending" ? clock.now() : nil)
             return Item(token: UUID(), event: event, keyID: key, state: state, attempts: Int(attempts), nextAt: next,
                         via: raw["via"].string, deliveredAt: raw["deliveredAt"].number, lastError: raw["lastError"].string)
@@ -79,7 +83,22 @@ public actor BackendDeckCoreEventsHub {
         turns = (raw["turns"].elements ?? []).compactMap {
             guard let pair = $0.elements, pair.count >= 2, let name = pair[0].string, let at = pair[1].number else { return nil }; return (name, at)
         }
+        for item in items { noteAsked(item.event, keyId: item.keyID) }
         prune(); arm()
+    }
+    /// Two cloud sessions on one key each wait for their own work (26 Dec); no ids: everything, as always.
+    static func isAbout(_ event: NativeRPCValue, _ ids: Set<String>?) -> Bool {
+        guard let ids, !ids.isEmpty else { return true }
+        return !ids.isDisjoint(with: BackendDeckKeyNews.about(event))
+    }
+    public func isAsked(keyId: String, sessionId: String) async -> Bool { asked.contains(keyId + "/" + sessionId) }
+    private func noteAsked(_ event: NativeRPCValue, keyId: String) {
+        guard let session = event["sessionId"].string else { return }
+        switch event["type"].string {
+        case "needs-input": asked.insert(keyId + "/" + session)
+        case "finished", "exited": asked.remove(keyId + "/" + session)
+        default: break
+        }
     }
     private func permits(_ item: Item) -> Bool {
         permits(item.event, keyId: item.keyID)
@@ -90,13 +109,14 @@ public actor BackendDeckCoreEventsHub {
     public func setPushing(_ pushing: @escaping Pushing) { self.pushing = pushing }
     public func enqueue(keyId: String, event: NativeRPCValue, turn: String? = nil) async -> Bool {
         guard !stopped, let settings = await settings(keyId), settings["mode"].string != "off", !stopped, permits(event, keyId: keyId) else { return false }
+        noteAsked(event, keyId: keyId)
         if let turn { guard !turns.contains(where: { $0.0 == turn }) else { return false }; turns.append((turn, clock.now())) }
         items.append(Item(token: UUID(), event: event, keyID: keyId, state: "pending", attempts: 0, nextAt: clock.now(), via: nil, deliveredAt: nil, lastError: nil))
         prune(); note(keyId, state: "pending", via: nil, error: nil)
         await attempt(); save(); return true
     }
-    public func wait(keyId: String, timeoutMs: Double, cancellation: BackendMCPCancellation? = nil, max: Int = BackendDeckCoreEventsHub.maximumPerWait) async -> [NativeRPCValue] {
-        let ready = await take(keyId, max: max, via: "wait")
+    public func wait(keyId: String, timeoutMs: Double, cancellation: BackendMCPCancellation? = nil, max: Int = BackendDeckCoreEventsHub.maximumPerWait, about: Set<String>? = nil) async -> [NativeRPCValue] {
+        let ready = await take(keyId, max: max, via: "wait", about: about)
         if !ready.isEmpty || stopped || cancellation?.isCancelled == true { return ready }
         let id = UUID()
         // HOOTFIX crash 10:39: both the cancellation handler and the continuation are pinned to
@@ -105,7 +125,7 @@ public actor BackendDeckCoreEventsHub {
         // as if on it — size(keyId:) then ran off-actor: "Incorrect actor executor assumption".
         return await withTaskCancellationHandler(operation: {
             await withCheckedContinuation(isolation: self) { continuation in
-                waiters[id] = Waiter(keyID: keyId, max: max, continuation: continuation, cancellation: cancellation)
+                waiters[id] = Waiter(keyID: keyId, max: max, about: about, continuation: continuation, cancellation: cancellation)
                 waiterOrder.append(id)
                 let timer = clock.schedule(after: Swift.max(timeoutMs, 0)) { [work] in work.start { await self.settle(id, events: []) } }
                 waiters[id]?.timer = timer
@@ -178,9 +198,9 @@ public actor BackendDeckCoreEventsHub {
             guard let item = items.first(where: { $0.token == token }), let config = await settings(item.keyID), config["mode"].string != "off", !stopped else { continue }
             if await pushing(item.keyID, item.id) { if let index = pendingIndex(token) { missed(index, "its push to the app is still being tried") }; continue }
             var offered = false
-            for id in waiterOrder where waiters[id]?.keyID == item.keyID {
+            for id in waiterOrder where waiters[id]?.keyID == item.keyID && Self.isAbout(item.event, waiters[id]?.about) {
                 guard let waiter = waiters[id] else { continue }
-                let events = await take(item.keyID, max: waiter.max, via: "wait")
+                let events = await take(item.keyID, max: waiter.max, via: "wait", about: waiter.about)
                 if !events.isEmpty { settle(id, events: events); offered = true; break }
             }
             if offered { continue }
@@ -224,9 +244,9 @@ public actor BackendDeckCoreEventsHub {
         items[index].state = "delivered"; items[index].via = via; items[index].nextAt = nil; items[index].deliveredAt = clock.now(); items[index].lastError = nil
         note(items[index].keyID, state: "delivered", via: via, error: nil); save()
     }
-    private func take(_ keyID: String, max: Int, via: String) async -> [NativeRPCValue] {
+    private func take(_ keyID: String, max: Int, via: String, about: Set<String>? = nil) async -> [NativeRPCValue] {
         var out: [NativeRPCValue] = []
-        for item in items.filter({ $0.keyID == keyID && $0.state != "delivered" }) {
+        for item in items.filter({ $0.keyID == keyID && $0.state != "delivered" && Self.isAbout($0.event, about) }) {
             if out.count >= max { break }
             if await pushing(keyID, item.id) { continue }
             guard let index = items.firstIndex(where: { $0.token == item.token && $0.state != "delivered" && permits($0) }) else { continue }

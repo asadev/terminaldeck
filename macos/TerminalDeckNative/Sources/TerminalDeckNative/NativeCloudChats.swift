@@ -98,38 +98,11 @@ final class NativeCloudChats {
         let generation = arrivalGeneration
         let state = await uploader.state
         guard generation == arrivalGeneration, ready, arrivalOpenRead, arrivalEarlierRead else { throw CancellationError() }
-        let rows = arrivalServiceOpenRows + arrivalServiceEarlierRows
-        var refsBySession: [String: String] = [:]
-        for row in rows { if let id = row.sessionId, refsBySession[id] == nil || row.mine == true { refsBySession[id] = row.ref } }
-        var relationships: [BackendCloudReleasedChatCut.Relationship] = []
-        func add(_ url: URL, recursive: Bool, session: String) {
-            let ref = refsBySession[session]
-            relationships.append(.init(path: url, recursive: recursive, session: session, ref: ref,
-                binned: state.sessions[session]?.binned == true))
-        }
-        for entry in listed + state.archive.values.map(\.listed) {
-            let session = entry.row.sessionId
-            if let file = entry.source.raw {
-                add(file, recursive: false, session: session)
-                if file.pathExtension == "jsonl" { add(file.deletingPathExtension(), recursive: true, session: session) }
-            }
-            for file in entry.source.tools { add(file, recursive: false, session: session) }
-            if let file = entry.source.snap {
-                var root = file.deletingLastPathComponent()
-                if root.lastPathComponent == "new-engine" { root.deleteLastPathComponent() }
-                add(root, recursive: true, session: session)
-            }
-        }
-        // The uploader keeps source paths after a tab closes, including sources already in its Bin.
-        for (session, held) in state.sessions {
-            for stream in held.streams.values {
-                guard let path = stream.source else { continue }
-                let file = URL(fileURLWithPath: path)
-                add(file, recursive: false, session: session)
-                if file.pathExtension == "jsonl" { add(file.deletingPathExtension(), recursive: true, session: session) }
-            }
-        }
-        return .init(relationships: relationships)
+        let relations = releasedRelations(state)
+        return await Task.detached(priority: .utility) { relations.cut() }.value
+    }
+    private func releasedRelations(_ state: BackendCloudChatsUploader.State) -> BackendCloudReleasedChatRelations {
+        .init(rows: arrivalServiceOpenRows + arrivalServiceEarlierRows, listed: listed, state: state)
     }
     func releasedChatIsListed(sessions: Set<String>, refs: Set<String>) -> Bool? {
         guard ready, arrivalOpenRead, arrivalEarlierRead else { return nil }
@@ -231,7 +204,7 @@ final class NativeCloudChats {
             // The lists show the change at once (a binned chat leaves every list; a restored one comes back).
             await MainActor.run { NativeCloudChats.shared.refreshSoon() }
             return done
-        }, file: directory.appendingPathComponent("bin.json"))
+        }, file: directory.appendingPathComponent("bin.json"), binned: { await uploader.binned() })
         // Hoot's chat: one per machine, under an id no other machine can have.
         hootID = "hoot-" + String(BackendCloudChats.hex(Data(deviceId.utf8)).prefix(24))
         salt = deviceId
@@ -375,7 +348,10 @@ final class NativeCloudChats {
             releasedRefs = Set((arrivalServiceOpenRows + arrivalServiceEarlierRows).map(\.ref))
             releasedSessions = Set((arrivalServiceOpenRows + arrivalServiceEarlierRows).compactMap(\.sessionId))
         }
-        await releasedHistory?.listed(all, send: send)
+        guard let releasedHistory else { return }
+        let state = await uploader.state
+        guard generation == arrivalGeneration, self.uploader === uploader, ready else { return }
+        await releasedHistory.listed(all, relations: arrivalOpenRead && arrivalEarlierRead ? releasedRelations(state) : nil, send: send)
     }
 
     /// The next look reads the account's lists again (after a chat went to the Bin or came back).

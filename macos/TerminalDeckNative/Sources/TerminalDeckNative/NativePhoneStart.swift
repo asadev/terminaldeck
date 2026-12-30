@@ -11,8 +11,38 @@ enum NativePhoneStart {
 
     /// The launch input for a phone's start. `chat`: true for `chats.new`; for `create`, an explicit false (a
     /// terminal) only, so a phone cannot start a Chat around the chat providers check.
-    static func input(_ request: BackendRemoteCreateRequest, chat: Bool?, invoke: Invoke,
+    /// `logins`: the logins this device is limited to on the Devices page (`BackendRemoteTrustStore.sharedAccounts`).
+    static func input(_ request: BackendRemoteCreateRequest, chat: Bool?, logins: [String]?, invoke: Invoke,
                       specs: BackendTaskPersistence?) async throws -> BackendCreateSessionInput {
+        var input = try await chosen(request, chat: chat, invoke: invoke, specs: specs)
+        input.profileId = try await sharedLogin(input, logins: logins, invoke: invoke)
+        return input
+    }
+
+    static let loginNotShared = "That login is not shared with this device. Choose another one, or share it on the Mac."
+
+    /// The login a limited device's start runs as: the one it (or its agent) names, only when it is shared; with none
+    /// named, this Mac's default there when that is shared, else the first shared login of that AI. This Mac's own
+    /// sign-in as the default stays as it is: a guest's session has its own home folder there, never the owner's login
+    /// (BackendMacConfinement).
+    static func sharedLogin(_ input: BackendCreateSessionInput, logins: [String]?, invoke: Invoke) async throws -> String? {
+        guard let logins else { return input.profileId }
+        let refused = NativeRPCError(code: "unauthorized", message: loginNotShared)
+        if let named = input.profileId {
+            guard logins.contains(named) else { throw refused }
+            return named
+        }
+        let provider = input.provider ?? "claude"
+        guard BackendAccountStrategies.hasSignIn(provider) else { return nil }
+        let usual = try await invoke("profiles:resolve", [.object([.init("projectPath", .string(input.cwd)), .init("provider", .string(provider))])])["id"].string
+        if let usual, usual == BackendAccountProfile.systemID(provider) || logins.contains(usual) { return nil }
+        let saved = CodingAIAccountsParse.snapshot(CodingAIJSON((try await invoke("profiles:list", [])).foundation)).accounts
+        guard let shared = logins.first(where: { id in saved.contains { $0.id == id && ($0.provider ?? "claude") == provider } }) else { throw refused }
+        return shared
+    }
+
+    private static func chosen(_ request: BackendRemoteCreateRequest, chat: Bool?, invoke: Invoke,
+                               specs: BackendTaskPersistence?) async throws -> BackendCreateSessionInput {
         let choices = request.choices
         let mode = choices.permissionMode.flatMap(BackendHOOTSIMPermissionMode.init(rawValue:))
         let honours = await NativeLandingHost.honoursChosenStart()
