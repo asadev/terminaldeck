@@ -28,7 +28,7 @@ public sealed class AndroidScreensPage : Grid
   private readonly Grid stage = new() { Margin = new(20, 12, 20, 12) };
   private readonly StackPanel footer = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Spacing = 8, Margin = new(12) };
   private readonly InfoBar notice = new() { IsClosable = true, Severity = InfoBarSeverity.Error, Margin = new(12, 0, 12, 8) };
-  private readonly StackPanel facts = new() { Spacing = 10, Margin = new(12) };
+  private readonly ListView facts = new() { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = false, Padding = new(12), HorizontalContentAlignment = HorizontalAlignment.Stretch };
   private readonly Dictionary<string, BitmapImage> pictures = [];
   private readonly Dictionary<string, Image> shown = [];
   private readonly HashSet<string> pageRecordings = [];
@@ -74,7 +74,16 @@ public sealed class AndroidScreensPage : Grid
     foreach (var (name, glyph) in new[] { ("Settings", "\uE713"), ("Apps", "\uE71D"), ("Info", "\uE946") })
       tabs.Children.Add(Icon(name, glyph, "Screens" + name, () => { tab = name; Run(ReadFactsAsync); }));
     inspector.Children.Add(tabs);
-    var scroll = new ScrollViewer { Content = facts, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, HorizontalScrollMode = ScrollMode.Disabled }; Grid.SetRow(scroll, 1); inspector.Children.Add(scroll);
+    // Use the same item viewport as the device list. The bare ScrollViewer/StackPanel body had
+    // real automation bounds but painted no rows after the inspector's initial zero-width layout.
+    AutomationProperties.SetAutomationId(facts, "ScreensFacts");
+    var factStyle = new Style(typeof(ListViewItem));
+    factStyle.Setters.Add(new Setter(ListViewItem.PaddingProperty, new Thickness(0)));
+    factStyle.Setters.Add(new Setter(ListViewItem.MarginProperty, new Thickness(0, 0, 0, 10)));
+    factStyle.Setters.Add(new Setter(ListViewItem.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch));
+    factStyle.Setters.Add(new Setter(ListViewItem.IsTabStopProperty, false));
+    facts.ItemContainerStyle = factStyle;
+    Grid.SetRow(facts, 1); inspector.Children.Add(facts);
     Loaded += OnLoaded; Unloaded += OnUnloaded; SizeChanged += (_, _) => { LayoutParts(); FitPictures(); };
     stage.SizeChanged += (_, _) => FitPictures();
     ActualThemeChanged += (_, _) => DrawList();
@@ -311,15 +320,15 @@ public sealed class AndroidScreensPage : Grid
   private static Border Capsule(params UIElement[] controls) { var row = new StackPanel { Orientation = Orientation.Horizontal, Padding = new(3, 1, 3, 1) }; foreach (var c in controls) row.Children.Add(c); var box = new Border { Child = row, CornerRadius = new(18), BorderThickness = new(1) }; box.SetResourceReference(BorderBrushProperty, "DeckDividerBrush"); box.SetResourceReference(BackgroundProperty, "DeckCardBrush"); return box; }
   private async Task ReadFactsAsync(CancellationToken ct)
   {
-    var device = Selected; facts.Children.Clear();
+    var device = Selected; facts.Items.Clear();
     if (device is null || grid) return;
-    facts.Children.Add(new ProgressRing { IsActive = true, Width = 24, Height = 24, Margin = new(0, 16, 0, 0) });
-    if (!device.Running) { facts.Children.Clear(); AddInfo("Name", device.Name); AddInfo("Device ID", device.Id, true); return; }
+    facts.Items.Add(new ProgressRing { IsActive = true, Width = 24, Height = 24, Margin = new(0, 16, 0, 0) });
+    if (!device.Running) { facts.Items.Clear(); AddInfo("Name", device.Name); AddInfo("Device ID", device.Id, true); return; }
     var requested = tab;
     bool Current() => selected == device.Id && tab == requested && !ct.IsCancellationRequested;
     try {
     if (requested == "Settings") {
-      var settings = await controller.Bridge.SettingsAsync(device.Id, ct); if (!Current()) return; facts.Children.Clear();
+      var settings = await controller.Bridge.SettingsAsync(device.Id, ct); if (!Current()) return; facts.Items.Clear();
       if (settings.Appearance is { } appearance) {
         var choice = new Button { HorizontalAlignment = HorizontalAlignment.Right, MinWidth = 112, Content = appearance == "light" ? "Light" : appearance == "dark" ? "Dark" : "Automatic" };
         AutomationProperties.SetName(choice, "Device appearance"); AutomationProperties.SetAutomationId(choice, "ScreensAppearance");
@@ -338,7 +347,7 @@ public sealed class AndroidScreensPage : Grid
         var value = new StackPanel { Spacing = 2 }; value.Children.Add(slider); value.Children.Add(set); AddRow("Text size", value);
       }
     } else if (requested == "Apps") {
-      var apps = await controller.Bridge.AppsAsync(device.Id, ct); if (!Current()) return; facts.Children.Clear();
+      var apps = await controller.Bridge.AppsAsync(device.Id, ct); if (!Current()) return; facts.Items.Clear();
       var install = Icon("Install APK", "\uE710", "ScreensInstallApp", () => Run(async token => {
         var picker = new Windows.Storage.Pickers.FileOpenPicker(); picker.FileTypeFilter.Add(".apk");
         var window = AppWindowForPicker;
@@ -346,7 +355,7 @@ public sealed class AndroidScreensPage : Grid
         WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(window));
         var file = await picker.PickSingleFileAsync(); if (file is null) return;
         await controller.Bridge.AppAsync(device.Id, null, file.Path, false, false, false, null, token); await ReadFactsAsync(token);
-      })); facts.Children.Add(install);
+      })); facts.Items.Add(install);
       foreach (var app in apps) {
         var words = new StackPanel { Spacing = 2 }; var id = Label(app.Id, 12); ToolTipService.SetToolTip(id, app.Id); words.Children.Add(id);
         if (app.Version is { } version) { var code = Label("Version code " + version, 11); code.Opacity = .6; words.Children.Add(code); }
@@ -354,14 +363,14 @@ public sealed class AndroidScreensPage : Grid
         AutomationProperties.SetName(row, app.Id);
         var menu = DeckMenu.CreateFor(this); var open = new MenuFlyoutItem { Text = "Open" }; open.Click += (_, _) => Run(token => controller.Bridge.AppAsync(device.Id, app.Id, null, false, false, false, null, token).AsTask()); menu.Items.Add(open);
         var remove = new MenuFlyoutItem { Text = "Remove" }; remove.Click += (_, _) => Run(async token => { var confirm = new ContentDialog { Title = "Remove app?", Content = app.Id, PrimaryButtonText = "Remove", CloseButtonText = "Cancel", XamlRoot = XamlRoot }; if (await confirm.ShowAsync() != ContentDialogResult.Primary) return; await controller.Bridge.AppAsync(device.Id, app.Id, null, true, false, false, null, token); await ReadFactsAsync(token); }); menu.Items.Add(remove);
-        row.Flyout = menu; facts.Children.Add(row);
+        row.Flyout = menu; facts.Items.Add(row);
       }
-      if (apps.Count == 0) facts.Children.Add(Label("No installed apps", 13));
+      if (apps.Count == 0) facts.Items.Add(Label("No added apps", 13));
     } else {
-      var info = await controller.Bridge.InfoAsync(device.Id, ct); if (!Current()) return; facts.Children.Clear();
+      var info = await controller.Bridge.InfoAsync(device.Id, ct); if (!Current()) return; facts.Items.Clear();
       AddInfo("Name", device.Name); AddInfo("Model", info.Model); AddInfo("System", string.IsNullOrWhiteSpace(info.System) ? null : "Android " + info.System); AddInfo("Screen", info.Screen); AddInfo("Language", info.Language); AddInfo("Device ID", device.Id, true);
     }
-    } catch { if (Current()) facts.Children.Clear(); throw; }
+    } catch { if (Current()) facts.Items.Clear(); throw; }
   }
   internal Window? AppWindowForPicker { get; set; }
   private void AddInfo(string title, string? text, bool copy = false)
@@ -374,6 +383,6 @@ public sealed class AndroidScreensPage : Grid
   private void AddRow(string title, FrameworkElement value)
   {
     var row = new Grid { ColumnSpacing = 12, Padding = new(10), MinHeight = 44 }; row.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); row.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) }); row.Children.Add(new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center }); Grid.SetColumn(value, 1); row.Children.Add(value);
-    var group = new Border { Child = row, CornerRadius = new(10) }; group.SetResourceReference(BackgroundProperty, "DeckCardBrush"); facts.Children.Add(group);
+    var group = new Border { Child = row, CornerRadius = new(10) }; group.SetResourceReference(BackgroundProperty, "DeckCardBrush"); facts.Items.Add(group);
   }
 }
