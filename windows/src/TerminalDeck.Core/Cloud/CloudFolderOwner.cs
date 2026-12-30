@@ -304,7 +304,7 @@ public sealed class CloudFolderOwner : ICloudSyncAdapter, ICloudDeleteOwning
     // Each saved intent on its own; nothing here can stop the look.
     RecoverDeleteIntents(engine);
     var hadFiles = state.Base.Count > 0;
-    // Project folders: an unreadable item in one folder never stops the others (removals still need a reliable look).
+    // Project folders: an unreadable item never stops another file's independently checked removal.
     var unavailable = filesAt.IsMany ? filesAt.All.Count == 0 || walk.Files.Count == 0 && hadFiles
       : !walk.Present || !walk.Reliable || walk.Files.Count == 0 && hadFiles;
     SetControl("folderMissing", unavailable ? "1" : null);
@@ -575,13 +575,21 @@ public sealed class CloudFolderOwner : ICloudSyncAdapter, ICloudDeleteOwning
   }
 
   /// Two reliable looks at a nonempty root. An unknown witness is by hand and never travels.
+  /// With many project roots, judge each missing path on disk: an unreadable item holds back only itself.
   private async Task Removals(CloudFolderWalk walk, CloudFolderEngine engine, long t)
   {
-    if (!walk.Present || !walk.Reliable || walk.Files.Count == 0) return;
+    if (!walk.Present || (!walk.Reliable && !filesAt.IsMany) || walk.Files.Count == 0) return;
     foreach (var (path, row) in state.Base.ToArray())
     {
       if (walk.Files.ContainsKey(path) || walk.ExcludedPaths.Contains(path)) { state.Gone.Remove(path); continue; }
-      if (DeleteState().Mark(path) is not null || filesAt.Read(path).Kind != CloudFolderDisk.Kind.Absent) continue;
+      if (walk.NotWalked.Contains(path.Split('/')[0])) continue;
+      if (DeleteState().Mark(path) is not null) continue;
+      if (filesAt.Read(path).Kind != CloudFolderDisk.Kind.Absent)
+      {
+        // A later disappearance must have its own two absent looks after an unreadable/present item.
+        state.Gone.Remove(path);
+        continue;
+      }
       if (!state.Gone.TryGetValue(path, out var since)) { state.Gone[path] = t; continue; }
       if (t - since < CloudFolderFormat.Quiet) continue;
       // Only the witness decides here, never an intent left in the table.

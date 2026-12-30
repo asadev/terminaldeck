@@ -210,19 +210,25 @@ public sealed class CloudFolderRoots
     var walk = new CloudFolderWalk();
     foreach (var (key, root) in All.OrderBy(p => p.Key, StringComparer.Ordinal))
     {
-      if (!CloudProjectFoldersRules.RealFolder(root)) continue;
+      if (!CloudProjectFoldersRules.RealFolder(root)) { walk.NotWalked.Add(key); continue; }
       // The project folder is a code checkout itself: what git tracks never travels.
       IReadOnlySet<string>? tracked = null;
       if (CloudProjectFoldersRules.IsCheckout(root))
       {
-        if (CloudProjectFoldersRules.TrackedFiles(root) is not { } files) { walk.MarkUnreliable(); continue; }
+        if (CloudProjectFoldersRules.TrackedFiles(root) is not { } files) { walk.MarkUnreliable(); walk.NotWalked.Add(key); continue; }
         tracked = files;
       }
+      var projectWalk = new CloudFolderWalk();
       foreach (var name in CloudProjectFoldersRules.Folders(root))
       {
-        walk.Merge(CloudFolderWalk.Run(Path.Combine(root, name), kind, key + "/" + name + "/", tracked, name + "/"));
-        if (walk.Files.Count > kind.MaximumFiles) { walk.MarkUnreliable(); return walk; }
+        projectWalk.Merge(CloudFolderWalk.Run(Path.Combine(root, name), kind, key + "/" + name + "/", tracked, name + "/"));
+        if (walk.Files.Count + projectWalk.Files.Count > kind.MaximumFiles)
+        {
+          walk.Merge(projectWalk); walk.MarkUnreliable(); walk.NotWalked.UnionWith(All.Keys); return walk;
+        }
       }
+      walk.Merge(projectWalk);
+      if (!projectWalk.Reliable && projectWalk.Files.Count == 0) walk.NotWalked.Add(key);
     }
     return walk;
   }

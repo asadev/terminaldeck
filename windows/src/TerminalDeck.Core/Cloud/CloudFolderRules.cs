@@ -162,7 +162,7 @@ public static class CloudFolderRules
 }
 
 /// One look at a folder: every file that may travel with its size and time, never following a link, and what was left
-/// out by reason. `Reliable` false = something could not be read: no removal is ever inferred from such a look.
+/// out by reason. `Reliable` false = something could not be read: single roots infer no removals; project roots check each path.
 /// `Present` false = the folder itself is not there: nothing is inferred.
 public sealed class CloudFolderWalk
 {
@@ -176,6 +176,8 @@ public sealed class CloudFolderWalk
   public long Bytes { get; private set; }
   public bool Present { get; private set; } = true;
   public bool Reliable { get; private set; } = true;
+  /// Projects this look could not walk. Nothing is inferred about their missing files.
+  public HashSet<string> NotWalked { get; } = new(StringComparer.Ordinal);
 
   private void Skip(CloudFolderSkip why, string relative) { Skipped[why] = Skipped.GetValueOrDefault(why) + 1; ExcludedPaths.Add(relative); }
   internal void MarkUnreliable() => Reliable = false;
