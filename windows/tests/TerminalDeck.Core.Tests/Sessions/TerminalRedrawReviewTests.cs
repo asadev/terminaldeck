@@ -11,7 +11,7 @@ public sealed partial class TerminalRedrawTests
       return new[] { text.Length > cols ? text[..(cols - 1)] + "…" : text, "" };
     }).ToArray();
     var kept = Printed([.. Header, .. Talk("early", 5, 120), .. Reports(120), .. Talk("late", 2, 120)], 120);
-    string[] rows = [.. Header.Select(r => r.Length > 48 ? r[..47] + "…" : r), .. Talk("early", 5, 48), .. Reports(48), .. Talk("late", 2, 48), .. TextBox(48)];
+    string[] rows = [.. Header.Select(r => r.Length > 48 ? r[..47] + "…" : r), .. Talk("early", 5, 48), .. Reports(48), .. Talk("late", 2, 48), .. TextBox(48).Select(r => r.Length > 48 ? r[..47] + "…" : r)];
     return Composed(kept, 48, 40, Drawn(rows, 48, 1000, true), Drawn(rows, 48, 40, true));
   }
 
