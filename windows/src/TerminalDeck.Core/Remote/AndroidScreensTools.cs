@@ -18,7 +18,7 @@ public static class AndroidScreensTools
       if (screens.Devices.Count == 0) await screens.RefreshAsync(ct);
       var id = Text(args, "deviceId");
       if (id is null && tool is "devices.open_app" or "devices.record" or "devices.recording")
-        id = screens.Devices.FirstOrDefault(d => screens.Uses.Current(d.Id, DateTimeOffset.UtcNow)?.Caller == context.Grant.CallerId)?.Id ?? (tool == "devices.open_app" ? screens.Devices.FirstOrDefault(d => d.Running && !screens.Uses.UsedByOther(d.Id, context.Grant.CallerId, DateTimeOffset.UtcNow) && context.Has("devices", d.Id))?.Id ?? screens.Devices.FirstOrDefault(d => d.CanStart && context.Has("devices", d.Id))?.Id : null);
+        id = screens.Devices.FirstOrDefault(d => (tool != "devices.open_app" || d.CanStop) && screens.Uses.Current(d.Id, DateTimeOffset.UtcNow)?.Caller == context.Grant.CallerId)?.Id ?? (tool == "devices.open_app" ? screens.Devices.FirstOrDefault(d => d.CanStop && !screens.Uses.UsedByOther(d.Id, context.Grant.CallerId, DateTimeOffset.UtcNow) && context.Has("devices", d.Id))?.Id ?? screens.Devices.FirstOrDefault(d => d.CanStart && context.Has("devices", d.Id))?.Id : null);
       var device = screens.Devices.FirstOrDefault(d => d.Id == id) ?? throw new McpRefusal("Choose an Android device from devices_list.");
       context.Require("devices", device.Id);
       var bridge = screens.Bridge;
