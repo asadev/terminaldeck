@@ -24,8 +24,18 @@ public sealed class CloudFolderFixture : IDisposable
   public readonly string Base = Path.Combine(AppContext.BaseDirectory, "cloud-files-scratch", "f-" + Guid.NewGuid().ToString("N"));
   public readonly string DeviceA = Guid.NewGuid().ToString("D"), DeviceB = Guid.NewGuid().ToString("D");
   public readonly CloudFolderClock Clock = new();
-  public CloudFolderFixture() => Directory.CreateDirectory(Base);
-  public void Dispose() { try { Directory.Delete(Base, recursive: true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } }
+  private readonly bool strictCleanup;
+  public CloudFolderFixture(bool strictCleanup = false)
+  {
+    this.strictCleanup = strictCleanup;
+    Directory.CreateDirectory(Base);
+  }
+  public void Dispose()
+  {
+    try { Directory.Delete(Base, recursive: true); }
+    catch (Exception e) when (!strictCleanup && (e is IOException or UnauthorizedAccessException)) { }
+    if (strictCleanup) Assert.False(Directory.Exists(Base), "Test scratch folder was not deleted.");
+  }
 
   public string Folder(string mac) => Path.Combine(Base, mac, "home", "Terminal Deck Cloud");
   public CloudBin Keeper(string mac) => CloudBin.Shared(Path.Combine(Base, mac, "data", "archive", "versions"));

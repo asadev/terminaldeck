@@ -27,12 +27,23 @@ public sealed class ProjectFoldersUnreadableTests
     if (OperatingSystem.IsWindows())
     {
       var directory = new DirectoryInfo(path);
-      var before = directory.GetAccessControl();
       var denied = directory.GetAccessControl();
-      denied.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
-        FileSystemRights.ListDirectory, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Deny));
+      var rule = new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+        FileSystemRights.ListDirectory, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Deny);
+      denied.AddAccessRule(rule);
       directory.SetAccessControl(denied);
-      return new Restore(() => { if (OperatingSystem.IsWindows()) directory.SetAccessControl(before); });
+      return new Restore(() =>
+      {
+        if (!OperatingSystem.IsWindows()) return;
+        // Read afresh: writing an unchanged saved ACL does not restore it on Windows.
+        var restored = directory.GetAccessControl();
+        restored.RemoveAccessRuleSpecific(rule);
+        directory.SetAccessControl(restored);
+        Assert.DoesNotContain(directory.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>(),
+          r => OperatingSystem.IsWindows() && r.AccessControlType == AccessControlType.Deny && r.IdentityReference.Equals(rule.IdentityReference)
+            && (r.FileSystemRights & rule.FileSystemRights) != 0);
+        Assert.Single(Directory.EnumerateFiles(path));
+      });
     }
     var mode = File.GetUnixFileMode(path);
     File.SetUnixFileMode(path, UnixFileMode.None);
@@ -43,7 +54,7 @@ public sealed class ProjectFoldersUnreadableTests
   [Fact]
   public async Task One_unreadable_item_holds_back_no_other_missing_file_and_hand_removals_never_travel()
   {
-    using var f = new CloudFolderFixture();
+    using var f = new CloudFolderFixture(strictCleanup: true);
     Write(f, "First", "notes/closed/inside.md", "still here");
     Write(f, "First", "notes/gone.md", "first gone");
     Write(f, "First", "notes/stays.md", "first stays");
@@ -87,7 +98,7 @@ public sealed class ProjectFoldersUnreadableTests
   [Fact]
   public async Task An_unreadable_file_resets_its_own_pair_of_absent_looks()
   {
-    using var f = new CloudFolderFixture();
+    using var f = new CloudFolderFixture(strictCleanup: true);
     Write(f, "First", "notes/closed/inside.md", "keep");
     Write(f, "First", "notes/stays.md", "root stays");
     var a = Owner(f, "a", f.DeviceA, "First");
@@ -96,19 +107,28 @@ public sealed class ProjectFoldersUnreadableTests
     var file = Path.Combine(closed, "inside.md");
     File.Delete(file);
     f.Clock.Advance(60_000); await a.LookAsync();
+    Assert.Empty(await a.NotHereAsync()); // One absent look is not enough.
     File.WriteAllText(file, "keep");
-    using (CloseFolder(closed)) { f.Clock.Advance(60_000); await a.LookAsync(); }
+    using (CloseFolder(closed)) // Dispose restores in a finally, even if an assertion fails.
+    {
+      Assert.False(a.Roots.Walk(CloudFileKind.ProjectFolders).Reliable);
+      Assert.Equal(CloudFolderDisk.Kind.Blocked, CloudFolderDisk.Read(Project(f, "a", "First"), "notes/closed/inside.md").Kind);
+      f.Clock.Advance(60_000); await a.LookAsync();
+      Assert.Empty(await a.NotHereAsync());
+    }
+    Assert.True(a.Roots.Walk(CloudFileKind.ProjectFolders).Reliable);
+    Assert.Equal("keep", File.ReadAllText(file));
     File.Delete(file);
     f.Clock.Advance(60_000); await a.LookAsync();
     Assert.Empty(await a.NotHereAsync());
     f.Clock.Advance(60_000); await a.LookAsync();
-    Assert.Single(await a.NotHereAsync());
+    Assert.Equal(Key("First") + "/notes/closed/inside.md", Assert.Single(await a.NotHereAsync()).Item.Id);
   }
 
   [Fact]
   public async Task A_project_git_cannot_list_is_skipped_but_another_projects_removal_is_marked()
   {
-    using var f = new CloudFolderFixture();
+    using var f = new CloudFolderFixture(strictCleanup: true);
     foreach (var project in new[] { "First", "Second" })
     {
       Write(f, project, "notes/gone.md", "gone"); Write(f, project, "notes/stays.md", "stays");
