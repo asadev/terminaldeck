@@ -112,8 +112,12 @@ public static partial class TerminalRedraw
       cleared = !alone && (last >= 0 || wipedBefore && drewTall) && Cleared(old, new(judged.Rows), known);
       if (!cleared && (alone || wipedBefore && !drewTall || Wipes(second)))
       {
-        var judgeReal = new TerminalSheet(size); judgeReal.Feed(second);
-        inReal = cleared = Cleared(old, new(judgeReal.Rows), known);
+        var realWipe = second.LastIndexOf(Wipe, StringComparison.Ordinal);
+        if (realWipe < 0 || !OnlyCodes(second[(realWipe + Wipe.Length)..]))
+        {
+          var judgeReal = new TerminalSheet(size); judgeReal.Feed(second);
+          inReal = cleared = Cleared(old, new(judgeReal.Rows), known);
+        }
       }
     }
     if (!inReal)

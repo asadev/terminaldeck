@@ -47,4 +47,24 @@ public sealed partial class TerminalRedrawTests
     var replay = TerminalRedraw.Compose(before, kept.Size, 1000, drawn, true, drawn, "", out _, out _, mostBytes: 200);
     Assert.True(!Assert.IsType<string>(replay).Contains("\u001bP"), replay!.Replace("\u001b", "<ESC>"));
   }
+
+  [Fact] public void Review_empty_real_wipe_waits_for_the_delayed_rows()
+  {
+    var kept = Shortened(false);
+    foreach (var wipe in Wipes)
+    {
+      var size = new TerminalDeck.Core.Platform.TerminalSize(160, 40);
+      string[] rows = [.. Header, .. Newest(160), .. TextBox(160)];
+      var real = wipe + "\u001b[?25h";
+      var after = TerminalRedraw.Compose(TerminalRedraw.Before.Read([kept])!, size, 1000,
+        Drawn(rows, 160, 1000, true), true, real, "", out var rest, out _);
+      Assert.Equal("", rest);
+      Assert.DoesNotContain("\u001b[3J", Assert.IsType<string>(after));
+      var delayed = new TerminalRedraw.Piece(after + Drawn(rows, 160, 40, true), size);
+      var shown = Texts(delayed);
+      EachOnce("early", 40, shown, "delayed real drawing");
+      EachOnce("late", 6, shown, "delayed real drawing");
+      Assert.Equal(1, Rows("The last sentence of the long answer", shown));
+    }
+  }
 }
