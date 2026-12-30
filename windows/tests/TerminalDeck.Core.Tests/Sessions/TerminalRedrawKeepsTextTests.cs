@@ -271,6 +271,125 @@ public sealed partial class TerminalRedrawTests
       Assert.True(!after.Any(r => r.Contains("early-") || r.Contains("new-") || r.Contains("Finding")), here); Assert.Equal(1, Rows("Claude Code v", after)); Assert.Equal(0, measure.Kept);
     }
   }
+
+  // The six cases added by Mac lane/fix30-m3, through the Windows redraw's two drawings.
+  private enum Moment { BeforeTheTall, InTheTall, Between, InTheReal }
+  private static readonly string[] Wipes = ["\u001b[2J\u001b[3J\u001b[H", "\u001b[H\u001b[2J\u001b[3J"];
+  private static TerminalRedraw.Piece Composed(TerminalRedraw.Piece kept, int cols, int height, string tall, string real, IReadOnlyList<TerminalRedraw.Piece>? overtaken = null)
+  {
+    var size = new TerminalSize(cols, height);
+    var text = TerminalRedraw.Compose(TerminalRedraw.Before.Read([kept])!, size, 1000, tall, true, real, "", out var rest, out _, overtaken);
+    Assert.Equal("", rest); return new(Assert.IsType<string>(text), size);
+  }
+  private static string[] Wiping(TerminalRedraw.Piece kept, int height, Moment moment, string codes, bool marks, string[] printing, bool again, string[] old, string[] now)
+  {
+    const int cols = 160;
+    string Draw(string[] tree, int rows, bool wipe, bool marked) => (marked ? "\u001b[?2026h" : "") +
+      (wipe ? codes : "\u001b[H" + string.Concat(Enumerable.Repeat("\u001b[2K\u001b[1B", rows)) + "\u001b[H") +
+      string.Join("\r\n", tree.TakeLast(rows - 1)) + BackUp + (marked ? "\u001b[?2026l" : "");
+    string[] before = [.. Header, .. old, .. printing, .. TextBox(cols)], after = [.. Header, .. now, .. TextBox(cols)];
+    var tall = (printing.Length == 0 ? "" : More(printing, cols)) + (moment == Moment.BeforeTheTall ? Draw(after, 1000, true, false) : "") +
+      Draw(moment is Moment.BeforeTheTall or Moment.InTheTall ? after : before, 1000, moment == Moment.InTheTall, marks);
+    var real = (moment == Moment.Between ? Draw(after, height, true, false) : "") + Draw(after, height, moment == Moment.InTheReal, marks);
+    IReadOnlyList<TerminalRedraw.Piece>? overtaken = null;
+    if (again && moment != Moment.BeforeTheTall)
+    {
+      overtaken = [new(tall, new(cols, 1000))];
+      tall = Draw(moment == Moment.InTheTall ? after : before, 1000, false, marks); height++;
+      real = (moment == Moment.Between ? Draw(after, height, true, false) : "") + Draw(after, height, moment == Moment.InTheReal, marks);
+    }
+    return Texts(Composed(kept, cols, height, tall, real, overtaken));
+  }
+  [Fact] public void HisClearAtAnyMomentOfANewSizeClears()
+  {
+    foreach (var (name, count, cutTop) in new[] { ("long", 40, 0), ("long without its top", 40, 7), ("short", 1, 0) })
+    {
+      var old = Talk("early", count, 160); var kept = Printed(Header.Concat(old).Skip(cutTop), 160);
+      foreach (var height in new[] { 7, 9, 11, 40 }) foreach (var moment in Enum.GetValues<Moment>()) foreach (var codes in Wipes)
+      foreach (var (marks, printing, again) in new[] { (true, Array.Empty<string>(), false), (false, Array.Empty<string>(), false), (true, Talk("late", 2, 160), false), (true, Array.Empty<string>(), true) })
+      {
+        var rows = Wiping(kept, height, moment, codes, marks, printing, again, old, []);
+        var here = $"{name}, {height}, {moment}, marks {marks}, {printing.Length} printed, again {again}, home first {codes.StartsWith("\u001b[H", StringComparison.Ordinal)}";
+        Assert.True(!rows.Any(r => r.Contains("early-") || r.Contains("late-")), here); Assert.True(Rows("Claude Code v", rows) <= 1, here);
+      }
+    }
+  }
+  [Fact] public void AShorteningWithAWipeAtAnyMomentOfANewSizeKeepsTheText()
+  {
+    foreach (var now in new string[][] { Note, [.. Note, .. Talk("new", 6, 160)], Talk("new", 6, 160), ["❯ /compact", "  ⎿  Compacted", ""] })
+    {
+      var old = Talk("early", 20, 160); var kept = Printed([.. Header, .. old], 160);
+      foreach (var height in new[] { 9, 14, 40 }) foreach (var moment in Enum.GetValues<Moment>()) foreach (var codes in Wipes)
+      foreach (var (marks, printing) in new[] { (true, Array.Empty<string>()), (false, Array.Empty<string>()), (true, Talk("late", 2, 160)) })
+      {
+        var rows = Wiping(kept, height, moment, codes, marks, printing, false, old, now);
+        var here = $"{height}, {moment}, marks {marks}, {printing.Length} printed, {now[0]}"; var times = Times("early", 20, rows);
+        Assert.True(times.All(n => n > 0), here); Assert.True(times.Sum() <= (moment == Moment.InTheReal ? 21 : 20), here + $": {string.Join(' ', times)}");
+        if (printing.Length > 0) EachOnce("late", 2, rows, here);
+        if (now.Length > 3 && (height == 40 || moment is Moment.BeforeTheTall or Moment.InTheTall)) EachOnce("new", 6, rows, here);
+      }
+    }
+  }
+  [Fact] public void ARowCutAtTheEdgeStandsOnceWhenItIsWideAgain()
+  {
+    string[] names = ["shop-alpha", "shop-beta", "shop-gamma", "shop-delta", "shop-omega"];
+    foreach (var older in Both) foreach (var (height, cols) in new[] { (40, 29), (9, 29), (40, 48) })
+    {
+      static string Edge(string row, int width) => row.Length <= width ? row : row[..(width - 1)] + "…";
+      static string[] Said(string name, int count, int width) => Enumerable.Range(0, count).SelectMany(n => Wrapped($"● Sentence {name}-{n}) says what was found in this step and what is done about it.", width)).ToArray();
+      string[] Tree(int width) => [.. older ? Note : [], .. Said("early", 5, width), .. names.SelectMany(name => (string[])[Edge($"● Wrote the long report about {name}", width), ""]), .. Said("late", 2, width)];
+      string[] before = older ? ["● Wrote the long report about shop-alpha", "", "● That was before it became shorter.", ""] : [];
+      var kept = Printed([.. Header, .. before, .. Tree(120)], 120); var first = Texts(kept).Count(r => r.Length > 0);
+      for (var turn = 1; turn <= 3; turn++) foreach (var width in new[] { cols, 120 })
+      {
+        string[] rows = [.. Header.Select(r => Edge(r, width)), .. Tree(width), .. TextBox(width).Select(r => Edge(r, width))];
+        kept = Composed(kept, width, height, Drawn(rows, width, 1000, true), Drawn(rows, width, height, true));
+        var after = Texts(kept); var all = string.Concat(after).Replace(" ", ""); var here = $"{width}x{height}, older {older}, turn {turn}";
+        foreach (var name in names)
+        {
+          var times = all.Split("Wrotethelongreportabout" + name).Length - 1;
+          Assert.True(width == 120 ? times == (older && name == names[0] ? 2 : 1) : times > 0, here + ": " + name + $" ({times})");
+        }
+        if (width == 120) Assert.True(after.Count(r => r.Length > 0) <= first + (cols == 29 ? 3 : 0), here + ": no extra row");
+      }
+    }
+  }
+  [Fact] public void AWipeSentByItselfIsJudgedByTheDrawingAfterIt()
+  {
+    var kept = Shortened(false);
+    foreach (var codes in Wipes) foreach (var height in new[] { 9, 14, 40 }) foreach (var cols in new[] { 160, 200 })
+    {
+      string[] whole = [.. Header, .. Newest(cols), .. Talk("more", 5, cols), .. TextBox(cols)]; var here = $"{cols}x{height}";
+      var rows = Texts(Composed(kept, cols, height, Drawn(whole, cols, 1000, true), codes + Drawn(whole, cols, height, true)));
+      foreach (var (name, count) in new[] { ("early", 40), ("late", 6), ("new", 30), ("more", 5) }) EachOnce(name, count, rows, here);
+      var cleared = Texts(Composed(kept, cols, height, Drawn(whole, cols, 1000, true), codes + Drawn([.. Header, .. TextBox(cols)], cols, height, true)));
+      Assert.DoesNotContain(cleared, r => r.Contains("early-") || r.Contains("late-") || r.Contains("new-") || r.Contains("more-") || r.Contains("Finding"));
+    }
+  }
+  [Fact] public void ACutRowWhoseWordsStandOnlyInHisDraftStays()
+  {
+    const string row = "● Wrote the long report about the shop and all of its lamps, and where each one hangs by the path: shop-alpha";
+    static string[] Said(string name, int cols) => Wrapped($"● Sentence {name} says what was found in this step and what is done about it.", cols);
+    var kept = Printed([.. Header, .. Said("before", 120), row, "", .. Said("behind", 120)], 120);
+    string[] narrow = [.. Header, .. Said("before", 90), row[..89] + "…", "", .. Said("behind", 90), .. TextBox(90)]; var line = new string('─', 120);
+    string[] wide = [.. Header, .. Note, .. Talk("new", 3, 120), line, "❯ look at this again", "  " + row, line, "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"];
+    foreach (var height in new[] { 40, 14 })
+    {
+      var made = Composed(kept, 90, height, Drawn(narrow, 90, 1000, true), Drawn(narrow, 90, height, true));
+      Assert.NotEmpty(TerminalRedraw.Before.Read([made])!.Cut);
+      var rows = Texts(Composed(made, 120, height, Drawn(wide, 120, 1000, true), Drawn(wide, 120, height, true)));
+      Assert.Equal(2, Rows("hangs by the path: shop-alpha", rows));
+    }
+  }
+  [Fact] public void LinesAcrossAPageWithoutATextBoxAreNoTextBox()
+  {
+    var line = new string('─', 120);
+    string[] page = [.. Header, "● The report of the first day, with its end between two lines.", "", line, "  The total of the first day is told here (total-0)", line, "  And a last word under it (total-1)"];
+    var kept = new TerminalRedraw.Piece(string.Join("\r\n", page), new(120, 70));
+    string[] drawn = [.. Header, .. Note, .. Talk("new", 3, 120), .. TextBox(120)];
+    var rows = Texts(Composed(kept, 120, 70, Drawn(drawn, 120, 1000, true), Drawn(drawn, 120, 70, true)));
+    Assert.Equal(new[] { 1, 1 }, Times("total", 2, rows)); EachOnce("new", 3, rows, "no text box");
+  }
   // A narrow drawing holds rows cut at the edge. Such a row does not tell which of the old ones it is: they stay.
   [Fact] public void ARowCutAtTheEdgeTakesNoOtherRowAway()
   {

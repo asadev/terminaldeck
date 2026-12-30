@@ -21,23 +21,65 @@ public static partial class TerminalRedraw
     public bool Has(int at) => at >= From && at < To;
   }
   // Rows of the old screen, oldest first; Copies: rows older than the drawing that went because it has them too.
-  internal sealed record Staying(List<Span> Rows, bool Found, int Copies) { public int Count => Rows.Sum(r => r.Count); }
-
-  internal static Staying Stays(Letters old, Letters fresh)
+  internal sealed record Staying(List<Span> Rows, bool Found, int Copies)
   {
-    var (keep, found) = Place(fresh, old); var text = new Known(fresh); var stays = new bool[old.Count];
+    public int Count => Rows.Sum(r => r.Count);
+    public List<int[]> Cut { get; init; } = [];
+  }
+
+  // A whole row kept beside a cut drawing goes when a later drawing has it whole. Look above both text boxes only.
+  internal static Staying Stays(Letters old, Letters fresh, IReadOnlyList<int[]> cut)
+  {
+    var gone = new HashSet<int>(); var drawn = new HashSet<int>(); var left = new List<int[]>();
+    foreach (var group in cut.GroupBy(row => string.Join(',', row)))
+    {
+      var row = group.First(); var here = old.Places(row).Where(r => r.To <= old.Box).TakeLast(group.Count()).ToList();
+      var there = fresh.Places(row).Where(r => r.To <= fresh.Box).ToList(); var whole = Math.Min(here.Count, there.Count);
+      static IEnumerable<int> WithBlank(Span range, Letters all) => Enumerable.Range(range.From, range.Count + (range.To < all.Count && all.Blank(range.To) ? 1 : 0));
+      foreach (var range in here.TakeLast(whole)) gone.UnionWith(WithBlank(range, old));
+      foreach (var range in there.TakeLast(whole)) drawn.UnionWith(WithBlank(range, fresh));
+      foreach (var at in Enumerable.Range(0, old.Count).Where(at => !gone.Contains(at) && old.Cut(at) is { } part && row.AsSpan().StartsWith(part)).TakeLast(whole).ToArray())
+        gone.UnionWith(WithBlank(new(at, at + 1), old));
+      if (whole == 0) left.AddRange(Enumerable.Repeat(row, here.Count));
+    }
+    var rows = Enumerable.Range(0, old.Count).Where(r => !gone.Contains(r)).ToArray();
+    var stays = Stays(gone.Count == 0 ? old : old.Only(rows), fresh, drawn.Count == 0 ? null : fresh.Only(Enumerable.Range(0, fresh.Count).Where(r => !drawn.Contains(r))));
+    var ranges = new List<Span>();
+    foreach (var range in stays.Rows) for (var at = range.From; at < range.To; at++)
+      if (ranges.Count > 0 && ranges[^1].To == rows[at]) ranges[^1] = ranges[^1] with { To = rows[at] + 1 }; else ranges.Add(new(rows[at], rows[at] + 1));
+    foreach (var row in left) if (stays.Cut.Count(r => r.SequenceEqual(row)) < left.Count(r => r.SequenceEqual(row))) stays.Cut.Add(row);
+    return stays with { Rows = ranges };
+  }
+  internal static Staying Stays(Letters old, Letters fresh, Letters? known = null)
+  {
+    var (keep, found) = Place(fresh, old); var text = new Known(fresh); var stays = new bool[old.Count]; var cut = new List<int[]>();
     var above = CopiesLeftOut(old, keep, text); foreach (var row in above) stays[row] = true;
-    if (fresh.All.Length > 0) foreach (var row in Missing(old, new(keep, old.Count), text)) stays[row] = true;
-    return new(Ranges(stays, old), found, keep - above.Count);
+    if (fresh.All.Length > 0)
+    {
+      var missing = Missing(old, new(keep, old.Count), known is null ? text : new(known));
+      foreach (var row in missing.Rows) stays[row] = true;
+      foreach (var group in missing.Cut.GroupBy(row => string.Join(',', old.Part(old.Of(row)).ToArray())))
+      {
+        var row = old.Part(old.Of(group.First())).ToArray(); var all = old.Places(row); var here = all.Count(r => Enumerable.Range(r.From, r.Count).All(at => stays[at]));
+        cut.AddRange(Enumerable.Repeat(row, Math.Min(group.Count(), Math.Max(0, 2 * here - all.Count))));
+      }
+    }
+    return new(Ranges(stays, old), found, keep - above.Count) { Cut = cut };
   }
   // The rows of a later screen that the older one has not, and of those the ones that the drawing has not either.
   internal static (int Rows, List<Span> Stays) Added(Letters later, Letters before, Letters fresh)
   {
-    var news = new bool[later.Count]; foreach (var row in Missing(later, new(0, later.Count), new(before))) news[row] = true;
+    var news = new bool[later.Count]; foreach (var row in Missing(later, new(0, later.Count), new(before)).Rows) news[row] = true;
     var rows = Ranges(news, later).Sum(r => r.Count); if (rows == 0) return (0, []);
     var stays = new bool[later.Count];
     foreach (var range in Stays(later, fresh).Rows) for (var row = range.From; row < range.To; row++) stays[row] = news[row];
     return (rows, Ranges(stays, later));
+  }
+  // Only the rows this screen has not yet.
+  private static List<Span> News(Letters fresh, Letters before)
+  {
+    var news = new bool[fresh.Count]; foreach (var row in Missing(fresh, new(0, fresh.Count), new(before)).Rows) news[row] = true;
+    return Ranges(news, fresh);
   }
   // "… +23 lines" is no text of its own: it stays only under a row that stays. Where a stretch goes, one of the blank rows
   // around it goes with it, or there would be more of them at every new size.
@@ -174,12 +216,12 @@ public static partial class TerminalRedraw
   // The rows from the drawing's place on that it does not have. Both texts are laid beside each other, first by their
   // blocks (a paragraph, a tool's row with its output), then between those by their letters: where the old one has
   // something between two places they share and the drawing has not, that stays.
-  private static List<int> Missing(Letters old, Span range, Known text)
+  private static (List<int> Rows, List<int> Cut) Missing(Letters old, Span range, Known text)
   {
-    const int length = 48; var fresh = text.Rows; var found = new List<int>();
+    const int length = 48; var fresh = text.Rows; var found = new List<int>(); var cut = new List<int>();
     // The program's own text box and the lines under it are drawn anew each time.
     Span rows = new(range.From, Math.Max(range.From, old.Box)), freshRows = new(0, fresh.Box);
-    if (rows.Count == 0) return found;
+    if (rows.Count == 0) return (found, cut);
     int from = old.Start(rows.From), to = old.Start(rows.To), end = fresh.Start(freshRows.To);
     List<Letters.Block> blocks = old.Blocks(rows), drawnBlocks = fresh.Blocks(freshRows);
 
@@ -208,7 +250,7 @@ public static partial class TerminalRedraw
     var begin = new HashSet<int> { to }; for (var row = rows.From; row < rows.To; row++) begin.Add(old.Starts[row]);
     here = (from, 0);
     foreach (var place in shared) { Between(here, place.Old.From, place.Fresh.From); here = (place.Old.To, place.Fresh.To); }
-    return found;
+    return (found, cut);
 
     // Old letters a to c stand where the drawing has b to d.
     void Between((int Old, int Fresh) start, int c, int freshEnd)
@@ -231,6 +273,7 @@ public static partial class TerminalRedraw
       foreach (var row in between)
       {
         if (old.IsStatus(row) || old.IsMore(row)) continue;
+        if (old.Cut(row) is { } part && drawn.Any(at => fresh.Part(fresh.Of(at)).StartsWith(part) && (fresh.Cut(at) is not { } shorter || shorter.Length > part.Length))) continue;
         var own = old.Words(row); var has = own.Count(word => words.Has(old, word));
         // One short line in place of another: its newer wording ("Calling a tool 3 times", "Called ... 5 times").
         if (has < own.Count && !(replaced && old.Of(row).Count <= 60 && has * 2 >= own.Count)) left.Add(row);
@@ -238,16 +281,25 @@ public static partial class TerminalRedraw
       if (left.Count == 0) return;
       var before = found.Count; Stretch();
       // A table that is a list there: of what stays here, the rows that the drawing shows in that form go.
-      var forms = between.ConvertAll(row => (Row: row, Shown: words.Shows(old, row, new(a, c)))); if (!forms.Exists(form => form.Shown.Other)) return;
-      var stay = found.Skip(before).Where(row => !old.Empty(row)).ToHashSet(); stay.ExceptWith(forms.Where(form => form.Shown.All).Select(form => form.Row));
-      // A table's edge or a blank row goes with the rows on both its sides.
-      bool Stay(int row)
+      var forms = between.ConvertAll(row => (Row: row, Shown: words.Shows(old, row, new(a, c))));
+      if (forms.Exists(form => form.Shown.Other))
       {
-        if (!old.Empty(row)) return stay.Contains(row);
-        int above = row, below = row; while (above >= rows.From && old.Empty(above)) above--; while (below < rows.To && old.Empty(below)) below++;
-        return stay.Contains(above) || stay.Contains(below);
+        var stay = found.Skip(before).Where(row => !old.Empty(row)).ToHashSet(); stay.ExceptWith(forms.Where(form => form.Shown.All).Select(form => form.Row));
+        bool Stay(int row)
+        {
+          if (!old.Empty(row)) return stay.Contains(row);
+          int above = row, below = row; while (above >= rows.From && old.Empty(above)) above--; while (below < rows.To && old.Empty(below)) below++;
+          return stay.Contains(above) || stay.Contains(below);
+        }
+        var kept = found.Skip(before).Where(Stay).ToList(); found.RemoveRange(before, found.Count - before); found.AddRange(kept);
       }
-      var kept = found.Skip(before).Where(Stay).ToList(); found.RemoveRange(before, found.Count - before); found.AddRange(kept);
+      var parts = drawn.Select(fresh.Cut).OfType<int[]>().ToList(); var open = new List<int[]>(parts);
+      if (parts.Count > 0) foreach (var row in found.Skip(before).Distinct().OrderDescending())
+      {
+        var own = old.Part(old.Of(row)).ToArray(); var at = open.FindLastIndex(part => own.AsSpan().StartsWith(part));
+        if (at >= 0) { open.RemoveAt(at); cut.Add(row); }
+        else if (parts.Exists(part => own.AsSpan().StartsWith(part)) && old.Places(own).Count == 1) cut.Add(row);
+      }
 
       void Stretch()
       {
@@ -338,9 +390,10 @@ public static partial class TerminalRedraw
     public readonly bool[] Barred;
     // The letter begins a word; the row is a line across the screen, or begins with one; how many empty cells the row
     // begins with.
-    private readonly bool[] begins, ruled, lined, blank; private readonly int[] indents;
-    public Letters(IReadOnlyList<TerminalSheet.Row> rows)
+    private readonly bool[] begins, ruled, lined, blank; private readonly int[] indents; private readonly int screenEnd;
+    public Letters(IReadOnlyList<TerminalSheet.Row> rows, int screenEnd = 0)
     {
+      this.screenEnd = Math.Max(rows.Count, screenEnd);
       Starts = new int[rows.Count]; Barred = new bool[rows.Count]; ruled = new bool[rows.Count]; lined = new bool[rows.Count]; blank = new bool[rows.Count]; indents = new int[rows.Count];
       var all = new List<int>(); var first = new List<bool>();
       for (var r = 0; r < rows.Count; r++)
@@ -406,6 +459,38 @@ public static partial class TerminalRedraw
       var rows = new List<int>(); for (; low < range.To && Starts[low] < part.To; low++) if (!Empty(low)) rows.Add(low);
       return rows;
     }
+    public Letters Only(IEnumerable<int> rows)
+    {
+      var selected = rows.ToArray(); var all = new List<int>(); var words = new List<bool>(); var starts = new List<int>();
+      foreach (var row in selected) { starts.Add(all.Count); all.AddRange(Part(Of(row)).ToArray()); words.AddRange(begins[Starts[row]..End(row)]); }
+      return new([.. all], [.. starts], [.. words], selected.Select(r => ruled[r]).ToArray(), selected.Select(r => lined[r]).ToArray(),
+        selected.Select(r => blank[r]).ToArray(), selected.Select(r => Barred[r]).ToArray(), selected.Select(r => indents[r]).ToArray());
+    }
+    private Letters(int[] all, int[] starts, bool[] begins, bool[] ruled, bool[] lined, bool[] blank, bool[] barred, int[] indents)
+    { All = all; Starts = starts; this.begins = begins; this.ruled = ruled; this.lined = lined; this.blank = blank; Barred = barred; this.indents = indents; screenEnd = starts.Length; }
+    public int[]? Cut(int row) => Of(row) is { Count: > 12 } own && All[own.To - 1] == 0x2026 ? Part(own)[..^1].ToArray() : null;
+    public List<Span> Places(int[] wanted)
+    {
+      var places = new List<Span>();
+      for (var first = 0; first < Count; first++)
+      {
+        if (Empty(first) || !Same(Starts[first], wanted, 0, wanted.Length)) continue;
+        var last = first; while (last < Count && End(last) < Starts[first] + wanted.Length) last++;
+        if (last < Count && End(last) == Starts[first] + wanted.Length) places.Add(new(first, last + 1));
+      }
+      return places;
+    }
+    public bool IsMessage(int row) => !Empty(row) && All[Starts[row]] is 0x23fa or 0x25cf or 0x276f or 0x273b;
+    public Span Head
+    {
+      get
+      {
+        var first = 0; while (first < Count && Blank(first)) first++;
+        if (first >= Box) return new(0, 0);
+        var end = first; while (end < Math.Min(first + 4, Box) && !Blank(end) && !IsMessage(end)) end++;
+        return new(first, end);
+      }
+    }
     // The same tool's row, one of them cut shorter ("…").
     public static bool IsCut(ReadOnlySpan<int> a, ReadOnlySpan<int> b)
     {
@@ -425,9 +510,17 @@ public static partial class TerminalRedraw
     public int PaintedBox => BoxOf(row => ruled[row] || lined[row]);
     private int BoxOf(Func<int, bool> isLine)
     {
-      int last = -1, second = -1, end = Count - 1; while (end >= 0 && Empty(end)) end--;
-      for (var row = Math.Max(0, Count - 40); row < Count; row++) if (isLine(row) && !(row > 0 && ruled[row - 1])) (second, last) = (last, row);
-      return second >= 0 && last + 8 > end ? second : Count;
+      var end = Count - 1; while (end >= 0 && Empty(end)) end--;
+      int Begins(int before)
+      {
+        int last = -1, second = -1;
+        for (var row = Math.Max(0, before - 40); row < Math.Min(before, Count); row++) if (isLine(row) && !(row > 0 && ruled[row - 1])) (second, last) = (last, row);
+        return second >= 0 && last + 8 > end ? second : Count;
+      }
+      var box = Begins(screenEnd); if (box < Count) return box;
+      var written = Count - 1; while (written >= 0 && Blank(written)) written--;
+      box = Begins(written + 1);
+      return box + 1 < Count && !Empty(box + 1) && All[Starts[box + 1]] == 0x276f ? box : Count;
     }
     // The line that says how much of a long output is not shown.
     public bool IsMore(int row) => Part(Of(row)).StartsWith([0x2026, '+']);
