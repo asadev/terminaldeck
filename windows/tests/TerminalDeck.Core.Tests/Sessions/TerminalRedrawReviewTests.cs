@@ -1,0 +1,28 @@
+using TerminalDeck.Core.Sessions;
+
+namespace TerminalDeck.Core.Tests.Sessions;
+
+public sealed partial class TerminalRedrawTests
+{
+  private static TerminalRedraw.Piece ReviewCutScreen(int count = 5)
+  {
+    string[] Reports(int cols) => Enumerable.Range(0, count).SelectMany(n => {
+      var text = $"● Wrote the long report about shop-{n:D3} and all its lamps hanging along the garden path";
+      return new[] { text.Length > cols ? text[..(cols - 1)] + "…" : text, "" };
+    }).ToArray();
+    var kept = Printed([.. Header, .. Talk("early", 5, 120), .. Reports(120), .. Talk("late", 2, 120)], 120);
+    string[] rows = [.. Header.Select(r => r.Length > 48 ? r[..47] + "…" : r), .. Talk("early", 5, 48), .. Reports(48), .. Talk("late", 2, 48), .. TextBox(48)];
+    return Composed(kept, 48, 40, Drawn(rows, 48, 1000, true), Drawn(rows, 48, 40, true));
+  }
+
+  [Fact] public void Review_cut_screen_allows_controls_only_at_the_empty_prompt()
+  {
+    var kept = ReviewCutScreen();
+    Assert.NotEmpty(TerminalRedraw.Before.Read([kept])!.Cut);
+    var row = new SessionRecord(new("review", "claude", "C:/work", "Review"), "test", SessionState.Running, Replay: kept.Text, ReplaySize: kept.Size);
+    Assert.Equal("/model opus\r", TerminalControls.Command(row, "model", "opus"));
+    Assert.Equal("/effort high\r", TerminalControls.Command(row, "effort", "high"));
+    Assert.Equal("/fast off\r", TerminalControls.Command(row, "fast", "off"));
+    Assert.Throws<InvalidOperationException>(() => TerminalControls.Command(row with { Replay = kept.Text + "draft" }, "model", "opus"));
+  }
+}
