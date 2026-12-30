@@ -70,6 +70,12 @@ public partial class App : Application
             UiRecovery.Log("FirstChance", error.Exception);
         };
       }
+      if (DevelopmentRun && Environment.GetEnvironmentVariable("TD_ANDROID_SCREENS_PROOF") is { } screensOutput)
+      {
+        window = new Verification.AndroidScreensProofWindow(root, screensOutput);
+        window.AppWindow.Show(false);
+        return;
+      }
       // Explicit component proof branches before accounts, keeper, hooks and shared activation pointers.
       if (DevelopmentRun && Environment.GetEnvironmentVariable("TD_C_PARITY_PROOF") is { } cPictures)
       {

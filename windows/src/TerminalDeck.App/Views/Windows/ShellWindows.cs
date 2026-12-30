@@ -310,6 +310,7 @@ public sealed partial class ShellWindow
       ShellPage.Tasks when tasksPage is not null => tasksPage,
       ShellPage.Hoot when hootPage is not null => hootPage,
       ShellPage.Servers when serversPage is not null => serversPage,
+      ShellPage.Screens => new Screens.AndroidScreensPage(Runtime.AndroidScreens, Runtime.ScreensInspector, Runtime.ScreensInspector) { AppWindowForPicker = this },
       ShellPage.Hooks => new Hooks.HooksPage(Runtime),
       ShellPage.Cloud => YourCloudView(),
       ShellPage.Store => new Store.StorePage(Runtime.AppStore, () => { Model.Page = ShellPage.Mcp; }),
