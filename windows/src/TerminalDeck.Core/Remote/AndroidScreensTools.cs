@@ -21,6 +21,8 @@ public static class AndroidScreensTools
         id = screens.Devices.FirstOrDefault(d => (tool != "devices.open_app" || d.CanStop) && screens.Uses.Current(d.Id, DateTimeOffset.UtcNow)?.Caller == context.Grant.CallerId)?.Id ?? (tool == "devices.open_app" ? screens.Devices.FirstOrDefault(d => d.CanStop && !screens.Uses.UsedByOther(d.Id, context.Grant.CallerId, DateTimeOffset.UtcNow) && context.Has("devices", d.Id))?.Id ?? screens.Devices.FirstOrDefault(d => d.CanStart && context.Has("devices", d.Id))?.Id : null);
       var device = screens.Devices.FirstOrDefault(d => d.Id == id) ?? throw new McpRefusal("Choose an Android device from devices_list.");
       context.Require("devices", device.Id);
+      if (tool == "devices.open_app" && (Bool(args, "reset") || Bool(args, "restart") || Bool(args, "uninstall")) && string.IsNullOrWhiteSpace(Text(args, "app")))
+        throw new McpRefusal("Name an app to reset, restart or uninstall it.");
       var bridge = screens.Bridge;
       void Used(string action, double? x = null, double? y = null) => screens.Uses.Note(device.Id, context.Grant.CallerId, callerName(context.Grant), action, DateTimeOffset.UtcNow, x, y);
       if (tool == "devices.open") {

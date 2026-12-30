@@ -39,4 +39,15 @@ public sealed class AndroidOpenAppTests : IDisposable
     Inventory(phone, emulator);
     Assert.Equal("android:emulator-5554", (await Open(new { platform = "android" })).GetProperty("deviceId").GetString());
   }
+
+  [Theory]
+  [InlineData("reset", false)] [InlineData("restart", false)] [InlineData("uninstall", false)] [InlineData("reset", true)]
+  public async Task Review_app_actions_require_an_app_even_with_an_install(string action, bool install)
+  {
+    Inventory(AndroidDeviceList.Row("android:emulator-5554", "Test emulator", "emulator", "ready"));
+    var args = new Dictionary<string, object> { ["platform"] = "android", ["deviceId"] = "android:emulator-5554", [action] = true };
+    if (install) args["installPath"] = "review.apk";
+    var error = await Assert.ThrowsAsync<McpRefusal>(() => Open(args));
+    Assert.Contains("app", error.Message, StringComparison.OrdinalIgnoreCase);
+  }
 }
