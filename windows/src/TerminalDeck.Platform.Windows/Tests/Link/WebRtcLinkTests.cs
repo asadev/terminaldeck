@@ -232,6 +232,19 @@ public sealed class WebRtcLinkTests(ITestOutputHelper output)
     output.WriteLine("Native local WebRTC opened; synthetic non-fast classification; unanswered proof leaves application traffic on simulated relay.");
   }
 
+  // The other side's checks arrive before its own address does (a crowded PC or a slow relay): the link is on the same network all the same.
+  [Theory(Timeout = 45000)] [InlineData(40)] [InlineData(150)]
+  public async Task AnAddressThatComesLateDoesNotMakeALocalLinkAnInternetOne(int late)
+  {
+    var engine = Engine();
+    var setup = new LinkSetup(new NativeRecoveryEngine(engine, false, null, null), (_, _) => ValueTask.FromResult(new LinkServers([], "all"))) { ReleaseAfter = TimeSpan.Zero };
+    await using var run = await LinkHarness.StartAsync(setup, (servers, events) => new Answerer(engine.ConnectAnswerer(servers, events with
+    {
+      Candidate = (candidate, mid, index) => _ = Task.Delay(late).ContinueWith(_ => events.Candidate(candidate, mid, index), TaskScheduler.Default)
+    })), askLink: true, oneWayMs: 2, keep: true, prove: false, waitMoved: true, respondToProof: true);
+    Assert.Equal("host", run.Connection.LinkRoute(run.ChannelHex));
+  }
+
   [Fact(Timeout = 45000)]
   public async Task NegotiatedNativeHostRouteAnswersRelayHeartbeatAndClosesWhenTrustIsWithdrawn()
   {
@@ -292,6 +305,7 @@ public sealed class WebRtcLinkTests(ITestOutputHelper output)
     const string stats = """[{"id":"T1","type":"transport","selectedCandidatePairId":"CP1"},{"id":"CP1","type":"candidate-pair","localCandidateId":"L1","remoteCandidateId":"R1","state":"succeeded","nominated":true},{"id":"L1","type":"local-candidate","candidateType":"relay","address":"10.1.1.1"},{"id":"R1","type":"remote-candidate","candidateType":"srflx","address":"5.6.7.8"}]""";
     Assert.Equal("turn", WebRtcLink.PathFrom(stats));
     Assert.Equal("host", WebRtcLink.PathFrom(stats.Replace("\"relay\"", "\"host\"").Replace("5.6.7.8", "192.168.0.4").Replace("\"srflx\"", "\"host\"")));
+    Assert.False(WebRtcLink.HidesOtherSide(stats)); Assert.False(WebRtcLink.HidesOtherSide("[]"));
     Assert.Equal("unknown", WebRtcLink.PathFrom("[]"));
     // M5: the path crosses TCP when this side reaches its TURN server over TCP/TLS, or the other side's relayed
     // candidate says so in its priority (type preference 1 = TCP, 0 = TLS; relayed UDP is 2).
