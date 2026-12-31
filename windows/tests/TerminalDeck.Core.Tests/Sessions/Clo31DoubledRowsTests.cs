@@ -111,6 +111,17 @@ public sealed class Clo31DoubledRowsTests
       AssertCount(0, "…⏺", text, "no cut one is left");
     }
   }
+  // A row exactly as wide as two panes, and another one that begins with all of it: both are found at one place of the old text.
+  [Fact] public void ARowAsWideAsTwoPanesBesideALongerOneWithTheSameWordsIsNoFault()
+  {
+    var words = "Wrote the long report about shop-alpha and all that was found in it, twice"[..72]; Said[] talk = [new Edge(words), Told("one-0"), new Edge(words + " and then more"), Told("two-0")];
+    foreach (var rows in new[] { 9, 24, 40 })
+    {
+      var text = Text(Size(Size(Size(Screen(talk, 200), 200, 40, talk), 37, rows, talk), 200, 40, talk));
+      Assert.True(Count(words, text) >= 2, $"{rows} rows"); AssertCount(1, words + " and then more", text, $"{rows} rows");
+      AssertCount(1, "Sentence one-0)", text, $"{rows} rows"); AssertCount(1, "Sentence two-0)", text, $"{rows} rows");
+    }
+  }
   // "item-10)" is not "item-1…": the number is behind the edge, and the conversation is shorter when the pane is wide again.
   [Fact] public void TheEndOfARowThatWasCutIsNotLost()
   {

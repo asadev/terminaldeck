@@ -87,7 +87,9 @@ public static partial class TerminalRedraw
     var forms = Enumerable.Range(0, old.Box).Where(at => old.Cut(at) is { } part && row.AsSpan().StartsWith(part)).ToArray(); if (forms.Length == 0) return null;
     var words = forms.Select(at => old.Cut(at)!).DistinctBy(part => string.Join(',', part)).ToArray();
     bool Alike(ReadOnlySpan<int> text) { foreach (var part in words) if (text.StartsWith(part)) return true; return false; }
-    var kept = whole.Where(one => Alike(one.Row)).SelectMany(one => one.Whole).OrderBy(range => range.From).ToArray(); if (kept.Length > forms.Length) return null;
+    var kept = whole.Where(one => Alike(one.Row)).SelectMany(one => one.Whole).OrderBy(range => range.From).ToArray();
+    // Two different whole rows can stand at one place: one as wide as the terminal, and another that begins with all of it.
+    if (kept.Length > forms.Length || kept.DistinctBy(range => range.From).Count() != kept.Length) return null;
     var mine = Enumerable.Range(0, old.Box).Where(at => !kept.Any(range => range.Has(at)) && Alike(old.Part(old.Of(at)))).ToArray();
     var theirs = Enumerable.Range(0, fresh.Box).Where(at => Alike(fresh.Part(fresh.Of(at)))).ToArray();
     var pairs = theirs.Zip(mine.Skip(Math.Max(0, mine.Length - theirs.Length))).ToArray();
