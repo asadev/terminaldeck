@@ -308,12 +308,12 @@ public sealed class WhatsAppEngineTests : IDisposable
   {
     var a = w.Engine(w.PcA); var b = w.Engine(w.PcB);
     var added = await a.AddAsync("Phone", KeyA);
-    await a.ReconcileAsync(); await b.ReconcileAsync();
+    await World.Settled(a); await World.Settled(b);
     await World.Reads(a, added.Id); await World.Reads(b);
     Assert.Equal("Answered by PC A", (await b.AgentsAsync())[0].AnsweredElsewhereWords);
     // Moving the receiver moves the reader.
     await b.SetReceiverAsync(added.Id, WhatsAppReceiver.Hoot);
-    await a.ReconcileAsync(); await b.ReconcileAsync();
+    await World.Settled(a); await World.Settled(b);
     await World.Reads(a); await World.Reads(b, added.Id);
     a.Stop(); b.Stop();
   }
@@ -325,7 +325,7 @@ public sealed class WhatsAppEngineTests : IDisposable
     var one = await a.AddAsync("Work", KeyA);
     var two = await b.AddAsync("Home", KeyB);
     await b.SetReceiverAsync(two.Id, WhatsAppReceiver.Session("s9", "Notes"));
-    await a.ReconcileAsync(); await b.ReconcileAsync();
+    await World.Settled(a); await World.Settled(b);
     await World.Reads(a, one.Id); await World.Reads(b, two.Id);
     a.Stop(); b.Stop();
   }
@@ -339,10 +339,10 @@ public sealed class WhatsAppEngineTests : IDisposable
     await a.SetReceiverAsync(session.Id, WhatsAppReceiver.Session("s1", "CRM"));
     a.Stop();
     w.Seen["a"] = w.Clock.Now.AddMinutes(-9);
-    await b.ReconcileAsync();
+    await World.Settled(b);
     Assert.Empty(b.ReadHere());                                          // 9 minutes: not yet
     w.Seen["a"] = w.Clock.Now.AddMinutes(-11);
-    await b.ReconcileAsync();
+    await World.Settled(b);
     await World.Reads(b, hoot.Id);                       // Hoot moves; the session does not
     var row = (await b.AgentsAsync()).Single(p => p.Id == hoot.Id);
     Assert.True(row.AnsweredHere && row.TakenOver);
@@ -372,7 +372,7 @@ public sealed class WhatsAppEngineTests : IDisposable
     await w.Settings.EditAsync(hoot.Id, r => r with { CloudSessionId = "c9" });
     a.Stop();
     w.Seen["a"] = w.Clock.Now.AddMinutes(-11);
-    await b.ReconcileAsync();
+    await World.Settled(b);
     var taken = (await w.Settings.RecordsAsync()).Single(r => r.Id == hoot.Id);
     Assert.True(taken.TakenOver && taken.ReaderId == "b" && taken.CloudSessionId == "c9");
     b.Stop();
@@ -461,10 +461,10 @@ public sealed class WhatsAppEngineTests : IDisposable
     var record = Assert.Single(await w.Settings.RecordsAsync());
     Assert.True(record.KeyId == WhatsAppAgentIds.Fingerprint(KeyB) && record.Creator is null && record.Offset is null);
     Assert.DoesNotContain(KeyB, record.ToJson());
-    await a.ReconcileAsync();
+    await World.Settled(a);
     Assert.Empty(a.ReadHere());                                          // the new key has not arrived here: not read
     await keysA.SetKeyAsync(KeyB, added.Id);                             // it arrives through saved passwords
-    await a.ReconcileAsync();
+    await World.Settled(a);
     Assert.Equal(WhatsAppAgentIds.Fingerprint(KeyB), a.Link(added.Id)?.KeyId);
     a.Stop(); b.Stop();
   }
@@ -476,7 +476,7 @@ public sealed class WhatsAppEngineTests : IDisposable
     var added = await a.AddAsync("Phone", KeyA);
     await w.Settings.EditAsync(added.Id, r => r with { Offset = 7 });
     w.Wa.ScriptPolls([WhatsAppPoll.Refused]);
-    await a.ReconcileAsync();
+    await World.Settled(a);
     await World.Until(async () => (await a.AgentsAsync())[0].State == WhatsAppAgentState.Refused);
     var refused = await Assert.ThrowsAsync<WhatsAppProblem>(() => a.ReplaceKeyAsync(added.Id, Refused));
     Assert.Equal(WhatsAppProblem.KeyRefused.Message, refused.Message);
@@ -723,8 +723,10 @@ internal sealed class World : IDisposable
   public WhatsAppInbound Text(string id, string body, double ago = 0) =>
     new(id, "user:1555000111", Clock.Now.AddSeconds(-ago), WhatsAppInboundKind.Text, Text: body);
 
-  /// Which agents this computer reads. A pass that is already running takes a new wish with it and answers it later, so
-  /// the caller's own await is not the end of it.
+  /// One pass to its end. A pass that is already running takes a new wish with it, and that caller's own await is not the
+  /// end of it (nobody in the app waits for it).
+  public static async Task Settled(WhatsAppAgents engine) { await engine.ReconcileAsync(); await Until(() => !engine.Reconciling); }
+  /// Which agents this computer reads.
   public static Task Reads(WhatsAppAgents engine, params string[] ids) => Until(() => engine.ReadHere().SequenceEqual(ids));
   /// Waits (real time, at most 30 s) for something the background loop does.
   public static async Task Until(Func<bool> condition)
