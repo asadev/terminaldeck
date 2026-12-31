@@ -29,6 +29,9 @@ public sealed class LinkGuestTests
     Assert.Equal([1, 2], received);
   }
 
+  // Every wait below ends the moment its event is there. This limit only says when a crowded machine is given up on: 5 s was
+  // too little for the first handshake in the release's own run (31 Dec, run 53001028755).
+  private const int Patience = 60_000;
   private sealed class Guest
   {
     public readonly byte[] ChannelId = RandomNumberGenerator.GetBytes(16);
@@ -51,7 +54,7 @@ public sealed class LinkGuestTests
       pending = start.Pending;
       relay.ToHost.Carry(new RelayPacket(RelayKind.Open, ChannelId, []).Encode());
       relay.ToHost.Carry(new RelayPacket(RelayKind.Data, ChannelId, RelayPacket.FrameHandshake(start.Message)).Encode());
-      await handshake.Task.WaitAsync(TimeSpan.FromSeconds(5));
+      await handshake.Task.WaitAsync(TimeSpan.FromMilliseconds(Patience));
       Link = new LinkGuest(engine, Transport!.ChannelBinding, (message, _) => { Seal(message); return Task.CompletedTask; }, m => Inbox.Enqueue(m), ex => Failed = ex);
     }
 
@@ -98,7 +101,7 @@ public sealed class LinkGuestTests
     var running = connection.RunAsync(relay.HostSocket, stop.Token, keepLinks: true);
     await guest.OpenAsync(me, host.PublicKey, engine ?? new MemoryAnswerEngine(net));
     guest.Seal(LinkKit.Hello(credential, link: true, only: true, platform: "win32"));
-    await Guest.WaitAsync(() => guest.Welcomed, 5_000);
+    await Guest.WaitAsync(() => guest.Welcomed, Patience);
     Assert.True(guest.Welcomed);
     return (connection, guest, app, relay, running, stop);
   }
@@ -131,21 +134,21 @@ public sealed class LinkGuestTests
       Assert.True(guest.Link!.Offered);
       // Sent before the link is up: it waits, in order, and goes on td.ctl.
       await guest.Link.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "test.echo", n = 1 }), CancellationToken.None);
-      await Guest.WaitAsync(() => guest.Inbox.Any(m => m.GetProperty("t").GetString() == "test.echoed"), 5_000);
+      await Guest.WaitAsync(() => guest.Inbox.Any(m => m.GetProperty("t").GetString() == "test.echoed"), Patience);
       Assert.True(guest.Link.Moved);
       Assert.Equal([1], app.Applied());
       // A screen frame (video) on its own channel reaches the guest too.
       var channel = Convert.ToHexStringLower(guest.ChannelId);
       Assert.Equal(true, host.SendDirect(channel, "{\"t\":\"sims.video\",\"id\":\"mac:1\",\"seq\":1}"u8, LinkLane.Still));
-      await Guest.WaitAsync(() => guest.Inbox.Any(m => m.GetProperty("t").GetString() == "sims.video"), 5_000);
+      await Guest.WaitAsync(() => guest.Inbox.Any(m => m.GetProperty("t").GetString() == "sims.video"), Patience);
       Assert.Contains(guest.Inbox, m => m.GetProperty("t").GetString() == "sims.video");
       // Over the relay: the welcome and nothing else.
       Assert.Equal(["welcome"], guest.FromRelayDelivered.Select(m => m.GetProperty("t").GetString()));
       // This PC's relay socket goes (Cloudflare resets it): the other computer stays on the link (§11.4).
       relay.EndHostSocket();
-      await running.WaitAsync(TimeSpan.FromSeconds(5));
+      await running.WaitAsync(TimeSpan.FromMilliseconds(Patience));
       await guest.Link.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "test.echo", n = 2 }), CancellationToken.None);
-      await Guest.WaitAsync(() => app.Applied().Contains(2), 5_000);
+      await Guest.WaitAsync(() => app.Applied().Contains(2), Patience);
       Assert.Equal([1, 2], app.Applied());
       Assert.Null(guest.Failed);
     }
@@ -193,13 +196,13 @@ public sealed class LinkGuestTests
     try
     {
       await guest.Link!.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { t = "test.echo", n = 1 }), CancellationToken.None);
-      await Guest.WaitAsync(() => guest.Inbox.Any(m => m.GetProperty("t").GetString() == "test.echoed"), 5_000);
+      await Guest.WaitAsync(() => guest.Inbox.Any(m => m.GetProperty("t").GetString() == "test.echoed"), Patience);
       Assert.DoesNotContain(engine.Servers!.Servers.SelectMany(s => s.Urls), u => u.StartsWith("http", StringComparison.Ordinal));
       Assert.Contains(engine.Servers.Servers.SelectMany(s => s.Urls), u => u.StartsWith("turns:", StringComparison.Ordinal));
       var channel = Convert.ToHexStringLower(guest.ChannelId);
       Assert.Equal(true, host.SendDirect(channel, "{\"t\":\"test.push\",\"n\":7}"u8, LinkLane.Still));
       Assert.Equal(true, host.SendDirect(channel, "{\"t\":\"sims.video\",\"id\":\"mac:1\",\"seq\":1}"u8, LinkLane.Moving));
-      await Guest.WaitAsync(() => guest.Inbox.Any(m => m.GetProperty("t").GetString() == "sims.video"), 5_000);
+      await Guest.WaitAsync(() => guest.Inbox.Any(m => m.GetProperty("t").GetString() == "sims.video"), Patience);
       await Task.Delay(200);
       Assert.DoesNotContain(guest.Inbox, m => m.GetProperty("t").GetString() == "test.push");
       Assert.Null(guest.Failed);

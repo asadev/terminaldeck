@@ -12,12 +12,12 @@ public interface IGeminiAccountReadiness
 
 // Ask the installed provider to verify/refresh its cached Google login. There
 // is no model prompt, session creation, browser login or copied OAuth secret.
-public sealed class GeminiAccountReadiness : IGeminiAccountReadiness
+public sealed class GeminiAccountReadiness(TimeSpan? patience = null) : IGeminiAccountReadiness
 {
   public async ValueTask<bool> VerifyAsync(ProcessLaunch launch, CancellationToken ct)
   {
     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    deadline.CancelAfter(TimeSpan.FromSeconds(30));
+    deadline.CancelAfter(patience ?? TimeSpan.FromSeconds(30));
     var token = deadline.Token;
     var start = new ProcessStartInfo(launch.Executable)
     {
