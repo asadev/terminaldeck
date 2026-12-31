@@ -32,7 +32,7 @@ public sealed partial class ShellWindow
       presenter.Restore();
       var first = Model.AddDraft("codex", dataRoot.DirectoryPath, SessionPresentation.Terminal);
       var second = Model.AddDraft("claude", dataRoot.DirectoryPath, SessionPresentation.Chat);
-      first.SetAppearance("Deck Dev", null, "Decker"); second.SetAppearance("ClaudeCRM", null, "Alex");
+      first.SetAppearance("Deck Lab", null, "Decker"); second.SetAppearance("ClaudeCRM", null, "Alex");
       SelectSessionWindow(first);
       await WaitForTerminalsAsync().WaitAsync(TimeSpan.FromSeconds(40));
       await CreateWindowAsync(first.Id, "browser");

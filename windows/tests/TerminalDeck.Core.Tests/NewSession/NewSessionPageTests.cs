@@ -13,7 +13,7 @@ public sealed class NewSessionPageTests
   private sealed class Store<T> : IStateStore<T> { public T? Value; public T? Load() => Value; public void Save(T state) => Value = state; }
 
   private static NewSessionWorld World(string[]? projects = null, NewSessionAgent[]? agents = null, Dictionary<string, string[]>? accounts = null, string defaultProvider = "claude") =>
-    new(projects ?? ["imatch", "site"], agents ?? [new("decker", "Decker", "imatch", "claude", Lead: true), new("hand", "Hand", "imatch", "codex"), new("free", "Free", ProjectIdentity.IndependentId, "gemini")],
+    new(projects ?? ["imaple", "site"], agents ?? [new("decker", "Decker", "imaple", "claude", Lead: true), new("hand", "Hand", "imaple", "codex"), new("free", "Free", ProjectIdentity.IndependentId, "gemini")],
       ["claude", "codex", "gemini", "shell"],
       provider => (accounts ?? new() { ["claude"] = ["c1", "c2"], ["codex"] = ["x1"], ["gemini"] = [] }).GetValueOrDefault(provider) ?? [],
       provider => provider == "claude" ? "c2" : null, defaultProvider);
@@ -28,7 +28,7 @@ public sealed class NewSessionPageTests
   [Fact]
   public void The_last_start_presets_every_choice()
   {
-    var last = new NewSessionStart("imatch", "hand", "codex", "x1", "gpt-5.5", "high", "terminal");
+    var last = new NewSessionStart("imaple", "hand", "codex", "x1", "gpt-5.5", "high", "terminal");
     Assert.Equal(last, NewSessionPresets.Resolve(last, World()));
   }
 
@@ -46,7 +46,7 @@ public sealed class NewSessionPageTests
   [Fact]
   public void New_session_pressed_in_a_project_starts_there()
   {
-    var last = new NewSessionStart("imatch", "decker", "claude", "c1", null, null, "chat");
+    var last = new NewSessionStart("imaple", "decker", "claude", "c1", null, null, "chat");
     var start = NewSessionPresets.Resolve(last, World(), "site");
     Assert.Equal("site", start.ProjectId);
     Assert.Null(start.AgentId);
@@ -56,7 +56,7 @@ public sealed class NewSessionPageTests
   public void An_agent_brings_its_AI_and_No_agent_keeps_the_AI()
   {
     var world = World();
-    var start = NewSessionPresets.Resolve(new("imatch", null, "claude", "c1", "opus", "high", "chat"), world);
+    var start = NewSessionPresets.Resolve(new("imaple", null, "claude", "c1", "opus", "high", "chat"), world);
     var withHand = NewSessionPresets.WithAgent(start, "hand", world);
     Assert.Equal("codex", withHand.Provider); Assert.Equal("hand", withHand.AgentId); Assert.Equal("x1", withHand.AccountId);
     Assert.Null(withHand.Model);
@@ -67,7 +67,7 @@ public sealed class NewSessionPageTests
   [Fact]
   public void The_lead_is_listed_first_and_independent_agents_are_offered_everywhere()
   {
-    var names = NewSessionPresets.AgentsFor("imatch", World()).Select(a => a.Name).ToArray();
+    var names = NewSessionPresets.AgentsFor("imaple", World()).Select(a => a.Name).ToArray();
     Assert.Equal(new[] { "Decker", "Free", "Hand" }, names);
     Assert.Equal(new[] { "Free" }, NewSessionPresets.AgentsFor("site", World()).Select(a => a.Name).ToArray());
   }
@@ -88,7 +88,7 @@ public sealed class NewSessionPageTests
   public void Changing_project_lets_go_of_an_agent_from_another_project()
   {
     var world = World();
-    var start = NewSessionPresets.WithAgent(NewSessionPresets.Resolve(new("imatch", null, "claude", "c1", null, null, "chat"), world), "decker", world);
+    var start = NewSessionPresets.WithAgent(NewSessionPresets.Resolve(new("imaple", null, "claude", "c1", null, null, "chat"), world), "decker", world);
     Assert.Null(NewSessionPresets.WithProject(start, "site", world).AgentId);
     var free = NewSessionPresets.WithAgent(start, "free", world);
     Assert.Equal("free", NewSessionPresets.WithProject(free, "site", world).AgentId);
@@ -164,7 +164,7 @@ public sealed class NewSessionPageTests
     var last = new Store<NewSessionStart>(); var draft = new Store<NewSessionDraft>();
     var memory = new NewSessionMemory(last, draft);
     Assert.Null(memory.Last()); Assert.Equal("", memory.Draft());
-    var start = new NewSessionStart("imatch", "decker", "claude", "c1", "opus", "high", "chat");
+    var start = new NewSessionStart("imaple", "decker", "claude", "c1", "opus", "high", "chat");
     memory.Remember(start); memory.KeepDraft("half a thought");
     Assert.Equal(start, memory.Last()); Assert.Equal("half a thought", memory.Draft());
   }

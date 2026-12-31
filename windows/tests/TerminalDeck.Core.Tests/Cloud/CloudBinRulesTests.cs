@@ -28,7 +28,7 @@ public sealed class CloudBinRulesTests
 
   [Fact] public async Task LinesNewestFirstAndNamedByDevice()
   {
-    var r = new Reader { Bin = [Line("a", "Lead", 1_000), Line("b", "12 notes in Deck Dev", 5_000, "MacBook Pro", ai: true, count: 12)] };
+    var r = new Reader { Bin = [Line("a", "Lead", 1_000), Line("b", "12 notes in Deck Lab", 5_000, "MacBook Pro", ai: true, count: 12)] };
     var rules = r.Rules(); await rules.RefreshAsync();
     Assert.Equal(["b", "a"], rules.Shown().Select(l => l.Id));
     Assert.Equal("Removed by an AI on MacBook Pro", rules.Shown()[0].Title);

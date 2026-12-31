@@ -22,9 +22,9 @@ public sealed class CloudDeviceNamesTests : IDisposable
 
   [Fact] public void ADeviceWithANameWithoutOneAndWithAnEmptyOne()
   {
-    Assert.Equal("Mac mini", Device("imatch-mac-mini", "macos", " Mac mini ").DisplayName);
-    Assert.Equal("imatch-mac-mini", Device("imatch-mac-mini", "macos", null).DisplayName);
-    Assert.Equal("imatch-mac-mini", Device("imatch-mac-mini", "macos", "  ").DisplayName);
+    Assert.Equal("Mac mini", Device("imaple-mac-mini", "macos", " Mac mini ").DisplayName);
+    Assert.Equal("imaple-mac-mini", Device("imaple-mac-mini", "macos", null).DisplayName);
+    Assert.Equal("imaple-mac-mini", Device("imaple-mac-mini", "macos", "  ").DisplayName);
     Assert.Equal("Mac", Device("", "macos", "").DisplayName);
     Assert.Equal("PC", Device(" ", "windows", null).DisplayName);
     Assert.Equal("iPhone", Device("", "ios", null).DisplayName);

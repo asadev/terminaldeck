@@ -348,16 +348,16 @@ public sealed class CloudContentsTests
   public async Task Listing_FoldersFirstWithCounts_SearchFindsBelow_OpenReads()
   {
     var contents = new CloudContents(() => true, Person);
-    contents.Register(new Source(CloudContentsKind.CloudFolder, null, ("Deck Dev/Lead/one.md", "one.md"), ("Deck Dev/two.md", "two.md"), ("Pictures/cat.png", "cat.png"),
+    contents.Register(new Source(CloudContentsKind.CloudFolder, null, ("Deck Lab/Lead/one.md", "one.md"), ("Deck Lab/two.md", "two.md"), ("Pictures/cat.png", "cat.png"),
       ("top.txt", "top.txt")));
     var snap = await contents.ReadAsync();
     var top = snap.List(CloudContentsKind.CloudFolder, []);
-    Assert.Equal(["Deck Dev", "Pictures"], top.Folders.Select(f => f.Name));
+    Assert.Equal(["Deck Lab", "Pictures"], top.Folders.Select(f => f.Name));
     Assert.Equal([2, 1], top.Folders.Select(f => f.Items));
     Assert.Equal(["top.txt"], top.Items.Select(i => i.Name));
-    var deck = snap.List(CloudContentsKind.CloudFolder, ["Deck Dev"]);
+    var deck = snap.List(CloudContentsKind.CloudFolder, ["Deck Lab"]);
     Assert.Equal(["Lead"], deck.Folders.Select(f => f.Name));
-    Assert.Equal(["Deck Dev", "Lead"], deck.Folders[0].Path);
+    Assert.Equal(["Deck Lab", "Lead"], deck.Folders[0].Path);
     Assert.Equal(["two.md"], deck.Items.Select(i => i.Name));
     var found = snap.List(CloudContentsKind.CloudFolder, [], "lead");
     Assert.Empty(found.Folders);

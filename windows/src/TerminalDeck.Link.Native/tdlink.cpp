@@ -51,7 +51,7 @@ namespace {
 
 // ---- no audio ------------------------------------------------------------------------------------------------------
 // libwebrtc's factory always opens the PC's audio devices (its voice engine needs an audio device module), even for a
-// link that only carries data. Measured on a PC (2 Nov, saba-pc): the audio stack (MMDevApi, AudioSes, the voice
+// link that only carries data. Measured on a PC (2 Nov, test-pc): the audio stack (MMDevApi, AudioSes, the voice
 // capture echo canceller) left the process unable to exit. Terminal Deck never sends sound, so libwebrtc's own
 // CoCreateInstance (its import, nobody else's) is pointed here: the audio device enumerator it gets has no devices,
 // and the echo canceller does not exist. The audio device module then starts with nothing to open.
@@ -211,7 +211,7 @@ void Lane::OnMessage(const char* buffer, int length, bool) {
 // a lock), so a closed link's memory is kept a while before it goes. For the same reason the observers are never
 // DE-registered: RTCPeerConnectionImpl::OnIceCandidate checks observer_ and then reads it again to call it (m150,
 // libwebrtc.dll RVA 0x1a8e9), so a de-register from another thread in between was a null call that killed the
-// process (review 25: saba-pc testhost, W8A, a phone dropping while candidates were still being gathered). A closed
+// process (review 25: test-pc testhost, W8A, a phone dropping while candidates were still being gathered). A closed
 // link's callbacks see closed and return; its memory outlives them (Retire). After those 30 s no callback can still be
 // on its way, so the observers are de-registered then, just before the memory goes (Security, Windows re-check 2): no
 // freed Link or Lane ever stays registered with libwebrtc.

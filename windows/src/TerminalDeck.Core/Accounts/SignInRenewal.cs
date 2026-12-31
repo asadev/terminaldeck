@@ -6,7 +6,7 @@ namespace TerminalDeck.Core.Accounts;
 // old renewal token (the server retires it at once) and only then saves the new
 // pair. A process stopped between those two steps loses the only valid token; the
 // next Claude start is refused ("invalid_grant") and Claude Code itself blanks the
-// sign-in. saba-pc, 1 Nov: both Claude logins blanked this way while the app was
+// sign-in. test-pc, 1 Nov: both Claude logins blanked this way while the app was
 // restarting for updates and ending its helper Claudes the moment they answered.
 // So an AI helper is never stopped while a renewal is in progress.
 public static class SignInRenewal

@@ -10,7 +10,7 @@ public sealed class ConnectedTasksTests
   {
     public List<(string Tool, JsonElement Args)> Calls = [];
     public static JsonElement Schema(object value) => JsonSerializer.SerializeToElement(value);
-    public ValueTask<IReadOnlyList<ConnectedTaskServer>> ServersAsync(CancellationToken ct) => ValueTask.FromResult<IReadOnlyList<ConnectedTaskServer>>([new("saved-server", "iLoop", "https://fixture.invalid/mcp")]);
+    public ValueTask<IReadOnlyList<ConnectedTaskServer>> ServersAsync(CancellationToken ct) => ValueTask.FromResult<IReadOnlyList<ConnectedTaskServer>>([new("saved-server", "iLeaf", "https://fixture.invalid/mcp")]);
     public ValueTask<IReadOnlyList<McpRemoteTool>> ToolsAsync(string server, CancellationToken ct) => ValueTask.FromResult<IReadOnlyList<McpRemoteTool>>([
       new("list_tasks", Schema(new { type = "object", properties = new { limit = new { type = "integer" }, include_done = new { type = "boolean" } }, additionalProperties = false })),
       new("get_task", Schema(new { type = "object", properties = new { task_id = new { type = "string" } }, required = new[] { "task_id" } })),
@@ -28,10 +28,10 @@ public sealed class ConnectedTasksTests
       });
     }
   }
-  [Fact] public async Task ILoopShapeIsDiscoveredFromSavedMcpAndReadsPreserveExternalWords()
+  [Fact] public async Task ILeafShapeIsDiscoveredFromSavedMcpAndReadsPreserveExternalWords()
   {
     var f = new TaskFixture(); var gateway = new Gateway(); var service = new ConnectedTasksService(new MemoryStore<ConnectedTasksState>(), gateway, f.Projects);
-    var system = await service.ConnectExistingAsync("iLoop", "https://fixture.invalid/mcp", "sample", "off");
+    var system = await service.ConnectExistingAsync("iLeaf", "https://fixture.invalid/mcp", "sample", "off");
     var row = Assert.Single(await service.ListAsync(system.Id)); Assert.Equal("Open", row.Status); Assert.True(row.AssignedToMe);
     Assert.Equal(200, gateway.Calls[0].Args.GetProperty("limit").GetInt32()); Assert.Equal(2, (await service.ListAsync(system.Id, includeDone: true)).Count);
     var task = await service.GetAsync(system.Id, row.Id); Assert.Equal("Keep the external system's words.", task.GetProperty("description").GetString());
@@ -42,7 +42,7 @@ public sealed class ConnectedTasksTests
   [Fact] public async Task ExternalWritesNeedEnabledChangesAndCurrentAuthorityAfterDiscovery()
   {
     var f = new TaskFixture(); var gateway = new Gateway(); var service = new ConnectedTasksService(new MemoryStore<ConnectedTasksState>(), gateway, f.Projects);
-    var system = await service.ConnectExistingAsync("iLoop", "https://fixture.invalid/mcp", "sample", "ask");
+    var system = await service.ConnectExistingAsync("iLeaf", "https://fixture.invalid/mcp", "sample", "ask");
     await Assert.ThrowsAsync<InvalidOperationException>(async () => await service.UpdateAsync(system.Id, "remote-one", "Closed", null, null, false,
       current: _ => throw new InvalidOperationException("Permission changed.")));
     Assert.Empty(gateway.Calls);

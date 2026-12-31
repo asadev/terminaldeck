@@ -7,7 +7,7 @@ public sealed class KeeperBuildTests
   private const string Older = @"C:\Program Files\WindowsApps\TerminalDeck_0.20.3.1_x64__6wvt5fg33ztg8\keeper\20261102080815344\TerminalDeck.Keeper.exe";
   private const string Own = @"C:\Program Files\WindowsApps\TerminalDeck_0.20.4.1_x64__6wvt5fg33ztg8\keeper\20261102154340513\TerminalDeck.Keeper.exe";
 
-  // 3 Nov, umar-pc: the 0.20.4.1 app ran on 0.20.3.1's keeper because Windows applied the update itself.
+  // 3 Nov, test-pc: the 0.20.4.1 app ran on 0.20.3.1's keeper because Windows applied the update itself.
   [Fact]
   public void OnlyAnOlderBuildsKeeperMovesToThisBuild()
   {

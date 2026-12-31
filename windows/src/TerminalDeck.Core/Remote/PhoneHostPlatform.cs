@@ -17,7 +17,7 @@ public interface ISystemActivityReader
 }
 
 // A Terminal Deck session's worker process: the processes under it are counted
-// as that session ("Deck Dev · build") on the Activity page.
+// as that session ("Deck Lab · build") on the Activity page.
 public sealed record ActivitySessionRoot(int ProcessId, long StartedUtcTicks, string Label);
 
 // "This PC" on the phone's Devices page: the same `mac:<n>` rows and

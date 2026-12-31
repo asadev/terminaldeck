@@ -12,9 +12,9 @@ public sealed class WorkspaceTextTests
 
   [Fact] public void FolderLocationKeepsItsPathAndOnlyShortensTheActualHome()
   {
-    Assert.Equal("~\\Deck Dev", WorkspaceText.HomePath("C:\\Users\\Asad\\Deck Dev", "C:\\Users\\Asad"));
-    Assert.Equal("D:\\Deck Dev", WorkspaceText.HomePath("D:\\Deck Dev", "C:\\Users\\Asad"));
-    Assert.Equal("C:\\Users\\Asad2\\Deck Dev", WorkspaceText.HomePath("C:\\Users\\Asad2\\Deck Dev", "C:\\Users\\Asad"));
+    Assert.Equal("~\\Deck Lab", WorkspaceText.HomePath("C:\\Users\\Asad\\Deck Lab", "C:\\Users\\Asad"));
+    Assert.Equal("D:\\Deck Lab", WorkspaceText.HomePath("D:\\Deck Lab", "C:\\Users\\Asad"));
+    Assert.Equal("C:\\Users\\Asad2\\Deck Lab", WorkspaceText.HomePath("C:\\Users\\Asad2\\Deck Lab", "C:\\Users\\Asad"));
   }
 
   private static double Measure(string value) => new StringInfo(value).LengthInTextElements;

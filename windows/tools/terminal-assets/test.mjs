@@ -4,7 +4,7 @@ import { mkdir } from 'node:fs/promises'
 import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 import path from 'node:path'
-const shots = path.join(homedir(), 'Deck Dev/notes/windows/terminal')
+const shots = path.join(process.env.TMPDIR ?? '/tmp', 'terminal-assets')
 await mkdir(shots, { recursive: true })
 const browser = await chromium.launch({ headless: true, executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' })
 const page = await browser.newPage({ viewport: { width: 900, height: 600 } })

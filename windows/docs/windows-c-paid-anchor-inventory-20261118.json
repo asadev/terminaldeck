@@ -1,7 +1,7 @@
 {
   "date": "2026-11-18",
   "kind": "source inventory only; not runtime or screenshot evidence",
-  "input": "/Users/imatch/Deck Dev/code/td-ship-0230/RESULT.md:254-298",
+  "input": "RESULT.md:254-298",
   "inputCaveat": "The consolidated Mac report retains original lane line numbers and some stale descriptions. Number/path identities are retained; feature names here follow the corresponding consumer. No Mac source is changed.",
   "rules": {
     "off": "all existing tools/commands/capabilities preserved; subscription row/page/tool hidden even offer=true",

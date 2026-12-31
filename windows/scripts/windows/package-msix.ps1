@@ -1,6 +1,6 @@
 <#
   Builds the signed Windows installer (TerminalDeck-<version>-x64.msix) from this source, the same way the
-  private release PC did (tools/win/release-real.ps1 on saba-pc, up to 0.21.2.0), on any Windows machine with the
+  private release PC did (tools/win/release-real.ps1 on test-pc, up to 0.21.2.0), on any Windows machine with the
   .NET SDK from global.json, Visual Studio (C++ x64 tools + Windows App SDK workload) and the Windows SDK.
   GitHub's windows-2025 runners have all of these; .github/workflows/windows-release.yml calls this script.
 

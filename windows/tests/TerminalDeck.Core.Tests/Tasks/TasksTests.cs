@@ -151,7 +151,7 @@ public sealed class TasksTests
   }
   [Fact] public void ConnectedTaskLinkIsSavedAtomicallyAndDuplicateHandoffsDoNotLeaveExtraTasks()
   {
-    var f = new TaskFixture(); var link = new ConnectedTaskLink("iloop", "remote-one");
+    var f = new TaskFixture(); var link = new ConnectedTaskLink("ileaf", "remote-one");
     var task = f.Tasks.Create(new("Connected task", ProjectId: "sample"), TaskActor.Owner, link);
     Assert.Equal(link, task.Connected);
     Assert.Throws<InvalidOperationException>(() => f.Tasks.Create(new("Duplicate", ProjectId: "sample"), TaskActor.Owner, link));

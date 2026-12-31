@@ -30,7 +30,7 @@ public sealed partial class ShellWindow
     {
       await Ready; using var sizing = new W13RenderWindow(this);
       var projectFolder = Path.Combine(Path.GetDirectoryName(dataRoot.DirectoryPath)!, "project"); Directory.CreateDirectory(projectFolder);
-      var project = Runtime.Projects.Save(new("task-proof", "Deck Dev", [projectFolder]));
+      var project = Runtime.Projects.Save(new("task-proof", "Deck Lab", [projectFolder]));
       var agent = Runtime.Agents.Save(new("task-proof-agent", "Codex", "codex", ProjectId: project.Id, Icon: "chart.bar@green"));
       var task = Runtime.Tasks.Create(new("Compile both configurations", "Build Debug and Release, then compare the task popup with the reference.\n\nKeep the existing sessions and project data.", project.Id, projectFolder, Status: "Working on it"), TaskActor.Owner);
       await Runtime.Tasks.CommentAsync(task.Id, "I started on both configurations. The task popup is ready for review.", new(agent.Id, agent.Name, "agent"));

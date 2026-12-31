@@ -503,7 +503,7 @@ public sealed partial class AppRuntime : IAsyncDisposable
     handover.Done();
     await ReconnectAsync(); await RefreshSessionsAsync(); Changed?.Invoke();
   });
-  // The running session keeper is an older build's (3 Nov, umar-pc: 0.20.3.1's keeper under the 0.20.4.1 app). Windows can
+  // The running session keeper is an older build's (3 Nov, test-pc: 0.20.3.1's keeper under the 0.20.4.1 app). Windows can
   // apply an update by itself (staged in the background, registered at sign-in) while the app is closed and the keeper
   // runs on outside the package; the reopened app then sees no update to apply, so the handover never ran and the old
   // keeper kept serving every session. True when the supervisor on record is alive and its build stamp is older than this

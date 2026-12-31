@@ -9,7 +9,7 @@ public sealed class SessionDraftTests
   [InlineData("SHELL", true, "old@example.test", "Old account", "")]
   [InlineData("codex", false, "old@example.test", "Work", "Work")]
   [InlineData("codex", true, "work@example.test", "Work", "Work")]
-  [InlineData("claude", true, "personal@example.test", "Imza Premium", "Imza Premium")]
+  [InlineData("claude", true, "personal@example.test", "Shop Premium", "Shop Premium")]
   [InlineData("claude", true, "fallback@example.test", "", "fallback")]
   [InlineData("claude", true, "fallback@example.test", "   ", "fallback")]
   [InlineData("claude", true, null, "Work", "Work")]
