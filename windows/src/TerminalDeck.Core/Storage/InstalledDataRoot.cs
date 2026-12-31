@@ -12,15 +12,19 @@ public sealed record InstalledDataRoot(string MachineName, string DirectoryPath)
   {
     var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
     foreach (var name in new[] { "TerminalDeck", "TerminalDeckStable" })
-      if (string.Equals(full, Path.Combine(PackageLocalCache(userProfile), "Local", name), StringComparison.OrdinalIgnoreCase))
-        return Path.GetFullPath(Path.Combine(userProfile, "AppData", "Local", name));
+    {
+      var logical = Path.GetFullPath(Path.Combine(userProfile, "AppData", "Local", name));
+      var package = Path.Combine(PackageLocalCache(userProfile), "Local", name);
+      // Also when these folders lie behind a link: keys, pipes and saved sign-ins keep their one name.
+      if (new[] { logical, package }.Any(place => string.Equals(full, place, StringComparison.OrdinalIgnoreCase) || string.Equals(full, RealFolder.Of(place), StringComparison.OrdinalIgnoreCase))) return logical;
+    }
     return full;
   }
   public static bool IsInstalledPath(string path, string userProfile)
   {
     var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
     foreach (var name in new[] { "TerminalDeck", "TerminalDeckStable" })
-      foreach (var root in new[] { Path.GetFullPath(Path.Combine(userProfile, "AppData", "Local", name)), Path.Combine(PackageLocalCache(userProfile), "Local", name) })
+      foreach (var root in new[] { Path.GetFullPath(Path.Combine(userProfile, "AppData", "Local", name)), Path.Combine(PackageLocalCache(userProfile), "Local", name) }.SelectMany(place => new[] { place, RealFolder.Of(place) }))
         if (string.Equals(full, root, StringComparison.OrdinalIgnoreCase) || full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return true;
     return false;
   }

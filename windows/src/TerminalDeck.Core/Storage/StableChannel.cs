@@ -57,13 +57,16 @@ public static class StableChannel
       // canonical namespace is unchanged, including the private credential name.
       if (explicitPath is not null)
       {
+        explicitPath = RealFolder.Of(explicitPath);
         var requested = AppDataRoot.Installed(explicitPath, userProfile);
         var namespacePath = InstalledDataRoot.NamespacePath(requested.DirectoryPath, userProfile);
         var canonicalPhysical = !string.Equals(namespacePath, requested.DirectoryPath, StringComparison.OrdinalIgnoreCase);
         if ((canonicalPhysical || string.Equals(requested.DirectoryPath, LegacyRoot(userProfile).DirectoryPath, StringComparison.OrdinalIgnoreCase)) && HasSavedState(requested.DirectoryPath)) root = requested;
       }
+      // One place for the whole run: behind a link only its real place is used from here on.
+      root = AppDataRoot.Installed(RealFolder.Of(root.DirectoryPath), userProfile);
     }
-    if (explicitPath is not null && !string.Equals(AppDataRoot.Explicit(explicitPath).DirectoryPath, root.DirectoryPath, StringComparison.OrdinalIgnoreCase))
+    if (explicitPath is not null && !string.Equals(AppDataRoot.Explicit(RealFolder.Of(explicitPath)).DirectoryPath, root.DirectoryPath, StringComparison.OrdinalIgnoreCase))
       throw new ArgumentException("The stable channel uses its own saved-data folder.");
     var pinned = installedRoots.GetOrAdd(key, root);
     if (!string.Equals(root.DirectoryPath, pinned.DirectoryPath, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("This process already selected another installed data folder.");
