@@ -16,6 +16,15 @@ public sealed record YourCloudActions(bool Open, bool BinCloud, bool BinEverywhe
 
 public static class YourCloudRules
 {
+  public static CloudContentsSnapshot ApplyResult(CloudContentsSnapshot snapshot, CloudContentsResult result)
+  {
+    var changed = result.ChangedRows.ToDictionary(r => (r.Kind, r.Id));
+    var removed = result.RemovedRows.Select(r => (r.Kind, r.Id)).ToHashSet();
+    var rows = snapshot.Rows.Where(r => !removed.Contains((r.Kind, r.Id)))
+      .Select(r => changed.GetValueOrDefault((r.Kind, r.Id)) ?? r).ToArray();
+    return snapshot with { Rows = rows, Places = snapshot.Places.Select(p => p with { Count = rows.Count(r => r.Kind == p.Kind) }).ToArray() };
+  }
+
   public const string CodeTitle = "Code", BinTitle = "Bin", PutBackAll = "Put back all", DeleteForGood = "Delete for good",
     BringBack = "Bring back", PutInCloudAgain = "Put in Cloud again", BinCloud = "Cloud", BinEverywhere = "Everywhere", Open = "Open",
     BinInfo = "Items in the Bin are deleted for good after 30 days. Put back brings them back on every device.";

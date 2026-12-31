@@ -237,7 +237,8 @@ public static class CloudBootFilesDisk
   }
 
   /// The boot files of one place by the list: only the listed top-level files and the listed folders are opened.
-  public static Walk Scan(string root, CloudBootFilesPlaceKind kind)
+  public static Walk Scan(string root, CloudBootFilesPlaceKind kind) => Scan(root, kind, null);
+  internal static Walk Scan(string root, CloudBootFilesPlaceKind kind, Func<string, CloudBootFilesRefusal?>? nameRule)
   {
     var walk = new Walk();
     if (!Directory.Exists(root)) { walk.Gap("unreachable"); return walk; }
@@ -248,7 +249,7 @@ public static class CloudBootFilesDisk
       {
         case null: walk.Gap("unreadable"); break;
         case Lookup.Twin: walk.Gap("twin"); break;
-        case Lookup.Exact: Take(info!, name, kind, walk); break;
+        case Lookup.Exact: Take(info!, name, kind, walk, nameRule); break;
       }
     }
     // Setup files by exact path (`.claude/settings.json`, ...): only their own folder is opened, never through a link.
@@ -263,7 +264,7 @@ public static class CloudBootFilesDisk
         {
           case null: walk.Gap("unreadable"); break;
           case Lookup.Twin: walk.Gap("twin"); break;
-          case Lookup.Exact: Take(info!, path, kind, walk); break;
+          case Lookup.Exact: Take(info!, path, kind, walk, nameRule); break;
         }
       }
       catch (Stop stop)
@@ -275,7 +276,7 @@ public static class CloudBootFilesDisk
     {
       try
       {
-        if (Descend(root, folder.Split('/'), create: false) is { } opened) ScanFolder(opened, folder + "/", kind, 1, walk);
+        if (Descend(root, folder.Split('/'), create: false) is { } opened) ScanFolder(opened, folder + "/", kind, 1, walk, nameRule);
       }
       catch (Stop stop)
       {
@@ -284,7 +285,7 @@ public static class CloudBootFilesDisk
     }
     return walk;
   }
-  private static void ScanFolder(string folder, string prefix, CloudBootFilesPlaceKind kind, int depth, Walk walk)
+  private static void ScanFolder(string folder, string prefix, CloudBootFilesPlaceKind kind, int depth, Walk walk, Func<string, CloudBootFilesRefusal?>? nameRule)
   {
     FileSystemInfo[] listed;
     try { listed = new DirectoryInfo(folder).EnumerateFileSystemInfos().OrderBy(i => i.Name, StringComparer.Ordinal).ToArray(); }
@@ -294,18 +295,18 @@ public static class CloudBootFilesDisk
     {
       var relative = prefix + info.Name;
       if (!folds.Add(Fold(info.Name))) { walk.Gap("twin"); continue; }
-      if (info is not DirectoryInfo || IsLink(info)) { Take(info, relative, kind, walk); continue; }
+      if (info is not DirectoryInfo || IsLink(info)) { Take(info, relative, kind, walk, nameRule); continue; }
       if (info.Name.StartsWith('.')) { walk.Exclude("hidden"); continue; }
       var lower = info.Name.ToLowerInvariant();
       if (CloudBootFilesFormat.NeverFolderNames.Contains(lower)) { walk.Exclude("never"); continue; }
       if (CloudBootFilesFormat.RebuildableFolderNames.Contains(lower)) { walk.Exclude("rebuildable"); continue; }
       if (depth >= CloudBootFilesFormat.MaximumFolderDepth) { walk.Gap("too-deep"); continue; }
-      ScanFolder(info.FullName, relative + "/", kind, depth + 1, walk);
+      ScanFolder(info.FullName, relative + "/", kind, depth + 1, walk, nameRule);
     }
   }
-  private static void Take(FileSystemInfo info, string relative, CloudBootFilesPlaceKind kind, Walk walk)
+  private static void Take(FileSystemInfo info, string relative, CloudBootFilesPlaceKind kind, Walk walk, Func<string, CloudBootFilesRefusal?>? nameRule)
   {
-    if (CloudBootFilesFormat.Refusal(kind, relative) is { } refusal)
+    if ((nameRule is null ? CloudBootFilesFormat.Refusal(kind, relative) : nameRule(relative)) is { } refusal)
     {
       switch (refusal)
       {

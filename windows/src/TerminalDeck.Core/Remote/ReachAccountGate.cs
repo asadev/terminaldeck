@@ -37,6 +37,9 @@ public sealed class ReachAccountGate
     /// yet). Refused for good; forgotten (with its pin) once a list at least as new no longer lists it as usable.
     public Dictionary<string, string> Announced { get; set; } = [];
     public List<Connection> Recent { get; set; } = [];
+    // Possible service publications, kept until a withdrawal is acknowledged.
+    // Saving them with the switch closes the restart window after an off press.
+    public List<ReachPresenceTarget> PresenceTargets { get; set; } = [];
     public State Copy() => JsonSerializer.Deserialize<State>(JsonSerializer.SerializeToUtf8Bytes(this, Json), Json)!;
   }
   internal sealed record SettingsFile(bool Enabled, string Policy);
@@ -82,6 +85,7 @@ public sealed class ReachAccountGate
       var loaded = JsonSerializer.Deserialize<State>(File.ReadAllBytes(file), Json);
       if (loaded?.Settings is null) return new();
       loaded.Pins ??= []; loaded.RemovedHere ??= []; loaded.ApprovedHere ??= []; loaded.Announced ??= []; loaded.Recent ??= [];
+      loaded.PresenceTargets ??= [];
       return loaded;
     }
     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException) { return new(); }
@@ -121,6 +125,23 @@ public sealed class ReachAccountGate
 
   public ReachSettings Settings() { lock (gate) return Read(state.Settings); }
 
+  internal IReadOnlyList<ReachPresenceTarget> PresenceTargets() { lock (gate) return state.PresenceTargets.ToArray(); }
+  internal void RememberPresence(ReachPresenceTarget target)
+  {
+    lock (gate)
+    {
+      if (state.PresenceTargets.Contains(target)) return;
+      var next = state.Copy(); next.PresenceTargets.Add(target); Save(next);
+    }
+  }
+  internal void ConfirmWithdrawn(ReachPresenceTarget target)
+  {
+    lock (gate)
+    {
+      var next = state.Copy(); next.PresenceTargets.RemoveAll(p => p == target); Save(next);
+    }
+  }
+
   public Snapshot Snap(string? machineDeviceId = null)
   {
     lock (gate) return new(Read(state.Settings), roster?.Value.Devices.Where(d => d.DeviceId != machineDeviceId).ToArray(),
@@ -137,6 +158,11 @@ public sealed class ReachAccountGate
       var current = Read(state.Settings);
       if (on && !current.Enabled && remoteInputJustNow()) throw new ReachRemoteInputException();
       var next = state.Copy(); next.Settings = new(on, ReachWire.PolicyText(current.Policy));
+      if (!on && service.SignedInAccount() is { } account && service.MachineDeviceId() is { } device)
+      {
+        var target = new ReachPresenceTarget(account, device);
+        if (!next.PresenceTargets.Contains(target)) next.PresenceTargets.Add(target);
+      }
       Save(next);
       if (!on) { roster = null; rosterStale = false; knocks.Clear(); }
     }

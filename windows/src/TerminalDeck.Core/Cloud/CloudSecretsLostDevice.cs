@@ -75,7 +75,7 @@ public sealed partial class CloudSecretsHandover
       var recovery = new CloudRecoveryKeys(entropy, subject);
       var recoveryEnvelope = recovery.SealPlaceholder(subject, version, epoch);
       var (envelope, canaryHash) = CloudKeyWrap.Wrap(root, subject, Device, epoch, version, Device.DeviceId, sign);
-      var verified = ReadBook();
+      var verified = ReadKeyChangeBook();
       var planned = new List<(CloudSecretsRotateCopy Copy, string Name)>();
       foreach (var id in due.Holders.Select(h => h.ToLowerInvariant()).Distinct().Order(StringComparer.Ordinal))
       {
@@ -96,7 +96,7 @@ public sealed partial class CloudSecretsHandover
           log("saved passwords: key change: no copy for a browser after a sign-out from another device; it asks again by itself");
           continue;
         }
-        if (verified?.WrapKeyVerified(target) != true)
+        if (!verified.WrapKeyVerified(target))
         {
           log("saved passwords: key change: no copy for " + pinned.Name + ": its own signature over its key was not checked here; it asks again by itself");
           continue;
@@ -179,11 +179,17 @@ public sealed partial class CloudSecretsHandover
   {
     var keys = ids.Select(i => CloudSecretsHandOverBook.Key(i, epoch)).ToHashSet(StringComparer.Ordinal);
     if (keys.Count == 0) return;
-    var book = ReadBook() ?? new CloudSecretsHandOverBook();
+    var book = ReadKeyChangeBook();
     if (keep) book.Answered.AddRange(keys.Where(k => !book.Answered.Contains(k)).Order(StringComparer.Ordinal));
     else book.Answered.RemoveAll(keys.Contains);
     book.TrimAnswered();
     local.SaveBook(book);
+  }
+  private CloudSecretsHandOverBook ReadKeyChangeBook()
+  {
+    if (ReadBook() is { } book) return book;
+    log("saved passwords: key change: settings_unreadable");
+    throw new CloudFailure("unavailable");
   }
 
   /// B4: this PC was signed out by ANOTHER device (the service said `device_revoked` with who and when, twice). This

@@ -24,6 +24,7 @@ internal sealed class RemoteSessionHeader : Grid
   private JsonElement controls, accounts;
   private bool refreshing;
   private bool cProof;
+  private string? explicitTitle;
   private readonly TextBlock provider = new() { FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
   internal RemoteSessionHeader(OtherComputersService service, string computer, string session, bool chat, Action<string> notice)
   {
@@ -52,7 +53,11 @@ internal sealed class RemoteSessionHeader : Grid
         {
           var input = new TextBox { Text = title.Text, MaxLength = 120, PlaceholderText = "Session name" };
           var dialog = new ContentDialog { XamlRoot = XamlRoot, RequestedTheme = ActualTheme, Title = "Rename session", Content = input, PrimaryButtonText = "Save", CloseButtonText = "Cancel" };
-          if (await dialog.ShowAsync() == ContentDialogResult.Primary) await Run(async () => await service.SendAsync(computer, new { t = "rename", id = session, title = input.Text }));
+          if (await dialog.ShowAsync() == ContentDialogResult.Primary) await Run(async () =>
+          {
+            await service.SendAsync(computer, new { t = "rename", id = session, title = input.Text });
+            explicitTitle = input.Text; title.Text = explicitTitle;
+          });
         }; menu.Items.Add(rename);
       }
       if (Has("close")) { var stop = new MenuFlyoutItem { Text = "Stop session" }; stop.Click += async (_, _) => await Run(async () => await service.SendAsync(computer, new { t = "close", id = session })); menu.Items.Add(stop); }
@@ -75,7 +80,9 @@ internal sealed class RemoteSessionHeader : Grid
   {
     more.Visibility = Has("rename") || Has("close") ? Visibility.Visible : Visibility.Collapsed;
     var row = service.Services(computer).Sessions.FirstOrDefault(s => OtherComputersService.Text(s, "id", "") == session);
-    var known = OtherComputersService.Text(row, "title", ""); if (known.Length > 0) title.Text = known;
+    var known = OtherComputersService.Text(row, "title", "");
+    if (known.Length > 0) title.Text = TerminalDeck.Core.Sessions.SessionDisplayNames.For(known,
+      known == explicitTitle || RemoteSessionReading.Field(row, "hasCustomTitle").ValueKind == JsonValueKind.True);
     path.Text = OtherComputersService.Text(row, "cwd", path.Text); ToolTipService.SetToolTip(path, path.Text);
     var ai = OtherComputersService.Text(row, "provider", ""); provider.Text = ai switch { "claude" => "✳", "codex" => "◎", "gemini" => "✦", _ => "" };
     ToolTipService.SetToolTip(provider, ai); AutomationProperties.SetName(provider, ai);

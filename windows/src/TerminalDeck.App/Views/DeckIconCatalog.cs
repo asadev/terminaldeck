@@ -7,7 +7,7 @@ internal static class DeckIconCatalog
 {
   internal static IReadOnlyList<DeckIconDefinition> All { get; } = (DeckIconDefinition[])[
     new("terminal", "terminal", "\uE756", "M3,2.5 H13 Q14.5,2.5 14.5,4 V12 Q14.5,13.5 13,13.5 H3 Q1.5,13.5 1.5,12 V4 Q1.5,2.5 3,2.5 Z M4.5,5.5 L7,8 L4.5,10.5 M9,10.5 H11.5"),
-    new("chat", "bubble.left", "\uE8F2 \uE90A", "M4,2.5 H12 Q14.5,2.5 14.5,5 V9.5 Q14.5,12 12,12 H6 L2.5,14 V11 Q1.5,10.5 1.5,9 V5 Q1.5,2.5 4,2.5 Z"),
+    new("chat", "bubble.left", "\uE8F2 \uE90A \uE8BD", "M4,2.5 H12 Q14.5,2.5 14.5,5 V9.5 Q14.5,12 12,12 H6 L2.5,14 V11 Q1.5,10.5 1.5,9 V5 Q1.5,2.5 4,2.5 Z"),
     new("split", "rectangle.split.2x1", "\uE89F", "M3,2.5 H13 Q14.5,2.5 14.5,4 V12 Q14.5,13.5 13,13.5 H3 Q1.5,13.5 1.5,12 V4 Q1.5,2.5 3,2.5 Z M8,2.5 V13.5"),
     new("compose", "square.and.pencil", "", "M8,2.5 H4 Q2,2.5 2,4.5 V12 Q2,14 4,14 H11.5 Q13.5,14 13.5,12 V8 M7,9 L7.5,6.5 L12.25,1.75 Q12.8,1.2 13.35,1.75 L14.25,2.65 Q14.8,3.2 14.25,3.75 L9.5,8.5 Z M11.5,2.5 L13.5,4.5"),
     new("browser", "globe", "\uE774", "M14.5,8 A6.5,6.5 0 1 1 1.5,8 A6.5,6.5 0 1 1 14.5,8 Z M1.5,8 H14.5 M8,1.5 C4.5,4.5 4.5,11.5 8,14.5 C11.5,11.5 11.5,4.5 8,1.5"),

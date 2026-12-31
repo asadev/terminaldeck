@@ -1,10 +1,11 @@
 using System.Text;
+using System.Text.Json.Nodes;
 using TerminalDeck.Core.AiSetup;
 
 namespace TerminalDeck.Core.Tests.AiSetup;
 
-// One setup for every AI (19 Nov 2026): the Windows keeper makes the Mac's bytes. The golden data is the Mac keeper's own
-// run on the same fixture (AiSetupGolden.cs), so a Mac and a PC never rewrite each other's files back and forth.
+// Shared setup still uses the Mac golden fixture. Guard commands deliberately
+// use the receiving platform's shell; compare every other field to that fixture.
 public sealed class AiSetupKeeperTests : IDisposable
 {
   private readonly string scratch = Path.Combine(Path.GetTempPath(), "td-ai-setup-" + Guid.NewGuid().ToString("N"));
@@ -34,12 +35,12 @@ public sealed class AiSetupKeeperTests : IDisposable
     .ToDictionary(f => Path.GetRelativePath(Project, f).Replace('\\', '/'), f => Encoding.UTF8.GetString(File.ReadAllBytes(f)), StringComparer.Ordinal), StringComparer.Ordinal);
 
   [Fact]
-  public void The_PC_makes_the_Macs_bytes_from_the_same_project()
+  public void The_PC_keeps_the_shared_setup_and_uses_native_guard_commands()
   {
     foreach (var (path, text, at) in AiSetupGolden.Fixture) Write(path, text, at);
     var lines = Align();
     Assert.Equal(AiSetupGolden.Lines, lines);
-    foreach (var (path, text) in AiSetupGolden.Made) Assert.True(text == Read(path), path + " differs from the Mac's:\n" + Read(path));
+    foreach (var (path, text) in AiSetupGolden.Made) SameSharedSetup(path, text, Read(path));
     // The person's own files are untouched; CR LF and front-matter-less agents get no copy (as on the Mac).
     Assert.Equal("my own agents file\n", Read("AGENTS.md"));
     Assert.Equal("name = \"mine\"\n", Read(".codex/agents/mine.toml"));
@@ -66,15 +67,33 @@ public sealed class AiSetupKeeperTests : IDisposable
   }
 
   [Fact]
-  public void Files_another_device_made_are_left_as_they_are()
+  public void Files_from_another_device_keep_the_shared_setup_and_repair_only_guard_commands()
   {
     foreach (var (path, text, at) in AiSetupGolden.Fixture) Write(path, text, at);
     // The Mac's files arrived first (the Cloud wrote them): the PC finds nothing to change in them.
     foreach (var (path, text) in AiSetupGolden.Made) Write(path, text, AiSetupGolden.T2);
     var lines = Align();
     Assert.DoesNotContain(lines, l => l.Contains("made the same for Codex", StringComparison.Ordinal) || l.Contains("made the same for Gemini", StringComparison.Ordinal)
-      || l.Contains("guards", StringComparison.Ordinal) || l.Contains("GEMINI.md", StringComparison.Ordinal));
-    foreach (var (path, text) in AiSetupGolden.Made) Assert.Equal(text, Read(path));
+      || l.Contains("GEMINI.md", StringComparison.Ordinal));
+    Assert.Contains(lines, l => l.Contains("guards", StringComparison.Ordinal));
+    foreach (var (path, text) in AiSetupGolden.Made) SameSharedSetup(path, text, Read(path));
+    var before = Snapshot(); Assert.Empty(Align()); Assert.Equal(before, Snapshot());
+  }
+
+  private static void SameSharedSetup(string path, string expected, string? actual)
+  {
+    if (path is not (".codex/hooks.json" or ".gemini/settings.json")) { Assert.Equal(expected, actual); return; }
+    static JsonNode Shared(string text)
+    {
+      var json = JsonNode.Parse(text)!;
+      foreach (var group in json["hooks"]!.AsObject().SelectMany(e => e.Value is JsonArray groups ? groups : []))
+        if (group?["hooks"] is JsonArray handlers)
+          foreach (var handler in handlers)
+            if (handler?["statusMessage"]?.GetValue<string>() == "Terminal Deck guard" || handler?["name"]?.GetValue<string>() == "Terminal Deck guard")
+              handler!["command"] = "platform command";
+      return json;
+    }
+    Assert.True(JsonNode.DeepEquals(Shared(expected), Shared(Assert.IsType<string>(actual))), path);
   }
 
   [Fact]

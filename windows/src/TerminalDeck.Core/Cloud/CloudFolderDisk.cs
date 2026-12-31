@@ -4,7 +4,7 @@ namespace TerminalDeck.Core.Cloud;
 // CloudFolderDisk (BackendCloudFolderRules.swift) on NTFS: never through a link (symbolic link, junction or any other
 // reparse point), never over bytes that changed since they were read. Paths inside the folder are `/`-separated.
 
-public static class CloudFolderDisk
+public static partial class CloudFolderDisk
 {
   public enum Kind { Absent, File, Blocked }
   public sealed record Found(Kind Kind, byte[]? Bytes = null)
@@ -13,7 +13,7 @@ public static class CloudFolderDisk
     public bool IsFile => Kind == Kind.File;
   }
   public enum Parents { Ready, Missing, Unsafe }
-  public sealed record Stamp(long Bytes, long Modified);
+  public sealed record Stamp(long Bytes, long Modified, long Changed = 0);
 
   public static long Ms(DateTime utc) => (long)Math.Floor((utc.ToUniversalTime() - DateTime.UnixEpoch).TotalMilliseconds);
   public static string Full(string root, string relative) => Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
@@ -75,6 +75,52 @@ public static class CloudFolderDisk
     return false;
   }
 
+  /// A single real entry at every component, with exactly this spelling. Real twins are never coalesced.
+  public static bool UniqueSpelling(string root, string relative)
+  {
+    var folder = root;
+    try
+    {
+      foreach (var name in relative.Split('/'))
+      {
+        var matches = Directory.EnumerateFileSystemEntries(folder).Where(p => string.Equals(Path.GetFileName(p), name, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (matches.Length != 1 || Path.GetFileName(matches[0]) != name || (File.GetAttributes(matches[0]) & FileAttributes.ReparsePoint) != 0) return false;
+        folder = matches[0];
+      }
+      return true;
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+  }
+
+  /// Reconcile the PRIVATE copy's old capitals with the one local file. Never called on the person's project.
+  public static bool AlignSpelling(string root, string relative, Func<bool> permitted)
+  {
+    var folder = root;
+    try
+    {
+      foreach (var name in relative.Split('/'))
+      {
+        var matches = Directory.EnumerateFileSystemEntries(folder).Where(p => string.Equals(Path.GetFileName(p), name, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (matches.Length != 1 || (File.GetAttributes(matches[0]) & FileAttributes.ReparsePoint) != 0) return false;
+        var from = matches[0];
+        var to = Path.Combine(folder, name);
+        if (Path.GetFileName(from) != name)
+        {
+          if (!permitted()) return false;
+          var temporary = Path.Combine(folder, ".td-cloud-case-" + Guid.NewGuid().ToString("N"));
+          var directory = Directory.Exists(from);
+          void Move(string source, string target) { if (directory) Directory.Move(source, target); else File.Move(source, target); }
+          Move(from, temporary);
+          try { Move(temporary, to); }
+          catch (IOException) { Move(temporary, from); return false; }
+        }
+        folder = to;
+      }
+      return true;
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+  }
+
   /// The path is a folder here, or one of its folders is a file here.
   public static bool FileFolderClash(string root, string relative)
   {
@@ -99,7 +145,7 @@ public static class CloudFolderDisk
     {
       var info = new FileInfo(Full(root, relative));
       if (!info.Exists || (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) return null;
-      return new Stamp(info.Length, Ms(info.LastWriteTimeUtc));
+      return new Stamp(info.Length, Ms(info.LastWriteTimeUtc), ChangeStamp(info.FullName));
     }
     catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
   }
@@ -117,6 +163,7 @@ public static class CloudFolderDisk
       }
       if ((a & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return Found.Blocked;
       if (ParentsOf(root, relative, make: false) != Parents.Ready) return Found.Blocked;
+      if (new FileInfo(full).Length > InMemoryBytes) return Found.Blocked; // Streamed by the folder owner/engine.
       using var stream = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
       using var buffer = new MemoryStream();
       stream.CopyTo(buffer);
@@ -138,7 +185,7 @@ public static class CloudFolderDisk
 
   /// Writes `bytes` at `relative`: a new file only when none is there (`expecting` null), else only over exactly the
   /// bytes with fingerprint `expecting`. Temporary file beside it, then a move that never replaces an unexpected file.
-  public static void Write(string root, string relative, byte[] bytes, string? expecting)
+  public static void Write(string root, string relative, byte[] bytes, string? expecting, Func<bool>? permitted = null)
   {
     if (ParentsOf(root, relative, make: true) != Parents.Ready) throw new CloudFailure("unsafe_configuration");
     var target = Full(root, relative);
@@ -151,6 +198,7 @@ public static class CloudFolderDisk
         file.Flush(flushToDisk: true);
       }
       var held = Read(root, relative);
+      if (permitted?.Invoke() == false) throw new CloudFailure("version_changed");
       switch (held.Kind)
       {
         case Kind.Absent:
@@ -160,7 +208,7 @@ public static class CloudFolderDisk
           break;
         case Kind.File:
           if (expecting is null || CloudMemoryFormat.Hash(held.Bytes!) != expecting) throw new CloudFailure("version_changed");
-          File.Move(temporary, target, overwrite: true);
+          ReplaceExpected(temporary, target, expecting, CloudMemoryFormat.Hash(bytes), permitted);
           break;
         default:
           throw new CloudFailure("unsafe_configuration");
@@ -172,14 +220,14 @@ public static class CloudFolderDisk
 
   /// Removes the file at `relative` only when it still holds exactly the bytes with fingerprint `expecting`. Empty
   /// folders it leaves behind inside `root` go too (never `root` itself).
-  public static void Remove(string root, string relative, string expecting)
+  public static void Remove(string root, string relative, string expecting, Func<bool>? permitted = null)
   {
     if (ParentsOf(root, relative, make: false) != Parents.Ready) throw new CloudFailure("unsafe_configuration");
     var held = Read(root, relative);
     if (!held.IsFile || CloudMemoryFormat.Hash(held.Bytes!) != expecting) throw new CloudFailure("version_changed");
+    if (permitted?.Invoke() == false) throw new CloudFailure("version_changed");
     var target = Full(root, relative);
-    try { File.Delete(target); }
-    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new CloudFailure("unavailable"); }
+    RemoveFile(root, relative, expecting, permitted);
     var top = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
     var folder = Path.GetDirectoryName(Path.GetFullPath(target));
     while (folder is not null && folder.StartsWith(top + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))

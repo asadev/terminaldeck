@@ -149,6 +149,19 @@ public sealed class FileDeckMemoryStore : IDeckMemoryCloudStore
     return found;
   }
 
+  public bool TryInspectFile(string path, out DeckMemoryFileInfo? file)
+  {
+    file = null;
+    if (!DeckMemoryCloudSchema.SafePath(path) || path.Split('/').Any(p => p.StartsWith('.'))) return false;
+    string full;
+    try { full = Full(path); }
+    catch (CloudFailure error) when (error.Code == "unsafe_configuration") { return false; }
+    if (Directory.Exists(full)) return false;
+    var info = new FileInfo(full);
+    if (info.Exists && !Skipped(info)) file = new(path, info.Length, info.LastWriteTimeUtc.Ticks);
+    return true;
+  }
+
   /// The full path for `path`, refusing anything outside the memory folder or through a link.
   private string Full(string path)
   {
@@ -171,7 +184,8 @@ public sealed class FileDeckMemoryStore : IDeckMemoryCloudStore
   public void WriteFile(string path, byte[] bytes)
   {
     if (WindowsName(path) != path) throw new CloudFailure("invalid_request");
-    new CloudFileSlot(Full(path)).Write(bytes);
+    // Atomic intermediates are bookkeeping, never memory files or independent watcher changes.
+    new CloudFileSlot(Full(path), hiddenTemporary: true).Write(bytes);
   }
 
   public void RemoveFile(string path, string expectedHash)

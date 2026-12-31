@@ -50,6 +50,7 @@ public static class CloudChats
   public const int MaximumRawBytes = 8 * 1_048_576;
   public const int ToolStreamsMax = 256;
   public const int TailCheckBytes = 4_096;
+  public const long UnreadableWaitMs = 60_000, UnreadableWaitMaxMs = 86_400_000;
 
   public sealed record Project(string CloudRef, string Name);
   /// One row of this PC's list: exactly the contract's keys (an unknown key would drop the row), null keys left out.
@@ -65,6 +66,14 @@ public static class CloudChats
     public static Source None { get; } = new();
   }
   public sealed record Listed(Row Row, Source Source);
+
+  /// A conversation's own file writes, not tab selection or a hook's last activity. Missing sources keep the known date.
+  public static long ConversationChangedAt(Source source, long fallback)
+  {
+    var times = new[] { source.Raw, source.Snap }.OfType<string>().Concat(source.ToolFiles)
+      .Select(path => Look(path)).Where(look => look is not null).Select(look => (long)(look!.Value.Mtime * 1000)).ToArray();
+    return times.Length == 0 ? fallback : times.Max();
+  }
 
   internal static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Web) { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
 
@@ -403,14 +412,23 @@ public sealed partial class CloudChatsUploader
   private readonly string? directory;
   private readonly Func<long> clock;
   private readonly SemaphoreSlim gate = new(1, 1);
+  private bool stateDirty;
+  internal long StateSerializations { get; private set; }
   public State Saved { get; private set; }
   public bool Missing { get; private set; }
   /// `chats_full` (a cap the service was given): nothing more goes up until the next launch.
   public bool Full { get; private set; }
   private bool headChecked;
+  private long lastBinnedHeadAt;
+  public const long BinnedHeadEveryMs = 300_000;
+  /// The driver refreshes its existing session lists when an owning head confirms a restore elsewhere.
+  public long RestorationRevision { get; private set; }
   private readonly HashSet<string> needsHead = [];
   /// Streams the service asked to close first (`piece_needed`).
   private readonly HashSet<string> closeSoon = [];
+  private sealed record Unreadable(string Mark, long Wait, long Until, string? SnapFile, (long Size, double Mtime)? SnapStamp);
+  // Deliberately not saved: a new launch or a new owner starts fresh. No account-wide back-off is involved.
+  private readonly Dictionary<(string Session, string Stream), Unreadable> unreadable = [];
   /// A tick whose answer was lost: sent again, same id and bytes, before anything new.
   private (byte[] Body, List<Plan> Plans, string? List, List<string> Introduce, List<string> Close)? pendingTick;
   /// Files the listed sessions' histories hold (for the status line), by the last look.
@@ -431,7 +449,7 @@ public sealed partial class CloudChatsUploader
   {
     await gate.WaitAsync();
     try { return await work(); }
-    finally { gate.Release(); }
+    finally { try { Save(); } finally { gate.Release(); } }
   }
 
   // ---- Wire ----
@@ -478,17 +496,46 @@ public sealed partial class CloudChatsUploader
   private static long? Long(JsonElement o, string name) => o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
   private static bool True(JsonElement o, string name) => o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
 
+  private string StreamMark(string session, string name)
+  {
+    var held = StreamOf(session, name);
+    var seen = CloudChats.Look(held.Source);
+    return string.Join('|', held.Source, held.Gen.ToString(CultureInfo.InvariantCulture), held.Length.ToString(CultureInfo.InvariantCulture),
+      held.Pieced.ToString(CultureInfo.InvariantCulture), (seen?.Size ?? held.SeenSize).ToString(CultureInfo.InvariantCulture),
+      (seen?.Mtime ?? held.SeenMtime).ToString("R", CultureInfo.InvariantCulture));
+  }
+  private bool Waits(string session, string name, string? mark = null)
+  {
+    var key = (session, name);
+    if (!unreadable.TryGetValue(key, out var before)) return false;
+    if (before.SnapFile is { } snap && CloudChats.Look(snap) != before.SnapStamp
+      || before.Mark != (mark ?? (name == "snap" ? before.Mark : StreamMark(session, name)))) { unreadable.Remove(key); return false; }
+    return clock() < before.Until;
+  }
+  private void Answered(string session, string name, string? code, string? mark = null, string? snapFile = null)
+  {
+    var key = (session, name);
+    if (code != "chat_unreadable") { unreadable.Remove(key); return; }
+    var current = mark ?? StreamMark(session, name);
+    var wait = unreadable.TryGetValue(key, out var before) && before.Mark == current
+      ? Math.Min(before.Wait * 2, CloudChats.UnreadableWaitMaxMs) : CloudChats.UnreadableWaitMs;
+    unreadable[key] = new(current, wait, clock() + wait, snapFile, CloudChats.Look(snapFile));
+  }
+  private bool AnyWaits(string session) => unreadable.Keys.Where(key => key.Session == session).ToArray().Any(key => Waits(key.Session, key.Stream));
+
   private void Save()
   {
-    if (directory is null) return;
+    if (!stateDirty || directory is null) return;
     try
     {
       Directory.CreateDirectory(directory);
       var path = Path.Combine(directory, "state.json"); var temporary = path + "." + Guid.NewGuid().ToString("N");
+      StateSerializations++;
       File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(Saved, StateJson));
       File.Move(temporary, path, true);
+      stateDirty = false;
     }
-    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { stateDirty = true; } // Retried on the next existing round.
   }
 
   // ---- The readable copy's open tail (kept on disk until it is closed into a piece) ----
@@ -514,6 +561,7 @@ public sealed partial class CloudChatsUploader
     if (headChecked || Missing) return;
     if (await CallAsync("GET", "/chats/head") is not Ok ok) return;
     headChecked = true;
+    lastBinnedHeadAt = clock();
     Adopt(ok.Data);
   }
   private void Adopt(byte[] data)
@@ -522,14 +570,22 @@ public sealed partial class CloudChatsUploader
     foreach (var held in list.EnumerateArray())
     {
       if (CloudChatsReadable.Str(held, "session") is not { } id) continue;
-      var session = Saved.Sessions.GetValueOrDefault(id) ?? new Session();
+      var session = SessionOf(id);
       // Also false: a chat put back from the Bin on another device is copied again.
-      if (held.TryGetProperty("binned", out var binned) && binned.ValueKind is JsonValueKind.True or JsonValueKind.False) session.Binned = binned.GetBoolean();
+      if (held.TryGetProperty("binned", out var binned) && binned.ValueKind is JsonValueKind.True or JsonValueKind.False)
+      {
+        if (session.Binned && !binned.GetBoolean())
+        {
+          RestorationRevision++;
+          Saved.ListFingerprint = null; Saved.ListAt = 0;
+        }
+        if (session.Binned != binned.GetBoolean()) { session.Binned = binned.GetBoolean(); stateDirty = true; }
+      }
       if (held.TryGetProperty("streams", out var streams) && streams.ValueKind == JsonValueKind.Object)
         foreach (var named in streams.EnumerateObject())
         {
           var stream = named.Value;
-          var mine = session.Streams.GetValueOrDefault(named.Name) ?? new Stream();
+          var mine = session.Streams.GetValueOrDefault(named.Name)?.Copy() ?? new Stream();
           var gen = (int)(Long(stream, "gen") ?? mine.Gen); var length = Long(stream, "length") ?? 0;
           var tail = stream.TryGetProperty("tailParts", out var t) && t.ValueKind == JsonValueKind.Array ? t.EnumerateArray().Select(p => p.GetInt32()).ToList() : [];
           var pieces = (int)(Long(stream, "pieces") ?? 0);
@@ -545,9 +601,8 @@ public sealed partial class CloudChatsUploader
             mine.Gen = gen; mine.Length = length; mine.Pieced = Long(stream, "pieced") ?? 0; mine.Pieces = pieces; mine.Tail = tail;
             mine.TailSha = mine.Source is { } source ? TailSha(source, length) : null;
           }
-          session.Streams[named.Name] = mine;
+          SetStream(id, named.Name, mine);
         }
-      Saved.Sessions[id] = session;
     }
     Save();
   }
@@ -575,11 +630,38 @@ public sealed partial class CloudChatsUploader
   private Stream StreamOf(string session, string name) => Saved.Sessions.GetValueOrDefault(session)?.Streams.GetValueOrDefault(name)?.Copy() ?? new Stream();
   private void SetStream(string session, string name, Stream value)
   {
-    var held = Saved.Sessions.GetValueOrDefault(session) ?? new Session();
+    var held = SessionOf(session);
+    if (held.Streams.TryGetValue(name, out var old) && SameStream(old, value)) return;
     held.Streams[name] = value;
-    Saved.Sessions[session] = held;
+    stateDirty = true;
   }
-  private Session SessionOf(string id) => Saved.Sessions.TryGetValue(id, out var s) ? s : Saved.Sessions[id] = new Session();
+  private static bool SameStream(Stream a, Stream b) => a.Gen == b.Gen && a.Length == b.Length && a.Pieced == b.Pieced && a.Pieces == b.Pieces
+    && a.Source == b.Source && a.SourceOffset == b.SourceOffset && a.Events == b.Events && a.Conversation == b.Conversation && a.TailSha == b.TailSha
+    && a.GrewAt == b.GrewAt && a.SeenSize == b.SeenSize && a.SeenMtime == b.SeenMtime && a.Dirty == b.Dirty && a.Tail.SequenceEqual(b.Tail);
+  private Session SessionOf(string id)
+  {
+    if (Saved.Sessions.TryGetValue(id, out var held)) return held;
+    stateDirty = true;
+    return Saved.Sessions[id] = new Session();
+  }
+  private void Binned(string id, bool value)
+  {
+    var session = SessionOf(id);
+    if (session.Binned == value) return;
+    session.Binned = value; stateDirty = true;
+  }
+  private void NotYours(string id)
+  {
+    var session = SessionOf(id);
+    if (session.NotYours) return;
+    session.NotYours = true; stateDirty = true;
+  }
+  private void NoTools(string id)
+  {
+    var session = SessionOf(id);
+    if (session.NoTools) return;
+    session.NoTools = true; stateDirty = true;
+  }
   /// A new generation from byte 0 (the file shrank, was rewound, rewritten or replaced). Older ones stay in the Cloud.
   private void Restart(string session, string name, string? source, int above = 0)
   {
@@ -761,6 +843,11 @@ public sealed partial class CloudChatsUploader
     if (Missing) return Outcome.Missing;
     foreach (var session in needsHead.ToArray()) await RefreshHeadAsync(session);
     var now = clock();
+    if (Saved.Sessions.Values.Any(s => s.Binned) && (now < lastBinnedHeadAt || now - lastBinnedHeadAt >= BinnedHeadEveryMs))
+    {
+      lastBinnedHeadAt = now;
+      if (await CallAsync("GET", "/chats/head") is Ok ok) Adopt(ok.Data);
+    }
     if (pendingTick is { } pending)
     {
       // The last tick's answer was lost: the same tick again (the service answers it once, never stores twice).
@@ -791,6 +878,7 @@ public sealed partial class CloudChatsUploader
       if (!session.NoTools) foreach (var tool in item.Source.ToolFiles) jobs.Add(("tool:" + Path.GetFileName(tool), tool, 0));
       foreach (var (name, path, quiet) in jobs)
       {
+        if (Waits(id, name)) continue;
         var look = path is null ? LookRead(id, item, now, catchUp: false) : LookFile(id, name, path, quiet, now);
         switch (look.Kind)
         {
@@ -814,7 +902,7 @@ public sealed partial class CloudChatsUploader
       outcome = await SendTickAsync(body, plans.Select(p => p.Plan).ToList(), listDue ? fingerprint : null, listDue ? introduce.Select(r => r.SessionId).ToList() : [], listDue ? closing : []);
       if (outcome == Outcome.Missing) return Outcome.Missing;
     }
-    Saved.Listed = listed.Count;
+    if (Saved.Listed != listed.Count) { Saved.Listed = listed.Count; stateDirty = true; }
     // Tails due: 4 MiB raw (1 MiB readable), 64 parts, 10 minutes without growth, or a big addition waiting.
     foreach (var item in listed)
     {
@@ -850,10 +938,11 @@ public sealed partial class CloudChatsUploader
         var decoded = Json(ok.Data);
         if (list is not null)
         {
+          stateDirty = true;
           Saved.ListFingerprint = list; Saved.ListAt = clock();
           var notYours = decoded is { } d && d.TryGetProperty("sessions", out var s) && s.ValueKind == JsonValueKind.Object && s.TryGetProperty("notYours", out var n)
             && n.ValueKind == JsonValueKind.Array ? n.EnumerateArray().Select(x => x.GetString()).OfType<string>().ToList() : [];
-          foreach (var id in notYours) SessionOf(id).NotYours = true;
+          foreach (var id in notYours) NotYours(id);
           foreach (var id in introduce) if (Saved.Archive.TryGetValue(id, out var a)) a.Stage = Stage.Introduced;
           foreach (var id in close) if (Saved.Archive.TryGetValue(id, out var a) && a.Stage == Stage.Introduced) a.Stage = Stage.Closed;
           foreach (var id in notYours) if (Saved.Archive.TryGetValue(id, out var a)) a.Stage = Stage.Done;
@@ -863,6 +952,7 @@ public sealed partial class CloudChatsUploader
           {
             var plan = plans.FirstOrDefault(p => p.Session == CloudChatsReadable.Str(part, "session") && p.Stream == CloudChatsReadable.Str(part, "stream"));
             if (plan is null) continue;
+            Answered(plan.Session, plan.Stream, True(part, "ok") ? null : CloudChatsReadable.Str(part, "code"));
             if (True(part, "ok")) { Commit(plan, Long(part, "have")); continue; }
             switch (CloudChatsReadable.Str(part, "code"))
             {
@@ -870,10 +960,10 @@ public sealed partial class CloudChatsUploader
                 if (plan.Stream == "read") Restart(plan.Session, "read", StreamOf(plan.Session, "read").Source, (int)(Long(part, "gen") ?? 0));
                 else needsHead.Add(plan.Session);
                 break;
-              case "binned": SessionOf(plan.Session).Binned = true; break;
+              case "binned": Binned(plan.Session, true); break;
               // The session moved to another machine (Switch, not on this PC yet): nothing more of it goes up from here.
-              case "not_yours": SessionOf(plan.Session).NotYours = true; break;
-              case "too_many_streams": SessionOf(plan.Session).NoTools = true; break;
+              case "not_yours": NotYours(plan.Session); break;
+              case "too_many_streams": NoTools(plan.Session); break;
               case "piece_needed": closeSoon.Add(Key(plan.Session, plan.Stream)); break;
               case "chats_full": Full = true; break;
               default: break; // bad_bytes or a code this build does not know: the same bytes are planned again next tick
@@ -893,7 +983,7 @@ public sealed partial class CloudChatsUploader
   {
     var held = StreamOf(session, name);
     var size = held.Tail.Sum();
-    if (size <= 0) return false;
+    if (size <= 0 || Waits(session, name)) return false;
     byte[]? bytes;
     if (name == "read")
     {
@@ -912,7 +1002,7 @@ public sealed partial class CloudChatsUploader
   /// One piece call. `extra`: a catch-up piece (no tail), with what the source stands at after it.
   private async Task<bool> PieceAsync(string session, string name, Stream held, byte[] bytes, Plan? extra)
   {
-    if (bytes.Length > CloudChats.MaximumRawBytes) return false;
+    if (bytes.Length > CloudChats.MaximumRawBytes || Waits(session, name)) return false;
     var body = JsonSerializer.SerializeToUtf8Bytes(new PieceBody(session, name, held.Gen, held.Pieces, held.Pieced, bytes.Length, CloudChats.Hex(bytes),
       Convert.ToBase64String(CloudChats.Gzip(bytes))), CloudChats.Wire);
     var answer = await CallAsync("POST", "/chats/piece", body);
@@ -921,6 +1011,7 @@ public sealed partial class CloudChatsUploader
     switch (answer)
     {
       case Ok ok:
+        Answered(session, name, null);
         var decoded = Json(ok.Data) ?? default;
         now.Pieced = Long(decoded, "pieced") ?? held.Pieced + bytes.Length;
         now.Pieces = Long(decoded, "index") is { } index ? (int)index + 1 : held.Pieces + 1;
@@ -942,10 +1033,11 @@ public sealed partial class CloudChatsUploader
         Save();
         return true;
       case Refused refused:
+        Answered(session, name, refused.Code);
         switch (refused.Code)
         {
-          case "binned": SessionOf(session).Binned = true; break;
-          case "not_yours": SessionOf(session).NotYours = true; break;
+          case "binned": Binned(session, true); break;
+          case "not_yours": NotYours(session); break;
           case "chats_full": Full = true; break;
           case "piece_boundary" or "piece_mismatch" or "chat_offset" or "old_gen":
             if (name == "read") Restart(session, "read", now.Source); else needsHead.Add(session);
@@ -971,15 +1063,21 @@ public sealed partial class CloudChatsUploader
     foreach (var item in order.Where(i => i.Source.Readable is CloudChatsReadable.Format.Claude or CloudChatsReadable.Format.Codex))
     {
       var id = item.Row.SessionId;
-      if (!Saved.Sessions.TryGetValue(id, out var session) || session.Binned || session.NotYours || item.Source.Raw is not { } file || CloudChats.Look(file) is not { } seen) continue;
+      if (!Saved.Sessions.TryGetValue(id, out var session) || session.Binned || session.NotYours || Waits(id, "read") || item.Source.Raw is not { } file || CloudChats.Look(file) is not { } seen) continue;
       var held = StreamOf(id, "read");
       if (held.Source != file || seen.Size - held.SourceOffset <= CloudChats.PartRawBytes) continue;
       var before = held.SourceOffset;
       var look = LookRead(id, item, now, catchUp: true);
       switch (look.Kind)
       {
-        case LookKind.Part: return await PieceAsync(id, "read", StreamOf(id, "read"), look.Plan!.Bytes, look.Plan);
-        case LookKind.CloseNow: return await CloseAsync(id, "read");
+        case LookKind.Part:
+          if (await PieceAsync(id, "read", StreamOf(id, "read"), look.Plan!.Bytes, look.Plan)) return true;
+          if (Waits(id, "read")) continue;
+          return false;
+        case LookKind.CloseNow:
+          if (await CloseAsync(id, "read")) return true;
+          if (Waits(id, "read")) continue;
+          return false;
         case LookKind.Nothing:
           // Read on through tool traffic (nothing to send); the next step goes on from there.
           if (StreamOf(id, "read").SourceOffset != before) return true;
@@ -995,20 +1093,34 @@ public sealed partial class CloudChatsUploader
       if (!session.NoTools) foreach (var tool in item.Source.ToolFiles) files.Add(("tool:" + Path.GetFileName(tool), tool));
       foreach (var (name, path) in files)
       {
+        if (Waits(id, name)) continue;
         var held = StreamOf(id, name);
         if (held.Source != path || CloudChats.Look(path) is not { } seen || seen.Size - held.Length <= CloudChats.PartRawBytes) continue;
-        if (held.Tail.Count > 0) return await CloseAsync(id, name);
+        if (held.Tail.Count > 0)
+        {
+          if (await CloseAsync(id, name)) return true;
+          if (Waits(id, name)) continue;
+          return false;
+        }
         if (CloudChats.Read(path, held.Length, CloudChats.RawPieceBytes) is not { } bytes || bytes.Length != CloudChats.RawPieceBytes) continue;
         // The tail check needs the length the service holds to keep matching the file.
-        return await PieceAsync(id, name, held, bytes, new Plan(id, name, held.Gen, held.Length, []));
+        if (await PieceAsync(id, name, held, bytes, new Plan(id, name, held.Gen, held.Length, []))) return true;
+        if (!Waits(id, name)) return false;
       }
     }
     // Then the earlier chats (Terminal Deck's own past sessions), newest first, once each is a closed session's.
     if (!earlier) return false;
     foreach (var entry in Saved.Archive.Values.Where(a => a.Stage == Stage.Closed).OrderByDescending(a => a.Row.LastUsedAt).ToList())
     {
-      if (await ArchivedStepAsync(entry.Listed) is { } sent) return sent;
+      if (AnyWaits(entry.Row.SessionId)) continue;
+      if (await ArchivedStepAsync(entry.Listed) is { } sent)
+      {
+        if (sent) return true;
+        if (AnyWaits(entry.Row.SessionId)) continue;
+        return false;
+      }
       entry.Stage = Stage.Done;
+      stateDirty = true;
       Save();
     }
     return false;
@@ -1062,6 +1174,7 @@ public sealed partial class CloudChatsUploader
       var id = "hist-" + CloudChats.Hex(Encoding.UTF8.GetBytes(salt + "\n" + item.Path))[..24];
       if (Saved.Archive.ContainsKey(id)) continue;
       Saved.Archive[id] = new Archived { Found = item, Row = CloudChatsArchive.RowFor(item, id, projects), Stage = Stage.Waiting, Bytes = CloudChats.Look(item.Path)?.Size ?? 0 };
+      stateDirty = true;
     }
     Save();
     return Task.FromResult(true);
@@ -1099,22 +1212,24 @@ public sealed partial class CloudChatsUploader
     var id = item.Row.SessionId;
     var session = SessionOf(id);
     if (item.Source.Snap is not { } file || CloudChats.Look(file) is not { } seen || session.Binned || session.NotYours) return;
-    if (seen.Mtime != session.SnapMtime) { session.SnapMtime = seen.Mtime; session.SnapChangedAt = now; return; }
+    if (seen.Mtime != session.SnapMtime) { session.SnapMtime = seen.Mtime; session.SnapChangedAt = now; stateDirty = true; return; }
     if (session.SnapChangedAt is not { } changed || now - changed < CloudChats.SnapQuietMs || seen.Size > CloudChats.MaximumRawBytes * 4L
       || CloudChats.Read(file, 0, (int)seen.Size) is not { } raw) return;
     var bytes = Neutralise(raw);
     var sha = CloudChats.Hex(bytes);
-    if (sha == session.SnapSha) { session.SnapChangedAt = null; return; }
+    if (sha == session.SnapSha) { session.SnapChangedAt = null; stateDirty = true; return; }
+    if (Waits(id, "snap", sha)) return;
     // Bigger than one call: the readable copy carries it; the saved file is not sent.
     var gz = bytes.Length <= CloudChats.MaximumRawBytes ? CloudChats.Gzip(bytes) : null;
-    if (gz is null || gz.Length > 6 * 1_048_576) { session.SnapChangedAt = null; return; }
+    if (gz is null || gz.Length > 6 * 1_048_576) { session.SnapChangedAt = null; stateDirty = true; return; }
     var body = JsonSerializer.SerializeToUtf8Bytes(new SnapBody(id, bytes.Length, sha, Convert.ToBase64String(gz)), CloudChats.Wire);
     switch (await CallAsync("POST", "/chats/snap", body))
     {
-      case Ok: session.SnapSha = sha; session.SnapChangedAt = null; break;
+      case Ok: Answered(id, "snap", null); session.SnapSha = sha; session.SnapChangedAt = null; stateDirty = true; break;
       case Refused refused:
-        if (refused.Code == "binned") session.Binned = true;
-        if (refused.Code == "not_yours") session.NotYours = true;
+        Answered(id, "snap", refused.Code, sha, file);
+        if (refused.Code == "binned") Binned(id, true);
+        if (refused.Code == "not_yours") NotYours(id);
         if (refused.Code == "chats_full") Full = true;
         break;
     }
@@ -1128,13 +1243,18 @@ public sealed partial class CloudChatsUploader
       || CloudChats.Read(file, 0, (int)seen.Size) is not { } raw) return false;
     var bytes = Neutralise(raw);
     var sha = CloudChats.Hex(bytes);
+    if (Waits(id, "snap", sha)) return false;
     var gz = bytes.Length <= CloudChats.MaximumRawBytes ? CloudChats.Gzip(bytes) : null;
-    if (gz is null || gz.Length > 6 * 1_048_576) { SessionOf(id).SnapSha = sha; Save(); return true; }
+    if (gz is null || gz.Length > 6 * 1_048_576) { SessionOf(id).SnapSha = sha; stateDirty = true; Save(); return true; }
     var body = JsonSerializer.SerializeToUtf8Bytes(new SnapBody(id, bytes.Length, sha, Convert.ToBase64String(gz)), CloudChats.Wire);
-    if (await CallAsync("POST", "/chats/snap", body) is not Ok) return false;
-    SessionOf(id).SnapSha = sha; Save();
+    var answer = await CallAsync("POST", "/chats/snap", body);
+    if (answer is Refused refused) Answered(id, "snap", refused.Code, sha, file);
+    if (answer is not Ok) return false;
+    Answered(id, "snap", null);
+    SessionOf(id).SnapSha = sha; stateDirty = true; Save();
     return true;
   }
+
 
   // ---- The Bin (by hand only) ----
 
@@ -1146,7 +1266,8 @@ public sealed partial class CloudChatsUploader
     var body = new Dictionary<string, string> { ["action"] = action };
     if (reference is not null) body["ref"] = reference; else body["session"] = session!;
     if (await CallAsync("POST", "/chats/bin", JsonSerializer.SerializeToUtf8Bytes(body)) is not Ok) return false;
-    if (session is not null) { SessionOf(session).Binned = action is "bin" or "remove"; Save(); }
+    if (session is not null) { Binned(session, action is "bin" or "remove"); Save(); }
+    else if (action == "restore" && await CallAsync("GET", "/chats/head") is Ok head) Adopt(head.Data);
     return true;
   });
 

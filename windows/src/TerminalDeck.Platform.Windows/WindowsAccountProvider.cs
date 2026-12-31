@@ -22,7 +22,7 @@ public sealed class WindowsAccountProvider(string provider, AppDataRoot root, st
     ProcessLaunch launch;
     try
     {
-      var isolated = planner.Plan(new(new(Guid.NewGuid().ToString(), provider, root.DirectoryPath, "Installation status", account.Id, account.HomeId), "installation-status", SessionState.Starting), false);
+      var isolated = planner.Plan(new(new(Guid.NewGuid().ToString(), provider, root.DirectoryPath, "Installation status", account.Id, account.HomeId), "installation-status", SessionState.Starting), false, includeAppTools: false);
       launch = planner.Resolve(provider, ["--version"], isolated.Environment, root.DirectoryPath);
     }
     catch (TerminalDeck.Core.Platform.ProviderUnavailableException) { return new(false, null, DateTimeOffset.UtcNow, "Not installed. Install this AI’s Windows CLI, then read installation again."); }
@@ -55,7 +55,7 @@ public sealed class WindowsAccountProvider(string provider, AppDataRoot root, st
           authSettings.TryGetProperty("selectedType", out var selected) && selected.ValueKind == JsonValueKind.String &&
           selected.GetString() is { Length: > 0 } method && method != "oauth-personal") return new(false, null);
       var probePlanner = new WindowsProviderLaunchPlanner(root, toolsDirectory);
-      var isolated = probePlanner.Plan(new(new(Guid.NewGuid().ToString(), provider, home, "Account status", account.Id, account.HomeId), "status", SessionState.Starting), false);
+      var isolated = probePlanner.Plan(new(new(Guid.NewGuid().ToString(), provider, home, "Account status", account.Id, account.HomeId), "status", SessionState.Starting), false, includeAppTools: false);
       var probe = probePlanner.Resolve(provider, ["--acp"], isolated.Environment, home);
       if (!await (geminiReadiness ?? new TerminalDeck.Platform.Windows.Accounts.GeminiAccountReadiness()).VerifyAsync(probe, ct)) return new(false, null);
       // The provider may have refreshed both files. Only its verified account is
@@ -66,7 +66,7 @@ public sealed class WindowsAccountProvider(string provider, AppDataRoot root, st
       return new(!string.IsNullOrWhiteSpace(email), email);
     }
     var planner = new WindowsProviderLaunchPlanner(root, toolsDirectory);
-    var launch = planner.Plan(new(new(Guid.NewGuid().ToString(), provider, root.DirectoryPath, "Account status", account.Id, account.HomeId), "status", SessionState.Starting), false);
+    var launch = planner.Plan(new(new(Guid.NewGuid().ToString(), provider, root.DirectoryPath, "Account status", account.Id, account.HomeId), "status", SessionState.Starting), false, includeAppTools: false);
     launch = planner.Resolve(provider, provider == "claude" ? ["auth", "status", "--json"] : ["login", "status"], launch.Environment, launch.WorkingDirectory);
     var result = await RunAsync(launch, ct);
     if (result.Code != 0) return new(false, null);
@@ -168,7 +168,7 @@ public sealed class WindowsAccountProvider(string provider, AppDataRoot root, st
       return;
     }
     var planner = new WindowsProviderLaunchPlanner(root, toolsDirectory);
-    var launch = planner.Plan(new(new(Guid.NewGuid().ToString(), provider, root.DirectoryPath, "Sign out", account.Id, account.HomeId), "sign-out", SessionState.Starting), false);
+    var launch = planner.Plan(new(new(Guid.NewGuid().ToString(), provider, root.DirectoryPath, "Sign out", account.Id, account.HomeId), "sign-out", SessionState.Starting), false, includeAppTools: false);
     launch = planner.Resolve(provider, provider == "claude" ? ["auth", "logout"] : ["logout"], launch.Environment, launch.WorkingDirectory);
     if ((await RunAsync(launch, ct)).Code != 0) throw new IOException("The provider could not finish signing out. Refresh the account before trying again.");
   }
@@ -178,7 +178,7 @@ public sealed class WindowsAccountProvider(string provider, AppDataRoot root, st
     var planner = new WindowsProviderLaunchPlanner(root, toolsDirectory);
     var home = new WindowsProviderLaunchPlanner(root, toolsDirectory).AccountHome(provider, account.HomeId);
     if (account.HomeId != AccountHomes.ExistingLogin) WindowsPrivateDirectory.Ensure(home);
-    var launch = planner.Plan(new(new(Guid.NewGuid().ToString(), provider, home, "Check models", account.Id, account.HomeId), "models", SessionState.Starting), false);
+    var launch = planner.Plan(new(new(Guid.NewGuid().ToString(), provider, home, "Check models", account.Id, account.HomeId), "models", SessionState.Starting), false, includeAppTools: false);
     launch = planner.Resolve(provider, Accounts.WindowsModelDiscovery.Arguments(provider), launch.Environment, home);
     var models = await Accounts.WindowsModelDiscovery.DiscoverAsync(provider, launch, ct);
     return provider == "codex" ? Accounts.WindowsModelDiscovery.WithCodexCapacities(models, home) : models;

@@ -21,6 +21,9 @@ public interface IConversationFiles
   string? Newest(SessionRecord session) => null;
   // False only when the AI certainly has nothing saved under this conversation yet.
   bool CanResume(SessionDefinition definition) => true;
+  // Production also knows the exact app-managed home. This keeps keeper-owned
+  // task and recovery launches on the same first-run path as desktop starts.
+  void PrepareLaunch(SessionDefinition definition) { }
 }
 public sealed record LiveConversation(string? ConversationId, bool? Busy);
 
@@ -28,6 +31,14 @@ public sealed record LiveConversation(string? ConversationId, bool? Busy);
 // global histories, settings, and links are never copied with a conversation.
 public sealed partial class ConversationFiles(AppDataRoot root) : IConversationFiles
 {
+  public void PrepareLaunch(SessionDefinition definition)
+  {
+    if (definition.Provider != "claude" || definition.Purpose is not null || definition.ServerId is not null) return;
+    var reason = ClaudeFirstRun.Prepare(Home(definition), definition.Cwd, automatic: definition.Permission == "auto");
+    if (reason is null) return;
+    System.Diagnostics.Trace.WriteLine("Claude setup: " + reason);
+    if (reason is not ("created" or "updated")) throw new IOException("Claude’s setup could not be prepared (" + reason + "). Its saved settings were kept.");
+  }
   private string Home(SessionDefinition definition)
   {
     if (!Guid.TryParseExact(definition.AccountHome ?? definition.AccountId, "N", out _)) throw new IOException("Choose an isolated account home.");

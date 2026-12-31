@@ -15,6 +15,7 @@
          WinUI host lives in BrowserPane and must be the only compiled binding. -->
     <Compile Remove="Browser/WebView2SurfaceFactory.cs" />
     <Compile Remove="Views/Windows/Tests/**/*.cs" />
+    <Compile Include="../TerminalDeck.Keeper/KeeperIdleClose.cs" Link="Integration/KeeperIdleClose.cs" />
     <Content Include="Verification/w7-fake-claude.cjs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets/**/*" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />

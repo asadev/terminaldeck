@@ -108,12 +108,19 @@ public sealed class CloudChatsDriver : IDisposable
     if (!ReferenceEquals(Uploader, uploader) || !ready() || uploader.Missing) return;
     var sessions = await list();
     var known = projects();
-    var made = sessions.Select(s => new CloudChats.Listed(CloudChats.RowFor(s, names?.Invoke(s.Id), known), locator.SourceFor(s))).ToList();
+    var made = sessions.Select(s =>
+    {
+      var source = locator.SourceFor(s);
+      var row = CloudChats.RowFor(s, names?.Invoke(s.Id), known);
+      return new CloudChats.Listed(row with { LastUsedAt = CloudChats.ConversationChangedAt(source, row.LastUsedAt) }, source);
+    }).ToList();
     if (hootId is { } hoot && locator.HootSource() is { } source && CloudChats.Look(source.Raw) is { } seen)
       made.Add(new(new CloudChats.Row(hoot, "Hoot", (long)(seen.Mtime * 1000), Kind: "hoot", Status: "idle"), source));
     if (!ReferenceEquals(Uploader, uploader) || !ready()) return;
     listed = made;
+    var restoration = uploader.RestorationRevision;
     if (await uploader.RoundAsync(made) == CloudChatsUploader.Outcome.Missing) return;
+    if (uploader.RestorationRevision != restoration) { othersAt = 0; earlierAt = 0; }
     await ScanEarlierAsync(uploader, made, known);
     await ReadOthersAsync(uploader);
   }

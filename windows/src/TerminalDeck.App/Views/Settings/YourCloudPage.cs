@@ -21,9 +21,11 @@ public sealed class YourCloudPage : UserControl
 {
   private const double PlacesWidth = 232, PaneWidth = 340, RowHeight = 36, ChangedWidth = 150, OnWidth = 130, SizeWidth = 104;
   private readonly CloudContents? contents;
+  private readonly YourCloudPageRead? reader;
   private readonly Action openCode;
   private readonly Action openSecret;
   private readonly Action<string> notice;
+  private readonly Action<CloudSessionsRead.Row>? openConversation;
   private readonly ListView places = new() { SelectionMode = ListViewSelectionMode.Single, Padding = new(8, 8, 8, 0) };
   private readonly ListView bin = new() { SelectionMode = ListViewSelectionMode.Single, Padding = new(8, 0, 8, 8) };
   private readonly ListView list = new() { SelectionMode = ListViewSelectionMode.Extended, IsMultiSelectCheckBoxEnabled = false };
@@ -34,6 +36,7 @@ public sealed class YourCloudPage : UserControl
     bringBack = Text(YourCloudRules.BringBack), putInCloud = Text(YourCloudRules.PutInCloudAgain);
   private readonly Grid right = new();
   private readonly Grid listArea = new();
+  private readonly TextBlock refreshLine = new() { Margin = new(24, 2, 24, 8), FontSize = 12, Visibility = Visibility.Collapsed };
   private readonly Border pane = new() { Width = PaneWidth, Visibility = Visibility.Collapsed, Padding = new(16, 12, 16, 16) };
   private readonly TextBlock empty = new() { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, FontSize = 13, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
   private readonly DeckIcon emptyMark = new() { FontSize = 26, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new(0, -32, 0, 0), Visibility = Visibility.Collapsed };
@@ -43,6 +46,9 @@ public sealed class YourCloudPage : UserControl
   private string placeKey = nameof(CloudContentsKind.Memory);
   private string[] folder = [];
   private bool rendering, working, showOn, showSize;
+  private bool refreshing, showingLast;
+  private int readTurn;
+  private CancellationTokenSource? readCancel;
   /// The top bar and the column titles: hidden on the Bin, which draws its own one bar (C-3).
   private Grid bar = null!, heads = null!;
   /// The search words the list was last drawn with: TextBox raises TextChanged later, also for a reset to the same
@@ -52,9 +58,11 @@ public sealed class YourCloudPage : UserControl
   /// One line of the list: a folder or an item.
   private sealed record Entry(CloudContentsFolderRow? Folder, CloudContentsRow? Item, string? Group = null, IReadOnlyList<CloudContentsRow>? Members = null);
 
-  public YourCloudPage(CloudContents? contents, Action openCode, Action openSecret, Action<string> notice)
+  public YourCloudPage(CloudContents? contents, Action openCode, Action openSecret, Action<string> notice, Action<CloudSessionsRead.Row>? openConversation = null)
   {
     this.contents = contents; this.openCode = openCode; this.openSecret = openSecret; this.notice = notice;
+    this.openConversation = openConversation;
+    reader = contents is null ? null : new(contents);
     AutomationProperties.SetAutomationId(this, "cloud.manager");
     var page = new Grid();
     page.ColumnDefinitions.Add(new() { Width = new(PlacesWidth) }); page.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) }); page.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -71,6 +79,7 @@ public sealed class YourCloudPage : UserControl
 
     // RIGHT: the top bar, the column heads, the list.
     right.RowDefinitions.Add(new() { Height = GridLength.Auto }); right.RowDefinitions.Add(new() { Height = GridLength.Auto }); right.RowDefinitions.Add(new() { Height = new(1, GridUnitType.Star) });
+    right.RowDefinitions.Add(new() { Height = GridLength.Auto });
     bar = new Grid { Padding = new(12, 8, 12, 8), ColumnSpacing = 8 };
     bar.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); bar.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) }); bar.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); bar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
     var arrows = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 }; arrows.Children.Add(back); arrows.Children.Add(forward);
@@ -97,6 +106,8 @@ public sealed class YourCloudPage : UserControl
     empty.Margin = new(0, 28, 0, 0);
     empty.SetResourceReference(TextBlock.ForegroundProperty, "DeckSecondaryInkBrush");
     Grid.SetRow(listArea, 2); right.Children.Add(listArea);
+    refreshLine.SetResourceReference(TextBlock.ForegroundProperty, "DeckSecondaryInkBrush");
+    Grid.SetRow(refreshLine, 3); right.Children.Add(refreshLine);
     Grid.SetColumn(right, 1); page.Children.Add(right);
 
     // The reading pane, closable.
@@ -113,6 +124,16 @@ public sealed class YourCloudPage : UserControl
     bringBack.Click += async (_, _) => await RunAsync(c => c.BringBackAsync(Selected()));
     putInCloud.Click += async (_, _) => await RunAsync(c => c.PutInCloudAgainAsync(Selected()));
     Loaded += async (_, _) => await ReadAsync();
+    Unloaded += (_, _) =>
+    {
+      ++readTurn; readCancel?.Cancel(); readCancel = null; reader?.Release();
+      snapshot = null; refreshing = showingLast = false; ClosePane();
+      rendering = true;
+      try { list.Items.Clear(); places.Items.Clear(); bin.Items.Clear(); }
+      finally { rendering = false; }
+      history.Clear(); at = -1; folder = [];
+      foreach (var child in listArea.Children.Where(c => c is not ListView && !ReferenceEquals(c, empty) && !ReferenceEquals(c, emptyMark)).ToArray()) listArea.Children.Remove(child);
+    };
     Visit(placeKey, []);
   }
 
@@ -138,12 +159,49 @@ public sealed class YourCloudPage : UserControl
 
   private async Task ReadAsync()
   {
-    if (contents is null) { snapshot = null; Render(); return; }
-    try { snapshot = await contents.ReadAsync(); }
-    catch (Exception ex) when (ex is not OutOfMemoryException) { snapshot = null; }
-    if (snapshot is not null && snapshot.Places.Count > 0 && !snapshot.Places.Any(p => p.Kind.ToString() == placeKey) && placeKey != "Bin")
-    { placeKey = snapshot.Places[0].Kind.ToString(); folder = []; history.Clear(); at = -1; Visit(placeKey, []); }
-    Render();
+    var turn = ++readTurn;
+    readCancel?.Cancel(); readCancel = null;
+    if (contents is null || reader is null || !contents.HasAccess)
+    { snapshot = null; showingLast = false; refreshing = false; refreshLine.Visibility = Visibility.Collapsed; ClosePane(); Render(); return; }
+    var cancellation = readCancel = new();
+    if (snapshot is null && reader.LastKnown is { } previous) { snapshot = previous; showingLast = true; }
+    refreshing = true; refreshLine.Text = "Updating…"; refreshLine.Visibility = Visibility.Visible; Render();
+    var failed = false;
+    try
+    {
+      if (snapshot is null)
+      {
+        var preview = await reader.LoadPreviewAsync(cancellation.Token);
+        if (turn != readTurn || cancellation.IsCancellationRequested) return;
+        if (preview is not null && contents.HasAccess) { snapshot = preview; showingLast = true; Render(); }
+      }
+      // Await resumes on the dispatcher; the helper builds the complete immutable view on a worker.
+      var made = await reader.RefreshAsync(cancellation.Token);
+      if (turn != readTurn || cancellation.IsCancellationRequested) return;
+      if (!contents.HasAccess) { snapshot = null; showingLast = false; ClosePane(); }
+      else if (made is not null) { snapshot = made; showingLast = false; }
+    }
+    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { return; }
+    catch (Exception ex) when (ex is not OutOfMemoryException)
+    {
+      if (turn != readTurn || cancellation.IsCancellationRequested) return;
+      failed = true; showingLast = snapshot is not null;
+      if (!contents.HasAccess) { snapshot = null; showingLast = false; ClosePane(); }
+      contents.Log?.Invoke("Your Cloud: the page could not be updated (" + ex.GetType().Name + ")");
+    }
+    finally
+    {
+      if (turn == readTurn)
+      {
+        refreshing = false; readCancel = null;
+        refreshLine.Text = snapshot is null ? "Your Cloud could not be read. Try opening it again." : "Could not update. Showing the last known contents.";
+        refreshLine.Visibility = failed ? Visibility.Visible : Visibility.Collapsed;
+        if (snapshot is not null && snapshot.Places.Count > 0 && !snapshot.Places.Any(p => p.Kind.ToString() == placeKey) && placeKey != "Bin")
+        { placeKey = snapshot.Places[0].Kind.ToString(); folder = []; history.Clear(); at = -1; Visit(placeKey, []); }
+        Render();
+      }
+      cancellation.Dispose();
+    }
   }
 
   private void Render()
@@ -184,16 +242,18 @@ public sealed class YourCloudPage : UserControl
       if (isBin)
       {
         empty.Visibility = Visibility.Collapsed;
-        if (contents is not null)
+        if (contents is not null && CanAct)
         {
           var page = CloudBinPage.Open(contents);
           // The Bin's own bar holds back / forward: they walk this page's history.
           if (page is CloudBinPage binPage) binPage.SetHistory(at > 0, at < history.Count - 1, () => Go(-1), () => Go(1));
           listArea.Children.Add(page);
         }
+        else if (contents is not null) Empty(refreshing ? "Updating…" : "Open Your Cloud again to update the Bin.");
         return;
       }
-      if (snapshot is null || contents is null) { Empty(CloudContentsWords.SignedOut); return; }
+      if (contents is null || !contents.HasAccess) { Empty(CloudContentsWords.SignedOut); return; }
+      if (snapshot is null) { Empty(refreshing ? "Updating…" : "Your Cloud could not be read. Try opening it again."); return; }
       var kind = Enum.Parse<CloudContentsKind>(placeKey);
       var listing = snapshot.List(kind, folder, search.Text.Trim());
       var entries = new List<Entry>();
@@ -270,6 +330,7 @@ public sealed class YourCloudPage : UserControl
   }
 
   private CloudContentsPlace? Place() => snapshot?.Places.FirstOrDefault(p => p.Kind.ToString() == placeKey);
+  private bool CanAct => !refreshing && !showingLast && contents?.HasAccess == true;
 
   private void UpdateActions()
   {
@@ -277,32 +338,38 @@ public sealed class YourCloudPage : UserControl
     var actions = YourCloudRules.For(isBin ? null : Place(), Selected());
     // Rows "Not on this PC" / "Only on this PC" show only their one action (Bring back / Put in Cloud again).
     open.Visibility = isBin || actions.BringBack || actions.PutInCloudAgain ? Visibility.Collapsed : Visibility.Visible;
-    open.IsEnabled = actions.Open && !working;
+    open.IsEnabled = actions.Open && !working && CanAct;
     binCloud.Visibility = actions.ShowBins && Place()?.CanBinCloud == true ? Visibility.Visible : Visibility.Collapsed;
     binEverywhere.Visibility = actions.ShowBins && Place()?.CanBinEverywhere == true ? Visibility.Visible : Visibility.Collapsed;
-    binCloud.IsEnabled = actions.BinCloud && !working; binEverywhere.IsEnabled = actions.BinEverywhere && !working;
-    bringBack.Visibility = actions.BringBack ? Visibility.Visible : Visibility.Collapsed; bringBack.IsEnabled = !working;
-    putInCloud.Visibility = actions.PutInCloudAgain ? Visibility.Visible : Visibility.Collapsed; putInCloud.IsEnabled = !working;
+    binCloud.IsEnabled = actions.BinCloud && !working && CanAct; binEverywhere.IsEnabled = actions.BinEverywhere && !working && CanAct;
+    bringBack.Visibility = actions.BringBack ? Visibility.Visible : Visibility.Collapsed; bringBack.IsEnabled = !working && CanAct;
+    putInCloud.Visibility = actions.PutInCloudAgain ? Visibility.Visible : Visibility.Collapsed; putInCloud.IsEnabled = !working && CanAct;
   }
 
   private async Task RunAsync(Func<CloudContents, Task<CloudContentsResult>> action)
   {
-    if (contents is null || working || Selected().Count == 0) return;
+    if (contents is null || working || !CanAct || Selected().Count == 0) return;
     working = true; UpdateActions();
     try
     {
       var result = await action(contents);
+      // Apply the owner's answer now, before a slower full read. An unloaded page keeps no rows.
+      if (IsLoaded && snapshot is { } current && contents.HasAccess)
+      {
+        ++readTurn; reader?.Invalidate(); readCancel?.Cancel();
+        snapshot = YourCloudRules.ApplyResult(current, result); Render();
+      }
       if (result.Line is { Length: > 0 } line) notice(line);
     }
     catch (Exception ex) when (ex is not OutOfMemoryException) { notice("That could not be done. Nothing was changed."); }
     finally { working = false; }
     ClosePane();
-    await ReadAsync();
+    if (IsLoaded) await ReadAsync();
   }
 
   private void RowMenu(RightTappedRoutedEventArgs args)
   {
-    if (Clicked(args.OriginalSource) is not { Item: not null } entry || placeKey == "Bin") return;
+    if (!CanAct || Clicked(args.OriginalSource) is not { Item: not null } entry || placeKey == "Bin") return;
     var container = list.Items.OfType<ListViewItem>().FirstOrDefault(i => ReferenceEquals(i.Tag, entry));
     if (container is not null && !container.IsSelected) { list.SelectedItems.Clear(); container.IsSelected = true; }
     var actions = YourCloudRules.For(Place(), Selected());
@@ -375,11 +442,19 @@ public sealed class YourCloudPage : UserControl
 
   private async Task ShowAsync(CloudContentsRow row)
   {
-    if (contents is null) return;
+    if (contents is null || !CanAct) return;
+    var turn = readTurn;
     CloudOpenedItem? item;
     try { item = await contents.OpenAsync(row); }
     catch (Exception ex) when (ex is not OutOfMemoryException) { item = null; }
+    if (turn != readTurn || !CanAct) return;
     if (item is null) { notice("This item could not be opened."); return; }
+    if (item.Conversation is { } conversation)
+    {
+      if (openConversation is null) notice("This conversation could not be opened.");
+      else openConversation(conversation);
+      return;
+    }
     var body = new StackPanel { Spacing = 10 };
     var head = new Grid { ColumnSpacing = 8 };
     head.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) }); head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -415,6 +490,7 @@ public sealed class YourCloudPage : UserControl
     }
     else if (item.Text is { Length: > 0 } text)
       body.Children.Add(FormattedText(text, item.Name));
+    if (turn != readTurn || !CanAct) return;
     pane.Child = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     pane.Visibility = Visibility.Visible;
   }

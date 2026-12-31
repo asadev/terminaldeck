@@ -44,6 +44,8 @@ public sealed class ScreenParityTests
   private sealed class Host : IScreenHost, IExtendedScreenHost
   {
     public readonly List<string> Steps = [];
+    public bool FailStop;
+    public Func<string, CancellationToken, ValueTask<byte[]>>? Finish;
     public IReadOnlyList<ScreenDisplay> Displays() => [new("mac:1", "Synthetic PC", 100, 80, true)];
     public ScreenDisplay? Device(string id) => id == "android:emulator-5554" ? new(id, "Synthetic emulator", 100, 80, false) : null;
     public ScreenPicture? Capture(string id, int maxSide, int quality, bool cursor, ulong? last, out string? problem) { problem = null; return new([], 100, 80, 1); }
@@ -57,11 +59,59 @@ public sealed class ScreenParityTests
     public ValueTask PowerAsync(string id, bool on, CancellationToken ct) { Steps.Add("power"); return ValueTask.CompletedTask; }
     public bool CanRecord => true;
     public ValueTask RecordStartAsync(string id, string lease, CancellationToken ct) { Steps.Add("start"); return ValueTask.CompletedTask; }
-    public ValueTask<byte[]> RecordStopAsync(string id, string lease, CancellationToken ct) { Steps.Add("stop"); return ValueTask.FromResult<byte[]>([1]); }
+    public ValueTask<byte[]> RecordStopAsync(string id, string lease, CancellationToken ct) { Steps.Add("stop"); if (FailStop) throw new IOException("Could not finish the video"); return Finish?.Invoke(lease, ct) ?? ValueTask.FromResult<byte[]>([1]); }
     public ValueTask RecordCancelAsync(string id, string lease) { Steps.Add("cancel"); return ValueTask.CompletedTask; }
   }
   private static readonly ApprovedDevice Full = new("synthetic-phone", "Synthetic phone", "ios", PhoneAccess.Full);
   private static readonly ApprovedDevice Work = Full with { Access = PhoneAccess.Work };
+
+  [Fact]
+  public async Task FailedPhoneFinalisationKeepsTheRecordingForTheSameStopToRetry()
+  {
+    var host = new Host { FailStop = true };
+    var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var screens = new PhoneScreens(host, () => true, "Off", () => [], (_, _, _, _, _) => ValueTask.FromResult("sent"))
+      { Video = new FakeScreenVideo(), HasLink = _ => true, DeliverRecording = (_, _, _, _, _) => { delivered.TrySetResult(); return ValueTask.FromResult("sent"); } };
+    screens.Bind((_, bytes) => { using var json = JsonDocument.Parse(bytes); if (json.RootElement.GetProperty("t").GetString() == "sims.sent" && !json.RootElement.GetProperty("ok").GetBoolean()) failed.TrySetResult(); return ValueTask.CompletedTask; }, _ => Full);
+    var watch = Message(new { id = "android:emulator-5554", video = new[] { "h264" } });
+    await screens.HandleAsync("one", Full, "sims.watch", watch, null, default);
+    await screens.HandleAsync("one", Full, "sims.record", Message(new { id = "android:emulator-5554", @do = "start" }), "start", default);
+    await screens.HandleAsync("one", Full, "sims.record", Message(new { id = "android:emulator-5554", @do = "stop", to = "hoot" }), "stop", default);
+    await failed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    Assert.DoesNotContain("cancel", host.Steps);
+    host.FailStop = false;
+    await screens.HandleAsync("one", Full, "sims.record", Message(new { id = "android:emulator-5554", @do = "stop", to = "hoot" }), "retry", default);
+    await delivered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    Assert.Equal(2, host.Steps.Count(s => s == "stop"));
+  }
+
+  [Fact]
+  public async Task ACancelledOldFinaliserCannotRemoveTheNewFinaliser()
+  {
+    var old = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var newer = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var oldFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var newFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var count = 0;
+    var host = new Host { Finish = (_, _) => { if (Interlocked.Increment(ref count) == 1) { firstEntered.TrySetResult(); return new(old.Task); } secondEntered.TrySetResult(); return new(newer.Task); } };
+    using var screens = new PhoneScreens(host, () => true, "Off", () => [], (_, _, _, _, _) => ValueTask.FromResult("sent"))
+      { Video = new FakeScreenVideo(), HasLink = _ => true, DeliverRecording = (_, _, _, _, _) => ValueTask.FromResult("sent") };
+    screens.Bind((_, bytes) => { using var json = JsonDocument.Parse(bytes); if (json.RootElement.GetProperty("t").GetString() == "sims.sent") { if (json.RootElement.GetProperty("rid").GetString() == "old") oldFinished.TrySetResult(); else newFinished.TrySetResult(); } return ValueTask.CompletedTask; }, _ => Full);
+    JsonElement Action(string action) => Message(new { id = "android:emulator-5554", @do = action, to = "hoot" });
+    await screens.HandleAsync("one", Full, "sims.watch", Message(new { id = "android:emulator-5554", video = new[] { "h264" } }), null, default);
+    await screens.HandleAsync("one", Full, "sims.record", Action("start"), "start-old", default);
+    await screens.HandleAsync("one", Full, "sims.record", Action("stop"), "old", default); await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    await screens.HandleAsync("one", Full, "sims.record", Action("cancel"), "cancel", default);
+    await screens.HandleAsync("one", Full, "sims.record", Action("start"), "start-new", default);
+    await screens.HandleAsync("one", Full, "sims.record", Action("stop"), "new", default); await secondEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    old.TrySetException(new IOException("Old finaliser failed late")); await oldFinished.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    var refusal = await Assert.ThrowsAsync<PhoneRefusal>(() => screens.HandleAsync("one", Full, "sims.record", Action("stop"), "duplicate", default).AsTask());
+    Assert.Contains("still finishing", refusal.Message);
+    newer.TrySetResult([1]); await newFinished.Task.WaitAsync(TimeSpan.FromSeconds(3)); Assert.Equal(2, count);
+  }
 
   [Fact]
   public async Task RecordAndPowerRequireFullAndUnwatchDiscardsAnOwnedRecording()

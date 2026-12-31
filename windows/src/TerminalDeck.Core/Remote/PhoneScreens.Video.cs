@@ -78,12 +78,14 @@ public sealed partial class PhoneScreens
     Trace.WriteLine(DateTimeOffset.Now.ToString("o") + " This PC video for " + watch.Phone + ": " + source.Encoder);
     try
     {
-      await send(watch.Channel, Json(State(watch.Device, "live", "")));
+      if (WatchProblem(watch) is { } initial) { await EndAsync(watch, initial); return; }
+      if (!ct.IsCancellationRequested) await send(watch.Channel, Json(State(watch.Device, "live", "")));
       long lastSent = 0, changedAt = Now;
       var stillSent = false; var failures = 0;
       Volatile.Write(ref watch.KeyAsked, 1);
       while (!ct.IsCancellationRequested)
       {
+        if (WatchProblem(watch) is { } unavailable) { await EndAsync(watch, unavailable); return; }
         // Nothing until the connection has moved onto its link (its watch stops when the connection ends).
         if (OnLink?.Invoke(watch.Channel) != true) { await Task.Delay(20, ct); continue; }
         await KeyGateAsync(watch, ct);
@@ -94,7 +96,7 @@ public sealed partial class PhoneScreens
             (video.ReliableOnly || watch.ReliableVideo ? video.QueuedStill : video.QueuedMoving) > LinkBacklogBytes) { await Task.Delay(10, ct); continue; }
         var wait = lastSent + 1000.0 / watch.Fps - Now;
         if (wait > 1) await Task.Delay(TimeSpan.FromMilliseconds(wait), ct);
-        if (!allowed()) { await EndAsync(watch, refusal); return; }
+        if (WatchProblem(watch) is { } problemNow) { await EndAsync(watch, problemNow); return; }
         if (watch.Resend) { watch.Resend = false; Volatile.Write(ref watch.KeyAsked, 1); }
         var key = Interlocked.Exchange(ref watch.KeyAsked, 0) != 0;
         var frames = source.Next(key, still: false, out var problem);
@@ -138,6 +140,7 @@ public sealed partial class PhoneScreens
   // One picture out on the link (delta → td.rt; keyframe, still → td.rel). False = not sent (dropped; never another way).
   private bool SendVideo(Watch watch, ScreenVideoFrame frame)
   {
+    if (watch.Stop.IsCancellationRequested || WatchProblem(watch) is not null) return false;
     int seq;
     lock (watch.Gate) seq = ++watch.Seq;
     var messages = VideoMessages(watch.Device, seq, frame, frame.Still ? StillPartChars : PartChars);
@@ -149,7 +152,7 @@ public sealed partial class PhoneScreens
       var reliable = frame.Still || frame.Key || !split;
       var lane = reliable ? LinkLane.Still : LinkLane.Moving;
       foreach (var message in messages)
-        if (direct(watch.Channel, Json(message), lane) != true) return false;
+        if (watch.Stop.IsCancellationRequested || WatchProblem(watch) is not null || direct(watch.Channel, Json(message), lane) != true) return false;
       // The next delta goes on td.rt, which keeps no order with td.rel: it waits for this keyframe's ack (KeyGateAsync).
       // A delta on td.rt is watched for its ack (LostMoving). On one channel there is nothing to wait for.
       if (split)
@@ -161,6 +164,14 @@ public sealed partial class PhoneScreens
       return true;
     }
     return false;
+  }
+
+  private string? WatchProblem(Watch watch)
+  {
+    if (authorityBound && (deviceFor(watch.Channel) is not { } current || !MayWatch(current))) return WatchRefused;
+    if (!watch.Device.StartsWith("mac:", StringComparison.Ordinal)) return null;
+    if (!allowed()) return refusal;
+    return null;
   }
 
   /// M5: after a keyframe on td.rel, nothing more until the viewer acked it (it can decode nothing newer before it) or

@@ -15,6 +15,8 @@ namespace TerminalDeck.Core.WhatsApp;
 /// Where this computer keeps the keys. Ready false = not open yet (the store then says "locked", never "none").
 public interface IWhatsAppKeyKeeping
 {
+  /// Null for an outside keeper that cannot track edits; its caller retains the full-look fallback.
+  Task<string?> ChangeMarkAsync() => Task.FromResult<string?>(null);
   Task<bool> ReadyAsync();
   Task<IReadOnlyList<string>> IdsAsync();
   Task<string?> KeyAsync(string id);
@@ -30,6 +32,8 @@ public interface IWhatsAppKeyKeeping
 /// listed by prefix through ISecretStore). Never asks the person.
 public sealed class WhatsAppCredentialKeeper(ISecretStore secrets, AppDataRoot root) : IWhatsAppKeyKeeping
 {
+  private long revision;
+  public Task<string?> ChangeMarkAsync() => Task.FromResult<string?>(Interlocked.Read(ref revision).ToString(System.Globalization.CultureInfo.InvariantCulture));
   private readonly SemaphoreSlim gate = new(1, 1);
   private string Name(string id) => WhatsAppAgentIds.Valid(id) ? $"{Brand.Name}/{root.NamespaceId}/whatsapp/{id}" : throw WhatsAppProblem.NotFound;
   private string IndexName => $"{Brand.Name}/{root.NamespaceId}/whatsapp-index";
@@ -62,6 +66,7 @@ public sealed class WhatsAppCredentialKeeper(ISecretStore secrets, AppDataRoot r
   }
   public async Task SetKeyAsync(string key, string id)
   {
+    Interlocked.Increment(ref revision);
     if (!WhatsAppAgentIds.Valid(id) || !WhatsAppAgentIds.PlausibleKey(key)) throw WhatsAppProblem.KeyRefused;
     await gate.WaitAsync();
     try
@@ -74,7 +79,7 @@ public sealed class WhatsAppCredentialKeeper(ISecretStore secrets, AppDataRoot r
     {
       throw new WhatsAppProblem("Windows did not let Terminal Deck keep this key in the Credential Manager.");
     }
-    finally { gate.Release(); }
+    finally { Interlocked.Increment(ref revision); gate.Release(); }
   }
   public async Task<bool> InsertIfAbsentAsync(string key, string id)
   {
@@ -83,6 +88,7 @@ public sealed class WhatsAppCredentialKeeper(ISecretStore secrets, AppDataRoot r
   }
   public async Task<bool> RemoveAsync(string id, string? expecting)
   {
+    Interlocked.Increment(ref revision);
     if (await KeyAsync(id) is not { } current) return true;
     if (expecting is not null && current != expecting) return false;
     await gate.WaitAsync();
@@ -94,25 +100,27 @@ public sealed class WhatsAppCredentialKeeper(ISecretStore secrets, AppDataRoot r
       return true;
     }
     catch (IOException) { throw new CloudFailure("unavailable"); }
-    finally { gate.Release(); }
+    finally { Interlocked.Increment(ref revision); gate.Release(); }
   }
 }
 
 /// A keeper in memory: tests and fixtures only.
 public sealed class WhatsAppKeysInMemory(IReadOnlyDictionary<string, string>? keys = null, bool ready = true) : IWhatsAppKeyKeeping
 {
+  private long revision;
+  public Task<string?> ChangeMarkAsync() { lock (gate) return Task.FromResult<string?>(revision.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
   private readonly Lock gate = new();
   private readonly Dictionary<string, string> keys = keys?.ToDictionary() ?? [];
   private bool isReady = ready;
-  public void SetReady(bool value) { lock (gate) isReady = value; }
+  public void SetReady(bool value) { lock (gate) { isReady = value; revision++; } }
   private void Check() { if (!isReady) throw new CloudFailure("secrets_locked"); }
   public Task<bool> ReadyAsync() { lock (gate) return Task.FromResult(isReady); }
   public Task<IReadOnlyList<string>> IdsAsync() { lock (gate) { Check(); return Task.FromResult<IReadOnlyList<string>>(keys.Keys.Order(StringComparer.Ordinal).ToArray()); } }
   public Task<string?> KeyAsync(string id) { lock (gate) { Check(); return Task.FromResult(keys.GetValueOrDefault(id)); } }
-  public Task SetKeyAsync(string key, string id) { lock (gate) { Check(); keys[id] = key; } return Task.CompletedTask; }
+  public Task SetKeyAsync(string key, string id) { lock (gate) { Check(); keys[id] = key; revision++; } return Task.CompletedTask; }
   public Task<bool> InsertIfAbsentAsync(string key, string id)
   {
-    lock (gate) { Check(); if (keys.ContainsKey(id)) return Task.FromResult(false); keys[id] = key; return Task.FromResult(true); }
+    lock (gate) { Check(); if (keys.ContainsKey(id)) return Task.FromResult(false); keys[id] = key; revision++; return Task.FromResult(true); }
   }
   public Task<bool> RemoveAsync(string id, string? expecting)
   {
@@ -120,7 +128,7 @@ public sealed class WhatsAppKeysInMemory(IReadOnlyDictionary<string, string>? ke
     {
       if (!keys.TryGetValue(id, out var current)) return Task.FromResult(true);
       if (expecting is not null && current != expecting) return Task.FromResult(false);
-      keys.Remove(id); return Task.FromResult(true);
+      keys.Remove(id); revision++; return Task.FromResult(true);
     }
   }
 }
@@ -162,8 +170,15 @@ public sealed record WhatsAppKeyValue(string Key, string Name)
 ///   since the last exchange (he pressed Replace key on another computer), else his stays (kept both);
 /// - a removal goes through the delete owner: Bin 30 days, Put back, everywhere; compare-and-remove;
 /// - no value ever appears in a name, an error or the shelf list.
-public sealed class WhatsAppKeysStore(IWhatsAppKeyKeeping keeper, Func<string, Task<string?>>? names = null, string sourceId = WhatsAppKeysStore.Source) : ICloudSecretsStore
+public sealed class WhatsAppKeysStore(IWhatsAppKeyKeeping keeper, Func<string, Task<string?>>? names = null, string sourceId = WhatsAppKeysStore.Source,
+  Func<Task<IReadOnlyDictionary<string, string>>>? allNames = null, string? namesFile = null) : ICloudSecretsStore, ICloudSecretsChangeTrackedStore, ICloudSecretsTargetedStore
 {
+  public async Task<string?> ChangeMarkAsync()
+  {
+    if (await keeper.ChangeMarkAsync() is not { } mark) return null;
+    try { return namesFile is null ? mark : mark + "|" + CloudSecretsSourceMarks.File(namesFile); }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+  }
   public const string Source = "whatsapp";
   public string SourceId { get; } = sourceId;
   public string InventoryRow => "I15";
@@ -176,12 +191,20 @@ public sealed class WhatsAppKeysStore(IWhatsAppKeyKeeping keeper, Func<string, T
   public async Task<IReadOnlyList<CloudSecretRecord>> CaptureAsync()
   {
     if (!await keeper.ReadyAsync()) throw new CloudFailure("secrets_locked");
+    return await ReadIdsAsync(await keeper.IdsAsync());
+  }
+  public Task<IReadOnlyList<CloudSecretRecord>> ReadAsync(IReadOnlySet<string> recordIds) => ReadIdsAsync(recordIds);
+  private async Task<IReadOnlyList<CloudSecretRecord>> ReadIdsAsync(IEnumerable<string> ids)
+  {
+    if (!await keeper.ReadyAsync()) throw new CloudFailure("secrets_locked");
+    var byId = allNames is null ? null : await allNames();
     var output = new List<CloudSecretRecord>();
-    foreach (var id in await keeper.IdsAsync())
+    foreach (var id in ids)
     {
       if (!WhatsAppAgentIds.Valid(id) || await keeper.KeyAsync(id) is not { } key) continue;
       if (exchanged?.LastExchanged(id) is { } last && TryValue(last) is { } before && before.Key == key) { output.Add(last); continue; }
-      var name = await names(id) is { Length: > 0 } n ? CloudKeysTravel.Prefix(n, WhatsAppAgentsLimits.MaximumNameLength) : WhatsAppAgentsLimits.DefaultName([]);
+      var foundName = byId is null ? await names(id) : byId.GetValueOrDefault(id);
+      var name = foundName is { Length: > 0 } n ? CloudKeysTravel.Prefix(n, WhatsAppAgentsLimits.MaximumNameLength) : WhatsAppAgentsLimits.DefaultName([]);
       output.Add(new CloudSecretRecord(SourceId, id, Domain, new WhatsAppKeyValue(key, name).ToJson()));
     }
     return output;

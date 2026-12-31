@@ -110,7 +110,8 @@ public sealed class ReviewFixWindowsTests
     }
   }
 
-  [Fact(Timeout = 90000)] public async Task M8KeeperKillKeepsTheSameWorkerAliveAndExplicitQuitEndsItsTree()
+  [Fact(Timeout = 90000)] [Trait("Group", "InstalledPackage")]
+  public async Task M8KeeperKillKeepsTheSameWorkerAliveAndExplicitQuitEndsItsTree()
   {
     var root = Scratch(); WindowsPrivateDirectory.Ensure(root.DirectoryPath); using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(75));
     SessionRecord? row = null; Process? supervisor = null;

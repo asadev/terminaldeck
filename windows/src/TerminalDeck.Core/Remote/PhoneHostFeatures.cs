@@ -34,6 +34,10 @@ public interface IPhoneHostSessions
   ValueTask<ChatAttachmentData[]> AttachmentsAsync(ApprovedDevice device, IReadOnlyList<string> paths, CancellationToken ct) => ValueTask.FromException<ChatAttachmentData[]>(new PhoneRefusal("unavailable", "Attachments are not connected."));
   IReadOnlyList<(string Id, string Name)> TerminalProviders() => [];
   IReadOnlyList<AccountProfile> Accounts();
+  // An adapter with explicit guest account grants supplies this decision. The
+  // fallback grants no extra login to a limited guest. Full control already
+  // lends all sessions/accounts; it still does not confer owner management.
+  bool MayUseAccount(ApprovedDevice device, string accountId) => device.IsOwner || device.Access == PhoneAccess.Full;
   AccountProfile? PreferredAccount(string provider, string folder);
   AiPermissionMode NewChatPermission(string provider);
   // Sessions or chats changed (raised often; the phones get a list only when theirs changed).
@@ -53,11 +57,60 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
     public byte[] Key { get; } = key;
     public HashSet<string> Capabilities { get; } = capabilities;
     public readonly ConcurrentDictionary<string, CancellationTokenSource> Attached = new();
-    public readonly ConcurrentDictionary<string, string> WatchedChats = new();
+    public readonly ConcurrentDictionary<string, SemaphoreSlim> Deliveries = new();
+    public readonly ConcurrentDictionary<string, ChatWatch> WatchedChats = new();
     public readonly CancellationTokenSource Life = new();
     public string LastSessions = "";
     // 19 Nov free plan: this connection was served a paid kind (a browser, screen or tunnel stream may be open).
     public volatile bool UsedPaid;
+  }
+
+  private sealed class ChatWatch
+  {
+    private readonly object gate = new();
+    private Dictionary<string, string> seen = [];
+    private long sequence;
+    private int total;
+    public string Fingerprint { get; private set; }
+    public ChatWatch(ChatRecord chat, byte[] page)
+    {
+      Fingerprint = PhoneHostFeatures.Fingerprint(chat);
+      var frame = JsonNode.Parse(page)?.AsObject() ?? throw new InvalidOperationException("The chat page could not be read.");
+      Remember(frame);
+    }
+    private static string Key(JsonObject row) => row["messageId"]?.GetValue<string>() + ":" + (row["kind"]?.GetValue<string>() switch
+      { "toolCall" or "toolResult" => "tool", "approval" or "approvalResolved" => "approval", var kind => kind });
+    private static string Shape(JsonObject row) => row["kind"]?.ToJsonString() + ":" + row["value"]?.ToJsonString();
+    private void Remember(JsonObject frame)
+    {
+      var events = frame["events"]?.AsArray().OfType<JsonObject>().ToArray() ?? [];
+      seen = events.ToDictionary(Key, Shape);
+      sequence = Math.Max(sequence, events.Select(e => e["sequence"]?.GetValue<long>() ?? 0).DefaultIfEmpty().Max());
+      total = frame["total"]?.GetValue<int>() ?? 0;
+    }
+    public byte[] Next(ChatRecord chat)
+    {
+      lock (gate)
+      {
+        var frame = JsonNode.Parse(PhoneSessionRows.ChatEvents(chat))?.AsObject() ?? throw new InvalidOperationException("The chat page could not be read.");
+        var all = frame["events"]?.AsArray().OfType<JsonObject>().ToArray() ?? [];
+        // A shortened conversation is an explicit recovery. Ordinary streaming
+        // updates keep each viewer's cursor and carry only changed rows, even
+        // though the shared projection supplies a bounded latest page.
+        var reset = (frame["total"]?.GetValue<int>() ?? 0) < total;
+        var changed = all.Where(e => reset || seen.GetValueOrDefault(Key(e)) != Shape(e)).Select(e => (JsonObject)e.DeepClone()).ToArray();
+        Remember(frame);
+        foreach (var row in changed)
+        {
+          row["sequence"] = ++sequence;
+          row["id"] = chat.Definition.Id + ":" + sequence;
+        }
+        frame["reset"] = reset;
+        frame["events"] = new JsonArray(changed.Select(e => (JsonNode)e).ToArray());
+        Fingerprint = PhoneHostFeatures.Fingerprint(chat);
+        return JsonSerializer.SerializeToUtf8Bytes(frame);
+      }
+    }
   }
 
   // Messages the wrapped chain answers (Hoot, Tasks, the Receiver, pairing).
@@ -81,6 +134,7 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
   private readonly ConcurrentDictionary<string, long> lastOutput = new();
   private Func<string, byte[], CancellationToken, ValueTask>? publisher;
   private Func<bool> limitsToSessions = static () => false;
+  private Func<ApprovedDevice, string, bool>? accountAllowed;
   private int broadcastQueued;
   private bool disposed;
 
@@ -94,6 +148,15 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
   }
 
   public IReadOnlyCollection<byte[]> KnownPeers => next.KnownPeers;
+  public Func<ApprovedDevice, string, bool>? AccountAllowed
+  {
+    get => Volatile.Read(ref accountAllowed);
+    set => Volatile.Write(ref accountAllowed, value);
+  }
+  public static bool AccountGrantAllows(ApprovedDevice device, SessionGrant? grant, string account) => device.IsOwner ||
+    grant is not null && grant.DeviceId == device.Id && (grant.Everything || grant.AnyAccount || grant.AccountIds.Contains(account));
+  private bool MayUseAccount(ApprovedDevice device, string account) => device.IsOwner ||
+    (Volatile.Read(ref accountAllowed)?.Invoke(device, account) ?? host.MayUseAccount(device, account));
   public bool PairingOpen => next.PairingOpen;
   /// 19 Nov free plan (`RemoteFreePlan`): true while this PC's own account is free with the paywall on, so another device
   /// gets this PC's sessions only. Read per request from the app's one subscription answer; false while it is not known.
@@ -145,6 +208,9 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
     var rid = message.TryGetProperty("rid", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
     // 19 Nov free plan: asked before every other rule (the Mac's order), so a paid kind is never half-answered.
     if (FreePlanRefuses(channel, link, type, message, rid) is { } refused) return refused;
+    if (type is "panel.read" or "panel.act" && message.TryGetProperty("panel", out var ownerPanel) && ownerPanel.ValueKind == JsonValueKind.String &&
+      ownerPanel.GetString() is "mcp" or "ai-apps" or "settings" or "store" or "plugins" && (!device.IsOwner || device.Access != PhoneAccess.Full))
+      return Reply(Error("unauthorized", "Only the owner's own devices may use this PC's settings, logins, MCP servers and Store.", rid));
     if (!Known(type))
     {
       if (type == "panel.read") return Reply(Error("unavailable", "That page is not on this computer yet.", rid));
@@ -157,9 +223,20 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
     var silent = type == "sims.input" && rid is null;
     if (!Permits(device.Access, type)) return silent ? new([]) : Reply(Error("unauthorized", "This device's current host access does not permit that action.", rid));
     try { if (type is "panel.read" or "panel.act") _ = PhonePanelPagination.Cursor(message); return await DispatchAsync(channel, link, device, type, message, rid, ct); }
-    catch (PhoneRefusal refusal) { return silent ? new([]) : Reply(Error(refusal.Code, refusal.Message, rid)); }
+    catch (PhoneRefusal refusal)
+    {
+      var error = Error(refusal.Code, refusal.Message, rid);
+      if (refusal.Code == "sign-in-required") error["action"] = "Sign in";
+      return silent ? new([]) : Reply(error);
+    }
+    catch (SignInRequiredException) when (type is "create" or "chats.new")
+    {
+      var error = Error("sign-in-required", "Sign in to this AI on the PC, then start the session again.", rid);
+      error["action"] = "Sign in";
+      return Reply(error);
+    }
     catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException or KeyNotFoundException or TimeoutException or NotSupportedException or UnauthorizedAccessException)
-    { return silent ? new([]) : Reply(Error("unavailable", Plain(ex.Message), rid)); }
+    { return silent ? new([]) : Reply(Error("unavailable", type is "create" or "chats.new" ? StartFailure(ex) : Plain(ex.Message), rid)); }
     catch (Exception ex) when (ex is not ProtocolException and not OperationCanceledException)
     {
       // Anything else is answered too (the Mac's rule): one bad path must never stop the relay for every phone.
@@ -270,7 +347,7 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
       }
       case "activity.watch":
         if (activity is null) throw new PhoneRefusal("unavailable", "This computer does not offer its activity.");
-        return Reply(activity.Watch(channel, !message.TryGetProperty("top", out var top) || top.ValueKind != JsonValueKind.False));
+        return Reply(ActivityFor(device, activity.Watch(channel, device.IsOwner && (!message.TryGetProperty("top", out var top) || top.ValueKind != JsonValueKind.False))));
       case "activity.unwatch": activity?.Unwatch(channel); return new([]);
       default:
         if (workspace?.Handles(type) == true) return new((await workspace.HandleAsync(channel, device, type, message, rid, ct)).Select(m => JsonSerializer.SerializeToUtf8Bytes(m)).ToArray());
@@ -286,14 +363,71 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
 
   // ---- terminals -------------------------------------------------------------------------------
 
+  private sealed record ReadyAttachment(string Id, KeeperRemoteAttachment Attachment, CancellationToken Token, IReadOnlyList<byte[]> Frames);
+
   private async ValueTask<PhoneApplicationReply> AttachAsync(string channel, Link link, ApprovedDevice device, JsonElement message, CancellationToken ct)
   {
+    var pending = PrepareAttachmentAsync(channel, link, device, message, ct).AsTask();
+    if (pending.IsCompleted && await pending is null) return Reply(Unknown(Id(message, "id")));
+    // Fast and slow attaches use the same ordered publisher. The pump cannot cross the ready-frame batch while
+    // the transport caller is still waiting to write a returned reply. No wire message or capability changes.
+    _ = CompleteAttachmentAsync(channel, link, pending);
+    return new([]);
+  }
+
+  private async Task CompleteAttachmentAsync(string channel, Link link, Task<ReadyAttachment?> pending)
+  {
+    ReadyAttachment? ready = null; var pumping = false;
+    try
+    {
+      ready = await pending;
+      if (ready is null) return;
+      if (!await PublishSessionBatchAsync(channel, link, ready.Id, ready.Frames, ready.Token)) return;
+      ready.Token.ThrowIfCancellationRequested(); pumping = true;
+      _ = PumpAsync(channel, link, ready.Id, ready.Attachment, ready.Token);
+    }
+    catch (PhoneRefusal refusal) { await PublishAsync(channel, Json(Error(refusal.Code, refusal.Message))); }
+    catch (OperationCanceledException) when (link.Life.IsCancellationRequested || ready?.Token.IsCancellationRequested == true) { }
+    catch (Exception ex) when (ex is not OutOfMemoryException)
+    {
+      System.Diagnostics.Trace.WriteLine("Phone attach failed: " + ex.GetType().Name);
+      await PublishAsync(channel, Json(Error("unavailable", "The session could not be opened. Reconnect and try again.")));
+    }
+    finally { if (!pumping && ready is not null) await ready.Attachment.DisposeAsync(); }
+  }
+
+  private async Task<bool> PublishSessionBatchAsync(string channel, Link link, string id, IReadOnlyList<byte[]> frames, CancellationToken ct)
+  {
+    var delivery = link.Deliveries.GetOrAdd(id, static _ => new(1, 1));
+    await delivery.WaitAsync(ct);
+    try
+    {
+      ct.ThrowIfCancellationRequested();
+      if (!links.TryGetValue(channel, out var currentLink) || !ReferenceEquals(currentLink, link)
+        || DeviceFor(channel) is not { } device || Terminal(device, id) is null) return false;
+      foreach (var frame in frames) { ct.ThrowIfCancellationRequested(); await PublishAsync(channel, frame, ct); }
+      return true;
+    }
+    finally { delivery.Release(); }
+  }
+
+  private async ValueTask<ReadyAttachment?> PrepareAttachmentAsync(string channel, Link link, ApprovedDevice device, JsonElement message, CancellationToken ct)
+  {
     var id = Id(message, "id");
-    if (Terminal(device, id) is not { } session) return Reply(Unknown(id));
-    if (session.State == SessionState.Exited) return Reply(Unknown(id));
+    if (Terminal(device, id) is not { } session || session.State == SessionState.Exited) return null;
+    using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct, link.Life.Token);
+    wait.CancelAfter(TimeSpan.FromSeconds(15));
     // With a size, this phone takes the session's size (the Mac's 28 Oct rule); a picture-only phone sends none.
-    if (Size(message) is { } size) await host.ResizeAsync(id, size, ct);
-    var attachment = await host.AttachAsync(id, ct);
+    if (Size(message) is { } size) await host.ResizeAsync(id, size, wait.Token);
+    var attachment = await host.AttachAsync(id, wait.Token);
+    try
+    {
+      wait.Token.ThrowIfCancellationRequested();
+      var current = DeviceFor(channel);
+      if (!links.TryGetValue(channel, out var connected) || !ReferenceEquals(connected, link) || current is null || Terminal(current, id) is not { State: not SessionState.Exited })
+        throw new PhoneRefusal("unauthorized", "That session is no longer shared with this phone.");
+    }
+    catch { await attachment.DisposeAsync(); throw; }
     var frames = new List<byte[]> { Json(new JsonObject { ["t"] = "attached", ["id"] = id }) };
     foreach (var chunk in PhoneWire.OutputChunks(attachment.Snapshot.Replay))
       frames.Add(Json(new JsonObject { ["t"] = "output", ["id"] = id, ["data"] = chunk, ["replay"] = true }));
@@ -301,8 +435,7 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
     if (link.Attached.TryRemove(id, out var old)) { old.Cancel(); old.Dispose(); }
     var stop = CancellationTokenSource.CreateLinkedTokenSource(link.Life.Token);
     link.Attached[id] = stop;
-    _ = PumpAsync(channel, link, id, attachment, stop.Token);
-    return new(frames);
+    return new(id, attachment, stop.Token, frames);
   }
 
   private async Task PumpAsync(string channel, Link link, string id, KeeperRemoteAttachment attachment, CancellationToken ct)
@@ -313,25 +446,30 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
       await using (attachment)
         await foreach (var change in attachment.Events(ct))
         {
+          var current = DeviceFor(channel);
+          if (current is null || Terminal(current, id) is null) return;
+          var frames = new List<byte[]>();
           switch (change.Kind)
           {
             case "data" when change.Text is { Length: > 0 } text:
               var wasQuiet = !Working(id);
               lastOutput[id] = Environment.TickCount64;
-              foreach (var chunk in PhoneWire.OutputChunks(text)) await PublishAsync(channel, Json(new JsonObject { ["t"] = "output", ["id"] = id, ["data"] = chunk }));
-              if (wasQuiet) await PublishAsync(channel, Json(new JsonObject { ["t"] = "status", ["id"] = id, ["status"] = host.Terminals().FirstOrDefault(s => s.Definition.Id == id) is { } observed ? host.ObservedStatus(observed) ?? "working" : "working", ["lastActivityAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }));
+              foreach (var chunk in PhoneWire.OutputChunks(text)) frames.Add(Json(new JsonObject { ["t"] = "output", ["id"] = id, ["data"] = chunk }));
+              if (wasQuiet) frames.Add(Json(new JsonObject { ["t"] = "status", ["id"] = id, ["status"] = host.Terminals().FirstOrDefault(s => s.Definition.Id == id) is { } observed ? host.ObservedStatus(observed) ?? "working" : "working", ["lastActivityAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() }));
               break;
             case "reset":
               // It has the session open: the web version writes under what it shows, so the screen begins with a
               // full reset, which every terminal follows (the Mac does the same).
-              await PublishAsync(channel, Json(new JsonObject { ["t"] = "attached", ["id"] = id }));
-              foreach (var chunk in PhoneWire.OutputChunks("\u001bc" + change.Text)) await PublishAsync(channel, Json(new JsonObject { ["t"] = "output", ["id"] = id, ["data"] = chunk, ["replay"] = true }));
+              frames.Add(Json(new JsonObject { ["t"] = "attached", ["id"] = id }));
+              foreach (var chunk in PhoneWire.OutputChunks("\u001bc" + change.Text)) frames.Add(Json(new JsonObject { ["t"] = "output", ["id"] = id, ["data"] = chunk, ["replay"] = true }));
+              if (Terminal(current, id) is { } resetSession) frames.Add(Json(Status(resetSession)));
               break;
             case "exit":
               await PublishAsync(channel, Json(new JsonObject { ["t"] = "exit", ["id"] = id, ["exitCode"] = change.ExitCode ?? 0 }));
               link.Attached.TryRemove(id, out _); QueueBroadcast();
               return;
           }
+          if (frames.Count > 0 && !await PublishSessionBatchAsync(channel, link, id, frames, ct)) return;
         }
     }
     catch (OperationCanceledException) { }
@@ -359,8 +497,7 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
       ?? throw new PhoneRefusal("unavailable", "Choose a folder this computer shares with this phone.");
     if (folder.Length > 1024 || folder.Any(char.IsControl) || !host.MayStartIn(device, folder))
       throw new PhoneRefusal("unauthorized", "This phone cannot start a session in that folder.");
-    var account = Optional(message, "account", 200);
-    if (account is not null && device.Access != PhoneAccess.Full) throw new PhoneRefusal("unauthorized", "Choosing a login for a new session needs Full control.");
+    var account = StartAccount(device, provider, folder, Optional(message, "account", 200));
     var session = await host.StartTerminalAsync(provider, folder, account, ct);
     if (Size(message) is { } size) { try { await host.ResizeAsync(session.Definition.Id, size, ct); } catch (IOException) { } }
     QueueBroadcast();
@@ -374,15 +511,15 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
     var engine = host.ChatEngine ?? throw new PhoneRefusal("unavailable", "Agent chats are reconnecting on this computer. Try again in a moment.");
     switch (type)
     {
-      case "chats.choices": return Reply(Choices(rid ?? "", Optional(message, "cwd", 1024)));
+      case "chats.choices": return Reply(Choices(device, rid ?? "", Optional(message, "cwd", 1024)));
       case "chats.new":
       {
         var provider = Text(message, "provider", 16);
         if (provider is not ("claude" or "codex" or "gemini")) throw new PhoneRefusal("bad-message", "chats.new naming no chat agent");
         var folder = Text(message, "cwd", 1024);
         if (!host.MayStartIn(device, folder)) throw new PhoneRefusal("unauthorized", "This phone cannot start a chat in that folder.");
-        var account = Optional(message, "account", 200); var mode = PhoneSessionRows.PermissionMode(Optional(message, "permissionMode", 16), provider);
-        if ((account is not null || mode is not null) && device.Access != PhoneAccess.Full) throw new PhoneRefusal("unauthorized", "Choosing a login or permission mode for a new session needs Full control.");
+        var account = StartAccount(device, provider, folder, Optional(message, "account", 200)); var mode = PhoneSessionRows.PermissionMode(Optional(message, "permissionMode", 16), provider);
+        if (mode is not null && device.Access != PhoneAccess.Full) throw new PhoneRefusal("unauthorized", "Choosing a permission mode for a new session needs Full control.");
         var chat = await host.StartChatAsync(provider, folder, account, new(Optional(message, "model", 120) ?? "", Optional(message, "effort", 16) ?? ""), mode, ct);
         QueueBroadcast();
         var created = new JsonObject { ["t"] = "created", ["session"] = PhoneSessionRows.Chat(chat) };
@@ -395,7 +532,10 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
     if (current is null) return Reply(Unknown(id));
     switch (type)
     {
-      case "chats.watch": link.WatchedChats[id] = Fingerprint(current); return new([PhoneSessionRows.ChatEvents(current)]);
+      case "chats.watch":
+      {
+        var page = PhoneSessionRows.ChatEvents(current); link.WatchedChats[id] = new ChatWatch(current, page); return new([page]);
+      }
       case "chats.unwatch": link.WatchedChats.TryRemove(id, out _); return new([]);
       case "chats.older": return new([PhoneSessionRows.ChatEvents(current, Whole(message, "before", 0, 1_000_000))]);
       case "chats.say": case "chats.steer":
@@ -482,16 +622,29 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
     };
   }
 
-  private JsonObject Choices(string rid, string? folder)
+  private string? StartAccount(ApprovedDevice device, string provider, string folder, string? requested)
   {
-    var accounts = host.Accounts();
+    var preferred = requested ?? host.PreferredAccount(provider, folder)?.Id;
+    if (provider == "shell" || host.TerminalProviders().Any(p => p.Id == provider)) return null;
+    // Do not let an omitted choice silently select an unshared default login.
+    if (preferred is null && device.IsOwner) throw new PhoneRefusal("sign-in-required", "Sign in to this AI on the PC, then start the session again.");
+    if (preferred is null || !MayUseAccount(device, preferred)) throw new PhoneRefusal("unauthorized", "This PC has not shared that AI login with this device. Choose a shared login.");
+    var account = host.Accounts().FirstOrDefault(a => a.Id == preferred && a.Provider == provider) ?? throw new PhoneRefusal("unavailable", "Choose a current login for this AI.");
+    if (!account.SignedIn) throw new PhoneRefusal("sign-in-required", "Sign in to this AI on the PC, then start the session again.");
+    return preferred;
+  }
+
+  private JsonObject Choices(ApprovedDevice device, string rid, string? folder)
+  {
+    if (folder is not null && !host.MayStartIn(device, folder)) throw new PhoneRefusal("unauthorized", "This PC has not shared that folder with this device.");
+    var accounts = host.Accounts().Where(a => MayUseAccount(device, a.Id)).ToArray();
     var providers = new JsonArray();
     foreach (var provider in new[] { "claude", "codex", "gemini" })
     {
       var preferred = folder is null ? null : host.PreferredAccount(provider, folder);
       var row = new JsonObject { ["id"] = provider, ["name"] = Name(provider), ["chat"] = true, ["models"] = new JsonArray(),
         ["efforts"] = provider == "gemini" ? new JsonArray() : new JsonArray("low", "medium", "high") };
-      if (preferred is not null) row["defaultAccount"] = preferred.Id;
+      if (preferred is not null && accounts.Any(a => a.Id == preferred.Id)) row["defaultAccount"] = preferred.Id;
       providers.Add(row);
     }
     providers.Add(new JsonObject { ["id"] = "shell", ["name"] = "PowerShell", ["chat"] = false, ["models"] = new JsonArray(), ["efforts"] = new JsonArray() });
@@ -548,14 +701,13 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
         try { device = trust.RequireCurrent(link.DeviceId, link.Key); } catch (ProtocolException) { continue; }
         var rows = Rows(device); var text = Shape(rows);
         if (text != link.LastSessions) { link.LastSessions = text; await PublishAsync(channel, Json(new JsonObject { ["t"] = "sessions", ["sessions"] = rows })); }
-        foreach (var (chatId, seen) in link.WatchedChats)
+        foreach (var (chatId, cursor) in link.WatchedChats)
         {
           var chat = Chat(device, chatId);
           if (chat is null) { link.WatchedChats.TryRemove(chatId, out _); continue; }
           var now = Fingerprint(chat);
-          if (now == seen) continue;
-          link.WatchedChats[chatId] = now;
-          await PublishAsync(channel, PhoneSessionRows.ChatEvents(chat));
+          if (now == cursor.Fingerprint) continue;
+          await PublishAsync(channel, cursor.Next(chat));
         }
       }
   }
@@ -566,12 +718,31 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
     try { return trust.RequireCurrent(link.DeviceId, link.Key); } catch (ProtocolException) { return null; }
   }
 
-  private async ValueTask PublishAsync(string channel, byte[] message)
+  private ValueTask PublishAsync(string channel, byte[] message) => PublishAsync(channel, message, CancellationToken.None);
+  private async ValueTask PublishAsync(string channel, byte[] message, CancellationToken ct)
   {
     var publish = Volatile.Read(ref publisher);
     if (publish is null || !links.ContainsKey(channel)) return;
-    try { await publish(channel, message, CancellationToken.None); }
+    if (JsonNode.Parse(message) is JsonObject frame)
+    {
+      var current = DeviceFor(channel);
+      if (current is null) return;
+      if (frame["t"]?.GetValue<string>() == "activity.sample") message = Json(ActivityFor(current, frame));
+      else if (frame["t"]?.GetValue<string>() is "output" or "status" && frame["id"]?.GetValue<string>() is { } id && Terminal(current, id) is null) return;
+    }
+    try { ct.ThrowIfCancellationRequested(); await publish(channel, message, ct); }
     catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or ProtocolException or System.Net.WebSockets.WebSocketException) { }
+  }
+
+  private static JsonObject ActivityFor(ApprovedDevice device, JsonObject sample)
+  {
+    if (device.IsOwner && device.Access != PhoneAccess.Hoot) return sample;
+    // Keep aggregate health readings. No process/session names, paths or ids,
+    // including a stream opened before the device's access changed.
+    var totals = new JsonObject();
+    foreach (var key in new[] { "t", "at", "cpu", "memory", "load", "disk", "net", "busy" })
+      if (sample.TryGetPropertyValue(key, out var value)) totals[key] = value?.DeepClone();
+    return totals;
   }
 
   public async ValueTask DisconnectedAsync(string channel)
@@ -610,6 +781,17 @@ public sealed class PhoneHostFeatures : IRelayPhoneApplication, IW9PhonePushAppl
   }
   private static JsonObject Unknown(string id) => Error("unknown-session", "That session is not on this computer any more.");
   private static string Plain(string message) => message.Length is > 0 and <= 400 ? message : "That did not work on this computer.";
+  private static string StartFailure(Exception error) => error switch
+  {
+    DirectoryNotFoundException => "That folder is not on the PC any more. Choose a shared folder again.",
+    FileNotFoundException => "This AI's program is not available on the PC. Open Coding AIs on the PC to repair it.",
+    UnauthorizedAccessException => "The PC cannot open that folder or AI login. Check its access on the PC.",
+    TimeoutException => "The AI took too long to start. Try again in a moment.",
+    ArgumentException => "The PC could not use those session choices. Choose the folder and AI again.",
+    KeyNotFoundException => "That AI login is no longer on the PC. Choose a current login.",
+    NotSupportedException => "This PC does not support that session choice.",
+    _ => "The PC could not start that session. Check the AI's sign-in and program in Coding AIs on the PC."
+  };
 
   private static JsonElement Parse(ReadOnlyMemory<byte> bytes)
   {

@@ -51,6 +51,8 @@ public sealed class ConPtyProcess : ITerminalProcess
   private readonly Task<int> exit;
   private readonly string? renewalFolder;
   private IntPtr console;
+  private TerminalSize? startupResize;
+  private int outputStarted;
   private int reader;
   private int disposed;
   public int ProcessId { get; }
@@ -134,6 +136,7 @@ public sealed class ConPtyProcess : ITerminalProcess
       while (true)
       {
         var buffer = new byte[32768]; var count = output.Read(buffer, 0, buffer.Length); if (count == 0) break;
+        ApplyStartupResize();
         if (ConPtyControlCells.Needed) ConPtyControlCells.Blank(buffer.AsSpan(0, count));
         if (closing.IsCancellationRequested)
         {
@@ -148,6 +151,23 @@ public sealed class ConPtyProcess : ITerminalProcess
     }
     catch (IOException) { chunks.Writer.TryComplete(new IOException("The terminal output connection ended.")); }
     finally { pumpDone.TrySetResult(); }
+  }
+  private void ApplyStartupResize()
+  {
+    if (Interlocked.Exchange(ref outputStarted, 1) != 0 || !consoleGate.Wait(0)) return;
+    try
+    {
+      // Windows 10 can consume an early resize before client initialization
+      // finishes, then initialize its buffers with the original launch size.
+      // First output proves a client has attached: replay the latest early size.
+      // Never wait for this gate on the pump: closing holds it while draining.
+      if (console != IntPtr.Zero && startupResize is { } size)
+      {
+        if (Native.ResizePseudoConsole(console, new((short)size.Columns, (short)size.Rows)) < 0) throw Failure();
+        startupResize = null;
+      }
+    }
+    finally { consoleGate.Release(); }
   }
   private void ObserveJob()
   {
@@ -191,7 +211,19 @@ public sealed class ConPtyProcess : ITerminalProcess
   {
     if (size.Columns is < 20 or > 500 || size.Rows is < 5 or > TerminalRedraw.MostRows) throw new ArgumentOutOfRangeException(nameof(size));
     await consoleGate.WaitAsync(cancellationToken);
-    try { if (console == IntPtr.Zero || Native.ResizePseudoConsole(console, new((short)size.Columns, (short)size.Rows)) < 0) throw Failure(); }
+    try
+    {
+      var beforeOutput = Volatile.Read(ref outputStarted) == 0;
+      startupResize = beforeOutput ? size : null;
+      if (console == IntPtr.Zero || Native.ResizePseudoConsole(console, new((short)size.Columns, (short)size.Rows)) < 0) throw Failure();
+      // The pump cannot take our gate if first output arrives during this call.
+      // Complete its startup replay here before allowing another resize/close.
+      if (beforeOutput && Volatile.Read(ref outputStarted) != 0)
+      {
+        if (Native.ResizePseudoConsole(console, new((short)size.Columns, (short)size.Rows)) < 0) throw Failure();
+        startupResize = null;
+      }
+    }
     finally { consoleGate.Release(); }
   }
   public Task<int> WaitForExitAsync(CancellationToken cancellationToken = default) => exit.WaitAsync(cancellationToken);

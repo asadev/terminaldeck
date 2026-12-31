@@ -45,7 +45,9 @@ public sealed class ChatCliConnection(ChatRecord chat, IChatHistory media, Proce
   public async ValueTask SendAsync(ChatMessage message, CancellationToken cancellationToken = default)
   {
     activeClientId = message.ClientId;
-    await ready.Task.WaitAsync(TimeSpan.FromSeconds(45), cancellationToken); sawTerminalSignal = false;
+    // Setup may wait for sign-in or a slow provider. Its owner cancels it on
+    // shutdown; an elapsed UI/request deadline is not a failed setup.
+    await ready.Task.WaitAsync(cancellationToken); sawTerminalSignal = false;
     string line; lock (protocolGate) { approvals.Clear(); line = protocol.User(message); }
     await WriteLineAsync(line, cancellationToken);
   }
@@ -90,10 +92,12 @@ public sealed class ChatCliConnection(ChatRecord chat, IChatHistory media, Proce
         foreach (var signal in update.Signals)
         {
           if (signal.Kind is "error" or "complete") sawTerminalSignal = true;
-          if (signal.Kind == "error" && !ready.Task.IsCompleted) ready.TrySetException(new IOException("The coding AI could not start this chat."));
           if (protocol.IsRpc && !ready.Task.IsCompletedSuccessfully && signal.Kind is "textDelta" or "message" or "toolCall" or "toolResult") continue;
           ChatSignal identified; lock (protocolGate) identified = Identify(signal);
           await receive(identified);
+          // Persist/report a setup error before releasing the waiting sender,
+          // so its failure path cannot publish the same outcome a second time.
+          if (signal.Kind == "error" && !ready.Task.IsCompleted) ready.TrySetException(new IOException("The coding AI could not start this chat."));
         }
         if (update.Ready) ready.TrySetResult();
       }
@@ -109,9 +113,9 @@ public sealed class ChatCliConnection(ChatRecord chat, IChatHistory media, Proce
       // A running process without a reader cannot receive another turn. Retire
       // it before publishing recovery state, so resuming cannot duplicate work.
       Interlocked.Exchange(ref readerFailed, 1);
-      ready.TrySetException(new IOException("The chat connection ended."));
       if (process is { HasExited: false }) { await LetSignInRenewalFinishAsync(); if (!process.HasExited) process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
       await receive(new(0, "connectionLost", Text: "The chat connection ended. This message may have reached the coding AI. Your messages are kept.", ClientId: activeClientId));
+      ready.TrySetException(new IOException("The chat connection ended."));
     }
   }
   private ChatSignal Identify(ChatSignal signal)

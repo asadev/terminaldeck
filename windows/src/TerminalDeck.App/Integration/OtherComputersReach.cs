@@ -6,6 +6,9 @@ namespace TerminalDeck.App.Integration;
 
 public sealed partial class OtherComputersService
 {
+  private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ComputerRouteIdentity> accountIdentities = new();
+  private IReadOnlyList<ComputerConnection> ListedComputers(IEnumerable<ComputerConnection> connections) =>
+    OtherComputersIdentity.EachOnce(connections, saved.Values.Select(s => new ComputerRouteIdentity(s.Id, s.Offer.HostId, s.Offer.PublicKey)).Concat(accountIdentities.Values), Services);
   public Func<ReachGuest?>? AccountGuest { get; set; }
   public async Task RefreshAccountMachinesAsync(CancellationToken ct = default)
   {
@@ -13,7 +16,9 @@ public sealed partial class OtherComputersService
     foreach (var machine in await guest.ReachableAsync(ct: ct))
     {
       var id = ReachGuest.LinkId(machine.DeviceId);
-      if (List().All(c => c.Id != id)) Set(new(id, machine.ShownName, machine.Platform, "Disconnected", null, [], []));
+      accountIdentities[id] = new(id, machine.HostId, machine.HostKey.ToArray());
+      bool exists; lock (views) exists = views.ContainsKey(id);
+      if (!exists) Set(new(id, machine.ShownName, machine.Platform, "Disconnected", null, [], []));
     }
   }
   /// 19 Nov free plan: a free account has no Cloud copy of its sessions, so the side panel reads them live. Every online
@@ -26,23 +31,26 @@ public sealed partial class OtherComputersService
     foreach (var machine in await guest.ReachableAsync(fresh: true, ct: ct))
     {
       var id = ReachGuest.LinkId(machine.DeviceId);
-      if (List().Any(c => c.Id == id && c.State is "Online" or "Connecting")) continue;
+      accountIdentities[id] = new(id, machine.HostId, machine.HostKey.ToArray());
+      lock (views) { if (views.TryGetValue(id, out var current) && current.State is "Online" or "Connecting") continue; }
       // A computer that does not answer keeps its row's own plain note ("The live connection could not open").
-      try { await ConnectAsync(id, ct); }
+      try { await ConnectAsync(id, ct, automatic: true); }
       catch (Exception ex) when (ex is not OutOfMemoryException && !ct.IsCancellationRequested) { missed++; }
     }
     return missed;
   }
-  private async Task ConnectReachAsync(string id, CancellationToken ct)
+  private async Task ConnectReachAsync(string id, CancellationToken ct, bool automatic)
   {
     RequireRemoteAccess();
     var guest = AccountGuest?.Invoke() ?? throw new InvalidOperationException("Sign in to your account to reach this computer.");
     var machine = (await guest.ReachableAsync(ct: ct)).SingleOrDefault(m => ReachGuest.LinkId(m.DeviceId) == id)
       ?? throw new InvalidOperationException("That computer is not reachable yet. Its saved conversation is still available.");
+    accountIdentities[id] = new(id, machine.HostId, machine.HostKey.ToArray());
     await mutations.WaitAsync(ct);
     try
     {
       RequireRemoteAccess();
+      if (automatic && approvalRefusals.ContainsKey(id)) return;
       if (links.ContainsKey(id)) return;
       var secrets = await guest.SecretsAsync(machine, ct);
       var channel = new ComputerChannel { LinkEngine = LinkEngine, RelayBearer = await guest.RelayTokenAsync(ct) };
@@ -54,7 +62,7 @@ public sealed partial class OtherComputersService
         await channel.OpenAsync(new MachineOffer(secrets.Relay, secrets.HostId, secrets.HostPublicKey, machine.ShownName, machine.Platform), secrets.GuestKey, deadline.Token);
         await channel.SendAsync(new { t = "hello", protocol = 1, token = secrets.Credential, device = new { name = Environment.MachineName, platform = "win32" }, capabilities = channel.LinkCapabilities }, deadline.Token);
         var answer = await channel.ReceiveAsync(deadline.Token);
-        if (Text(answer, "t", "") != "welcome") throw new ProtocolException(Text(answer, "message", "That computer could not open this session."));
+        RequireWelcome(answer);
         var caps = answer.TryGetProperty("capabilities", out var offered) && offered.ValueKind == JsonValueKind.Array ? offered.EnumerateArray().Select(c => c.GetString() ?? "").ToArray() : [];
         if (!ReferenceEquals(guest, AccountGuest?.Invoke())) throw new InvalidOperationException("The signed-in account changed while connecting.");
         RequireRemoteAccess();
@@ -62,10 +70,12 @@ public sealed partial class OtherComputersService
         Set(new(id, machine.ShownName, machine.Platform, "Online", null, caps, [])); Frame?.Invoke(id, answer);
         _ = ReadAsync(id, channel, stopped); _ = RestoreWatchesAsync(id, stopped.Token);
       }
-      catch
+      catch (Exception ex)
       {
-        await channel.DisposeAsync(); stopped.Dispose(); wanted.TryRemove(id, out _);
-        Set(new(id, machine.ShownName, machine.Platform, "Disconnected", "The live connection could not open. The saved conversation is kept.", [], [])); throw;
+        await channel.DisposeAsync(); stopped.Dispose();
+        if (ex is ApprovalRefusedException) ApprovalRefused(id);
+        Set(new(id, machine.ShownName, machine.Platform, "Disconnected", ex is ApprovalRefusedException ? ex.Message + " Connect again after approval changes." : "The live connection could not open. Retrying automatically. The saved conversation is kept.", [], []));
+        ScheduleReconnect(id); throw;
       }
     }
     finally { mutations.Release(); }
@@ -93,7 +103,9 @@ public sealed partial class OtherComputersService
   }
   public async Task DisconnectAccountMachinesAsync()
   {
-    foreach (var computer in List().Where(c => ReachGuest.IsReachLink(c.Id))) await DisconnectAsync(computer.Id);
+    string[] ids; lock (views) ids = views.Keys.Where(ReachGuest.IsReachLink).ToArray();
+    foreach (var id in ids) await DisconnectAsync(id);
     lock (views) foreach (var id in views.Keys.Where(ReachGuest.IsReachLink).ToArray()) views.Remove(id);
+    accountIdentities.Clear();
   }
 }

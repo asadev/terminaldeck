@@ -1,15 +1,35 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net10.0</TargetFramework><IsPackable>false</IsPackable><IsTestProject>true</IsTestProject></PropertyGroup>
   <ItemGroup>
+    <!-- Exercise linked-computer coordination on Mac; native DPAPI is never invoked by synthetic fixtures. -->
+    <Compile Include="../../src/TerminalDeck.App/Integration/OtherComputersService.cs" Link="Computers/OtherComputersService.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/OtherComputersOperations.cs" Link="Computers/OtherComputersOperations.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/OtherComputersReach.cs" Link="Computers/OtherComputersReach.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/OtherComputersIdentity.cs" Link="Computers/OtherComputersIdentity.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/OtherComputersBrowser.cs" Link="Computers/OtherComputersBrowser.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/OtherComputersTransfers.cs" Link="Computers/OtherComputersTransfers.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/OtherComputersChat.cs" Link="Computers/OtherComputersChat.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/OtherComputers.CloudAccess.cs" Link="Computers/OtherComputers.CloudAccess.cs" />
+    <Compile Include="../../src/TerminalDeck.Platform.Windows/CurrentUserDpapi.cs" Link="Computers/CurrentUserDpapi.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5"><PrivateAssets>all</PrivateAssets></PackageReference>
     <ProjectReference Include="../../src/TerminalDeck.Core/TerminalDeck.Core.csproj" />
     <Using Include="Xunit" />
+    <!-- W31 LE: run the real local HTTP adapter on loopback without WinUI. -->
+    <Compile Include="../../src/TerminalDeck.App/Integration/AppToolServer.cs" Link="Mcp/AppToolServer.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/PhoneHostDeviceAuthority.cs" Link="Remote/PhoneHostDeviceAuthority.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Integration/PhoneExtendedDeviceAuthority.cs" Link="Remote/PhoneExtendedDeviceAuthority.cs" />
+    <!-- W31 PE: exercise the real pipe boundary and keeper tool handlers without WinUI. -->
+    <Compile Include="../../src/TerminalDeck.Platform.Windows/KeeperPipeServer.cs" Link="Keeper/KeeperPipeServer.cs" />
+    <Compile Include="../../src/TerminalDeck.Platform.Windows/KeeperSessionTools.cs" Link="Keeper/KeeperSessionTools.cs" />
+    <None Update="Chats/fake-claude.py" CopyToOutputDirectory="PreserveNewest" TargetPath="tests/TerminalDeck.Core.Tests/Chats/fake-claude.py" />
     <Compile Include="../../src/TerminalDeck.App/Services/UpdatePackagePath.cs" Link="Platform/UpdatePackagePath.cs" />
     <Compile Include="../../src/TerminalDeck.App/Views/Chat/RichChatDocument.cs" Link="Chats/RichChatDocument.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Views/DeckIconCatalog.cs" Link="Shell/DeckIconCatalog.cs" />
     <!-- Exercise the actual shared user-created launch method without starting the app or keeper. -->
     <Compile Include="../../src/TerminalDeck.App/Integration/LocalSessionStarts.cs" Link="Integration/LocalSessionStarts.cs" />
+    <Compile Include="../../src/TerminalDeck.Keeper/KeeperIdleClose.cs" Link="Sessions/KeeperIdleClose.cs" />
     <!-- Pure navigation/geometry contracts run on Mac without compiling the WinUI app. -->
     <Compile Include="../../src/TerminalDeck.App/Views/Settings/SettingsNavigation.cs" Link="Settings/SettingsNavigation.cs" />
     <Compile Include="../../src/TerminalDeck.App/Views/Settings/SettingsPanelBounds.cs" Link="Settings/SettingsPanelBounds.cs" />
@@ -17,10 +37,15 @@
     <!-- Lane U2: the Cloud screens' rules (side panel rows, Your Cloud's top bar, the Cloud chat page). -->
     <Compile Include="../../src/TerminalDeck.App/Views/Windows/SidebarCloudRows.cs" Link="CloudScreens/SidebarCloudRows.cs" />
     <Compile Include="../../src/TerminalDeck.App/Views/Settings/YourCloudRules.cs" Link="CloudScreens/YourCloudRules.cs" />
+    <Compile Include="../../src/TerminalDeck.App/Views/Settings/YourCloudPageRead.cs" Link="CloudScreens/YourCloudPageRead.cs" />
     <Compile Include="../../src/TerminalDeck.App/Views/Settings/DeviceKinds.cs" Link="CloudScreens/DeviceKinds.cs" />
     <Compile Include="../../src/TerminalDeck.App/Views/Chat/CloudChatRules.cs" Link="CloudScreens/CloudChatRules.cs" />
     <!-- M4 (review 25): the GPU encoder's lifetime helper is plain .NET; its tests run here. -->
     <Compile Include="../../src/TerminalDeck.Platform.Windows/Phone/EncoderEventThread.cs" Link="Remote/EncoderEventThread.cs" />
+    <!-- Windows Screens launch regression: real planners and bridge config, fake OS boundaries. -->
+    <Compile Include="../../src/TerminalDeck.Platform.Windows/WindowsProviderLaunchPlanner.cs" Link="ScreensLaunch/WindowsProviderLaunchPlanner.cs" />
+    <Compile Include="../../src/TerminalDeck.Platform.Windows/Chats/WindowsChatLaunchPlanner.cs" Link="ScreensLaunch/WindowsChatLaunchPlanner.cs" />
+    <Compile Include="../../src/TerminalDeck.Platform.Windows/AgentAddonLaunch.cs" Link="ScreensLaunch/AgentAddonLaunch.cs" />
     <None Update="Fixtures/*.cjs" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Fixtures/*.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

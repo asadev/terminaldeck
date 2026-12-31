@@ -19,7 +19,7 @@ public static class CloudChatRules
 
   /// `liveLink`: this PC holds an open live link to that machine (reach by sign-in). Without one the page is the Cloud copy.
   public static CloudChatLook For(string name, string machine, bool machineOn, bool liveLink) =>
-    new(string.IsNullOrWhiteSpace(name) ? "Untitled session" : name.Trim(), RunsOn(machine, machineOn), !(machineOn && liveLink));
+    new(TerminalDeck.Core.Sessions.SessionDisplayNames.For(string.IsNullOrWhiteSpace(name) ? "Untitled session" : name.Trim()), RunsOn(machine, machineOn), !(machineOn && liveLink));
 
   /// The readable copy's event lines (version 1, as the phones draw them) as chat lines: the person's messages and the
   /// AI's answers only, in order, each sequence once.

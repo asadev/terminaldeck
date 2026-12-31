@@ -61,7 +61,7 @@ public sealed partial class ShellWindow
     NewSessionWorldNow,
     id => id == ProjectIdentity.IndependentId ? "No project" : Runtime.Projects.List().FirstOrDefault(p => p.Id == id)?.Name ?? "No project",
     id => Runtime.Agents.List().FirstOrDefault(a => a.Id == id)?.Name ?? "Agent",
-    provider => Runtime.Accounts.List(provider),
+    provider => NewSessionAccountRows(provider).Rows,
     (provider, account) => Runtime.Accounts.InstantModels(provider, account).Models,
     async (account, ct) => (await Runtime.Accounts.ModelsAsync(account, cancellationToken: ct)).Models,
     PageModelAndEffort,
@@ -83,7 +83,16 @@ public sealed partial class ShellWindow
       .Select(a => new NewSessionAgent(a.Id, a.Name, a.ProjectId, a.Provider, leads.GetValueOrDefault(a.ProjectId) == "agent:" + a.Id)).ToArray();
     string[] providers = [.. new[] { "claude", "codex", "gemini" }.Where(p => installedAis.GetValueOrDefault(p, true)), "shell"];
     return new(projects.Select(p => p.Id).ToArray(), agents, providers,
-      provider => Runtime.Accounts.List(provider).Select(a => a.Id).ToArray(), provider => Runtime.Accounts.Default(provider)?.Id, Runtime.General.Read().DefaultProvider);
+      provider => NewSessionAccountRows(provider).Rows.Select(a => a.Id).ToArray(), provider => Runtime.Accounts.Default(provider)?.Id, Runtime.General.Read().DefaultProvider)
+      { CanonicalAccount = CanonicalNewSessionAccount };
+  }
+
+  private NewSessionAccountChoices NewSessionAccountRows(string provider) => NewSessionAccounts.Fold(Runtime.Accounts.List(provider), Runtime.Accounts.Default(provider)?.Id);
+  private string CanonicalNewSessionAccount(string provider, string id)
+  {
+    try { id = Runtime.Accounts.Get(id).Id; }
+    catch (ArgumentException) { System.Diagnostics.Trace.WriteLine("A removed New session account uses the current choices."); }
+    return NewSessionAccountRows(provider).Canonical(id);
   }
 
   // What will start, so what the line under the box shows is what starts: an agent's own model and
@@ -134,11 +143,16 @@ public sealed partial class ShellWindow
     if ((terminal || start.AgentId is not null) && start.AccountId is { } accountId)
     {
       var current = await Runtime.Accounts.RefreshAsync(accountId, ct);
-      if (!current.SignedIn)
+      if (!AccountRefusals.Ready(current.SignedIn, current.Refusal))
       {
         await RenewCodingAccountAsync(current.Id, folder, ct);
+        // The key editor lives in Settings. Return to the same page so a refused
+        // unchanged key has a visible result beside the message that was kept.
+        Model.Page = ShellPage.NewSession;
         current = await Runtime.Accounts.RefreshAsync(current.Id, ct);
-        if (!current.SignedIn) throw new InvalidOperationException("Not signed in. Your message and choices are kept here.");
+        if (!AccountRefusals.Ready(current.SignedIn, current.Refusal)) throw new InvalidOperationException(
+          current.Authentication == AccountAuthentication.ApiKey ? ChatErrors.ForAccount(AccountRefusals.Line(current.Refusal?.Reason) ?? ChatErrors.ApiKeyRefused, current) + " Your message and choices are kept here."
+            : (AccountRefusals.Line(current.Refusal?.Reason) ?? "Not signed in.") + " Your message and choices are kept here.");
       }
     }
     var shown = PageModelAndEffort(start);

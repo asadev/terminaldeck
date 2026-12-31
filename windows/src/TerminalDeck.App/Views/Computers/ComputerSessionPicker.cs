@@ -11,7 +11,7 @@ public static class ComputerSessionPicker
   public static async Task<bool> ChooseAsync(XamlRoot root, OtherComputersService service, CancellationToken ct = default)
   {
     if (!service.RemoteAllowed) return false;
-    var computers = service.List().Where(c => c.State == "Online" && c.Capabilities.Contains("create")).ToArray();
+    var computers = service.PresentationList().Where(c => c.State == "Online" && c.Capabilities.Contains("create")).ToArray();
     if (computers.Length == 0) return false;
     var location = new ComboBox { Header = "Run on", HorizontalAlignment = HorizontalAlignment.Stretch };
     location.Items.Add(new ComboBoxItem { Content = "This PC", Tag = "" });

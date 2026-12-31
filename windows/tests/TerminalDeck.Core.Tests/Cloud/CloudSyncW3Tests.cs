@@ -41,8 +41,23 @@ public sealed class CloudSyncW3Tests
   private static async Task Send(Peer peer, params string[] texts)
   {
     foreach (var text in texts) peer.Adapter.Add(text);
-    await peer.Engine.CaptureAsync(default);
+    await CaptureSettledAsync(peer.Engine);
     await peer.Engine.FlushAsync(default);
+  }
+
+  // These are convergence/transport tests, not one-slice scheduling tests. The joined engine may hand a slow owner
+  // back after 100 ms; await its exact work and collect that continuation before asserting the transport outcome.
+  private static async Task CaptureSettledAsync(CloudSyncEngine engine)
+  {
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    do { await engine.PendingOwnerWork.WaitAsync(stop.Token); await engine.CaptureAsync(stop.Token); }
+    while (engine.HasScheduledWork);
+  }
+  private static async Task PullSettledAsync(CloudSyncEngine engine)
+  {
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    do { await engine.PendingOwnerWork.WaitAsync(stop.Token); await engine.PullAsync(stop.Token); }
+    while (engine.HasScheduledWork);
   }
 
   // ---- Transport ----
@@ -62,7 +77,7 @@ public sealed class CloudSyncW3Tests
     Assert.Equal(CloudSyncPhase.Receiving, a.Engine.State().Phase);
     // Its own pack is read from the feed like any other (judged under its own stored key), never downloaded again.
     var downloads = service.Log.Count(l => l.Contains("/transfers/"));
-    await a.Engine.PullAsync(default);
+    await PullSettledAsync(a.Engine);
     Assert.Equal(downloads, service.Log.Count(l => l.Contains("/transfers/")));
     Assert.Empty(a.Adapter.Applied);
     Assert.Equal(CloudSyncPhase.Level, a.Engine.State().Phase);
@@ -74,7 +89,7 @@ public sealed class CloudSyncW3Tests
     var service = new CloudFakeService { LoseNextCommitAnswer = true };
     var a = Make(service, DeviceA);
     a.Adapter.Add("one");
-    await a.Engine.CaptureAsync(default);
+    await CaptureSettledAsync(a.Engine);
     await Assert.ThrowsAsync<CloudFailure>(() => a.Engine.FlushAsync(default));
     Assert.Equal(1, a.Client.Backoff.Failures);
     await a.Engine.FlushAsync(default);
@@ -146,6 +161,7 @@ public sealed class CloudSyncW3Tests
     var lines = new List<string>();
     var engine = new CloudSyncEngine(Subject, DeviceA, a.Client, a.Store, a.Trust, a.Device.Sign, [a.Adapter], lines.Add, () => service.Now);
     a.Adapter.Add("one");
+    await CaptureSettledAsync(engine);
     service.FailNext = 1;
     var state = await engine.SyncAsync(default);
     Assert.Equal(["cloud sync: send failed: network"], lines);
@@ -154,7 +170,7 @@ public sealed class CloudSyncW3Tests
     Assert.Equal("network", a.Client.Backoff.Blocked);
     service.Now += 120_000;
     a.Client.Backoff.Resume(networkOrWake: true);
-    state = await engine.SyncAsync(default);
+    state = await engine.SettledRoundAsync(default);
     Assert.Equal(CloudSyncPhase.Level, state.Phase);
     Assert.Equal("Level with your Cloud", state.Line);
   }
@@ -168,7 +184,7 @@ public sealed class CloudSyncW3Tests
     b.Trust.Trusted[DeviceA] = a.Device.Jwk;
     await Send(a, "one");
     service.ExpiredLinks.Add(1);
-    await b.Engine.PullAsync(default);
+    await PullSettledAsync(b.Engine);
     Assert.Equal(["one"], b.Adapter.Applied.Select(x => x.Text));
     Assert.Empty(service.ExpiredLinks);
   }
@@ -215,12 +231,12 @@ public sealed class CloudSyncW3Tests
     trust.Trusted[DeviceA] = a.Device.Jwk;
     var adapter = new CloudTestAdapter(DeviceB) { CrashOn = op => ((CloudJson.Object)op.Payload)["text"]!.AsString == "two" };
     var b = Make(service, DeviceB, bDevice, state, ledger, trust, adapter);
-    await Assert.ThrowsAsync<InvalidOperationException>(() => b.Engine.PullAsync(default));
+    await Assert.ThrowsAsync<InvalidOperationException>(() => PullSettledAsync(b.Engine));
     Assert.Equal(["one"], adapter.Applied.Select(x => x.Text));
     Assert.Equal(0UL, b.Engine.Ledger.Cursor);
     adapter.CrashOn = null;
     var restarted = Make(service, DeviceB, bDevice, state, ledger, trust, adapter);
-    await restarted.Engine.PullAsync(default);
+    await PullSettledAsync(restarted.Engine);
     Assert.Equal(["one", "two"], adapter.Applied.Select(x => x.Text));
     Assert.Equal(1UL, restarted.Engine.Ledger.Cursor);
     Assert.Equal((DeviceB, 1UL), service.LastApplied);
@@ -243,7 +259,7 @@ public sealed class CloudSyncW3Tests
     // The listing at 4 names A but carries a signature A never made.
     service.Tamper[4] = entry => CloudJson.Obj(entry.Members.Select(m => (m.Key, (CloudJson?)(m.Key == "signature" ? CloudJson.From(CloudBytes.Base64Url(new byte[64])) : m.Value))).ToArray());
     await Send(a, "a4");
-    await b.Engine.PullAsync(default);
+    await PullSettledAsync(b.Engine);
     Assert.Equal(["a1", "a2", "a4"], b.Adapter.Applied.Select(x => x.Text));
     Assert.Equal(5UL, b.Engine.Ledger.Cursor);
     var held = Assert.Single(b.Engine.Ledger.Held);
@@ -268,7 +284,7 @@ public sealed class CloudSyncW3Tests
     trust.Trusted[DeviceA] = a.Device.Jwk;
     var adapter = new CloudTestAdapter(DeviceB);
     var b = Make(service, DeviceB, bDevice, state, ledger, trust, adapter);
-    await b.Engine.PullAsync(default);
+    await PullSettledAsync(b.Engine);
     Assert.Equal(["a1"], adapter.Applied.Select(x => x.Text));
     Assert.Equal(3, b.Engine.Ledger.HeldRow(DeviceC)!.Packs);
 
@@ -276,12 +292,14 @@ public sealed class CloudSyncW3Tests
     trust.Trusted[DeviceC] = c.Device.Jwk;
     adapter.CrashOn = op => ((CloudJson.Object)op.Payload)["text"]!.AsString == "c2";
     await b.Engine.ReleaseHeldAsync([DeviceC], default);
+    try { await b.Engine.PendingOwnerWork; } catch (InvalidOperationException) { /* Simulated stop: collect it through the engine. */ }
+    await b.Engine.ReleaseHeldAsync([DeviceC], default);
     Assert.Equal(["a1", "c1"], adapter.Applied.Select(x => x.Text));
     Assert.True(b.Engine.Ledger.HeldRow(DeviceC)!.Releasing);
 
     adapter.CrashOn = null;
     var restarted = Make(service, DeviceB, bDevice, state, ledger, trust, adapter);
-    await restarted.Engine.PullAsync(default);
+    await PullSettledAsync(restarted.Engine);
     Assert.Equal(["a1", "c1", "c2", "c3"], adapter.Applied.Select(x => x.Text));
     Assert.True(adapter.Applied.Where(x => x.Text.StartsWith('c')).All(x => x.Origin.Late && x.Origin.DeviceId == DeviceC));
     Assert.Equal([1UL, 3UL, 4UL], adapter.Applied.Where(x => x.Text.StartsWith('c')).Select(x => x.Origin.Seq));
@@ -297,7 +315,7 @@ public sealed class CloudSyncW3Tests
     var b = Make(service, DeviceB);
     b.Trust.Trusted[DeviceA] = a.Device.Jwk;
     await Send(a, "after-first-upload");
-    await b.Engine.PullAsync(default);
+    await PullSettledAsync(b.Engine);
     Assert.Equal(["after-first-upload"], b.Adapter.Applied.Select(x => x.Text));
     Assert.Equal(2UL, b.Engine.Ledger.Cursor);
     Assert.Equal(CloudSyncEngine.FirstUploadPassedOver, Assert.Single(b.Engine.Ledger.Refused).Reason);
@@ -316,14 +334,14 @@ public sealed class CloudSyncW3Tests
     var bDevice = new CloudTestDevice(DeviceB, service);
     trust.Trusted[DeviceA] = a.Device.Jwk;
     var b = Make(service, DeviceB, bDevice, state, ledger, trust);
-    await b.Engine.PullAsync(default);
+    await PullSettledAsync(b.Engine);
     Assert.Equal(["t1"], b.Adapter.Applied.Select(x => x.Text));
     Assert.Single(b.Store.KindWaiting);
     Assert.Equal(2UL, b.Engine.Ledger.Cursor);
 
     var taken = new CloudTestAdapter(DeviceB, "brain/other");
     var later = Make(service, DeviceB, bDevice, state, ledger, trust, extra: [taken]);
-    await later.Engine.PullAsync(default);
+    await PullSettledAsync(later.Engine);
     var applied = Assert.Single(taken.Applied);
     Assert.True(applied.Origin.Late);
     Assert.Empty(later.Store.KindWaiting);
@@ -335,7 +353,7 @@ public sealed class CloudSyncW3Tests
     var service = new CloudFakeService { RefuseCommitsWith = "unsupported_format" };
     var a = Make(service, DeviceA);
     a.Adapter.Add("one"); a.Adapter.Add("two");
-    await a.Engine.CaptureAsync(default);
+    await CaptureSettledAsync(a.Engine);
     await Assert.ThrowsAsync<CloudFailure>(() => a.Engine.FlushAsync(default));
     Assert.Equal(2, a.Store.QueuedCount + a.Store.Parked.Count);
     Assert.True(a.Store.GetLong("sendStoppedUntil") > service.Now);
@@ -393,7 +411,7 @@ public sealed class CloudSyncW3Tests
     var adapter = new CloudTestAdapter(DeviceB) { RefuseOn = op => ((CloudJson.Object)op.Payload)["text"]!.AsString == "echo" && (refusedOp = op.OpId) is not null };
     var b = Make(service, DeviceB, adapter: adapter);
     b.Trust.Trusted[DeviceA] = a.Device.Jwk;
-    await b.Engine.PullAsync(default);
+    await PullSettledAsync(b.Engine);
     Assert.Equal(["one", "three", "four"], adapter.Applied.Select(x => x.Text));
     Assert.Equal(2UL, b.Engine.Ledger.Cursor);
     Assert.Equal("id_reused", b.Store.Get(CloudSyncEngine.RefusedRecordPrefix + refusedOp));
@@ -401,7 +419,7 @@ public sealed class CloudSyncW3Tests
     // The same pack arriving again (a re-read after a restart) is a duplicate: nothing is applied twice, nothing fails.
     adapter.RefuseOn = null;
     var again = Make(service, DeviceB, b.Device, b.State, new CloudMemorySlot(), b.Trust, adapter);
-    await again.Engine.PullAsync(default);
+    await PullSettledAsync(again.Engine);
     Assert.Equal(["one", "three", "four"], adapter.Applied.Select(x => x.Text));
   }
 }

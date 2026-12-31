@@ -130,7 +130,7 @@ public sealed class ChatProtocolTests
     Assert.Null(protocol.Begin()); Assert.Equal("conversation", Assert.Single(protocol.Receive("{\"type\":\"thread.started\",\"thread_id\":\"thread\"}").Signals).Kind);
     Assert.Equal("toolCall", Assert.Single(protocol.Receive("{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"id\":\"t\",\"command\":\"synthetic\"}}").Signals).Kind);
     Assert.Equal("toolResult", Assert.Single(protocol.Receive("{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\",\"id\":\"t\",\"aggregated_output\":\"done\"}}").Signals).Kind);
-    Assert.Equal(ChatErrors.NotSignedIn("codex"), Assert.Single(protocol.Receive("{\"type\":\"error\",\"message\":\"Not logged in; synthetic-private-token\"}").Signals).Text);
+    Assert.Equal(TerminalDeck.Core.Accounts.AccountRefusals.SignIn, Assert.Single(protocol.Receive("{\"type\":\"error\",\"message\":\"Not logged in; synthetic-private-token\"}").Signals).Text);
   }
   [Fact] public async Task GeminiNegotiatesCapabilitiesResumesExactlyAndChoosesOnlyOneUseApproval()
   {
@@ -161,6 +161,6 @@ public sealed class ChatProtocolTests
     Assert.Equal("This account has reached its session limit (5 hours) — resets 10:10am (Asia/Dubai). Switch account?", ChatErrors.FromProvider("claude", "You've hit your session limit · resets 10:10am (Asia/Dubai)"));
     Assert.Equal("This account has reached its usage limit — resets 3:05 PM. Switch account?", ChatErrors.FromProvider("codex", "You've hit your usage limit. Upgrade to Pro or try again at 3:05 PM."));
     Assert.Equal("This account has reached its usage limit. Switch account?", ChatErrors.FromProvider("gemini", "RESOURCE_EXHAUSTED: Quota exceeded"));
-    Assert.Equal(ChatErrors.NotSignedIn("claude"), ChatErrors.FromProvider("claude", "Not logged in · Please run /login"));
+    Assert.Equal(TerminalDeck.Core.Accounts.AccountRefusals.SignIn, ChatErrors.FromProvider("claude", "Not logged in · Please run /login"));
   }
 }

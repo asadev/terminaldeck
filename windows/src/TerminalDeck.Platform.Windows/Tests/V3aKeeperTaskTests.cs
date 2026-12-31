@@ -72,6 +72,7 @@ public sealed class V3aKeeperTaskTests
     public ValueTask NotifyAsync(string id, string text, CancellationToken ct) => throw new InvalidOperationException("No automatic input is allowed in this proof.");
   }
   [Fact(Timeout = 90000)]
+  [Trait("Group", "InstalledPackage")]
   public async Task WindowReopenAndAbruptKeeperRestartKeepOneRunAndOneWorker()
   {
     var root = Scratch(); WindowsPrivateDirectory.Ensure(root.DirectoryPath);

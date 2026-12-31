@@ -77,9 +77,9 @@ public sealed class CloudBootFilesJoinTests : IDisposable
     Write(MacA, ".claude/commands/ship.md", "Ship it.\n", 900_000);
     Write(MacB, "GEMINI.md", "Gemini from Mac B.\n", 800_000);
     var a = Make(MacA); var b = Make(MacB);
-    await a.Engine.SyncAsync(default);
-    await b.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await b.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
     Assert.Equal(Snapshot(MacA), Snapshot(MacB));
     Assert.Equal(5, Snapshot(MacA).Count);
     return (a, b);
@@ -93,8 +93,8 @@ public sealed class CloudBootFilesJoinTests : IDisposable
     var sent = service.Segments;
 
     var pc = Make(Pc);
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     // An empty folder is "nothing yet": the PC sent no record at all, and received every file byte for byte.
     Assert.Equal(sent, service.Segments);
     Assert.Equal(CloudSyncPhase.Level, pc.Engine.State().Phase);
@@ -104,45 +104,86 @@ public sealed class CloudBootFilesJoinTests : IDisposable
     Assert.Empty(pc.Kept.Kept);
 
     // The Macs see nothing new.
-    await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.Equal(macFiles, Snapshot(MacA));
     Assert.Equal(macFiles, Snapshot(MacB));
     Assert.Equal(sent, service.Segments);
 
     // The PC restarts from its own disk: still nothing to send, nothing lost or written again.
     var again = Make(Pc);
-    await again.Engine.SyncAsync(default);
+    await again.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
     Assert.Equal(macFiles, Snapshot(Pc));
   }
 
   [Fact]
-  public async Task A_PC_with_its_own_text_never_overwrites_the_Macs_its_text_is_kept_and_listed()
+  public async Task A_newer_first_instruction_file_wins_on_every_device_and_the_older_text_is_kept()
   {
     var (a, b) = await TwoMacs();
-    var macFiles = Snapshot(MacA);
     var sent = service.Segments;
-    // The PC had its own CLAUDE.md before it joined, NEWER than the Macs' one: rule J still makes it lose.
+    // Instruction files compare their actual times, including the first arrival.
     Write(Pc, "CLAUDE.md", "The PC's own rules.\n", 1_000);
 
     var pc = Make(Pc);
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
-    // The account's text is in use on the PC; the PC's own is kept (outside the folder) and listed. Nothing was sent.
-    Assert.Equal(macFiles, Snapshot(Pc));
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    Assert.Equal("The PC's own rules.\n", Read(Pc, "CLAUDE.md"));
     var kept = Assert.Single(pc.Kept.Kept);
-    Assert.Equal("The PC's own rules.\n", Encoding.UTF8.GetString(kept.Bytes));
-    var line = Assert.Single(pc.Adapter.Lines, l => l.Kind == "replaced");
+    Assert.Equal("Rules from Mac A.\n", Encoding.UTF8.GetString(kept.Bytes));
+    var line = Assert.Single(pc.Adapter.Lines, l => l.Kind == "other-version");
     Assert.Equal("CLAUDE.md", line.Path);
     Assert.Equal(Project, line.Place);
     Assert.NotNull(line.Kept);
-    Assert.Equal(sent, service.Segments);
+    Assert.True(service.Segments > sent);
 
-    // The Macs end exactly as they were, and another round anywhere sends nothing.
-    await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default); await pc.Engine.SyncAsync(default);
-    Assert.Equal(macFiles, Snapshot(MacA));
-    Assert.Equal(macFiles, Snapshot(MacB));
-    Assert.Equal(sent, service.Segments);
+    // The newer first copy reaches both other devices too.
+    await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default); await pc.Engine.SettledRoundAsync(default);
+    Assert.Equal(Snapshot(Pc), Snapshot(MacA));
+    Assert.Equal(Snapshot(Pc), Snapshot(MacB));
+  }
+
+  [Theory]
+  [InlineData(false)]
+  [InlineData(true)]
+  public async Task First_feed_or_late_history_is_retained_and_only_the_newest_text_is_placed(bool late)
+  {
+    var pc = Make(Pc);
+    if (late) pc.Adapter.FeedRead();
+    var source = CloudBootFilesFormat.SourceId(CloudBootFilesPlaceKind.Project, Project);
+    var store = Guid.NewGuid().ToString("D");
+    string? parent = null;
+    for (var i = 0; i < 4; i++)
+    {
+      var version = Guid.NewGuid().ToString("D");
+      var ops = CloudBootFilesFormat.Records(store, "file/" + source + "/CLAUDE.md", source, version, parent is null ? [] : [parent],
+        Encoding.UTF8.GetBytes("history " + i), MacA, service.Now - 10_000 + i, Project, "primary");
+      foreach (var op in ops) await pc.Adapter.ApplyAsync(op, new(MacA, (ulong)i, null, late), default);
+      await pc.Adapter.SettleAsync(default);
+      Assert.Null(Read(Pc, "CLAUDE.md"));
+      parent = version;
+    }
+    pc.Adapter.FeedRead();
+    var capture = await pc.Adapter.CaptureAsync(() => service.Now, default);
+    capture.Commit();
+    Assert.Equal("history 3", Read(Pc, "CLAUDE.md"));
+    Assert.Single(pc.Adapter.Lines, l => l.Kind == "created");
+  }
+
+  [Fact]
+  public async Task Repeated_newer_independent_instruction_edits_are_never_permanently_stopped()
+  {
+    var pc = Make(Pc);
+    pc.Adapter.FeedRead();
+    var source = CloudBootFilesFormat.SourceId(CloudBootFilesPlaceKind.Project, Project);
+    for (var i = 0; i < 5; i++)
+    {
+      var store = Guid.NewGuid().ToString("D");
+      var ops = CloudBootFilesFormat.Records(store, "file/" + source + "/CLAUDE.md", source, Guid.NewGuid().ToString("D"), [],
+        Encoding.UTF8.GetBytes("edit " + i), MacA, service.Now - 100 + i, Project, "primary");
+      foreach (var op in ops) await pc.Adapter.ApplyAsync(op, new(MacA, (ulong)i, null, false), default);
+      Assert.Equal("edit " + i, Read(Pc, "CLAUDE.md"));
+    }
+    Assert.Equal(4, pc.Kept.Kept.Count);
   }
 
   [Fact]
@@ -154,8 +195,8 @@ public sealed class CloudBootFilesJoinTests : IDisposable
     var early = await pc.Adapter.CaptureAsync(() => service.Now, default);
     Assert.Empty(early.Operations);
 
-    await pc.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
     Assert.Equal("Made on the PC.\n", Read(MacA, ".claude/commands/from-pc.md"));
     Assert.Equal("Rules from Mac A.\n", Read(Pc, "CLAUDE.md"));
   }
@@ -165,16 +206,16 @@ public sealed class CloudBootFilesJoinTests : IDisposable
   {
     var (a, b) = await TwoMacs();
     var pc = Make(Pc);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
 
     // Both edit CLAUDE.md apart from each other; the PC's edit is the later one.
     service.Now += 60_000;
     Write(MacA, "CLAUDE.md", "Mac A's edit.\n", 30_000);
     Write(Pc, "CLAUDE.md", "The PC's edit.\n", 10_000);
-    await a.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
-    await b.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await b.Engine.SettledRoundAsync(default);
     Assert.Equal("The PC's edit.\n", Read(Pc, "CLAUDE.md"));
     Assert.Equal("The PC's edit.\n", Read(MacA, "CLAUDE.md"));
     Assert.Equal("The PC's edit.\n", Read(MacB, "CLAUDE.md"));
@@ -184,14 +225,14 @@ public sealed class CloudBootFilesJoinTests : IDisposable
     // Then Mac B's later edit is the newest: it is used on the PC too, and the PC's text is kept.
     service.Now += 60_000;
     Write(MacB, "CLAUDE.md", "Mac B's edit.\n", 1_000);
-    await b.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
+    await b.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
     Assert.Equal("Mac B's edit.\n", Read(Pc, "CLAUDE.md"));
     Assert.Equal("Mac B's edit.\n", Read(MacA, "CLAUDE.md"));
     // Everyone level: another round sends nothing.
     var sent = service.Segments;
-    await pc.Engine.SyncAsync(default); await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default); await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
   }
 
@@ -200,15 +241,15 @@ public sealed class CloudBootFilesJoinTests : IDisposable
   {
     var (a, _) = await TwoMacs();
     var pc = Make(Pc);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     var sent = service.Segments;
 
     // Removed on the PC by hand (two looks 3 s apart): never sent; "Not on this PC"; the Macs keep the file.
     File.Delete(Path.Combine(FolderOf(Pc), "AGENTS.md"));
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     service.Now += 4_000;
-    await pc.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
     Assert.Equal("Agents from Mac A.\n", Read(MacA, "AGENTS.md"));
     Assert.Equal(CloudLocalMark.NotOnThisPc, Assert.Single(await pc.Adapter.NotHereAsync()).Mark);
@@ -253,7 +294,8 @@ public sealed class CloudBootFilesJoinTests : IDisposable
       Assert.Equal("invalid_request", refused.Code);
     }
     Assert.Equal(before, Snapshot(Pc));
-    Assert.Empty(pc.Adapter.Lines);
+    Assert.Equal(never.Length + 2, pc.Adapter.Lines.Count);
+    Assert.All(pc.Adapter.Lines, line => { Assert.Equal("refused", line.Kind); Assert.StartsWith("The instruction-file", line.Why); });
     // Only this PC's own skill is retained (the Bin's copy if an AI removes it); nothing of a refused record.
     Assert.Equal([CloudMemoryFormat.Hash(Encoding.UTF8.GetBytes("An ordinary skill.\n"))], Directory.GetFiles(Path.Combine(scratch, Pc, "state", "retained")).Select(Path.GetFileName));
   }
@@ -305,7 +347,7 @@ public sealed class CloudBootFilesJoinTests : IDisposable
     var sent = service.Segments;
     var folders = new Dictionary<string, string>();
     var pc = Make(Pc, folders);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     // No folder for the project on this PC: nothing written anywhere, nothing sent, every file waits (kept).
     Assert.Empty(Snapshot(Pc));
     Assert.Equal(5, pc.Adapter.WaitingCount);
@@ -314,17 +356,17 @@ public sealed class CloudBootFilesJoinTests : IDisposable
 
     // A folder that is the user's own folder (or holds an AI account's folder) is never used.
     folders[Project] = Path.Combine(scratch, "profile");
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     Assert.False(Directory.Exists(Path.Combine(scratch, "profile")));
     Assert.Equal(5, pc.Adapter.WaitingCount);
 
     // The project gets its folder here (7C-2): the files arrive, and still nothing is sent.
     folders[Project] = FolderOf(Pc);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     Assert.Equal(macFiles, Snapshot(Pc));
     Assert.Equal(0, pc.Adapter.WaitingCount);
     Assert.Equal(sent, service.Segments);
-    await a.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default);
     Assert.Equal(macFiles, Snapshot(MacA));
   }
 }

@@ -10,8 +10,8 @@ public sealed class WindowsServerTests
 {
   private static AppDataRoot Root()
   {
-    var proof = Environment.GetEnvironmentVariable("TD_SERVERS_PROOF_ROOT") ?? throw new InvalidOperationException("Name a scratch C:\\TD\\out proof root.");
-    if (!proof.StartsWith(@"C:\TD\out\", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Keep proof under C:\\TD\\out.");
+    var proof = Environment.GetEnvironmentVariable("TD_SERVERS_PROOF_ROOT") ?? throw new InvalidOperationException("Name an explicit scratch proof root.");
+    if (!Path.GetFullPath(proof).StartsWith(@"C:\TD-test\", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Keep proof under C:\\TD-test.");
     return AppDataRoot.Explicit(Path.Combine(proof, "windows-tests", Guid.NewGuid().ToString("N")));
   }
   [Fact] public void CodingTaskIsFixedSshRemoteArgumentAfterHostAndNeverPromptInput()

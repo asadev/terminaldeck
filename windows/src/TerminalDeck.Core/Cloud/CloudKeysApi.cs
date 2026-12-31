@@ -91,6 +91,8 @@ public interface ICloudKeysApiOwner
   Task<bool> CloudRemoveAsync(string accountId, string expectingKey);
   /// Compare-and-swap of the key in place (the account, its settings and name stay). false = changed here.
   Task<bool> CloudReplaceKeyAsync(string accountId, string key, string expectingKey);
+  Task<bool> CloudUpdateAsync(string accountId, string name, string? model, string expectingKey);
+  Task<string?> CloudChangeMarkAsync() => Task.FromResult<string?>(null);
 }
 
 /// What travels for one API account (the Mac's BackendCloudKeysAPIValue): what a person types when adding it, and its key.
@@ -163,6 +165,8 @@ internal sealed class CloudKeysAliases(string? file)
     if (cloudId == localId || map.GetValueOrDefault(cloudId) == localId) return;
     map[cloudId] = localId; Save();
   }
+  public IEnumerable<string> Names(string localId) => map.Where(m => m.Value == localId).Select(m => m.Key).Append(localId);
+  public void Unlink(string cloudId) { if (map.Remove(cloudId)) Save(); }
   public void Forget(string localId)
   {
     var before = map.Count;
@@ -180,8 +184,11 @@ internal sealed class CloudKeysAliases(string? file)
 /// API keys as one saved-passwords source (`api`, domain api-key). Port of the Mac's BackendCloudKeysAPIStore, with its
 /// review fixes: the last exchanged record is sent again while the value is unchanged (no echo), a key changed on one
 /// device replaces the unchanged other in place, the id given up when two devices agree leaves Cloud (Cloud only).
-public sealed class CloudKeysApiStore : ICloudSecretsStore
+public sealed class CloudKeysApiStore : ICloudSecretsStore, ICloudSecretsReadIssues, ICloudSecretsTargetedStore, ICloudSecretsChangeTrackedStore
 {
+  private readonly HashSet<string> unreadable = new(StringComparer.Ordinal);
+  public IReadOnlyCollection<string> UnreadableIds => unreadable.ToArray();
+  public Task<string?> ChangeMarkAsync() => owner.CloudChangeMarkAsync();
   public string SourceId { get; }
   public string InventoryRow => "I13";
   public string Domain => CloudSecretsDomains.ApiKey;
@@ -197,30 +204,39 @@ public sealed class CloudKeysApiStore : ICloudSecretsStore
     aliases = new(stateRoot is null ? null : Path.Combine(stateRoot, "keys-travel-api-aliases.json"));
     (removals ?? CloudKeysRemovals.Shared).SetMapper(sourceId, aliases.Cloud);
   }
-  private async Task<List<(CloudKeysApiAccount Account, string Key)>> KeyedAsync()
+  private async Task<List<(CloudKeysApiAccount Account, string Key)>> KeyedAsync(IReadOnlySet<string>? ids = null)
   {
+    unreadable.Clear();
     var output = new List<(CloudKeysApiAccount, string)>();
     foreach (var account in await owner.CloudAccountsAsync())
     {
       if (!account.RequiresKey || !CloudKeysTravel.IsApiAccountId(account.AccountId)) continue;
-      if (await owner.CloudKeyAsync(account.AccountId) is not { } key) continue;
-      output.Add((account, key));
+      if (ids is not null && !ids.Contains(aliases.Cloud(account.AccountId))) continue;
+      try
+      {
+        if (await owner.CloudKeyAsync(account.AccountId) is not { } key) continue;
+        output.Add((account, key));
+      }
+      catch (Exception error) when (error is not OperationCanceledException) { unreadable.Add(account.AccountId); }
     }
     return output;
   }
   private CloudSecretRecord Record(string id, CloudKeysApiValue value) => new(SourceId, id, Domain, value.ToJson());
   private CloudKeysApiValue? TryValue(CloudSecretRecord? record) { if (record is null) return null; try { return CloudKeysApiValue.Decode(record, SourceId); } catch (Exception) { return null; } }
-  public async Task<IReadOnlyList<CloudSecretRecord>> CaptureAsync()
+  public Task<IReadOnlyList<CloudSecretRecord>> CaptureAsync() => CaptureAccountsAsync(null);
+  public Task<IReadOnlyList<CloudSecretRecord>> ReadAsync(IReadOnlySet<string> recordIds) => CaptureAccountsAsync(recordIds);
+  private async Task<IReadOnlyList<CloudSecretRecord>> CaptureAccountsAsync(IReadOnlySet<string>? ids)
   {
     var device = thisDevice();
     var output = new List<CloudSecretRecord>();
-    foreach (var (account, key) in await KeyedAsync())
+    foreach (var (account, key) in await KeyedAsync(ids))
     {
       var id = aliases.Cloud(account.AccountId);
       var fresh = CloudKeysApiValue.Of(account, key, device);
       // Still the value last exchanged for this id: that very record again, so nothing comes back as an echo with
       // another device's name inside it.
-      if (exchanged?.LastExchanged(id) is { } last && TryValue(last) is { } before && before.SameValue(fresh)) { output.Add(last); continue; }
+      if (exchanged?.KnownRecord(id) is { } last && TryValue(last) is { } before && before.SameValue(fresh)
+        && before.Model == fresh.Model && (before.Name == fresh.Name || id != account.AccountId)) { output.Add(last); continue; }
       output.Add(Record(id, fresh));
     }
     return output;
@@ -237,11 +253,21 @@ public sealed class CloudKeysApiStore : ICloudSecretsStore
     var incoming = CloudKeysApiValue.Decode(record, SourceId);
     var here = await KeyedAsync();
     var localId = aliases.Local(record.RecordId);
-    if (here.FirstOrDefault(h => h.Account.AccountId == localId) is { Account: not null } mine0 && incoming.Same(mine0.Account, mine0.Key)) return CloudApplyStatus.AlreadyPresent;
+    if (unreadable.Contains(localId)) throw new CloudFailure("unavailable");
+    if (localId != record.RecordId && IsSendersSecond(incoming, record.RecordId, localId))
+    { aliases.Unlink(record.RecordId); localId = record.RecordId; }
+    if (here.FirstOrDefault(h => h.Account.AccountId == localId) is { Account: not null } mine0 && incoming.Same(mine0.Account, mine0.Key))
+    {
+      var separated = await SeparateSendersAccountsAsync(incoming, record.RecordId, localId);
+      var outcome = await TakeSettingsAsync(incoming, record.RecordId, mine0.Account, mine0.Key);
+      return separated && outcome == CloudApplyStatus.AlreadyPresent ? CloudApplyStatus.Applied : outcome;
+    }
     var mineExists = here.Any(h => h.Account.AccountId == localId) || (await owner.CloudAccountsAsync()).Any(a => a.AccountId == localId);
     // The same key under another account here: one item. Only when this id names nothing else here does the alias keep
     // the two devices on one id (a copy named apart never takes over the id of his own account).
-    if (here.FirstOrDefault(h => incoming.Same(h.Account, h.Key)) is { Account: not null } twin)
+    if (here.FirstOrDefault(h => (!mineExists || h.Account.AccountId == CloudKeysTravel.CopyId(record.RecordId, incoming.From))
+      && incoming.Same(h.Account, h.Key) && incoming.Model == h.Account.Model
+      && !IsSendersSecond(incoming, record.RecordId, h.Account.AccountId)) is { Account: not null } twin)
     {
       if (!mineExists)
       {
@@ -259,7 +285,8 @@ public sealed class CloudKeysApiStore : ICloudSecretsStore
       if (here.FirstOrDefault(h => h.Account.AccountId == localId) is { Account: not null } mine && incoming.SameConnection(mine.Account)
         && TryValue(exchanged?.LastExchanged(record.RecordId)) is { } last && last.Same(mine.Account, mine.Key))
       {
-        if (await Owned(() => owner.CloudReplaceKeyAsync(localId, incoming.Key, mine.Key))) return CloudApplyStatus.Applied;
+        if (await Owned(() => owner.CloudReplaceKeyAsync(localId, incoming.Key, mine.Key)))
+        { await TakeSettingsAsync(incoming, record.RecordId, mine.Account, incoming.Key); return CloudApplyStatus.Applied; }
       }
       var copy = CloudKeysTravel.CopyId(record.RecordId, incoming.From);
       // A copy made earlier: the same key = one item; another = kept both (never a failure on every sync).
@@ -271,11 +298,39 @@ public sealed class CloudKeysApiStore : ICloudSecretsStore
     await Owned(async () => { await owner.CloudCreateAsync(record.RecordId, incoming.Name, incoming); return true; });
     return CloudApplyStatus.Applied;
   }
+  private bool IsSendersSecond(CloudKeysApiValue incoming, string recordId, string localId) => incoming.From is not null
+    && aliases.Names(localId).Where(id => id != recordId).Any(id => TryValue(exchanged?.KnownRecord(id)) is { } other
+      && other.From == incoming.From && other.SameValue(incoming));
+  private async Task<bool> SeparateSendersAccountsAsync(CloudKeysApiValue incoming, string recordId, string localId)
+  {
+    if (incoming.From is null || localId != recordId) return false;
+    var separated = false;
+    foreach (var id in aliases.Names(localId).Where(id => id != localId).ToArray())
+    {
+      if (TryValue(exchanged?.KnownRecord(id)) is not { } other || other.From != incoming.From || !other.SameValue(incoming)) continue;
+      // The first arrival had shared this account's id here. The next one proves its sender holds BOTH ids.
+      // Materialize that first account before unlinking its alias, including on retry after a partial write.
+      if (!(await owner.CloudAccountsAsync()).Any(a => a.AccountId == id))
+        await Owned(async () => { await owner.CloudCreateAsync(id, other.Name, other); return true; });
+      aliases.Unlink(id); separated = true;
+    }
+    return separated;
+  }
+  private async Task<CloudApplyStatus> TakeSettingsAsync(CloudKeysApiValue incoming, string recordId, CloudKeysApiAccount mine, string key)
+  {
+    if (TryValue(exchanged?.LastExchanged(recordId)) is not { } before) return CloudApplyStatus.AlreadyPresent;
+    var name = before.Name == mine.Name ? incoming.Name : mine.Name;
+    var model = before.Model == mine.Model ? incoming.Model : mine.Model;
+    if (name == mine.Name && model == mine.Model) return CloudApplyStatus.AlreadyPresent;
+    return await Owned(() => owner.CloudUpdateAsync(mine.AccountId, name, model, key)) ? CloudApplyStatus.Applied : CloudApplyStatus.AlreadyPresent;
+  }
   public async Task<bool> VerifyAsync(CloudSecretRecord record, CloudApplyStatus outcome)
   {
     var incoming = CloudKeysApiValue.Decode(record, SourceId);
     if (outcome == CloudApplyStatus.KeptBoth) return (await owner.CloudAccountsAsync()).Any(a => a.AccountId == aliases.Local(record.RecordId));
-    return (await KeyedAsync()).Any(h => incoming.Same(h.Account, h.Key));
+    return (await KeyedAsync()).Any(h => (h.Account.AccountId == aliases.Local(record.RecordId)
+      || outcome == CloudApplyStatus.AlreadyPresent && h.Account.AccountId == CloudKeysTravel.CopyId(record.RecordId, incoming.From))
+      && incoming.Same(h.Account, h.Key));
   }
   /// The delete rule's compare-and-remove (through the alias: Cloud's one id may name another account here).
   public async Task<bool> RemoveAsync(CloudSecretRecord record)

@@ -25,7 +25,7 @@ public sealed record CloudProjectSecretFileTarget(CloudDeleteItem Item, string F
 /// A delete that cannot be honoured right now, with the plain reason for the page.
 public sealed class CloudProjectSecretFilesWaiting(string reason) : Exception(reason) { public string Reason { get; } = reason; }
 
-public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, ICloudDeleteOwning
+public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, ICloudDeleteOwning, ICloudSecretsChangeTrackedStore, ICloudSecretsTargetedStore, ICloudSecretsExchangedStore, IDisposable
 {
   public const string ItemKind = "project-secret-files";
   private sealed class Entry
@@ -90,10 +90,27 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
   private string myName = "another device";
   private long? lookedAt;
   internal CloudSecretsKeeper Keeper { get; }
+  private readonly CloudSecretsSourceMarks changes = new();
+  public void Dispose() => changes.Dispose();
+  public Task<string?> ChangeMarkAsync()
+  {
+    try
+    {
+      var list = projects();
+      var roots = changes.Roots(list.SelectMany(p => p.Folders));
+      return Task.FromResult(roots is null ? null : roots + "|" + ledgerSlot + "|" + Keeper.Revision + "|" + gate() + "|" + deleteGate()
+        + "|" + deviceName() + "|" + CloudSecretsSourceMarks.File(Path.Combine(stateRoot, "setting.json"))
+        + "|" + JsonSerializer.Serialize(list));
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return Task.FromResult<string?>(null); }
+  }
 
   public string SourceId => CloudProjectSecretFilesRules.SourceId;
   public string InventoryRow => CloudProjectSecretFilesRules.InventoryRow;
   public string Domain => CloudSecretsDomains.Project;
+  public long? AgreedAt(CloudSecretRecord record) => Keeper.AgreedAt(record);
+  public void Queued(string opId, CloudSecretRecord record, long at) => Keeper.Queued(opId, record, at);
+  public void Confirmed(string opId) => Keeper.Confirmed(opId);
 
   /// `stateRoot`: this account's own folder for the ledger, the sealed waiting arrivals, the sealed Bin and the stricter
   /// setting. `gate`: every computer announced `projectsecrets`. `requireWriter`: the app's writer check (throws when
@@ -120,13 +137,69 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
 
   public void UseKeys(CloudSecretsStoreKeys? next)
   {
+    try { UseKeysCore(next); }
+    catch
+    {
+      keys = null; ledgerSlot = null; ledger = new(); Keeper.Use(null); changes.Invalidate();
+      throw;
+    }
+  }
+  private void UseKeysCore(CloudSecretsStoreKeys? next)
+  {
     keys = next;
     Keeper.Use(next);
     if (next is null) { ledgerSlot = null; ledger = new(); walks.Clear(); gone.Clear(); lastSeen.Clear(); heldBack = new(StringComparer.Ordinal); refused.Clear(); return; }
     var slot = next.Shared("ledger\n"u8)[..24];
     if (slot == ledgerSlot) return;
-    ledgerSlot = slot;
-    ledger = ReadLedger(LedgerPath(slot)) ?? new();
+    changes.Invalidate();
+    // The keeper may already have adopted an older generation. Its keyed ids and this separate ledger must agree
+    // before either capture or arrival can see them, including after a stop between the two durable writes.
+    var loaded = ReadLedger(LedgerPath(slot));
+    CloudSecretsStoreKeys? prior = null;
+    if (loaded is null && File.Exists(LedgerPath(slot))) throw new CloudFailure("unavailable");
+    if (loaded is null)
+      for (var epoch = next.Epoch - 1; epoch > 0; epoch--)
+      {
+        if (next.Earlier?.Invoke(epoch) is not { } old) continue;
+        var oldPath = LedgerPath(old.Shared("ledger\n"u8)[..24]);
+        if (!File.Exists(oldPath)) continue;
+        loaded = ReadLedger(oldPath) ?? throw new CloudFailure("unavailable"); prior = old; break;
+      }
+    var made = loaded ?? new();
+    var ids = new Dictionary<string, string>(StringComparer.Ordinal);
+    var marks = new Dictionary<string, string>(StringComparer.Ordinal);
+    var retained = Keeper.RetainedRecords();
+    foreach (var record in retained)
+    {
+      var value = CloudProjectSecretFileValue.Decode(record);
+      ids[record.RecordId] = RecordId(next, value.ProjectId, value.Folder, value.Path);
+      marks[value.Mark] = Mark(next, value.Bytes() ?? throw new CloudFailure("unavailable"));
+    }
+    foreach (var (id, entry) in made.Files) ids[id] = RecordId(next, entry.ProjectId, entry.Folder, entry.Path);
+    CloudSecretRecord ConvertRecord(CloudSecretRecord record)
+    {
+      var value = CloudProjectSecretFileValue.Decode(record);
+      return (value with { Mark = Mark(next, value.Bytes() ?? throw new CloudFailure("unavailable")), Base = value.Base is { } basis ? marks.GetValueOrDefault(basis, basis) : null })
+        .Record(RecordId(next, value.ProjectId, value.Folder, value.Path));
+    }
+    var rebound = new Ledger();
+    foreach (var (id, entry) in made.Files)
+    {
+      entry.Mark = marks.GetValueOrDefault(entry.Mark, entry.Mark);
+      if (entry.Base is { } basis) entry.Base = marks.GetValueOrDefault(basis, basis);
+      rebound.Files[ids[id]] = entry;
+    }
+    foreach (var (id, waiting) in made.Waiting)
+    {
+      var old = prior ?? next;
+      var record = CloudSecretRecord.FromJson(CloudJson.Parse(CloudSecretsLocalSeal.Open(Convert.FromBase64String(waiting.Sealed), old.Local)));
+      var fresh = ConvertRecord(record); ids[id] = fresh.RecordId;
+      waiting.Sealed = Convert.ToBase64String(CloudSecretsLocalSeal.Seal(fresh.Canonical(), next.Local));
+      rebound.Waiting[fresh.RecordId] = waiting;
+    }
+    Keeper.RebindRecords(ids, marks, ConvertRecord);
+    new CloudFileSlot(LedgerPath(slot)).Write(JsonSerializer.SerializeToUtf8Bytes(rebound));
+    ledger = rebound; ledgerSlot = slot; walks.Clear(); gone.Clear(); lastSeen.Clear();
   }
   private string LedgerPath(string slot) => Path.Combine(stateRoot, "files-" + slot + ".json");
   private static Ledger? ReadLedger(string path)
@@ -175,6 +248,16 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
   private static string RecordId(CloudSecretsStoreKeys keys, string projectId, string folder, string path) =>
     "file/" + projectId + "/" + keys.Shared(Encoding.UTF8.GetBytes("id\n" + projectId + "\n" + folder + "\n" + path));
   private static string Mark(CloudSecretsStoreKeys keys, byte[] bytes) => keys.Shared([.. "content\n"u8, .. bytes]);
+  // Historical fingerprints may outlive their bytes. Compare them only against the exact bytes now being judged,
+  // using this account's retained earlier keys; no guessed baseline can replace an edit.
+  private static bool MatchesFileMark(CloudSecretsStoreKeys keys, byte[] bytes, string current, IEnumerable<string> marks)
+  {
+    var known = marks.ToHashSet(StringComparer.Ordinal);
+    if (known.Contains(current)) return true;
+    for (var epoch = keys.Epoch - 1; epoch > 0; epoch--)
+      if (keys.Earlier?.Invoke(epoch) is { } old && known.Contains(Mark(old, bytes))) return true;
+    return false;
+  }
   private static string? MarkOf(CloudSecretRecord? record) => record?.Payload is CloudJson.Object o ? o["mark"]?.AsString : null;
   public static string PlainName(string raw)
   {
@@ -183,6 +266,29 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
   }
 
   // ---- capture ----
+
+  /// Read-back is observational: only these ledger ids, no walk, missing-file witness, mark, Bin or waiting sweep.
+  public async Task<IReadOnlyList<CloudSecretRecord>> ReadAsync(IReadOnlySet<string> recordIds)
+  {
+    var k = Keys; Keeper.Ready();
+    using var _ = await EnterAsync();
+    if (KeepOnThisPc() || gate() != CloudProjectSecretFilesGate.Open) return [];
+    var list = projects();
+    var records = new List<CloudSecretRecord>();
+    foreach (var id in recordIds)
+    {
+      if (!ledger.Files.TryGetValue(id, out var known) || Keeper.Mark(id) is not null) continue;
+      var root = Arrival(known.ProjectId, known.Folder, list);
+      if (root.State != RootState.Ok || CloudProjectSecretFilesDisk.Read(root.Path!, known.Path).Bytes is not { } bytes
+        || !CloudProjectSecretFilesRules.Travels(known.Path, bytes)) continue;
+      var mark = Mark(k, bytes);
+      var same = mark == known.Mark;
+      records.Add(new CloudProjectSecretFileValue(1, known.ProjectId, known.Folder, known.Path, known.Mode, Convert.ToBase64String(bytes), mark,
+        same ? known.Base : known.Mark, same ? known.At : new DateTimeOffset(File.GetLastWriteTimeUtc(Path.Combine(root.Path!, known.Path))).ToUnixTimeMilliseconds(),
+        same ? known.From : PlainName(deviceName())).Record(id));
+    }
+    return records;
+  }
 
   public async Task<IReadOnlyList<CloudSecretRecord>> CaptureAsync()
   {
@@ -270,7 +376,7 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
                 Place(nw.Value, nw.Bytes, id, k, list, keep: false);
                 continue;
               }
-              if (Keeper.FileMarks(id).Contains(current))
+              if (MatchesFileMark(k, found.Data, current, Keeper.FileMarks(id)))
               {
                 // J-7: a branch switch brought old bytes back. Keep them sealed, write the Cloud's newest FIRST and
                 // clear the mark only after; a failed write keeps the mark and the next look tries again.
@@ -320,7 +426,8 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
   private IReadOnlyList<CloudProjectSecretFilesDisk.Walked> Walked(string root)
   {
     var at = now();
-    if (walks.TryGetValue(root, out var kept) && at >= kept.At && at - kept.At < walkReuse) return kept.Found;
+    // The source mark already suppresses quiet captures. A real capture must observe a changed file immediately.
+    if (walkReuse > 0 && walks.TryGetValue(root, out var kept) && at == kept.At) return kept.Found;
     var found = CloudProjectSecretFilesDisk.Walk(root, at);
     walks[root] = (at, found);
     return found;
@@ -359,7 +466,10 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
   public async Task<CloudApplyStatus> MergeAsync(CloudSecretRecord record)
   {
     using var _ = await EnterAsync();
-    return MergeCore(record);
+    var outcome = MergeCore(record);
+    if ((outcome is CloudApplyStatus.Applied or CloudApplyStatus.AlreadyPresent) && Keeper.Newest(record.RecordId)?.Same(record) == true)
+      Keeper.Exchange(record, CloudSecretsArriving.ChangedAt.Value);
+    return outcome;
   }
   private CloudApplyStatus MergeCore(CloudSecretRecord record)
   {
@@ -384,7 +494,7 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
         SaveLedger();
         return CloudApplyStatus.AlreadyPresent;
       }
-      if (Keeper.HasVersion(record)) return CloudApplyStatus.AlreadyPresent;
+      if (Keeper.HasVersion(record) || MatchesFileMark(k, bytes, value.Mark, Keeper.FileMarks(record.RecordId))) return CloudApplyStatus.AlreadyPresent;
       // A new put on top of a travelling removal brings the item back into sync.
       Keeper.Restored(record.RecordId);
     }
@@ -506,6 +616,8 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
     }
     var localMark = Mark(k, local);
     if (localMark == value.Mark) { if (entry?.Mark != value.Mark) Agreed(); return (Placed.Same, ""); }
+    if (entry?.Mark == localMark && value.Base is { } basis && basis != localMark && MatchesFileMark(k, local, localMark, [basis]))
+      value = value with { Base = localMark };
     // Made on top of exactly what is here, and what is here is the last agreed version: the newer one wins.
     if (entry is not null && entry.Mark == localMark && value.Base == localMark)
     {
@@ -705,6 +817,8 @@ public sealed class CloudProjectSecretFilesStore : ICloudSecretsDeletingStore, I
     if (removalGroup is { } g && Keeper.Reintroduces(record.RecordId, g)) Keeper.Restored(record.RecordId);
     var outcome = MergeCore(record);
     if (outcome != CloudApplyStatus.KeptBoth) Keeper.AdoptVersion(record, version);
+    if ((outcome is CloudApplyStatus.Applied or CloudApplyStatus.AlreadyPresent) && Keeper.Newest(record.RecordId)?.Same(record) == true)
+      Keeper.Exchange(record, CloudSecretsArriving.ChangedAt.Value);
     return outcome;
   }
   public Task<string?> RepublicationAsync(string recordId)

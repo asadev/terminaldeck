@@ -10,26 +10,12 @@ public sealed class OtherComputersCard : StackPanel
   private readonly OtherComputersService service;
   private readonly TextBlock notice = new() { TextWrapping = TextWrapping.Wrap };
   private readonly StackPanel rows = new() { Spacing = 12 };
-  private bool busy;
-  public OtherComputersCard(OtherComputersService service)
+  private readonly bool linuxServersOnly;
+  public OtherComputersCard(OtherComputersService service, bool linuxServersOnly = false)
   {
-    this.service = service; Spacing = 12;
-    // Same frame as the Devices rows above it: section heading, then a setting row with the code and Pair on the right.
+    this.service = service; this.linuxServersOnly = linuxServersOnly; Spacing = 12;
     Margin = new Thickness(0, 12, 0, 0);
-    Children.Add(new TextBlock { Text = "Other computers", FontSize = 20, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-    var code = new TextBox { PlaceholderText = "Six digits", MaxLength = 16, Width = 140, VerticalAlignment = VerticalAlignment.Center, InputScope = new() { Names = { new(Microsoft.UI.Xaml.Input.InputScopeNameValue.Number) } } };
-    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(code, "Code from the other computer");
-    var pair = new Button { Content = "Pair", IsEnabled = false, VerticalAlignment = VerticalAlignment.Center };
-    code.TextChanged += (_, _) => pair.IsEnabled = !busy && PairingCode.Normalize(code.Text) is not null;
-    pair.Click += async (_, _) =>
-    {
-      busy = true; pair.IsEnabled = false; pair.Content = "Pairing…"; notice.Text = "";
-      try { await service.PairAsync(code.Text, CancellationToken.None); code.Text = ""; notice.Text = "Choose Let it in on the other computer, then Connect below."; }
-      catch (Exception ex) when (ex is not OutOfMemoryException) { notice.Text = ex is ArgumentException or InvalidOperationException or ProtocolException ? ex.Message : "Couldn’t pair. Make a new code on the other computer and try again."; }
-      finally { busy = false; pair.Content = "Pair"; pair.IsEnabled = PairingCode.Normalize(code.Text) is not null; }
-    };
-    var entry = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center }; entry.Children.Add(code); entry.Children.Add(pair);
-    Children.Add(Settings.SettingsPanel.SettingRow("Pair another computer", "Your computers join by signing in. For a Linux server, enter the code it shows. That server chooses your access.", entry));
+    Children.Add(new TextBlock { Text = linuxServersOnly ? "Linux servers" : "Other computers", FontSize = 20, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
     notice.Margin = new Thickness(12, 0, 12, 0); rows.Margin = new Thickness(12, 0, 12, 0);
     Children.Add(notice); Children.Add(rows);
     Loaded += (_, _) => { service.Changed += Changed; Render(); };
@@ -39,10 +25,11 @@ public sealed class OtherComputersCard : StackPanel
   private void Changed() => DispatcherQueue.TryEnqueue(Render);
   private void Render()
   {
-    Visibility = service.PaidAllowed ? Visibility.Visible : Visibility.Collapsed;
+    var computers = service.PresentationList(linuxServersOnly ? computer => computer.Platform == "linux" : null);
+    Visibility = service.PaidAllowed && computers.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     if (!service.PaidAllowed) return;
     rows.Children.Clear();
-    foreach (var computer in service.List())
+    foreach (var computer in computers)
     {
       var row = new StackPanel { Spacing = 6 };
       row.Children.Add(new TextBlock { Text = computer.Name, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });

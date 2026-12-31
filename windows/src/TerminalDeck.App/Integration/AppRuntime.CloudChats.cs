@@ -14,6 +14,7 @@ public sealed partial class AppRuntime
   /// The Your Cloud page's delete owner for chats (lane U shows it).
   public ICloudDeleteOwning? CloudChatsDeleting { get; private set; }
   private string? cloudChatsFor;
+  private long cloudChatsLifetime;
 
   private void InitializeCloudChats()
   {
@@ -30,13 +31,16 @@ public sealed partial class AppRuntime
     if (CloudChats is not { } driver) return;
     var identity = Cloud.SyncIdentity;
     var wanted = identity is { } id ? id.Subject + "/" + id.DeviceId : null;
+    long lifetime;
     lock (cloudLogGate)
     {
       if (wanted == cloudChatsFor) return;
       cloudChatsFor = wanted;
+      lifetime = Interlocked.Increment(ref cloudChatsLifetime);
     }
     if (identity is not { } who) { driver.Detach(); return; }
-    var door = new CloudChatsClient(new CloudSyncEndpoint(new Uri(CloudWire.ProductionBase), test: false), Cloud, new HttpClientCloudSyncHttp()).Door();
+    var door = new CloudChatsClient(new CloudSyncEndpoint(new Uri(CloudWire.ProductionBase), test: false), Cloud, new HttpClientCloudSyncHttp(),
+      expectedSubject: who.Subject, accountActive: () => Volatile.Read(ref cloudChatsLifetime) == lifetime && Cloud.SyncIdentity?.Subject == who.Subject).Door();
     var machine = Cloud.Machine?.PairFor(who.Subject)?.MachineId ?? who.DeviceId;
     driver.Attach(door, Path.Combine(CloudAccountFolder(who.Subject), "chats"), who.DeviceId, TerminalDeck.Core.Cloud.CloudChats.MachineRef(who.Subject, machine));
   }
@@ -44,6 +48,16 @@ public sealed partial class AppRuntime
   /// The reading door for the Cloud chat page (a session on another machine): null while signed out.
   public CloudChatsSend? CloudChatsDoor() => Cloud.SyncIdentity is null ? null
     : new CloudChatsClient(new CloudSyncEndpoint(new Uri(CloudWire.ProductionBase), test: false), Cloud, new HttpClientCloudSyncHttp()).Door();
+
+  private async Task<IReadOnlyList<CloudSessionsRead.Row>> ReadCloudContentsSessionsAsync(CancellationToken ct)
+  {
+    if (CloudChatsDoor() is not { } door) return [];
+    var open = await CloudSessionsRead.ListAsync(door, earlier: false); ct.ThrowIfCancellationRequested();
+    var earlier = await CloudSessionsRead.ListAsync(door, earlier: true); ct.ThrowIfCancellationRequested();
+    var local = await ListForCloud();
+    var locator = CloudChatsLocator.ForWindows(Root, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+    return CloudChatsContents.WithLocalMetadata((open?.Rows ?? []).Concat(earlier?.Rows ?? []), local, locator.SourceFor);
+  }
 
   /// What the side panel lists: the keeper's terminals and the app's chats.
   private Task<IReadOnlyList<CloudChatsSession>> ListForCloud()

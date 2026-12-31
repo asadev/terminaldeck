@@ -1,25 +1,52 @@
 using TerminalDeck.Core.Accounts;
 using TerminalDeck.Core.Sessions;
+using TerminalDeck.Core.Storage;
+using System.Collections.Concurrent;
 
 namespace TerminalDeck.Core.Chats;
 
 public sealed partial class ChatSessions
 {
-  private AccountSwitchCoordinator? accountSwitches;
-  private AccountSwitchCoordinator Switches => accountSwitches ??= history is ChatHistory saved
-    ? new(accounts, new AccountRuntime(this, saved.AccountConversations, accounts, processes), saved.AccountSwitchJournal)
-    : throw new InvalidOperationException("This chat cannot save an account switch yet.");
+  private readonly ConcurrentDictionary<string, AccountSwitchCoordinator> accountSwitches = new();
+  private readonly object switchJournalGate = new();
+  private AccountSwitchCoordinator Switches(string id) => accountSwitches.GetOrAdd(id, sessionId => history is ChatHistory saved
+    ? new(accounts, new AccountRuntime(this, saved.AccountConversations, accounts, processes), new ChatSwitchJournal(saved.AccountSwitchJournal, sessionId, switchJournalGate))
+    : throw new InvalidOperationException("This chat cannot save an account switch yet."));
+
+  // Keep the existing durable file, but each coordinator can recover only its
+  // own chat. The shared journal lock covers disk mutations, never worker I/O.
+  private sealed class ChatSwitchJournal(IStateStore<AccountSwitchJournal> store, string id, object gate) : IStateStore<AccountSwitchJournal>
+  {
+    public AccountSwitchJournal? Load()
+    {
+      lock (gate)
+      {
+        var saved = store.Load();
+        return saved is null ? null : saved with { Entries = saved.Entries.Where(e => e.Plan.Before.SessionId == id).ToArray() };
+      }
+    }
+    public void Save(AccountSwitchJournal value)
+    {
+      lock (gate)
+      {
+        var saved = store.Load() ?? new(1, []);
+        if (saved.Version != value.Version) throw new IOException("The saved account switches could not be read.");
+        store.Save(saved with { Entries = [.. saved.Entries.Where(e => e.Plan.Before.SessionId != id), .. value.Entries] });
+      }
+    }
+  }
 
   public async ValueTask<bool> CanSwitchAccountAsync(string id, string accountId, CancellationToken cancellationToken = default)
   {
     var account = await accounts.RequireSignedInAsync(accountId, cancellationToken);
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
       var chat = Get(id); RequireIdle(chat);
       if (account.Provider != chat.Definition.Provider) throw new ArgumentException("Choose an account for this coding AI.");
       if (chat.ConversationId is null || account.Id == chat.Definition.AccountId && account.HomeId == chat.Definition.AccountHome) return true;
-      _ = await Switches.PlanAsync(id, account.Id, cancellationToken);
+      _ = await Switches(id).PlanAsync(id, account.Id, cancellationToken);
       return true;
     }
     finally { gate.Release(); }
@@ -27,9 +54,9 @@ public sealed partial class ChatSessions
 
   // The chat gate surrounds every transaction, including recovery. Old worker
   // events cannot advance the conversation while its transcript is transferred.
-  private async ValueTask RecoverAccountSwitchesAsync(CancellationToken ct)
+  private async ValueTask RecoverAccountSwitchesAsync(string id, CancellationToken ct)
   {
-    if (history is ChatHistory) await Switches.RecoverAsync(ct);
+    if (history is ChatHistory) await Switches(id).RecoverAsync(ct);
   }
 
   private sealed class AccountRuntime(ChatSessions owner, IConversationFiles files, AccountService accounts, IChatProcessKeeper processes) : IConversationAccountRuntime
@@ -42,12 +69,12 @@ public sealed partial class ChatSessions
 
     public ValueTask<ConversationBinding> ReadAsync(string id, CancellationToken ct)
     {
-      ct.ThrowIfCancellationRequested(); var chat = owner.Get(id); RequireIdle(chat);
+      ct.ThrowIfCancellationRequested(); var chat = owner.Get(id); RequireIdle(chat, allowQueued: true);
       return ValueTask.FromResult(Binding(chat));
     }
     public async ValueTask<AccountSwitchPlan> PrepareAsync(string id, ConversationBinding before, AccountProfile destination, CancellationToken ct)
     {
-      var chat = owner.Get(before.SessionId); RequireIdle(chat);
+      var chat = owner.Get(before.SessionId); RequireIdle(chat, allowQueued: true);
       if (Binding(chat) != before) throw new InvalidOperationException("This chat changed. Prepare the switch again.");
       if (before.Provider != destination.Provider) throw new ArgumentException("Choose an account for this coding AI.");
       if ((await processes.ObserveAsync(Session(chat), ct)).Presence == ProcessPresence.Unknown)
@@ -60,7 +87,7 @@ public sealed partial class ChatSessions
     }
     public async ValueTask ApplyAsync(AccountSwitchPlan plan, CancellationToken ct)
     {
-      var chat = owner.Get(plan.Before.SessionId); RequireIdle(chat);
+      var chat = owner.Get(plan.Before.SessionId); RequireIdle(chat, allowQueued: true);
       if (chat.LastAccountSwitch == plan.TransactionId && Binding(chat) == plan.After) return;
       if (Binding(chat) != plan.Before) throw new InvalidOperationException("This chat changed before its account switch finished.");
       await RetireAsync(chat, ct);

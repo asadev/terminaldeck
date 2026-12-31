@@ -35,6 +35,13 @@ public sealed partial class BrowserPane
       var end = DateTimeOffset.UtcNow.AddSeconds(15);
       while (!condition()) { if (DateTimeOffset.UtcNow >= end) throw new TimeoutException("Browser parity fixture did not settle: " + waitingFor); await Task.Delay(50); }
     }
+    async Task DesktopFrame(string name)
+    {
+      if (Environment.GetEnvironmentVariable("TD_W31_NATIVE_DESKTOP_PROOF") != "1") return;
+      await File.WriteAllTextAsync(Path.Combine(output, "desktop-frame.txt"), name);
+      await Wait(() => File.Exists(Path.Combine(output, name + ".desktop-ready")));
+      File.Delete(Path.Combine(output, "desktop-frame.txt"));
+    }
     try
     {
       await Task.Delay(500);
@@ -45,6 +52,9 @@ public sealed partial class BrowserPane
       Stage("open-drawn"); await Wait(() => IsDrawn(pageSlots[tab.Id]));
       var web = tab.View.CoreWebView2; var pageRoot = tab.View.XamlRoot; var pageParent = tab.View.Parent;
       await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "window.__tdProofIdentity='kept'; document.getElementById('target').onclick=()=>document.body.dataset.clicked='yes'" });
+      await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "(()=>{['password','otp','card','private'].forEach((id,i)=>document.getElementById(id).style.cssText='position:fixed;right:10px;top:'+(20+i*50)+'px;width:180px;height:30px;background:rgb(241,19,207);border:0');document.getElementById('ordinary').style.cssText='position:fixed;right:10px;top:240px;width:180px;height:30px;background:rgb(22,199,111);border:0';document.body.style.background='rgb(76,180,234)';document.documentElement.style.background='rgb(76,180,234)'})()" });
+      Stage("visible-current"); await Capture("visible-current", (76, 180, 234));
+      await DesktopFrame("visible-native");
       Stage("bookmarks"); var bookmark = await Core.AddBookmarkAsync(tab.Profile.Id, fixture.Url, "Fixture bookmark");
       Check("bookmark round trip", Core.Bookmarks(tab.Profile.Id).Any(b => b.Id == bookmark.Id)); await Core.ShowBookmarkBarAsync(tab.Profile.Id, true);
       Stage("background"); var other = await Core.OpenAsync(fixture.Url + "next"); ObserveShellPages(); ShellSelected?.Invoke(other.Id);
@@ -77,14 +87,35 @@ public sealed partial class BrowserPane
       Check("parked page refuses keyboard focus and the app stays up", !parkedFocus.Succeeded && !ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(XamlRoot), tab.View));
       var afterFocus = await Core.PerformAsync(tab.Id, BrowserPageAction.Read, JsonSerializer.SerializeToElement(new { selector = "h1" }));
       Check("parked page still answers a read after the focus attempt", afterFocus.GetRawText().Contains("Browser parity fixture", StringComparison.Ordinal));
-      async Task Capture(string name)
+      async Task Capture(string name, (int Red, int Green, int Blue)? current = null)
       {
-        var bytes = await CaptureAsync(tab); await File.WriteAllBytesAsync(Path.Combine(output, name + ".png"), bytes);
+        var foreground = BrowserPaintHost.CurrentForegroundWindow;
+        var bytes = await CaptureAsync(tab, async () =>
+        {
+          var masked = await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "['password','otp','card','private'].every(id=>getComputedStyle(document.getElementById(id)).visibility==='hidden') && getComputedStyle(document.getElementById('ordinary')).visibility==='visible'", returnByValue = true });
+          Check(name + " masks private fields and retains ordinary content", masked.GetProperty("result").GetProperty("value").GetBoolean());
+        });
+        await File.WriteAllBytesAsync(Path.Combine(output, name + ".png"), bytes);
         using var stream = new InMemoryRandomAccessStream(); using (var writer = new DataWriter(stream.GetOutputStreamAt(0))) { writer.WriteBytes(bytes); await writer.StoreAsync(); } stream.Seek(0);
         var decoder = await BitmapDecoder.CreateAsync(stream); var pixels = (await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Straight, new BitmapTransform(), ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage)).DetachPixelData();
         Check(name + " is a nonblank finite image", decoder.PixelWidth > 100 && decoder.PixelHeight > 100 && pixels.Where((_, index) => index % 4 != 3).Distinct().Take(16).Count() >= 16);
+        // Monitor profiles transform exact mid-range RGB values; these fixture
+        // paint/marker families stay disjoint after that color conversion.
+        int Color(int red, int green, int blue) => Enumerable.Range(0, pixels.Length / 4).Count(index =>
+        {
+          int b = pixels[index * 4], g = pixels[index * 4 + 1], r = pixels[index * 4 + 2];
+          if (red == 76) return b > g + 15 && g > r + 35;
+          if (red == 180) return g > r + 25 && r > b + 60;
+          if (red == 234) return r > g + 80 && r > b + 80;
+          if (red == 241) return r > 180 && b > 150 && g < 64;
+          return g > r + 60 && g > b + 40;
+        });
+        if (current is { } color) Check(name + " contains the current page paint", Color(color.Red, color.Green, color.Blue) >= 100);
+        Check(name + " pixels hide private color and keep ordinary color", Color(241, 19, 207) == 0 && Color(22, 199, 111) >= 100);
+        Check(name + " takes no focus", foreground == BrowserPaintHost.CurrentForegroundWindow);
       }
-      await Capture("hidden-tab");
+      await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "document.body.style.background='rgb(180,234,76)'; document.documentElement.style.background='rgb(180,234,76)'" });
+      await Capture("hidden-tab", (180, 234, 76));
       Stage("background-question");
       await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "(()=>{const b=document.createElement('button');b.id='question';b.textContent='Question';b.onclick=()=>window.__tdAnswer=confirm('Fixture question');document.body.append(b)})()" });
       try { await Core.PerformAsync(tab.Id, BrowserPageAction.Step, JsonSerializer.SerializeToElement(new { verb = "click", selector = "#question" })); Check("hidden question returns waiting instead of answering", false); }
@@ -99,10 +130,38 @@ public sealed partial class BrowserPane
       await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "document.body.style.background='rgb(234,76,76)'; document.documentElement.style.background='rgb(234,76,76)'; document.querySelector('h1').textContent='Updated while minimised'" });
       var minimisedState = await Core.PerformAsync(tab.Id, BrowserPageAction.Read, JsonSerializer.SerializeToElement(new { selector = "h1" }));
       Check("minimised page reads its new content", minimisedState.GetRawText().Contains("Updated while minimised", StringComparison.Ordinal));
-      try { await CaptureAsync(tab); Check("minimised picture answers in plain words", false); }
-      catch (InvalidOperationException minimised) { Check("minimised picture answers in plain words", minimised.Message == MinimisedPictureNote); }
+      if (Environment.GetEnvironmentVariable("TD_W31_CAPTURE_PREVIEW_PROBE") == "1")
+      {
+        // Diagnostic only: use the original minimised document, without
+        // restoring, focusing, cloning or navigating its controller.
+        using var preview = new InMemoryRandomAccessStream();
+        await tab.View.CoreWebView2.CapturePreviewAsync(Microsoft.Web.WebView2.Core.CoreWebView2CapturePreviewImageFormat.Png, preview).AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+        preview.Seek(0); using var input = preview.AsStreamForRead(); using var saved = File.Create(Path.Combine(output, "minimised-native-preview.png")); await input.CopyToAsync(saved);
+      }
+      await Capture("minimised-current", (234, 76, 76));
+      Check("minimised picture is saved", File.Exists(Path.Combine(output, "minimised-current.png")));
       Check("capture leaves the person’s window minimised", presenter.State == OverlappedPresenterState.Minimized);
+      Check("parked rendering host stays outside the desktop", BrowserPaintHost.LastHostStayedOffscreen);
+      Stage("fingerprint-refusal");
+      try
+      {
+        await CaptureAsync(tab, async () => { await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "document.getElementById('password').style.top='21px'" }); });
+        Check("a protected field moving during capture refuses the picture", false);
+      }
+      catch (InvalidOperationException changed) { Check("a protected field moving during capture refuses the picture", changed.Message.Contains("protected field or page changed", StringComparison.Ordinal)); }
+      finally { await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "document.getElementById('password').style.top='20px'" }); }
+      var restoredMasks = await tab.Model.CommandAsync("Runtime.evaluate", new { expression = "['password','otp','card','private'].every(id=>getComputedStyle(document.getElementById(id)).visibility==='visible')", returnByValue = true });
+      Check("capture refusal restores the original privacy field styles", restoredMasks.GetProperty("result").GetProperty("value").GetBoolean());
+      Check("minimised host retains the original live document and controller", ReferenceEquals(web, tab.View.CoreWebView2) && ReferenceEquals(pageRoot, tab.View.XamlRoot) && ReferenceEquals(pageParent, tab.View.Parent));
+      Stage("restore-during-capture");
+      await CaptureAsync(tab, async () =>
+      {
+        presenter.Restore(false); ShellSelected?.Invoke(tab.Id);
+        await Wait(() => presenter.State != OverlappedPresenterState.Minimized && IsDrawn(pageSlots[tab.Id]));
+      });
+      Check("restoring during capture returns the original page to its visible parent", ReferenceEquals(web, tab.View.CoreWebView2) && ReferenceEquals(pageParent, tab.View.Parent) && ReferenceEquals(pageRoot, tab.View.XamlRoot));
       presenter.Restore(false); await Core.TakeHumanControlAsync(tab.Id);
+      await DesktopFrame("restored-native");
       Stage("popup-protocol");
       var popupOperation = tab.Model.CommandAsync("Runtime.evaluate", new { expression = "window.open('/next','td-fixture-popup'); true", returnByValue = true });
       await popupOperation.WaitAsync(TimeSpan.FromSeconds(15)); await Wait(() => Core.Read().Tabs.Length >= 3);
@@ -128,6 +187,7 @@ public sealed partial class BrowserPane
           FrameworkElement? drawn = null; var menuDeadline = DateTimeOffset.UtcNow.AddSeconds(3);
           while ((drawn = VisualTreeHelper.GetOpenPopupsForXamlRoot(panel.XamlRoot).Select(open => open.Child).OfType<FrameworkElement>().LastOrDefault(child => child.ActualWidth > 0 && child.ActualHeight > 0 && child is not ToolTip)) is null && DateTimeOffset.UtcNow < menuDeadline) await Task.Delay(100);
           Check(name + " " + suffix + " menu opens", drawn is not null);
+          if (drawn is not null) await DesktopFrame(name + "-" + suffix + "-native");
           // Some flyout surfaces cannot be read back by RenderTargetBitmap; the
           // real-window screenshots cover their look.
           if (drawn is not null) try { await File.WriteAllBytesAsync(Path.Combine(output, name + "-" + suffix + ".png"), await RenderPngAsync(drawn, (int)drawn.ActualWidth, (int)drawn.ActualHeight)); }
@@ -137,6 +197,7 @@ public sealed partial class BrowserPane
         var previousWidth = panel.Width; var previousAlignment = panel.HorizontalAlignment;
         panel.Width = 380; panel.HorizontalAlignment = HorizontalAlignment.Left; frame.UpdateLayout(); await Task.Delay(150);
         await ProofFrameAsync(panel, tab, Path.Combine(output, "browser-narrow-" + suffix + ".png"));
+        await DesktopFrame("narrow-" + suffix + "-native");
         Check("380px " + suffix + " toolbar stays inside the pane", BrowserProofElements(panel).OfType<Button>().Where(button => AutomationProperties.GetName(button) is "More browser actions" or "Browser profile and actions").All(button => button.TransformToVisual(panel).TransformPoint(new(0, 0)).X + button.ActualWidth <= 380));
         panel.Width = previousWidth; panel.HorizontalAlignment = previousAlignment;
       }

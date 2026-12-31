@@ -49,8 +49,12 @@ public interface IDeckMemoryCloudStore
   long AllocateInteger(string table);
   /// Every regular file under the memory folder (hidden names and links are not listed).
   IReadOnlyList<DeckMemoryFileInfo> ListFiles();
+  /// Inspect one indexed file. False means this owner needs the ordinary full walk; true/null means absent.
+  bool TryInspectFile(string path, out DeckMemoryFileInfo? file) { file = null; return false; }
   /// The file's bytes, or null when it is not there.
   byte[]? ReadFile(string path);
+  /// A title preview must not fall back to opening the whole note on an owner without a bounded reader.
+  byte[]? ReadFilePrefix(string path, int maximumBytes) => null;
   void WriteFile(string path, byte[] bytes);
   /// Removes the file only while it still holds exactly the bytes with this fingerprint (an edit a moment ago stays).
   void RemoveFile(string path, string expectedHash);
@@ -69,7 +73,7 @@ public interface ICloudMemoryKeeper
 public sealed record CloudMemoryOtherVersion(string Key, string Table, string Version, string Device, long Stamp, string Value, string Why);
 
 /// The capture and apply sides for Deck Memory (inventory rows I01..I06), one adapter for all six kinds.
-public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDeleteOwning
+public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDeleteOwning, IDisposable
 {
   /// MAC-NEXT-8: the board and its history are a device's live status; never sent, and an arrival is acknowledged
   /// and ignored (not placed, not kept, not waiting).
@@ -84,6 +88,10 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
   private readonly HashSet<string> rows;
   private State state;
   private bool dirty;
+  private byte[]? savedState;
+  private long captureGeneration, capturedGeneration, lastReconciledAt;
+  private long? capturedMark;
+  private const long ReconcileAfter = 10 * 60_000;
 
   /// `enabledRows`: the inventory rows switched on for this account (null: all). `projects(projectId, originStore)`:
   /// this PC's project for another device's project-scoped memory (7C-2's project list), null while not matched (waits).
@@ -98,7 +106,8 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
     rows = (enabledRows ?? CloudMemoryFormat.InventoryRows).ToHashSet();
     if (rows.Any(r => !CloudMemoryFormat.InventoryRows.Contains(r))) throw new CloudFailure("invalid_request");
     rows.Remove(LocalOnlyRow);
-    state = slot.Read() is { } bytes ? JsonSerializer.Deserialize<State>(bytes) ?? new State() : new State();
+    savedState = slot.Read();
+    state = savedState is { } bytes ? JsonSerializer.Deserialize<State>(bytes) ?? new State() : new State();
     InitDelete(delete);
   }
 
@@ -107,7 +116,7 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
   public IReadOnlyList<CloudMemoryOtherVersion> OtherVersions => state.Others.ToArray();
   /// This account's memory store (the announcements are shared memory settings written into it).
   public IDeckMemoryCloudStore Store => memory;
-  public int WaitingCount => state.Versions.Values.Count(v => v.Waiting is not null);
+  public int WaitingCount => WaitingVersions.Count;
 
   /// The memory store for one signed-in account on this PC: `<account folder>/memory` (notes and tables),
   /// `<account folder>/sync/memory.json` (this adapter's bookkeeping), `<account folder>/kept/memory` (kept texts).
@@ -118,14 +127,142 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
   public static CloudMemoryAdapter ForAccount(string accountFolder, string deviceId, Func<string, string, string?>? projects = null,
     CloudAnnounce? announce = null, Func<string, string?>? deviceName = null, string thisDeviceName = CloudDeleteWords.ThisPc)
   {
-    var store = FileDeckMemoryStore.At(Path.Combine(accountFolder, "memory"));
+    var disk = FileDeckMemoryStore.At(Path.Combine(accountFolder, "memory"));
+    var store = new TrackedMemory(disk, Path.Combine(accountFolder, "memory"));
     var delete = new CloudMemoryDeleteOptions(CloudBin.ForAccount(accountFolder), new CloudFileSlot(Path.Combine(accountFolder, "sync", "memory-delete.json")),
       new CloudFileSlot(Path.Combine(accountFolder, "sync", "memory-delete-requests.json")), Path.Combine(accountFolder, "memory-retained"),
-      path => Path.Combine(new[] { store.FilesFolder }.Concat(FileDeckMemoryStore.WindowsName(path).Split('/')).ToArray()), announce, deviceName, thisDeviceName,
+      path => Path.Combine(new[] { disk.FilesFolder }.Concat(FileDeckMemoryStore.WindowsName(path).Split('/')).ToArray()), announce, deviceName, thisDeviceName,
       RunStartedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-    return new(store, new CloudFileSlot(Path.Combine(accountFolder, "sync", "memory.json")), deviceId,
-      projects: projects, keeper: new CloudMemoryKeptFolder(Path.Combine(accountFolder, "kept", "memory")), delete: delete);
+    try
+    {
+      return new(store, new CloudFileSlot(Path.Combine(accountFolder, "sync", "memory.json")), deviceId,
+        projects: projects, keeper: new CloudMemoryKeptFolder(Path.Combine(accountFolder, "kept", "memory")), delete: delete);
+    }
+    catch { store.Dispose(); throw; }
   }
+
+  /// The production owner records every in-process write before it happens, and file events invalidate that mark.
+  /// Its recursive watch is confined to this account's memory copy. A failed watch disables the shortcut; a full
+  /// reconciliation still runs every ten minutes even when no event arrived. Other owners retain their full walk.
+  internal sealed class TrackedMemory : IDeckMemoryCloudStore, IDisposable
+  {
+    private readonly IDeckMemoryCloudStore inner;
+    private readonly FileSystemWatcher? watcher;
+    private readonly string? watchRoot;
+    private readonly object changeGate = new();
+    // Null means an unknown change: only a full reconciliation can establish a new baseline.
+    private HashSet<string>? changedFiles;
+    private long changes;
+    private int failed, disposed;
+    internal long ChangeMark => Interlocked.Read(ref changes);
+    internal bool CanSkip => Volatile.Read(ref failed) == 0 && Volatile.Read(ref disposed) == 0;
+    // An entirely owned in-memory source needs no filesystem watch; used by deterministic owner tests.
+    internal TrackedMemory(IDeckMemoryCloudStore inner) { this.inner = inner; }
+    internal TrackedMemory(IDeckMemoryCloudStore inner, string root) : this(inner)
+    {
+      watchRoot = Path.GetFullPath(root);
+      FileSystemWatcher? made = null;
+      try
+      {
+        made = new FileSystemWatcher(root)
+        {
+          IncludeSubdirectories = true,
+          NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime
+        };
+        made.Changed += Changed; made.Created += Changed; made.Deleted += Changed; made.Renamed += Renamed; made.Error += Error;
+        made.EnableRaisingEvents = true;
+        watcher = made;
+      }
+      catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or PlatformNotSupportedException
+        or System.ComponentModel.Win32Exception or System.Security.SecurityException)
+      {
+        made?.Dispose();
+        LostEvents(); // Keep the original full capture path if this volume cannot be watched.
+      }
+    }
+    internal void Invalidate() { lock (changeGate) { changedFiles = null; Interlocked.Increment(ref changes); } }
+    private void FileChanged(string path)
+    {
+      lock (changeGate)
+      {
+        changedFiles?.Add(path);
+        if (changedFiles?.Count >= 1_024) changedFiles = null;
+        Interlocked.Increment(ref changes);
+      }
+    }
+    private void RowsChanged() { lock (changeGate) Interlocked.Increment(ref changes); }
+    internal string[]? ChangedFiles(long mark)
+    {
+      lock (changeGate) return changes == mark ? changedFiles?.Order(StringComparer.Ordinal).ToArray() : null;
+    }
+    internal bool Captured(long mark)
+    {
+      lock (changeGate)
+      {
+        if (changes != mark) return false;
+        changedFiles = new(StringComparer.Ordinal);
+        return true;
+      }
+    }
+    internal void LostEvents() { Volatile.Write(ref failed, 1); Invalidate(); }
+    private void Observe(string full)
+    {
+      if (watchRoot is null) { Invalidate(); return; }
+      var relative = Path.GetRelativePath(watchRoot, full).Replace('\\', '/');
+      if (relative.StartsWith("tables/", StringComparison.Ordinal) || relative == "store.json" || relative.StartsWith("store.json.", StringComparison.Ordinal))
+      { RowsChanged(); return; }
+      if (!relative.StartsWith("files/", StringComparison.Ordinal) || Directory.Exists(full)) { Invalidate(); return; }
+      var path = relative["files/".Length..];
+      if (path.Split('/').Any(p => p.StartsWith('.'))) return; // The full walker also excludes hidden names.
+      FileChanged(path);
+    }
+    private void Changed(object sender, FileSystemEventArgs args) => Observe(args.FullPath);
+    private void Renamed(object sender, RenamedEventArgs args) { Observe(args.OldFullPath); Observe(args.FullPath); }
+    private void Error(object sender, ErrorEventArgs args) => LostEvents();
+    public string StoreId => inner.StoreId;
+    public IReadOnlyList<DeckMemoryRow> Rows(string table) => inner.Rows(table);
+    public DeckMemoryRow? Find(string table, IReadOnlyList<DeckMemoryCell> keys) => inner.Find(table, keys);
+    public DeckMemoryRow? FindWhere(string table, string column, DeckMemoryCell value) => inner.FindWhere(table, column, value);
+    public void PutRow(DeckMemoryRow row, IReadOnlyList<DeckMemoryCell>? replacing)
+    {
+      RowsChanged();
+      try { inner.PutRow(row, replacing); }
+      finally { RowsChanged(); }
+    }
+    public long AllocateInteger(string table)
+    {
+      RowsChanged();
+      try { return inner.AllocateInteger(table); }
+      finally { RowsChanged(); }
+    }
+    public IReadOnlyList<DeckMemoryFileInfo> ListFiles() => inner.ListFiles();
+    public bool TryInspectFile(string path, out DeckMemoryFileInfo? file) => inner.TryInspectFile(path, out file);
+    public byte[]? ReadFile(string path) => inner.ReadFile(path);
+    public byte[]? ReadFilePrefix(string path, int maximumBytes) => inner is FileDeckMemoryStore disk
+      ? CloudContentsText.FilePrefix(disk, path, maximumBytes) : inner.ReadFilePrefix(path, maximumBytes);
+    public void WriteFile(string path, byte[] bytes)
+    {
+      FileChanged(path);
+      try { inner.WriteFile(path, bytes); }
+      finally { FileChanged(path); }
+    }
+    public void RemoveFile(string path, string expectedHash) { Invalidate(); inner.RemoveFile(path, expectedHash); }
+    public void Flush() => inner.Flush();
+    public void Dispose()
+    {
+      if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+      if (watcher is not null)
+      {
+        watcher.EnableRaisingEvents = false;
+        watcher.Changed -= Changed; watcher.Created -= Changed; watcher.Deleted -= Changed; watcher.Renamed -= Renamed; watcher.Error -= Error;
+        watcher.Dispose();
+      }
+      Invalidate();
+    }
+  }
+
+  /// Stops only the file watcher owned by this adapter. The memory and its saved state stay intact.
+  public void Dispose() { if (memory is TrackedMemory tracked) tracked.Dispose(); }
 
   // ---- Durable bookkeeping (beside the sync store, one atomic file) ----
 
@@ -163,29 +300,53 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
     public long LastLook { get; set; }
     public HashSet<string> KnownHashes { get; set; } = [];
   }
-  private void Save() { slot.Write(JsonSerializer.SerializeToUtf8Bytes(state)); dirty = false; }
+  private void Save()
+  {
+    var bytes = JsonSerializer.SerializeToUtf8Bytes(state);
+    if (savedState is null || !savedState.AsSpan().SequenceEqual(bytes)) { slot.Write(bytes); savedState = bytes; }
+    dirty = false;
+    captureGeneration++;
+  }
   private static string V(string storeId, string key, string version) => storeId + "\n" + key + "\n" + version;
 
   // Versions by resource key, rebuilt whenever the state object changes (capture swaps it).
   private State? indexed;
   private Dictionary<string, List<Version>> byKey = new(StringComparer.Ordinal);
-  private List<Version> VersionsOf(string key)
+  private HashSet<Version> waitingVersions = [];
+  private void IndexVersions()
   {
     if (!ReferenceEquals(indexed, state))
     {
       byKey = new(StringComparer.Ordinal);
-      foreach (var v in state.Versions.Values) (byKey.TryGetValue(v.Key, out var l) ? l : byKey[v.Key] = []).Add(v);
+      waitingVersions = [];
+      foreach (var v in state.Versions.Values)
+      {
+        (byKey.TryGetValue(v.Key, out var l) ? l : byKey[v.Key] = []).Add(v);
+        if (v.Waiting is not null) waitingVersions.Add(v);
+      }
       indexed = state;
     }
+  }
+  private IReadOnlyCollection<Version> WaitingVersions { get { IndexVersions(); return waitingVersions; } }
+  private void SetWaiting(Version version, string? reason)
+  {
+    IndexVersions();
+    version.Waiting = reason;
+    if (reason is null) waitingVersions.Remove(version); else waitingVersions.Add(version);
+  }
+  private List<Version> VersionsOf(string key)
+  {
+    IndexVersions();
     return byKey.TryGetValue(key, out var list) ? list : [];
   }
   private void Put(string vk, Version v)
   {
     var list = VersionsOf(v.Key);
-    if (state.Versions.TryGetValue(vk, out var old)) list.Remove(old);
+    if (state.Versions.TryGetValue(vk, out var old)) { list.Remove(old); waitingVersions.Remove(old); }
     state.Versions[vk] = v;
     if (!byKey.ContainsKey(v.Key)) byKey[v.Key] = list;
     list.Add(v);
+    if (v.Waiting is not null) waitingVersions.Add(v);
   }
   private Version? Find(string key, string version) => VersionsOf(key).FirstOrDefault(v => v.Id == version);
 
@@ -223,11 +384,30 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
   {
     if (!state.FeedRead) return CloudCapture.None;
     await turn.WaitAsync(ct);
-    try { return await CaptureLockedAsync(stampNow, ct); }
+    try
+    {
+      var now = localNow();
+      if (memory is TrackedMemory { CanSkip: true } tracked && capturedMark == tracked.ChangeMark && capturedGeneration == captureGeneration
+        && now >= lastReconciledAt && now - lastReconciledAt < ReconcileAfter && !dirty && state.Pending.Count == 0
+        && state.GoneAt.Count == 0 && requests.PutInCloud.Count == 0 && marks.IntentPlaces().Count == 0)
+      {
+        // An unchanged mark means the same files still stand: keep the witness's last-seen time current without
+        // writing a state file. A disappearance always invalidates the mark and still takes two full looks.
+        state.LastLook = now;
+        return CloudCapture.None;
+      }
+      return await CaptureLockedAsync(stampNow, ct);
+    }
     finally { turn.Release(); }
   }
   private async Task<CloudCapture> CaptureLockedAsync(Func<long> stampNow, CancellationToken ct)
   {
+    var tracked = memory as TrackedMemory;
+    var mark = tracked?.ChangeMark;
+    var generation = captureGeneration;
+    var reconciledAt = localNow();
+    var changedFiles = ChangedFileListing(tracked, mark, reconciledAt);
+    var previousLook = state.LastLook;
     var before = JsonSerializer.SerializeToUtf8Bytes(state);
     var operations = new List<CloudOperation>();
     clearedIntents.Clear();
@@ -247,17 +427,56 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
           && !key[DeckMemoryCloudSchema.SharedSettingPrefix.Length..].Contains('.')) continue;
         operations.AddRange(Export(Logical(t, row), stampNow));
       }
-    var listed = memory.ListFiles().OrderBy(f => f.Path, StringComparer.Ordinal).ToArray();
+    var listed = changedFiles ?? memory.ListFiles().OrderBy(f => f.Path, StringComparer.Ordinal).ToArray();
     foreach (var file in listed)
     {
       ct.ThrowIfCancellationRequested();
       if (FileResource(file) is { } resource) operations.AddRange(Export(resource, stampNow));
     }
-    operations.AddRange(await DeleteRulePassAsync(listed, stampNow, ct));
+    // A partial look cannot decide disappearances or advance the full-look witness.
+    if (changedFiles is null) operations.AddRange(await DeleteRulePassAsync(listed, stampNow, ct));
+    var latestLook = state.LastLook;
+    // The delete witness needs the latest full look during this run, but a new look time alone is not content to
+    // write. After a restart both old and new look times precede RunStartedAt and already mean "cannot know".
+    state.LastLook = previousLook;
+    state.Pending.Clear();
+    var changed = dirty || !before.AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(state));
+    state.LastLook = latestLook;
     var committed = state;
     state = JsonSerializer.Deserialize<State>(before)!;
     var staged = committed;
-    return new CloudCapture(operations, () => { state = staged; state.Pending.Clear(); Save(); CommitDeletePass(); });
+    return new CloudCapture(operations, () =>
+    {
+      var invalidated = generation != captureGeneration;
+      state = staged;
+      if (changed) Save();
+      CommitDeletePass();
+      if (!invalidated && tracked is { CanSkip: true } && mark is { } seen && tracked.Captured(seen))
+      {
+        capturedMark = mark; capturedGeneration = captureGeneration;
+        if (changedFiles is null) lastReconciledAt = reconciledAt;
+      }
+      else capturedMark = null;
+    });
+  }
+
+  /// Only edits of already indexed files can avoid the broad fallback. Unknown events, new files, missing known
+  /// files, removals, unapplied bookkeeping and the ten-minute reconciliation retain the ordinary full look.
+  private DeckMemoryFileInfo[]? ChangedFileListing(TrackedMemory? tracked, long? mark, long now)
+  {
+    if (tracked is not { CanSkip: true } || mark is not { } seen || capturedMark is null || capturedGeneration != captureGeneration
+      || now < lastReconciledAt || now - lastReconciledAt >= ReconcileAfter || dirty || state.Pending.Count != 0
+      || state.GoneAt.Count != 0 || requests.PutInCloud.Count != 0 || marks.IntentPlaces().Count != 0
+      || tracked.ChangedFiles(seen) is not { } paths) return null;
+    var files = new List<DeckMemoryFileInfo>();
+    foreach (var path in paths)
+    {
+      if (!memory.TryInspectFile(path, out var file)) return null;
+      var indexed = state.FileStamps.ContainsKey(path) || state.FileOrigins.ContainsKey(path);
+      if (file is null || !indexed) return null;
+      files.Add(file);
+    }
+    return files.ToArray();
   }
 
   /// A memory-folder file as it travels, or null when it never travels or did not change since it was last read and
@@ -408,6 +627,7 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
     if (state.Applied.Contains(op.OpId)) return;
     var row = CloudMemoryFormat.RowOfDomain(op.Domain) ?? throw new CloudFailure("unsupported_format");
     dirty = true;
+    captureGeneration++;
     // The board (an older device's live status): acknowledged and ignored.
     if (row == LocalOnlyRow) { state.Applied.Add(op.OpId); return; }
     if (!rows.Contains(row)) throw new CloudFailure("unsupported_format");
@@ -456,8 +676,8 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
   {
     var logical = v.Key[5..];
     var placed = Placement(logical, v.StoreId);
-    if (placed is null) { v.Waiting = "waiting_project_not_matched"; v.WaitingBytes = Convert.ToBase64String(bytes); return; }
-    v.Waiting = null; v.WaitingBytes = null;
+    if (placed is null) { SetWaiting(v, "waiting_project_not_matched"); v.WaitingBytes = Convert.ToBase64String(bytes); return; }
+    SetWaiting(v, null); v.WaitingBytes = null;
     // A name Windows cannot hold (a ':' or '?', a reserved name such as CON) is kept under the nearest allowed name;
     // the record keeps its original name, so it travels back unchanged.
     var path = FileDeckMemoryStore.WindowsName(placed);
@@ -527,8 +747,9 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
   /// placed now under the same project id: files first, then the labels that waited for them. Saved once.
   public void RetryProjects()
   {
+    captureGeneration++;
     var placed = false;
-    foreach (var v in state.Versions.Values.Where(x => x.Waiting == "waiting_project_not_matched").OrderBy(x => x.Key, StringComparer.Ordinal).ToArray())
+    foreach (var v in WaitingVersions.Where(x => x.Waiting == "waiting_project_not_matched").OrderBy(x => x.Key, StringComparer.Ordinal).ToArray())
     {
       try
       {
@@ -546,7 +767,7 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
 
   private void RetryWaitingRows()
   {
-    foreach (var waiting in state.Versions.Values.Where(x => x.Waiting is not null && x.Body is not null).ToArray()) ProjectRow(waiting);
+    foreach (var waiting in WaitingVersions.Where(x => x.Body is not null).ToArray()) ProjectRow(waiting);
   }
 
   /// cloudProjectRow: places one incoming row version, or keeps it as history, by the Mac's rules.
@@ -554,7 +775,7 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
   {
     var (t, original, references) = CloudMemoryFormat.DecodeRow(Encoding.UTF8.GetBytes(v.Body!));
     if (CloudMemoryFormat.RowKey(t, original) != v.Key) throw new CloudFailure("invalid_request");
-    v.Waiting = null;
+    SetWaiting(v, null);
     // Settings about the other device itself (its own bookkeeping) are kept as history only.
     if (DeckMemoryCloudSchema.IsMachineLocal(t, original)) { v.Projection = ""; return; }
     var tombstone = DeckMemoryCloudSchema.IsSettingTombstone(t, original);
@@ -562,7 +783,7 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
     int Index(string c) => t.Index(c);
     if (Index("owner") is >= 0 and var oi && values[oi] is { Type: "text", Value: { } owner } && OwnerProject(owner) is { } owned)
     {
-      if (ProjectTarget(owned, v.StoreId) is not { } local) { v.Waiting = "waiting_project_not_matched"; return; }
+      if (ProjectTarget(owned, v.StoreId) is not { } local) { SetWaiting(v, "waiting_project_not_matched"); return; }
       values[oi] = DeckMemoryCell.Text(RemapOwner(owner, owned, local));
       if (Index("project") is >= 0 and var pj && values[pj] is { Type: "text", Value: var pv } && pv == owned) values[pj] = DeckMemoryCell.Text(local);
     }
@@ -592,7 +813,7 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
       if (!references.TryGetValue("path", out var fileRef) || fileRef.Table != "file" || fileRef.Id != original[pi] || !Guid.TryParse(fileRef.StoreId, out _)) throw new CloudFailure("invalid_request");
       var mapped = VersionsOf("file/" + originalPath).Where(x => x.StoreId == fileRef.StoreId && !string.IsNullOrEmpty(x.Projection)).Select(x => x.Projection).LastOrDefault()
         ?? state.FileOrigins.FirstOrDefault(f => f.Value.StoreId == fileRef.StoreId && f.Value.Key == "file/" + originalPath).Key;
-      if (mapped is null) { v.Waiting = "waiting_for_file"; return; }
+      if (mapped is null) { SetWaiting(v, "waiting_for_file"); return; }
       values[pi] = DeckMemoryCell.Text(mapped);
     }
     var keys = t.Keys.Select(k => values[Index(k)]).ToArray();
@@ -758,7 +979,13 @@ public sealed class InMemoryDeckMemoryStore(string storeId) : IDeckMemoryCloudSt
   public long AllocateInteger(string table) => sequences[table] = sequences.GetValueOrDefault(table) + 1;
   public IReadOnlyDictionary<string, byte[]> Files() => new Dictionary<string, byte[]>(files, StringComparer.Ordinal);
   public IReadOnlyList<DeckMemoryFileInfo> ListFiles() => files.Select(f => new DeckMemoryFileInfo(f.Key, f.Value.Length, written[f.Key])).ToArray();
+  public bool TryInspectFile(string path, out DeckMemoryFileInfo? file)
+  {
+    file = files.TryGetValue(path, out var bytes) ? new(path, bytes.Length, written[path]) : null;
+    return true;
+  }
   public byte[]? ReadFile(string path) => files.TryGetValue(path, out var bytes) ? bytes.ToArray() : null;
+  public byte[]? ReadFilePrefix(string path, int maximumBytes) => files.TryGetValue(path, out var bytes) ? bytes[..Math.Min(bytes.Length, maximumBytes)] : null;
   public void WriteFile(string path, byte[] bytes)
   {
     if (!DeckMemoryCloudSchema.SafePath(path)) throw new CloudFailure("invalid_request");

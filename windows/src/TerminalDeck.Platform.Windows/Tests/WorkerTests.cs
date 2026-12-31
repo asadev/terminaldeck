@@ -10,12 +10,13 @@ namespace TerminalDeck.Platform.Windows.Tests;
 public sealed class WorkerTests
 {
   private static string Executable => Environment.GetEnvironmentVariable("TD_KEEPER_EXE") ?? throw new InvalidOperationException("Set TD_KEEPER_EXE to the scratch keeper build.");
-  private static AppDataRoot Root() => AppDataRoot.Explicit(Path.Combine(@"C:\TD\out", "w3-test-data", Guid.NewGuid().ToString("N")));
+  private static AppDataRoot Root() => AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w3-test-data", Guid.NewGuid().ToString("N")));
   private static async Task Until(Func<Task<bool>> predicate, CancellationToken ct)
   {
     while (!await predicate()) await Task.Delay(100, ct);
   }
   [Fact(Timeout = 90000)]
+  [Trait("Group", "InstalledPackage")]
   public async Task KeeperCrashAdoptsSameWorkerAndKeepsOutputBoundary()
   {
     var root = Root(); using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(75));
@@ -83,6 +84,7 @@ public sealed class WorkerTests
     await terminal.QuitAsync(ct.Token); await drain;
   }
   [Fact(Timeout = 45000)]
+  [Trait("Group", "InstalledPackage")]
   public async Task PrivatePipeRejectsBadSecretAndOldInstance()
   {
     var root = Root(); using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(30));

@@ -1,11 +1,20 @@
 <Solution>
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+    <ProjectType Extension=".csproj" BasedOn=".csproj">
+      <Platform Solution="*|x64" Project="x64" />
+    </ProjectType>
+  </Configurations>
   <Folder Name="/src/">
     <Project Path="src/TerminalDeck.Core/TerminalDeck.Core.csproj" />
     <Project Path="src/TerminalDeck.Platform.Windows/TerminalDeck.Platform.Windows.csproj" />
     <Project Path="src/TerminalDeck.App/TerminalDeck.App.csproj" />
     <Project Path="src/TerminalDeck.Keeper/TerminalDeck.Keeper.csproj" />
+    <Project Path="src/TerminalDeck.ToolBridge/TerminalDeck.ToolBridge.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/TerminalDeck.Core.Tests/TerminalDeck.Core.Tests.csproj" />
+    <Project Path="tests/TerminalDeck.Servers.Askpass/TerminalDeck.Servers.Askpass.csproj" />
   </Folder>
 </Solution>

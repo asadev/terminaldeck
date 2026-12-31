@@ -15,7 +15,7 @@ public sealed partial class AppRuntime
       account = accountId is null ? Accounts.Preferred(provider, folder) : Accounts.Get(accountId);
       if (account is null) throw new InvalidOperationException("Sign in to this AI under Coding AIs first.");
       if (account.Provider != provider) throw new ArgumentException("Choose an account for the selected AI.");
-      account = await Accounts.RequireSignedInAsync(account.Id);
+      account = await Accounts.RequireForSessionAsync(account.Id, folder);
     }
     // Resolve the default here so desktop, phone and web starts share the same
     // choice. Explicit choices and saved sessions keep their original shell.

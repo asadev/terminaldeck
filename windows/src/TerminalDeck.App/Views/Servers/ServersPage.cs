@@ -73,8 +73,8 @@ public sealed partial class ServersPage : Grid
   }
   private void Directory(StackPanel body)
   {
-    body.Children.Add(TerminalDeck.App.Views.Projects.ProjectAgentUi.PageHeader("Servers", "", null, null, Button("Add a server", AddAsync, true)));
-    if (Model.Rows.Length == 0) body.Children.Add(Card(Words("No servers saved yet. Add a host and SSH user to get started. New servers are Look only.", muted: true)));
+    body.Children.Add(TerminalDeck.App.Views.Projects.ProjectAgentUi.PageHeader("Servers", "", null, null, AddServerButton()));
+    if (Model.Rows.Length == 0) body.Children.Add(Card(Words("No server addresses saved yet. Add an address and sign-in to get started. New connections by address are Look only.", muted: true)));
     var project = new ComboBox { Header = "Project", DisplayMemberPath = "Name", ItemsSource = new[] { new ServerProjectChoice("", "All projects") }.Concat(host.Projects).ToArray(), MaxWidth = 240, HorizontalAlignment = HorizontalAlignment.Left };
     project.SelectedItem = ((IEnumerable<ServerProjectChoice>)project.ItemsSource).FirstOrDefault(p => p.Id == (projectFilter ?? ""));
     project.SelectionChanged += (_, _) => { projectFilter = (project.SelectedItem as ServerProjectChoice)?.Id; Render(); };
@@ -96,6 +96,8 @@ public sealed partial class ServersPage : Grid
       rows.Children.Add(open);
     }
     body.Children.Add(rows);
+    if (linuxServerNotice is { } message) body.Children.Add(new Notices.CompactNotice { IsOpen = true, Message = message });
+    if (host.LinuxServerConnections is { } linkedServers) body.Children.Add(new Computers.OtherComputersCard(linkedServers, linuxServersOnly: true));
   }
   private void Detail(StackPanel body, SavedServer server)
   {

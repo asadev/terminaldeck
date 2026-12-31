@@ -20,6 +20,7 @@ public sealed partial class CloudSyncEngine
   private readonly List<ICloudSyncAdapter> secretOwners = [];
   private readonly HashSet<string> secretDomains = new(StringComparer.Ordinal);
   private CloudSecretsClass? secrets;
+  internal TimeSpan? NextSecretSaveDelay => secrets?.Owners.Select(owner => owner.SaveRetryDelay).Where(delay => delay is not null).Min();
   /// The saved-passwords loop (null when this PC takes no saved passwords).
   public CloudJudgedFeed? SecretsFeed { get; private set; }
 
@@ -87,8 +88,57 @@ public sealed partial class CloudSyncEngine
   private async Task PullSecretsAsync(CancellationToken ct)
   {
     if (secrets is null || SecretsFeed is null || secrets.Content.State() is not { Available: true } state) return;
+    await RetrySecretRecordsAsync(ct);
     await RetryParkedSecretsAsync(state.Epoch, ct);
     await SecretsFeed.PullAsync(ct);
+  }
+
+  // Only sealed operations and ids are persisted here. A passing owner refusal must not hold the pack or
+  // disappear when the feed advances. Integrity checks happen before this boundary and are never parked here.
+  private const string WaitingSecrets = "secrets.waitingRecords";
+  private CloudJson.Object WaitingSecretRecords() => store.Get(WaitingSecrets) is { } text
+    ? CloudJson.Parse(System.Text.Encoding.UTF8.GetBytes(text)) as CloudJson.Object ?? throw new CloudFailure("invalid_request") : CloudJson.Obj();
+  /// These packs still own retained records. Receipt/reclamation callers must never treat them as settled.
+  internal IReadOnlySet<ulong> WaitingSecretSequences => WaitingSecretRecords().Members.Select(row =>
+    row.Value is CloudJson.Object saved ? ulong.Parse(CloudFields.Text(saved, "seq"), System.Globalization.CultureInfo.InvariantCulture)
+      : throw new CloudFailure("invalid_request")).ToHashSet();
+  private void SaveWaitingSecret(CloudOperation op, CloudImportOrigin origin, bool waiting)
+  {
+    var rows = WaitingSecretRecords().Members.Where(m => m.Key != op.OpId).ToList();
+    if (waiting) rows.Add(new(op.OpId, CloudJson.Obj(("operation", op.ToJson()), ("device", CloudJson.From(origin.DeviceId)),
+      ("seq", CloudJson.From(origin.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+      ("committedAt", origin.CommittedAt is { } at ? CloudJson.From(at) : null))));
+    store.Set(WaitingSecrets, rows.Count == 0 ? null : System.Text.Encoding.UTF8.GetString(CloudCanonical.Encode(new CloudJson.Object(rows))));
+  }
+  private async Task<bool> ApplySecretRecordAsync(CloudOperation op, CloudImportOrigin origin, CancellationToken ct)
+  {
+    try { await secretAdapters[op.Domain].ApplyAsync(op, origin, ct); SaveWaitingSecret(op, origin, false); return true; }
+    catch (CloudSecretsOwnerWaiting waiting)
+    {
+      SaveWaitingSecret(op, origin, true);
+      log("cloud sync: a saved-password record waits for its owner: " + waiting.Reason);
+      return false;
+    }
+    catch (CloudFailure refused) when (refused.Code is "id_reused" or "invalid_request")
+    {
+      store.Set(RefusedRecordPrefix + op.OpId, refused.Code);
+      SaveWaitingSecret(op, origin, false);
+      log("cloud sync: a saved-password record was refused: " + refused.Code);
+      return true;
+    }
+  }
+  private async Task RetrySecretRecordsAsync(CancellationToken ct)
+  {
+    foreach (var row in WaitingSecretRecords().Members.ToArray())
+    {
+      ct.ThrowIfCancellationRequested();
+      var saved = row.Value as CloudJson.Object ?? throw new CloudFailure("invalid_request");
+      var op = CloudOperation.FromJson(saved["operation"] ?? throw new CloudFailure("invalid_request"));
+      if (!secretAdapters.TryGetValue(op.Domain, out var owner)) continue;
+      var origin = new CloudImportOrigin(CloudFields.Text(saved, "device"),
+        ulong.Parse(CloudFields.Text(saved, "seq"), System.Globalization.CultureInfo.InvariantCulture), CloudFields.OptionalInteger(saved, "committedAt"), true);
+      if (await ApplySecretRecordAsync(op, origin, ct)) await owner.SettleAsync(ct);
+    }
   }
   private async Task RetryParkedSecretsAsync(int epoch, CancellationToken ct)
   {
@@ -143,7 +193,7 @@ public sealed partial class CloudSyncEngine
       if (store.IsApplied(op.OpId)) continue;
       var owner = secretAdapters[op.Domain];
       if (!touched.Contains(owner)) touched.Add(owner);
-      try { await owner.ApplyAsync(op, origin, ct); }
+      try { await ApplySecretRecordAsync(op, origin, ct); }
       catch (CloudFailure refused) when (refused.Code is "id_reused" or "invalid_request")
       {
         store.Set(RefusedRecordPrefix + op.OpId, refused.Code);

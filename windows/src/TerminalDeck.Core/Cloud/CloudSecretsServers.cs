@@ -66,8 +66,10 @@ namespace TerminalDeck.Core.Cloud
   /// Saved server sign-ins on this PC as one saved-passwords source (`servers`, domain `server`). Server ids of this PC
   /// are 32 hex characters; a server that arrived from a Mac keeps its Mac id in the Cloud through a small id-only map
   /// beside the saved-passwords state (no name, no value), so both sides name one server with one record.
-  public sealed class CloudSecretsServerStore(ServerStore servers, string idMapFile) : ICloudSecretsStore
+  public sealed class CloudSecretsServerStore(ServerStore servers, string idMapFile) : ICloudSecretsStore, ICloudSecretsExchangeBinding, ICloudSecretsTargetedStore
   {
+    private CloudSecretsDeleteOwner? exchanged;
+    public void BindExchanges(CloudSecretsDeleteOwner owner) => exchanged = owner;
     public string SourceId => "servers";
     public string InventoryRow => "I14";
     public string Domain => CloudSecretsDomains.Server;
@@ -99,6 +101,14 @@ namespace TerminalDeck.Core.Cloud
         output.Add(new(SourceId, CloudId(server.Id, map), Domain, new CloudSecretsServerValue("password", password, null, null, Definition(server)).ToJson()));
       return output;
     }
+    public async Task<IReadOnlyList<CloudSecretRecord>> ReadAsync(IReadOnlySet<string> recordIds)
+    {
+      var map = Map(); var rows = new List<CloudSecretRecord>();
+      foreach (var server in servers.List().Where(s => s.Authentication == ServerAuthentication.Password && s.SshAlias is null && recordIds.Contains(CloudId(s.Id, map))))
+        if (await servers.CloudPasswordAsync(server.Id) is { } password)
+          rows.Add(new(SourceId, CloudId(server.Id, map), Domain, new CloudSecretsServerValue("password", password, null, null, Definition(server)).ToJson()));
+      return rows;
+    }
     public Task ValidateAsync(CloudSecretRecord record) { _ = CloudSecretsServerValue.Decode(record); return Task.CompletedTask; }
     public async Task<CloudApplyStatus> MergeAsync(CloudSecretRecord record)
     {
@@ -113,7 +123,17 @@ namespace TerminalDeck.Core.Cloud
         await servers.CloudAddIfAbsentAsync(local, new ServerDraft(d.Name, d.Address, d.Port, d.Username, ServerAuthentication.Password, d.ProjectId));
       }
       Remember(local, record.RecordId);
-      return await servers.CloudMergePasswordAsync(local, value.Password!);
+      string? expecting = null;
+      if (exchanged?.LastExchanged(record.RecordId) is { } agreed)
+      {
+        var before = CloudSecretsServerValue.Decode(agreed);
+        if (before.Kind == "password" && before.Server is { } previous && value.Server is { } incoming
+          && previous.Address == incoming.Address && previous.Port == incoming.Port && previous.Username == incoming.Username
+          && servers.List().FirstOrDefault(s => s.Id == local) is { } current
+          && current.Host == incoming.Address && current.Port == incoming.Port && current.User == incoming.Username)
+          expecting = before.Password;
+      }
+      return await servers.CloudMergePasswordAsync(local, value.Password!, expecting);
     }
     public async Task<bool> VerifyAsync(CloudSecretRecord record, CloudApplyStatus outcome)
     {
@@ -163,12 +183,16 @@ namespace TerminalDeck.Core.Servers
       if (list.Any(s => s.Id == id)) return;
       store.Save([.. list, new SavedServer(id, draft.Name.Trim(), draft.Host, draft.Port, draft.User, draft.Authentication, ServerAccess.Default, draft.ProjectId)]);
     }
-    public async Task<TerminalDeck.Core.Cloud.CloudApplyStatus> CloudMergePasswordAsync(string id, string password)
+    public async Task<TerminalDeck.Core.Cloud.CloudApplyStatus> CloudMergePasswordAsync(string id, string password, string? expecting = null)
     {
       if (password.Length is < 1 or > 2560 || password.Contains('\n') || password.Contains('\r')) throw new TerminalDeck.Core.Cloud.CloudFailure("invalid_request");
       using var lease = await store.AcquireWriteAsync(CancellationToken.None);
       var server = Get(id);
-      if (await CloudPasswordAsync(id) is { } existing) return existing == password ? TerminalDeck.Core.Cloud.CloudApplyStatus.AlreadyPresent : TerminalDeck.Core.Cloud.CloudApplyStatus.KeptBoth;
+      if (await CloudPasswordAsync(id) is { } existing)
+      {
+        if (existing == password) return TerminalDeck.Core.Cloud.CloudApplyStatus.AlreadyPresent;
+        if (expecting is null || existing != expecting) return TerminalDeck.Core.Cloud.CloudApplyStatus.KeptBoth;
+      }
       if (server.Authentication != ServerAuthentication.Password || server.SshAlias is not null) return TerminalDeck.Core.Cloud.CloudApplyStatus.KeptBoth;
       var bytes = Encoding.UTF8.GetBytes(password);
       try { await secrets.WriteAsync(PasswordName(id), bytes); } finally { CryptographicOperations.ZeroMemory(bytes); }

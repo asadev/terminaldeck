@@ -11,7 +11,7 @@ public sealed class WindowsChatLaunchPlanner(AppDataRoot root, string toolsDirec
   public ProcessLaunch Plan(ChatRecord chat, ChatMessage? execMessage = null)
   {
     chat.Definition.Validate(); var provider = chat.Definition.Provider;
-    var basePlan = new WindowsProviderLaunchPlanner(root, toolsDirectory).Plan(ChatSessions.Session(chat), false);
+    var basePlan = new WindowsProviderLaunchPlanner(root, toolsDirectory).Plan(ChatSessions.Session(chat), false, includeAppTools: false, terminalHelper: false);
     var arguments = new List<string>();
     if (provider == "claude")
     {
@@ -61,7 +61,7 @@ public sealed class WindowsChatLaunchPlanner(AppDataRoot root, string toolsDirec
           "-c", "mcp_servers.deck-tools.args=" + System.Text.Json.JsonSerializer.Serialize(toolArgs)]);
       }
     }
-    if (provider == "gemini" && chat.Definition.RequiresDeckTools) environment = AgentGeminiTools.EnvironmentFor(root, chat.Definition.Id, environment, chat.Definition.AddonsOff);
+    if (provider == "gemini") environment = AgentGeminiTools.EnvironmentFor(root, chat.Definition.Id, environment, chat.Definition.AddonsOff);
     if (chat.Definition.AddonsOff)
     {
       var home = TerminalDeck.Core.Accounts.AccountHomes.Resolve(root, provider, chat.Definition.AccountHome, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), TerminalDeck.Core.Storage.StableChannel.IsStable(AppContext.BaseDirectory));

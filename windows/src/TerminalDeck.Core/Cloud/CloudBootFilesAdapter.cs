@@ -19,9 +19,8 @@ namespace TerminalDeck.Core.Cloud;
 //   one that arrives holding one is not written (`CloudBootFilesFormat.HoldsSecret`).
 // - One setup for every AI (`SetupKeeper`, the app's AiSetupKeeper): before a project's files are looked at, its skills,
 //   rule files, agents and guards are made the same for Claude, Codex and Gemini, so what it made travels in this look.
-// - First copy (rule J): nothing is sent before the whole feed was read once. A file this PC never agreed on with the
-//   Cloud is a first saved copy and loses: where the Cloud already holds that path, the Cloud's text is used here and
-//   this PC's text is kept and listed; it is never sent over the account's version.
+// - Nothing is sent before the whole feed was read once. Instruction files compare their actual change times even
+//   on first arrival; replayed history is retained before its newest version is considered for placement.
 // - One rule: two different texts of one file, the newer (the version's own time, clamped to [agreed time, now]) is
 //   used on every device; the other text is kept (outside the folder, never sent) and listed. A file is written only
 //   if it still holds exactly the bytes just read; otherwise nothing is written and it is tried again later.
@@ -40,12 +39,16 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
   private readonly ICloudMemoryKeeper keeper;
   private readonly string deviceId;
   private readonly Func<long> localNow;
+  private readonly Action<string> log;
+  private long? hourlySaidAt;
   private readonly Func<IReadOnlyDictionary<string, string>>? projectFolders;
   private readonly IReadOnlyList<string> guarded;
   private readonly Func<bool> autoAccept;
   private IReadOnlyDictionary<string, string>? foldersNow;
   private State state;
   private bool dirty;
+  private readonly CloudBootFilesNameCache nameRules = new();
+  internal long NameRuleChecks => nameRules.Checks;
 
   /// Runs before each project folder is looked at (the app sets AiSetupKeeper.Align). Null in tests.
   public Action<string>? SetupKeeper { get; set; }
@@ -59,12 +62,13 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
   /// (or hold); `stateFolder`: this adapter's own folder, never inside a project folder.
   public CloudBootFilesAdapter(ICloudLedgerSlot slot, string retainedFolder, string deviceId, Func<IReadOnlyDictionary<string, string>>? projectFolders = null,
     Func<long>? localNow = null, ICloudMemoryKeeper? keeper = null, string? userProfile = null, string? stateFolder = null, bool autoAccept = false,
-    Func<bool>? autoAcceptNow = null, CloudBootFilesDeleteOptions? delete = null)
+    Func<bool>? autoAcceptNow = null, CloudBootFilesDeleteOptions? delete = null, Action<string>? log = null)
   {
     CloudBytes.TransportId(deviceId);
     this.slot = slot; retained = retainedFolder; this.deviceId = deviceId; this.projectFolders = projectFolders;
     this.autoAccept = autoAcceptNow ?? (() => autoAccept);
     this.localNow = localNow ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    this.log = log ?? (_ => { });
     this.keeper = keeper ?? new CloudMemoryKeptInMemory();
     var profile = userProfile ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     var list = new List<string>();
@@ -82,11 +86,11 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
   /// `autoAccept`: "Automatically, with my account" (the Mac's setAutoAccept): an arrived file that could run something is
   /// written without a click; otherwise such a file waits for an accept.
   public static CloudBootFilesAdapter ForAccount(string accountFolder, string deviceId, Func<IReadOnlyDictionary<string, string>>? projectFolders = null,
-    Func<bool>? autoAccept = null, CloudAnnounce? announce = null, Func<string, string?>? deviceName = null, string thisDeviceName = CloudDeleteWords.ThisPc) =>
+    Func<bool>? autoAccept = null, CloudAnnounce? announce = null, Func<string, string?>? deviceName = null, string thisDeviceName = CloudDeleteWords.ThisPc, Action<string>? log = null) =>
     new(new CloudFileSlot(Path.Combine(accountFolder, "sync", "bootfiles.json")), Path.Combine(accountFolder, "bootfiles", "retained"), deviceId, projectFolders,
       keeper: new CloudMemoryKeptFolder(Path.Combine(accountFolder, "kept", "instructions")), stateFolder: accountFolder, autoAcceptNow: autoAccept,
       delete: new CloudBootFilesDeleteOptions(CloudBin.ForAccount(accountFolder), new CloudFileSlot(Path.Combine(accountFolder, "sync", "bootfiles-delete.json")),
-        announce, deviceName, thisDeviceName, RunStartedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+        announce, deviceName, thisDeviceName, RunStartedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), log: log);
 
   public IReadOnlyCollection<string> Domains => [CloudBootFilesFormat.Domain];
 
@@ -115,7 +119,6 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
     public List<string>? NextParents { get; set; }
     /// The Cloud already holds a version of this path.
     public bool CloudHeld { get; set; }
-    public List<long> Newer { get; set; } = [];
   }
   private sealed class Arrived
   {
@@ -141,6 +144,7 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
     public Dictionary<string, Arrived> Versions { get; set; } = [];
     public Dictionary<string, Known> Known { get; set; } = [];
     public HashSet<string> Applied { get; set; } = [];
+    public HashSet<string> RefusedRecords { get; set; } = [];
     public List<Line> Lines { get; set; } = [];
     /// The delete rule: about-records by the removal they speak for, refused ones, arrived removals that wait for their
     /// folder, and the two looks of files seen gone.
@@ -243,12 +247,18 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
   }
   private async Task<CloudCapture> CaptureLockedAsync(Func<long> stampNow, CancellationToken ct)
   {
+    var began = System.Diagnostics.Stopwatch.GetTimestamp();
+    var visited = 0; var compared = 0;
     RetryRemovals();
     // Files that waited (for a folder, or for something in the way) are placed first, on the saved state.
-    foreach (var waiting in state.Versions.Values.Where(v => v.Done && !v.Settled && v.Waiting is not null and not WaitingHome).OrderBy(v => v.Seq).ToArray())
+    foreach (var group in state.Versions.Values.Where(v => v.Done && !v.Settled && v.Waiting is not WaitingHome)
+      .GroupBy(v => Pk(v.SourceId, v.Relative)).ToArray())
     {
       ct.ThrowIfCancellationRequested();
+      // Replay keeps every version, but makes one decision per path. Old intermediate text never runs.
+      var waiting = group.Aggregate((a, b) => CloudBootFilesFormat.NewestInstructionFile(Time(a), Time(b), localNow()) == CloudBootFilesNewest.Arrived ? b : a);
       Place(waiting, null);
+      if (waiting.Settled) foreach (var older in group.Where(v => v != waiting)) Settle(older);
     }
     if (dirty) Save();
     var before = JsonSerializer.SerializeToUtf8Bytes(state);
@@ -256,6 +266,7 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
     sentIntents.Clear();
     operations.AddRange(Intents(stampNow));
     var secretHeld = 0;
+    nameRules.Prepare(Folders(), CloudBootFilesFormat.NameRuleMark());
     foreach (var (projectId, folder) in Folders())
     {
       if (string.IsNullOrEmpty(folder) || FolderRefused(folder)) continue;
@@ -265,25 +276,25 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
       // One setup for every AI first (19 Nov): what arrived and what changed here is made the same for every AI, so the
       // files it made travel in this same look. It writes only its own marked files and never throws for a file.
       SetupKeeper?.Invoke(root);
-      var walk = CloudBootFilesDisk.Scan(root, CloudBootFilesPlaceKind.Project);
+      visited++;
+      var walk = CloudBootFilesDisk.Scan(root, CloudBootFilesPlaceKind.Project, nameRules.ForSource(projectId, CloudBootFilesPlaceKind.Project));
       foreach (var entry in walk.Files)
       {
         ct.ThrowIfCancellationRequested();
         var pk = Pk(sourceId, entry.Relative);
         var ps = PathOf(pk);
         var stamp = entry.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + entry.ModifiedTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        if (ps.Stamp == stamp && ps.Head is not null && ps.Base == ps.Head.Hash) continue;
+        if (marks.Mark(pk) is null && ps.Stamp == stamp && ps.Head is not null && ps.Base == ps.Head.Hash) continue;
         if (CloudBootFilesDisk.Read(root, entry.Relative).Bytes is not { } bytes || !CloudBootFilesFormat.IsText(bytes)) continue;
         // A setup file holding a password or key stays on this PC (counted); it stays in the walk, so it is never read
         // as removed either.
         if (CloudBootFilesFormat.HoldsSecret(CloudBootFilesPlaceKind.Project, entry.Relative, bytes)) { secretHeld++; continue; }
         var hash = CloudMemoryFormat.Hash(bytes);
+        compared++;
         if (Reappeared(pk, root, entry.Relative, bytes, hash)) continue;
         ps.Stamp = stamp;
         if (ps.Head?.Hash == hash) { ps.Base = hash; continue; }
         Retain(hash, bytes);
-        // Rule J: a file never agreed with the Cloud never goes up over a path the Cloud already holds.
-        if (ps.Base is null && ps.CloudHeld) continue;
         var parents = new List<string>();
         if (ps.NextParents is { } beside) parents.AddRange(beside);
         else if (ps.Head is { } head) parents.Add(head.Version);
@@ -305,6 +316,15 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
     }
     state.LastLook = localNow();
     SecretHeldCount = secretHeld;
+    var lookedAt = localNow();
+    if (hourlySaidAt is not { } said || lookedAt < said || lookedAt - said >= 3_600_000)
+    {
+      hourlySaidAt = lookedAt;
+      log("AI instruction files: the hourly look visited " + visited.ToString(System.Globalization.CultureInfo.InvariantCulture) + " of "
+        + Folders().Count.ToString(System.Globalization.CultureInfo.InvariantCulture) + " folders, "
+        + (compared == 0 ? "no files needed a comparison" : compared.ToString(System.Globalization.CultureInfo.InvariantCulture) + " files compared one by one")
+        + ", " + System.Diagnostics.Stopwatch.GetElapsedTime(began).TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " s");
+    }
     var staged = state;
     state = JsonSerializer.Deserialize<State>(before)!;
     return new CloudCapture(operations, () => { state = staged; Save(); CommitDeletePass(); });
@@ -330,7 +350,15 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
       return Task.CompletedTask;
     }
     // Every rule first: a record that is not a boot file is refused before anything is kept or written.
-    var item = CloudBootFilesFormat.Describe(op);
+    CloudBootFilesIncoming item;
+    var refusal = "The instruction-file record cannot be read.";
+    try { item = CloudBootFilesFormat.Describe(op, reason => refusal = reason); }
+    catch (CloudFailure error) when (error.Code == "invalid_request")
+    {
+      dirty = true;
+      if (state.RefusedRecords.Add(op.OpId)) state.Lines.Add(new Line { Kind = "refused", Device = origin.DeviceId, Why = refusal, At = localNow() });
+      throw;
+    }
     var pk = Pk(item.SourceId, item.Relative);
     // A name that differs only in letter case from one this PC already holds for the same place.
     var folded = item.Relative.ToUpperInvariant();
@@ -371,7 +399,8 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
         Retain(a.Hash, body);
         state.Known[pk + "\n" + a.Version] = new Known { Hash = a.Hash, Parents = a.Parents.ToList() };
         PathOf(pk).CloudHeld = true;
-        Place(a, body);
+        // Read the complete first feed before writing any historical intermediate version.
+        if (state.FeedRead && !origin.Late) Place(a, body); else a.Waiting = "history";
       }
     }
     state.Applied.Add(op.OpId);
@@ -466,17 +495,16 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
       return;
     }
     bool useArrived, next = false;
-    if (ps.Base is null) useArrived = true; // Rule J: this PC's text was never agreed with the Cloud; it is a first copy and loses.
-    else if (localHash == ps.Base)
+    if (ps.Head is not null && localHash == ps.Base)
     {
-      next = ps.Head is null || Descends(pk, a, ps.Head, localHash);
-      useArrived = next || CloudBootFilesFormat.Newest(Time(ps.Head!), Time(a), now) == CloudBootFilesNewest.Arrived;
+      next = Descends(pk, a, ps.Head, localHash!);
+      useArrived = CloudBootFilesFormat.NewestInstructionFile(Time(ps.Head), Time(a), now) == CloudBootFilesNewest.Arrived;
     }
     else
     {
       // Edited here since the last capture: the newer of the two edits is used.
       var localAt = CloudBootFilesFormat.Clamp(CloudBootFilesDisk.ModifiedMs(root, a.Relative) ?? now, ps.Head?.CreatedAt, now);
-      useArrived = CloudBootFilesFormat.Newest(new(localAt, deviceId), Time(a), now) == CloudBootFilesNewest.Arrived;
+      useArrived = CloudBootFilesFormat.NewestInstructionFile(new(localAt, deviceId), Time(a), now) == CloudBootFilesNewest.Arrived;
       if (!useArrived) ps.NextParents = a.Parents.ToList();
     }
     if (!useArrived)
@@ -485,24 +513,14 @@ public sealed partial class CloudBootFilesAdapter : ICloudSyncAdapter, ICloudDel
       AddLine("other-version", a, "another device's text; this PC's is newer and stays in use", keeper.Keep(label, body, a.Device, now));
       return;
     }
-    // Two devices replacing each other's text twice within the hour: stop replacing; both stay, listed.
-    if (!next && ps.Base is not null && ps.Newer.Count(t => t > now - 3_600_000) >= 2)
-    {
-      Settle(a);
-      AddLine("other-version", a, "this file keeps changing on two devices; both texts are kept", keeper.Keep(label, body, a.Device, now));
-      return;
-    }
     if (!mayWrite) { a.Waiting = WaitingAccept; return; }
     var kept = keeper.Keep(label, local, "this PC", now);
     try { CloudBootFilesDisk.Replace(root, a.Relative, body, localHash!); }
     catch (CloudBootFilesDisk.Stop stop) { a.Waiting = "blocked:" + stop.Reason; return; }
     CloudBootFilesDisk.SetModified(root, a.Relative, Math.Min(a.CreatedAt, now));
-    if (!next && ps.Base is not null) ps.Newer.Add(now);
-    var firstCopy = ps.Base is null;
     Agree(ps, a);
     ps.NextParents = null;
-    AddLine(next ? "updated" : "replaced", a, next ? "updated from another device" : firstCopy
-      ? "this PC's text was never saved to your Cloud; the account's text is in use and this PC's is kept"
+    AddLine(next ? "updated" : "replaced", a, next ? "updated from another device"
       : "this PC's text is kept; the newer text from another device is in use", kept);
   }
 }

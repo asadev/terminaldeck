@@ -51,7 +51,10 @@ public sealed partial class AppRuntime
     CloudProjectSecretFilesTools.Register(CloudProjectSecretFilesHolder.Shared, Door);
     RegisterCloudFilesTools();
     // Signed out: the Your Cloud page has no reader (it says "Sign in to see what is in your Cloud.").
-    Cloud.Changed += _ => { if (Cloud.SyncIdentity is null) YourCloud = null; };
+    Cloud.Changed += _ =>
+    {
+      if (YourCloud is { } reader && !reader.HasAccess) { reader.EndAccount(); YourCloud = null; }
+    };
     // Lane U3: an agent's Delete goes to the Bin while signed in (the record owners exist), else the plain local delete.
     TerminalDeck.App.ViewModels.Agents.AgentsViewModel.BinDelete = () => CloudRecordDeletes.Current?.Invoke() is null ? null : (agents, id) => CloudRecordDeletes.RemoveAgent(agents, id);
     InitializeCloudChats();
@@ -139,6 +142,7 @@ public sealed partial class AppRuntime
     owners.AddRange(CloudFilesOwners(subject, deviceId, announce, CloudBin.ForAccount(folder), () => CloudSync?.ServiceNow));
     StartCloudHousekeeping(announce, folder);
     // Lane U1: the Your Cloud page's reader, every kind registered. It only reads and does what the person presses.
+    YourCloud?.EndAccount();
     YourCloud = CloudContentsReader.Make(announce.DeleteRuleIsOpen,
       () => new CloudDeleteActor(CloudDeleteBy.Person, deviceId, Cloud.Snapshot.ThisDeviceName ?? Environment.MachineName, null, null,
         CloudSync?.ServiceNow ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), Guid.NewGuid().ToString("D")), WriteCloudLog,
@@ -146,12 +150,13 @@ public sealed partial class AppRuntime
       bootPlaces: () => CloudBootProjectFolders().Select(p => new CloudBootFilesPlace(CloudBootFilesFormat.SourceId(CloudBootFilesPlaceKind.Project, p.Key),
         CloudBootFilesPlaceKind.Project, p.Value, Projects.List().FirstOrDefault(x => x.Id == p.Key)?.Name ?? p.Key)).ToArray(),
       bootFiles: bootFiles, cloudFolder: CloudFolder, artifacts: CloudArtifactsStore,
-      sessions: async ct => CloudChatsDoor() is { } door ? (await CloudSessionsRead.ListAsync(door, earlier: false))?.Rows ?? [] : [],
+      sessions: ReadCloudContentsSessionsAsync,
       sessionsRemovals: CloudChatsDeleting,
       settings: () => CloudSettingsOwner.ForWindows(General, TerminalAppearance), tasks: kinds.Tasks, agents: records.Agents, projects: records.Projects,
       projectNames: () => Projects.List().ToDictionary(p => p.Id, p => p.Name),
       passwordStores: () => cloudSecretStores.OfType<CloudSecretsDeleteOwner>().ToArray(), secretFiles: () => CloudProjectSecretFilesHolder.Shared.Store);
-    YourCloud.AccessAllowed = () => CloudServicesAllowed;
+    YourCloud.BindAccount(subject, folder, () => Cloud.SyncIdentity?.Subject);
+    YourCloud.AccessAllowed = () => CloudServicesAllowed && Cloud.SyncIdentity?.Subject == subject;
     return owners;
   }
 

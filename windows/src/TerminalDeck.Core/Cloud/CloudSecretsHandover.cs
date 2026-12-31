@@ -47,6 +47,7 @@ public sealed record CloudSecretsLocalKey(string Subject, string DeviceId, int E
 public sealed class CloudSecretsHandOverBook
 {
   public List<string> Answered { get; set; } = [];
+  public List<string> Refused { get; set; } = [];
   public bool AskOnNewDevice { get; set; }
   public long PolicyAt { get; set; }
   public bool? PhonesOff { get; set; }
@@ -57,6 +58,15 @@ public sealed class CloudSecretsHandOverBook
 
   public static string Key(string deviceId, int epoch) => deviceId.ToLowerInvariant() + "@" + epoch.ToString(CultureInfo.InvariantCulture);
   public bool HasAnswered(string deviceId, int epoch) => Answered.Contains(Key(deviceId, epoch));
+  public bool HasRefused(string deviceId, int epoch) => Refused.Contains(Key(deviceId, epoch));
+  /// His decision holds for this generation. Allow clears it; repeated refusals keep one mark.
+  public void NoteClick(bool allow, string deviceId, int epoch)
+  {
+    var mark = Key(deviceId, epoch);
+    Refused.RemoveAll(value => value == mark);
+    if (!allow) Refused.Add(mark);
+    if (Refused.Count > 256) Refused.RemoveRange(0, Refused.Count - 256);
+  }
   public static string WrapKeyMark(CloudDeviceRegistration device) =>
     CloudBytes.Sha256Hex(CloudCanonical.Encode(CloudP256.Json(device.SignPublicJwk))) + "|" + CloudBytes.Sha256Hex(CloudCanonical.Encode(CloudP256.Json(device.WrapPublicJwk)));
   public bool WrapKeyVerified(CloudDeviceRegistration device) => VerifiedWrapKeys.TryGetValue(device.DeviceId.ToLowerInvariant(), out var mark) && mark == WrapKeyMark(device);
@@ -69,6 +79,7 @@ public sealed class CloudSecretsHandOverBook
   public void TrimAnswered() { if (Answered.Count > 256) Answered.RemoveRange(0, Answered.Count - 256); }
 
   public byte[] Encode() => CloudCanonical.Encode(CloudJson.Obj(("answered", CloudJson.Arr(Answered.Select(a => CloudJson.From(a)))),
+    ("refused", CloudJson.Arr(Refused.Select(a => CloudJson.From(a)))),
     ("askOnNewDevice", CloudJson.From(AskOnNewDevice)), ("policyAt", CloudJson.From(PolicyAt)),
     ("phonesOff", PhonesOff is { } p ? CloudJson.From(p) : null), ("phonesOffAt", PhonesOffAt is { } at ? CloudJson.From(at) : null),
     ("verifiedWrapKeys", CloudJson.Obj(VerifiedWrapKeys.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => (k.Key, (CloudJson?)CloudJson.From(k.Value))).ToArray()))));
@@ -78,6 +89,8 @@ public sealed class CloudSecretsHandOverBook
     var book = new CloudSecretsHandOverBook
     {
       Answered = answered.Items.Select(a => a.AsString ?? throw new CloudFailure("unsupported_format")).ToList(),
+      Refused = o["refused"] is null ? [] : o["refused"] is CloudJson.Array refused
+        ? refused.Items.Select(a => a.AsString ?? throw new CloudFailure("unsupported_format")).ToList() : throw new CloudFailure("unsupported_format"),
       AskOnNewDevice = o["askOnNewDevice"] is CloudJson.Bool { Value: true }, PolicyAt = o["policyAt"]?.AsInteger ?? 0,
       PhonesOff = o["phonesOff"] is CloudJson.Bool p ? p.Value : null, PhonesOffAt = o["phonesOffAt"]?.AsInteger
     };
@@ -102,7 +115,12 @@ public sealed class CloudSecretsLocalKeys(ICloudSecretsSlots slots)
   public void SaveVerified(CloudSecretsLocalKey key) { var b = Bytes(key); try { slots.Write("key", b); } finally { CryptographicOperations.ZeroMemory(b); } }
   public void Archive(CloudSecretsLocalKey key) { var b = Bytes(key); try { slots.Write("archive-" + key.Epoch.ToString(CultureInfo.InvariantCulture), b); } finally { CryptographicOperations.ZeroMemory(b); } }
   public CloudSecretsLocalKey? Archived(int epoch) => slots.Read("archive-" + epoch.ToString(CultureInfo.InvariantCulture)) is { } bytes ? Open(bytes) : null;
-  public int? SeenCloudEpoch() => slots.Read("seen") is { } bytes && int.TryParse(System.Text.Encoding.UTF8.GetString(bytes), NumberStyles.None, CultureInfo.InvariantCulture, out var e) ? e : null;
+  public int? SeenCloudEpoch()
+  {
+    if (slots.Read("seen") is not { } bytes) return null;
+    return int.TryParse(System.Text.Encoding.UTF8.GetString(bytes), NumberStyles.None, CultureInfo.InvariantCulture, out var epoch) && epoch > 0
+      ? epoch : throw new CloudFailure("unsupported_format");
+  }
   public void SaveSeenCloudEpoch(int epoch) => slots.Write("seen", System.Text.Encoding.UTF8.GetBytes(epoch.ToString(CultureInfo.InvariantCulture)));
   /// Null = never written (a new account on this PC). Throws when unreadable (callers fail safe).
   public CloudSecretsHandOverBook? Book() => slots.Read("book") is { } bytes ? CloudSecretsHandOverBook.Decode(bytes) : null;
@@ -208,7 +226,7 @@ public sealed partial class CloudSecretsHandover
   public void NoteCloudEpoch(int epoch)
   {
     if (epoch <= 0) return;
-    try { if ((local.SeenCloudEpoch() ?? 0) != epoch) local.SaveSeenCloudEpoch(epoch); } catch (Exception) { }
+    try { if ((local.SeenCloudEpoch() ?? 0) < epoch) local.SaveSeenCloudEpoch(epoch); } catch (Exception) { }
   }
 
   // ---- the book and the two stricter settings ----
@@ -414,6 +432,57 @@ public sealed partial class CloudSecretsHandover
     log("saved passwords: opened this PC's own copy (a set-up that had not finished here)");
     return true;
   }
+  /// A saved-password copy may already wait for this PC even when its local key
+  /// slot was lost. Take it before making another request, with the same pinned
+  /// author and sealed-envelope checks as the Mac. No request or code is needed.
+  public async Task<bool> TakeWaitingAnswerAsync()
+  {
+    using var _ = await EnterAsync();
+    var reason = "gate_closed";
+    try
+    {
+      Permitted();
+      if (!AutomaticOn) { reason = "automatic_off"; return false; }
+      reason = "local_unreadable";
+      if (local.Read() is not null) { reason = "local_copy_present"; return false; }
+      reason = "status_unavailable";
+      var status = await control.StatusAsync();
+      if (status.State != CloudSecretsStatus.Ready || !status.RecoveryReady) { reason = "not_ready"; return false; }
+      reason = "copy_unavailable";
+      var receipt = await control.EnvelopeAsync();
+      if (receipt.Epoch != status.Epoch || receipt.Version != status.Version) { reason = "version_changed"; return false; }
+      if (HighestEpochSeen() is not { } highest) { reason = "generation_unreadable"; return false; }
+      if (receipt.Epoch < highest) { reason = "old_generation"; return false; }
+      if (receipt.DeviceEnvelope.TargetDeviceId != Device.DeviceId) { reason = "wrong_device"; return false; }
+      if (receipt.DeviceEnvelope.AuthorDeviceId == Device.DeviceId || receipt.DeviceEnvelope.AuthorDeviceId == "recovery")
+      { reason = "not_other_computer"; return false; }
+      reason = "author_inactive";
+      var author = await control.RegisteredDeviceAsync(receipt.DeviceEnvelope.AuthorDeviceId);
+      if (automatic?.Pinned(author.DeviceId) is not { IsComputer: true } pinned || !pinned.SameKey(author.SignPublicJwk)
+        || !CloudSecretsKinds.SameKind(pinned.Platform, author.Platform))
+      { reason = "author_not_trusted"; return false; }
+      reason = "recovery_unavailable";
+      var recovery = await control.RecoveryChallengeAsync(KeyHash);
+      if (recovery.Epoch != receipt.Epoch || recovery.Version != receipt.Version || recovery.RecoveryEnvelope.Epoch != receipt.Epoch)
+      { reason = "version_changed"; return false; }
+      reason = "signature_or_seal";
+      var body = CloudKeyWrap.Unwrap(receipt.DeviceEnvelope, subject, Device.DeviceId, receipt.Epoch,
+        recovery.RecoveryEnvelope.Version, author.DeviceId, pinned.SignKey, shared);
+      reason = "gate_changed";
+      Permitted();
+      if (!AutomaticOn || automatic?.Pinned(author.DeviceId) is not { IsComputer: true } stillPinned
+        || !stillPinned.SameKey(author.SignPublicJwk) || !CloudSecretsKinds.SameKind(stillPinned.Platform, author.Platform)) return false;
+      reason = "save_or_acknowledgement_failed";
+      await KeepOpenedAsync(body, receipt, recovery);
+      requested = null; staleEnvelope = null; possessionUnconfirmed = false; MatchingCode = null;
+      reason = "taken";
+      return true;
+    }
+    catch (OperationCanceledException) { reason = "cancelled"; throw; }
+    catch (Exception error) when (error is not OutOfMemoryException) { return false; }
+    finally { log("saved passwords: waiting copy: " + reason); }
+  }
+
   /// Store first (unconfirmed), then prove possession; an approved device's refusal means "already done".
   private async Task KeepOpenedAsync(CloudSecretsUnwrapped body, CloudSecretsEnvelopeReceipt receipt, CloudRecoveryChallenge recovery)
   {
@@ -550,6 +619,7 @@ public sealed partial class CloudSecretsHandover
   public async Task<string?> AnswerAutomaticallyAsync(string id)
   {
     if (automatic is null || !automatic.On) return null;
+    if (ReadBook() is null) { Refusal(id, "a request: the hand-over record could not be read; it waits for your click"); return null; }
     if (await AskOnNewDeviceAsync()) { Refusal(id, "a request by itself: the stricter setting is on here, it waits for your click"); return null; }
     using var _ = await EnterAsync();
     var key = await CurrentKeyAsync();
@@ -578,15 +648,25 @@ public sealed partial class CloudSecretsHandover
       else Refusal(id, "a request from " + who + ": not listed on this PC");
       return null;
     }
-    // Once per device per key generation, from the book beside the key; unreadable = answered.
-    if (ReadBook() is not { } book || book.HasAnswered(target.DeviceId, key.Epoch))
+    // The record must be readable before considering the phone exception.
+    if (ReadBook() is not { } book)
+    {
+      Refusal(id, "a request from " + who + ": the hand-over record could not be read; it waits for your click"); return null;
+    }
+    if (book.HasRefused(target.DeviceId, key.Epoch))
+    {
+      Refusal(id, "a request from " + who + ": you answered it with “Don’t allow” before; it waits for your click"); return null;
+    }
+    var answered = book.HasAnswered(target.DeviceId, key.Epoch);
+    var samePhone = CloudSecretsKinds.IsPhone(signedBy.Platform) && book.WrapKeyVerified(target);
+    if (answered && !samePhone)
     {
       Refusal(id, "a request from " + who + ": already answered once for this key; it waits for your click"); return null;
     }
     Permitted();
     if (!automatic.On || await AskOnNewDeviceAsync() || !await MayHoldAsync(signedBy.Platform)) return null;
     // "Answered" is written beside the key BEFORE the answer goes out; if it cannot be written, nothing goes out.
-    book.Answered.Add(CloudSecretsHandOverBook.Key(target.DeviceId, key.Epoch));
+    if (!answered) book.Answered.Add(CloudSecretsHandOverBook.Key(target.DeviceId, key.Epoch));
     book.NoteWrapKeyVerified(target);
     book.TrimAnswered();
     local.SaveBook(book);
@@ -644,6 +724,13 @@ public sealed partial class CloudSecretsHandover
     int seen;
     try { seen = local.SeenCloudEpoch() ?? 0; } catch (Exception) { seen = 0; }
     return key.Epoch >= seen ? key : null;
+  }
+  /// Reads only this device's old bookkeeping after a confirmed key change. This does not make old network packs usable.
+  internal CloudSecretsLocalKey? ArchivedHoldingKey(int epoch)
+  {
+    if (UsableKey() is not { } current || epoch <= 0 || epoch >= current.Epoch) return null;
+    var old = local.Archived(epoch);
+    return Mine(old) && old!.Epoch == epoch && old.Root.Length == 32 ? old : null;
   }
   /// The Cloud's newer generation while this PC's key is behind it (0 when not behind).
   internal int NewerCloudEpoch()

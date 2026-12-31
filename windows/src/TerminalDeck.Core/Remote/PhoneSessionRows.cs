@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Security.Cryptography;
+using System.Text;
 using TerminalDeck.Core.Chats;
 using TerminalDeck.Core.Mcp;
 using TerminalDeck.Core.Sessions;
@@ -12,6 +14,14 @@ namespace TerminalDeck.Core.Remote;
 public static class PhoneSessionRows
 {
   public const int MaximumRows = 200;
+
+  // Match the desktop: both the current Hoot worker and every earlier turn's
+  // backing worker belong to Hoot's page, never the ordinary sessions list.
+  public static IReadOnlyList<ChatRecord> OrdinaryChats(IEnumerable<ChatRecord> chats, IEnumerable<string?> turnChatIds, string? currentChatId)
+  {
+    var backing = turnChatIds.Append(currentChatId).OfType<string>().ToHashSet(StringComparer.Ordinal);
+    return chats.Where(chat => !backing.Contains(chat.Definition.Id)).ToArray();
+  }
 
   // The phones treat "waiting" and "input" as "Needs you". A terminal on this
   // PC has no reader that can tell it is asking something, so it is never sent
@@ -79,38 +89,70 @@ public static class PhoneSessionRows
   {
     var id = chat.Definition.Id; var provider = chat.Definition.Provider;
     var rows = ChatProjection.Rows(chat).Where(r => r.Kind != "reasoning").ToList();
-    var sequences = Sequences(chat);
-    var top = sequences.Count == 0 ? 0 : sequences.Values.Max();
-    var end = Math.Clamp(before ?? rows.Count, 0, rows.Count); var first = Math.Max(0, end - 500);
-    long extra = top * 2 + 1;
-    var events = new List<JsonObject>();
+    // The phones finish a "message" snapshot and discard older pages with an
+    // already-shown message id. Each bounded continuation therefore needs its
+    // own stable identity, including across pages. The source identity is kept
+    // in the value; no phone has to join deltas across a page boundary.
+    const long stride = 1_000_000;
+    long extra = rows.Count + 1;
+    var all = new List<JsonObject>();
     var at = chat.Events.LastOrDefault()?.At.ToUnixTimeMilliseconds() ?? 0;
-    for (var i = first; i < end; i++)
+    for (var i = 0; i < rows.Count; i++)
     {
       var row = rows[i];
-      var sequence = sequences.TryGetValue(Key(row), out var known) ? known * 2 : extra++;
-      events.Add(Event(id, provider, sequence, at, Kind(row), row.Id, Value(row)));
-    }
-    if (before is null && !chat.Busy && !chat.Stopping && rows.Count > 0 && rows[^1].Kind != "user")
-      events.Add(Event(id, provider, extra++, at, "completed", "complete:" + (rows[^1].Id.Length <= 400 ? rows[^1].Id : rows[^1].Id[..400]), new JsonObject { ["text"] = "" }));
-    while (true)
-    {
-      var page = new JsonObject
+      // This is a reset snapshot. Phones sort by sequence; the latest raw
+      // delta must not move an existing row behind a tool that followed it.
+      var sequence = (i + 1) * stride;
+      if (row.Kind != "approval" || row.Waiting)
       {
-        ["t"] = "chats.events", ["id"] = id, ["busy"] = chat.Busy, ["conversationId"] = id, ["reset"] = before is null, ["older"] = before is not null,
-        ["first"] = first, ["total"] = rows.Count, ["events"] = new JsonArray(events.Select(e => (JsonNode)e.DeepClone()).ToArray())
-      };
-      var bytes = JsonSerializer.SerializeToUtf8Bytes(page);
-      if (bytes.Length <= PhoneWire.MaximumMessageBytes - 512 || events.Count == 0) return bytes;
-      events.RemoveAt(0); first++;
+        var text = row.Kind == "tool" ? row.Output : row.Text;
+        var offset = 0; var part = 0;
+        do
+        {
+          var length = Math.Min(4000, text.Length - offset);
+          if (length > 0 && offset + length < text.Length && char.IsHighSurrogate(text[offset + length - 1])) length--;
+          var partId = part == 0 ? row.Id : "part:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Key(row)))) + ":" + part;
+          // Continuations of an approval are readable context, never another
+          // approval button or an invented permission request.
+          var value = row.Kind == "approval" && part > 0 ? new JsonObject() : Value(row);
+          value["text"] = text.Substring(offset, length); value["sourceMessageId"] = Identity(row.Id);
+          if (row.Kind == "tool") value["toolId"] = Identity(partId);
+          all.Add(Event(id, provider, sequence + part, at, row.Kind == "approval" && part > 0 ? "message" : Kind(row), partId, value));
+          offset += length; part++;
+        } while (offset < text.Length);
+      }
+      else all.Add(Event(id, provider, sequence, at, Kind(row), row.Id, Value(row)));
     }
+    var end = Math.Clamp(before ?? all.Count, 0, all.Count); var first = end;
+    var events = new JsonArray();
+    if (before is null && !chat.Busy && !chat.Stopping && rows.Count > 0 && rows[^1].Kind != "user")
+      events.Add(Event(id, provider, extra * stride - 1, at, "completed", "complete:" + Identity(rows[^1].Id), new JsonObject { ["text"] = "" }));
+    var page = new JsonObject
+    {
+      ["t"] = "chats.events", ["id"] = id, ["busy"] = chat.Busy, ["conversationId"] = id, ["reset"] = before is null, ["older"] = before is not null,
+      ["first"] = first, ["total"] = all.Count, ["events"] = events
+    };
+    var size = JsonSerializer.SerializeToUtf8Bytes(page).Length;
+    // Count each candidate once instead of repeatedly serializing a huge page
+    // while dropping its oldest row. Long-message paging stays linear.
+    while (first > 0 && events.Count < 500)
+    {
+      var candidate = all[first - 1];
+      var added = JsonSerializer.SerializeToUtf8Bytes(candidate).Length + 1;
+      if (size + added > PhoneWire.MaximumMessageBytes - 512) break;
+      events.Insert(0, candidate.DeepClone()); size += added; first--;
+    }
+    page["first"] = first;
+    return JsonSerializer.SerializeToUtf8Bytes(page);
   }
 
   private static JsonObject Event(string conversation, string provider, long sequence, long at, string kind, string messageId, JsonObject value) => new()
   {
     ["version"] = 1, ["id"] = conversation + ":" + sequence, ["sequence"] = sequence, ["conversationId"] = conversation, ["turnId"] = "",
-    ["provider"] = provider, ["kind"] = kind, ["messageId"] = messageId.Length <= 480 ? messageId : messageId[..480], ["at"] = at, ["value"] = value
+    ["provider"] = provider, ["kind"] = kind, ["messageId"] = Identity(messageId), ["at"] = at, ["value"] = value
   };
+
+  private static string Identity(string id) => Encoding.UTF8.GetByteCount(id) <= 480 ? id : "message:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id)));
 
   private static string Kind(ChatRow row) => row.Kind switch
   {
@@ -127,23 +169,6 @@ public static class PhoneSessionRows
     _ => new JsonObject { ["text"] = Clip(row.Text, 6000) }
   };
 
-  // The newest worker sequence that shaped each row, so a new message always
-  // carries a larger sequence than anything the phone already has.
-  private static Dictionary<string, long> Sequences(ChatRecord chat)
-  {
-    var map = new Dictionary<string, long>();
-    foreach (var e in chat.Events)
-    {
-      var group = e.Kind switch
-      {
-        "textDelta" or "message" => "assistant", "toolCall" or "toolInputDelta" or "toolResult" => "tool",
-        "approval" or "approvalResolved" or "approvalSending" => "approval", "stopped" => "status", _ => e.Kind
-      };
-      var key = group + ":" + (e.Kind == "error" && e.Id.Length == 0 ? "error:" + e.Sequence : e.Id);
-      map[key] = Math.Max(map.GetValueOrDefault(key), Math.Max(1, e.Sequence));
-    }
-    return map;
-  }
   private static string Key(ChatRow row) => (row.Kind == "reasoning" ? "reasoningDelta" : row.Kind) + ":" + row.Id;
 
   private static string Clip(string? value, int limit) => value is null ? "" : value.Length <= limit ? value : value[..limit] + "\n[Read the rest on the computer.]";

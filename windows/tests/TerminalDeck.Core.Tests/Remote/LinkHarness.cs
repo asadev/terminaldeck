@@ -25,10 +25,10 @@ internal static class LinkKit
   }
 
   /// A phone's hello: `link` = it answers a direct link (`link.dc2`); `only` = it speaks link only (`link.only`, §11).
-  public static byte[] Hello(string token, bool link, bool only = true, string platform = "iOS 26.1") => JsonSerializer.SerializeToUtf8Bytes(new
+  public static byte[] Hello(string token, bool link, bool only = true, string platform = "iOS 26.1", bool keep = false, bool prove = false) => JsonSerializer.SerializeToUtf8Bytes(new
   {
     t = "hello", protocol = 1, token, device = new { name = "Phone", platform },
-    capabilities = link ? only ? new[] { "device.access", "link.dc2", "link.only" } : ["device.access", "link.dc2"] : ["device.access"]
+    capabilities = (link ? only ? new[] { "device.access", "link.dc2", "link.only" } : ["device.access", "link.dc2"] : ["device.access"]).Concat(keep ? ["link.keep"] : Array.Empty<string>()).Concat(prove ? ["link.prove"] : Array.Empty<string>()).ToArray()
   });
 
   public static double Median(IReadOnlyList<double> values) { var s = values.Order().ToArray(); return s.Length == 0 ? double.NaN : s.Length % 2 == 1 ? s[s.Length / 2] : (s[s.Length / 2 - 1] + s[s.Length / 2]) / 2; }
@@ -71,7 +71,7 @@ internal sealed class LinkHarness : IAsyncDisposable
   /// A host with `setup` (null = no link stack) and a dc2 client whose answerer `answerer` makes, on a simulated relay.
   public static async Task<LinkHarness> StartAsync(LinkSetup? setup, Func<LinkServers, LinkEvents, ILinkAnswerer> answerer, bool askLink,
     bool forge = false, double oneWayMs = LinkKit.RelayOneWayMs, bool neverMark = false, bool waitMoved = true, EchoApplication? application = null,
-    PhoneAccess access = PhoneAccess.Full, bool only = true)
+    PhoneAccess access = PhoneAccess.Full, bool only = true, bool keep = false, bool prove = false, bool respondToProof = true)
   {
     var host = NoiseIdentity.Generate();
     var (trust, credential, phone) = LinkKit.Approved(access);
@@ -80,13 +80,13 @@ internal sealed class LinkHarness : IAsyncDisposable
     // Who may have a link and a TURN login comes from this trust store (Security M2), as in the app.
     var connection = new RelayHostConnection(host, app, linkSetup: setup is null ? null : setup with { Eligible = LinkEligibility.For(trust) });
     var relay = new SimRelay(oneWayMs);
-    var client = new LinkClient(answerer, phone, relay, forge, neverMark) { Only = askLink && only };
+    var client = new LinkClient(answerer, phone, relay, forge, neverMark) { Only = askLink && only, Keep = keep, Prove = prove, RespondToProof = respondToProof };
     relay.ToClient = new Pipe(oneWayMs, client.FromRelay);
     var stop = new CancellationTokenSource();
     // As the relay client runs it: the connection may outlive this relay socket (a link-only phone's link, §11.4).
     var running = connection.RunAsync(relay.HostSocket, stop.Token, keepLinks: true);
     await client.OpenAsync(host.PublicKey);
-    await client.SendAsync(LinkKit.Hello(credential, askLink, only));
+    await client.SendAsync(LinkKit.Hello(credential, askLink, only, keep: keep, prove: prove));
     // Direct only: a client that cannot make the link is refused at the hello (no welcome; the channel closes).
     await client.WaitAsync(() => client.Welcome is not null || client.Closed, 5_000);
     if (askLink && setup is not null) Assert.NotNull(client.Welcome);
@@ -231,6 +231,17 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
   /// This client speaks link only (§11): every message after the hello on the link (pings too), the host's td.ctl
   /// taken at once when the welcome says `link.only`, late candidates from td.ctl.
   public bool Only { get; init; }
+  public bool Keep { get; init; }
+  public bool Prove { get; init; }
+  public bool RespondToProof { get; init; } = true;
+  private bool returning, relayMode, localProven, peerProven;
+  private long got;
+  private readonly List<byte[]> sent = [], waitingSend = [];
+  private string? proofId;
+  private int proofEchoes;
+  private long proofOpened;
+  public int BacksFromHost, Offers;
+  public long? HostGot;
   private bool hostOnly;
   private readonly List<byte[]> held = [];
   private readonly ConcurrentDictionary<int, TaskCompletionSource> echoWaiters = new();
@@ -274,13 +285,15 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
   public async Task SendAsync(byte[] message)
   {
     var type = LinkAsk.Type(message);
-    if (Only && type != "hello") await WaitAsync(() => moved || Closed || EndFromHost, 20_000);
+    if (Only && type != "hello" && !Keep) await WaitAsync(() => moved || Closed || EndFromHost, 20_000);
     await sendGate.WaitAsync();
     try
     {
-      if (type == "hello" || (!Only && (!moved || type == "ping"))) { if (type == "ping" && moved) Interlocked.Increment(ref PingsOnRelay); Relay(message); return; }
+      if (Keep && returning) { waitingSend.Add(message); return; }
+      if (type == "hello" || Keep && relayMode || (!Only && (!moved || type == "ping"))) { if (type == "ping" && moved) Interlocked.Increment(ref PingsOnRelay); Relay(message); return; }
       if (!moved) { LinkEnded ??= "no link to send on"; return; }
       if (link?.Send(message, LinkLane.Control) != true) LinkEnded ??= "a send on the link was refused";
+      else if (Keep) sent.Add(message.ToArray());
     }
     finally { sendGate.Release(); }
   }
@@ -317,6 +330,13 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
     var root = doc.RootElement.Clone();
     switch (root.GetProperty("t").GetString())
     {
+      case "link.back" when Keep:
+        BacksFromHost++; HostGot = root.GetProperty("got").GetInt64();
+        _ = BackAsync(HostGot);
+        break;
+      case "link.proven" when Prove:
+        if (root.GetProperty("id").GetString() == proofId) { peerProven = true; _ = TryProofMoveAsync(); }
+        break;
       case "link.peer": Signal(root); break;
       case "link.moved":
         lock (gate)
@@ -338,6 +358,10 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
     {
       case "offer":
       {
+        Offers++;
+        if (Keep) { moved = false; hostMoved = false; returning = false; got = 0; sent.Clear(); EndFromHost = false; }
+        proofId = value.TryGetProperty("proof", out var proof) ? proof.GetString() : null;
+        proofOpened = Stopwatch.GetTimestamp(); proofEchoes = 0; localProven = false; peerProven = false;
         Offer = value;
         var sdp = value.GetProperty("sdp").GetString()!; var fp = value.GetProperty("fp").GetString()!;
         if (LinkBinding.Fingerprint(sdp) != fp || !LinkBinding.Check(value.GetProperty("bind").GetString(), transport!.ChannelBinding, "host", fp))
@@ -349,6 +373,8 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
           (data, lane) =>
           {
             var parsed = Parse(data);
+            if (Prove && lane == LinkLane.Control && parsed.GetProperty("t").GetString() is "link.probe" or "link.echo") { ProofMessage(parsed); return; }
+            if (Keep && lane == LinkLane.Control) { lock (gate) { if (returning) return; got++; } }
             // §11.4: a link-only host's late candidates come on td.ctl too.
             if (Only && hostOnly && lane == LinkLane.Control && parsed.GetProperty("t").GetString() == "link.peer")
             {
@@ -379,6 +405,8 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
         lock (gate) if (hostMoved) CandidatesAfterHostMoved++;
         link?.AddCandidate(value.GetProperty("c").GetString()!, value.TryGetProperty("mid", out var mid) ? mid.GetString() : null, value.GetProperty("idx").GetInt32());
         break;
+      case "end" when Keep && relayMode:
+        link?.Close(); link = null; break;
       case "end":
         EndFromHost = true; link?.Close(); link = null;
         break;
@@ -392,7 +420,8 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
     catch (Exception ex) { LinkEnded ??= "answer failed: " + ex.Message; return; }
     var mine = LinkBinding.Fingerprint(answer)!;
     var key = forge ? Enumerable.Repeat((byte)1, 32).ToArray() : transport!.ChannelBinding;
-    await SignalAsync(new { t = "link.peer", op = "answer", sdp = answer, fp = mine, bind = LinkBinding.Make(key, "client", mine) });
+    if (Prove) await SignalAsync(new { t = "link.peer", op = "answer", sdp = answer, fp = mine, bind = LinkBinding.Make(key, "client", mine), route = "direct" });
+    else await SignalAsync(new { t = "link.peer", op = "answer", sdp = answer, fp = mine, bind = LinkBinding.Make(key, "client", mine) });
     AnswerSent = true;
   }
   /// The answer is on its way to the host (anything sent after this reaches it after the answer).
@@ -404,9 +433,10 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
     await sendGate.WaitAsync();
     try
     {
-      if (moved) return;
+      if (moved || Prove) return;
       if (!neverMark) Relay(RelayHostConnection.MovedText);
       moved = true;
+      relayMode = false;
       MovedAt = Now;
     }
     finally { sendGate.Release(); }
@@ -421,6 +451,7 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
     {
       case "welcome":
         Welcome = value; welcomedAt = Now;
+        relayMode = Prove;
         hostOnly = value.TryGetProperty("capabilities", out var caps) && caps.EnumerateArray().Any(c => c.GetString() == LinkBinding.OnlyCapability);
         break;
       case "test.echoed":
@@ -441,7 +472,43 @@ internal sealed class LinkClient(Func<LinkServers, LinkEvents, ILinkAnswerer> ma
     }
   }
 
-  public void KillLink() => link?.Close();
+  public void KillLink() { if (Keep) _ = BackAsync(null); else link?.Close(); }
+  private async Task BackAsync(long? peerGot)
+  {
+    await sendGate.WaitAsync();
+    try {
+      if (!returning) {
+        returning = true; moved = false; hostMoved = false; link?.Close();
+        Relay(JsonSerializer.SerializeToUtf8Bytes(new { t = "link.back", got }));
+      }
+      if (peerGot is not { } count) return;
+      if (count < 0 || count > sent.Count) { Closed = true; return; }
+      foreach (var message in sent.Skip((int)count).Concat(waitingSend)) Relay(message);
+      waitingSend.Clear(); returning = false; relayMode = true;
+    } finally { sendGate.Release(); }
+  }
+  private void ProofMessage(JsonElement message)
+  {
+    if (!RespondToProof || message.GetProperty("id").GetString() != proofId) return;
+    var seq = message.GetProperty("seq").GetInt32();
+    if (message.GetProperty("t").GetString() == "link.probe") {
+      link?.Send(JsonSerializer.SerializeToUtf8Bytes(new { t = "link.echo", id = proofId, seq, pad = message.GetProperty("pad").GetString() }), LinkLane.Control);
+      link?.Send(JsonSerializer.SerializeToUtf8Bytes(new { t = "link.probe", id = proofId, seq, pad = new string('x', 16384), small = true }), LinkLane.Control);
+    } else {
+      proofEchoes++;
+      if (proofEchoes >= 7 && Stopwatch.GetElapsedTime(proofOpened) >= TimeSpan.FromSeconds(3) && !localProven) {
+        localProven = true; _ = SignalAsync(new { t = "link.proven", id = proofId });
+      }
+    }
+    _ = TryProofMoveAsync();
+  }
+  private async Task TryProofMoveAsync()
+  {
+    if (!localProven || !peerProven || moved) return;
+    await sendGate.WaitAsync();
+    try { if (!moved && localProven && peerProven) { Relay(RelayHostConnection.MovedText); moved = true; relayMode = false; MovedAt = Now; } }
+    finally { sendGate.Release(); }
+  }
   /// The host's candidates as they arrived (inside the sealed channel).
   public readonly List<string> HostCandidates = [];
   /// A message on one of the link's channels as is (the host must refuse video channels from a client — W3).
@@ -461,6 +528,8 @@ internal sealed class MemoryNet
   public double OneWayMs { get; init; } = 0.3;
   public bool NeverConnect { get; init; }
   public int HostCandidatesAdded;
+  public string Route = "host";
+  public Func<byte[], bool>? DropHostControl = null, DropClientControl = null;
   private readonly ConcurrentDictionary<string, MemoryLink> byFingerprint = new();
   public MemoryLink Make(LinkEvents events, bool offerer) => new(this, events, offerer);
   internal void Register(MemoryLink link) => byFingerprint[link.Fingerprint] = link;
@@ -534,7 +603,7 @@ internal sealed class MemoryLink : ILinkConnection, ILinkAnswerer, ILinkAnswerCo
     if (Volatile.Read(ref closed) != 0) return;
     open = true;
     _ = Task.Run(PumpAsync);
-    events.Open("host");
+    events.Open(net.Route);
     // A late candidate after the move (continual gathering).
     if (offerer) Later(() => events.Candidate("candidate:2 1 udp 1686052607 10.0.0.9 50002 typ srflx raddr 0.0.0.0 rport 0 generation 0", "0", 0), 400);
   }
@@ -545,6 +614,7 @@ internal sealed class MemoryLink : ILinkConnection, ILinkAnswerer, ILinkAnswerCo
   {
     var other = peer;
     if (!open || Volatile.Read(ref closed) != 0 || other is null) return false;
+    if (lane == LinkLane.Control && (offerer ? net.DropHostControl : net.DropClientControl)?.Invoke(message.ToArray()) == true) return true;
     if (lane == LinkLane.Moving && Interlocked.Read(ref movingQueued) > LinkFrames.MostQueuedMoving) return false;
     var due = Stopwatch.GetTimestamp() + (long)(net.OneWayMs * Stopwatch.Frequency / 1000);
     foreach (var part in LinkFrames.Parts(message))

@@ -18,8 +18,8 @@ public sealed partial class AppRuntime
   private readonly HttpClient phonePushHttp = new() { Timeout = TimeSpan.FromSeconds(20) };
   private IPhoneHostWorkspace CreateExtendedPhoneWorkspace(PhoneSessionsHost host)
   {
-    phoneArtifactServer ??= new(Artifacts, (id, folder) => Remote.Trust.List().FirstOrDefault(d => d.Id == id) is { } d &&
-      d.Access != PhoneAccess.Hoot && (d.Access == PhoneAccess.Full || host.Folders(d).Any(f => TerminalDeck.Core.Mcp.McpCallerScopes.Within(f, folder))));
+    phoneArtifactServer ??= new(Artifacts, (id, folder) => PhoneExtendedDeviceAuthority.ArtifactAllowed(Remote.Trust, id,
+      d => host.Folders(d).Any(f => TerminalDeck.Core.Mcp.McpCallerScopes.Within(f, folder))));
     if (phonePush is null)
     {
       phonePush = new(new ProtectedPhonePushStore(Root), PhonePushMayHear, Remote.PushRelay, PhonePushPostAsync, Environment.MachineName);
@@ -42,11 +42,11 @@ public sealed partial class AppRuntime
   };
   private bool PhonePushMayHear(string deviceId, PhonePushNotice notice)
   {
-    var device = Remote.Trust.List().FirstOrDefault(d => d.Id == deviceId); if (device is null) return false;
-    if (notice.Kind == "hoot") return PhoneHootGrants.Allows(device, Hoot.Read());
-    if (device.Access == PhoneAccess.Hoot) return false;
-    var host = new PhoneSessionsHost(this);
-    return Sessions.Any(s => s.Definition.Id == notice.Session && host.Visible(device, s)) || Chats.List().Any(c => c.Definition.Id == notice.Session && host.Visible(device, c));
+    return PhoneExtendedDeviceAuthority.MayHear(Remote.Trust, deviceId, notice, device => PhoneHootGrants.Allows(device, Hoot.Read()), device =>
+    {
+      var host = new PhoneSessionsHost(this);
+      return Sessions.Any(s => s.Definition.Id == notice.Session && host.Visible(device, s)) || Chats.List().Any(c => c.Definition.Id == notice.Session && host.Visible(device, c));
+    });
   }
   private async ValueTask<(int Status, byte[] Body)> PhonePushPostAsync(Uri address, IReadOnlyDictionary<string, string> headers, byte[]? body, CancellationToken ct)
   {
@@ -82,15 +82,15 @@ public sealed partial class AppRuntime
   private void PhoneAccessRetired()
   {
     foreach (var id0 in phonePush?.DeviceIds() ?? [])
-      if (!Remote.Trust.List().Any(d => d.Id == id0)) { phonePush?.Forget(id0); phoneArtifactServer?.Forget(id0); }
-    var active = Hoot.Read().Active;
-    if (active?.Source.DeviceId is { } id && (Remote.Trust.List().FirstOrDefault(d => d.Id == id) is not { } device ||
-      device.Access == PhoneAccess.Look || !active.Source.Restricted && device.Access != PhoneAccess.Full || !PhoneHootGrants.Allows(device, Hoot.Read()))) _ = StopRetiredPhoneHootAsync();
+      if (PhoneExtendedDeviceAuthority.Retired(Remote.Trust, id0)) { phonePush?.Forget(id0); phoneArtifactServer?.Forget(id0); }
+    if (PhoneExtendedDeviceAuthority.ShouldStopHoot(Remote.Trust, Hoot.Read(), PhoneHootGrants.Allows)) _ = StopRetiredPhoneHootAsync();
   }
   private async Task StopRetiredPhoneHootAsync() { try { await Hoot.StopAsync(); } catch (Exception e) when (e is IOException or InvalidOperationException) { } }
   private void DisposePhoneExtendedWorkspace()
   {
-    Hoot.Changed -= PhonePushHootChanged; Changed -= PhonePushChatsChanged; Remote.Trust.Changed -= PhoneAccessRetired;
+    // The keeper may have refused startup before Hoot was connected.
+    if (Hoot is { } hoot) hoot.Changed -= PhonePushHootChanged;
+    Changed -= PhonePushChatsChanged; Remote.Trust.Changed -= PhoneAccessRetired;
     phoneManagementLifetime.Cancel(); DisposeRoutineEvents(); DisposePhoneTrace(); phoneArtifactServer?.Dispose(); phoneRoutines?.Dispose(); phoneGithubStop?.Cancel(); phonePushHttp.Dispose();
   }
   private sealed class ProtectedPhonePushStore(AppDataRoot root) : IStateStore<PhonePushState>

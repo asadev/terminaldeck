@@ -61,8 +61,20 @@ internal sealed class UmerPortsProofWindow : Window
         Check("PR4 sliding commits the reordered tabs", before[0] == "a" && state.Tabs.Last().Id == "a");
         surface.Render("a"); await Task.Delay(200);
         rows["a"].ObserveStatus("exited"); await Task.Delay(200);
-        var notice = WorkspaceVisuals.Tree(panes["a"]).OfType<Notices.CompactNotice>().Single();
-        Check("PR8 an ended terminal keeps a dismissible notice", notice.IsOpen && !notice.AutoDismiss && notice.Message.Contains("has ended"));
+        // The appearance lane replaced the old transient notice with the
+        // persistent ended-session card. Exercise its real close action.
+        var endedClose = WorkspaceVisuals.Tree(panes["a"]).OfType<Button>().Single(b => b.Content is string label && label == "Close session");
+        var endedTitle = WorkspaceVisuals.Tree(panes["a"]).OfType<TextBlock>().Single(t => t.Text == "This session ended");
+        bool Visible(FrameworkElement element)
+        {
+          for (DependencyObject? current = element; current is not null; current = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(current))
+            if (current is UIElement ui && ui.Visibility != Visibility.Visible) return false;
+          return true;
+        }
+        var closed = false; panes["a"].CloseEndedRequested = () => closed = true;
+        Check("PR8 an ended terminal keeps its persistent closeable card", Visible(endedTitle) && Visible(endedClose));
+        ((IInvokeProvider)new ButtonAutomationPeer(endedClose).GetPattern(PatternInterface.Invoke)).Invoke();
+        Check("PR8 ended-session close reaches the real callback", closed);
         var settings = new GeneralSettings(new JsonStateStore<GeneralPreferences>(data, "general-settings"));
         var picker = Settings.TerminalShellChoice.Create(settings, work => work());
         title.Children.Add(picker); picker.HorizontalAlignment = HorizontalAlignment.Right; picker.Margin = new(0, 0, 160, 0);

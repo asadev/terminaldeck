@@ -7,7 +7,7 @@ public static class OtherComputersTools
 {
   public static void Register(McpDoor door, OtherComputersService computers, AppRuntime runtime)
   {
-    computers.BindBrowserDoor(door);
+    computers.BindBrowserDoor(door, runtime.CallerAuthority);
     OtherComputersServiceTools.Register(door, computers);
     door.Register("activity.read", (context, _, ct) =>
     {
@@ -18,7 +18,7 @@ public static class OtherComputersTools
     {
       context.Require("settings", "devices");
       await computers.RefreshAccountMachinesAsync(ct);
-      return JsonSerializer.SerializeToElement(computers.List().Where(c => context.Has("computers", c.Id)));
+      return JsonSerializer.SerializeToElement(computers.PresentationList(c => context.Has("computers", c.Id)));
     });
     door.Register("computers.manage", async (context, args, ct) =>
     {
@@ -47,7 +47,7 @@ public static class OtherComputersTools
       context.Require("settings", "devices");
       var id = args.GetProperty("computerId").GetString()!; context.Require("computers", id);
       var display = args.GetProperty("displayId").GetString()!;
-      var row = computers.List().FirstOrDefault(c => c.Id == id) ?? throw new McpRefusal("Choose a paired computer.");
+      var row = computers.Connection(id) ?? throw new McpRefusal("Choose a paired computer.");
       if (!row.Capabilities.Contains("sims") || !row.Displays.Any(d => OtherComputersService.Text(d, "id", "") == display)) throw new McpRefusal("Choose a display that computer currently shares.");
       await context.EnsureCurrentAsync(ct);
       if (args.GetProperty("action").GetString() == "picture")

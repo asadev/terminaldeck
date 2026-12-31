@@ -53,7 +53,8 @@ public sealed class WorkerReplayTests
   {
     public string? ClosedLease;
     public ValueTask QuitAsync(string lease, CancellationToken ct) { ClosedLease = lease; return ValueTask.CompletedTask; }
-    public ValueTask<ProcessObservation> ObserveAsync(SessionRecord row, CancellationToken ct) => throw new NotSupportedException();
+    public ValueTask<ProcessObservation> ObserveAsync(SessionRecord row, CancellationToken ct) =>
+      ValueTask.FromResult(new ProcessObservation(ClosedLease is null ? ProcessPresence.Live : ProcessPresence.Dead, "lease"));
     public ValueTask<ProcessObservation> EnsureAsync(SessionRecord row, bool resume, CancellationToken ct) => throw new NotSupportedException();
     public ValueTask WriteAsync(string lease, ReadOnlyMemory<byte> bytes, CancellationToken ct) => throw new NotSupportedException();
     public ValueTask ResizeAsync(string lease, TerminalSize size, CancellationToken ct) => throw new NotSupportedException();

@@ -11,7 +11,7 @@ using TerminalDeck.Core.Storage;
 namespace TerminalDeck.Core.Tests.Remote;
 
 // The phone features a Mac serves, on Windows (windows-phone-features, 1 Nov 2026).
-public sealed class PhoneHostFeaturesTests
+public sealed partial class PhoneHostFeaturesTests
 {
   private sealed class TrustStore : IDeviceTrustPersistence
   { private IReadOnlyList<StoredDevice> devices = []; public IReadOnlyList<StoredDevice> Load() => devices; public void Save(IReadOnlyList<StoredDevice> next) => devices = next; }
@@ -40,6 +40,13 @@ public sealed class PhoneHostFeaturesTests
     public event Action? Changed;
     public void Raise() => Changed?.Invoke();
     public bool Broken;
+    public Exception? StartFailure;
+    public int Starts;
+    public List<AccountProfile> LoginChoices = [];
+    public HashSet<string> SharedAccounts = [];
+    public TaskCompletionSource? AttachEntered;
+    public TaskCompletionSource? FinishAttach;
+    public Func<string, KeeperRemoteAttachment>? AttachmentFactory;
     public IChatSessions? Engine;
     public string ChatFolder = "C:\\Work\\Sample";
     public Func<ApprovedDevice, IReadOnlyList<string>, CancellationToken, ValueTask<ChatAttachmentData[]>>? LoadAttachments;
@@ -53,18 +60,32 @@ public sealed class PhoneHostFeaturesTests
     public bool MayStartIn(ApprovedDevice device, string folder) => folder == ChatFolder;
     public ValueTask<SessionRecord> StartTerminalAsync(string provider, string folder, string? accountId, CancellationToken ct)
     {
+      if (StartFailure is { } failure) throw failure;
+      Starts++;
       var row = Session(Guid.NewGuid().ToString(), provider, SessionState.Running); Terminal.Add(row); return ValueTask.FromResult(row);
     }
-    public ValueTask<ChatRecord> StartChatAsync(string provider, string folder, string? accountId, ChatOptions options, AiPermissionMode? mode, CancellationToken ct) => throw new NotSupportedException();
+    public ValueTask<ChatRecord> StartChatAsync(string provider, string folder, string? accountId, ChatOptions options, AiPermissionMode? mode, CancellationToken ct)
+    {
+      if (StartFailure is { } failure) throw failure;
+      Starts++;
+      var row = PhoneHostFeaturesTests.Chat(Guid.NewGuid().ToString(), false) with { Definition = new(Guid.NewGuid().ToString(), provider, folder, "Test chat", accountId ?? "fixture", "fixture-home", options) };
+      Chat.Add(row); return ValueTask.FromResult(row);
+    }
     public ValueTask CloseAsync(string id, CancellationToken ct) { Closed.Add(id); return ValueTask.CompletedTask; }
     public ValueTask RenameAsync(string id, string title, CancellationToken ct) => ValueTask.CompletedTask;
-    public ValueTask<KeeperRemoteAttachment> AttachAsync(string id, CancellationToken ct) =>
-      ValueTask.FromResult(new KeeperRemoteAttachment(new QuietStream(), new SessionSnapshot(7, Terminal.Single(s => s.Definition.Id == id), "PS C:\\Work\\Sample> ")));
+    public async ValueTask<KeeperRemoteAttachment> AttachAsync(string id, CancellationToken ct)
+    {
+      AttachEntered?.TrySetResult();
+      if (FinishAttach is { } finish) await finish.Task.WaitAsync(ct);
+      if (AttachmentFactory is { } make) return make(id);
+      return new KeeperRemoteAttachment(new QuietStream(), new SessionSnapshot(7, Terminal.Single(s => s.Definition.Id == id), "PS C:\\Work\\Sample> "));
+    }
     public ValueTask WriteAsync(string id, string data, CancellationToken ct) { Written.Add(id + ":" + data); return ValueTask.CompletedTask; }
     public ValueTask ResizeAsync(string id, TerminalSize size, CancellationToken ct) => ValueTask.CompletedTask;
     public IChatSessions? ChatEngine => Engine;
-    public IReadOnlyList<AccountProfile> Accounts() => [];
-    public AccountProfile? PreferredAccount(string provider, string folder) => null;
+    public IReadOnlyList<AccountProfile> Accounts() => LoginChoices;
+    public bool MayUseAccount(ApprovedDevice device, string account) => ReachAdmission.IsHostId(device.Id) || SharedAccounts.Contains(account);
+    public AccountProfile? PreferredAccount(string provider, string folder) => LoginChoices.FirstOrDefault(a => a.Provider == provider);
     public AiPermissionMode NewChatPermission(string provider) => AiPermissionMode.Ask;
   }
 
@@ -74,7 +95,10 @@ public sealed class PhoneHostFeaturesTests
     {
       ["at"] = 1, ["cpu"] = new JsonObject { ["total"] = 12.5, ["cores"] = new JsonArray(10.0, 15.0), ["count"] = 2 },
       ["memory"] = new JsonObject { ["used"] = 4L << 30, ["total"] = 16L << 30, ["pressure"] = "normal", ["swapUsed"] = 0, ["swapTotal"] = 0 },
-      ["load"] = null, ["disk"] = new JsonObject { ["free"] = 1, ["total"] = 2 }, ["net"] = new JsonObject { ["in"] = null, ["out"] = null }, ["busy"] = false
+      ["load"] = null, ["disk"] = new JsonObject { ["free"] = 1, ["total"] = 2 }, ["net"] = new JsonObject { ["in"] = null, ["out"] = null }, ["busy"] = false,
+      ["topCPU"] = new JsonArray(new JsonObject { ["name"] = "Private owner app" }),
+      ["topMemory"] = new JsonArray(new JsonObject { ["name"] = "Private owner app" }),
+      ["sessions"] = new JsonArray(new JsonObject { ["title"] = "Private owner session" })
     };
   }
 
@@ -103,12 +127,14 @@ public sealed class PhoneHostFeaturesTests
     public Screen Screen { get; } = new();
     public PhoneHostFeatures App { get; }
     public List<JsonElement> Pushed { get; } = [];
-    public Fixture(PhoneAccess access)
+    private readonly bool ownAccount;
+    public Fixture(PhoneAccess access, bool ownAccount = false, IPhoneHostWorkspace? workspace = null)
     {
+      this.ownAccount = ownAccount;
       Pair = Trust.Redeem(Trust.Pairing.Create().Code, "Synthetic iPhone", "ios", Key); Trust.Approve(Pair.DeviceId, access);
       // §11.7: H.264 on a direct link (the fixture's phone has one).
       var screens = new PhoneScreens(Screen, () => true, "off", () => [], (_, _, _, _, _) => ValueTask.FromResult("Sent.")) { Video = new FakeScreenVideo(), HasLink = _ => true };
-      App = new(new PhoneLink(Trust, "DESKTOP-TEST", "0.20.2.8", new NoSessions()), Trust, Host, new Activity(), screens);
+      App = new(new PhoneLink(Trust, "DESKTOP-TEST", "0.20.2.8", new NoSessions()), Trust, Host, new Activity(), screens, workspace);
       App.SetPublisher((_, bytes, _) => { lock (Pushed) Pushed.Add(Parse(bytes)); return ValueTask.CompletedTask; });
     }
     public async Task<(JsonElement[] Frames, bool Close)> Send(object value)
@@ -116,8 +142,11 @@ public sealed class PhoneHostFeaturesTests
       var reply = await App.ReceiveAsync("phone", Key, JsonSerializer.SerializeToUtf8Bytes(value), default);
       return (reply.Messages.Select(Parse).ToArray(), reply.Close);
     }
-    public Task<(JsonElement[] Frames, bool Close)> Hello() =>
-      Send(new { t = "hello", protocol = 1, token = Pair.Credential, device = new { name = "Synthetic iPhone", platform = "ios" }, capabilities = new[] { "device.access" } });
+    public Task<(JsonElement[] Frames, bool Close)> Hello()
+    {
+      if (ownAccount) Trust.AdmitReachChannel("phone", new("owner", "Own phone", "ios", Key, false));
+      return Send(new { t = "hello", protocol = 1, token = ownAccount ? "reach:owner" : Pair.Credential, device = new { name = "Synthetic iPhone", platform = "ios" }, capabilities = new[] { "device.access" } });
+    }
     public void Dispose() => App.Dispose();
   }
 
@@ -234,7 +263,10 @@ public sealed class PhoneHostFeaturesTests
     const string id = "11111111-1111-1111-1111-111111111111";
     f.Host.Terminal.Add(Session(id, "shell", SessionState.Running)); f.Host.Shared.Add(id);
     await f.Hello();
-    var (frames, _) = await f.Send(new { t = "attach", id, cols = 80, rows = 24 });
+    var (reply, _) = await f.Send(new { t = "attach", id, cols = 80, rows = 24 });
+    Assert.Empty(reply);
+    await WaitForPublishedAsync(f, 3);
+    JsonElement[] frames; lock (f.Pushed) frames = f.Pushed.ToArray();
     Assert.Equal(["attached", "output", "status"], frames.Select(m => m.GetProperty("t").GetString()));
     Assert.True(frames[1].GetProperty("replay").GetBoolean());
     Assert.Equal("PS C:\\Work\\Sample> ", frames[1].GetProperty("data").GetString());
@@ -248,6 +280,16 @@ public sealed class PhoneHostFeaturesTests
     Assert.Equal("unauthorized", Assert.Single(outside).GetProperty("code").GetString());
     var (closed, _) = await f.Send(new { t = "close", id });
     Assert.Equal("closed", Assert.Single(closed).GetProperty("t").GetString()); Assert.Equal(id, Assert.Single(f.Host.Closed));
+  }
+
+  private static async Task WaitForPublishedAsync(Fixture fixture, int count)
+  {
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+    while (true)
+    {
+      lock (fixture.Pushed) if (fixture.Pushed.Count >= count) return;
+      await Task.Delay(5, deadline.Token);
+    }
   }
 
   [Fact]

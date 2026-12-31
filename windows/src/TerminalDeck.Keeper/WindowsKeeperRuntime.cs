@@ -153,7 +153,10 @@ public sealed class WindowsKeeperRuntime
     var terminalPipe = new KeeperPipeServer(root, new(Sessions, credential, "0.1.0-windows", ShutdownIdle, PrepareUpdate)).RunAsync(serving.Token);
     var hootPipe = new TerminalDeck.Platform.Windows.Hoot.HootPipeServer(root, hoot, credential).RunAsync(serving.Token);
     var taskCoordinator = new TerminalDeck.Platform.Windows.Tasks.KeeperTaskCoordinator(root, Sessions, chats, hoot).RunAsync(serving.Token);
-    var services = new[] { chatPipe, terminalPipe, hootPipe, taskCoordinator };
+    // A last-window close can predate every server above. Only after startup
+    // and chat recovery are whole may its durable idle request be evaluated.
+    var idleClose = KeeperIdleClose.WatchAsync(Path.Combine(root.DirectoryPath, "keeper"), ShutdownIdle, serving.Token);
+    var services = new[] { chatPipe, terminalPipe, hootPipe, taskCoordinator, idleClose };
     try { await Task.WhenAny(services); }
     finally
     {

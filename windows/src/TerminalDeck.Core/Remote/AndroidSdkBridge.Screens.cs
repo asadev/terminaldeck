@@ -15,8 +15,41 @@ public sealed partial class AndroidSdkBridge
     if (width is < 1 or > 8192 || height is < 1 or > 8192 || (long)width * height > 16_000_000) throw new PhoneRefusal("unavailable", "The Android picture size is not supported.");
     return (width, height);
   }
-  private async ValueTask<string> TextAsync(string id, string[] args, CancellationToken ct) => Encoding.UTF8.GetString(await RunAsync(Adb, For(id, args), 2_000_000, 12, ct)).Trim();
+  private async ValueTask<string> TextAsync(string id, string[] args, CancellationToken ct, int seconds = 12) => Encoding.UTF8.GetString(await RunAsync(Adb, For(id, args), 2_000_000, seconds, ct)).Trim();
   public async ValueTask<bool> BootedAsync(string id, CancellationToken ct) => await TextAsync(id, ["shell", "getprop", "sys.boot_completed"], ct) == "1";
+  public async ValueTask ShowHomeAsync(string id, CancellationToken ct) =>
+    _ = await TextAsync(id, ["shell", "am", "start", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"], ct);
+  public async ValueTask<bool> HomeReadyAsync(string id, CancellationToken ct)
+  {
+    try {
+      if (!await BootedAsync(id, ct)) return false;
+      var home = await TextAsync(id, ["shell", "cmd", "package", "resolve-activity", "--brief", "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME"], ct);
+      var activities = await TextAsync(id, ["shell", "dumpsys", "activity", "activities"], ct);
+      if (!HomeIsForeground(home, activities)) return false;
+      var picture = await ScreenshotAsync(id, ct);
+      _ = PngSize(picture);
+      if (picture.Length < 45 || !picture.AsSpan(picture.Length - 12).SequenceEqual(new byte[] { 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130 })) return false;
+      return true;
+    }
+    catch (PhoneRefusal) when (!ct.IsCancellationRequested) { return false; }
+  }
+  internal static bool HomeIsForeground(string resolved, string activities)
+  {
+    static string Canonical(Match match) {
+      var package = match.Groups[1].Value; var activity = match.Groups[2].Value;
+      return package + "/" + (activity.StartsWith('.') ? package + activity : activity);
+    }
+    const string component = @"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+)/([A-Za-z0-9_.$]+)";
+    var homes = Regex.Matches(resolved, @"(?m)^\s*" + component + @"\s*$");
+    if (homes.Count != 1) return false;
+    var expected = Canonical(homes[0]);
+    foreach (var line in activities.Split('\n'))
+      if (line.Contains("mResumedActivity:", StringComparison.Ordinal) || line.Contains("topResumedActivity=", StringComparison.Ordinal)) {
+        var foreground = Regex.Match(line, component);
+        if (foreground.Success && Canonical(foreground) == expected) return true;
+      }
+    return false;
+  }
   public ValueTask<byte[]> ScreenshotAsync(string id, CancellationToken ct) => RunAsync(Adb, For(id, "exec-out", "screencap", "-p"), 32_000_000, 6, ct);
   public async ValueTask InputAsync(string id, ScreenInput input, int width, int height, CancellationToken ct)
   {
@@ -68,7 +101,8 @@ public sealed partial class AndroidSdkBridge
     if (install is not null) {
       var path = Path.GetFullPath(install);
       if (!path.EndsWith(".apk", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) throw new PhoneRefusal("bad-message", "Choose an APK file on this PC.");
-      var result = await TextAsync(id, ["install", "-r", path], ct);
+      // APK transfer and Android package verification can take minutes. Keep this bounded and caller-cancellable.
+      var result = await TextAsync(id, ["install", "-r", path], ct, seconds: 300);
       if (!result.Contains("Success", StringComparison.Ordinal)) throw new PhoneRefusal("unavailable", "Android did not install the app.");
     }
     if (app == "settings") { await TextAsync(id, ["shell", "am", "start", "-a", "android.settings.SETTINGS"], ct); return; }

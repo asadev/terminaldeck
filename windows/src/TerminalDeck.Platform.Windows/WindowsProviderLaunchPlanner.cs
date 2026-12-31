@@ -11,7 +11,7 @@ public sealed class WindowsProviderLaunchPlanner(AppDataRoot root, string toolsD
     var folders = environment.TryGetValue("PATH", out var path) ? path.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Where(Path.IsPathFullyQualified) : [];
     return folders.Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PowerShell", "7")).Select(folder => Path.Combine(folder, "pwsh.exe")).FirstOrDefault(File.Exists);
   }
-  public ProcessLaunch Plan(SessionRecord session, bool resume)
+  public ProcessLaunch Plan(SessionRecord session, bool resume, bool includeAppTools = true, bool terminalHelper = true)
   {
     var definition = session.Definition; definition.Validate();
     if (!Directory.Exists(definition.Cwd)) throw new ArgumentException("Choose an existing working folder.");
@@ -33,7 +33,9 @@ public sealed class WindowsProviderLaunchPlanner(AppDataRoot root, string toolsD
         TerminalShells.PowerShell7 => FindPowerShell7(environment) ?? throw new ArgumentException("PowerShell 7 is not installed. Choose another shell in Settings → General."),
         _ => Path.Combine(system, "WindowsPowerShell", "v1.0", "powershell.exe")
       };
-      return new(executable, definition.Shell == TerminalShells.CommandPrompt ? [] : ["-NoLogo", "-NoProfile"], environment, definition.Cwd);
+      // This is the person's interactive terminal. Their profile supplies their
+      // prompt, aliases and shell setup just as it does in a normal terminal.
+      return new(executable, definition.Shell == TerminalShells.CommandPrompt ? [] : ["-NoLogo"], environment, definition.Cwd);
     }
     if (definition.AccountId is null || !Guid.TryParseExact(definition.AccountId, "N", out _))
       throw new ArgumentException("Choose an isolated account before starting this AI.");
@@ -44,11 +46,12 @@ public sealed class WindowsProviderLaunchPlanner(AppDataRoot root, string toolsD
     var home = AccountHome(definition.Provider, homeId);
     if (homeId != TerminalDeck.Core.Accounts.AccountHomes.ExistingLogin) WindowsPrivateDirectory.Ensure(home);
     // Do not allow inherited API keys or config pointers to cross account homes.
+    foreach (var (name, value) in ProjectMcpEnvironment.Read(root, definition.Cwd)) environment[name] = value;
     environment = TerminalDeck.Core.Accounts.AccountEnvironment.Apply(definition.Provider, home, environment);
     // An API-key account adds its own key (from Windows Credential Manager) and endpoint.
-    var api = Accounts.WindowsApiAccountLaunch.Apply(root, definition.Provider, homeId, environment);
+    var api = Accounts.WindowsApiAccountLaunch.Apply(root, definition.Provider, homeId, environment, definition.Permission,
+      terminalHelper && definition.Purpose is null);
     environment = new Dictionary<string, string>(api.Environment, StringComparer.OrdinalIgnoreCase);
-    foreach (var (name, value) in ProjectMcpEnvironment.Read(root, definition.Cwd)) environment[name] = value;
     environment["DECK_SESSION_ID"] = definition.Id;
     var arguments = new List<string>(api.Arguments);
     if (definition.Purpose == "sign-in")
@@ -87,8 +90,10 @@ public sealed class WindowsProviderLaunchPlanner(AppDataRoot root, string toolsD
       else arguments.AddRange(["--approval-mode", definition.Permission switch { "plan" => "plan", "auto" or "acceptEdits" => "auto_edit", "bypass" => "yolo", _ => "default" }]);
     }
     if (definition.Provider == "claude" && definition.Purpose != "sign-in") arguments.InsertRange(0, ExtraFolderArguments(definition.Cwd));
-    if (definition.RequiresDeckTools && definition.Provider == "gemini") environment = new Dictionary<string, string>(AgentGeminiTools.EnvironmentFor(root, definition.Id, environment, definition.AddonsOff), StringComparer.OrdinalIgnoreCase);
-    if (definition.RequiresDeckTools) arguments.AddRange(AgentAddonLaunch.OwnTools(root, definition.Provider, definition.Id));
+    // Every signed-in AI session gets the app's door. Efficiency settings only
+    // restrict extra add-ons; they never decide whether the app's tools exist.
+    if (includeAppTools && definition.Purpose is null && definition.Provider == "gemini") environment = new Dictionary<string, string>(AgentGeminiTools.EnvironmentFor(root, definition.Id, environment, definition.AddonsOff), StringComparer.OrdinalIgnoreCase);
+    if (includeAppTools && definition.Purpose is null) arguments.AddRange(AgentAddonLaunch.OwnTools(root, definition.Provider, definition.Id));
     if (definition.AddonsOff)
     {
       var restrictions = definition.Provider == "codex"
@@ -107,12 +112,28 @@ public sealed class WindowsProviderLaunchPlanner(AppDataRoot root, string toolsD
     var fresh = Accounts.WindowsAiEnvironment.Read();
     var launchEnvironment = new Dictionary<string, string>(environment, StringComparer.OrdinalIgnoreCase) { ["PATH"] = fresh["PATH"] };
     var search = Accounts.WindowsAiEnvironment.Search(toolsDirectory, fresh);
-    (string Executable, string[] Prefix) resolved;
-    // An explicit app-owned tools tree (also used by isolated fixtures) wins
-    // before normal discovery. Never accidentally replace a fixture with a real CLI.
-    try { resolved = InstalledAiResolver.Resolve(provider, new([toolsDirectory], [Path.Combine(toolsDirectory, "node_modules")], search.NodeDirectories)); }
-    catch (IOException) { resolved = InstalledAiResolver.Resolve(provider, search); }
+    var resolved = ResolveInstallation(provider, toolsDirectory, search,
+      provider == "gemini" && string.Equals(Path.GetFullPath(toolsDirectory), Path.GetFullPath(BundledToolsDirectory), StringComparison.OrdinalIgnoreCase));
     return new(resolved.Executable, resolved.Prefix.Concat(arguments).ToArray(), launchEnvironment, cwd);
+  }
+  public static (string Executable, string[] Prefix) ResolveInstallation(string provider, string tools, AiInstallSearch search, bool preferCurrentGemini)
+  {
+    var packages = Path.Combine(tools, "node_modules");
+    if (provider == "gemini" && preferCurrentGemini)
+    {
+      // Install/Update runs npm -g. A bundled CLI is only a fallback after that
+      // installation; both --version and readiness use this same fresh choice.
+      var current = search with
+      {
+        Directories = search.Directories.Where(path => !string.Equals(path, tools, StringComparison.OrdinalIgnoreCase)).ToArray(),
+        PackageRoots = search.PackageRoots.Where(path => !string.Equals(path, packages, StringComparison.OrdinalIgnoreCase)).ToArray()
+      };
+      try { return InstalledAiResolver.Resolve(provider, current); }
+      catch (ProviderUnavailableException) { /* The bundled copy still works before a global installation exists. */ }
+    }
+    // An explicitly supplied tools tree belongs to the caller (including tests).
+    try { return InstalledAiResolver.Resolve(provider, new([tools], [packages], search.NodeDirectories)); }
+    catch (ProviderUnavailableException) { return InstalledAiResolver.Resolve(provider, search); }
   }
   // A project's other folders (the home folder holds the team's .claude): Claude
   // loads their skills and may work in them. "--add-dir=" keeps the variadic option

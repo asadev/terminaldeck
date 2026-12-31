@@ -46,6 +46,20 @@ internal sealed class ApiAccountCloudDoor(ApiAccountService service, AccountServ
     try { return Encoding.UTF8.GetString(bytes); } finally { CryptographicOperations.ZeroMemory(bytes); }
   }
   public async Task<string?> CloudKeyAsync(string accountId) => Find(accountId) is { } row ? await KeyAsync(row) : null;
+  public Task<string?> CloudChangeMarkAsync()
+  {
+    try
+    {
+      var rows = accounts.List().Where(a => a.Authentication == AccountAuthentication.ApiKey).OrderBy(a => a.Id, StringComparer.Ordinal).Select(a =>
+      {
+        var info = new FileInfo(ApiAccountFiles.PathFor(root, a.HomeId));
+        return a.Id + "\n" + a.Name + "\n" + a.CredentialReference + "\n" + (info.Exists
+          ? info.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + info.LastWriteTimeUtc.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) : "missing");
+      });
+      return Task.FromResult<string?>(Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", rows)))));
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return Task.FromResult<string?>(null); }
+  }
 
   public async Task CloudCreateAsync(string accountId, string name, CloudKeysApiValue value)
   {
@@ -86,8 +100,8 @@ internal sealed class ApiAccountCloudDoor(ApiAccountService service, AccountServ
     {
       if (Find(accountId) is not { } row) return true;
       if (await KeyAsync(row) != expectingKey) return false;
-      // A session running as it keeps it (the removal is closed as not applied).
-      if (inUse(row.Id)) return false;
+      // Busy is temporary; false is reserved for a value changed here.
+      if (inUse(row.Id)) throw new CloudFailure("unavailable");
       await service.RemoveHereAsync(row.Id, inUse);
       return Find(accountId) is null;
     }
@@ -100,7 +114,8 @@ internal sealed class ApiAccountCloudDoor(ApiAccountService service, AccountServ
     try
     {
       if (Find(accountId) is not { } row || ApiAccountFiles.Read(root, row.HomeId) is not { RequiresKey: true } connection) return false;
-      if (await KeyAsync(row) != expectingKey || inUse(row.Id)) return false;
+      if (await KeyAsync(row) != expectingKey) return false;
+      if (inUse(row.Id)) throw new CloudFailure("unavailable");
       ApiKinds.ValidateKey(key);
       var bytes = Encoding.UTF8.GetBytes(key);
       string reference;
@@ -109,6 +124,22 @@ internal sealed class ApiAccountCloudDoor(ApiAccountService service, AccountServ
       await accounts.SetApiStateAsync(row.Id, true, reference);
       if (connection.CredentialReference is { } old) try { await credentials.DeleteAsync(old); } catch (Exception) { }
       return await KeyAsync(row) == key;
+    }
+    finally { turn.Release(); }
+  }
+
+  public async Task<bool> CloudUpdateAsync(string accountId, string name, string? model, string expectingKey)
+  {
+    await turn.WaitAsync();
+    try
+    {
+      if (Find(accountId) is not { } row || ApiAccountFiles.Read(root, row.HomeId) is not { RequiresKey: true } connection) return false;
+      if (await KeyAsync(row) != expectingKey) return false;
+      if (inUse(row.Id)) throw new CloudFailure("unavailable");
+      if (connection.Model != model)
+        await service.UpdateAsync(row.Id, new(connection.Kind, connection.BaseUrl, connection.WorkspaceId, model), null);
+      if (row.Name != name) await accounts.RenameAsync(row.Id, name);
+      return true;
     }
     finally { turn.Release(); }
   }

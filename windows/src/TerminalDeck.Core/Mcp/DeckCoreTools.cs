@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using TerminalDeck.Core.Accounts;
+using TerminalDeck.Core.Chats;
 using TerminalDeck.Core.Remote;
 using TerminalDeck.Core.Sessions;
 
@@ -22,7 +23,7 @@ public static class DeckCoreTools
 {
   public static void RegisterSessions(McpDoor door, SessionKeeper keeper, AccountService accounts, IDeckSessionStarter? starter = null)
   {
-    door.Register("sessions.list", (c, a, ct) => Result(keeper.List().Where(s => c.Has("sessions", s.Definition.Id) && (Text(a, "cwd") is not { } folder || s.Definition.Cwd == folder)).Select(View)));
+    door.Register("sessions.list", (c, a, ct) => Result(VisibleSessions(c, keeper.List(), a).Select(View)));
     door.Register("sessions.get", (c, a, ct) => { var id = Required(a, "sessionId"); c.Require("sessions", id); return Result(View(keeper.Get(id))); });
     door.Register("sessions.screen", (c, a, ct) => { var id = Required(a, "sessionId"); c.Require("sessions", id); return Result(new { screen = TerminalReplayText.WithoutControlStrings(keeper.Get(id).Replay), source = "terminal-replay", partial = true }); });
     door.Register("sessions.rename", async (c, a, ct) =>
@@ -66,6 +67,14 @@ public static class DeckCoreTools
       return JsonSerializer.SerializeToElement(View(row));
     });
   }
+  public static IReadOnlyList<SessionRecord> VisibleSessions(McpCallContext context, IReadOnlyList<SessionRecord> sessions, JsonElement arguments)
+  {
+    var requested = sessions.Where(s => SessionRows.InFolder(arguments, s.Definition.Cwd)).ToArray();
+    context.NoteOmittedSessions(requested.Count(s => s.State != SessionState.Exited && s.Definition.Purpose is null && !context.Has("sessions", s.Definition.Id)));
+    return requested.Where(s => context.Has("sessions", s.Definition.Id)).ToArray();
+  }
+  public static int OmittedChats(McpGrant grant, JsonElement arguments, IReadOnlyList<ChatRecord> chats) => chats.Count(chat => !chat.Ended &&
+    SessionRows.InFolder(arguments, chat.Definition.Cwd) && (!grant.Has("sessions", chat.Definition.Id) || !grant.Has("accounts", chat.Definition.AccountId) || !grant.Has("folders", chat.Definition.Cwd)));
   public static void RegisterAccounts(McpDoor door, AccountService accounts, SessionKeeper keeper, IAccountHomeRemoval? files = null)
   {
     door.Register("accounts.list", (c, a, ct) => Result(accounts.List(Text(a, "agent")).Where(p => c.Has("accounts", p.Id)).Select(AccountView)));

@@ -122,13 +122,15 @@ public sealed class CloudAnnounce
   public bool EveryDeviceUnderstands(string feature, int format)
   {
     if (computers() is not { Count: > 0 } list || deviceId() is not { } me || !list.Contains(me.ToLowerInvariant()) || serviceNow() is not { } now) return false;
-    return list.All(d => Fresh(Setting(FeatureKey(feature, d)), format, now));
+    // Each reader parks kinds it cannot understand. An absent or older peer cannot hold this PC's work back.
+    // Keep the complete account membership check and this PC's freshness; delete-rule compatibility is separate.
+    return Fresh(Setting(FeatureKey(feature, me)), format, now);
   }
   /// The computers with no fresh announcement of `feature` (a page line names them). Empty when nothing is known.
   public IReadOnlyList<string> DevicesWaiting(string feature, int format)
   {
-    if (computers() is not { } list || serviceNow() is not { } now) return [];
-    return list.Where(d => !Fresh(Setting(FeatureKey(feature, d)), format, now)).ToArray();
+    if (computers() is not { } list || deviceId() is not { } me || !list.Contains(me.ToLowerInvariant()) || serviceNow() is not { } now) return [];
+    return Fresh(Setting(FeatureKey(feature, me)), format, now) ? [] : [me.ToLowerInvariant()];
   }
 
   /// The delete-rule gate (J-1's `none` counts as announced): "Cloud" deletes and the new form travel only while open.

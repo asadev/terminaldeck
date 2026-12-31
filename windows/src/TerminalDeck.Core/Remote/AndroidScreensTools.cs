@@ -11,10 +11,12 @@ public static class AndroidScreensTools
     foreach (var tool in Ids) door.Register(tool, async (context, args, ct) => {
       await context.EnsureCurrentAsync(ct);
       if (tool == "devices.list") {
+        if (!McpCallerScopes.CanListAndroidScreens(context.Grant, screens.Devices.Select(d => d.Id)))
+          throw new McpRefusal("This caller cannot use Android screens. Ask the owner to allow device access.");
         await screens.RefreshAsync(ct);
         return JsonSerializer.SerializeToElement(new { devices = screens.Devices.Where(d => context.Has("devices", d.Id)).Select(d => new { id = d.Id, name = d.Name, platform = "android", kind = d.Kind, state = d.State, runtime = d.Runtime, available = d.Running, canBoot = d.CanStart, canShutDown = d.CanStop, user = screens.Uses.Current(d.Id, DateTimeOffset.UtcNow) }) });
       }
-      if (Text(args, "sessionId") is { } session && session != context.Grant.SessionId) throw new McpRefusal("Windows does not attach an Android screen to another session's phone panel. Name deviceId to use Screens.");
+      if (Text(args, "sessionId") is not null) throw new McpRefusal("Windows uses deviceId on Screens. Omit sessionId; a session phone panel is not supported here.");
       if (screens.Devices.Count == 0) await screens.RefreshAsync(ct);
       var id = Text(args, "deviceId");
       if (id is null && tool is "devices.open_app" or "devices.record" or "devices.recording")
@@ -23,6 +25,7 @@ public static class AndroidScreensTools
       context.Require("devices", device.Id);
       if (tool == "devices.open_app" && (Bool(args, "reset") || Bool(args, "restart") || Bool(args, "uninstall")) && string.IsNullOrWhiteSpace(Text(args, "app")))
         throw new McpRefusal("Name an app to reset, restart or uninstall it.");
+      ValidateArguments(tool, args);
       var bridge = screens.Bridge;
       void Used(string action, double? x = null, double? y = null) => screens.Uses.Note(device.Id, context.Grant.CallerId, callerName(context.Grant), action, DateTimeOffset.UtcNow, x, y);
       if (tool == "devices.open") {
@@ -39,9 +42,14 @@ public static class AndroidScreensTools
         device = await screens.PowerAsync(device, ct);
       }
       if (!device.Running) throw new McpRefusal(device.Subtitle);
-      if (tool == "devices.screenshot") { var path = await screens.PictureAsync(device.Id, ct); Used("took a picture"); return JsonSerializer.SerializeToElement(new { path }); }
-      if (tool == "devices.recording") return JsonSerializer.SerializeToElement(new { deviceId = device.Id, recording = screens.Recording(device.Id) });
-      if (tool == "devices.record") { var start = Text(args, "action") == "start"; var path = await screens.RecordAsync(device.Id, start, ct); Used(start ? "started recording" : "saved a recording"); return JsonSerializer.SerializeToElement(new { deviceId = device.Id, recording = screens.Recording(device.Id), path }); }
+      if (tool == "devices.screenshot") {
+        var path = await screens.PictureAsync(device.Id, ct);
+        var savedPicture = await File.ReadAllBytesAsync(path, ct);
+        Used("took a picture");
+        return JsonSerializer.SerializeToElement(new { path, mimeType = "image/png", data = Convert.ToBase64String(savedPicture) });
+      }
+      if (tool == "devices.recording") return JsonSerializer.SerializeToElement(new { deviceId = device.Id, recording = screens.Recording(device.Id), pendingSave = screens.PendingRecording(device.Id), path = screens.LastRecordingPath(device.Id), error = screens.LastRecordingError(device.Id) });
+      if (tool == "devices.record") { if (Text(args, "action") is not ("start" or "stop")) throw new McpRefusal("Choose start or stop for a recording."); var start = Text(args, "action") == "start"; var path = await screens.RecordAsync(device.Id, start, ct); Used(start ? "started recording" : "saved a recording"); return JsonSerializer.SerializeToElement(new { deviceId = device.Id, recording = screens.Recording(device.Id), path }); }
       if (tool == "devices.set") {
         var look = Text(args, "appearance");
         double? size = Text(args, "textSize") switch { "small" => .85, "default" => 1, "large" => 1.15, "extra-large" => 1.3, "largest" => 1.5, _ => null };
@@ -62,8 +70,9 @@ public static class AndroidScreensTools
         var elements = tree.Elements.Where(e => Matches(e, args)).ToArray();
         if (tool != "devices.tap") return JsonSerializer.SerializeToElement(new { deviceId = device.Id, elements = elements.Take(args.TryGetProperty("limit", out var limit) ? Math.Clamp(limit.GetInt32(), 1, 250) : 100), note = tree.Note });
         if (elements.Length != 1) throw new McpRefusal("Choose one matching element, or give x and y.");
-        var e = elements[0]; var x = e.X + e.Width / 2; var y = e.Y + e.Height / 2;
-        await bridge.InputAsync(device.Id, new ScreenInput.Tap(x, y, Number(args, "holdMs", 0)), width, height, ct); Used("tapped", x, y); return JsonSerializer.SerializeToElement(new { tapped = true });
+        var taps = NamedTaps(elements[0], args);
+        foreach (var namedTap in taps) await bridge.InputAsync(device.Id, namedTap, width, height, ct);
+        Used("tapped", taps[0].X, taps[0].Y); return JsonSerializer.SerializeToElement(new { tapped = true });
       }
       ScreenInput input = tool switch {
         "devices.button" when Text(args, "rotate") is { } rotation => new ScreenInput.Rotate(rotation),
@@ -81,6 +90,36 @@ public static class AndroidScreensTools
       return JsonSerializer.SerializeToElement(new { done = true, deviceId = device.Id });
     });
   }
+  // Refuse options the Windows Android transport cannot honour before doing any device work.
+  private static void ValidateArguments(string tool, JsonElement args)
+  {
+    bool Has(string key) => args.TryGetProperty(key, out _);
+    if (tool is "devices.find" or "devices.tree" && Has("scope"))
+      throw new McpRefusal("Windows cannot choose an Android element scope. Omit scope to read the available labelled and clickable elements.");
+    if (tool == "devices.find" && (Has("waitFor") || Has("seconds")))
+      throw new McpRefusal("Windows cannot wait for Android elements. Omit waitFor and seconds to find the elements present now.");
+    if (tool == "devices.tap") {
+      if (Number(args, "count", 1) is not (1 or 2)) throw new McpRefusal("Choose a tap count of 1 or 2.");
+      if (Has("x") != Has("y")) throw new McpRefusal("Give both x and y coordinates, or choose an element by name, identifier or role.");
+      if (Has("x") && (Has("name") || Has("identifier") || Has("role") || Has("partial"))) throw new McpRefusal("Choose coordinates or an element selector for a tap, in separate calls.");
+    }
+    if (tool == "devices.button" && Has("button") && Has("rotate")) throw new McpRefusal("Choose a button or a rotation in separate calls.");
+    if (tool == "devices.swipe" && Has("direction") && (Has("from") || Has("to"))) throw new McpRefusal("Choose a swipe direction or from and to coordinates, in separate calls.");
+    if (tool == "devices.type" && args.TryGetProperty("modifiers", out var modifiers) && modifiers.GetArrayLength() > 0) {
+      if (!Has("key")) throw new McpRefusal("Modifiers need a key. Send text and modified keys in separate calls.");
+      if (Text(args, "key") == "select-all") throw new McpRefusal("select-all already uses Android's selection shortcut. Omit modifiers.");
+    }
+    if (tool == "devices.open_app") {
+      if (Bool(args, "apps") && (Has("app") || Has("installPath") || Has("url") || Bool(args, "reset") || Bool(args, "restart") || Bool(args, "uninstall")))
+        throw new McpRefusal("Keep app listing and app changes in separate calls.");
+      if (Text(args, "app") == "settings" && (Bool(args, "reset") || Bool(args, "restart") || Bool(args, "uninstall") || Has("url")))
+        throw new McpRefusal("Open Settings on its own. Reset, restart and uninstall require an Android package name; open links in a separate call.");
+      if (Bool(args, "uninstall") && !Has("installPath") && (Has("url") || Bool(args, "reset") || Bool(args, "restart")))
+        throw new McpRefusal("Keep uninstall and other app actions in separate calls, or name an installPath to reinstall the app first.");
+    }
+  }
+  internal static ScreenInput.Tap[] NamedTaps(ScreenElement element, JsonElement args) => Enumerable.Range(0, (int)Number(args, "count", 1))
+    .Select(_ => new ScreenInput.Tap(element.X + element.Width / 2, element.Y + element.Height / 2, Math.Clamp(Number(args, "holdMs", 0), 0, 5000))).ToArray();
   private static string? Text(JsonElement args, string key) => args.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
   private static bool Bool(JsonElement args, string key) => args.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.True;
   private static double Number(JsonElement args, string key, double fallback) => args.TryGetProperty(key, out var value) && value.TryGetDouble(out var number) && double.IsFinite(number) ? number : fallback;

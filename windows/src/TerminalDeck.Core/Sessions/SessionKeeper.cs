@@ -26,6 +26,8 @@ public sealed class SessionKeeper
   public const long OutputRunGapMs = 3000;
   public const long ConversationCheckMs = 15000;
   public Func<long> Clock { get; init; } = () => Environment.TickCount64;
+  public Func<long> WallClock { get; init; } = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+  public const long AutoRestartWindowMs = 10 * 60 * 1000;
   private volatile bool updating;
   public bool Updating => updating;
   // Signing in again can move an account's login to a newer folder (the old one
@@ -76,34 +78,91 @@ public sealed class SessionKeeper
 
   // Reopen targets one held row. Observe its lease first: a lost launch reply
   // must adopt the existing process, never create a second conversation.
-  public async ValueTask<SessionRecord> ReopenAsync(string id, CancellationToken cancellationToken = default)
+  public ValueTask<SessionRecord> ReopenAsync(string id, CancellationToken cancellationToken = default) => ReopenCoreAsync(id, false, cancellationToken);
+
+  // The existing "Start again here" action replaces only the run. Keeping the
+  // session identity keeps its tab, split position, project and final screen.
+  public async ValueTask<SessionRecord> StartAgainAsync(string id, CancellationToken ct = default)
+  {
+    await gate.WaitAsync(ct);
+    try
+    {
+      if (updating) throw new InvalidOperationException("The app is updating. Start this session after the update.");
+      var previous = Get(id);
+      if (previous.State != SessionState.Exited) throw new InvalidOperationException("This session has not ended.");
+      if (previous.PendingAccount is not null) throw new InvalidOperationException("This session’s account change has not finished.");
+      var observation = await ObserveForRestartAsync(previous with { RestartAfterExit = true }, ct);
+      if (observation.Presence != ProcessPresence.Dead) throw new IOException("This session’s old program has not closed yet. Its screen is kept.");
+      // Only restore a first prompt when the provider certainly saved no
+      // conversation. An uncertain or completed prompt is never resent.
+      var draft = previous.RestartDraft ?? (previous.Definition.Provider == "claude" && conversationFiles?.CanResume(previous.Definition) == false ? previous.Definition.InitialPrompt : null);
+      var declare = previous.Definition.Provider == "claude" && previous.Definition.Purpose is null && previous.Definition.ServerId is null;
+      var definition = previous.Definition with { ConversationId = declare ? Guid.NewGuid().ToString() : null, InitialPrompt = null, ResumeWithPrompt = false };
+      var next = FollowLogin(new SessionRecord(definition, Guid.NewGuid().ToString("N"), SessionState.Starting,
+        Replay: previous.Replay, ReplayPrefix: previous.Replay, CreatedAt: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        DeclaredConversation: declare, ReplaySize: previous.ReplaySize, RestartDraft: draft));
+      Commit(next, "reset", next.Replay);
+      return WithReplay(await EnsureAsync(next, false, ct));
+    }
+    finally { gate.Release(); }
+  }
+  private async ValueTask<SessionRecord> ReopenCoreAsync(string id, bool automatic, CancellationToken cancellationToken)
   {
     await gate.WaitAsync(cancellationToken);
     try
     {
       if (updating) throw new InvalidOperationException("The app is updating. Reopen this session after the update.");
-      var row = RawGet(id);
-      if (row.State != SessionState.Held) return WithReplay(row);
-      if (row.PendingAccount is not null) throw new InvalidOperationException("This session's account switch is still being recovered.");
-      var observation = await processes.ObserveAsync(row, cancellationToken);
-      if (observation.Presence != ProcessPresence.Dead)
-      {
-        Remember(row, observation); var adopted = Apply(row, observation); Commit(adopted, "status"); return WithReplay(adopted);
-      }
-      var next = row;
-      if (row.HasStarted)
-      {
-        var definition = row.Definition.Provider != "shell" ? FollowConversation(row, observation) : row.Definition;
-        var resume = definition.Provider != "shell" && definition.ConversationId is not null && CanResume(definition);
-        if (definition.Provider != "shell" && !resume)
-          throw new InvalidOperationException("This saved conversation is unavailable. Open Earlier chats to choose one.");
-        next = FollowLogin(row with { Definition = definition with { InitialPrompt = null } }) with
-        { CreationKey = Guid.NewGuid().ToString("N"), State = SessionState.Starting, HasStarted = false, Resume = resume, LeaseIdentity = null };
-        Commit(next, "status");
-      }
-      return WithReplay(await EnsureAsync(next.Resume ? FollowLogin(next) : next, next.Resume, cancellationToken));
+      return await ReopenHeldLockedAsync(RawGet(id), automatic, cancellationToken);
     }
     finally { gate.Release(); }
+  }
+
+  // Caller owns the keeper gate. Manual Continue bypasses the automatic quota,
+  // but never renews it; a restarted client inherits the same saved budget.
+  private async ValueTask<SessionRecord> ReopenHeldLockedAsync(SessionRecord row, bool automatic, CancellationToken ct,
+    ProcessObservation? alreadyObserved = null)
+  {
+    if (row.State != SessionState.Held || row.CloseRequested) return WithReplay(row);
+    if (row.PendingAccount is not null) throw new InvalidOperationException("This session's account switch is still being recovered.");
+    var allowed = !automatic || AutoRestartAvailable(row);
+    if (!allowed && row.RestartAfterExit) return WithReplay(row);
+    // A failed automatic launch may actually be alive after a lost reply.
+    // Adopt it even inside the quota; only another launch consumes an attempt.
+    var observation = alreadyObserved ?? await ObserveForRestartAsync(row, ct);
+    if (observation.Presence != ProcessPresence.Dead)
+    {
+      if (row.RestartAfterExit) return WithReplay(row);
+      Remember(row, observation); var adopted = Apply(row, observation); Commit(adopted, "status"); return WithReplay(adopted);
+    }
+    if (!allowed) return WithReplay(row);
+    var retryingAutomatic = row.AutoRestartHold;
+    if (automatic)
+    {
+      row = row with { AutoRestartedAt = WallClock(), AutoRestartHold = true };
+      Commit(row, "status"); // Durable before any new worker can be launched.
+    }
+    var next = row;
+    if (row.HasStarted || retryingAutomatic || automatic)
+    {
+      var definition = row.HasStarted && row.Definition.Provider != "shell" ? FollowConversation(row, observation) : row.Definition;
+      var resume = definition.Provider != "shell" && definition.ConversationId is not null && CanResume(definition);
+      // A Claude client can exit before writing its first transcript. Preserve
+      // the exact name using --session-id, as ordinary recovery already did.
+      var namedEmptyClaude = automatic && definition.Provider == "claude" && Guid.TryParse(definition.ConversationId, out _);
+      if (definition.Provider != "shell" && !resume && !namedEmptyClaude)
+        throw new InvalidOperationException("This saved conversation is unavailable. Open Earlier chats to choose one.");
+      next = FollowLogin(row with { Definition = definition with { InitialPrompt = null } }) with
+      { CreationKey = Guid.NewGuid().ToString("N"), State = SessionState.Starting, HasStarted = false, Resume = resume, LeaseIdentity = null,
+        ReplayPrefix = WithReplay(row).Replay, ExitCode = null, RestartAfterExit = false, AutoRestartHold = automatic };
+      Commit(next, "status");
+    }
+    return WithReplay(await EnsureAsync(next.Resume ? FollowLogin(next) : next, next.Resume, ct));
+  }
+  private bool AutoRestartAvailable(SessionRecord row)
+  {
+    if (row.AutoRestartedAt is not { } last) return true;
+    var now = WallClock();
+    return last >= 0 && now >= last && now - last >= AutoRestartWindowMs;
   }
 
   public async ValueTask ForgetHeldAsync(string id, CancellationToken cancellationToken = default)
@@ -126,18 +185,42 @@ public sealed class SessionKeeper
     await gate.WaitAsync(cancellationToken);
     try
     {
-      foreach (var pending in ledger.Sessions.Where(s => s.PendingAccount is not null).ToArray())
+      // An explicit close is durable before asking the worker. A lost quit reply must never become an automatic restart.
+      foreach (var closing in ledger.Sessions.Where(s => s.CloseRequested && s.State != SessionState.Exited).ToArray())
+      {
+        try { await FinishCloseAsync(closing, cancellationToken); }
+        catch (Exception ex) when (ex is IOException or TimeoutException)
+        { System.Diagnostics.Trace.TraceWarning("A saved session close is waiting for its worker ({0}).", ex.GetType().Name); }
+      }
+      foreach (var pending in ledger.Sessions.Where(s => s.PendingAccount is not null && !s.CloseRequested && s.State != SessionState.Exited).ToArray())
         await FinishAccountSwitchAsync(pending, cancellationToken);
+      var automaticRows = ledger.Sessions.Where(s => !s.CloseRequested && s.State != SessionState.Exited &&
+        (s.RestartAfterExit || s.AutoRestartHold)).ToArray();
+      var automaticIds = automaticRows.Select(s => s.Definition.Id).ToHashSet(StringComparer.Ordinal);
       // Discover/adopt every live lease before any provider resume is allowed.
       var observations = new List<(SessionRecord Row, ProcessObservation Observation)>();
-      foreach (var row in ledger.Sessions.Where(s => s.State != SessionState.Exited))
+      foreach (var row in ledger.Sessions.Where(s => s.State != SessionState.Exited && !s.CloseRequested))
         observations.Add((row, await processes.ObserveAsync(row, cancellationToken)));
       foreach (var (row, observation) in observations.Where(p => p.Observation.Presence != ProcessPresence.Dead))
       {
+        if (row.RestartAfterExit) continue;
         Remember(row, observation);
         Commit(Apply(row, observation), "status");
       }
-      foreach (var (row, _) in observations.Where(p => p.Observation.Presence == ProcessPresence.Dead))
+      foreach (var saved in automaticRows)
+      {
+        var current = RawGet(saved.Definition.Id);
+        if (current.State == SessionState.Running && !current.RestartAfterExit && !current.AutoRestartHold) continue;
+        var held = current.State == SessionState.Held ? current : current with { State = SessionState.Held };
+        if (held != current) Commit(held, "status");
+        var observed = observations.First(p => p.Row.Definition.Id == saved.Definition.Id).Observation;
+        // An ended host needs the fresh empty-lease retirement check. A failed
+        // launch already observed Dead/Unknown must not get another Ensure.
+        try { await ReopenHeldLockedAsync(held, true, cancellationToken, held.RestartAfterExit ? null : observed); }
+        catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException)
+        { System.Diagnostics.Trace.TraceWarning("An automatic session restart remains held ({0}).", ex.GetType().Name); }
+      }
+      foreach (var (row, _) in observations.Where(p => p.Observation.Presence == ProcessPresence.Dead && !automaticIds.Contains(p.Row.Definition.Id)))
       {
         // The program has gone (a reboot, or its worker ended): its transcripts say
         // which conversation it was in last.
@@ -149,9 +232,20 @@ public sealed class SessionKeeper
         }
         else if (row.Definition.Provider != "shell" && followed.ConversationId is not null)
         {
+          if (row.Definition.Purpose is null && row.Definition.ServerId is null && row.Definition.Provider is "claude" or "codex" or "gemini")
+          {
+            var held = row with { Definition = followed, State = SessionState.Held, RestartAfterExit = true };
+            Commit(held, "status");
+            try { await ReopenHeldLockedAsync(held, true, cancellationToken, new(ProcessPresence.Dead)); }
+            catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException)
+            { System.Diagnostics.Trace.TraceWarning("An automatic session restart remains held ({0}).", ex.GetType().Name); }
+            continue;
+          }
           // A Claude conversation with nothing saved yet starts again under its own name.
           var resume = CanResume(followed);
-          var pending = FollowLogin(row with { Definition = followed }) with { CreationKey = Guid.NewGuid().ToString("N"), State = SessionState.Starting, HasStarted = false, Resume = resume, LeaseIdentity = null };
+          var pending = FollowLogin(row with { Definition = followed with { InitialPrompt = null } }) with
+          { CreationKey = Guid.NewGuid().ToString("N"), State = SessionState.Starting, HasStarted = false, Resume = resume, LeaseIdentity = null,
+            ReplayPrefix = WithReplay(row).Replay, ExitCode = null, RestartAfterExit = false };
           Commit(pending, "status");
           await EnsureAsync(pending, resume, cancellationToken);
         }
@@ -159,6 +253,50 @@ public sealed class SessionKeeper
       }
     }
     finally { gate.Release(); }
+  }
+
+  // An ended program's worker can still be alive to serve its final screen. Retire that exact, proven-empty lease
+  // before choosing a fresh creation key. Unknown ownership is never permission to start another program.
+  private async ValueTask<ProcessObservation> ObserveForRestartAsync(SessionRecord row, CancellationToken ct)
+  {
+    var observed = await processes.ObserveAsync(row, ct);
+    if (!row.RestartAfterExit || observed.Presence != ProcessPresence.Live || row.LeaseIdentity is not { } lease) return observed;
+    if (!observed.Idle) return new(ProcessPresence.Unknown, lease);
+    try { await processes.QuitAsync(lease, ct); }
+    catch (Exception ex) when (ex is IOException or TimeoutException)
+    {
+      var after = await processes.ObserveAsync(row, ct);
+      if (after.Presence != ProcessPresence.Dead)
+      {
+        System.Diagnostics.Trace.TraceWarning("An ended session worker could not yet retire ({0}).", ex.GetType().Name);
+        return new(ProcessPresence.Unknown, lease);
+      }
+      return after;
+    }
+    for (var attempt = 0; attempt < 20; attempt++)
+    {
+      observed = await processes.ObserveAsync(row, ct);
+      if (observed.Presence == ProcessPresence.Dead) return observed;
+      await Task.Delay(50, ct);
+    }
+    return new(ProcessPresence.Unknown, lease);
+  }
+  private async ValueTask<bool> FinishCloseAsync(SessionRecord row, CancellationToken ct)
+  {
+    var observed = await processes.ObserveAsync(row, ct);
+    var lease = observed.LeaseIdentity ?? row.LeaseIdentity;
+    if (observed.Presence == ProcessPresence.Unknown || observed.Presence == ProcessPresence.Live && lease is null ||
+      row.LeaseIdentity is { } owned && observed.LeaseIdentity is { } candidate && candidate != owned)
+    { Commit(row with { State = SessionState.Held, CloseRequested = true }, "status"); return false; }
+    if (observed.Presence == ProcessPresence.Live && lease is not null)
+    {
+      try { await processes.QuitAsync(lease, ct); }
+      catch (Exception ex) when (ex is IOException or TimeoutException)
+      { if ((await processes.ObserveAsync(row, ct)).Presence != ProcessPresence.Dead) throw; }
+    }
+    Commit(Get(row.Definition.Id) with { State = SessionState.Exited, LeaseIdentity = null, CloseRequested = true, RestartAfterExit = false, AutoRestartHold = false,
+      PendingAccount = null, PendingAccountSwitch = null, AccountRollback = false }, "exit");
+    return true;
   }
 
   // A restarted AI session moves to its account's current login folder, carrying
@@ -230,6 +368,7 @@ public sealed class SessionKeeper
   {
     try
     {
+      conversationFiles?.PrepareLaunch(row.Definition);
       var observation = await processes.EnsureAsync(row, resume, cancellationToken);
       Remember(row, observation);
       var next = Apply(row, observation);
@@ -249,6 +388,7 @@ public sealed class SessionKeeper
     State = observation.Presence == ProcessPresence.Live && !string.IsNullOrEmpty(observation.LeaseIdentity) ? SessionState.Running : SessionState.Held,
     HasStarted = row.HasStarted || observation.Presence == ProcessPresence.Live,
     ResumePromptDelivered = row.ResumePromptDelivered || row.Definition.ResumeWithPrompt && observation.Presence == ProcessPresence.Live,
+    AutoRestartHold = row.AutoRestartHold && observation.Presence != ProcessPresence.Live,
     LeaseIdentity = observation.LeaseIdentity ?? row.LeaseIdentity
   };
 
@@ -277,17 +417,42 @@ public sealed class SessionKeeper
   // append, its reconnect snapshot; otherwise output before the crash doubles.
   public async ValueTask RestoreWorkerReplayAsync(string id, string lease, string replay, bool exited, int? exitCode, CancellationToken cancellationToken = default, TerminalSize? replaySize = null, bool whole = false, bool redrawn = false)
   {
+    var restart = false;
     await gate.WaitAsync(cancellationToken);
     try
     {
       var row = Get(id);
-      if (row.LeaseIdentity != lease || row.State == SessionState.Exited && !exited) return;
+      // A lost create reply can leave a closing row without an acknowledged
+      // lease. Only its exact authenticated creation key may fill that gap;
+      // ordinary and already-exited rows retain the normal stale-worker guard.
+      var closingUnacknowledged = row.CloseRequested && row.State != SessionState.Exited && row.LeaseIdentity is null && row.CreationKey == lease;
+      if (row.LeaseIdentity != lease && !closingUnacknowledged || row.State == SessionState.Exited && !exited) return;
+      if (closingUnacknowledged) row = row with { LeaseIdentity = lease };
       // A worker that drew its screen afresh has what was saved before it in there already.
       var text = Tail(whole ? replay : row.ReplayPrefix + replay);
-      Commit(row with { Replay = text, State = exited ? SessionState.Exited : SessionState.Running,
+      if (row.CloseRequested)
+      {
+        // The authenticated snapshot matched the saved lease above. Preserve
+        // its last frame, then finish that durable close under this same gate;
+        // calling StopAsync here would try to acquire the gate a second time.
+        Commit(row with { Replay = text, State = SessionState.Held, RestartAfterExit = false,
+          ExitCode = exitCode, ReplaySize = replaySize ?? row.ReplaySize }, "reset", text, redrawn: redrawn);
+        await FinishCloseAsync(Get(id), cancellationToken);
+        return;
+      }
+      restart = exited && !row.CloseRequested && row.State != SessionState.Exited && row.HasStarted && row.PendingAccount is null &&
+        row.Definition.Purpose is null && row.Definition.ServerId is null && row.Definition.Provider is "claude" or "codex" or "gemini";
+      Commit(row with { Replay = text, State = exited ? restart ? SessionState.Held : SessionState.Exited : SessionState.Running,
+        RestartAfterExit = restart || row.RestartAfterExit,
         ExitCode = exitCode, LeaseIdentity = lease, ReplaySize = replaySize ?? row.ReplaySize }, "reset", text, redrawn: redrawn);
     }
     finally { gate.Release(); }
+    if (restart)
+    {
+      try { await ReopenCoreAsync(id, true, cancellationToken); }
+      catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException)
+      { System.Diagnostics.Trace.TraceWarning("An automatic session restart remains held ({0}).", ex.GetType().Name); }
+    }
   }
 
   public async ValueTask RecordWorkerSizeAsync(string id, string lease, TerminalSize size, CancellationToken ct = default)
@@ -352,6 +517,8 @@ public sealed class SessionKeeper
   }
   private async ValueTask<SessionRecord> FinishAccountSwitchAsync(SessionRecord row, CancellationToken ct)
   {
+    if (row.CloseRequested || row.State == SessionState.Exited)
+      throw new InvalidOperationException("This session was closed before its account switch could finish.");
     if (row.LeaseIdentity is not null)
     {
       var observation = await processes.ObserveAsync(row, ct);
@@ -490,13 +657,16 @@ public sealed class SessionKeeper
     return true;
   }
 
-  public async ValueTask WriteAsync(string id, Guid expectedInstance, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken = default)
+  public async ValueTask WriteAsync(string id, Guid expectedInstance, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken = default, bool clearRestartDraft = false)
   {
     if (bytes.Length > KeeperWire.MaximumInputBytes) throw new ArgumentException("That input is too large.");
     await gate.WaitAsync(cancellationToken);
     try
     {
       await processes.WriteAsync(RequireLease(id, expectedInstance), bytes, cancellationToken);
+      var row = Get(id);
+      if (clearRestartDraft && row.RestartDraft is not null)
+        Commit(row with { RestartDraft = null }, "status");
       if (!OnlyFocusReports(bytes.Span)) inputSeen[id] = Clock();
     }
     finally { gate.Release(); }
@@ -526,9 +696,8 @@ public sealed class SessionKeeper
     {
       if (expectedInstance != Instance) throw new InvalidOperationException("The keeper restarted. Reconnect before closing a session.");
       var row = Get(id);
-      var lease = row.State == SessionState.Exited && row.LeaseIdentity is not null ? row.LeaseIdentity : RequireLease(id, expectedInstance);
-      await processes.QuitAsync(lease, cancellationToken);
-      Commit(Get(id) with { State = SessionState.Exited, LeaseIdentity = null }, "exit");
+      Commit(row with { CloseRequested = true }, "status");
+      if (!await FinishCloseAsync(Get(id), cancellationToken)) throw new IOException("The close is waiting for the session worker to reconnect.");
     }
     finally { gate.Release(); }
   }
@@ -543,9 +712,10 @@ public sealed class SessionKeeper
       if (row.Definition != expected.Definition || row.CreationKey != expected.CreationKey || row.AccountRevision != expected.AccountRevision) return false;
       if (row.State == SessionState.Exited) return true;
       if (row.LeaseIdentity is null || !(await processes.ObserveAsync(row, ct)).Idle) return false;
+      Commit(row with { CloseRequested = true }, "status");
       await processes.QuitAsync(row.LeaseIdentity, ct);
       if ((await processes.ObserveAsync(row, ct)).Presence != ProcessPresence.Dead) return false;
-      Commit(row with { State = SessionState.Exited, LeaseIdentity = null }, "exit");
+      Commit(row with { State = SessionState.Exited, LeaseIdentity = null, CloseRequested = true }, "exit");
       return true;
     }
     finally { gate.Release(); }

@@ -11,6 +11,14 @@ namespace TerminalDeck.Core.Tests.Cloud;
 // and AES pieces). All keys in the file are TEST-ONLY constants.
 public sealed class CloudShelfTests
 {
+  [Fact]
+  public void Ordinary_long_names_numbers_and_capitalized_words_remain_readable()
+  {
+    string[] names = ["QuarterlyFinancialReportSummary2026.xlsx", "Invoice 000012345678.pdf", "MeetingNotesWithTheWholeTeam.md", "THIS YEAR PLAN DONE"];
+    foreach (var name in names) Assert.True(CloudShelfWords.Plain(name) == name);
+    string[] opaque = ["3f1c2a9b8d7e6f5a4b3c", "K7QX 2MPA 9TRD LW4H", new string('Q', 32), new string('q', 32), "abkdjwpq7trmzxvlskqw9pdnghtyrewq"];
+    foreach (var name in opaque) Assert.Null(CloudShelfWords.Plain(name));
+  }
   private static readonly JsonElement Vectors = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Fixtures", "cloud-shelf-vectors.json"))).RootElement;
   private static JsonElement Sealed => Vectors.GetProperty("sealed");
   private static string S(JsonElement e, string key) => e.GetProperty(key).GetString()!;

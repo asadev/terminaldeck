@@ -277,7 +277,7 @@ public sealed class CloudDeleteRuleTests : IDisposable
     var memory = new InMemoryDeckMemoryStore(Guid.NewGuid().ToString());
     var both = new CloudAnnounce(memory, () => Mac, () => Now, () => account, new CloudMemorySlot());
     Assert.True(both.Announce("projectfolders", 1));
-    Assert.False(both.EveryDeviceUnderstands("projectfolders", 1));
+    Assert.True(both.EveryDeviceUnderstands("projectfolders", 1)); // each reader handles its own compatibility
     new CloudAnnounce(memory, () => OtherMac, () => Now, () => account, new CloudMemorySlot()).Announce("projectfolders", 1);
     Assert.True(both.EveryDeviceUnderstands("projectfolders", 1));
     Assert.Empty(both.DevicesWaiting("projectfolders", 1));
@@ -296,8 +296,11 @@ public sealed class CloudDeleteRuleTests : IDisposable
     clock += CloudAnnounce.RenewAfter;
     Assert.True(announce.Announce("cloudfolder", 1));
     Assert.Equal(CloudAnnounce.Value(1, clock), announce.Setting(CloudAnnounce.FeatureKey("cloudfolder", Mac)));
+    Assert.True(announce.EveryDeviceUnderstands("cloudfolder", 1));
+    Assert.Empty(announce.DevicesWaiting("cloudfolder", 1));
+    clock += CloudAnnounce.FreshFor + 1;
     Assert.False(announce.EveryDeviceUnderstands("cloudfolder", 1));
-    Assert.Equal([OtherMac], announce.DevicesWaiting("cloudfolder", 1));
+    Assert.Equal([Mac.ToLowerInvariant()], announce.DevicesWaiting("cloudfolder", 1));
     // J-1: `none` is never waited for by the delete rule's gate; a feature gate does not accept it.
     Assert.True(announce.AnnounceNone(CloudDeleteGate.Feature));
     Assert.False(announce.AnnounceNone(CloudDeleteGate.Feature));

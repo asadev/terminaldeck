@@ -129,7 +129,7 @@ public sealed class CloudSshTravelledBox
 }
 
 /// Source "ssh", domain ssh: one record per server added from his SSH settings, named by the server id.
-public sealed class CloudKeysSshStore : ICloudSecretsStore
+public sealed class CloudKeysSshStore : ICloudSecretsStore, ICloudSecretsChangeTrackedStore, ICloudSecretsTargetedStore
 {
   public string SourceId { get; }
   public string InventoryRow => "I14";
@@ -138,12 +138,31 @@ public sealed class CloudKeysSshStore : ICloudSecretsStore
   private readonly Func<string, string> serverFolder;
   private readonly CloudKeysSshFolder folder;
   private readonly string idMapFile;
+  private readonly string? serverStateFile;
+  private string? serverStateMark;
+  private SavedServer[]? markedServers;
   /// `serverFolder(id)`: the app's own folder of a server on this PC (`servers\<id>`, where his picked key lives).
-  public CloudKeysSshStore(ServerStore servers, Func<string, string> serverFolder, CloudKeysSshFolder folder, string idMapFile, string sourceId = "ssh")
+  public CloudKeysSshStore(ServerStore servers, Func<string, string> serverFolder, CloudKeysSshFolder folder, string idMapFile, string sourceId = "ssh", string? serverStateFile = null)
   {
-    this.servers = servers; this.serverFolder = serverFolder; this.folder = folder; this.idMapFile = idMapFile; SourceId = sourceId;
+    this.servers = servers; this.serverFolder = serverFolder; this.folder = folder; this.idMapFile = idMapFile; SourceId = sourceId; this.serverStateFile = serverStateFile;
   }
   public CloudKeysSshFolder Folder => folder;
+  public Task<string?> ChangeMarkAsync()
+  {
+    try
+    {
+      // The small server definitions contain no key bytes. Each key and host file contributes metadata only.
+      var stateMark = serverStateFile is null ? null : CloudSecretsSourceMarks.File(serverStateFile);
+      if (markedServers is null || stateMark is null || stateMark != serverStateMark) { markedServers = servers.List(); serverStateMark = stateMark; }
+      var rows = markedServers.OrderBy(s => s.Id, StringComparer.Ordinal);
+      var mark = string.Join("\n", rows.Select(s => System.Text.Json.JsonSerializer.Serialize(s) + "|"
+        + CloudSecretsSourceMarks.File(Path.Combine(serverFolder(s.Id), "identity")) + "|"
+        + CloudSecretsSourceMarks.File(Path.Combine(serverFolder(s.Id), "known_hosts")) + "|"
+        + CloudSecretsSourceMarks.File(Path.Combine(folder.Root, s.Id, "value.json"))));
+      return Task.FromResult<string?>(CloudSecretsSourceMarks.File(idMapFile) + "\n" + mark);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return Task.FromResult<string?>(null); }
+  }
 
   // A server that arrived from a Mac keeps its Mac id in Cloud (ids only, no name, no value), as server sign-ins do.
   private Dictionary<string, string> Map()
@@ -190,7 +209,9 @@ public sealed class CloudKeysSshStore : ICloudSecretsStore
     var value = new CloudKeysSshValue(definition, alias, server.Host, server.User, server.Port, [("identity", key)], lines);
     return value.Valid ? value : null;
   }
-  public Task<IReadOnlyList<CloudSecretRecord>> CaptureAsync()
+  public Task<IReadOnlyList<CloudSecretRecord>> CaptureAsync() => ReadRecords(null);
+  public Task<IReadOnlyList<CloudSecretRecord>> ReadAsync(IReadOnlySet<string> recordIds) => ReadRecords(recordIds);
+  private Task<IReadOnlyList<CloudSecretRecord>> ReadRecords(IReadOnlySet<string>? wanted)
   {
     var map = Map();
     var output = new List<CloudSecretRecord>();
@@ -198,6 +219,7 @@ public sealed class CloudKeysSshStore : ICloudSecretsStore
     {
       if (server.SshAlias is null || server.Authentication != ServerAuthentication.Key) continue;
       var cloud = map.GetValueOrDefault(server.Id, server.Id);
+      if (wanted is not null && !wanted.Contains(cloud)) continue;
       if (!CloudKeysSshFolder.ValidId(cloud)) continue;
       // His own key here, else the copy from another device (so the item stays one).
       var value = Own(server) ?? folder.Value(server.Id);

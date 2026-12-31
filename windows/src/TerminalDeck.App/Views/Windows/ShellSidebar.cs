@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Media;
 using TerminalDeck.App.Shell;
 using TerminalDeck.App.ViewModels;
 using TerminalDeck.Core.Storage;
+using TerminalDeck.Core.Cloud;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 
@@ -105,7 +106,10 @@ public sealed partial class ShellWindow
     var at = Array.IndexOf(sidebar.Read.Pages, id); var next = at + delta;
     if (next >= 0 && next < sidebar.Read.Pages.Length) SidebarGuard(() => sidebar.MovePage(id, sidebar.Read.Pages[next]));
   }
-  private int ProjectRunningCount(string id) => SidebarProjectSessions(id).Count(s => !Model.Sessions.Any(row => row.Id == s.Id && IsHistory(row)) && s.Status.ToLowerInvariant() is not ("ended" or "exited") && !sidebar.Read.SessionPins.Contains(s.Id) && !sidebar.Read.HiddenSessions.Contains(s.Id) && !sidebar.IsArchived(s.Id));
+  private TerminalDeck.Core.Projects.ProjectSession[] ProjectRunningSessions(string id) => SidebarHistory.Running(SidebarProjectSessions(id),
+    TerminalDeck.Core.Sessions.SessionRunning.Ids(Runtime.Sessions, Runtime.Chats?.List() ?? []),
+    session => !Model.Sessions.Any(row => row.Id == session && IsHistory(row)) && !sidebar.Read.HiddenSessions.Contains(session) && !sidebar.IsArchived(session));
+  private int ProjectRunningCount(string id) => ProjectRunningSessions(id).Length;
   private void InitializeSidebarSessionDrag()
   {
     SessionList.CanDragItems = true; SessionList.CanReorderItems = true; SessionList.AllowDrop = true;
@@ -148,11 +152,12 @@ public sealed partial class ShellWindow
   private void ShowProjectSessionsCount(string projectId, FrameworkElement target)
   {
     var menu = DeckMenu.CreateFor(Root);
-    foreach (var session in SidebarProjectSessions(projectId).Where(s => !Model.Sessions.Any(row => row.Id == s.Id && IsHistory(row)) && s.Status.ToLowerInvariant() is not ("ended" or "exited") && !sidebar.Read.SessionPins.Contains(s.Id) && !sidebar.Read.HiddenSessions.Contains(s.Id) && !sidebar.IsArchived(s.Id)))
+    foreach (var session in ProjectRunningSessions(projectId))
     {
-      var item = new MenuFlyoutItem { Text = session.Title }; item.Click += (_, _) => OpenSession(session.Id); menu.Items.Add(item);
+      var name = Model.Sessions.FirstOrDefault(row => row.Id == session.Id)?.Title ?? TerminalDeck.Core.Sessions.SessionDisplayNames.For(session.Title);
+      var item = new MenuFlyoutItem { Text = name }; item.Click += (_, _) => OpenSession(session.Id); menu.Items.Add(item);
     }
-    if (menu.Items.Count == 0) menu.Items.Add(new MenuFlyoutItem { Text = "No unpinned running sessions", IsEnabled = false });
+    if (menu.Items.Count == 0) menu.Items.Add(new MenuFlyoutItem { Text = "No running sessions", IsEnabled = false });
     menu.ShowAt(target);
   }
   private void ShowPageCount(string id, FrameworkElement target)
@@ -338,7 +343,9 @@ public sealed partial class ShellWindow
 
   /// Your Cloud: a full page of the main window (DESIGN-WINDOWS-CLOUD.md 1).
   private FrameworkElement YourCloudView() => CloudSurface(new TerminalDeck.App.Views.Settings.YourCloudPage(Runtime.YourCloud, () => { Model.Page = ShellPage.GitHub; },
-    ShowBrowserSettingsWindow, message => Model.Notice = message));
+    ShowBrowserSettingsWindow, message => Model.Notice = message, row => OpenCloudChat(new SidebarCloudRow(row.Ref, row.SessionId,
+      CloudChatsContents.ConversationName(row.Name), SidebarCloudRows.IsChat(row.Kind), CloudSessionsRead.RunsOn(row), row.MachineOn == true,
+      false, row.LastUsedAt ?? 0, row.Status ?? "", row.Project?.Name ?? ""))));
 
   private FrameworkElement ConnectionPage(ShellPage page)
   {

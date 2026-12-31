@@ -9,9 +9,10 @@ namespace TerminalDeck.Platform.Windows.Tests;
 public sealed class KeeperMcpTests
 {
   [Fact(Timeout = 60000)]
+  [Trait("Group", "InstalledPackage")]
   public async Task PermissionCheckedMcpUsesRealKeeperAndWorker()
   {
-    var root = AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\w3-mcp-data", Guid.NewGuid().ToString("N")));
+    var root = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w3-mcp-data", Guid.NewGuid().ToString("N")));
     var executable = Environment.GetEnvironmentVariable("TD_KEEPER_EXE") ?? throw new InvalidOperationException("Set TD_KEEPER_EXE.");
     using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(45));
     var client = await KeeperConnection.AttachAsync(root, executable, ct.Token); string? id = null;

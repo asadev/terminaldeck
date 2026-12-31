@@ -63,8 +63,9 @@ setTheme('dark')
 // cells differently at 125/150% scaling, so the cursor drew a cell away from
 // where typing landed. Reattach WebGL instead and redraw at the same cell size.
 let webgl = null
+const terminalVisible = () => document.visibilityState === 'visible' && screen.clientWidth > 0 && screen.clientHeight > 0 && getComputedStyle(screen).visibility !== 'hidden'
 function attachWebgl() {
-  if (webgl) return
+  if (webgl || !terminalVisible()) return
   try {
     const addon = new WebglAddon()
     addon.onContextLoss(() => { addon.dispose(); if (webgl === addon) webgl = null; setTimeout(recoverRenderer, 250) })
@@ -73,6 +74,7 @@ function attachWebgl() {
   } catch (_) { webgl = null /* The DOM renderer is a supported fallback when WebGL is unavailable. */ }
 }
 function recoverRenderer() {
+  if (!terminalVisible()) return
   attachWebgl()
   scheduleFit()
   term.refresh(0, term.rows - 1)
@@ -85,7 +87,10 @@ document.fonts.load(`${fontWeight} 13px 'Deck Cascadia Mono'`).then(() => {
   term.options.fontFamily = currentAppearance?.fontFamily?.trim() || `${fontFamily}, monospace`
   scheduleFit()
 }, () => { })
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') recoverRenderer() })
+document.addEventListener('visibilitychange', () => {
+  if (terminalVisible()) recoverRenderer()
+  else clearTimeout(settle)
+})
 term.onData(data => send({ type: 'input', data }))
 term.onTitleChange(title => send({ type: 'title', title }))
 term.onBell(() => send({ type: 'bell' }))
@@ -97,11 +102,15 @@ let highlighted = ''
 let pressed = false
 const forgetHighlighted = () => { highlighted = '' }
 const selectedText = () => highlighted || term.getSelection()
+const modifierOnly = event => ['Alt', 'AltGraph', 'Control', 'Meta', 'Shift'].includes(event.key)
 term.element.addEventListener('mousedown', event => { if (event.button === 0) { pressed = true; forgetHighlighted() } }, true)
 window.addEventListener('mouseup', event => { if (event.button === 0 && pressed) { pressed = false; highlighted = term.getSelection() } }, true)
-term.onKey(forgetHighlighted)
+term.onKey(({ domEvent }) => { if (!modifierOnly(domEvent)) forgetHighlighted() })
 for (const name of ['input', 'paste']) term.textarea.addEventListener(name, forgetHighlighted)
 term.attachCustomKeyEventHandler(event => {
+  // A modifier begins a shortcut; it does not type or leave the reading place.
+  // Keep it out of xterm's ordinary key path, including its key-up handling.
+  if (modifierOnly(event)) return false
   if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && event.code === 'KeyC' && selectedText()) {
     event.preventDefault()
     send({ type: 'copy', text: selectedText() })
@@ -142,10 +151,12 @@ function room() {
 }
 function scheduleFit() {
   clearTimeout(settle)
+  if (!terminalVisible()) return
   if (fitted) settle = setTimeout(applyFit, SETTLE)
   else requestAnimationFrame(() => { if (!fitted) applyFit() })
 }
 function applyFit() {
+  if (!terminalVisible()) return
   if (replaying) { moved = true; return } // It looks at the box when it is done.
   const size = room()
   if (!size) return
@@ -158,12 +169,50 @@ function resize(cols, rows) {
   term.resize(cols, rows)
   if (end) term.scrollToBottom()
 }
+// Claude started inside a shell (including ssh) asks for focus reports and
+// leaves the cursor inside its ruled text box. Match the session host's rule;
+// focus mode or a prompt elsewhere in the conversation is not enough.
+function claudeInTerminal() {
+  if (term.modes?.sendFocusMode !== true) return false
+  const buffer = term.buffer.active, first = Math.max(0, buffer.baseY - 40)
+  const rows = []
+  for (let row = first; row < Math.min(buffer.length, buffer.baseY + term.rows); row++) {
+    const text = buffer.getLine(row)?.translateToString(true) || ''
+    const letters = text.replace(/[\s\u2500-\u259f]/g, '')
+    const upright = (text.match(/│/g) || []).length
+    rows.push({ letters, ruled: (text.match(/─/g) || []).length >= 10 && !upright && !letters, barred: upright > 1, blank: !text.trim() })
+  }
+  let end = rows.length - 1
+  while (end >= 0 && !rows[end].letters) end--
+  const typing = row => rows[row]?.letters.startsWith('❯') || rows[row]?.letters.startsWith('>') && rows[row].barred && !(row > 1 && rows[row - 2].barred)
+  const draft = before => {
+    let last = -1, second = -1
+    for (let row = Math.max(0, before - 40); row < before; row++) {
+      if (rows[row].ruled && !(row > 0 && rows[row - 1].ruled)) { second = last; last = row }
+    }
+    if (second < 0 || last + 8 <= end) return null
+    let prompt = second + 1
+    while (prompt < rows.length && rows[prompt].ruled) prompt++
+    if (!typing(prompt)) return null
+    const bottom = rows.findIndex((row, at) => at > second && row.ruled)
+    return bottom >= 0 ? { from: second + 1, to: bottom } : null
+  }
+  let box = draft(rows.length)
+  if (!box) {
+    let written = rows.length - 1
+    while (written >= 0 && rows[written].blank) written--
+    box = draft(written + 1)
+  }
+  const cursor = buffer.baseY + buffer.cursorY - first
+  return box !== null && cursor >= box.from && cursor < box.to
+}
 function ask({ cols, rows }) {
   const output = asked?.output || []
   if (asked) clearTimeout(asked.timer)
-  if (sizing === 'now') { asked = null; resize(cols, rows); if (output.length) term.write(output.join('')) }
+  const mode = sizing === 'now' && claudeInTerminal() ? 'screen' : sizing
+  if (mode === 'now') { asked = null; resize(cols, rows); if (output.length) term.write(output.join('')) }
   // Whatever happens, the terminal has its new size soon.
-  else asked = { cols, rows, output, timer: setTimeout(answered, sizing === 'screen' ? SCREEN_WAIT : ANSWER_WAIT) }
+  else asked = { cols, rows, output, mode, timer: setTimeout(answered, mode === 'screen' ? SCREEN_WAIT : ANSWER_WAIT) }
   send({ type: 'resize', cols, rows })
 }
 // The size asked for is the session's now. In one go with what follows, so no half-drawn picture is shown.
@@ -175,7 +224,7 @@ function answered(data = '') {
 }
 function output(data) {
   if (replaying) replayPending.push(data)
-  else if (!asked || sizing !== 'answer') term.write(data)
+  else if (!asked || asked.mode !== 'answer') term.write(data)
   // A computer with the clean redraw sends its whole screen, from a full reset on. Others just go on printing.
   else if (data.startsWith('\x1bc')) { asked.output = []; answered(data) }
   else asked.output.push(data)
@@ -214,8 +263,14 @@ function holdPlace(end) {
   }
   requestAnimationFrame(hold)
 }
-for (const name of ['wheel', 'pointerdown', 'keydown']) screen.addEventListener(name, () => { holding++ }, { capture: true, passive: true })
+for (const name of ['wheel', 'pointerdown', 'keydown']) screen.addEventListener(name, event => { if (name !== 'keydown' || !modifierOnly(event)) holding++ }, { capture: true, passive: true })
 new ResizeObserver(scheduleFit).observe(screen)
+// A retained tab can become visible without changing the document's native
+// visibility. Refit once on return; output kept flowing into xterm's buffer.
+new IntersectionObserver(entries => {
+  if (entries.some(entry => entry.isIntersecting)) recoverRenderer()
+  else clearTimeout(settle)
+}).observe(screen)
 // A DPI change (moving between 100/125/150% displays) can keep the CSS size
 // while changing the cell size; refit so rows still fit the visible area.
 function watchScale() {

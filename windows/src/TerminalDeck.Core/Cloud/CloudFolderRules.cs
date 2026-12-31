@@ -161,12 +161,92 @@ public static class CloudFolderRules
   }
 }
 
+/// A cached Git index is valid only while its checkout marker, index and HEAD are unchanged. A permission is carried
+/// from the read to the final disk operation; moving a project or switching its checkout invalidates that operation.
+internal sealed class CloudFolderLocalPaths(CloudFolderRoots roots)
+{
+  private sealed record Identity(long Created, long Modified, long Bytes, FileAttributes Attributes);
+  private sealed record Checkout(string Root, Identity RootIdentity, Identity? Marker, string? Git, Identity? Index, Identity? Head)
+  {
+    public bool IsCurrent => ReadCheckout(Root) == this;
+  }
+  private readonly Dictionary<string, (Checkout Version, IReadOnlySet<string> Tracked)> indexes = new(StringComparer.OrdinalIgnoreCase);
+
+  internal sealed class Permission(Func<bool> current)
+  {
+    public bool IsCurrent => current();
+  }
+
+  private static Identity? At(string path)
+  {
+    try
+    {
+      var attributes = File.GetAttributes(path);
+      FileSystemInfo info = (attributes & FileAttributes.Directory) != 0 ? new DirectoryInfo(path) : new FileInfo(path);
+      return new(info.CreationTimeUtc.Ticks, info.LastWriteTimeUtc.Ticks, info is FileInfo file ? file.Length : 0, attributes);
+    }
+    catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+  }
+  private static Checkout? ReadCheckout(string root)
+  {
+    try
+    {
+      if (!CloudFolderDisk.IsPlainFolder(root) || At(root) is not { } folder) return null;
+      // A directory's modification time changes as files arrive; its birth identifies the selected root.
+      folder = folder with { Modified = 0 };
+      var markerPath = Path.Combine(root, ".git");
+      var marker = At(markerPath);
+      if (marker is null) return new(root, folder, null, null, null, null);
+      if ((marker.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+      string git;
+      if ((marker.Attributes & FileAttributes.Directory) != 0) git = markerPath;
+      else
+      {
+        var text = File.ReadAllText(markerPath).Trim();
+        if (!text.StartsWith("gitdir: ", StringComparison.Ordinal)) return null;
+        git = Path.GetFullPath(text[8..], root);
+      }
+      if (!CloudFolderDisk.IsPlainFolder(git) || At(Path.Combine(git, "index.lock")) is not null) return null;
+      return new(root, folder, marker, git, At(Path.Combine(git, "index")), At(Path.Combine(git, "HEAD")));
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+  }
+
+  public Permission? For(string path)
+  {
+    if (!roots.IsMany) return new(() => true);
+    if (roots.Locate(path) is not { } place || ReadCheckout(place.Root) is not { } version) return null;
+    if (!indexes.TryGetValue(place.Root, out var saved) || saved.Version != version)
+    {
+      var tracked = version.Git is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : CloudProjectFoldersRules.TrackedFiles(place.Root);
+      if (tracked is null || !version.IsCurrent) return null;
+      saved = (version, tracked);
+      indexes[place.Root] = saved;
+    }
+    var parts = place.Relative.Split('/');
+    var parents = new List<string>();
+    var relative = "";
+    var parent = place.Root;
+    for (var index = 0; index < parts.Length; index++)
+    {
+      relative += (index == 0 ? "" : "/") + parts[index];
+      if (saved.Tracked.Contains(relative)) return null; // Includes a Git submodule's directory entry.
+      if (index == parts.Length - 1) continue;
+      parent = Path.Combine(parent, parts[index]);
+      if (CloudProjectFoldersRules.IsCheckout(parent)) return null;
+      parents.Add(parent);
+    }
+    return new(() => roots.Locate(path) is { } current && current == place && version.IsCurrent
+      && parents.All(p => !CloudProjectFoldersRules.IsCheckout(p)));
+  }
+}
+
 /// One look at a folder: every file that may travel with its size and time, never following a link, and what was left
 /// out by reason. `Reliable` false = something could not be read: single roots infer no removals; project roots check each path.
 /// `Present` false = the folder itself is not there: nothing is inferred.
 public sealed class CloudFolderWalk
 {
-  public sealed record Entry(long Bytes, long Modified);
+  public sealed record Entry(long Bytes, long Modified, long Changed = 0);
   public Dictionary<string, Entry> Files { get; } = new(StringComparer.Ordinal);
   public Dictionary<CloudFolderSkip, int> Skipped { get; } = [];
   public List<string> SecretNames { get; } = [];
@@ -248,7 +328,7 @@ public sealed class CloudFolderWalk
         try { size = file.Length; modified = CloudFolderDisk.Ms(file.LastWriteTimeUtc); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { walk.Reliable = false; continue; }
         if (size > kind.MaximumFileBytes) { walk.Skip(CloudFolderSkip.TooLarge, relative); continue; }
-        walk.Files[relative] = new Entry(size, modified);
+        walk.Files[relative] = new Entry(size, modified, CloudFolderDisk.ChangeStamp(file.FullName));
         walk.Bytes += size;
         if (walk.Files.Count > kind.MaximumFiles) { walk.Reliable = false; return walk; }
       }

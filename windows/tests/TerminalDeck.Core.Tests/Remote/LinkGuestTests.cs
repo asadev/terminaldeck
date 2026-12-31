@@ -10,6 +10,25 @@ namespace TerminalDeck.Core.Tests.Remote;
 // RelayHostConnection + PhoneLink host, on the simulated relay and the in-memory link.
 public sealed class LinkGuestTests
 {
+  [Fact]
+  public async Task HeldControlTextFinishesBeforeNewDirectText()
+  {
+    using var entered = new ManualResetEventSlim();
+    using var release = new ManualResetEventSlim();
+    var received = new ConcurrentQueue<int>();
+    using var guest = new LinkGuest(new MemoryAnswerEngine(new MemoryNet()), new byte[32], (_, _) => Task.CompletedTask,
+      message => { var n = message.GetProperty("n").GetInt32(); if (n == 1) { entered.Set(); Assert.True(release.Wait(TimeSpan.FromSeconds(3))); } received.Enqueue(n); }, _ => { });
+    guest.Welcomed(JsonSerializer.SerializeToElement(new { capabilities = new[] { "link.dc2" } }));
+    var arrive = typeof(LinkGuest).GetMethod("Arrived", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+    void Push(int n) => arrive.Invoke(guest, [JsonSerializer.SerializeToUtf8Bytes(new { t = "output", n }), LinkLane.Control]);
+    Push(1);
+    var draining = Task.Run(() => guest.FromRelay(JsonSerializer.SerializeToElement(new { t = "link.moved" })));
+    Assert.True(entered.Wait(TimeSpan.FromSeconds(3)));
+    try { Push(2); Assert.Empty(received); }
+    finally { release.Set(); await draining; }
+    Assert.Equal([1, 2], received);
+  }
+
   private sealed class Guest
   {
     public readonly byte[] ChannelId = RandomNumberGenerator.GetBytes(16);

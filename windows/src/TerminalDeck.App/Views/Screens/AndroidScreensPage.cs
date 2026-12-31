@@ -1,4 +1,5 @@
 using Microsoft.UI;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -20,6 +21,21 @@ public sealed class AndroidScreensPage : Grid
   private readonly Func<bool> readInspector;
   private readonly Action<bool> saveInspector;
   private CancellationTokenSource? lifetime;
+  private AppWindow? activityWindow;
+  private XamlRoot? activityRoot;
+  private readonly List<(UIElement Element, long Token)> visibilityWatches = [];
+  private bool active;
+  internal bool IsWorkingForProof => active;
+  internal object ActivityForProof => new { attached, active, loaded = IsLoaded, hostVisible = XamlRoot?.IsHostVisible,
+    windowVisible = activityWindow?.IsVisible, windowState = (activityWindow?.Presenter as OverlappedPresenter)?.State.ToString(),
+    pictures = PictureReads, inventory = InventoryReads, notice = notice.Message };
+  internal long PictureReads { get; private set; }
+  internal long InventoryReads { get; private set; }
+  internal long ErrorShows { get; private set; }
+  internal bool ErrorIsOpen => notice.IsOpen;
+  internal void DismissError() => notice.IsOpen = false;
+  internal Func<CancellationToken, Task<byte[]>>? ScreenshotForProof { get; set; }
+
   private readonly Grid listPane = new(), canvas = new(), inspector = new();
   private readonly StackPanel listHead = new() { Spacing = 10, Margin = new(12) };
   private readonly ListView devices = new() { SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true, Padding = new(6, 0, 6, 0) };
@@ -29,14 +45,17 @@ public sealed class AndroidScreensPage : Grid
   private readonly StackPanel footer = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, Spacing = 8, Margin = new(12) };
   private readonly InfoBar notice = new() { IsClosable = true, Severity = InfoBarSeverity.Error, Margin = new(12, 0, 12, 8) };
   private readonly StackPanel facts = new() { Width = 236, Spacing = 10, Margin = new(12) };
+  private readonly AndroidScreenFailureNotice frameFailures = new();
+  private string? frameNoticeDevice, recordingNotice;
   private readonly Dictionary<string, BitmapImage> pictures = [];
   private readonly Dictionary<string, Image> shown = [];
-  private readonly HashSet<string> pageRecordings = [];
   private readonly Dictionary<string, (int Width, int Height)> sizes = [];
   private readonly ProgressRing loading = new() { IsActive = true, Width = 28, Height = 28 };
   private readonly TextBlock status = new() { Text = "Reading devices…", TextAlignment = TextAlignment.Center, Margin = new(0, 8, 0, 0) };
   private Microsoft.UI.Dispatching.DispatcherQueueTimer? frames, inventory;
   private string? selected;
+  private AndroidScreenSettingsRead? settingsRead;
+  private string? settingsDevice;
   private string tab = "Settings";
   private AndroidScreenFilter filter;
   private bool grid, inspectorWanted, syncing, reading, framing, busy, attached;
@@ -79,6 +98,7 @@ public sealed class AndroidScreensPage : Grid
     AutomationProperties.SetAutomationId(facts, "ScreensFacts");
     var scroll = new ScrollViewer { Content = facts, HorizontalContentAlignment = HorizontalAlignment.Stretch, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, HorizontalScrollMode = ScrollMode.Disabled };
     Grid.SetRow(scroll, 1); inspector.Children.Add(scroll);
+    EffectiveViewportChanged += (_, _) => UpdateActivity();
     Loaded += OnLoaded; Unloaded += OnUnloaded; SizeChanged += (_, _) => { LayoutParts(); FitPictures(); };
     stage.SizeChanged += (_, _) => FitPictures();
     ActualThemeChanged += (_, _) => DrawList();
@@ -86,54 +106,91 @@ public sealed class AndroidScreensPage : Grid
   }
   private void OnLoaded(object sender, RoutedEventArgs args)
   {
-    if (attached) return; attached = true; lifetime = new();
-    controller.Changed += OnChanged; controller.Uses.Changed += OnUses; AndroidDeviceList.Changed += OnChanged;
-    frames = DispatcherQueue.CreateTimer(); frames.Interval = TimeSpan.FromMilliseconds(800); frames.Tick += FrameTick; frames.Start();
-    // USB/AVD discovery has no push feed in the existing bridge. Refresh only while this page is loaded.
-    inventory = DispatcherQueue.CreateTimer(); inventory.Interval = TimeSpan.FromSeconds(30); inventory.Tick += InventoryTick; inventory.Start();
-    Run(RefreshAsync);
+    if (attached) return; attached = true;
+    if (XamlRoot is { } root) {
+      activityRoot = root;
+      activityWindow = AppWindow.GetFromWindowId(root.ContentIslandEnvironment.AppWindowId);
+      activityWindow.Changed += WindowChanged;
+      root.Changed += RootChanged;
+    }
+    for (DependencyObject? node = this; node is not null; node = VisualTreeHelper.GetParent(node))
+      if (node is UIElement element) visibilityWatches.Add((element, element.RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => UpdateActivity())));
+    controller.RecordingSaved += OnRecordingSaved; controller.Changed += OnChanged; controller.Uses.Changed += OnUses; AndroidDeviceList.Changed += OnChanged;
+    frames = DispatcherQueue.CreateTimer(); frames.Interval = TimeSpan.FromMilliseconds(800); frames.Tick += FrameTick;
+    // Inventory also includes stopped AVDs, which adb track-devices does not report.
+    // Keep the shared inventory refresh, with the same visibility lifetime as frames.
+    inventory = DispatcherQueue.CreateTimer(); inventory.Interval = TimeSpan.FromSeconds(30); inventory.Tick += InventoryTick;
+    UpdateActivity();
   }
   private void OnUnloaded(object sender, RoutedEventArgs args)
   {
-    if (!attached) return; attached = false;
-    controller.Changed -= OnChanged; controller.Uses.Changed -= OnUses; AndroidDeviceList.Changed -= OnChanged;
+    if (!attached) return; attached = false; active = false;
+    if (activityWindow is not null) activityWindow.Changed -= WindowChanged;
+    activityWindow = null;
+    if (activityRoot is { } root) root.Changed -= RootChanged;
+    activityRoot = null;
+    foreach (var (element, token) in visibilityWatches) element.UnregisterPropertyChangedCallback(VisibilityProperty, token);
+    visibilityWatches.Clear();
+    controller.RecordingSaved -= OnRecordingSaved; controller.Changed -= OnChanged; controller.Uses.Changed -= OnUses; AndroidDeviceList.Changed -= OnChanged;
     if (frames is not null) { frames.Stop(); frames.Tick -= FrameTick; frames = null; }
     if (inventory is not null) { inventory.Stop(); inventory.Tick -= InventoryTick; inventory = null; }
+    settingsRead = null; settingsDevice = null;
     lifetime?.Cancel(); lifetime?.Dispose(); lifetime = null;
-    var ending = pageRecordings.ToArray(); pageRecordings.Clear(); _ = FinishRecordingsAsync(ending);
   }
-  private async Task FinishRecordingsAsync(string[] ids)
+  private void WindowChanged(AppWindow sender, AppWindowChangedEventArgs args) => UpdateActivity();
+  private void RootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => UpdateActivity();
+  private void UpdateActivity()
   {
-    foreach (var id in ids) {
-      try { using var end = new CancellationTokenSource(TimeSpan.FromSeconds(35)); if (controller.Recording(id)) await controller.RecordAsync(id, false, end.Token); }
-      catch (Exception error) when (error is not OutOfMemoryException) { UiRecovery.Log("Finish Android recording", error); }
-    }
+    var pageVisible = true;
+    for (DependencyObject? node = this; node is not null; node = VisualTreeHelper.GetParent(node))
+      if (node is UIElement { Visibility: Visibility.Collapsed }) { pageVisible = false; break; }
+    var work = AndroidScreenActivity.CanWork(attached, XamlRoot?.IsHostVisible == true && activityWindow?.IsVisible == true,
+      activityWindow?.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized }, pageVisible);
+    if (active == work) return;
+    active = work;
+    lifetime?.Cancel(); lifetime?.Dispose(); lifetime = null;
+    if (!work) { frames?.Stop(); inventory?.Stop(); return; }
+    lifetime = new(); frames?.Start(); inventory?.Start();
+    Run(RefreshAsync); Run(FrameAsync); Run(ReadFactsAsync);
   }
-  private void FrameTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) => Run(FrameAsync);
+  private void FrameTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+  {
+    Run(FrameAsync);
+    if (!grid && tab == "Settings" && inspector.Visibility == Visibility.Visible && Selected is { Running: true } device &&
+      settingsDevice == device.Id && settingsRead is { Pending: true } read)
+      Run(ct => RefreshSettingsAsync(device.Id, read, ct));
+  }
   private void InventoryTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args) => Run(RefreshAsync);
-  private void OnChanged() => DispatcherQueue.TryEnqueue(() => { if (attached) SyncDevices(); });
-  private void OnUses() => DispatcherQueue.TryEnqueue(() => { if (attached) { DrawList(); DrawUse(); } });
+  private void OnRecordingSaved(string id, string path) => DispatcherQueue.TryEnqueue(() => { if (attached) Saved(path); });
+  private void OnChanged() => DispatcherQueue.TryEnqueue(() => { if (active) SyncDevices(); });
+  private void OnUses() => DispatcherQueue.TryEnqueue(() => { if (active) { DrawList(); DrawUse(); } });
   private void Run(Func<CancellationToken, Task> action) => _ = GuardAsync(action);
   private async Task GuardAsync(Func<CancellationToken, Task> action)
   {
-    if (lifetime is not { } life || life.IsCancellationRequested) return;
+    if (!active || lifetime is not { } life || life.IsCancellationRequested) return;
     try { await action(life.Token); }
     catch (OperationCanceledException) when (life.IsCancellationRequested) { }
-    catch (Exception error) when (error is not OutOfMemoryException) { if (attached) { notice.Severity = InfoBarSeverity.Error; notice.ActionButton = null; notice.Message = error is PhoneRefusal ? error.Message : "This Android action could not finish. Try again."; notice.IsOpen = true; UiRecovery.Log("Android Screens", error); } }
+    catch (Exception error) when (error is not OutOfMemoryException) { if (attached) { frameNoticeDevice = null; notice.Severity = InfoBarSeverity.Error; notice.ActionButton = null; notice.Message = error is PhoneRefusal ? error.Message : "This Android action could not finish. Try again."; notice.IsOpen = true; UiRecovery.Log("Android Screens", error); } }
   }
   private async Task RefreshAsync(CancellationToken ct)
   {
-    if (reading) return; reading = true;
+    if (!active || reading) return; reading = true;
+    InventoryReads++;
     try { await controller.RefreshAsync(ct); ct.ThrowIfCancellationRequested(); Ready = true; SyncDevices(); }
-    finally { reading = false; }
+    finally { reading = false; if (ct.IsCancellationRequested && active) Run(RefreshAsync); }
   }
   private void SyncDevices()
   {
     var previous = selected; selected = AndroidScreenRules.Selected(controller.Devices, selected);
     if (controller.Devices.Count(d => d.Running) < 2) grid = false;
     DrawList();
-    var state = string.Join("|", controller.Devices.Select(d => d.Id + d.State + controller.Recording(d.Id)));
+    var state = string.Join("|", controller.Devices.Select(d => d.Id + d.State + controller.Recording(d.Id) + controller.PendingRecording(d.Id)));
     if (previous != selected || drawn != state || shown.Count == 0) { drawn = state; DrawCanvas(); Run(ReadFactsAsync); }
+    if (selected is { } id && controller.LastRecordingError(id) is { } error && recordingNotice != id + error) {
+      recordingNotice = id + error; frameNoticeDevice = null;
+      notice.Severity = InfoBarSeverity.Error; notice.ActionButton = null; notice.Message = error; notice.IsOpen = true;
+    }
+    if (selected is { } clean && controller.LastRecordingError(clean) is null) recordingNotice = null;
     LayoutParts();
   }
   private AndroidScreenDevice? Selected => controller.Devices.FirstOrDefault(d => d.Id == selected);
@@ -148,7 +205,7 @@ public sealed class AndroidScreensPage : Grid
         row.ColumnDefinitions.Add(new() { Width = new(30) }); row.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) }); row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         row.Children.Add(new FontIcon { Glyph = "\uE8EA", FontSize = 22, Foreground = new SolidColorBrush(device.Running ? Colors.CornflowerBlue : Colors.Gray) });
         var words = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
-        words.Children.Add(Label(device.Name, 13, true));
+        words.Children.Add(DeviceName(device.Name, 13, true));
         var use = controller.Uses.Current(device.Id, DateTimeOffset.UtcNow);
         var detail = Label(use is null ? device.Subtitle : use.Name + " · " + use.Action, 11); detail.Opacity = .65;
         if (use is not null) { detail.Inlines.Clear(); detail.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "● ", Foreground = new SolidColorBrush(Colors.CornflowerBlue) }); detail.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = use.Name + " · " + use.Action }); }
@@ -194,14 +251,15 @@ public sealed class AndroidScreensPage : Grid
     if (loading.Parent is Panel loadingParent) loadingParent.Children.Remove(loading);
     header.Children.Clear(); header.ColumnDefinitions.Clear(); header.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) }); header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
     footer.Children.Clear(); stage.Children.Clear(); stage.RowDefinitions.Clear(); stage.ColumnDefinitions.Clear(); shown.Clear();
-    var name = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+    var name = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
+    name.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); name.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
     name.Children.Add(Icon("Devices", "\uE8A0", "ScreensChooseDevice", () => {
       var menu = DeckMenu.CreateFor(this); foreach (var d in controller.Devices) { var item = new MenuFlyoutItem { Text = d.Name + " · " + d.Subtitle }; item.Click += (_, _) => Choose(d.Id); menu.Items.Add(item); }
       menu.ShowAt((FrameworkElement)name.Children[0]);
     }));
-    var title = new StackPanel { VerticalAlignment = VerticalAlignment.Center, MaxWidth = 180 }; title.Children.Add(Label(grid ? "All running" : Selected?.Name ?? "", 14, true));
+    var title = new StackPanel { VerticalAlignment = VerticalAlignment.Center, MaxWidth = 180 }; title.Children.Add(DeviceName(grid ? "All running" : Selected?.Name ?? "", 14, true));
     if (Selected is { Runtime.Length: > 0 } deviceTitle && !grid) { var system = Label(deviceTitle.Runtime, 12); system.Opacity = .6; title.Children.Add(system); }
-    name.Children.Add(title); header.Children.Add(name);
+    Grid.SetColumn(title, 1); name.Children.Add(title); header.Children.Add(name);
     var tools = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center }; Grid.SetColumn(tools, 1); header.Children.Add(tools);
     if (Selected is { } device && !grid) {
       if (device.Running) {
@@ -212,7 +270,7 @@ public sealed class AndroidScreensPage : Grid
       if (device.Running) {
         var scroller = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Enabled, VerticalScrollMode = ScrollMode.Enabled };
         scroller.Content = Phone(device); stage.Children.Add(scroller);
-        var record = Icon(controller.Recording(device.Id) ? "Stop recording" : "Record", "\uE7C8", "ScreensRecord", () => Run(async ct => { var start = !controller.Recording(device.Id); var path = await controller.RecordAsync(device.Id, start, ct); if (start) pageRecordings.Add(device.Id); else pageRecordings.Remove(device.Id); if (path is not null) Saved(path); DrawCanvas(); }));
+        var record = Icon(controller.PendingRecording(device.Id) ? controller.Recording(device.Id) ? "Stop recording" : "Save recording" : "Record", "\uE7C8", "ScreensRecord", () => Run(async ct => { var start = !controller.PendingRecording(device.Id); var path = await controller.RecordAsync(device.Id, start, ct); if (path is not null) Saved(path); DrawCanvas(); }));
         if (controller.Recording(device.Id)) record.Foreground = new SolidColorBrush(Colors.IndianRed);
         footer.Children.Add(Capsule(Icon("Home", "\uE80F", "ScreensHome", () => Input(new ScreenInput.HardwareButton("home"))), Icon("Back", "\uE72B", "ScreensBack", () => Input(new ScreenInput.HardwareButton("back"))), Icon("Save picture", "\uE722", "ScreensPicture", () => Run(async ct => Saved(await controller.PictureAsync(device.Id, ct)))), record));
         footer.Children.Add(Capsule(Icon("Rotate", "\uE7AD", "ScreensRotate", () => Input(new ScreenInput.Rotate()))));
@@ -245,7 +303,7 @@ public sealed class AndroidScreensPage : Grid
   {
     var box = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 260 };
     box.Children.Add(new Border { Width = 168, Height = 330, CornerRadius = new(22), BorderThickness = new(2), BorderBrush = new SolidColorBrush(Colors.Gray), Opacity = .3, Child = new FontIcon { Glyph = "\uE8EA", FontSize = 38 } });
-    var title = Label(device.Name, 16, true); title.TextAlignment = TextAlignment.Center; title.Margin = new(0, 18, 0, 0); box.Children.Add(title);
+    var title = DeviceName(device.Name, 16, true); title.TextAlignment = TextAlignment.Center; title.Margin = new(0, 18, 0, 0); box.Children.Add(title);
     status.Text = device.Subtitle; box.Children.Add(status); return box;
   }
   private Border Phone(AndroidScreenDevice device)
@@ -272,19 +330,33 @@ public sealed class AndroidScreensPage : Grid
   private void Input(ScreenInput input) => Run(async ct => { if (Selected is not { Running: true } d) return; if (input is ScreenInput.Tap or ScreenInput.Swipe && !sizes.ContainsKey(d.Id)) throw new PhoneRefusal("unavailable", "Wait for the device picture."); var size = sizes.GetValueOrDefault(d.Id, (1, 1)); await controller.Bridge.InputAsync(d.Id, input, size.Item1, size.Item2, ct); await FrameAsync(ct); });
   private async Task FrameAsync(CancellationToken ct)
   {
-    if (framing || shown.Count == 0) return; framing = true;
+    if (!active || framing || shown.Count == 0) return; framing = true;
     try {
       foreach (var (id, picture) in shown.ToArray()) {
         if (!controller.Devices.Any(d => d.Id == id && d.Running)) continue;
         if (grid) { var top = picture.TransformToVisual(stage).TransformPoint(new()).Y; if (top > stage.ActualHeight || top + picture.ActualHeight < 0) continue; }
-        var png = await controller.Bridge.ScreenshotAsync(id, ct); ct.ThrowIfCancellationRequested();
+        try {
+          ct.ThrowIfCancellationRequested(); PictureReads++;
+        var png = Environment.GetEnvironmentVariable("TD_ANDROID_SCREENS_W31_PROOF") == "1" && ScreenshotForProof is { } proof
+          ? await proof(ct) : await controller.Bridge.ScreenshotAsync(id, ct); ct.ThrowIfCancellationRequested();
         using var stream = new InMemoryRandomAccessStream(); using (var writer = new DataWriter(stream.GetOutputStreamAt(0))) { writer.WriteBytes(png); await writer.StoreAsync(); }
         var bitmap = new BitmapImage(); await bitmap.SetSourceAsync(stream); ct.ThrowIfCancellationRequested();
         pictures[id] = bitmap; sizes[id] = (bitmap.PixelWidth, bitmap.PixelHeight);
         if (shown.TryGetValue(id, out var current) && ReferenceEquals(current, picture)) { picture.Source = bitmap; if (picture.Parent is Grid surface) foreach (var text in surface.Children.OfType<TextBlock>().ToArray()) surface.Children.Remove(text); }
+          if (frameFailures.Recovered(id) && frameNoticeDevice == id) { notice.IsOpen = false; frameNoticeDevice = null; }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception error) when (error is not OutOfMemoryException) {
+          if (frameFailures.Failed(id)) {
+            frameNoticeDevice = id; ErrorShows++;
+            notice.Severity = InfoBarSeverity.Error; notice.ActionButton = null;
+            notice.Message = error is PhoneRefusal ? error.Message : "This Android picture could not be read. The page will retry.";
+            notice.IsOpen = true; UiRecovery.Log("Android Screens picture", error);
+          }
+        }
       }
       FitPictures(); DrawUse();
-    } finally { framing = false; }
+    } finally { framing = false; if (ct.IsCancellationRequested && active) Run(FrameAsync); }
   }
   private void FitPictures()
   {
@@ -304,9 +376,25 @@ public sealed class AndroidScreensPage : Grid
       surface.Children.Add(ring);
     }
   }
-  private void Saved(string path) { notice.Severity = InfoBarSeverity.Success; notice.Message = "Saved " + Path.GetFileName(path); notice.IsOpen = true; notice.ActionButton = new Button { Content = "Open folder" }; ((Button)notice.ActionButton).Click += async (_, _) => await Windows.System.Launcher.LaunchFolderPathAsync(Path.GetDirectoryName(path) ?? ""); }
+  private void Saved(string path) { frameNoticeDevice = null; notice.Severity = InfoBarSeverity.Success; notice.Message = "Saved " + Path.GetFileName(path); notice.IsOpen = true; notice.ActionButton = new Button { Content = "Open folder" }; ((Button)notice.ActionButton).Click += async (_, _) => await Windows.System.Launcher.LaunchFolderPathAsync(Path.GetDirectoryName(path) ?? ""); }
   private static void Copy(string value) { var content = new DataPackage(); content.SetText(value); Clipboard.SetContent(content); }
   private static TextBlock Label(string value, double size = 13, bool bold = false) => new() { Text = value, FontSize = size, FontWeight = bold ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 };
+  private TextBlock DeviceName(string value, double size, bool bold)
+  {
+    var label = Label(value, size, bold); label.TextTrimming = TextTrimming.None;
+    ToolTipService.SetToolTip(label, value); AutomationProperties.SetName(label, value);
+    void Fit()
+    {
+      var available = label.Parent is FrameworkElement parent ? parent.ActualWidth : label.ActualWidth;
+      if (available <= 0) return;
+      var probe = new TextBlock { FontSize = label.FontSize, FontFamily = label.FontFamily, FontWeight = label.FontWeight, FontStyle = label.FontStyle, FontStretch = label.FontStretch, CharacterSpacing = label.CharacterSpacing, FlowDirection = label.FlowDirection };
+      double Measure(string text) { probe.Text = text; probe.Measure(new(double.PositiveInfinity, double.PositiveInfinity)); return probe.DesiredSize.Width; }
+      var shown = ScreenDeviceName.Fit(value, available, Measure, controller.Devices.Select(d => d.Name).ToArray());
+      if (label.Text != shown) label.Text = shown;
+    }
+    label.SizeChanged += (_, _) => Fit(); label.Loaded += (_, _) => Fit();
+    return label;
+  }
   private static Button Icon(string name, string glyph, string id, Action action)
   {
     var button = new Button { Content = new FontIcon { Glyph = glyph, FontSize = 14 }, Width = 34, Height = 32, MinWidth = 32, Padding = new(0), CornerRadius = new(16), Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new(0) };
@@ -315,6 +403,7 @@ public sealed class AndroidScreensPage : Grid
   private static Border Capsule(params UIElement[] controls) { var row = new StackPanel { Orientation = Orientation.Horizontal, Padding = new(3, 1, 3, 1) }; foreach (var c in controls) row.Children.Add(c); var box = new Border { Child = row, CornerRadius = new(18), BorderThickness = new(1) }; box.SetResourceReference(Border.BorderBrushProperty, "DeckDividerBrush"); box.SetResourceReference(Border.BackgroundProperty, "DeckCardBrush"); return box; }
   private async Task ReadFactsAsync(CancellationToken ct)
   {
+    settingsRead = null; settingsDevice = null;
     var device = Selected; facts.Children.Clear();
     if (device is null || grid) return;
     facts.Children.Add(new ProgressRing { IsActive = true, Width = 24, Height = 24, Margin = new(0, 16, 0, 0) });
@@ -323,24 +412,9 @@ public sealed class AndroidScreensPage : Grid
     bool Current() => selected == device.Id && tab == requested && !ct.IsCancellationRequested;
     try {
     if (requested == "Settings") {
-      var settings = await controller.Bridge.SettingsAsync(device.Id, ct); if (!Current()) return; facts.Children.Clear();
-      if (settings.Appearance is { } appearance) {
-        var choice = new Button { HorizontalAlignment = HorizontalAlignment.Right, MinWidth = 112, Content = appearance == "light" ? "Light" : appearance == "dark" ? "Dark" : "Automatic" };
-        AutomationProperties.SetName(choice, "Device appearance"); AutomationProperties.SetAutomationId(choice, "ScreensAppearance");
-        var menu = DeckMenu.CreateFor(this);
-        foreach (var (label, value) in new[] { ("Light", "light"), ("Dark", "dark"), ("Automatic", "auto") }) {
-          var item = new ToggleMenuFlyoutItem { Text = label, IsChecked = value == appearance };
-          item.Click += (_, _) => Run(async token => { choice.IsEnabled = false; try { await controller.Bridge.SetAsync(device.Id, value, null, token); } finally { choice.IsEnabled = true; await ReadFactsAsync(token); } });
-          menu.Items.Add(item);
-        }
-        choice.Flyout = menu; AddRow("Appearance", choice);
-      }
-      if (settings.TextSize is { } size) {
-        var slider = new Slider { Minimum = .5, Maximum = 3, StepFrequency = .05, Value = size, Width = 130, HorizontalAlignment = HorizontalAlignment.Right };
-        AutomationProperties.SetName(slider, "Device text size"); AutomationProperties.SetAutomationId(slider, "ScreensTextSize");
-        var set = Icon("Apply text size", "\uE73E", "ScreensApplyTextSize", () => Run(async token => { await controller.Bridge.SetAsync(device.Id, null, slider.Value, token); await ReadFactsAsync(token); }));
-        var value = new StackPanel { Spacing = 2 }; value.Children.Add(slider); value.Children.Add(set); AddRow("Text size", value);
-      }
+      var read = new AndroidScreenSettingsRead(); settingsRead = read; settingsDevice = device.Id;
+      DrawSettings(device.Id, null);
+      await RefreshSettingsAsync(device.Id, read, ct);
     } else if (requested == "Apps") {
       var apps = await controller.Bridge.AppsAsync(device.Id, ct); if (!Current()) return; facts.Children.Clear();
       var install = Icon("Install APK", "\uE710", "ScreensInstallApp", () => Run(async token => {
@@ -366,6 +440,35 @@ public sealed class AndroidScreensPage : Grid
       AddInfo("Name", device.Name); AddInfo("Model", info.Model); AddInfo("System", string.IsNullOrWhiteSpace(info.System) ? null : "Android " + info.System); AddInfo("Screen", info.Screen); AddInfo("Language", info.Language); AddInfo("Device ID", device.Id, true);
     }
     } catch { if (Current()) facts.Children.Clear(); throw; }
+  }
+  private async Task RefreshSettingsAsync(string id, AndroidScreenSettingsRead read, CancellationToken ct)
+  {
+    var changed = await read.RefreshAsync(token => controller.Bridge.SettingsAsync(id, token), ct);
+    if (changed && ReferenceEquals(settingsRead, read) && selected == id && tab == "Settings" && !grid && !ct.IsCancellationRequested)
+      DrawSettings(id, read.Value);
+  }
+  private void DrawSettings(string id, AndroidScreenSettings? settings)
+  {
+    facts.Children.Clear();
+    if (settings?.Appearance is { } appearance) {
+      var choice = new Button { HorizontalAlignment = HorizontalAlignment.Right, MinWidth = 112, Content = appearance == "light" ? "Light" : appearance == "dark" ? "Dark" : "Automatic" };
+      AutomationProperties.SetName(choice, "Device appearance"); AutomationProperties.SetAutomationId(choice, "ScreensAppearance");
+      var menu = DeckMenu.CreateFor(this);
+      foreach (var (label, value) in new[] { ("Light", "light"), ("Dark", "dark"), ("Automatic", "auto") }) {
+        var item = new ToggleMenuFlyoutItem { Text = label, IsChecked = value == appearance };
+        item.Click += (_, _) => Run(async token => { choice.IsEnabled = false; try { await controller.Bridge.SetAsync(id, value, null, token); } finally { choice.IsEnabled = true; await ReadFactsAsync(token); } });
+        menu.Items.Add(item);
+      }
+      choice.Flyout = menu; AddRow("Appearance", choice);
+    }
+    else AddInfo("Appearance", "Reading…");
+    if (settings?.TextSize is { } size) {
+      var slider = new Slider { Minimum = .5, Maximum = 3, StepFrequency = .05, Value = size, Width = 130, HorizontalAlignment = HorizontalAlignment.Right };
+      AutomationProperties.SetName(slider, "Device text size"); AutomationProperties.SetAutomationId(slider, "ScreensTextSize");
+      var set = Icon("Apply text size", "\uE73E", "ScreensApplyTextSize", () => Run(async token => { await controller.Bridge.SetAsync(id, null, slider.Value, token); await ReadFactsAsync(token); }));
+      var value = new StackPanel { Spacing = 2 }; value.Children.Add(slider); value.Children.Add(set); AddRow("Text size", value);
+    }
+    else AddInfo("Text size", "Reading…");
   }
   internal Window? AppWindowForPicker { get; set; }
   private void AddInfo(string title, string? text, bool copy = false)

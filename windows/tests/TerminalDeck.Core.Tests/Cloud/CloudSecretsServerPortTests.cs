@@ -24,6 +24,29 @@ public sealed class CloudSecretsServerPortTests : IDisposable
     "{\"kind\":\"password\",\"password\":\"" + password + "\",\"server\":{\"address\":\"build.example.net\",\"lookOnly\":true,\"name\":\"Build box\",\"port\":22,\"username\":\"deploy\"}" + extra + "}"));
 
   [Fact]
+  public async Task A_renewed_password_replaces_the_agreed_one_but_preserves_concurrent_edits()
+  {
+    var (store, servers, _) = Make();
+    var owner = new CloudSecretsDeleteOwner(store, Path.Combine(folder, "state"), () => true, CloudSecretsServerStore.Name, store.RemoveAsync);
+    owner.UseKeys(new(1, new byte[32], new byte[32]));
+    var old = CloudSecretsArriving.ChangedAt.Value;
+    try
+    {
+      CloudSecretsArriving.ChangedAt.Value = 1000;
+      await owner.MergeAsync(FromMac("fixture-first"));
+      CloudSecretsArriving.ChangedAt.Value = 2000;
+      Assert.Equal(CloudApplyStatus.Applied, await owner.MergeAsync(FromMac("fixture-renewed")));
+      Assert.True(await servers.CloudPasswordAsync(MacId.Replace("-", "")) == "fixture-renewed");
+      await servers.CloudMergePasswordAsync(MacId.Replace("-", ""), "fixture-local", "fixture-renewed");
+      _ = await owner.CaptureAsync();
+      CloudSecretsArriving.ChangedAt.Value = 3000;
+      Assert.Equal(CloudApplyStatus.KeptBoth, await owner.MergeAsync(FromMac("fixture-remote")));
+      Assert.True(await servers.CloudPasswordAsync(MacId.Replace("-", "")) == "fixture-local");
+    }
+    finally { CloudSecretsArriving.ChangedAt.Value = old; }
+  }
+
+  [Fact]
   public async Task A_Macs_server_sign_in_lands_under_the_same_server_and_goes_back_byte_for_byte()
   {
     var (store, servers, _) = Make();

@@ -39,7 +39,7 @@ function Invoke-Dotnet([string[]] $Arguments, [string] $Log, [switch] $AllowFail
   if ($LASTEXITCODE -ne 0) { throw "dotnet failed ($LASTEXITCODE): $($Arguments -join ' ')" }
 }
 function Selection([string[]] $Names) {
-  '(' + (($Names | ForEach-Object { "FullyQualifiedName~$_" }) -join '|') + ')&Group!=RealPc&Group!=Unix'
+  '(' + (($Names | ForEach-Object { "FullyQualifiedName~$_" }) -join '|') + ')&Group!=RealPc&Group!=Unix&Group!=InstalledPackage'
 }
 # The reviewed release scope is committed with each part, so CI and receipts name the same classes.
 $scope = Get-Content (Join-Path $PSScriptRoot 'ui-check-scope.json') -Raw | ConvertFrom-Json
@@ -88,6 +88,18 @@ try {
     $receipt.tests += [ordered]@{ project = $project; filter = $filter; total = $results.Count; passed = $passed; failed = $failed; skippedOrOther = $other; trx = $trx }
     Note "TEST $project total=$($results.Count) passed=$passed failed=$failed skipped/other=$other"
     if ($testExit -ne 0 -or $failed -gt 0 -or $passed -eq 0) { throw "Focused tests did not pass in $project." }
+  }
+  if ($env:GITHUB_ACTIONS -eq 'true') {
+    # Reuse the unchanged installed-caller trust gate on the disposable runner.
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-and-test.ps1') -Configuration $Configuration -Platform $Platform -InstalledPackageOnly
+    if ($LASTEXITCODE -ne 0) { throw 'The six installed-package integration tests did not pass.' }
+    $installed = Join-Path $root '.artifacts\windows-check\InstalledPackage.trx'
+    Copy-Item -LiteralPath $installed -Destination (Join-Path $out 'InstalledPackage.trx')
+    $xml = [xml](Get-Content -Raw -LiteralPath $installed)
+    $rows = @($xml.GetElementsByTagName('UnitTestResult'))
+    if ($rows.Count -ne 6 -or @($rows | Where-Object outcome -ne 'Passed').Count) { throw 'Expected six Passed installed-package results.' }
+    $receipt['installedPackage'] = @($rows | ForEach-Object { @{ name = $_.testName; outcome = $_.outcome } })
+    foreach ($row in $rows) { Note ("InstalledPackage {0}: {1}" -f $row.testName, $row.outcome) }
   }
   $receipt.outcome = 'passed'
   Note "PASS: $($checks.Count) focused test-project invocations; no RealPc, Unix, global vectors or whole-suite invocation."

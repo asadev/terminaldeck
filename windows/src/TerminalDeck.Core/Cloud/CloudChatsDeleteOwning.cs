@@ -5,6 +5,12 @@ namespace TerminalDeck.Core.Cloud;
 /// on the Mac); nothing is ever "Not on this PC".
 public sealed class CloudChatsDeleteOwning(Func<CloudChatsDeleteOwner?> owner) : ICloudDeleteOwning
 {
+  /// Page actions retain the owner from that account; tool dispatch may still use its live supplier.
+  public CloudChatsDeleteOwning Bound()
+  {
+    var captured = owner();
+    return new(() => captured);
+  }
   private CloudChatsDeleteOwner Owner => owner() ?? throw new CloudFailure("unavailable", 0, true);
   private static CloudChatsDeleteOwner.Item Item(CloudDeleteItem i) => new(i.Id, i.Kind, i.Name, i.Place);
   private static CloudDeleteItem Item(CloudChatsDeleteOwner.Item i) => new(i.Id, i.Kind, i.Name, i.Place);

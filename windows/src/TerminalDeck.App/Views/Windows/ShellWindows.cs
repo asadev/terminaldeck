@@ -16,6 +16,7 @@ namespace TerminalDeck.App.Views;
 
 public sealed partial class ShellWindow
 {
+  private bool savingAndroidRecordings;
   private static bool W12Proof => Environment.GetEnvironmentVariable("TD_W12_SHELL_PROOF") is not null;
   private static void ActivateWindow(Window window) { if (W12Proof) window.AppWindow.Show(false); else window.Activate(); }
   private WorkspaceState windowState = null!;
@@ -70,9 +71,26 @@ public sealed partial class ShellWindow
     // wait for the frame that shows a change, and several changes share one refresh.
     windowState.Changed += () => { if (!syncingWindows) { RenderWindows(); UpdateSidebarSessionsSoon(); } };
     _ = new WorkspaceTitleBar(this, Root, TitleBarRow, CaptionSpace);
-    AppWindow.Closing += (_, args) =>
+    AppWindow.Closing += async (_, args) =>
     {
       CloseSettingsPanel();
+      if ((closingShell || detached.Count == 0) && Runtime.HasAndroidRecordings) {
+        args.Cancel = true;
+        if (savingAndroidRecordings) return;
+        savingAndroidRecordings = true;
+        try {
+          using var end = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+          await Runtime.FinishAndroidRecordingsAsync(end.Token);
+          Close();
+        }
+        catch (Exception error) when (error is not OutOfMemoryException) {
+          UiRecovery.Log("Save Android recordings before closing", error);
+          Model.Notice = "An Android recording could not finish saving. Close the window again to retry.";
+          mainWindowHidden = false; AppWindow.Show();
+        }
+        finally { savingAndroidRecordings = false; }
+        return;
+      }
       if (closingShell || detached.Count == 0) return;
       // Keep the shared runtime and retained pages alive while another app
       // window is open. Returning a page can reveal this same main window.
@@ -257,8 +275,10 @@ public sealed partial class ShellWindow
   private readonly List<Control> projectNavigation = [];
   private void RefreshProjectRows()
   {
-    var projects = Runtime.Projects.List().Where(p => p.IsOpen).ToArray();
-    var key = JsonSerializer.Serialize(new { rows = projects.Select(p => new { p.Id, p.Name, p.Colour, p.Logo }), selected = Model.Page == ShellPage.Projects ? Projects?.Model.SelectedId : null, page = Model.Page });
+    var known = Runtime.Projects.List();
+    var counts = known.ToDictionary(p => p.Id, p => ProjectRunningCount(p.Id));
+    var projects = known.Where(p => SidebarHistory.KeepsProject(p.IsOpen, counts[p.Id])).ToArray();
+    var key = JsonSerializer.Serialize(new { rows = projects.Select(p => new { p.Id, p.Name, p.Colour, p.Logo, Count = counts[p.Id] }), selected = Model.Page == ShellPage.Projects ? Projects?.Model.SelectedId : null, page = Model.Page });
     RefreshPageCounts();
     if (key == renderedProjects) return; renderedProjects = key; ProjectRows.Children.Clear(); projectNavigation.Clear();
     if (projects.Length == 0)
@@ -271,7 +291,7 @@ public sealed partial class ShellWindow
       var picture = ShellProjectPicture(project, 14);
       var label = new Grid(); label.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) }); label.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
       // A project row shows the project only; it never stands in for its sessions (each is a row under "Sessions").
-      var count = new TextBlock { Text = "", FontSize = 12, Opacity = 0.6 };
+      var count = new TextBlock { Text = counts[project.Id] > 0 ? counts[project.Id].ToString() : "", FontSize = 12, Opacity = 0.6 };
       label.Children.Add(new TextBlock { Text = project.Name, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis }); Grid.SetColumn(count, 1);
       var content = new Grid { ColumnSpacing = 8 }; content.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); content.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
       content.Children.Add(picture); Grid.SetColumn(label, 1); content.Children.Add(label);
@@ -280,7 +300,7 @@ public sealed partial class ShellWindow
       button.Click += (_, _) => { OpenProject(project.Id); RefreshProjectRows(); }; projectNavigation.Add(button);
       var wrapper = new Grid(); wrapper.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) }); wrapper.ColumnDefinitions.Add(new() { Width = GridLength.Auto }); wrapper.Children.Add(button);
       var badge = new Button { Content = count, Width = 32, MinWidth = 32, MinHeight = 24, Height = 26, HorizontalContentAlignment = HorizontalAlignment.Right, Padding = new(0, 0, 8, 0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Visibility = count.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed };
-      Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(badge, "Show running unpinned sessions in " + project.Name);
+      Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(badge, "Show running sessions in " + project.Name);
       badge.Click += (_, _) => ShowProjectSessionsCount(project.Id, badge); Grid.SetColumn(badge, 1); wrapper.Children.Add(badge); ProjectRows.Children.Add(wrapper);
     }
   }

@@ -45,10 +45,13 @@ public sealed partial class AppRuntime
       .DeleteRuleOwner(state, gate, DeviceName, serviceNow, CloudKeysMcpStore.Witness(CloudWitness!, () => deviceId, ThisName));
     var sshFolder = new CloudKeysSshFolder(Path.Combine(state, "ssh-travelled"), TerminalDeck.Platform.Windows.Servers.WindowsOwnerOnly.Protect);
     CloudSshTravelledBox.Shared.Set(sshFolder);
-    var ssh = new CloudKeysSshStore(serverStore, id => Path.Combine(Root.DirectoryPath, "servers", id), sshFolder, Path.Combine(state, "ssh-server-ids.json"))
+    var ssh = new CloudKeysSshStore(serverStore, id => Path.Combine(Root.DirectoryPath, "servers", id), sshFolder, Path.Combine(state, "ssh-server-ids.json"),
+      serverStateFile: Path.Combine(Root.DirectoryPath, "state", "servers-v2.json"))
       .DeleteRuleOwner(state, gate, DeviceName, serviceNow);
     // WhatsApp agents' keys (store "whatsapp"): a Remove in the app goes everywhere through this owner.
-    var whatsapp = WhatsAppKeysOwner(state, gate, DeviceName, serviceNow);
+    var whatsapp = new TerminalDeck.Core.WhatsApp.WhatsAppKeysStore(WhatsAppKeys,
+      allNames: async () => (await WhatsAppSettings.RecordsAsync()).ToDictionary(r => r.Id, r => r.Name, StringComparer.Ordinal),
+      namesFile: Path.Combine(Root.DirectoryPath, "whatsapp-agents.json")).DeleteRuleOwner(state, gate, DeviceName, serviceNow);
     CloudKeysRemovals.Shared.Set(CloudKeysRemovals.Through(new Dictionary<string, CloudSecretsDeleteOwner> { ["api"] = api, [TerminalDeck.Core.WhatsApp.WhatsAppKeysStore.Source] = whatsapp },
       () => serviceNow() is { } at ? new CloudDeleteActor(CloudDeleteBy.Person, deviceId, ThisName(), null, null, at, Guid.NewGuid().ToString("D")) : null));
     // Lane S3: project secret files (its own delete owner, not wrapped); gate = every device announced `projectsecrets`.

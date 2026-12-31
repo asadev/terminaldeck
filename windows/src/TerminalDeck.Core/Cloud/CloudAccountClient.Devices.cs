@@ -35,15 +35,18 @@ public sealed partial class CloudAccountClient
     await work.WaitAsync(ct);
     try
     {
-      if (!Snapshot.Subscription.AllowsCloudServices) throw new CloudProfileRefusal(CloudSubscriptionPageText.Subscribe);
       if (!Load() || saved is not { } record) throw new CloudProfileRefusal("Sign in to manage your devices.");
       if (deviceId == record.DeviceId) throw new CloudProfileRefusal("Use Sign out to sign out of this PC.");
       if (!Snapshot.DeviceRows.Any(d => d.DeviceId == deviceId)) throw new CloudProfileRefusal("This device is no longer in your account.");
       record = await RefreshTokenAsync(record, ct);
       for (var attempt = 0; attempt < 2; attempt++)
       {
-        using var state = JsonDocument.Parse(await SignedAsync(record, HttpMethod.Get, "/state", [], ct));
-        var version = state.RootElement.GetProperty("vaultVersion").GetString() ?? throw new CloudFailure("invalid_response");
+        var version = "0";
+        if (Snapshot.Subscription.AllowsCloudServices)
+        {
+          using var state = JsonDocument.Parse(await SignedAsync(record, HttpMethod.Get, "/state", [], ct));
+          version = state.RootElement.GetProperty("vaultVersion").GetString() ?? throw new CloudFailure("invalid_response");
+        }
         try
         {
           var answer = await SignedAsync(record, HttpMethod.Post, "/devices/remove", CloudWire.Canonical(new { deviceId, expectedVaultVersion = version }), ct);
@@ -52,7 +55,7 @@ public sealed partial class CloudAccountClient
           Publish(Snapshot with { Devices = Snapshot.DeviceRows.Where(d => d.DeviceId != deviceId).ToArray() });
           return;
         }
-        catch (CloudFailure error) when (error.Code == "version_changed" && attempt == 0) { }
+        catch (CloudFailure error) when (error.Code == "version_changed" && attempt == 0 && Snapshot.Subscription.AllowsCloudServices) { }
         catch (CloudFailure error) when (error.Code == "rotation_required") { throw new CloudProfileRefusal("This device holds a saved-passwords key. Move its key before signing it out."); }
       }
     }

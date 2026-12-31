@@ -6,7 +6,13 @@ using Org.BouncyCastle.Crypto.Generators;
 namespace TerminalDeck.Core.Remote;
 
 public enum PhoneAccess { Look, Work, Full, Hoot }
-public sealed record ApprovedDevice(string Id, string Name, string Platform, PhoneAccess Access, DateTimeOffset? PairedAt = null, DateTimeOffset? LastSeen = null, bool Connected = false);
+public sealed record ApprovedDevice(string Id, string Name, string Platform, PhoneAccess Access, DateTimeOffset? PairedAt = null, DateTimeOffset? LastSeen = null, bool Connected = false)
+{
+  // Only the authenticated account-admission path creates reach host records.
+  // Paired records explicitly clear this in View, regardless of their access,
+  // name, platform or a coincidentally similar random id. Never read from wire.
+  public bool IsOwner { get; init; } = ReachAdmission.IsHostId(Id);
+}
 
 // Verification material contains salted hashes, never a reusable bearer token.
 public sealed class StoredDevice
@@ -48,6 +54,7 @@ public sealed partial class DeviceTrust
   private List<StoredDevice> devices;
   private readonly Dictionary<string, string> connectedChannels = [];
   private readonly Dictionary<string, (int Count, DateTimeOffset Until)> failures = [];
+  private (int Count, DateTimeOffset Until) hostFailures;
   private readonly byte[] decoySalt = RandomNumberGenerator.GetBytes(16);
   public PairingWindow Pairing { get; }
   public event Action? Changed;
@@ -75,6 +82,27 @@ public sealed partial class DeviceTrust
   public IReadOnlyList<ApprovedDevice> List()
   {
     lock (gate) return devices.Where(d => d.Approved && !d.Revoked).Select(View).ToArray();
+  }
+  // Resolve a trusted, internally recorded initiator without changing List's
+  // paired-device contract. Account devices still pass the live account judge.
+  public ApprovedDevice? CurrentDevice(string id)
+  {
+    lock (gate)
+    {
+      if (ReachAdmission.IsHostId(id)) return reachDevices.TryGetValue(id, out var admission) && (reachJudge is null || reachJudge(admission.DeviceId)) ? ReachView(admission) : null;
+      var row = devices.FirstOrDefault(d => d.Id == id && d.Approved && !d.Revoked);
+      return row is null ? null : View(row);
+    }
+  }
+
+  // Check the authority captured before an asynchronous wait again, including
+  // account ownership. Full access alone must never stand in for the owner.
+  public ApprovedDevice RequireSameAuthority(ApprovedDevice before)
+  {
+    var current = CurrentDevice(before.Id);
+    if (current is null || current.Access != before.Access || current.IsOwner != before.IsOwner)
+      throw new PhoneRefusal("unauthorized", "This device's access changed. Reconnect first.");
+    return current;
   }
 
   public PairingReceipt Redeem(string code, string name, string platform, ReadOnlySpan<byte> publicKey)
@@ -169,6 +197,12 @@ public sealed partial class DeviceTrust
       if (failures.TryGetValue(address, out var strikes) && strikes.Count >= 5) throw Refused();
       var parts = credential.Split('.');
       var row = parts.Length == 2 ? devices.FirstOrDefault(d => d.Id == parts[0]) : null;
+      // Direct browsers are bound by the listener to their own random key.
+      // A stale saved credential counts only for that named browser, never for
+      // every browser sharing loopback. Unknown/paired peers share a host cap.
+      var localBrowser = row?.LocalWeb == true && CryptographicOperations.FixedTimeEquals(peerKey, row.PublicKey);
+      if (hostFailures.Until <= now) hostFailures = default;
+      if (!localBrowser && hostFailures.Count >= 20) throw new ProtocolException("Too many failed sign-ins on this PC. Try again in 15 minutes.");
       byte[] secret = [];
       try
       {
@@ -186,6 +220,7 @@ public sealed partial class DeviceTrust
       {
         if (failures.Count >= 256) failures.Remove(failures.Keys.First());
         failures[address] = (strikes.Count + 1, now.AddMinutes(1));
+        if (!localBrowser) hostFailures = (hostFailures.Count + 1, now.AddMinutes(15));
         throw Refused();
       }
       finally { CryptographicOperations.ZeroMemory(secret); }
@@ -251,7 +286,7 @@ public sealed partial class DeviceTrust
   private static List<StoredDevice> Clone(IReadOnlyList<StoredDevice> rows) =>
     JsonSerializer.Deserialize<List<StoredDevice>>(JsonSerializer.SerializeToUtf8Bytes(rows)) ?? [];
   private static byte[] Hash(byte[] secret, byte[] salt) => SCrypt.Generate(secret, salt, 16384, 8, 1, 32);
-  private ApprovedDevice View(StoredDevice d) => new(d.Id, d.Name, d.Platform, d.Access, d.PairedAt, d.LastSeen, connectedChannels.Values.Contains(d.Id));
+  private ApprovedDevice View(StoredDevice d) => new(d.Id, d.Name, d.Platform, d.Access, d.PairedAt, d.LastSeen, connectedChannels.Values.Contains(d.Id)) { IsOwner = d.LocalWeb };
   private static string Clean(string text, int limit) => new string(text.Where(c => !char.IsControl(c) && c is not (>= '\u2028' and <= '\u202e') && c is not (>= '\u2066' and <= '\u2069')).Take(limit).ToArray()).Trim();
   private static bool ValidId(string id) => id.Length is > 0 and <= 128 && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
   private static string Encode(byte[] value) => Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_');

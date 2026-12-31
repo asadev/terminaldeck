@@ -236,7 +236,7 @@ public sealed class AgentService : IAgents, ICloudAgentEntries
     // else the one signed-in account the picker would preselect (Mac: same).
     var account = accountId is null ? accounts.Preferred(provider, folder) : accounts.Get(accountId);
     if (account is null || account.Provider != provider) throw new ArgumentException("Choose an account for this AI under Coding AIs.");
-    try { if (request.Mode != "chat" || agent is not null) account = await accounts.RequireSignedInAsync(account.Id, cancellationToken); }
+    try { if (request.Mode != "chat" || agent is not null) account = await accounts.RequireForSessionAsync(account.Id, folder, cancellationToken); }
     catch (SignInRequiredException) { throw; }
     catch (OperationCanceledException) { throw; }
     catch (Exception ex) when (ex is not OutOfMemoryException) { throw new InvalidOperationException("This account's sign-in status could not be checked. Open Coding AIs and refresh it before starting a session."); }

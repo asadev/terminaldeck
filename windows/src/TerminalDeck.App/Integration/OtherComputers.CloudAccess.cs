@@ -33,7 +33,7 @@ public sealed partial class OtherComputersService
   {
     if (RemoteAllowed)
     {
-      foreach (var id in wanted.Keys) if (!List().Any(row => row.Id == id && row.State is "Online" or "Connecting")) ScheduleReconnect(id);
+      foreach (var id in wanted.Keys) if (Connection(id)?.State is not ("Online" or "Connecting")) ScheduleReconnect(id);
       Changed?.Invoke(); return;
     }
     Changed?.Invoke();

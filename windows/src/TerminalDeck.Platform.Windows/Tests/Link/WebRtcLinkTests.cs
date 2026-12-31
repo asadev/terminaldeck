@@ -16,7 +16,8 @@ namespace TerminalDeck.Windows.Tests.Link;
 [Collection("webrtc")]
 public sealed class WebRtcLinkTests(ITestOutputHelper output)
 {
-  private static readonly LinkServers Stun = new([LinkPaths.CloudflareStun], "all");
+  private static readonly LinkServers Stun = Environment.GetEnvironmentVariable("TD_LINK_TEST_LOCAL_ONLY") == "1"
+    ? new([], "all") : new([LinkPaths.CloudflareStun], "all");
 
   private static WebRtcLinkEngine Engine()
   {
@@ -120,6 +121,141 @@ public sealed class WebRtcLinkTests(ITestOutputHelper output)
     run.Client.KillLink();
     await run.Client.WaitAsync(() => run.Client.Closed, 12_000);
     Assert.True(run.Client.Closed, "the host closed the sealed connection after its link died");
+  }
+
+  // These negotiated recovery checks use native WebRTC on this machine only:
+  // no STUN, TURN or Internet path. "SyntheticNonFast" changes only the route
+  // classification delivered to Core, so its full payload proof runs rather
+  // than the same-network fast path. It does not claim Internet interoperability.
+  private sealed class NativeRecoveryEngine(WebRtcLinkEngine engine, bool syntheticNonFast, Func<byte[], bool>? drop,
+    Action<string>? opened) : ILinkEngine
+  {
+    public ILinkConnection Connect(LinkServers servers, LinkEvents events) => engine.Connect(servers, events with
+    {
+      Open = route => { opened?.Invoke(route); events.Open(syntheticNonFast ? "internet" : route); },
+      Message = (data, lane) => { if (lane != LinkLane.Control || drop?.Invoke(data) != true) events.Message(data, lane); }
+    });
+  }
+
+  private static Task<LinkHarness> StartNegotiated(bool syntheticNonFast = true, bool waitMoved = true, bool respondToProof = true, bool prove = true,
+    Func<byte[], bool>? dropAtHost = null, Func<byte[], bool>? dropAtClient = null, Action<string>? opened = null)
+  {
+    var engine = Engine();
+    var setup = new LinkSetup(new NativeRecoveryEngine(engine, syntheticNonFast, dropAtHost, opened),
+      (_, _) => ValueTask.FromResult(new LinkServers([], "all"))) { ReleaseAfter = TimeSpan.Zero };
+    return LinkHarness.StartAsync(setup, (servers, events) => new Answerer(engine.ConnectAnswerer(servers, events with
+    {
+      Message = (data, lane) => { if (lane != LinkLane.Control || dropAtClient?.Invoke(data) != true) events.Message(data, lane); }
+    })), askLink: true, oneWayMs: 2, keep: true, prove: prove, waitMoved: waitMoved, respondToProof: respondToProof);
+  }
+
+  private static byte[] RecoveryEcho(int n) => JsonSerializer.SerializeToUtf8Bytes(new { t = "test.echo", n });
+  private static byte[] RecoveryPush(int n) => JsonSerializer.SerializeToUtf8Bytes(new { t = "test.push", n });
+
+  [Fact(Timeout = 45000)]
+  public async Task SyntheticNonFastNativeProofKeepsRelayTrafficOrderedThenMovesBothWays()
+  {
+    await using var run = await StartNegotiated(waitMoved: false);
+    var caps = run.Client.Welcome!.Value.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToArray();
+    Assert.Contains("link.prove", caps); Assert.Contains("link.keep", caps); Assert.DoesNotContain("link.only", caps);
+    await run.Client.SendAsync(RecoveryEcho(1));
+    await run.App.Publisher!(run.ChannelHex, RecoveryPush(1), CancellationToken.None);
+    await run.Client.WaitAsync(() => run.Client.Echoed.Count == 1 && run.Client.Pushed.Count == 1, 3000);
+    Assert.Equal([1], run.Client.Echoed); Assert.Equal([1], run.Client.Pushed);
+    Assert.Equal(1, run.Client.EchoesFromRelay); Assert.Equal(1, run.Client.PushesFromRelay);
+    Assert.Null(run.Connection.LinkRoute(run.ChannelHex));
+    await run.Client.WaitAsync(() => run.Client.MovedAt is not null && run.Connection.LinkRoute(run.ChannelHex) is not null, 12000);
+    Assert.NotNull(run.Client.MovedAt); Assert.Equal("internet", run.Connection.LinkRoute(run.ChannelHex));
+    for (var n = 2; n <= 30; n++)
+    {
+      await run.Client.SendAsync(RecoveryEcho(n));
+      await run.App.Publisher!(run.ChannelHex, RecoveryPush(n), CancellationToken.None);
+    }
+    await run.Client.WaitAsync(() => run.Client.Echoed.Count == 30 && run.Client.Pushed.Count == 30, 5000);
+    Assert.Equal(Enumerable.Range(1, 30), run.App.Applied());
+    Assert.Equal(Enumerable.Range(1, 30), run.Client.Echoed); Assert.Equal(Enumerable.Range(1, 30), run.Client.Pushed);
+    Assert.Equal(1, run.Client.EchoesFromRelay); Assert.Equal(1, run.Client.PushesFromRelay);
+    Assert.False(run.Client.Closed);
+    output.WriteLine("Native local WebRTC; synthetic non-fast classification; proved payload handover preserves both ordered streams.");
+  }
+
+  [Fact(Timeout = 45000)]
+  public async Task SyntheticNonFastNativeLossReplaysOnlyTheUndeliveredTailAndReoffers()
+  {
+    var hostDropped = 0; var clientDropped = 0;
+    bool Drop(byte[] data, string type)
+    {
+      if (LinkAsk.Type(data) != type) return false;
+      using var message = JsonDocument.Parse(data);
+      return message.RootElement.GetProperty("n").GetInt32() == 2;
+    }
+    await using var run = await StartNegotiated(
+      dropAtHost: data => Drop(data, "test.echo") && Interlocked.CompareExchange(ref hostDropped, 1, 0) == 0,
+      dropAtClient: data => Drop(data, "test.push") && Interlocked.CompareExchange(ref clientDropped, 1, 0) == 0);
+    await run.Client.SendAsync(RecoveryEcho(1));
+    await run.App.Publisher!(run.ChannelHex, RecoveryPush(1), CancellationToken.None);
+    await run.Client.WaitAsync(() => run.Client.Echoed.Count == 1 && run.Client.Pushed.Count == 1, 3000);
+    Assert.Equal([1], run.App.Applied()); Assert.Equal([1], run.Client.Echoed); Assert.Equal([1], run.Client.Pushed);
+    // Both sends cross the real native transport. Fault injection discards one
+    // callback per direction before application delivery, leaving a known tail.
+    await run.Client.SendAsync(RecoveryEcho(2));
+    await run.App.Publisher(run.ChannelHex, RecoveryPush(2), CancellationToken.None);
+    await run.Client.WaitAsync(() => Volatile.Read(ref hostDropped) == 1 && Volatile.Read(ref clientDropped) == 1, 3000);
+    Assert.Equal(1, Volatile.Read(ref hostDropped)); Assert.Equal(1, Volatile.Read(ref clientDropped));
+    run.Client.KillLink();
+    await run.Client.WaitAsync(() => run.Client.BacksFromHost == 1 && run.Client.Pushed.Contains(2) && run.Client.Echoed.Contains(2), 5000);
+    Assert.Equal(1, run.Client.BacksFromHost); Assert.Equal(1, run.Client.HostGot);
+    await run.Client.SendAsync(RecoveryEcho(3));
+    await run.Client.WaitAsync(() => run.Client.Offers >= 2 && run.Connection.LinkRoute(run.ChannelHex) is not null, 15000);
+    Assert.True(run.Client.Offers >= 2); Assert.NotNull(run.Connection.LinkRoute(run.ChannelHex));
+    await run.Client.SendAsync(RecoveryEcho(4));
+    await run.Client.WaitAsync(() => run.Client.Echoed.Count == 4, 5000);
+    Assert.Equal([1, 2, 3, 4], run.App.Applied()); Assert.Equal([1, 2, 3, 4], run.Client.Echoed);
+    Assert.Equal([1, 2], run.Client.Pushed); Assert.False(run.Client.Closed);
+    output.WriteLine("Native local WebRTC; synthetic non-fast classification and callback loss; exact tail replay plus a new native offer/link.");
+  }
+
+  [Fact(Timeout = 45000)]
+  public async Task SyntheticNonFastNativeLinkWithoutPayloadProofKeepsTheSessionOnRelay()
+  {
+    var nativeOpens = 0;
+    await using var run = await StartNegotiated(waitMoved: false, respondToProof: false,
+      opened: _ => Interlocked.Increment(ref nativeOpens));
+    await run.Client.WaitAsync(() => run.Client.Offers >= 2, 12000);
+    Assert.True(Volatile.Read(ref nativeOpens) >= 1, "the real native data channels opened before the synthetic peer withheld proof responses");
+    Assert.True(run.Client.Offers >= 2);
+    await run.Client.SendAsync(RecoveryEcho(9));
+    await run.Client.WaitAsync(() => run.Client.Echoed.Count == 1, 3000);
+    Assert.Equal([9], run.App.Applied()); Assert.Equal([9], run.Client.Echoed);
+    Assert.Equal(1, run.Client.EchoesFromRelay); Assert.Null(run.Client.MovedAt);
+    Assert.Null(run.Connection.LinkRoute(run.ChannelHex)); Assert.False(run.Client.Closed);
+    output.WriteLine("Native local WebRTC opened; synthetic non-fast classification; unanswered proof leaves application traffic on simulated relay.");
+  }
+
+  [Fact(Timeout = 45000)]
+  public async Task NegotiatedNativeHostRouteAnswersRelayHeartbeatAndClosesWhenTrustIsWithdrawn()
+  {
+    // The shared synthetic peer implements the full proof handshake, not the
+    // local fast-path shortcut. Exercise the actual host route with keep only;
+    // the three non-fast native cases above cover keep + prove together.
+    await using var run = await StartNegotiated(syntheticNonFast: false, prove: false);
+    Assert.Equal("host", run.Connection.LinkRoute(run.ChannelHex));
+    Assert.NotNull(run.Client.MovedAt);
+    var caps = run.Client.Welcome!.Value.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()).ToArray();
+    Assert.Contains("link.keep", caps); Assert.DoesNotContain("link.prove", caps);
+    await run.Client.SendOnRelayAsync("{\"t\":\"ping\"}"u8.ToArray());
+    await run.Client.WaitAsync(() => run.Client.PongsViaRelay == 1, 3000);
+    Assert.Equal(1, run.Client.PongsViaRelay); Assert.Equal(0, run.Client.PongsViaLink);
+    await run.Client.SendAsync(RecoveryEcho(1));
+    await run.Client.WaitAsync(() => run.Client.Echoed.Count == 1, 3000);
+    Assert.Equal([1], run.App.Applied()); Assert.Equal([1], run.Client.Echoed);
+    Assert.Equal(0, run.Client.EchoesFromRelay);
+    var device = run.App.Trust.List().Single().Id;
+    run.App.Trust.Revoke(device); run.Connection.EndLinksFor(device);
+    await run.Client.WaitAsync(() => run.Client.Closed, 5000);
+    Assert.True(run.Client.Closed); Assert.Equal(0, run.Client.BacksFromHost);
+    Assert.Null(run.Connection.LinkRoute(run.ChannelHex));
+    output.WriteLine("Actual native host route with link.keep (no fast-path proof fixture) carries an application echo; simulated relay heartbeat replies on arrival route; synthetic device revocation closes the connection.");
   }
 
   private static void Step(string text)

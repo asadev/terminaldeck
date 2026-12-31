@@ -14,7 +14,7 @@ public sealed class W4bAccountAdapterTests
   [Fact(Timeout = 90000)]
   public async Task LiveDurableTerminalSwitchKeepsIdentityAndLatestTranscriptAcrossKeeperRecovery()
   {
-    var root = AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\w4b-account-data", Guid.NewGuid().ToString("N"))); WindowsPrivateDirectory.Ensure(root.DirectoryPath);
+    var root = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w4b-account-data", Guid.NewGuid().ToString("N"))); WindowsPrivateDirectory.Ensure(root.DirectoryPath);
     var executable = Environment.GetEnvironmentVariable("TD_KEEPER_EXE") ?? throw new InvalidOperationException("Set TD_KEEPER_EXE.");
     var real = new DurableSessionProcessKeeper(root, executable, new(root, @"C:\TD\tools\ai"), KeeperCredentials.GetOrCreate(root));
     var adapter = new ShellFixtureProcesses(real); var store = new JsonStateStore<SessionLedger>(root, "sessions"); var keeper = new SessionKeeper(store, adapter, new ConversationFiles(root));
@@ -57,7 +57,7 @@ public sealed class W4bAccountAdapterTests
   [Trait("Group", "RealPc")] [Fact]
   public void ExactResumeAndBriefAreArgumentsRatherThanTypedTerminalCommands()
   {
-    var root = AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\w4b-launch-data", Guid.NewGuid().ToString("N"))); Directory.CreateDirectory(root.DirectoryPath);
+    var root = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w4b-launch-data", Guid.NewGuid().ToString("N"))); Directory.CreateDirectory(root.DirectoryPath);
     try
     {
       var id = Guid.NewGuid().ToString("N"); var conversation = Guid.NewGuid().ToString(); var planner = new WindowsProviderLaunchPlanner(root, @"C:\TD\tools\ai");

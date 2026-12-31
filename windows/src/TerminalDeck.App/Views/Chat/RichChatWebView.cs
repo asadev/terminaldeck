@@ -31,7 +31,7 @@ internal sealed class RichChatWebView : Grid
   {
     this.html = html; this.copy = copy; this.error = error; this.app = app; this.rpc = rpc; this.fitContent = fitContent;
     this.dataDirectory = dataDirectory ?? Path.Combine(Path.GetTempPath(), "deck-chat-preview");
-    MinHeight = 40; HorizontalAlignment = HorizontalAlignment.Stretch;
+    MinHeight = 1; HorizontalAlignment = HorizontalAlignment.Stretch;
     Children.Add(pending);
     EffectiveViewportChanged += async (_, args) => { if (args.EffectiveViewport.Width > 0 && args.EffectiveViewport.Height > 0) await StartAsync(); };
     Unloaded += (_, _) => { generation++; web?.Close(); web = null; starting = false; Children.Clear(); Children.Add(pending); };
@@ -74,7 +74,7 @@ internal sealed class RichChatWebView : Grid
   {
     if (starting || web is not null) return;
     starting = true; var ownGeneration = generation;
-    var view = new WebView2 { DefaultBackgroundColor = Microsoft.UI.Colors.Transparent, MinHeight = 40, HorizontalAlignment = HorizontalAlignment.Stretch };
+    var view = new WebView2 { DefaultBackgroundColor = Microsoft.UI.Colors.Transparent, MinHeight = 1, HorizontalAlignment = HorizontalAlignment.Stretch };
     web = view; Children.Add(view);
     try
     {
@@ -122,7 +122,7 @@ internal sealed class RichChatWebView : Grid
           {
             case "size":
               if (fitContent && message.TryGetProperty("width", out var preferred) && preferred.TryGetDouble(out var width) && double.IsFinite(width)) Width = Math.Clamp(width + 2, 40, 520);
-              if (message.TryGetProperty("height", out var size) && size.TryGetDouble(out var height) && double.IsFinite(height)) view.Height = Math.Clamp(height + 2, 40, 30000);
+              if (message.TryGetProperty("height", out var size) && size.TryGetDouble(out var height) && double.IsFinite(height)) view.Height = RichChatDocument.ContentHeight(height);
               pending.Visibility = Visibility.Collapsed; break;
             case "copy": copy(ChatLineProtocol.S(message, "text")); break;
             case "link": await OpenLinkAsync(ChatLineProtocol.S(message, "url"), false); break;

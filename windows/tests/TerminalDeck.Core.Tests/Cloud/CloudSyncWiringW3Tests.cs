@@ -173,6 +173,7 @@ public sealed class CloudSyncWiringW3Tests
     w.Account.Set(CloudPhase.SignedIn, on: true);
     adapter.Add("one");
     var state = await w.Bridge.SyncNowAsync();
+    if (w.Bridge.Engine!.HasScheduledWork) { await w.Bridge.Engine.SettledRoundAsync(); state = await w.Bridge.SyncNowAsync(); }
     Assert.Equal(CloudSyncPhase.Level, state!.Phase);
     Assert.Equal("Level with your Cloud", CloudPageText.SyncLine(w.Bridge.Status));
     Assert.True(CloudPageText.CanSyncNow(w.Bridge.Status));
@@ -197,7 +198,7 @@ public sealed class CloudSyncWiringW3Tests
     var bAdapter = new CloudTestAdapter(DeviceB);
     var b = new CloudSyncEngine(Subject, DeviceB, bClient, bStore, bTrust, bDevice.Sign, [bAdapter], null, () => service.Now);
     bAdapter.Add("from-b");
-    await b.CaptureAsync(default); await b.FlushAsync(default);
+    await b.SettledRoundAsync();
 
     var adapter = new CloudTestAdapter(DeviceA);
     var w = Make(service, adapter);

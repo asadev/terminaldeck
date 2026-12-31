@@ -41,11 +41,11 @@ public sealed class LocalWebOffers(TimeProvider? clock = null)
 // owner-issued fragment enrolls a browser; ordinary saved credentials reconnect.
 public sealed class LocalWebHost : IAsyncDisposable
 {
-  private sealed class Peer(WebSocket socket, CancellationToken life)
+  private sealed class Peer(WebSocket socket, CancellationTokenSource life)
   {
     public readonly WebSocket Socket = socket;
     public readonly SemaphoreSlim Writer = new(1, 1);
-    public readonly CancellationToken Life = life;
+    public readonly CancellationTokenSource Life = life;
     public int QueuedBytes;
   }
   private readonly string webRoot;
@@ -136,7 +136,7 @@ public sealed class LocalWebHost : IAsyncDisposable
         var accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
         await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"), life.Token);
         socket = WebSocket.CreateFromStream(stream, true, null, TimeSpan.FromSeconds(30));
-        channel = "local-web:" + Guid.NewGuid().ToString("N"); var peer = new Peer(socket, life.Token); peers[channel] = peer;
+        channel = "local-web:" + Guid.NewGuid().ToString("N"); var peer = new Peer(socket, life); peers[channel] = peer;
         byte[]? binding = null;
         while (!life.IsCancellationRequested && socket.State == WebSocketState.Open)
         {
@@ -183,15 +183,29 @@ public sealed class LocalWebHost : IAsyncDisposable
   private async ValueTask PublishAsync(string channel, byte[] bytes, CancellationToken ct)
   {
     if (!peers.TryGetValue(channel, out var peer)) return;
-    if (Interlocked.Add(ref peer.QueuedBytes, bytes.Length) > 2_000_000) { Interlocked.Add(ref peer.QueuedBytes, -bytes.Length); peer.Socket.Abort(); throw new IOException("Browser output queue full."); }
+    if (Interlocked.Add(ref peer.QueuedBytes, bytes.Length) > 2_000_000) { Interlocked.Add(ref peer.QueuedBytes, -bytes.Length); Retire(channel, peer); throw new IOException("Browser output queue full."); }
     try
     {
-      using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, peer.Life); deadline.CancelAfter(TimeSpan.FromSeconds(15));
+      using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, peer.Life.Token); deadline.CancelAfter(TimeSpan.FromSeconds(15));
       await peer.Writer.WaitAsync(deadline.Token);
       try { await peer.Socket.SendAsync(bytes, WebSocketMessageType.Text, true, deadline.Token); }
       finally { peer.Writer.Release(); }
     }
+    catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException or ObjectDisposedException)
+    {
+      // A timed-out writer must retire the peer explicitly. Its read loop and
+      // application watches end through the same lifetime, even if a background
+      // publisher catches the send exception. Never leave it timing out again.
+      Retire(channel, peer);
+      throw;
+    }
     finally { Interlocked.Add(ref peer.QueuedBytes, -bytes.Length); }
+  }
+  private void Retire(string channel, Peer peer)
+  {
+    if (!((ICollection<KeyValuePair<string, Peer>>)peers).Remove(new(channel, peer))) return;
+    try { peer.Life.Cancel(); } catch (ObjectDisposedException) { /* Its reader already ended. */ }
+    try { peer.Socket.Abort(); } catch (ObjectDisposedException) { /* Its reader already disposed it. */ }
   }
   private async Task StaticAsync(NetworkStream stream, string requested, CancellationToken ct)
   {

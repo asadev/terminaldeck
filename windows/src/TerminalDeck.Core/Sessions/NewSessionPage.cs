@@ -49,7 +49,10 @@ public sealed record NewSessionWorld(
   IReadOnlyList<string> Providers,
   Func<string, IReadOnlyList<string>> Accounts,
   Func<string, string?> DefaultAccount,
-  string DefaultProvider);
+  string DefaultProvider)
+{
+  public Func<string, string, string>? CanonicalAccount { get; init; }
+}
 
 public static class NewSessionPresets
 {
@@ -129,8 +132,13 @@ public static class NewSessionPresets
   {
     if (!UsesAccount(provider)) return null;
     var accounts = world.Accounts(provider);
+    if (wanted is not null) wanted = world.CanonicalAccount?.Invoke(provider, wanted) ?? wanted;
     if (wanted is not null && accounts.Contains(wanted)) return wanted;
-    if (world.DefaultAccount(provider) is { } fallback && accounts.Contains(fallback)) return fallback;
+    if (world.DefaultAccount(provider) is { } fallback)
+    {
+      fallback = world.CanonicalAccount?.Invoke(provider, fallback) ?? fallback;
+      if (accounts.Contains(fallback)) return fallback;
+    }
     return accounts.FirstOrDefault();
   }
 }

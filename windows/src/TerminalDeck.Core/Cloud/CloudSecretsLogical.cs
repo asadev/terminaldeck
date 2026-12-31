@@ -14,6 +14,12 @@ namespace TerminalDeck.Core.Cloud;
 
 public enum CloudApplyStatus { Applied, AlreadyPresent, KeptBoth, Blocked }
 
+/// A passing failure of a checked record's local owner, distinct from a damaged envelope or locked account key.
+public sealed class CloudSecretsOwnerWaiting(string reason) : Exception("A saved item waits for its owner.")
+{
+  public string Reason { get; } = reason == "checksum_mismatch" ? "checksum_mismatch" : "unavailable";
+}
+
 /// One source's own store (servers, API keys, ...). `Merge` must keep an existing DIFFERENT local value atomically
 /// (the incoming one is kept sealed beside it). Capture throws `secrets_locked` while the owner is not ready.
 public interface ICloudSecretsStore
@@ -33,12 +39,37 @@ public sealed class CloudSecretsStoreKeys(int epoch, byte[] shared, byte[] local
 {
   public int Epoch { get; } = epoch;
   public byte[] Local { get; } = local;
+  /// Earlier device-local holding keys only; never used to open an incoming pack.
+  public Func<int, CloudSecretsStoreKeys?>? Earlier { get; init; }
   public string Shared(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(HMACSHA256.HashData(shared, bytes));
   public override string ToString() => "<saved-passwords store keys>";
 }
 
 /// A store whose record ids or local holdings need the account's keys. Null while the key is not here.
 public interface ICloudSecretsKeyedStore { void UseKeys(CloudSecretsStoreKeys? keys); }
+
+public interface ICloudSecretsExchangedStore
+{
+  long? AgreedAt(CloudSecretRecord record);
+  void Queued(string opId, CloudSecretRecord record, long at);
+  void Confirmed(string opId);
+}
+public interface ICloudSecretsExchangeBinding { void BindExchanges(CloudSecretsDeleteOwner owner); }
+public interface ICloudSecretsReadIssues { IReadOnlyCollection<string> UnreadableIds { get; } }
+public interface ICloudSecretsTargetedStore
+{
+  Task<IReadOnlyList<CloudSecretRecord>> ReadAsync(IReadOnlySet<string> recordIds);
+}
+/// Cheap source/file metadata only. Null means the owner cannot prove that its source is unchanged.
+public interface ICloudSecretsChangeTrackedStore { Task<string?> ChangeMarkAsync(); }
+
+// The operation's original change time follows an asynchronous merge, including its eventual retry.
+public static class CloudSecretsArriving
+{
+  // Wire-compatible with the Mac: an agreed value whose original change time was never recorded.
+  public const long BeforeTimes = 1_798_070_400_000;
+  public static readonly AsyncLocal<long?> ChangedAt = new();
+}
 
 /// Only owners with a sealed local Bin take part in removals (CloudSecretsDeletingStore).
 public interface ICloudSecretsDeletingStore : ICloudSecretsStore, ICloudSecretsKeyedStore
@@ -85,10 +116,12 @@ public sealed class CloudSecretsContent(string subject, string deviceId, CloudSe
   }
   public CloudSecretsStoreKeys StoreKeys(string label, int epoch)
   {
-    var root = Key(epoch).Root;
-    return new(epoch, Derive(root, $"TD-CLOUD-SHARED-ID-1\n{label}\n{epoch.ToString(CultureInfo.InvariantCulture)}"),
-      Derive(root, $"TD-CLOUD-DEVICE-HOLD-1\n{deviceId}\n{label}\n{epoch.ToString(CultureInfo.InvariantCulture)}"));
+    return HoldingKeys(label, Key(epoch));
   }
+  private CloudSecretsStoreKeys HoldingKeys(string label, CloudSecretsLocalKey key) =>
+    new(key.Epoch, Derive(key.Root, $"TD-CLOUD-SHARED-ID-1\n{label}\n{key.Epoch.ToString(CultureInfo.InvariantCulture)}"),
+      Derive(key.Root, $"TD-CLOUD-DEVICE-HOLD-1\n{deviceId}\n{label}\n{key.Epoch.ToString(CultureInfo.InvariantCulture)}"))
+    { Earlier = epoch => handover.ArchivedHoldingKey(epoch) is { } old ? HoldingKeys(label, old) : null };
 }
 
 /// AES-256-GCM in the combined form (12-byte nonce | ciphertext | 16-byte tag) under a device-local key: the sealed
@@ -135,8 +168,16 @@ public sealed class CloudSecretsKnownStore(string folder)
 /// saved-passwords packs it opened). `queue`: the outbox's identity; `stillQueued`: whether an operation is still in
 /// this PC's outbox (gone = the Cloud took it). `conflicts`: where an incoming value kept beside a different local one
 /// is retained, still sealed.
-public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
+public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter, IDisposable
 {
+  private int disposed;
+  public void Dispose()
+  {
+    if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+    ClearSaveRetry();
+    InvalidateCapture();
+    if (store is IDisposable owned) owned.Dispose();
+  }
   public const int MaximumRecordPayloadBytes = 65_536, MaximumRecordBytes = 179_998;
   public const string OlderEpochWords = "Items saved before \"Start new saved passwords\" were skipped. They belong to the older archive.";
   public const string NotAppliedWords = "A removal from another device could not be checked, so nothing was removed here.";
@@ -155,16 +196,37 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
   private readonly Dictionary<string, int> notes = new(StringComparer.Ordinal);
   private readonly HashSet<string> settled = new(StringComparer.Ordinal);
   private string? failure;
+  private IReadOnlyList<CloudSecretRecord>? cachedRows;
+  private string? cachedMark, cachedQueue;
+  private int cachedEpoch;
+  private long wholeAt;
+  private readonly Dictionary<string, (CloudSecretRecord Record, string? Version, string? Republication, byte[] Bytes)> encodings = new(StringComparer.Ordinal);
+  private readonly Func<long> monotonicNow;
+  private int saveTries, repeatIndex;
+  private sealed record SaveWake(long At);
+  private SaveWake? repeatWake;
+  private bool saveFailed, repeatsEnded;
+  private string? retryMark, retryQueue;
+  private int retryEpoch;
+  private static readonly long[] SaveAgainAfter = [30_000, 60_000, 120_000, 240_000];
+  /// The bridge uses its existing wake timer; this source never owns a timer or holds another source.
+  internal TimeSpan? SaveRetryDelay => repeatWake is { At: var at } ? TimeSpan.FromMilliseconds(Math.Max(0, at - monotonicNow())) : null;
+  private void ClearSaveRetry()
+  {
+    saveTries = repeatIndex = 0; repeatWake = null; saveFailed = repeatsEnded = false;
+  }
+  public const long WholeLookMilliseconds = 600_000;
   public string SourceId => store.SourceId;
   public string Domain => store.Domain;
   public IReadOnlyCollection<string> Domains { get; }
 
   public CloudSecretsLogicalAdapter(ICloudSecretsStore store, CloudSecretsContent content, string deviceId, CloudSecretsKnownStore? knownStore,
-    Func<string?> queue, Func<string, bool> stillQueued, Action<CloudOperation>? retainConflict = null, Action<string>? log = null)
+    Func<string?> queue, Func<string, bool> stillQueued, Action<CloudOperation>? retainConflict = null, Action<string>? log = null, Func<long>? monotonicNow = null)
   {
     if (!CloudSecretsDomains.Admitted(store.SourceId, store.Domain)) throw new CloudFailure("invalid_request");
     this.store = store; this.content = content; this.deviceId = deviceId; this.knownStore = knownStore; this.queue = queue; this.stillQueued = stillQueued;
     this.retainConflict = retainConflict ?? (_ => { }); this.log = log ?? (_ => { });
+    this.monotonicNow = monotonicNow ?? (() => Environment.TickCount64);
     Domains = [store.Domain];
   }
 
@@ -220,6 +282,7 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
     foreach (var (op, saved) in inFlight.ToArray())
     {
       if (stillQueued(op)) continue;
+      (store as ICloudSecretsExchangedStore)?.Confirmed(op);
       inFlight.Remove(op); knownDirty = true;
       if (knownEpoch == saved.Epoch && knownQueue == saved.Queue) SetKnown(saved.Key, saved.Digest);
     }
@@ -238,9 +301,14 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
   }
   private async Task<byte[]> EncodedAsync(CloudSecretRecord record)
   {
-    if (store is ICloudSecretsDeletingStore owner && await owner.VersionForUploadAsync(record) is { } version)
-      return CloudCanonical.Encode(new CloudSecretVersionedPut(record, version, await owner.RepublicationAsync(record.RecordId)).ToJson());
-    return record.Canonical();
+    var owner = store as ICloudSecretsDeletingStore;
+    var version = owner is null ? null : await owner.VersionForUploadAsync(record);
+    var republication = owner is null || version is null ? null : await owner.RepublicationAsync(record.RecordId);
+    if (encodings.TryGetValue(record.RecordId, out var saved) && ReferenceEquals(saved.Record, record) && saved.Version == version && saved.Republication == republication)
+      return saved.Bytes;
+    var bytes = version is not null ? CloudCanonical.Encode(new CloudSecretVersionedPut(record, version, republication).ToJson()) : record.Canonical();
+    encodings[record.RecordId] = (record, version, republication, bytes);
+    return bytes;
   }
   private static bool Fits(CloudOperation op) => CloudCanonical.Encode(op.Payload).Length <= MaximumRecordPayloadBytes && CloudCanonical.Encode(op.ToJson()).Length <= MaximumRecordBytes;
 
@@ -250,26 +318,100 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
     var state = content.State();
     ProvideKeys(state);
     if (!state.Available) throw new CloudFailure("secrets_locked");
+    var tracked = store as ICloudSecretsChangeTrackedStore;
+    var mark = tracked is null ? null : await tracked.ChangeMarkAsync();
+    var tick = monotonicNow(); var q = queue();
+    if (mark is not null && cachedRows is not null && mark == cachedMark && cachedEpoch == state.Epoch && cachedQueue == q
+      && tick >= wholeAt && tick - wholeAt < WholeLookMilliseconds) return cachedRows;
     var records = await store.CaptureAsync();
     if (records.Select(r => r.RecordId).Distinct(StringComparer.Ordinal).Count() != records.Count) throw new CloudFailure("id_reused");
     foreach (var record in records) { Check(record); await store.ValidateAsync(record); }
+    if (mark is not null && ((store as ICloudSecretsReadIssues)?.UnreadableIds.Count ?? 0) == 0)
+    {
+      var after = await tracked!.ChangeMarkAsync();
+      // A source that changed during the look is read again next time.
+      if (after == mark) { cachedRows = records; cachedMark = after; cachedEpoch = state.Epoch; cachedQueue = q; wholeAt = tick; }
+      else InvalidateCapture();
+    }
+    else InvalidateCapture();
     return records;
   }
+  private void InvalidateCapture() { cachedRows = null; cachedMark = null; encodings.Clear(); }
 
   public async Task<CloudCapture> CaptureAsync(Func<long> stampNow, CancellationToken ct)
   {
+    if (Volatile.Read(ref disposed) != 0) return CloudCapture.None;
     var state = content.State();
-    if (!state.Available) return CloudCapture.None;
-    IReadOnlyList<CloudSecretRecord> rows;
-    try { rows = await ExportRecordsAsync(); failure = null; }
-    catch (CloudFailure locked) when (locked.Code == "secrets_locked") { return CloudCapture.None; }
-    catch (Exception error) when (error is not OperationCanceledException)
+    if (!state.Available) { ClearSaveRetry(); return CloudCapture.None; }
+    string? mark = null; Exception? markFailure = null;
+    try { mark = store is ICloudSecretsChangeTrackedStore tracked ? await tracked.ChangeMarkAsync() : null; }
+    catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException) { mark = retryMark; markFailure = error; }
+    var q = queue();
+    var changed = state.Epoch != retryEpoch || q != retryQueue || mark != retryMark;
+    if (changed)
     {
-      // Never stops the other sources: this one is named on the page and tried again at the next round.
-      failure = "Not saved to Cloud from this PC: " + SourceId + ". It is tried again at the next sync.";
-      log("saved passwords: a source could not be read: " + SourceId);
-      return CloudCapture.None;
+      // A real source/key/queue change starts immediately, even during a scheduled wait.
+      repeatWake = null; repeatIndex = 0; saveTries = 0; repeatsEnded = false; InvalidateCapture();
+      retryEpoch = state.Epoch; retryQueue = q; retryMark = mark;
     }
+    if (repeatWake is { At: var due } && monotonicNow() < due) return CloudCapture.None;
+    repeatWake = null;
+    var shortAgain = !saveFailed || changed;
+    for (var attempt = 0; ; attempt++)
+    {
+      ct.ThrowIfCancellationRequested();
+      if (Volatile.Read(ref disposed) != 0) return CloudCapture.None;
+      saveTries++;
+      try
+      {
+        if (markFailure is { } failedMark) { markFailure = null; throw failedMark; }
+        var capture = await CaptureOnceAsync(stampNow, ct);
+        if (saveFailed) log("saved passwords: saving " + SourceId + " works again");
+        ClearSaveRetry();
+        return capture;
+      }
+      catch (Exception error) when (error is not OperationCanceledException and not OutOfMemoryException)
+      {
+        InvalidateCapture();
+        var passing = error is IOException or TimeoutException or HttpRequestException
+          || error is CloudFailure cloud && (cloud.Retryable || cloud.Code is "secrets_locked" or "unavailable" or "gate_closed" or "gate" or "key_busy");
+        saveFailed = true;
+        failure = "Not saved to Cloud from this PC: " + SourceId + ". It is tried again at the next sync.";
+        if (passing && shortAgain && attempt == 0)
+        {
+          // A confirmed available key can briefly be put away by its owner. Hand it back once before counting failure.
+          await Task.Delay(TimeSpan.FromSeconds(1), ct);
+          if (!content.State().Available || Volatile.Read(ref disposed) != 0) { ClearSaveRetry(); return CloudCapture.None; }
+          continue;
+        }
+        if (passing)
+        {
+          repeatWake = new(monotonicNow() + SaveAgainAfter[Math.Min(repeatIndex, SaveAgainAfter.Length - 1)]);
+          if (repeatIndex < SaveAgainAfter.Length) repeatIndex++;
+          else if (!repeatsEnded)
+          {
+            repeatsEnded = true;
+            log("saved passwords: saving " + SourceId + " did not finish in " + saveTries.ToString(CultureInfo.InvariantCulture) + " tries; it keeps its place and tries again");
+          }
+        }
+        else if (!passing && !repeatsEnded)
+        {
+          repeatsEnded = true;
+          log("saved passwords: a source could not be read: " + SourceId);
+        }
+        return CloudCapture.None;
+      }
+    }
+  }
+
+  private async Task<CloudCapture> CaptureOnceAsync(Func<long> stampNow, CancellationToken ct)
+  {
+    var state = content.State();
+    if (!state.Available) throw new CloudFailure("secrets_locked");
+    var rows = await ExportRecordsAsync();
+    var unread = (store as ICloudSecretsReadIssues)?.UnreadableIds.Count ?? 0;
+    failure = unread == 0 ? null : unread.ToString(CultureInfo.InvariantCulture) + " saved items could not be read. They are tried again at the next sync.";
+    if (unread > 0) log("saved passwords: unreadable item count: " + unread.ToString(CultureInfo.InvariantCulture));
     var marks = Marks(state.Epoch);
     UseKnown(state.Epoch, marks);
     Confirm();
@@ -277,6 +419,7 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
     var waiting = inFlight.Values.Where(v => v.Epoch == state.Epoch && v.Queue == knownQueue).Select(v => v.Key + "\n" + v.Digest).ToHashSet(StringComparer.Ordinal);
     var operations = new List<CloudOperation>();
     var outgoing = new Dictionary<string, (string Key, string Digest)>(StringComparer.Ordinal);
+    var uploads = new Dictionary<string, (CloudSecretRecord Record, long At)>(StringComparer.Ordinal);
     var at = stampNow();
     var purpose = CloudSecretsDomains.Purpose(Domain);
     foreach (var record in rows)
@@ -284,10 +427,12 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
       var plain = await EncodedAsync(record);
       var key = marks.Id(record.RecordId); var value = marks.Record(plain);
       if (known.TryGetValue(key, out var k) && k == value || waiting.Contains(key + "\n" + value)) continue;
-      var op = Operation(record.RecordId, "put", plain, purpose, state.Epoch, at);
+      var changedAt = (store as ICloudSecretsExchangedStore)?.AgreedAt(record) ?? at;
+      var op = Operation(record.RecordId, "put", plain, purpose, state.Epoch, changedAt);
       if (!Fits(op)) { tooLarge[record.RecordId] = WordsTooLarge(Domain); continue; }
       tooLarge.Remove(record.RecordId);
       outgoing[op.OpId] = (key, value); operations.Add(op);
+      uploads[op.OpId] = (record, changedAt);
     }
     if (store is ICloudSecretsDeletingStore owner)
     {
@@ -309,6 +454,8 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
       // Queued is not sent: the mark waits for the Cloud (Confirm). A record queued for another queue or generation is
       // simply sent again.
       foreach (var (op, saved) in outgoing) if (knownEpoch == epoch && knownQueue == q) { inFlight[op] = (saved.Key, saved.Digest, epoch, q); knownDirty = true; }
+      if (store is ICloudSecretsExchangedStore exchanged)
+        foreach (var (op, upload) in uploads) exchanged.Queued(op, upload.Record, upload.At);
       PersistKnown();
     });
   }
@@ -323,6 +470,15 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
   private void Note(string reason) => notes[reason] = notes.GetValueOrDefault(reason) + 1;
 
   public async Task ApplyAsync(CloudOperation op, CloudImportOrigin origin, CancellationToken ct)
+  {
+    InvalidateCapture();
+    var before = CloudSecretsArriving.ChangedAt.Value;
+    CloudSecretsArriving.ChangedAt.Value = op.CreatedAt;
+    try { await ApplyOwnedAsync(op, origin, ct); ClearSaveRetry(); }
+    catch (CloudFailure waiting) when (waiting.Code == "unavailable") { throw new CloudSecretsOwnerWaiting(waiting.Code); }
+    finally { CloudSecretsArriving.ChangedAt.Value = before; }
+  }
+  private async Task ApplyOwnedAsync(CloudOperation op, CloudImportOrigin origin, CancellationToken ct)
   {
     var state = content.State();
     ProvideKeys(state);
@@ -347,19 +503,25 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
         plain = content.Open(envelope);
         removal = CloudSecretRemoval.FromJson(CloudJson.Parse(plain));
         if (removal.SourceId != SourceId || removal.Domain != Domain || removal.RecordId != op.EntityId) throw new CloudFailure("invalid_request");
-        await owner.ValidateRemovalAsync(removal);
       }
       catch (CloudFailure locked) when (locked.Code == "secrets_locked") { throw; }
       catch (Exception error) when (error is not OperationCanceledException) { Note(NotAppliedWords); return; }
+      try { await OwnerStepAsync(async () => { await owner.ValidateRemovalAsync(removal); return true; }); }
+      catch (CloudFailure invalid) when (invalid.Code is "invalid_request" or "id_reused") { Note(NotAppliedWords); return; }
       settled.Remove(removal.RecordId);
       CloudApplyStatus outcome;
       try
       {
-        outcome = await owner.MergeRemovalAsync(removal);
-        if (outcome == CloudApplyStatus.Blocked || !await owner.VerifyRemovalAsync(removal, outcome)) throw new CloudFailure("checksum_mismatch");
+        outcome = await OwnerStepAsync(async () =>
+        {
+          var result = await owner.MergeRemovalAsync(removal);
+          if (result == CloudApplyStatus.Blocked || !await owner.VerifyRemovalAsync(removal, result)) throw new CloudFailure("checksum_mismatch");
+          return result;
+        });
       }
       catch (CloudFailure locked) when (locked.Code == "secrets_locked") { throw; }
-      catch (Exception error) when (error is not OperationCanceledException) { Note(NotAppliedWords); return; }
+      catch (CloudSecretsOwnerWaiting) { throw; }
+      catch (Exception error) when (error is not OperationCanceledException) { throw new CloudSecretsOwnerWaiting("unavailable"); }
       SetKnown(marks.Id(removal.RecordId), marks.Record(removal.Canonical()));
       PersistKnown();
       return;
@@ -380,10 +542,14 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
     else record = CloudSecretRecord.FromJson(parsed);
     if (record.RecordId != op.EntityId) throw new CloudFailure("invalid_request");
     Check(record);
-    await store.ValidateAsync(record);
-    var result = versioned is not null && store is ICloudSecretsDeletingStore deleting
-      ? await deleting.MergeVersionedAsync(record, versioned.Version, versioned.RemovalGroup) : await store.MergeAsync(record);
-    if (result == CloudApplyStatus.Blocked || !await store.VerifyAsync(record, result)) throw new CloudFailure("checksum_mismatch");
+    var result = await OwnerStepAsync(async () =>
+    {
+      await store.ValidateAsync(record);
+      var outcome = versioned is not null && store is ICloudSecretsDeletingStore deleting
+        ? await deleting.MergeVersionedAsync(record, versioned.Version, versioned.RemovalGroup) : await store.MergeAsync(record);
+      if (outcome == CloudApplyStatus.Blocked || !await store.VerifyAsync(record, outcome)) throw new CloudFailure("checksum_mismatch");
+      return outcome;
+    });
     if (result == CloudApplyStatus.KeptBoth)
     {
       // The incoming value stays sealed beside his; his own value goes up again at the next capture (its mark differs).
@@ -393,6 +559,14 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
     SetKnown(marks.Id(record.RecordId), marks.Record(opened));
     settled.Add(record.RecordId);
     PersistKnown();
+  }
+  private static async Task<T> OwnerStepAsync<T>(Func<Task<T>> step)
+  {
+    try { return await step(); }
+    catch (CloudFailure fixedError) when (fixedError.Code is "secrets_locked" or "invalid_request" or "id_reused") { throw; }
+    catch (CloudFailure waiting) { throw new CloudSecretsOwnerWaiting(waiting.Code); }
+    catch (OperationCanceledException) { throw; }
+    catch (Exception) { throw new CloudSecretsOwnerWaiting("unavailable"); }
   }
 
   /// After a pack: an owner may keep an imported value in its own normal form, so what is now on this PC is remembered
@@ -405,10 +579,17 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
     if (!state.Available || knownEpoch != state.Epoch) return;
     var marks = Marks(state.Epoch);
     IReadOnlyList<CloudSecretRecord> rows;
-    try { rows = await store.CaptureAsync(); } catch (Exception) { return; }
+    try
+    {
+      var wanted = ids.ToHashSet(StringComparer.Ordinal);
+      rows = await Task.Run(() => store is ICloudSecretsTargetedStore targeted ? targeted.ReadAsync(wanted) : store.CaptureAsync(), ct);
+    }
+    catch (OperationCanceledException) { throw; }
+    catch (Exception) { foreach (var id in ids) settled.Add(id); return; }
+    var byId = rows.ToDictionary(r => r.RecordId, StringComparer.Ordinal);
     foreach (var id in ids)
     {
-      if (rows.FirstOrDefault(r => r.RecordId == id) is { } row) SetKnown(marks.Id(id), marks.Record(await EncodedAsync(row)));
+      if (byId.TryGetValue(id, out var row)) SetKnown(marks.Id(id), marks.Record(await EncodedAsync(row)));
       else if (store is not ICloudSecretsDeletingStore) SetKnown(marks.Id(id), null);
     }
     PersistKnown();
@@ -417,6 +598,8 @@ public sealed class CloudSecretsLogicalAdapter : ICloudSyncAdapter
   /// Signed out, Cloud off, or the key changed hands: nothing stays in memory.
   public void Seal()
   {
+    ClearSaveRetry();
+    InvalidateCapture();
     (store as ICloudSecretsKeyedStore)?.UseKeys(null);
     known.Clear(); inFlight.Clear(); tooLarge.Clear(); notes.Clear(); settled.Clear(); knownEpoch = null; knownQueue = null; knownSlot = null;
   }
@@ -469,7 +652,11 @@ public sealed class CloudSecretsLane(CloudSecretsHandover handover, IReadOnlyLis
   /// Every sync round: a PC still without the key asks again by itself once its request ran out.
   public Task RoundAsync() => Serial(async () =>
   {
-    if (Handover.Protection() == CloudSecretsProtection.Locked) await OpenBySelfAsync();
+    switch (Handover.Protection())
+    {
+      case CloudSecretsProtection.Locked: await OpenBySelfAsync(); break;
+      case CloudSecretsProtection.WaitingForCloud: if (await Handover.ConfirmPendingAcknowledgementAsync()) poke(); break;
+    }
   });
 
   /// The account's notices, on the signed-in, device-proved socket only.
@@ -491,6 +678,7 @@ public sealed class CloudSecretsLane(CloudSecretsHandover handover, IReadOnlyLis
       {
         case CloudSecretsProtection.Protected: await LookAtKeyChangeAsync(); poke(); await Handover.AnswerAllAsync(); break;
         case CloudSecretsProtection.Locked: await OpenBySelfAsync(); break;
+        case CloudSecretsProtection.WaitingForCloud: if (await Handover.ConfirmPendingAcknowledgementAsync()) poke(); break;
       }
       return;
     }
@@ -547,6 +735,7 @@ public sealed class CloudSecretsLane(CloudSecretsHandover handover, IReadOnlyLis
       }
     }
     try { if (await Handover.ReopenOwnCopyAsync()) { poke(); await Handover.AnswerAllAsync(); return; } } catch (Exception) { }
+    if (await Handover.TakeWaitingAnswerAsync()) { poke(); await Handover.AnswerAllAsync(); return; }
     await AskBySelfAsync();
   }
   /// One request at a time, asked again by itself after it ran out (10 minutes), never a sheet.

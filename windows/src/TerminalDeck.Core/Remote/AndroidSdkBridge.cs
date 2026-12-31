@@ -8,9 +8,10 @@ using System.Xml.Linq;
 namespace TerminalDeck.Core.Remote;
 
 // Commands are argument lists, never a PC shell. Device shell values are validated or quoted separately.
-public sealed partial class AndroidSdkBridge
+public sealed partial class AndroidSdkBridge : IAndroidScreenRecorder
 {
-  private sealed record Recording(string Id, string Path, int Pid, Process Process, Task<byte[]> Errors);
+  private sealed record Recording(string Id, string Path, int Pid, Process Process, Task<byte[]> Errors, long Started)
+  { public long Ended; }
   private readonly ConcurrentDictionary<string, Recording> recording = new();
   private readonly ConcurrentDictionary<string, (double X, double Y)> positions = new();
   private readonly SemaphoreSlim recordGate = new(1, 1);
@@ -200,19 +201,56 @@ public sealed partial class AndroidSdkBridge
     {
       if (recording.Count >= 2 || recording.Values.Any(r => r.Id == id)) throw new PhoneRefusal("unavailable", "That emulator is already recording, or this PC has two recordings open.");
       _ = Serial(id);
-      var path = "/sdcard/td-record-" + lease + ".mp4";
-      var process = Start(Adb, For(id, "shell", "echo $$; exec screenrecord --time-limit 120 --bit-rate 2000000 " + path));
+      if (!Guid.TryParseExact(lease, "N", out _)) throw new PhoneRefusal("bad-message", "The recording lease is invalid.");
+      // Android can report boot_completed before shared storage is mounted. This
+      // shell-owned temporary folder is writable without waiting for /sdcard.
+      var path = "/data/local/tmp/td-record-" + lease + ".mp4";
+      var pidFile = path + ".pid";
+      ct.ThrowIfCancellationRequested();
+      var started = Stopwatch.GetTimestamp();
+      var process = Start(Adb, For(id, "shell", "echo $$ > " + pidFile + "; exec screenrecord --time-limit 120 --bit-rate 2000000 " + path));
       try
       {
         var errors = ReadBoundedAsync(process.StandardError.BaseStream, 64_000, CancellationToken.None);
-        var pidText = await process.StandardOutput.ReadLineAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(6), ct);
-        if (!int.TryParse(pidText, out var pid) || pid <= 1) throw new PhoneRefusal("unavailable", "Android did not start the recording.");
-        var item = new Recording(id, path, pid, process, errors);
+        // Acquire this start's PID through a separate short-lived call, so ownership
+        // does not depend on reading from the long-running recording pipe.
+        // After spawn, own this start through the bounded handshake even if its page hides.
+        using var acquisition = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var pid = 0;
+        try {
+          while (pid <= 1) {
+            try {
+              var pidText = Encoding.UTF8.GetString(await RunAsync(Adb, For(id, "exec-out", "cat", pidFile), 1024, 2, acquisition.Token)).Trim();
+              _ = int.TryParse(pidText, NumberStyles.None, CultureInfo.InvariantCulture, out pid);
+            }
+            catch (PhoneRefusal) when (!acquisition.IsCancellationRequested) {
+              // The command can reach Android before the recording shell creates its PID file.
+              pid = 0;
+            }
+            if (pid <= 1) await Task.Delay(100, acquisition.Token);
+          }
+        }
+        catch (OperationCanceledException) {
+          throw new PhoneRefusal("unavailable", "Android did not provide the recording process number within six seconds.");
+        }
+        var item = new Recording(id, path, pid, process, errors, started);
         if (!recording.TryAdd(lease, item)) throw new PhoneRefusal("unavailable", "The recording could not be kept.");
       }
-      catch { Kill(process); process.Dispose(); throw; }
+      catch {
+        Kill(process); process.Dispose();
+        // The lease's PID file survives a failed handshake, so cleanup still addresses
+        // only the Android process and temporary files this start created.
+        await RunAsync(Adb, For(id, "shell", "if [ -f " + pidFile + " ]; then read p < " + pidFile + "; case \"$p\" in ''|*[!0-9]*) ;; *) kill -2 \"$p\" 2>/dev/null ;; esac; fi; rm -f " + path + " " + pidFile), 64_000, 8, CancellationToken.None);
+        throw;
+      }
     }
     finally { recordGate.Release(); }
+  }
+  public async ValueTask WaitRecordingAsync(string id, string lease, CancellationToken ct)
+  {
+    if (!recording.TryGetValue(lease, out var item) || item.Id != id) throw new PhoneRefusal("unavailable", "The recording is no longer available.");
+    await item.Process.WaitForExitAsync(ct);
+    Interlocked.CompareExchange(ref item.Ended, Stopwatch.GetTimestamp(), 0);
   }
   public async ValueTask<byte[]> StopRecordingAsync(string id, string lease, CancellationToken ct)
   {
@@ -220,20 +258,22 @@ public sealed partial class AndroidSdkBridge
     if (!item.Process.HasExited)
       await RunAsync(Adb, For(id, "shell", "kill", "-2", item.Pid.ToString(CultureInfo.InvariantCulture)), 64_000, 5, ct);
     await item.Process.WaitForExitAsync(ct).WaitAsync(TimeSpan.FromSeconds(12), ct);
+    Interlocked.CompareExchange(ref item.Ended, Stopwatch.GetTimestamp(), 0);
+    var elapsed = Stopwatch.GetElapsedTime(item.Started, Volatile.Read(ref item.Ended));
     var bytes = await RunAsync(Adb, For(id, "exec-out", "cat", item.Path), 32_000_000, 20, ct);
-    if (bytes.Length < 12 || Encoding.ASCII.GetString(bytes, 4, 4) != "ftyp") throw new PhoneRefusal("unavailable", "Android did not finish a usable video. Try a shorter recording.");
-    return bytes;
+    return AndroidRecordingTiming.FinishOrOriginal(bytes, elapsed);
   }
   public async ValueTask CancelRecordingAsync(string id, string lease)
   {
-    if (!recording.TryRemove(lease, out var item) || item.Id != id) return;
-    try
-    {
-      if (!item.Process.HasExited) try { await RunAsync(Adb, For(id, "shell", "kill", "-2", item.Pid.ToString(CultureInfo.InvariantCulture)), 64_000, 4, CancellationToken.None); } catch (Exception) { }
-      Kill(item.Process);
-      try { await item.Errors.WaitAsync(TimeSpan.FromSeconds(2)); } catch (Exception) { }
-      try { await RunAsync(Adb, For(id, "shell", "rm", "-f", item.Path), 64_000, 4, CancellationToken.None); } catch (Exception) { }
+    if (!recording.TryGetValue(lease, out var item) || item.Id != id) return;
+    // Do not forget the lease if removing the device file fails: the controller can retry.
+    if (!item.Process.HasExited) {
+      await RunAsync(Adb, For(id, "shell", "kill", "-2", item.Pid.ToString(CultureInfo.InvariantCulture)), 64_000, 4, CancellationToken.None);
+      await item.Process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(12));
     }
-    finally { item.Process.Dispose(); }
+    await RunAsync(Adb, For(id, "shell", "rm", "-f", item.Path, item.Path + ".pid"), 64_000, 4, CancellationToken.None);
+    recording.TryRemove(lease, out _);
+    try { await item.Errors; }
+    finally { Kill(item.Process); item.Process.Dispose(); }
   }
 }

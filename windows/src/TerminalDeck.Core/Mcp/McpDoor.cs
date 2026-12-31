@@ -47,9 +47,10 @@ public sealed class McpCallContext
 {
   private readonly Func<CancellationToken, ValueTask> current;
   private readonly Action<string> noteStarted;
+  private readonly Action<int>? noteOmitted;
   public McpGrant Grant { get; }
-  internal McpCallContext(McpGrant grant, Func<CancellationToken, ValueTask> current, Action<string> noteStarted)
-  { Grant = grant; this.current = current; this.noteStarted = noteStarted; }
+  internal McpCallContext(McpGrant grant, Func<CancellationToken, ValueTask> current, Action<string> noteStarted, Action<int>? noteOmitted = null)
+  { Grant = grant; this.current = current; this.noteStarted = noteStarted; this.noteOmitted = noteOmitted; }
   public bool Has(string kind, string id) => Grant.Has(kind, id);
   public void Require(string kind, string id)
   {
@@ -58,7 +59,10 @@ public sealed class McpCallContext
   public ValueTask EnsureCurrentAsync(CancellationToken cancellationToken) => current(cancellationToken);
   public void NoteSessionStarted(string sessionId) => noteStarted(sessionId);
   internal void NoteStarted(string sessionId) => noteStarted(sessionId);
+  public void NoteOmittedSessions(int count) { if (count > 0) noteOmitted?.Invoke(count); }
 }
+
+public sealed record McpCallResult(JsonElement Value, IReadOnlyList<string> Notes);
 
 public delegate ValueTask<JsonElement> McpToolHandler(McpCallContext context, JsonElement arguments, CancellationToken cancellationToken);
 public delegate ValueTask<bool> McpLivePermission(McpGrant grant, McpToolSpec tool, JsonElement arguments, McpTier tier, CancellationToken cancellationToken);
@@ -68,6 +72,8 @@ public sealed class McpDoor(IMcpPermissionBroker permission, TimeProvider? time 
 {
   public Func<string, bool>? ToolOffered { get; set; }
   public Func<bool>? RelayAllowed { get; set; }
+  public Func<McpGrant, JsonElement, int>? AdditionalSessionOmissions { get; set; }
+  public Action<McpGrant, McpToolSpec, JsonElement>? CallerBoundary { get; set; }
 
   private sealed record Handler(McpToolSpec Spec, McpToolHandler Run);
   private sealed record Caller(byte[] Digest, McpGrant Grant, McpLivePermission Permitted, long Revision, CancellationTokenSource Lifetime);
@@ -148,7 +154,20 @@ public sealed class McpDoor(IMcpPermissionBroker permission, TimeProvider? time 
       return tools.Values.Distinct().Select(t => t.Spec).Where(t => caller.Grant.Tools.Contains(t.Id) && caller.Grant.Tiers.Contains(t.Tier) && ToolOffered?.Invoke(t.Id) != false).OrderBy(t => t.Id).ToArray();
     }
   }
-  public async ValueTask<JsonElement> CallAsync(Guid id, string name, JsonElement arguments, CancellationToken cancellationToken = default)
+  public ValueTask<JsonElement> CallAsync(Guid id, string name, JsonElement arguments, CancellationToken cancellationToken = default)
+    => InvokeAsync(id, name, arguments, cancellationToken, null);
+  public async ValueTask<McpCallResult> CallWithNotesAsync(Guid id, string name, JsonElement arguments, CancellationToken cancellationToken = default)
+  {
+    var omitted = 0;
+    var value = await InvokeAsync(id, name, arguments, cancellationToken, count => omitted += count);
+    if (name is "sessions.list" or "sessions_list" && AdditionalSessionOmissions is { } additional)
+    {
+      McpGrant grant; lock (gate) grant = Copy(RequireCaller(id).Grant);
+      omitted += Math.Max(0, additional(grant, arguments));
+    }
+    return new(value, omitted == 0 ? [] : [$"{omitted} open session{(omitted == 1 ? "" : "s")} omitted because this caller's permission does not include them. Their names and content are withheld."]);
+  }
+  private async ValueTask<JsonElement> InvokeAsync(Guid id, string name, JsonElement arguments, CancellationToken cancellationToken, Action<int>? noteOmitted)
   {
     Caller caller; Handler handler; bool owns;
     lock (gate)
@@ -172,6 +191,7 @@ public sealed class McpDoor(IMcpPermissionBroker permission, TimeProvider? time 
         if (current.Revision != caller.Revision || !current.Grant.Tiers.Contains(tier)) throw new McpRefusal("This caller's permission changed. Ask again with the current permission.");
       }
       if (ToolOffered?.Invoke(handler.Spec.Id) == false) throw new McpRefusal("That tool is not available for this account.");
+      CallerBoundary?.Invoke(Copy(caller.Grant), handler.Spec, arguments);
       preflight?.Invoke(Copy(caller.Grant), handler.Spec, arguments);
       if (!await caller.Permitted(Copy(caller.Grant), handler.Spec, arguments, tier, token)) throw new McpRefusal("This action is outside the caller's current permission.");
       lock (gate) if (RequireCaller(id).Revision != caller.Revision) throw new McpRefusal("This caller's permission changed.");
@@ -190,7 +210,7 @@ public sealed class McpDoor(IMcpPermissionBroker permission, TimeProvider? time 
         throw new McpRefusal("This exact action has not been approved by the calling AI's permission setting.");
       await Current(ct);
     }
-    var context = new McpCallContext(Copy(caller.Grant), Current, session => { lock (gate) startedBy[session] = caller.Grant.CallerId; });
+    var context = new McpCallContext(Copy(caller.Grant), Current, session => { lock (gate) startedBy[session] = caller.Grant.CallerId; }, noteOmitted);
     var result = await handler.Run(context, arguments, ct);
     await Current(ct); // Revocation during a read must not release its private result.
     return result;

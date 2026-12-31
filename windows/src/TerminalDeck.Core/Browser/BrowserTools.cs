@@ -22,7 +22,7 @@ public static partial class BrowserTools
     {
       var url = DeckCoreTools.Required(a, "url"); RequireOrigin(c, url);
       var session = DeckCoreTools.Text(a, "sessionId") ?? c.Grant.SessionId;
-      if (session is not null) { c.Require("sessions", session); _ = getSession(session); }
+      if (session is not null) RequireSession(c, session, getSession);
       else RequireManager(c);
       var existing = a.TryGetProperty("newWindow", out var nw) && nw.GetBoolean() ? null : Resolve(c, a, browser, required: false);
       await c.EnsureCurrentAsync(ct);
@@ -64,7 +64,7 @@ public static partial class BrowserTools
       if (action == "open")
       {
         var session = DeckCoreTools.Text(a, "sessionId") ?? (Manager(c) ? null : c.Grant.SessionId);
-        if (session is not null) { c.Require("sessions", session); _ = getSession(session); }
+        if (session is not null) RequireSession(c, session, getSession);
         c.Require("profiles", browser.Read().ActiveProfileId); RequireOrigin(c, DeckCoreTools.Text(a, "url") ?? "about:blank"); await c.EnsureCurrentAsync(ct);
         return JsonSerializer.SerializeToElement(await browser.OpenAsync(DeckCoreTools.Text(a, "url") ?? "about:blank", sessionId: session, cancellationToken: ct, select: false));
       }
@@ -75,7 +75,7 @@ public static partial class BrowserTools
       else
       {
         var session = action == "detach" ? null : DeckCoreTools.Required(a, "sessionId");
-        if (session is not null) { c.Require("sessions", session); _ = getSession(session); }
+        if (session is not null) RequireSession(c, session, getSession);
         // Both the old and the new holder must be granted before rebinding.
         if (tab.SessionId is not null) c.Require("sessions", tab.SessionId);
         await c.EnsureCurrentAsync(ct); await browser.AttachAsync(tab.Id, session, ct);
@@ -129,6 +129,14 @@ public static partial class BrowserTools
   // The owner application, or Hoot (the app gives only him the all-capability
   // scope). An outside key naming settings:browser stays a session-level caller.
   private static bool Manager(McpCallContext c) => c.Grant.OwnerApplication || ReferenceEquals(c.Grant.Scope, McpCallerScopes.Everything);
+  private static void RequireSession(McpCallContext caller, string session, Func<string, SessionRecord> getSession)
+  {
+    caller.Require("sessions", session);
+    // The remote owner validates its advertised session live. Its namespaced
+    // browser binding is intentionally absent from this computer's sessions.
+    if (caller.Grant.Scope is BrowserRemoteSessionScope remote && remote.IsCurrentSession(caller.Grant, session)) return;
+    _ = getSession(session);
+  }
   private static void RequireManager(McpCallContext c)
   {
     if (!Manager(c)) throw new McpRefusal("Browser settings and windows linked to other sessions are for the person and Hoot. Use browser_open, browser_read and browser_page on this session's windows, or ask the person to Send a tab to this chat.");

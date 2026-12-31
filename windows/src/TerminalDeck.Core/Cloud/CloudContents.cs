@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace TerminalDeck.Core.Cloud;
 
 // Lane U1 (15 Nov), the Mac's BackendCloudContents.swift + BackendCloudFiles.swift: "what is in your Cloud", as rows.
@@ -58,10 +60,18 @@ public sealed record CloudBinLine(string Id, IReadOnlyList<CloudContentsKind> Ki
 }
 
 /// An opened item for the reading pane. A saved password or secret file carries its name and date only, never a value.
-public sealed record CloudOpenedItem(string Name, long ChangedAt, string? Text, byte[]? Bytes, string? MediaType, string? WhereLine, bool IsSecret = false);
+public sealed record CloudOpenedItem(string Name, long ChangedAt, string? Text, byte[]? Bytes, string? MediaType, string? WhereLine, bool IsSecret = false)
+{
+  public CloudSessionsRead.Row? Conversation { get; init; }
+}
 
 /// What an action did: how many rows it did and, when it could not do all of them, one plain line to show.
-public sealed record CloudContentsResult(int Done, string? Line = null);
+public sealed record CloudContentsResult(int Done, string? Line = null)
+{
+  /// Only rows actually returned by their owner; a partial answer never clears another row's mark.
+  public IReadOnlyList<CloudContentsRow> ChangedRows { get; init; } = [];
+  public IReadOnlyList<CloudContentsRow> RemovedRows { get; init; } = [];
+}
 
 /// One kind's provider. Rows are read from the kind's owner; removals go through its `ICloudDeleteOwning` (null = the
 /// kind offers no bin action, no bring back and no Bin lines).
@@ -74,6 +84,8 @@ public interface ICloudContentsSource
   /// Tasks and agents are always removed everywhere: no "Cloud" bin for them.
   bool OffersCloudOnly => true;
   CloudDeleteItem DeleteItem(CloudContentsRow row);
+  void ReleasePageDetails() { }
+  void BindAccountLifetime(Func<bool> active) { }
 }
 
 public static class CloudContentsWords
@@ -97,7 +109,7 @@ public static class CloudContentsWords
     CloudContentsKind.Artifacts => "Artifacts",
     CloudContentsKind.CloudFolder => "Cloud folder",
     CloudContentsKind.Sessions => "Sessions and chats",
-    _ => "Saved passwords"
+    _ => "Passwords and keys"
   };
   public static string Items(int count) => count == 1 ? "1 item" : count + " items";
   /// The thing a kind holds, for a Bin line ("12 notes").
@@ -114,7 +126,7 @@ public static class CloudContentsWords
       CloudContentsKind.Artifacts => ("artifact", "artifacts"),
       CloudContentsKind.CloudFolder => ("file", "files"),
       CloudContentsKind.Sessions => ("chat", "chats"),
-      _ => ("saved password", "saved passwords")
+      _ => ("password or key", "passwords and keys")
     };
     return count == 1 ? one : many;
   }
@@ -130,6 +142,7 @@ public sealed class CloudContents
   private readonly Func<bool> deleteRuleOpen;
   private readonly Func<CloudDeleteActor> person;
   private readonly object gate = new();
+  private long pageGeneration;
   private readonly Dictionary<CloudContentsKind, ICloudContentsSource> sources = [];
   /// The Bin as last read: each line's groups, by the provider that owns them.
   private Dictionary<string, List<(ICloudContentsSource Source, CloudBinGroup Group)>> binParts = new(StringComparer.Ordinal);
@@ -145,7 +158,62 @@ public sealed class CloudContents
   // Retained manager views and confirmation callbacks recheck the live offer.
   // Default true preserves callers against old services and paywall-off.
   public Func<bool> AccessAllowed { get; set; } = static () => true;
-  private CloudContentsResult AccessRefused => new(0, CloudSubscriptionPageText.Subscribe);
+  private sealed record AccountBinding(string Subject, string Folder, Func<string?> CurrentSubject);
+  private sealed record PreviewFile(int Version, string Subject, CloudContentsSnapshot Snapshot);
+  private AccountBinding? account;
+  private int accountEnded;
+  public bool HasAccess
+  {
+    get
+    {
+      if (Volatile.Read(ref accountEnded) != 0) return false;
+      if (account is { } bound && !string.Equals(bound.Subject, bound.CurrentSubject(), StringComparison.Ordinal)) EndAccount();
+      return Volatile.Read(ref accountEnded) == 0 && AccessAllowed();
+    }
+  }
+  /// Account closure is permanent for this reader, even if the same person signs in again.
+  public void EndAccount() => Interlocked.Exchange(ref accountEnded, 1);
+  /// Bound once to the owner that made these providers. A retained page can never gain a different account's actions.
+  public void BindAccount(string subject, string folder, Func<string?> currentSubject)
+  {
+    if (account is not null) throw new InvalidOperationException("The contents reader already belongs to an account.");
+    account = new(subject, folder, currentSubject);
+    foreach (var source in Sources()) source.BindAccountLifetime(() => HasAccess);
+  }
+  private static CloudContentsSnapshot ReadOnlyPreview(CloudContentsSnapshot snapshot) => new(
+    Array.AsReadOnly(snapshot.Places.Select(p => p with { CanBinCloud = false, CanBinEverywhere = false }).ToArray()),
+    Array.AsReadOnly(snapshot.Rows.Select(r => r with { Folder = Array.AsReadOnly(r.Folder.ToArray()), CanOpen = false,
+      Detail = r.IsSecret || r.Kind == CloudContentsKind.Passwords ? null : r.Detail }).ToArray()), 0);
+  public Task<CloudContentsSnapshot?> LoadPreviewAsync(CancellationToken cancel = default) => Task.Run(() =>
+  {
+    if (!HasAccess || account is not { } bound) return null;
+    try
+    {
+      var path = Path.Combine(bound.Folder, "your-cloud-preview.json");
+      var file = new FileInfo(path);
+      if (!file.Exists || file.LinkTarget is not null || file.Length > 16 * 1024 * 1024) return null;
+      cancel.ThrowIfCancellationRequested();
+      using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+      var saved = JsonSerializer.Deserialize<PreviewFile>(input);
+      return saved is { Version: 1, Snapshot: not null } && saved.Subject == bound.Subject && HasAccess ? ReadOnlyPreview(saved.Snapshot) : null;
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    { Log?.Invoke("Your Cloud: the last view could not be read."); return null; }
+  }, cancel);
+  public Task SavePreviewAsync(CloudContentsSnapshot snapshot, CancellationToken cancel = default) => Task.Run(() =>
+  {
+    if (!HasAccess || account is not { } bound) return;
+    try
+    {
+      var bytes = JsonSerializer.SerializeToUtf8Bytes(new PreviewFile(1, bound.Subject, ReadOnlyPreview(snapshot)));
+      cancel.ThrowIfCancellationRequested();
+      if (bytes.Length <= 16 * 1024 * 1024 && HasAccess) new CloudFileSlot(Path.Combine(bound.Folder, "your-cloud-preview.json")).Write(bytes);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+    { Log?.Invoke("Your Cloud: the last view could not be kept."); }
+  }, cancel);
+  private string RefusalLine => Volatile.Read(ref accountEnded) != 0 ? "That account has ended. Nothing else was changed." : CloudSubscriptionPageText.Subscribe;
+  private CloudContentsResult AccessRefused => new(0, RefusalLine);
 
   public CloudContents(Func<bool> deleteRuleOpen, Func<CloudDeleteActor> person)
   {
@@ -160,6 +228,13 @@ public sealed class CloudContents
   public ICloudContentsSource? Source(CloudContentsKind kind) { lock (gate) return sources.GetValueOrDefault(kind); }
 
   public IReadOnlyList<ICloudContentsSource> Sources() { lock (gate) return sources.OrderBy(s => s.Key).Select(s => s.Value).ToArray(); }
+
+  /// Derived page routes only. The account's small read-only preview on disk and owners' data stay intact.
+  public void ReleasePageDetails()
+  {
+    lock (gate) { pageGeneration++; binParts.Clear(); markedRows.Clear(); }
+    foreach (var source in Sources()) source.ReleasePageDetails();
+  }
 
   private static string Key(CloudDeleteItem item) => item.Kind + "|" + item.Id;
 
@@ -176,6 +251,9 @@ public sealed class CloudContents
   /// Every place with a provider and every row of them. One failing provider leaves its place empty; the rest list.
   public async Task<CloudContentsSnapshot> ReadAsync(CancellationToken cancel = default)
   {
+    long pageTurn;
+    lock (gate) pageTurn = pageGeneration;
+    if (!HasAccess) return new([], [], 0);
     var open = SafeGate();
     var places = new List<CloudContentsPlace>();
     var rows = new List<CloudContentsRow>();
@@ -204,7 +282,8 @@ public sealed class CloudContents
       places.Add(new CloudContentsPlace(source.Kind, CloudContentsWords.Title(source.Kind), made.Count, cloud, everywhere));
     }
     var lines = Lines(groups, PlaceNames, out var parts);
-    lock (gate) { binParts = parts; markedRows = marked; }
+    cancel.ThrowIfCancellationRequested();
+    lock (gate) if (pageTurn == pageGeneration) { binParts = parts; markedRows = marked; }
     return new CloudContentsSnapshot(places, rows, lines.Count);
   }
 
@@ -257,8 +336,8 @@ public sealed class CloudContents
 
   public async Task<CloudOpenedItem?> OpenAsync(CloudContentsRow row, CancellationToken cancel = default)
   {
-    if (!AccessAllowed() || !row.CanOpen || Source(row.Kind) is not { } source) return null;
-    try { var result = await source.OpenAsync(row, cancel); return AccessAllowed() ? result : null; }
+    if (!HasAccess || !row.CanOpen || Source(row.Kind) is not { } source) return null;
+    try { var result = await source.OpenAsync(row, cancel); return HasAccess ? result : null; }
     catch (OperationCanceledException) { throw; }
     catch (Exception e) { Say(row.Kind, "could not open an item", e); return null; }
   }
@@ -271,22 +350,40 @@ public sealed class CloudContents
 
   private async Task<CloudContentsResult> RemoveAsync(IReadOnlyList<CloudContentsRow> rows, CloudDeleteScope scope)
   {
-    if (!AccessAllowed()) return AccessRefused;
+    if (!HasAccess) return AccessRefused;
     var open = SafeGate();
     var actor = person();
+    var changed = new List<CloudContentsRow>();
+    var removed = new List<CloudContentsRow>();
     var done = 0;
     var failed = 0;
     foreach (var (source, items) in Route(rows.Where(r => r.State == CloudItemState.InSync)))
     {
       bool canDelete;
       try { canDelete = await source.Removals!.CanDeleteEverywhereAsync(); } catch { canDelete = false; }
-      if (!AccessAllowed()) return new(done, CloudSubscriptionPageText.Subscribe);
+      if (!HasAccess) return new(done, RefusalLine) { ChangedRows = changed.ToArray(), RemovedRows = removed.ToArray() };
       var (cloud, everywhere) = Scopes(source.Kind, source.OffersCloudOnly, open, canDelete);
       if (scope == CloudDeleteScope.Cloud ? !cloud : !everywhere) { failed += items.Count; continue; }
-      try { done += (await source.Removals!.DeleteItemsAsync(items, scope, actor)).Count; }
+      try
+      {
+        // Resolve row routes before the await: page closure may release derived routes meanwhile.
+        var routed = rows.Where(r => r.Kind == source.Kind && r.State == CloudItemState.InSync)
+          .Select(row => (Row: row, Item: Route([row]).SelectMany(r => r.Items).FirstOrDefault())).ToArray();
+        var returned = (await source.Removals!.DeleteItemsAsync(items, scope, actor)).Items.Select(Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var (row, item) in routed)
+          if (item is not null && returned.Contains(Key(item)))
+          {
+            if (scope == CloudDeleteScope.Cloud) changed.Add(row with { State = CloudItemState.OnlyOnThisPc });
+            else removed.Add(row);
+          }
+        done = changed.Count + removed.Count;
+      }
       catch (Exception e) { Say(source.Kind, "could not remove", e); failed += items.Count; }
     }
-    return Result(done, failed + rows.Count(r => r.State != CloudItemState.InSync));
+    var result = Result(done, Math.Max(failed, rows.Count - done));
+    if (!HasAccess) return result with { Line = RefusalLine, ChangedRows = changed.ToArray(), RemovedRows = removed.ToArray() };
+    if (done > 0 && result.Line is { } line) result = result with { Line = "Partly moved to the Bin. " + line };
+    return result with { ChangedRows = changed.ToArray(), RemovedRows = removed.ToArray() };
   }
 
   /// "Bring back" for rows "Not on this PC".
@@ -299,16 +396,28 @@ public sealed class CloudContents
 
   private async Task<CloudContentsResult> BackAsync(IReadOnlyList<CloudContentsRow> rows, CloudItemState state, CloudBringBackDestination to)
   {
-    if (!AccessAllowed()) return AccessRefused;
+    if (!HasAccess) return AccessRefused;
+    var changed = new List<CloudContentsRow>();
     var done = 0;
     var failed = rows.Count(r => r.State != state);
     foreach (var (source, items) in Route(rows.Where(r => r.State == state)))
     {
-      if (!AccessAllowed()) return new(done, CloudSubscriptionPageText.Subscribe);
-      try { done += (await source.Removals!.BringBackAsync(items, to)).Count; }
+      if (!HasAccess) return new(done, RefusalLine) { ChangedRows = changed.ToArray() };
+      try
+      {
+        var routedRows = rows.Where(r => r.Kind == source.Kind && r.State == state)
+          .Select(row => (Row: row, Item: Route([row]).SelectMany(r => r.Items).FirstOrDefault())).ToArray();
+        var returned = (await source.Removals!.BringBackAsync(items, to)).Select(Key).ToHashSet(StringComparer.Ordinal);
+        foreach (var (row, routed) in routedRows)
+        {
+          if (routed is not null && returned.Contains(Key(routed))) changed.Add(row with { State = CloudItemState.InSync });
+        }
+        done = changed.Count;
+      }
       catch (Exception e) { Say(source.Kind, to == CloudBringBackDestination.ThisPc ? "could not bring back" : "could not put in Cloud again", e); failed += items.Count; }
     }
-    return Result(done, failed);
+    var result = Result(done, Math.Max(failed, rows.Count - done));
+    return result with { ChangedRows = changed.ToArray(), Line = HasAccess ? result.Line : RefusalLine };
   }
 
   /// The rows' delete items by provider (rows of a kind without removals are left out).
@@ -341,6 +450,9 @@ public sealed class CloudContents
   /// The Bin, newest removal first: one line per removal (a group across kinds is one line).
   public async Task<IReadOnlyList<CloudBinLine>> BinAsync(CancellationToken cancel = default)
   {
+    long pageTurn;
+    lock (gate) pageTurn = pageGeneration;
+    if (!HasAccess) return [];
     var groups = new List<(ICloudContentsSource, CloudBinGroup)>();
     foreach (var source in Sources())
     {
@@ -350,7 +462,7 @@ public sealed class CloudContents
       catch (Exception e) { Say(source.Kind, "Bin could not be read", e); }
     }
     var lines = Lines(groups, PlaceNames, out var parts);
-    lock (gate) binParts = parts;
+    lock (gate) if (pageTurn == pageGeneration) binParts = parts;
     return lines;
   }
 
@@ -397,13 +509,13 @@ public sealed class CloudContents
   /// "Put back all" for the selected lines.
   public async Task<CloudContentsResult> PutBackAllAsync(IReadOnlyList<CloudBinLine> lines)
   {
-    if (!AccessAllowed()) return AccessRefused;
+    if (!HasAccess) return AccessRefused;
     var done = 0;
     var failed = 0;
     foreach (var line in lines)
       foreach (var (source, group) in await PartsAsync(line))
       {
-        if (!AccessAllowed()) return new(done, CloudSubscriptionPageText.Subscribe);
+        if (!HasAccess) return new(done, RefusalLine);
         try { done += (await source.Removals!.PutBackGroupAsync(group.Id)).Count; }
         catch (Exception e) { Say(source.Kind, "could not put back", e); failed += group.Items.Count; }
       }
@@ -413,13 +525,13 @@ public sealed class CloudContents
   /// "Delete for good" (right-click only).
   public async Task<CloudContentsResult> DeleteForGoodAsync(IReadOnlyList<CloudBinLine> lines)
   {
-    if (!AccessAllowed()) return AccessRefused;
+    if (!HasAccess) return AccessRefused;
     var done = 0;
     var failed = 0;
     foreach (var line in lines)
       foreach (var (source, group) in await PartsAsync(line))
       {
-        if (!AccessAllowed()) return new(done, CloudSubscriptionPageText.Subscribe);
+        if (!HasAccess) return new(done, RefusalLine);
         try { await source.Removals!.DeleteForGoodAsync(group.Items); done += group.Items.Count; }
         catch (Exception e) { Say(source.Kind, "could not delete for good", e); failed += group.Items.Count; }
       }

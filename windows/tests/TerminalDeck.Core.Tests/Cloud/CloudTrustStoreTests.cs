@@ -44,9 +44,9 @@ public sealed class CloudTrustStoreTests
   private static CloudDeviceRegistration Registration(string deviceId, byte[] sign) =>
     new(deviceId, "Golden " + deviceId[..4], "windows", "0.0.0", CloudP256.PublicKey(sign), CloudP256.PublicKey(sign));
   /// A pack entry at `seq` that the feed attributes to `device`, signed with `signer`.
-  private static CloudFeedEntry Pack(ulong seq, string device, byte[] signer, string subject = Subject)
+  private static CloudFeedEntry Pack(ulong seq, string device, byte[] signer, string subject = Subject, string domain = "memory")
   {
-    var unsigned = new CloudSegmentDescriptor(CloudBytes.NewTransportId(), CloudBytes.NewTransportId(), "brain", "brain", ["memory"], 1,
+    var unsigned = new CloudSegmentDescriptor(CloudBytes.NewTransportId(), CloudBytes.NewTransportId(), "brain", "brain", [domain], 1,
       Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)), 1515, 2, "td-ops-1", "");
     using var key = CloudP256.Signer(signer);
     return new(seq, "brain", device, unsigned.Sign(subject, key));
@@ -196,10 +196,25 @@ public sealed class CloudTrustStoreTests
     w.Sink.CannotOpen = 2;
     await w.Engine.ReleaseHeldAsync([DeviceB], default);
     Assert.Equal(new[] { 1UL }, w.Sink.Applied.Select(a => a.Seq));
-    Assert.Equal(((ulong?)2UL, false), (w.Engine.Ledger.HeldRow(DeviceB)!.FirstSeq, w.Engine.Ledger.HeldRow(DeviceB)!.Releasing));
-    w.Entries.Add(Pack(4, DeviceA, SignA));
+    Assert.Null(w.Engine.Ledger.HeldRow(DeviceB));
+    var failed = Assert.Single(w.Engine.Ledger.Deferred);
+    Assert.Equal((2UL, DeviceB, "checksum_mismatch", 1), (failed.Seq, failed.DeviceId, failed.Reason, failed.Attempts));
+    Assert.Equal(new[] { "memory" }, failed.Domains);
+    w.Entries.AddRange([Pack(4, DeviceA, SignA, domain: "tasks"), Pack(5, DeviceB, SignB)]);
     await w.Engine.PullAsync(default);
-    Assert.Contains(w.Sink.Applied, a => a.Seq == 4);
+    Assert.Equal(new[] { 1UL, 4UL }, w.Sink.Applied.Select(a => a.Seq));
+    Assert.Equal(new[] { 2UL, 5UL }, w.Engine.Ledger.Deferred.Select(row => row.Seq));
+    // The failed position and the same-kind follower survive a restart without holding unrelated kinds.
+    var durable = new CloudFeedLedger(w.LedgerSlot, () => failed.RetryAt);
+    Assert.Equal(new[] { (2UL, "checksum_mismatch"), (5UL, "earlier-kind") }, durable.Deferred.Select(row => (row.Seq, row.Reason)));
+    w.Sink.CannotOpen = null;
+    var restarted = new CloudJudgedFeed(Subject, "brain", new Feed(w.Entries), w.Sink, Trust(w.TrustSlot), durable);
+    await restarted.PullAsync(default);
+    Assert.Equal(new[] { 1UL, 4UL, 2UL, 5UL }, w.Sink.Applied.Select(a => a.Seq));
+    Assert.Empty(durable.Deferred); Assert.Equal(5UL, durable.Cursor);
+    Assert.Equal(DeviceC, Assert.Single(durable.Held).DeviceId);
+    await restarted.PullAsync(default);
+    Assert.Equal(4, w.Sink.Applied.Count);
   }
 
   [Fact]

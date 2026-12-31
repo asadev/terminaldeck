@@ -26,6 +26,11 @@ namespace TerminalDeck.Core.Remote;
 // for the client, everything after it goes on the link's td.ctl, so order is kept exactly. A link that fails after
 // either side moved closes the sealed connection (the client reconnects at once and is sent everything afresh), so a
 // message lost in flight can never leave a hole in a terminal.
+// With negotiated link.keep, the same sealed connection instead returns to the
+// existing relay writer: link.back freezes each handled count, replays only the
+// unhandled control tail, and a fresh link is offered. link.prove additionally
+// leaves app traffic on the relay until payload delivery is proved both ways.
+// Neither capability changes the legacy dc2/link.only path.
 //
 // Security (security-step2.md, Windows W1-W8): signalling only inside the sealed channel (the relay never sees an
 // address, an SDP or a candidate); the DTLS fingerprints are protected by travelling only inside that Noise-encrypted,
@@ -78,6 +83,17 @@ public sealed partial class RelayHostConnection
     /// Both ends speak link only (§11): nothing app-level crosses the relay, td.ctl is never held for the marker, and
     /// the link outlives the relay once a side has moved (§11.4).
     public bool LinkOnly;
+    public bool Keep, Prove, Relinked;
+    public volatile bool Returning, RelayMode;
+    public bool Retry = true;
+    public int Retries;
+    public long Got;
+    public long? PeerBack;
+    public readonly LinkReplay Replay = new();
+    public readonly string ProofId = Guid.NewGuid().ToString("N");
+    public LinkPayloadProof? Proof;
+    public bool PeerProven, PendingMoved, ProbeOnly, LocalOnly;
+    public string PhoneRoute = "direct";
     /// The relay side of this connection is gone (the phone's relay channel, or this PC's relay socket): the link alone
     /// carries it now (§11.4).
     public volatile bool RelayGone;
@@ -117,7 +133,7 @@ public sealed partial class RelayHostConnection
   public bool HasLink(string channel) => links.TryGetValue(channel, out var link) && Volatile.Read(ref link.Ended) == 0 && !link.Dead;
 
   // §11.4: a link-only connection that a side has moved onto its link outlives its relay.
-  private static bool Survives(HostLink link) => link.LinkOnly && (link.HostMoved || link.ClientMoved) && Volatile.Read(ref link.Ended) == 0 && !link.Dead;
+  private static bool Survives(HostLink link) => (link.LinkOnly || link.Keep) && (link.HostMoved || link.ClientMoved) && Volatile.Read(ref link.Ended) == 0 && !link.Dead;
 
   // A message for the client before this side moved: it waits for the link (at most LinkFrames.MostJoinedBytes, else
   // the link has failed). A link that ended takes nothing more: the message is dropped, never sent over the relay.
@@ -126,7 +142,7 @@ public sealed partial class RelayHostConnection
     bool over = false, moved;
     lock (link.Gate)
     {
-      if (Volatile.Read(ref link.Ended) != 0) return;
+      if (Volatile.Read(ref link.Ended) != 0 && !link.Returning) return;
       if (!(moved = link.HostMoved))
       {
         link.Held.Add(message);
@@ -135,9 +151,9 @@ public sealed partial class RelayHostConnection
     }
     // (Every writer holds `writes`, as the move does, so a message never finds the link moved here; if it ever did, it
     // goes on the link like any other.)
-    if (moved && !link.Dead && link.Connection?.Send(message, LinkLane.Control) != true && !link.Dead)
+    if (moved && !link.Dead && !SendControl(link, message) && !link.Dead)
     { link.Dead = true; _ = Task.Run(() => EndLinkAsync(link, "A message could not go on the direct link.")); }
-    if (over) _ = Task.Run(() => EndLinkAsync(link, "Too much waited for the direct link."));
+    if (over) _ = Task.Run(() => link.Keep ? FailStopOrTellAsync(link, false) : EndLinkAsync(link, "Too much waited for the direct link."));
   }
 
   private static string Stamp() => DateTimeOffset.Now.ToString("o");
@@ -146,7 +162,7 @@ public sealed partial class RelayHostConnection
 
   // The approved device's welcome with `link.dc2` (and `link.only` for a client that claimed it) added; null when the
   // reply holds none (a pairing welcome carries its new credential and closes; nothing else is a welcome).
-  private static List<byte[]>? WithLinkCapability(IReadOnlyList<byte[]> messages, bool only)
+  private static List<byte[]>? WithLinkCapability(IReadOnlyList<byte[]> messages, LinkAsk ask)
   {
     for (var i = 0; i < messages.Count; i++)
     {
@@ -156,7 +172,11 @@ public sealed partial class RelayHostConnection
       if (root is not JsonObject welcome || welcome["t"] is not JsonValue type || !type.TryGetValue<string>(out var name) || name != "welcome") continue;
       if (welcome["token"] is not null) return null;
       if (welcome["capabilities"] is not JsonArray capabilities) welcome["capabilities"] = capabilities = [];
-      foreach (var name2 in only ? new[] { LinkBinding.Capability, LinkBinding.OnlyCapability } : [LinkBinding.Capability])
+      var extra = new List<string> { LinkBinding.Capability };
+      if (ask.Only && !ask.Prove) extra.Add(LinkBinding.OnlyCapability);
+      if (ask.Keep) extra.Add("link.keep");
+      if (ask.Prove) extra.Add("link.prove");
+      foreach (var name2 in extra)
         if (!capabilities.Any(c => c is JsonValue v && v.TryGetValue<string>(out var s) && s == name2)) capabilities.Add(name2);
       var copy = messages.ToList();
       copy[i] = JsonSerializer.SerializeToUtf8Bytes(welcome);
@@ -165,9 +185,9 @@ public sealed partial class RelayHostConnection
     return null;
   }
 
-  private HostLink NewLink(string id, Channel channel, string device, bool only)
+  private HostLink NewLink(string id, Channel channel, string device, LinkAsk ask)
   {
-    var link = new HostLink(id, channel.Transport!.ChannelBinding.ToArray(), device) { LinkOnly = only };
+    var link = new HostLink(id, channel.Transport!.ChannelBinding.ToArray(), device) { LinkOnly = ask.Only && !ask.Prove, Keep = ask.Keep, Prove = ask.Prove, RelayMode = ask.Prove };
     links[id] = link;
     return link;
   }
@@ -215,11 +235,13 @@ public sealed partial class RelayHostConnection
         if (server.Credential is not null) row["credential"] = server.Credential;
         ice.Add(row);
       }
-      await SignalAsync(link, JsonSerializer.SerializeToUtf8Bytes(new JsonObject
+      var offerFrame = new JsonObject
       {
         ["t"] = "link.peer", ["op"] = "offer", ["sdp"] = offer, ["fp"] = fingerprint,
         ["bind"] = LinkBinding.Make(link.Binding, "host", fingerprint), ["ice"] = ice, ["policy"] = servers.Policy
-      })).ConfigureAwait(false);
+      };
+      if (link.Prove) offerFrame["proof"] = link.ProofId;
+      await SignalAsync(link, JsonSerializer.SerializeToUtf8Bytes(offerFrame)).ConfigureAwait(false);
       byte[][] early;
       lock (link.Gate) { link.OfferSent = true; early = [.. link.EarlyCandidates]; link.EarlyCandidates.Clear(); }
       foreach (var candidate in early) await SignalAsync(link, candidate).ConfigureAwait(false);
@@ -246,7 +268,7 @@ public sealed partial class RelayHostConnection
     lock (link.Gate) if (!link.OfferSent) { link.EarlyCandidates.Add(message); return; }
     // §11.4: once moved, a link-only client takes late candidates from td.ctl (the relay may be gone); the relay gets
     // them too while it is still there.
-    if (link.LinkOnly && link.HostMoved && !link.Dead) link.Connection?.Send(message, LinkLane.Control);
+    if (link.LinkOnly && link.HostMoved && !link.Dead) SendControl(link, message);
     if (!link.RelayGone) _ = SignalAsync(link, message);
   }
 
@@ -291,8 +313,20 @@ public sealed partial class RelayHostConnection
         await serial.WaitAsync(life.Token).ConfigureAwait(false);
         try
         {
-          if (disposed || Volatile.Read(ref link.Ended) != 0 || link.Open || !Current(link, out var channel)) return;
-          link.Open = true; link.Route = route;
+          if (disposed || Volatile.Read(ref link.Ended) != 0 || link.HostMoved || !Current(link, out var channel)) return;
+          if (link.LocalOnly && route != "host") { _ = Task.Run(() => EndLinkAsync(link, "The local-only link chose another route.")); return; }
+          if (!link.Open) {
+            link.Open = true; link.Route = route; link.Retries = 0;
+            if (link.Prove) {
+              lock (link.Gate) link.Proof = new(link.ProofId, clock.GetTimestamp(), clock, route == "host" && link.PhoneRoute == "direct" && !link.ProbeOnly, link.ProbeOnly) { Peer = link.PeerProven };
+              if ((route != "host" || link.PhoneRoute != "direct" || link.ProbeOnly) && !link.PeerProven) link.PendingMoved = false;
+              _ = Task.Run(() => RunProofAsync(link));
+            }
+          }
+          if (link.Prove) {
+            lock (link.Gate) if (link.Proof?.MayMove != true) return;
+            if (link.PendingMoved) { link.ClientMoved = true; link.ClientMovedSignal.TrySetResult(); }
+          }
           if (!link.RelayGone && wire is not null) packet = new RelayPacket(RelayKind.Data, channel.Id, channel.Transport!.Send(MovedText)).Encode();
           else if (!link.LinkOnly) { _ = Task.Run(() => EndLinkAsync(link, "The relay went away before the hand-over.")); return; }
         }
@@ -301,9 +335,9 @@ public sealed partial class RelayHostConnection
         List<byte[]> held;
         lock (link.Gate) { link.HostMoved = true; held = [.. link.Held]; link.Held.Clear(); link.HeldBytes = 0; }
         foreach (var message in held)
-          if (link.Dead || link.Connection?.Send(message, LinkLane.Control) != true)
+          if (link.Dead || !SendControl(link, message))
           {
-            if (!link.Dead) { link.Dead = true; _ = Task.Run(() => EndLinkAsync(link, "A message could not go on the direct link.")); }
+            if (!link.Dead) { lock (link.Gate) { var remaining = held.Skip(held.IndexOf(message)).ToArray(); link.Held.InsertRange(0, remaining); link.HeldBytes += remaining.Sum(m => (long)m.Length); } link.Dead = true; _ = Task.Run(() => EndLinkAsync(link, "A message could not go on the direct link.")); }
             break;
           }
       }
@@ -328,9 +362,26 @@ public sealed partial class RelayHostConnection
     var type = LinkFrame(clear, out var root);
     if (type is null) return false;
     links.TryGetValue(id, out var link);
+    if (type == "link.back") {
+      if (link is null || !link.Keep || link.PeerBack is not null || !link.Returning && !link.HostMoved && !link.ClientMoved) return true;
+      if (root is not { } back || !back.TryGetProperty("got", out var value) || value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out var got) || got < 0) { _ = Task.Run(() => FailStopOrTellAsync(link, false)); return true; }
+      link.PeerBack = got;
+      if (link.Returning) _ = Task.Run(() => FinishBackAsync(link));
+      else _ = Task.Run(() => EndLinkAsync(link, "The device moved back to the relay.", tell: false));
+      return true;
+    }
+    if (type == "link.proven") {
+      if (link?.Prove == true && root is { } proven && proven.TryGetProperty("id", out var proofId) && proofId.ValueKind == JsonValueKind.String && proofId.GetString() == link.ProofId) {
+        lock (link.Gate) { link.PeerProven = true; if (link.Proof is { } proof) proof.Peer = true; }
+        if (link.Open) _ = Task.Run(() => MoveAsync(link, link.Route));
+      }
+      return true;
+    }
     if (type == "link.moved")
     {
       if (link is null) return true;
+      if (link.Keep && (!link.Answered || Volatile.Read(ref link.Ended) != 0)) return true;
+      if (link.Prove) { lock (link.Gate) if (link.Proof?.MayMove != true) { if (link.Proof is null || link.PeerProven) link.PendingMoved = true; return true; } }
       link.ClientMoved = true;
       link.ClientMovedSignal.TrySetResult();
       // Its link already ended here: what it sent there is lost, so the connection restarts cleanly.
@@ -352,7 +403,7 @@ public sealed partial class RelayHostConnection
       using var document = JsonDocument.Parse(clear.ToArray(), new JsonDocumentOptions { MaxDepth = 32 });
       if (document.RootElement.ValueKind != JsonValueKind.Object || !document.RootElement.TryGetProperty("t", out var t) || t.ValueKind != JsonValueKind.String) return null;
       var type = t.GetString();
-      if (type is not ("link.moved" or "link.peer")) return null;
+      if (type is not ("link.moved" or "link.peer" or "link.back" or "link.proven")) return null;
       root = document.RootElement.Clone();
       return type;
     }
@@ -387,15 +438,26 @@ public sealed partial class RelayHostConnection
           _ = EndLinkAsync(link, "The device's answer did not match this pairing.");
           return;
         }
+        if (link.Prove) {
+          var route = root.TryGetProperty("route", out var routeValue) && routeValue.ValueKind == JsonValueKind.String ? routeValue.GetString() : null;
+          if (route is not ("direct" or "wrapped")) { _ = EndLinkAsync(link, "The device did not name its route."); return; }
+          link.PhoneRoute = route;
+          link.LocalOnly = root.TryGetProperty("localOnly", out var local) && local.ValueKind == JsonValueKind.True;
+          link.ProbeOnly = root.TryGetProperty("probeOnly", out var probe) && probe.ValueKind == JsonValueKind.True;
+          if (link.LocalOnly && (route != "direct" || link.ProbeOnly || sdp.Split('\n').Any(line => line.StartsWith("a=candidate:", StringComparison.Ordinal) && LinkPaths.CandidateType(line[2..].Trim()) != "host"))) {
+            _ = EndLinkAsync(link, "The local-only answer included another route."); return;
+          }
+        }
         _ = AcceptAsync(link, connection, sdp);
         return;
       case "cand":
         // At most 32, and never loopback, unspecified, multicast or broadcast addresses (W6).
-        if (candidate is null || link.Candidates >= LinkCandidates.MostPerLink || !LinkCandidates.Usable(candidate)) return;
+        if (candidate is null || link.Candidates >= LinkCandidates.MostPerLink || !LinkCandidates.Usable(candidate) || link.LocalOnly && LinkPaths.CandidateType(candidate) != "host") return;
         link.Candidates++;
         { ILinkConnection? current; lock (link.Gate) current = link.Connection; current?.AddCandidate(candidate, mid, index); }
         return;
       case "end":
+        if (link.Prove && root.TryGetProperty("retry", out var retry) && retry.ValueKind == JsonValueKind.False) link.Retry = false;
         _ = EndLinkAsync(link, "The device ended it.", tell: false);
         return;
       default:
@@ -423,6 +485,7 @@ public sealed partial class RelayHostConnection
   private void Arrived(HostLink link, byte[] data, LinkLane lane)
   {
     if (Volatile.Read(ref link.Ended) != 0) return;
+    if (link.Prove && lane == LinkLane.Control && LinkAsk.Type(data) is "link.probe" or "link.echo") { ProofInbound(link, data); return; }
     if (Interlocked.Add(ref link.InboxBytes, data.Length) > LinkFrames.MostJoinedBytes)
     {
       _ = EndLinkAsync(link, "Too much arrived on the direct link before its hand-over.");
@@ -446,7 +509,7 @@ public sealed partial class RelayHostConnection
             return;
           }
           // td.ctl only after the client's marker (§5); with link only on both ends at once (§11.2).
-          if (!link.LinkOnly && !link.ClientMoved && !await WaitForClientAsync(link, LinkHold - clock.GetElapsedTime(at)).ConfigureAwait(false))
+          if ((!link.LinkOnly || link.Relinked) && !link.ClientMoved && !await WaitForClientAsync(link, LinkHold - clock.GetElapsedTime(at)).ConfigureAwait(false))
           {
             await EndLinkAsync(link, "The device's hand-over never came.").ConfigureAwait(false);
             return;
@@ -485,8 +548,8 @@ public sealed partial class RelayHostConnection
   /// The device lost access or was unpaired (trust change): its links end now (fail-stop after the move).
   public void EndLinksFor(string device)
   {
-    foreach (var link in links.Values.Where(l => l.Device == device && Volatile.Read(ref l.Ended) == 0).ToArray())
-      _ = EndLinkAsync(link, "The device's access changed.");
+    foreach (var link in links.Values.Where(l => l.Device == device).ToArray())
+      _ = Task.Run(async () => { if (!link.Keep) await EndLinkAsync(link, "The device's access changed."); else { Stop(link); await FailStopOrTellAsync(link, false); } });
   }
 
   // One client message from the link: exactly the relay's door (DeliverAsync), replies through the writer. It never
@@ -497,10 +560,10 @@ public sealed partial class RelayHostConnection
     {
       // §11.4: a link-only client's late candidates and its `end` come on td.ctl; any other `link.*` on the link is
       // ignored (§5).
-      if (link.LinkOnly && kind == "link.peer" && root is { } peer && peer.TryGetProperty("op", out var op) && op.ValueKind == JsonValueKind.String && op.GetString() is "cand" or "end")
+      if ((link.LinkOnly || link.Keep) && kind == "link.peer" && root is { } peer && peer.TryGetProperty("op", out var op) && op.ValueKind == JsonValueKind.String && op.GetString() is "cand" or "end")
       {
         await serial.WaitAsync(life.Token).ConfigureAwait(false);
-        try { if (Volatile.Read(ref link.Ended) == 0) Peer(link, peer); }
+        try { if (Volatile.Read(ref link.Ended) == 0) { link.Got++; Peer(link, peer); } }
         finally { serial.Release(); }
       }
       return;
@@ -513,8 +576,9 @@ public sealed partial class RelayHostConnection
       try
       {
         if (disposed || Volatile.Read(ref link.Ended) != 0 || !Current(link, out var channel)) return;
+        link.Got++;
         if (data.Length > PhoneWire.MaximumMessageBytes) { await RemoveAsync(link.Id).ConfigureAwait(false); packets = [Close(channel.Id)]; }
-        else packets = await DeliverAsync(link.Id, channel, data, default, life.Token).ConfigureAwait(false);
+        else packets = await DeliverAsync(link.Id, channel, data, default, life.Token, viaLink: true).ConfigureAwait(false);
       }
       finally { serial.Release(); }
       // Relay packets (only ever a close) while the relay is there.
@@ -527,22 +591,23 @@ public sealed partial class RelayHostConnection
 
   // ---- the end ---------------------------------------------------------------------------------------------------
 
-  // The link ended (at most once). Before either side moved: `link.peer end` (unless the client ended it), then the
-  // sealed connection closes (§11.3: no direct path; the phone says it can't reach this PC and retries). After: the
-  // sealed connection closes (contract §7). Either way what waited for the link goes with it.
+  // First try the negotiated keep hand-over. Otherwise retain the legacy
+  // fail-stop/reconnect rule, including when exact replay is no longer possible.
   private async Task EndLinkAsync(HostLink link, string why, bool tell = true)
   {
+    try { if (link.Keep && await RecoverLinkAsync(link, tell)) return; }
+    catch (Exception error) when (error is not OutOfMemoryException) { Trace.WriteLine("Link recovery failed (" + error.GetType().Name + ")."); await FailStopOrTellAsync(link, false); return; }
     if (!Stop(link)) return;
     Trace.WriteLine(Stamp() + " link: ended " + why);
     await FailStopOrTellAsync(link, tell).ConfigureAwait(false);
   }
 
-  private static bool Stop(HostLink link)
+  private static bool Stop(HostLink link, bool preserveHeld = false)
   {
     if (Interlocked.Exchange(ref link.Ended, 1) != 0) return false;
     link.Dead = true;
     ILinkConnection? connection;
-    lock (link.Gate) { connection = link.Connection; link.Held.Clear(); link.HeldBytes = 0; }
+    lock (link.Gate) { connection = link.Connection; if (!preserveHeld) { link.Held.Clear(); link.HeldBytes = 0; } }
     link.Inbox.Writer.TryComplete();
     link.Stop.Cancel();
     try { connection?.Close(); }
@@ -604,6 +669,8 @@ public sealed partial class RelayHostConnection
 /// (another computer's "Other computers", which keeps today's relay connection, §11.5).
 public readonly record struct LinkAsk(bool Dc2, bool Only, bool Phone, string Platform)
 {
+  public bool Keep { get; init; }
+  public bool Prove { get; init; }
   // A desktop guest says its OS the way Node / .NET name it; a phone says "iOS 26.1" / "android", a browser "web".
   private static readonly string[] Desktops = ["win32", "windows", "darwin", "macos", "mac", "linux"];
 
@@ -614,13 +681,13 @@ public readonly record struct LinkAsk(bool Dc2, bool Only, bool Phone, string Pl
       using var document = JsonDocument.Parse(hello.ToArray(), new JsonDocumentOptions { MaxDepth = 32 });
       var root = document.RootElement;
       if (root.ValueKind != JsonValueKind.Object) return default;
-      bool dc2 = false, only = false;
+      bool dc2 = false, only = false, keep = false, prove = false;
       if (root.TryGetProperty("capabilities", out var caps) && caps.ValueKind == JsonValueKind.Array)
         foreach (var c in caps.EnumerateArray().Take(64))
-          if (c.ValueKind == JsonValueKind.String) { var name = c.GetString(); dc2 |= name == LinkBinding.Capability; only |= name == LinkBinding.OnlyCapability; }
+          if (c.ValueKind == JsonValueKind.String) { var name = c.GetString(); dc2 |= name == LinkBinding.Capability; only |= name == LinkBinding.OnlyCapability; keep |= name == "link.keep"; prove |= name == "link.prove"; }
       var platform = root.TryGetProperty("device", out var device) && device.ValueKind == JsonValueKind.Object && device.TryGetProperty("platform", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
       var phone = !Desktops.Contains(platform.Trim().ToLowerInvariant());
-      return new(dc2, dc2 && only, phone, platform.Length > 40 ? platform[..40] : platform);
+      return new(dc2, dc2 && only, phone, platform.Length > 40 ? platform[..40] : platform) { Keep = dc2 && keep, Prove = dc2 && keep && prove };
     }
     catch (JsonException) { return default; }
   }

@@ -14,6 +14,7 @@ public interface IServerPageHost
   nint WindowHandle { get; }
   IReadOnlyList<ServerAiAppChoice> AiApps { get; }
   IReadOnlyList<ServerProjectChoice> Projects => [];
+  TerminalDeck.App.Integration.OtherComputersService? LinuxServerConnections => null;
   void OpenSession(string id);
   Task OpenWebsiteAsync(string url) => Task.FromException(new ServerRefusal("This window cannot open websites."));
 }

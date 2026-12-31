@@ -57,6 +57,7 @@ public sealed class KeeperRequest
   public string? Id { get; init; }
   public SessionDefinition? Launch { get; init; }
   public byte[]? Bytes { get; init; }
+  public bool ClearRestartDraft { get; init; }
   public int? Cols { get; init; }
   public int? Rows { get; init; }
   public string? Title { get; init; }

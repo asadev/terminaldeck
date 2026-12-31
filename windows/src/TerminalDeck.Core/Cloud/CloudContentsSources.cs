@@ -27,6 +27,30 @@ public interface ICloudShelfReadable
 public static class CloudContentsText
 {
   public const int TextMaxBytes = 1_048_576;
+  public const int TitlePrefixBytes = 16 * 1024;
+  public static string? Display(string? text, int limit = 256) => text is null ? null : text[..Math.Min(text.Length, limit)];
+  public static CloudContentsRow Display(CloudContentsRow row) => row with { Name = Display(row.Name) ?? "", ChangedBy = Display(row.ChangedBy, 128),
+    Detail = Display(row.Detail, 512), Folder = row.Folder.Take(32).Select(f => Display(f, 128) ?? "").ToArray() };
+  internal static byte[]? FilePrefix(FileDeckMemoryStore store, string path, int cap)
+  {
+    if (!DeckMemoryCloudSchema.SafePath(path)) return null;
+    try
+    {
+      var full = store.FilesFolder;
+      if (!CloudFolderDisk.IsPlainFolder(full)) return null;
+      foreach (var part in path.Split('/'))
+      {
+        full = Path.Combine(full, part);
+        if (File.GetAttributes(full).HasFlag(FileAttributes.ReparsePoint)) return null;
+      }
+      using var input = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+      var bytes = new byte[cap];
+      var count = 0;
+      while (count < bytes.Length) { var read = input.Read(bytes, count, bytes.Length - count); if (read == 0) break; count += read; }
+      return bytes[..count];
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+  }
   private static readonly string[] TextEndings = [".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv", ".log", ".html", ".css", ".js", ".ts",
     ".py", ".sh", ".ps1", ".xml", ".ini", ".cfg", ".swift", ".cs", ".go", ".rs", ".java", ".rb", ".sql"];
   public static bool LooksText(string relative) => TextEndings.Any(e => relative.EndsWith(e, StringComparison.OrdinalIgnoreCase));
@@ -69,19 +93,24 @@ public sealed class CloudMemoryContentsSource(IDeckMemoryCloudStore store, IClou
       rows.Add(new CloudContentsRow("memory|" + string.Join(" · ", folder) + "|" + file.Path, Kind, name, folder, CloudContentsText.Ms(file.ModifiedTicks), null,
         file.Length, CloudItemState.InSync));
     }
-    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows);
+    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows.Select(CloudContentsText.Display).ToArray());
   }
 
   /// The note's own title (its first heading or `title:` line), else its file name made readable.
   private string? Title(string path)
   {
-    if (path.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && CloudContentsText.Text(store.ReadFile(path)) is { } text)
+    var prefix = store is FileDeckMemoryStore disk ? CloudContentsText.FilePrefix(disk, path, CloudContentsText.TitlePrefixBytes)
+      : store.ReadFilePrefix(path, CloudContentsText.TitlePrefixBytes);
+    if (path.EndsWith(".md", StringComparison.OrdinalIgnoreCase) && prefix is not null && Array.IndexOf(prefix, (byte)0) < 0)
+    {
+      var text = Encoding.UTF8.GetString(prefix);
       foreach (var line in text.Split('\n').Take(40))
       {
         var t = line.Trim();
         if (t.StartsWith("title:", StringComparison.OrdinalIgnoreCase) && CloudShelfWords.Plain(t[6..].Trim().Trim('"')) is { } a) return a;
         if (t.StartsWith("# ", StringComparison.Ordinal) && CloudShelfWords.Plain(t[2..]) is { } b) return b;
       }
+    }
     return CloudShelfWords.FileWords(Path.GetFileNameWithoutExtension(CloudContentsText.Last(path)));
   }
 
@@ -109,9 +138,15 @@ public sealed record CloudBootFilesPlace(string SourceId, CloudBootFilesPlaceKin
 public sealed class CloudBootFilesContentsSource(Func<IReadOnlyList<CloudBootFilesPlace>> places, ICloudDeleteOwning? removals = null)
   : ICloudContentsSource, ICloudShelfReadable
 {
+  public void BindAccountLifetime(Func<bool> active)
+  {
+    if (removals is CloudBootFilesAdapter owner) owner.BindDeleteAccount(active);
+  }
   public CloudContentsKind Kind => CloudContentsKind.InstructionFiles;
   public ICloudDeleteOwning? Removals => removals;
   private readonly Dictionary<string, (CloudBootFilesPlace Place, string Relative)> where = new(StringComparer.Ordinal);
+  private long pageTurn;
+  public void ReleasePageDetails() { lock (where) { pageTurn++; where.Clear(); } }
 
   public CloudDeleteItem DeleteItem(CloudContentsRow row)
   {
@@ -123,6 +158,7 @@ public sealed class CloudBootFilesContentsSource(Func<IReadOnlyList<CloudBootFil
 
   public Task<IReadOnlyList<CloudContentsRow>> RowsAsync(CancellationToken cancel)
   {
+    long turn; lock (where) turn = pageTurn;
     var rows = new List<CloudContentsRow>();
     var found = new Dictionary<string, (CloudBootFilesPlace, string)>(StringComparer.Ordinal);
     foreach (var place in places())
@@ -130,6 +166,7 @@ public sealed class CloudBootFilesContentsSource(Func<IReadOnlyList<CloudBootFil
       var placeName = CloudShelfWords.Plain(place.Name) ?? "Instruction files";
       foreach (var relative in Present(place))
       {
+        cancel.ThrowIfCancellationRequested();
         if (CloudFolderDisk.StampOf(place.Root, relative) is not { } stamp) continue;
         var id = "instructionFiles|" + placeName + "|" + relative;
         if (found.ContainsKey(id)) continue;
@@ -139,8 +176,9 @@ public sealed class CloudBootFilesContentsSource(Func<IReadOnlyList<CloudBootFil
         rows.Add(new CloudContentsRow(id, Kind, CloudContentsText.Last(relative), folder, stamp.Modified, null, stamp.Bytes, CloudItemState.InSync));
       }
     }
-    lock (where) { where.Clear(); foreach (var f in found) where[f.Key] = f.Value; }
-    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows);
+    cancel.ThrowIfCancellationRequested();
+    lock (where) if (turn == pageTurn) { where.Clear(); foreach (var f in found) where[f.Key] = f.Value; }
+    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows.Select(CloudContentsText.Display).ToArray());
   }
 
   /// The listed files of a place that exist on this PC: its named files and setup files, and the files of its listed
@@ -189,7 +227,7 @@ public sealed class CloudFolderContentsSource(CloudFolderOwner owner) : ICloudCo
     var walk = CloudFolderWalk.Run(owner.Folder);
     IReadOnlyList<CloudContentsRow> rows = walk.Files.Select(f => new CloudContentsRow("cloudFolder||" + f.Key, Kind, CloudContentsText.Last(f.Key),
       CloudContentsText.Folders(f.Key), f.Value.Modified, null, f.Value.Bytes, CloudItemState.InSync)).ToArray();
-    return Task.FromResult(rows);
+    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows.Select(CloudContentsText.Display).ToArray());
   }
   public bool IsText(CloudContentsRow row) => CloudContentsText.LooksText(PathOf(row));
   public Task<string?> TextAsync(CloudContentsRow row, CancellationToken cancel) => Task.FromResult(CloudShelf.FileText(owner.Folder, PathOf(row)));
@@ -213,7 +251,7 @@ public sealed class CloudArtifactsContentsSource(CloudArtifacts artifacts) : ICl
       return new CloudContentsRow("artifacts|" + (project ?? "") + "|" + i.Path, Kind, CloudShelfWords.Plain(i.Name) ?? CloudContentsText.Last(i.RelPath),
         project is null ? [] : [project], i.ChangedAt, CloudShelfWords.Plain(i.MadeBy), i.Bytes, CloudItemState.InSync);
     }).ToArray();
-    return Task.FromResult(rows);
+    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows.Select(CloudContentsText.Display).ToArray());
   }
   public bool IsText(CloudContentsRow row) => CloudContentsText.LooksText(PathOf(row));
   public Task<string?> TextAsync(CloudContentsRow row, CancellationToken cancel) => Task.FromResult(CloudShelf.FileText(artifacts.Store, PathOf(row)));
@@ -233,7 +271,7 @@ internal static class CloudFileContents
 }
 
 /// Sessions and chats: every session's and earlier chat's copy in the Cloud (lane C's rows), by project; removed
-/// Everywhere only. Opening one is the chat page's (the screens'), so rows here do not open.
+/// Everywhere only. Opening routes to the existing saved-conversation page, never a file preview.
 public sealed class CloudSessionsContentsSource(Func<CancellationToken, Task<IReadOnlyList<CloudSessionsRead.Row>>> rows, ICloudDeleteOwning? removals = null)
   : ICloudContentsSource
 {
@@ -241,20 +279,36 @@ public sealed class CloudSessionsContentsSource(Func<CancellationToken, Task<IRe
   public ICloudDeleteOwning? Removals => removals;
   public bool OffersCloudOnly => false;
   private readonly Dictionary<string, CloudDeleteItem> items = new(StringComparer.Ordinal);
+  private readonly Dictionary<string, CloudSessionsRead.Row> conversations = new(StringComparer.Ordinal);
+  private long pageTurn;
 
   public CloudDeleteItem DeleteItem(CloudContentsRow row) { lock (items) return items.TryGetValue(row.Id, out var i) ? i : throw new CloudFailure("invalid_request"); }
 
   public async Task<IReadOnlyList<CloudContentsRow>> RowsAsync(CancellationToken cancel)
   {
-    var entries = CloudChatsContents.Items(await rows(cancel));
+    long turn; lock (items) turn = pageTurn;
+    var read = await rows(cancel);
+    cancel.ThrowIfCancellationRequested();
+    var entries = CloudChatsContents.Items(read);
     lock (items)
     {
+      if (turn != pageTurn) return [];
       items.Clear();
+      conversations.Clear();
       foreach (var e in entries) items[e.Id] = new CloudDeleteItem(e.DeleteItem.Id, e.DeleteItem.Kind, e.DeleteItem.Name, e.DeleteItem.Place);
+      foreach (var row in read.Where(r => r.Readable == true)) conversations["sessions|" + row.Ref] = row;
     }
-    return entries.Select(e => new CloudContentsRow(e.Id, Kind, e.Name, e.Folder, e.ChangedAt, e.Machine, null, CloudItemState.InSync, CanOpen: false)).ToArray();
+    var readable = read.Where(r => r.Readable == true).Select(r => "sessions|" + r.Ref).ToHashSet(StringComparer.Ordinal);
+    return entries.Select(e => new CloudContentsRow(e.Id, Kind, e.Name, e.Folder, e.ChangedAt, e.Machine, null, CloudItemState.InSync, CanOpen: readable.Contains(e.Id))).Select(CloudContentsText.Display).ToArray();
   }
-  public Task<CloudOpenedItem?> OpenAsync(CloudContentsRow row, CancellationToken cancel) => Task.FromResult<CloudOpenedItem?>(null);
+  public Task<CloudOpenedItem?> OpenAsync(CloudContentsRow row, CancellationToken cancel)
+  {
+    cancel.ThrowIfCancellationRequested();
+    lock (items) return Task.FromResult(conversations.TryGetValue(row.Id, out var conversation)
+      ? new CloudOpenedItem(row.Name, row.ChangedAt, null, null, null, null) { Conversation = conversation with { Name = row.Name, LastUsedAt = row.ChangedAt } }
+      : null);
+  }
+  public void ReleasePageDetails() { lock (items) { pageTurn++; items.Clear(); conversations.Clear(); } }
 }
 
 /// Settings: each setting about him that travels, by its name, grouped by its Settings page, its value in plain words
@@ -287,7 +341,7 @@ public sealed class CloudSettingsContentsSource(Func<IReadOnlyList<CloudSetting>
       try { value = s.Read(); } catch { continue; }
       rows.Add(new CloudContentsRow("settings||" + s.Entity, Kind, name, [page], 0, null, null, CloudItemState.InSync, CloudShelfWords.SettingValue(value), CanOpen: false));
     }
-    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows);
+    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows.Select(CloudContentsText.Display).ToArray());
   }
   public bool IsText(CloudContentsRow row) => false;
   public Task<string?> TextAsync(CloudContentsRow row, CancellationToken cancel) => Task.FromResult<string?>(null);
@@ -333,7 +387,7 @@ public sealed class CloudRecordsContentsSource(CloudContentsKind kind, ICloudRec
       rows.Add(new CloudContentsRow(Raw + "|" + string.Join(" · ", folder) + "|" + entity, kind, name, folder, Time(value), null, null, CloudItemState.InSync, detail,
         CanOpen: kind == CloudContentsKind.Tasks));
     }
-    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows);
+    return Task.FromResult<IReadOnlyList<CloudContentsRow>>(rows.Select(CloudContentsText.Display).ToArray());
   }
 
   /// A task's text: its description (`instructions`); other records have none.
@@ -354,9 +408,16 @@ public sealed class CloudRecordsContentsSource(CloudContentsKind kind, ICloudRec
 public sealed class CloudPasswordsContentsSource(Func<IReadOnlyList<CloudSecretsDeleteOwner>> stores, Func<CloudProjectSecretFilesStore?>? secretFiles = null)
   : ICloudContentsSource, ICloudDeleteOwning
 {
+  private readonly CloudSecretsDeleteOwner[] boundStores = stores().ToArray();
+  private readonly CloudProjectSecretFilesStore? boundFiles = secretFiles?.Invoke();
+  private Func<bool> active = static () => true;
+  public void BindAccountLifetime(Func<bool> active) => this.active = active;
+  private void RequireAccount() { if (!active()) throw new CloudFailure("account_ended"); }
   public CloudContentsKind Kind => CloudContentsKind.Passwords;
   public ICloudDeleteOwning? Removals => this;
   private readonly Dictionary<string, CloudDeleteItem> items = new(StringComparer.Ordinal);
+  private long pageTurn;
+  public void ReleasePageDetails() { lock (items) { pageTurn++; items.Clear(); } }
   public const string SecretFilesFolder = "Secret files";
 
   public CloudDeleteItem DeleteItem(CloudContentsRow row) { lock (items) return items.TryGetValue(row.Id, out var i) ? i : throw new CloudFailure("invalid_request"); }
@@ -371,12 +432,14 @@ public sealed class CloudPasswordsContentsSource(Func<IReadOnlyList<CloudSecrets
 
   public async Task<IReadOnlyList<CloudContentsRow>> RowsAsync(CancellationToken cancel)
   {
+    long turn; lock (items) turn = pageTurn;
     var rows = new List<CloudContentsRow>();
     var found = new Dictionary<string, CloudDeleteItem>(StringComparer.Ordinal);
-    foreach (var store in stores())
+    foreach (var store in boundStores)
     {
       IReadOnlyList<CloudDeleteItem> listed;
       try { listed = await store.ItemsAsync(); } catch (CloudFailure) { continue; }
+      cancel.ThrowIfCancellationRequested();
       foreach (var item in listed)
       {
         var id = "passwords|" + store.SourceId + "|" + item.Id;
@@ -385,7 +448,7 @@ public sealed class CloudPasswordsContentsSource(Func<IReadOnlyList<CloudSecrets
           null, null, CloudItemState.InSync, IsSecret: true));
       }
     }
-    if (secretFiles?.Invoke() is { } files)
+    if (boundFiles is { } files)
     {
       IReadOnlyList<CloudProjectSecretFileTarget> listed = [];
       IReadOnlyDictionary<string, string> names = new Dictionary<string, string>();
@@ -399,24 +462,33 @@ public sealed class CloudPasswordsContentsSource(Func<IReadOnlyList<CloudSecrets
           CloudItemState.InSync, IsSecret: true));
       }
     }
-    lock (items) { items.Clear(); foreach (var f in found) items[f.Key] = f.Value; }
-    return rows;
+    cancel.ThrowIfCancellationRequested();
+    lock (items) if (turn == pageTurn) { items.Clear(); foreach (var f in found) items[f.Key] = f.Value; }
+    return rows.Select(CloudContentsText.Display).ToArray();
   }
   public Task<CloudOpenedItem?> OpenAsync(CloudContentsRow row, CancellationToken cancel) =>
     Task.FromResult<CloudOpenedItem?>(new(row.Name, row.ChangedAt, null, null, null, CloudMemoryContentsSource.Where(row), IsSecret: true));
 
   // ---- The removals, routed to the store that holds each item ----
 
-  private IEnumerable<ICloudDeleteOwning> Owners() => stores().Cast<ICloudDeleteOwning>().Concat(secretFiles?.Invoke() is { } f ? [f] : []);
+  private IEnumerable<ICloudDeleteOwning> Owners() => boundStores.Cast<ICloudDeleteOwning>().Concat(boundFiles is { } f ? [f] : []);
   private ICloudDeleteOwning? OwnerOf(CloudDeleteItem item) => item.Kind == CloudProjectSecretFilesStore.ItemKind
-    ? secretFiles?.Invoke() : stores().FirstOrDefault(s => s.SourceId == item.Place);
+    ? boundFiles : boundStores.FirstOrDefault(s => s.SourceId == item.Place);
   private async Task<List<T>> EachAsync<T>(IReadOnlyList<CloudDeleteItem> items, Func<ICloudDeleteOwning, IReadOnlyList<CloudDeleteItem>, Task<IEnumerable<T>>> act)
   {
     var made = new List<T>();
-    foreach (var g in items.GroupBy(OwnerOf))
+    try
     {
-      if (g.Key is null) throw new CloudFailure("invalid_request");
-      made.AddRange(await act(g.Key, g.ToArray()));
+      foreach (var g in items.GroupBy(OwnerOf))
+      {
+        if (g.Key is null) throw new CloudFailure("invalid_request");
+        RequireAccount();
+        made.AddRange(await act(g.Key, g.ToArray()));
+      }
+    }
+    catch (CloudFailure failure) when (made.Count > 0 && failure.Code != "account_ended")
+    {
+      System.Diagnostics.Trace.WriteLine("Your Cloud: some password items could not be changed.");
     }
     return made;
   }
@@ -444,7 +516,7 @@ public sealed class CloudPasswordsContentsSource(Func<IReadOnlyList<CloudSecrets
   {
     var made = new List<CloudDeleteItem>();
     foreach (var o in Owners())
-      if ((await o.BinGroupsAsync()).Any(g => g.Id == group)) made.AddRange(await o.PutBackGroupAsync(group));
+      if ((await o.BinGroupsAsync()).Any(g => g.Id == group)) { RequireAccount(); made.AddRange(await o.PutBackGroupAsync(group)); }
     return made;
   }
   public async Task DeleteForGoodAsync(IReadOnlyList<CloudDeleteItem> items) =>
@@ -477,7 +549,8 @@ public static class CloudContentsReader
     if (bootPlaces is not null) contents.Register(new CloudBootFilesContentsSource(bootPlaces, bootFiles));
     if (cloudFolder is not null) contents.Register(new CloudFolderContentsSource(cloudFolder));
     if (artifacts is not null) contents.Register(new CloudArtifactsContentsSource(artifacts));
-    if (sessions is not null) contents.Register(new CloudSessionsContentsSource(sessions, sessionsRemovals));
+    if (sessions is not null) contents.Register(new CloudSessionsContentsSource(sessions,
+      sessionsRemovals is CloudChatsDeleteOwning chats ? chats.Bound() : sessionsRemovals));
     if (settings is not null) contents.Register(new CloudSettingsContentsSource(settings));
     if (tasks is not null) contents.Register(new CloudRecordsContentsSource(CloudContentsKind.Tasks, tasks, tasks, projectNames));
     if (agents is not null) contents.Register(new CloudRecordsContentsSource(CloudContentsKind.Agents, agents, agents, projectNames));

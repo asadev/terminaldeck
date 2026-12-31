@@ -4,6 +4,8 @@ namespace TerminalDeck.App.Integration;
 public sealed partial class AppRuntime
 {
   private AndroidScreensController? androidScreens;
+  internal bool HasAndroidRecordings => androidScreens?.HasRecordings == true;
+  internal Task FinishAndroidRecordingsAsync(CancellationToken ct) => androidScreens?.FinishRecordingsAsync(ct) ?? Task.CompletedTask;
   public AndroidScreensController AndroidScreens
   {
     get {
