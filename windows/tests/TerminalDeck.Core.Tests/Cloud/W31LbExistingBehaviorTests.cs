@@ -11,13 +11,16 @@ public sealed class W31LbExistingBehaviorTests
   private static extern bool HardLinkWindows(string link, string existing, IntPtr attributes);
   [DllImport("libSystem.B.dylib", EntryPoint = "link", SetLastError = true)]
   private static extern int HardLinkDarwin([MarshalAs(UnmanagedType.LPUTF8Str)] string existing, [MarshalAs(UnmanagedType.LPUTF8Str)] string link);
+  [DllImport("libc.so.6", EntryPoint = "link", SetLastError = true)]
+  private static extern int HardLinkLinux([MarshalAs(UnmanagedType.LPUTF8Str)] string existing, [MarshalAs(UnmanagedType.LPUTF8Str)] string link);
 
   [Fact]
   public void An_instruction_file_with_a_second_hard_name_is_read_through_both_names()
   {
     using var f = new CloudFolderFixture(); var first = Path.Combine(f.Base, "CLAUDE.md"); var second = Path.Combine(f.Base, "AGENTS.md");
     File.WriteAllText(first, "shared rules");
-    Assert.True(OperatingSystem.IsWindows() ? HardLinkWindows(second, first, IntPtr.Zero) : HardLinkDarwin(first, second) == 0);
+    Assert.True(OperatingSystem.IsWindows() ? HardLinkWindows(second, first, IntPtr.Zero)
+      : (OperatingSystem.IsMacOS() ? HardLinkDarwin(first, second) : HardLinkLinux(first, second)) == 0);
     Assert.Equal("shared rules", Encoding.UTF8.GetString(CloudBootFilesDisk.Read(f.Base, "CLAUDE.md").Bytes!));
     Assert.Equal("shared rules", Encoding.UTF8.GetString(CloudBootFilesDisk.Read(f.Base, "AGENTS.md").Bytes!));
     Assert.Equal(2, CloudBootFilesDisk.Scan(f.Base, CloudBootFilesPlaceKind.Project).Files.Count);

@@ -183,7 +183,7 @@ internal sealed class CloudFolderLocalPaths(CloudFolderRoots roots)
     {
       var attributes = File.GetAttributes(path);
       FileSystemInfo info = (attributes & FileAttributes.Directory) != 0 ? new DirectoryInfo(path) : new FileInfo(path);
-      return new(info.CreationTimeUtc.Ticks, info.LastWriteTimeUtc.Ticks, info is FileInfo file ? file.Length : 0, attributes);
+      return new(CloudFolderDisk.BirthStamp(path, info.CreationTimeUtc.Ticks), info.LastWriteTimeUtc.Ticks, info is FileInfo file ? file.Length : 0, attributes);
     }
     catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
   }
