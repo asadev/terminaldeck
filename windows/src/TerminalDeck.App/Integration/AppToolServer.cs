@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
-using Microsoft.UI.Dispatching;
 using TerminalDeck.Core.Mcp;
 using TerminalDeck.Core.Storage;
 using TerminalDeck.Platform.Windows;
@@ -14,6 +13,7 @@ public sealed class AppToolServer : IAsyncDisposable
   private readonly TcpListener listener = new(IPAddress.Loopback, 0);
   private readonly CancellationTokenSource stop = new();
   private readonly McpHttpEndpoint endpoint;
+  private readonly McpHttpConnections connections;
   private readonly Task running;
   private readonly McpDoor door;
   private readonly string connectionFile;
@@ -24,6 +24,7 @@ public sealed class AppToolServer : IAsyncDisposable
     listener.Start(8);
     Address = new($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/mcp");
     endpoint = new(door, Address, Services.WindowsUpdateStatus.Version());
+    connections = new(door);
     var directory = Path.Combine(root.DirectoryPath, "mcp"); WindowsPrivateDirectory.Ensure(directory);
     connectionFile = Path.Combine(directory, "connection.json");
     File.WriteAllText(connectionFile, JsonSerializer.Serialize(new { url = Address.AbsoluteUri, requiresCallerConnection = true }));
@@ -64,12 +65,42 @@ public sealed class AppToolServer : IAsyncDisposable
         }
         if (first.Length != 3 || headers.ContainsKey("Transfer-Encoding") || !int.TryParse(headers.GetValueOrDefault("Content-Length"), out var length) || length is < 0 or > 65536) throw new IOException();
         var body = new byte[length]; await stream.ReadExactlyAsync(body, deadline.Token);
-        var reply = await endpoint.HandleAsync(new() { Method = first[0], Path = first[1], Host = headers.GetValueOrDefault("Host", ""), Origin = headers.GetValueOrDefault("Origin"), Authorization = headers.GetValueOrDefault("Authorization", ""), Body = body }, deadline.Token);
-        var header = Encoding.ASCII.GetBytes($"HTTP/1.1 {reply.Status} Reply\r\nContent-Type: {reply.ContentType}\r\nContent-Length: {reply.Body.Length}\r\nConnection: close\r\n\r\n");
-        await stream.WriteAsync(header, deadline.Token); await stream.WriteAsync(reply.Body, deadline.Token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(McpRequestDeadline.ServerSeconds(body)));
+        using var watchStop = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var disconnected = WatchCallerAsync(stream, deadline, watchStop.Token);
+        try
+        {
+          var authorization = headers.GetValueOrDefault("Authorization", "");
+          string? connection = null; McpHttpReply reply;
+          try
+          {
+            connection = connections.Bind(headers.GetValueOrDefault(McpHttpBridgeClient.SessionHeader), authorization, body);
+            reply = await endpoint.HandleAsync(new() { Method = first[0], Path = first[1], Host = headers.GetValueOrDefault("Host", ""), Origin = headers.GetValueOrDefault("Origin"), Authorization = authorization, Body = body, ConnectionId = connection }, deadline.Token);
+          }
+          catch (McpHttpConnectionRefusal ex) { reply = new(ex.Status, []); }
+          var sessionHeader = connection is null ? "" : McpHttpBridgeClient.SessionHeader + ": " + connection + "\r\n";
+          var header = Encoding.ASCII.GetBytes($"HTTP/1.1 {reply.Status} Reply\r\nContent-Type: {reply.ContentType}\r\nContent-Length: {reply.Body.Length}\r\n{sessionHeader}Connection: close\r\n\r\n");
+          await stream.WriteAsync(header, deadline.Token); await stream.WriteAsync(reply.Body, deadline.Token);
+        }
+        finally { watchStop.Cancel(); await disconnected; }
       }
       catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException) { }
     }
+  }
+  // After the one request body there is no more input on this close-after-reply
+  // connection. Await EOF/reset while the tool runs; no timer or polling. Only
+  // this socket's request token is cancelled, never another client's session.
+  private static async Task WatchCallerAsync(NetworkStream stream, CancellationTokenSource request, CancellationToken stop)
+  {
+    try
+    {
+      var tail = new byte[1];
+      while (await stream.ReadAsync(tail, stop) != 0) { }
+      if (!stop.IsCancellationRequested) request.Cancel();
+    }
+    catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+    catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+    { if (!stop.IsCancellationRequested) request.Cancel(); }
   }
   public async ValueTask DisposeAsync() { stop.Cancel(); listener.Stop(); await running; if (File.Exists(connectionFile)) File.Delete(connectionFile); stop.Dispose(); }
 }

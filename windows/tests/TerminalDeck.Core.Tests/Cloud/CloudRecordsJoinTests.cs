@@ -88,10 +88,10 @@ public sealed class CloudRecordsJoinTests : IDisposable
     AddAgent(a, "writer", "Writer", "deck", "Write clearly and briefly.");
     var b = Make(MacB);
     AddProject(b, "site", "Site", "site", "teal");
-    await a.Engine.SyncAsync(default);
-    await b.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
-    await b.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await b.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await b.Engine.SettledRoundAsync(default);
     Assert.Equal(new[] { "crm", "deck", "site" }, a.Projects.List().Where(p => p.Id != ProjectIdentity.IndependentId).Select(p => p.Id).Order(StringComparer.Ordinal).ToArray());
     Assert.Equal(new[] { "crm", "deck", "site" }, b.Projects.List().Where(p => p.Id != ProjectIdentity.IndependentId).Select(p => p.Id).Order(StringComparer.Ordinal).ToArray());
     Assert.Equal("Write clearly and briefly.", b.Agents.ReadInstructions("writer"));
@@ -106,8 +106,8 @@ public sealed class CloudRecordsJoinTests : IDisposable
     var sent = service.Segments;
 
     var pc = Make(Pc);
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     // Nothing of its own: an empty PC is "nothing yet", never "everything removed".
     Assert.Equal(sent, service.Segments);
     Assert.Equal(CloudSyncPhase.Level, pc.Engine.State().Phase);
@@ -133,7 +133,7 @@ public sealed class CloudRecordsJoinTests : IDisposable
     Assert.Empty(pc.Agents.Runs());
 
     // The Macs see nothing new.
-    await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
     Assert.Equal(macA, Projects(a)); Assert.Equal(macB, Projects(b));
     Assert.Equal(agentsA, Agents(a)); Assert.Equal(agentsB, Agents(b));
@@ -142,8 +142,8 @@ public sealed class CloudRecordsJoinTests : IDisposable
     // The PC restarts from its own disk: still nothing to send, no second folder, nothing lost.
     var pcProjects = Projects(pc); var pcAgents = Agents(pc);
     var again = Make(Pc);
-    await again.Engine.SyncAsync(default);
-    await again.Engine.SyncAsync(default);
+    await again.Engine.SettledRoundAsync(default);
+    await again.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
     Assert.Equal(pcProjects, Projects(again));
     Assert.Equal(pcAgents, Agents(again));
@@ -168,8 +168,8 @@ public sealed class CloudRecordsJoinTests : IDisposable
     // Before it has read the whole feed once, the PC hands the engine nothing of its own.
     Assert.Empty((await pc.Records.Adapters[0].CaptureAsync(() => service.Now, default)).Operations);
     Assert.Empty((await pc.Records.Adapters[1].CaptureAsync(() => service.Now, default)).Operations);
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
 
     // Rule J: the Cloud's name and colour win on the PC; the PC's own older values are kept and listed.
     var deck = pc.Projects.Get("deck");
@@ -179,7 +179,7 @@ public sealed class CloudRecordsJoinTests : IDisposable
     Assert.True(pc.Records.Adapters[0].Listing().KeptCount >= 1);
 
     // The Macs keep exactly what they had, plus the PC's own new project, which gets its own folder on each Mac.
-    await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.Equal(macA, Projects(a).Where(p => !p.StartsWith("pc-notes|", StringComparison.Ordinal)).ToArray());
     Assert.Equal(macB, Projects(b).Where(p => !p.StartsWith("pc-notes|", StringComparison.Ordinal)).ToArray());
     foreach (var mac in new[] { a, b })
@@ -202,8 +202,8 @@ public sealed class CloudRecordsJoinTests : IDisposable
     var his = Path.Combine(ProjectsFolder(pc), "Deck");
     Directory.CreateDirectory(his);
     File.WriteAllText(Path.Combine(his, "mine.txt"), "his");
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     Assert.Equal(Path.Combine(ProjectsFolder(pc), "Deck 2"), Assert.Single(pc.Projects.Get("deck").Folders), ignoreCase: true);
     Assert.Equal("his", File.ReadAllText(Path.Combine(his, "mine.txt")));
     Assert.Equal(new[] { "mine.txt" }, Directory.EnumerateFileSystemEntries(his).Select(e => Path.GetFileName(e)!).ToArray());
@@ -214,12 +214,12 @@ public sealed class CloudRecordsJoinTests : IDisposable
   {
     var (a, b) = await TwoMacs();
     a.Projects.Rename("deck", "Deck A", "Deck");
-    await a.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default);
     service.Now += 5_000;
     b.Projects.Rename("deck", "Deck B", "Deck");
-    await b.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
-    await b.Engine.SyncAsync(default);
+    await b.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await b.Engine.SettledRoundAsync(default);
     Assert.Equal("Deck B", a.Projects.Get("deck").Name);
     Assert.Equal("Deck B", b.Projects.Get("deck").Name);
     Assert.True(a.Records.Adapters[0].Listing().KeptCount >= 1);
@@ -235,11 +235,11 @@ public sealed class CloudRecordsJoinTests : IDisposable
   {
     var (a, b) = await TwoMacs();
     var pc = Make(Pc);
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     pc.Records.Agents.RemoveByApp("writer");
-    await pc.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.DoesNotContain(pc.Agents.List(), x => x.Id == "writer");
     Assert.DoesNotContain(a.Agents.List(), x => x.Id == "writer");
     Assert.DoesNotContain(b.Agents.List(), x => x.Id == "writer");
@@ -248,7 +248,7 @@ public sealed class CloudRecordsJoinTests : IDisposable
     // Put back on a Mac: the agent comes back everywhere, with its instructions.
     var group = (await a.Records.Agents.BinGroupsAsync())[0].Id;
     Assert.Single(await a.Records.Agents.PutBackGroupAsync(group));
-    await a.Engine.SyncAsync(default); await pc.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default); await pc.Engine.SettledRoundAsync(default);
     Assert.Equal("Write clearly and briefly.", pc.Agents.ReadInstructions("writer"));
   }
 
@@ -260,21 +260,21 @@ public sealed class CloudRecordsJoinTests : IDisposable
     memA.WriteFile("projects/deck/notes/plan.md", text);
     // Mac A sends its memory before its projects (an older Mac, or memory switched on first).
     var memoryOnly = Make(MacA, records: false, memory: memA);
-    await memoryOnly.Engine.SyncAsync(default);
-    await memoryOnly.Engine.SyncAsync(default);
+    await memoryOnly.Engine.SettledRoundAsync(default);
+    await memoryOnly.Engine.SettledRoundAsync(default);
 
     var memPc = new InMemoryDeckMemoryStore(StorePc);
     var pc = Make(Pc, memory: memPc);
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     Assert.Null(memPc.ReadFile("projects/deck/notes/plan.md"));
     Assert.Equal(1, pc.Memory!.WaitingCount);
 
     var a = Make(MacA, memory: memA);
     AddProject(a, "deck", "Deck", "deck");
-    await a.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     Assert.Equal("Deck", pc.Projects.Get("deck").Name);
     Assert.Equal(text, memPc.ReadFile("projects/deck/notes/plan.md"));
     Assert.Equal(0, pc.Memory.WaitingCount);

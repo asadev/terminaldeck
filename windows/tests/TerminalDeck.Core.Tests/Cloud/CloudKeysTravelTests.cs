@@ -6,6 +6,7 @@ using TerminalDeck.Core.Cloud;
 using TerminalDeck.Core.Code;
 using TerminalDeck.Core.Servers;
 using TerminalDeck.Core.Storage;
+using TerminalDeck.Core.WhatsApp;
 using TerminalDeck.Core.Tests.Accounts;
 using TerminalDeck.Core.Tests.Mcp;
 using TerminalDeck.Core.Tests.Sessions;
@@ -36,10 +37,16 @@ public sealed class CloudKeysTravelTests : IDisposable
   private sealed class KeysApiOwner : ICloudKeysApiOwner
   {
     public readonly Dictionary<string, (CloudKeysApiAccount Account, string Key)> Accounts = new(StringComparer.Ordinal);
+    public string? UnreadableId;
+    public int KeyReads;
     public void Add(string id, string name, string key) =>
       Accounts[id] = (new(id, name, "claude", "anthropic", "https://api.anthropic.com", null, null), key);
     public Task<IReadOnlyList<CloudKeysApiAccount>> CloudAccountsAsync() => Task.FromResult<IReadOnlyList<CloudKeysApiAccount>>(Accounts.Values.Select(a => a.Account).ToArray());
-    public Task<string?> CloudKeyAsync(string accountId) => Task.FromResult(Accounts.TryGetValue(accountId, out var a) ? a.Key : null);
+    public Task<string?> CloudKeyAsync(string accountId)
+    {
+      KeyReads++;
+      return accountId == UnreadableId ? throw new IOException("fixture") : Task.FromResult(Accounts.TryGetValue(accountId, out var a) ? a.Key : null);
+    }
     public Task CloudCreateAsync(string accountId, string name, CloudKeysApiValue value)
     {
       if (Accounts.ContainsKey(accountId)) throw new CloudFailure("version_changed");
@@ -56,11 +63,121 @@ public sealed class CloudKeysTravelTests : IDisposable
       if (!Accounts.TryGetValue(accountId, out var a) || a.Key != expectingKey) return Task.FromResult(false);
       Accounts[accountId] = (a.Account, key); return Task.FromResult(true);
     }
+    public Task<bool> CloudUpdateAsync(string accountId, string name, string? model, string expectingKey)
+    {
+      if (!Accounts.TryGetValue(accountId, out var a) || a.Key != expectingKey) return Task.FromResult(false);
+      Accounts[accountId] = (a.Account with { Name = name, Model = model }, a.Key); return Task.FromResult(true);
+    }
   }
   private CloudKeysApiStore Api(KeysApiOwner owner, string device, CloudKeysRemovals? removals = null) =>
     new(owner, State(device), () => "PC " + device, removals: removals ?? new CloudKeysRemovals());
   private CloudSecretsDeleteOwner ApiOwner(KeysApiOwner owner, string device, CloudSecretsVanished? vanished = null, CloudKeysRemovals? removals = null) =>
     Wrap(Api(owner, device, removals).DeleteRuleOwner(State(device), () => true, serviceClock: () => clock, vanished: vanished, now: Now));
+
+  private static void Confirm(CloudSecretsDeleteOwner owner, CloudSecretRecord record, long at)
+  { var id = Guid.NewGuid().ToString("D"); owner.Queued(id, record, at); owner.Confirmed(id); }
+  private static async Task<CloudApplyStatus> MergeAt(CloudSecretsDeleteOwner owner, CloudSecretRecord record, long at)
+  {
+    var old = CloudSecretsArriving.ChangedAt.Value;
+    CloudSecretsArriving.ChangedAt.Value = at;
+    try { return await owner.MergeAsync(record); } finally { CloudSecretsArriving.ChangedAt.Value = old; }
+  }
+
+  [Fact]
+  public async Task Older_mcp_and_whatsapp_records_keep_the_newer_confirmed_values()
+  {
+    var mcpA = Mcp("MA", new() { ["example"] = KeyA }); var mcpB = Mcp("MB", new() { ["example"] = KeyB });
+    var mcp = McpOwner(mcpB, "MB");
+    Confirm(mcp, Assert.Single(await mcp.CaptureAsync()), 2000);
+    Assert.Equal(CloudApplyStatus.KeptBoth, await MergeAt(mcp, Assert.Single(await mcpA.Store.CaptureAsync()), 1000));
+    Assert.True(Token(mcpB, "example") == KeyB);
+    var keys = new WhatsAppKeysInMemory(new Dictionary<string, string> { ["wa-aaaa"] = KeyB });
+    var whatsapp = Wrap(new WhatsAppKeysStore(keys).DeleteRuleOwner(State("WA"), () => true));
+    Confirm(whatsapp, Assert.Single(await whatsapp.CaptureAsync()), 2000);
+    var older = new CloudSecretRecord("whatsapp", "wa-aaaa", CloudSecretsDomains.WhatsApp, new WhatsAppKeyValue(KeyA, "Phone").ToJson());
+    Assert.Equal(CloudApplyStatus.KeptBoth, await MergeAt(whatsapp, older, 1000));
+    Assert.True(await keys.KeyAsync("wa-aaaa") == KeyB);
+  }
+
+  [Fact]
+  public async Task An_older_builds_last_look_is_resent_with_unknown_age_and_is_never_replacement_authority()
+  {
+    var api = new KeysApiOwner(); api.Add(IdOne, "Work", KeyA);
+    var owner = ApiOwner(api, "A"); var record = Assert.Single(await owner.CaptureAsync());
+    var slot = Keys.Shared(Encoding.UTF8.GetBytes("delete-rule\napi"));
+    var file = Path.Combine(State("A"), "sealed-bin", slot + ".sealed");
+    var held = (CloudJson.Object)CloudJson.Parse(CloudSecretsLocalSeal.Open(File.ReadAllBytes(file), Keys.Local));
+    File.WriteAllBytes(file, CloudSecretsLocalSeal.Seal(CloudCanonical.Encode(held.Without("exchanged", "exchangedAt", "legacyExchanges")), Keys.Local));
+    owner = ApiOwner(api, "A");
+    var again = Assert.Single(await owner.CaptureAsync());
+    Assert.True(record.Same(again));
+    Assert.Equal(CloudSecretsArriving.BeforeTimes, owner.AgreedAt(again));
+    Assert.Null(owner.LastExchanged(IdOne));
+    var other = new KeysApiOwner(); other.Add(IdOne, "Work", KeyB); var b = ApiOwner(other, "B");
+    Confirm(b, Assert.Single(await b.CaptureAsync()), 2000);
+    Assert.Equal(CloudApplyStatus.KeptBoth, await MergeAt(b, again, CloudSecretsArriving.BeforeTimes));
+    Assert.True(other.Accounts[IdOne].Key == KeyB);
+  }
+
+  [Fact]
+  public async Task Capturing_a_local_edit_never_makes_it_the_confirmed_exchange()
+  {
+    var api = new KeysApiOwner(); api.Add(IdOne, "Work", KeyA);
+    var owner = ApiOwner(api, "A");
+    var first = Assert.Single(await owner.CaptureAsync()); Confirm(owner, first, 1000);
+    api.Accounts[IdOne] = (api.Accounts[IdOne].Account, KeyB);
+    _ = await owner.CaptureAsync();
+    var remote = new CloudSecretRecord("api", IdOne, CloudSecretsDomains.ApiKey,
+      CloudKeysApiValue.Of(api.Accounts[IdOne].Account, KeyC, "PC B").ToJson());
+    Assert.Equal(CloudApplyStatus.KeptBoth, await MergeAt(owner, remote, 3000));
+    Assert.True(api.Accounts[IdOne].Key == KeyB);
+    Assert.Equal(1000, owner.AgreedAt(first));
+  }
+
+  [Fact]
+  public async Task Older_or_undated_replays_never_replace_a_newer_agreed_value()
+  {
+    var api = new KeysApiOwner(); api.Add(IdOne, "Work", KeyB);
+    var owner = ApiOwner(api, "A");
+    var current = Assert.Single(await owner.CaptureAsync()); Confirm(owner, current, 2000);
+    var remote = new CloudSecretRecord("api", IdOne, CloudSecretsDomains.ApiKey,
+      CloudKeysApiValue.Of(api.Accounts[IdOne].Account, KeyA, "PC B").ToJson());
+    foreach (var at in new long[] { 1000, 0 })
+    {
+      _ = await MergeAt(owner, remote, at);
+      Assert.True(api.Accounts[IdOne].Key == KeyB);
+    }
+    Assert.Equal(2000, owner.AgreedAt(Assert.Single(await owner.CaptureAsync(), r => r.RecordId == IdOne)));
+  }
+
+  [Fact]
+  public async Task The_real_account_door_waits_while_busy_for_both_replacement_and_removal()
+  {
+    var data = AppDataRoot.Explicit(Path.Combine(root, "busy-data"));
+    var credentials = new AccountCredentials(new TestSecretStore(), data);
+    var accounts = new AccountService(new MemoryState<AccountState>(), [new FakeAccountProvider("claude")]);
+    var service = new ApiAccountService(accounts, credentials, data);
+    var busy = false;
+    var api = new CloudKeysApiStore(service.CloudDoor(_ => busy), State("B"), () => "PC B", removals: new CloudKeysRemovals());
+    var b = Wrap(api.DeleteRuleOwner(State("B"), () => true, serviceClock: () => clock));
+    var source = new KeysApiOwner(); source.Add(IdOne, "Work", KeyA); var a = ApiOwner(source, "A");
+    await b.MergeAsync(Assert.Single(await a.CaptureAsync()));
+    source.Accounts[IdOne] = (source.Accounts[IdOne].Account, KeyB);
+    var changed = Assert.Single(await a.CaptureAsync());
+    busy = true;
+    Assert.Equal("unavailable", (await Assert.ThrowsAsync<CloudFailure>(() => b.MergeAsync(changed))).Code);
+    Assert.Single(accounts.List());
+    busy = false;
+    Assert.Equal(CloudApplyStatus.Applied, await b.MergeAsync(changed));
+    await a.DeleteItemsAsync(await a.ItemsAsync(), CloudDeleteScope.Everywhere, Actor());
+    var removal = Assert.Single(await a.CaptureRemovalsAsync());
+    busy = true;
+    Assert.Equal("unavailable", (await Assert.ThrowsAsync<CloudFailure>(() => b.MergeRemovalAsync(removal))).Code);
+    Assert.Single(accounts.List()); Assert.Empty(await b.BinGroupsAsync()); Assert.Null(b.Keeper.Intent(IdOne));
+    busy = false;
+    Assert.Equal(CloudApplyStatus.Applied, await b.MergeRemovalAsync(removal));
+    Assert.Empty(accounts.List()); Assert.Single(await b.BinGroupsAsync());
+  }
 
   [Fact]
   public async Task An_api_key_travels_and_its_account_works_on_the_other_device()
@@ -75,6 +192,86 @@ public sealed class CloudKeysTravelTests : IDisposable
     var made = apiB.Accounts[IdOne];
     Assert.Equal(("Work Claude", KeyA, "anthropic"), (made.Account.Name, made.Key, made.Account.Kind));
     Assert.Equal(CloudApplyStatus.AlreadyPresent, await b.MergeAsync(record));
+  }
+
+  [Fact]
+  public async Task An_unreadable_account_is_not_mistaken_for_an_absent_one_during_removal()
+  {
+    var source = new KeysApiOwner(); source.Add(IdOne, "Work", KeyA); var a = ApiOwner(source, "A");
+    var target = new KeysApiOwner(); var b = ApiOwner(target, "B");
+    await b.MergeAsync(Assert.Single(await a.CaptureAsync()));
+    await a.DeleteItemsAsync(await a.ItemsAsync(), CloudDeleteScope.Everywhere, Actor());
+    var removal = Assert.Single(await a.CaptureRemovalsAsync());
+    target.UnreadableId = IdOne;
+    Assert.Equal("unavailable", (await Assert.ThrowsAsync<CloudFailure>(() => b.MergeRemovalAsync(removal))).Code);
+    Assert.Single(target.Accounts); Assert.Empty(await b.BinGroupsAsync());
+    target.UnreadableId = null;
+    Assert.Equal(CloudApplyStatus.Applied, await b.MergeRemovalAsync(removal));
+    Assert.Empty(target.Accounts); Assert.Single(await b.BinGroupsAsync());
+  }
+
+  [Fact]
+  public async Task Targeted_read_back_opens_only_the_requested_account()
+  {
+    var accounts = new KeysApiOwner(); accounts.Add(IdOne, "First", KeyA); accounts.Add(IdTwo, "Second", KeyB);
+    var store = Api(accounts, "A");
+    Assert.Equal(IdTwo, Assert.Single(await store.ReadAsync(new HashSet<string> { IdTwo })).RecordId);
+    Assert.Equal(1, accounts.KeyReads);
+  }
+
+  [Fact]
+  public async Task One_unreadable_account_does_not_hide_other_accounts_and_is_retried()
+  {
+    var accounts = new KeysApiOwner(); accounts.Add(IdOne, "First", KeyA); accounts.Add(IdTwo, "Second", KeyB);
+    accounts.UnreadableId = IdOne;
+    var store = Api(accounts, "A");
+    Assert.Equal(IdTwo, Assert.Single(await store.CaptureAsync()).RecordId);
+    Assert.Equal(IdOne, Assert.Single(store.UnreadableIds));
+    accounts.UnreadableId = null;
+    Assert.Equal(2, (await store.CaptureAsync()).Count);
+    Assert.Empty(store.UnreadableIds);
+  }
+
+  [Fact]
+  public async Task Name_and_model_travel_without_a_key_change_and_local_metadata_edits_stay()
+  {
+    var source = new KeysApiOwner(); source.Add(IdOne, "Work", KeyA);
+    var a = ApiOwner(source, "A"); var target = new KeysApiOwner(); var b = ApiOwner(target, "B");
+    var first = Assert.Single(await a.CaptureAsync()); Confirm(a, first, 1000); await MergeAt(b, first, 1000);
+    source.Accounts[IdOne] = (source.Accounts[IdOne].Account with { Name = "Renamed", Model = "fixture-model" }, KeyA);
+    var changed = Assert.Single(await a.CaptureAsync());
+    Assert.False(first.Same(changed));
+    Assert.Equal(CloudApplyStatus.Applied, await MergeAt(b, changed, 2000));
+    Assert.Equal(("Renamed", "fixture-model"), (target.Accounts[IdOne].Account.Name, target.Accounts[IdOne].Account.Model));
+    target.Accounts[IdOne] = (target.Accounts[IdOne].Account with { Model = "local-model" }, KeyA);
+    source.Accounts[IdOne] = (source.Accounts[IdOne].Account with { Name = "New name", Model = "remote-model" }, KeyA);
+    await MergeAt(b, Assert.Single(await a.CaptureAsync()), 3000);
+    Assert.Equal(("New name", "local-model"), (target.Accounts[IdOne].Account.Name, target.Accounts[IdOne].Account.Model));
+  }
+
+  [Fact]
+  public async Task A_senders_second_account_splits_an_alias_already_pointing_at_that_id()
+  {
+    var source = new KeysApiOwner(); source.Add(IdOne, "Primary", KeyA); source.Add(IdTwo, "Secondary", KeyA);
+    var target = new KeysApiOwner(); target.Add(IdTwo, "Local", KeyA);
+    var owner = ApiOwner(target, "B"); await owner.CaptureAsync();
+    var records = await Api(source, "A").CaptureAsync();
+    await owner.MergeAsync(records.Single(r => r.RecordId == IdOne));
+    Assert.Single(target.Accounts);
+    await owner.MergeAsync(records.Single(r => r.RecordId == IdTwo));
+    Assert.Equal(2, target.Accounts.Count);
+    Assert.True(target.Accounts.ContainsKey(IdOne) && target.Accounts.ContainsKey(IdTwo));
+  }
+
+  [Fact]
+  public async Task Two_accounts_from_the_same_device_keep_their_stable_ids_even_on_the_same_key()
+  {
+    var source = new KeysApiOwner(); source.Add(IdOne, "Primary", KeyA); source.Add(IdTwo, "Secondary", KeyA);
+    var target = new KeysApiOwner(); var owner = ApiOwner(target, "B");
+    foreach (var record in await Api(source, "A").CaptureAsync()) await owner.MergeAsync(record);
+    Assert.Equal(2, target.Accounts.Count);
+    Assert.True(target.Accounts.ContainsKey(IdOne) && target.Accounts.ContainsKey(IdTwo));
+    Assert.Equal(new[] { IdOne, IdTwo }, (await owner.CaptureAsync()).Select(r => r.RecordId).Order());
   }
 
   [Fact]

@@ -11,7 +11,8 @@ namespace TerminalDeck.Windows.Tests.Link;
 [Collection("webrtc")]
 public sealed class LinkSecurityTests(ITestOutputHelper output)
 {
-  private static readonly LinkServers Stun = new([LinkPaths.CloudflareStun], "all");
+  private static readonly LinkServers Stun = Environment.GetEnvironmentVariable("TD_LINK_TEST_LOCAL_ONLY") == "1"
+    ? new([], "all") : new([LinkPaths.CloudflareStun], "all");
 
   private static WebRtcLinkEngine Engine()
   {

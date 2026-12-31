@@ -44,8 +44,14 @@ public sealed class CloudMergeTable(string domain, int version, IReadOnlyDiction
 {
   public string Domain { get; } = domain;
   public int Version { get; } = version;
-  public IReadOnlyDictionary<string, CloudMergeClass> Classes { get; } = classes;
-  public IReadOnlyDictionary<string, int> Introduced { get; } = introduced ?? new Dictionary<string, int>();
+  public IReadOnlyDictionary<string, CloudMergeClass> Classes { get; } =
+    new System.Collections.ObjectModel.ReadOnlyDictionary<string, CloudMergeClass>(new Dictionary<string, CloudMergeClass>(classes, StringComparer.Ordinal));
+  public IReadOnlyDictionary<string, int> Introduced { get; } =
+    new System.Collections.ObjectModel.ReadOnlyDictionary<string, int>(new Dictionary<string, int>(introduced ?? new Dictionary<string, int>(), StringComparer.Ordinal));
+  internal IReadOnlyList<KeyValuePair<string, CloudMergeClass>> OrderedClasses { get; } =
+    Array.AsReadOnly(classes.OrderBy(c => c.Key, StringComparer.Ordinal).ToArray());
+  internal IReadOnlySet<string> TouchedFields { get; } = classes.Where(c => c.Value is CloudMergeClass.Follows { Rule: CloudMergeFollow.Touched })
+    .Select(c => c.Key).ToHashSet(StringComparer.Ordinal);
   /// null: this app version does not know the key.
   public CloudMergeClass? FieldClass(string key) => key == CloudRecordMerge.ExistsField ? CloudMergeClass.SharedField : Classes.GetValueOrDefault(key);
 }
@@ -229,8 +235,46 @@ public static class CloudRecordJson
   public static bool Same(CloudJson? a, CloudJson? b)
   {
     if (a is null || b is null) return a is null && b is null;
+    // The common case is already in the same member order. Compare it without building or sorting two JSON copies.
+    // This is only a positive shortcut: different orders and every ambiguous value keep the canonical comparison.
+    if (Identical(a, b)) return true;
     try { return CloudCanonical.Encode(a).AsSpan().SequenceEqual(CloudCanonical.Encode(b)); }
     catch (CloudFailure) { return false; }
+  }
+  private static bool ValidText(string text)
+  {
+    for (var i = 0; i < text.Length; i++)
+    {
+      if (char.IsHighSurrogate(text[i])) { if (++i >= text.Length || !char.IsLowSurrogate(text[i])) return false; }
+      else if (char.IsLowSurrogate(text[i])) return false;
+    }
+    return true;
+  }
+  private static bool Identical(CloudJson a, CloudJson b)
+  {
+    switch (a, b)
+    {
+      case (CloudJson.Null, CloudJson.Null): return true;
+      case (CloudJson.Bool x, CloudJson.Bool y): return x.Value == y.Value;
+      case (CloudJson.Number x, CloudJson.Number y): return double.IsFinite(x.Value) && x.Value == y.Value;
+      case (CloudJson.String x, CloudJson.String y): return string.Equals(x.Value, y.Value, StringComparison.Ordinal) && ValidText(x.Value);
+      case (CloudJson.Array x, CloudJson.Array y):
+        if (x.Items.Count != y.Items.Count) return false;
+        for (var i = 0; i < x.Items.Count; i++) if (!Identical(x.Items[i], y.Items[i])) return false;
+        return true;
+      case (CloudJson.Object x, CloudJson.Object y):
+        if (x.Members.Count != y.Members.Count) return false;
+        // Canonical encoding refuses duplicate keys, including differently spelled equivalent accents.
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < x.Members.Count; i++)
+        {
+          var left = x.Members[i]; var right = y.Members[i];
+          if (!string.Equals(left.Key, right.Key, StringComparison.Ordinal) || !ValidText(left.Key)
+            || !seen.Add(left.Key.Normalize(System.Text.NormalizationForm.FormD)) || !Identical(left.Value, right.Value)) return false;
+        }
+        return true;
+      default: return false;
+    }
   }
   public static CloudJson.Object Object(IEnumerable<(string Key, CloudJson Value)> members) => new(members.Select(m => KeyValuePair.Create(m.Key, m.Value)).ToArray());
   public static CloudJson.Object Sorted(IEnumerable<(string Key, CloudJson Value)> members) => Object(members.OrderBy(m => m.Key, StringComparer.Ordinal));
@@ -637,8 +681,7 @@ public static class CloudRecordMerge
     }
     CloudMergeRevision? Finish()
     {
-      var touched = table.Classes.Where(c => c.Value is CloudMergeClass.Follows { Rule: CloudMergeFollow.Touched }).Select(c => c.Key).ToHashSet(StringComparer.Ordinal);
-      if (!edited.Except(touched).Any()) return null;
+      if (!edited.Except(table.TouchedFields).Any()) return null;
       // Every edit re-marks that the record exists; the re-mark is not an edit of `$exists`.
       if (!edited.Contains(ExistsField)) { fields[ExistsField] = CloudJson.From(true); stamps[ExistsField] = stamp; }
       var conflicts = (view?.Conflicts ?? Array.Empty<CloudMergeConflict>()).Where(c => !edited.Contains(c.Field) && !picked.Contains(c.Field)).ToList();
@@ -668,7 +711,7 @@ public static class CloudRecordMerge
       if (name == ExistsField) Set(ExistsField, CloudJson.From(true), force: true);
       else Set(name, CloudRecordJson.Has(local, name) ? CloudRecordJson.Get(local, name)! : CloudJson.Null.Value, force: true);
     }
-    foreach (var (name, kind) in table.Classes.OrderBy(c => c.Key, StringComparer.Ordinal))
+    foreach (var (name, kind) in table.OrderedClasses)
     {
       if (holding.Contains(name) || picked.Contains(name)) continue;
       switch (kind)

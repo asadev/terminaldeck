@@ -6,16 +6,23 @@
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5"><PrivateAssets>all</PrivateAssets></PackageReference>
     <ProjectReference Include="../TerminalDeck.Platform.Windows.csproj" />
+    <ProjectReference Include="../../TerminalDeck.ToolBridge/TerminalDeck.ToolBridge.csproj" ReferenceOutputAssembly="false" />
     <Using Include="Xunit" />
     <Compile Include="../../TerminalDeck.Keeper/WindowsKeeperRuntime.cs" Link="WindowsKeeperRuntime.cs" />
+    <Compile Include="../../TerminalDeck.Keeper/KeeperIdleClose.cs" Link="KeeperIdleClose.cs" />
     <Compile Include="../../TerminalDeck.Keeper/KeeperHootHandoff.cs" Link="KeeperHootHandoff.cs" />
     <Compile Include="../../TerminalDeck.App/Services/PhoneRecoveryHost.cs" Link="PhoneRecoveryHost.cs" />
     <Compile Include="../../TerminalDeck.App/ViewModels/ShellViewModel.cs" Link="ShellViewModel.cs" />
     <Compile Include="../../TerminalDeck.App/Views/Windows/SidebarCloudRows.cs" Link="SidebarCloudRows.cs" />
     <Compile Include="../../../tests/TerminalDeck.Core.Tests/Remote/LinkHarness.cs" Link="Link/LinkHarness.cs" />
     <Compile Include="../../../tests/TerminalDeck.Core.Tests/TestFolder.cs" Link="TestFolder.cs" />
+    <Compile Include="../../../tests/TerminalDeck.Core.Tests/TestPython.cs" Link="TestPython.cs" />
   </ItemGroup>
   <ItemGroup Condition="'$(TdLinkNative)' != ''">
     <None Include="$(TdLinkNative)/tdlink.dll;$(TdLinkNative)/libwebrtc.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
+  <Target Name="CopyToolBridgeForLaunchTests" AfterTargets="Build">
+    <ItemGroup><LaunchBridgeFiles Include="../../TerminalDeck.ToolBridge/bin/$(Platform)/$(Configuration)/net10.0-windows10.0.19041.0/*" /></ItemGroup>
+    <Copy SourceFiles="@(LaunchBridgeFiles)" DestinationFolder="$(OutDir)tools-bridge" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

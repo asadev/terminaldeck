@@ -49,6 +49,7 @@ public sealed class CloudSyncBridge : IDisposable
   private Running? running;
   private CloudSyncState? status;
   private bool started, disposed;
+  private CancellationTokenSource? setupRetry;
 
   public CloudSyncBridge(ICloudSyncAccount account, CloudSyncPlatform platform, Action<string>? log = null, Func<TimeSpan, CancellationToken, Task>? delay = null)
   {
@@ -72,7 +73,18 @@ public sealed class CloudSyncBridge : IDisposable
   {
     lock (gate) { if (started || disposed) return; started = true; }
     account.Changed += OnAccount;
+    if (account is CloudAccountClient lifecycle) lifecycle.RemoteDeviceRemoved += ForgetRemovedDevice;
     OnAccount(account.Snapshot);
+  }
+  private void ForgetRemovedDevice(string subject, string deviceId)
+  {
+    if (platform.Secrets is not { } secrets) return;
+    try { secrets.Slots(subject, deviceId).RemoveAll(); }
+    catch (Exception error) when (error is not OutOfMemoryException)
+    {
+      log("cloud sign-out: this device's password-key slots could not be removed; retrying before forgetting its identity");
+      throw;
+    }
   }
 
   private void OnAccount(CloudSnapshot snapshot)
@@ -104,21 +116,28 @@ public sealed class CloudSyncBridge : IDisposable
 
   private Running? Build(string subject, string deviceId)
   {
+    var stage = "sync state";
     try
     {
       var store = platform.Store(subject);
+      stage = "transport";
       var http = new LazySyncHttp(platform.Http);
       var client = new CloudFeedClient(platform.Endpoint, subject, account, http, store, platform.Clock);
       CloudSyncEngine? built = null; Running? made = null;
+      stage = "saved passwords";
       var secrets = BuildSecrets(subject, deviceId, client, store, () => built, () => made);
-      var engine = built = new CloudSyncEngine(subject, deviceId, client, store, account.SyncTrust, account.SignPack, platform.Owners(subject, deviceId), log, platform.Clock,
+      stage = "record owners";
+      var owners = platform.Owners(subject, deviceId);
+      stage = "feed ledger";
+      var engine = built = new CloudSyncEngine(subject, deviceId, client, store, account.SyncTrust, account.SignPack, owners, log, platform.Clock,
         secrets);
+      engine.WorkReady += () => { if (made is { } live) Nudge(live); };
       // The account was just asked (that is what started this); the next ask is due a while from now.
       return made = new(subject, deviceId, engine, client, http, new CancellationTokenSource(), secrets?.Lane) { AccountAskedAt = now() };
     }
     catch (Exception error) when (error is not OutOfMemoryException)
     {
-      log("cloud sync: start failed: " + CloudRefusal.Word(CloudRefusal.Classify(error)));
+      log("cloud sync: setup " + stage + " failed: " + (error is CloudFailure { Code: "sync_state_damaged" } ? "damaged sync/state.json (kept aside)" : CloudRefusal.Word(CloudRefusal.Classify(error))));
       return null;
     }
   }
@@ -155,7 +174,17 @@ public sealed class CloudSyncBridge : IDisposable
 
   private void Launch(Running? r)
   {
-    if (r is null) { Publish(new(CloudSyncPhase.Waiting, 0, 0, "this PC's sync record cannot be read", 0, 0, 0, 0, 0)); return; }
+    if (r is null)
+    {
+      Publish(new(CloudSyncPhase.Waiting, 0, 0, "this PC's sync setup failed; retrying", 0, 0, 0, 0, 0));
+      lock (gate)
+      {
+        if (setupRetry is not null || disposed) return;
+        setupRetry = new();
+        _ = RetrySetupAsync(setupRetry.Token);
+      }
+      return;
+    }
     Publish(r.Engine.State());
     if (!r.Engine.HasKinds) return; // Idle and silent: nothing on this PC syncs yet.
     var ct = r.Stop.Token;
@@ -178,6 +207,21 @@ public sealed class CloudSyncBridge : IDisposable
       catch (Exception error) when (error is not OutOfMemoryException) { if (!ct.IsCancellationRequested) log("cloud sync: events failed: " + CloudRefusal.Word(CloudRefusal.Classify(error))); }
     }, CancellationToken.None);
   }
+  private async Task RetrySetupAsync(CancellationToken ct)
+  {
+    try
+    {
+      for (var attempt = 0; ; attempt++)
+      {
+        await delay(TimeSpan.FromSeconds(Math.Min(300, 30 * (1 << Math.Min(attempt, 4)))), ct);
+        lock (gate) if (disposed || running is not null || account.SyncIdentity is null) return;
+        OnAccount(account.Snapshot);
+        lock (gate) if (running is not null) return;
+      }
+    }
+    catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    finally { lock (gate) { setupRetry?.Dispose(); setupRetry = null; } }
+  }
 
   private static void Nudge(Running r) { try { if (r.Poke.CurrentCount == 0) r.Poke.Release(); } catch (SemaphoreFullException) { } catch (ObjectDisposedException) { } }
 
@@ -189,7 +233,9 @@ public sealed class CloudSyncBridge : IDisposable
       {
         await RoundAsync(r, ct);
         using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var timer = delay(RoundEvery, wake.Token);
+        var retry = r.Engine.NextSecretSaveDelay;
+        var wait = retry is { } due && due < RoundEvery ? (due > TimeSpan.Zero ? due : TimeSpan.FromMilliseconds(1)) : RoundEvery;
+        var timer = delay(wait, wake.Token);
         var poked = r.Poke.WaitAsync(wake.Token);
         await Task.WhenAny(timer, poked);
         await wake.CancelAsync();
@@ -260,6 +306,8 @@ public sealed class CloudSyncBridge : IDisposable
     Running? r;
     lock (gate) { if (disposed) return; disposed = true; r = running; running = null; status = null; }
     account.Changed -= OnAccount;
+    setupRetry?.Cancel();
+    if (account is CloudAccountClient lifecycle) lifecycle.RemoteDeviceRemoved -= ForgetRemovedDevice;
     if (r is not null) { r.Stop.Cancel(); r.Engine.Forget(); r.Http.Dispose(); }
   }
 }

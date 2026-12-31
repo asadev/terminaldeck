@@ -1,6 +1,7 @@
 <#
   Builds every project of the Windows app and runs every test project, on a Windows machine.
-  Nothing is installed, signed, published or pushed; the app is not started.
+  Only on GitHub's disposable runner, an isolated test-only MSIX is signed, installed and removed.
+  Nothing is published or pushed; the shipping app is not started.
 
   Run from any folder (PowerShell 7 or Windows PowerShell 5.1):
     pwsh -NoProfile -ExecutionPolicy Bypass -File windows\scripts\windows\build-and-test.ps1
@@ -19,6 +20,8 @@
     (none)   the gate: every test must pass.
     RealPc   needs installed Claude Code, Codex and Gemini CLIs. Run, listed by name with its result, never hidden;
              it fails the run only with -RealPc.
+    InstalledPackage  six keeper integration tests, run inside a signed test-only MSIX on GitHub's disposable runner.
+                      Never run as the uninstalled test host; Release requires their results.
     Unix     checks the Linux server helper script with /bin/sh; runs on Mac and Linux. Listed by name here.
 
   Proof programs (tests\*Proof*, *.Proof.csproj) are hand-run screenshot programs, not tests and not shipped. They are
@@ -35,6 +38,7 @@ param(
   [ValidateSet('x64', 'ARM64')] [string] $Platform = 'x64',
   [switch] $CloudOnly,
   [switch] $RealPc,
+  [switch] $InstalledPackageOnly,
   [string] $LinkNative = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -71,6 +75,7 @@ try {
   # 2. Build. Plain .NET (net10.0) and Windows-only (net10.0-windows); WinUI ones need -p:Platform.
   $all = git ls-files '*.csproj' | ForEach-Object { $_ -replace '/', '\' }
   if ($CloudOnly) { $all = @('src\TerminalDeck.Core\TerminalDeck.Core.csproj', 'tests\TerminalDeck.Core.Tests\TerminalDeck.Core.Tests.csproj') }
+  if ($InstalledPackageOnly) { $all = @() }
   $failedBuilds = @(); $failedTests = @(); $proofs = @()
 
   foreach ($project in $all) {
@@ -105,6 +110,7 @@ try {
       & dotnet build 'src\TerminalDeck.Keeper\TerminalDeck.Keeper.csproj' -c $Configuration "-p:Platform=$Platform" -nologo -v minimal
       $env:TD_KEEPER_EXE = Built 'src\TerminalDeck.Keeper' 'TerminalDeck.Keeper.exe'
     }
+    if (-not $InstalledPackageOnly) {
     $env:TD_CHAT_WORKER_HOST = Built 'tests\TerminalDeck.Chat.WorkerHost' 'TerminalDeck.Chat.WorkerHost.exe'
     $env:TD_SERVERS_ASKPASS = Built 'tests\TerminalDeck.Servers.Askpass' 'TerminalDeck.Servers.Askpass.exe'
     # Windows PowerShell's first start on a fresh machine can take tens of seconds; several tests run small
@@ -130,13 +136,14 @@ try {
       Where-Object { $_.FullName -match "\\bin\\($Platform\\)?$Configuration\\" })
     foreach ($dll in $linkTests) { Copy-Item (Join-Path $LinkNative 'tdlink.dll'), (Join-Path $LinkNative 'libwebrtc.dll') -Destination $dll.DirectoryName -Force }
     Note "Direct-link engine from $LinkNative copied next to $($linkTests.Count) test build(s)"
+    }
   }
 
   # 4. Tests: every project that references the test SDK. Proof projects are separate programs, not run here.
   $testProjects = $all | Where-Object { (Get-Content $_ -Raw) -match 'Microsoft\.NET\.Test\.Sdk' }
-  $gate = if ($RealPc) { 'Group=RealPc' } else { 'Group!=RealPc&Group!=Unix' }
+  $gate = if ($RealPc) { 'Group=RealPc' } else { 'Group!=RealPc&Group!=Unix&Group!=InstalledPackage' }
   if ($CloudOnly) { $gate = 'FullyQualifiedName~TerminalDeck.Core.Tests.Cloud' }
-  $named = @{ RealPc = @(); Unix = @() }
+  $named = @{ RealPc = @(); Unix = @(); InstalledPackage = @() }
   foreach ($project in $testProjects) {
     if ($failedBuilds -contains $project) { Note "TEST SKIP   $project (did not build)"; continue }
     $name = [IO.Path]::GetFileNameWithoutExtension($project)
@@ -159,9 +166,169 @@ try {
     }
   }
 
+  # The caller check is unchanged. A second, test-only package gives the six integration tests a real
+  # installed caller. Its ephemeral trust is permitted ONLY on GitHub's disposable Windows runner.
+  # No certificate, package registration or test executable is left behind, including on failure.
+  if (-not $CloudOnly -and -not $RealPc) {
+    $installedTrx = Join-Path $out 'InstalledPackage.trx'
+    Remove-Item -LiteralPath $installedTrx -ErrorAction SilentlyContinue
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_TEMP) {
+      $testPackageRoot = Join-Path $env:RUNNER_TEMP ('keeper-package-test-' + [guid]::NewGuid().ToString('N'))
+      $layout = Join-Path $testPackageRoot 'layout'
+      $certificate = $null; $registered = $null; $runner = $null
+      $packageName = 'TD.KeeperTests.' + [guid]::NewGuid().ToString('N')
+      try {
+        New-Item -ItemType Directory -Force -Path $layout | Out-Null
+        $rid = if ($Platform -eq 'ARM64') { 'win-arm64' } else { 'win-x64' }
+        & dotnet publish 'tests\TerminalDeck.Keeper.PackageTests\TerminalDeck.Keeper.PackageTests.csproj' -c $Configuration -r $rid --self-contained false -o $layout -nologo -v minimal
+        if ($LASTEXITCODE -ne 0) { throw 'The installed keeper test caller did not build.' }
+        $keeperFolder = Join-Path $layout 'keeper\20000101000000000'
+        New-Item -ItemType Directory -Force -Path $keeperFolder | Out-Null
+        Copy-Item -Path (Join-Path (Split-Path $env:TD_KEEPER_EXE) '*') -Destination $keeperFolder -Recurse -Force
+        Add-Type -AssemblyName System.Drawing
+        $image = [System.Drawing.Image]::FromFile((Join-Path $root 'src\TerminalDeck.App\Assets\icons\app.png'))
+        try {
+          foreach ($size in @(50, 150)) {
+            $bitmap = [System.Drawing.Bitmap]::new($size, $size)
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            try {
+              $graphics.Clear([System.Drawing.Color]::Transparent)
+              $graphics.DrawImage($image, 0, 0, $size, $size)
+              $bitmap.Save((Join-Path $layout "logo$size.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+            } finally { $graphics.Dispose(); $bitmap.Dispose() }
+          }
+        } finally { $image.Dispose() }
+        $manifest = @"
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap rescap">
+ <Identity Name="$packageName" Publisher="CN=TerminalDeck Keeper Tests" Version="1.0.0.0" ProcessorArchitecture="$($Platform.ToLowerInvariant())" />
+ <Properties><DisplayName>Terminal Deck keeper tests</DisplayName><PublisherDisplayName>Terminal Deck tests</PublisherDisplayName><Logo>logo50.png</Logo></Properties>
+ <Resources><Resource Language="en-us" /></Resources>
+ <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" /></Dependencies>
+ <Applications><Application Id="Tests" Executable="TerminalDeck.App.exe" EntryPoint="Windows.FullTrustApplication"><uap:VisualElements DisplayName="Terminal Deck keeper tests" Description="Isolated keeper integration tests" BackgroundColor="transparent" Square150x150Logo="logo150.png" Square44x44Logo="logo50.png" /></Application></Applications>
+ <Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>
+</Package>
+"@
+        Set-Content -LiteralPath (Join-Path $layout 'AppxManifest.xml') -Value $manifest -Encoding utf8
+        $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+        $tools = Get-ChildItem -LiteralPath $sdkBin -Directory | Sort-Object Name -Descending | Where-Object { Test-Path (Join-Path $_.FullName 'x64\makeappx.exe') } | Select-Object -First 1
+        if (-not $tools) { throw 'The Windows SDK packaging tools are missing.' }
+        $packageFile = Join-Path $testPackageRoot 'tests.msix'
+        & (Join-Path $tools.FullName 'x64\makeappx.exe') pack /d $layout /p $packageFile /o
+        if ($LASTEXITCODE -ne 0) { throw 'The keeper test MSIX did not pack.' }
+        $certificate = New-SelfSignedCertificate -Type Custom -Subject 'CN=TerminalDeck Keeper Tests' -KeyUsage DigitalSignature -CertStoreLocation 'Cert:\CurrentUser\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+        $cer = Join-Path $testPackageRoot 'tests.cer'
+        Export-Certificate -Cert $certificate -FilePath $cer | Out-Null
+        Import-Certificate -FilePath $cer -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+        & (Join-Path $tools.FullName 'x64\signtool.exe') sign /fd SHA256 /sha1 $certificate.Thumbprint /s My $packageFile
+        if ($LASTEXITCODE -ne 0) { throw 'The keeper test MSIX did not sign.' }
+        Add-AppxPackage -Path $packageFile -ErrorAction Stop
+        $registered = Get-AppxPackage -Name $packageName
+        if (-not $registered -or $registered.IsDevelopmentMode) { throw 'The keeper test MSIX is not installed as a signed package.' }
+        $oldKeeper = $env:TD_KEEPER_EXE
+        try {
+          $env:TD_KEEPER_EXE = Join-Path $registered.InstallLocation 'keeper\20000101000000000\TerminalDeck.Keeper.exe'
+          $runner = Start-Process -FilePath (Join-Path $registered.InstallLocation 'TerminalDeck.App.exe') -ArgumentList ('"' + $installedTrx + '"') -PassThru -NoNewWindow
+          if (-not $runner.WaitForExit(600000)) { throw 'The installed keeper test caller timed out.' }
+          $runner.Refresh()
+          $named.InstalledPackage = @(Results $installedTrx)
+          if ($runner.ExitCode -ne 0 -or $named.InstalledPackage.Count -ne 6 -or @($named.InstalledPackage | Where-Object Outcome -ne 'Passed').Count -gt 0) {
+            throw 'The installed keeper tests did not all pass.'
+          }
+        } finally { $env:TD_KEEPER_EXE = $oldKeeper }
+        Note 'TEST OK     InstalledPackage (6 integration tests, signed installed caller and keeper)'
+      } catch {
+        $failedTests += 'InstalledPackage'
+        Note ('TEST FAIL   InstalledPackage: ' + $_.Exception.Message)
+      } finally {
+        # Query by our unique name even when Add-AppxPackage completed just before an error.
+        $cleanupErrors = [System.Collections.Generic.List[string]]::new()
+        $cleanupPackage = $registered
+        try {
+          $foundPackage = Get-AppxPackage -Name $packageName -ErrorAction Stop
+          if ($foundPackage) { $cleanupPackage = $foundPackage }
+        } catch { $cleanupErrors.Add('package lookup') }
+        if ($cleanupPackage -and $cleanupPackage.InstallLocation) {
+          $ownedPrefix = $cleanupPackage.InstallLocation.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+          # Detached keepers and workers deliberately survive their launcher. Only
+          # this unique package's images are ours; pin each process before using
+          # its numeric identity, then end its tree (including its test shell).
+          try {
+            foreach ($candidate in @(Get-Process -ErrorAction Stop)) {
+              $packageImage = $false
+              try {
+                $image = $candidate.Path
+                if (-not $image -or -not $image.StartsWith($ownedPrefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                $packageImage = $true
+                $null = $candidate.Handle
+                $ownedPid = $candidate.Id
+                $ownedStarted = $candidate.StartTime.ToUniversalTime().Ticks
+                $candidate.Refresh()
+                if ($candidate.HasExited) { continue }
+                if ($candidate.Id -ne $ownedPid -or $candidate.StartTime.ToUniversalTime().Ticks -ne $ownedStarted) { throw 'The owned process identity changed.' }
+                $taskKill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                $null = & $taskKill /PID $ownedPid /T /F 2>&1
+                if (-not $candidate.WaitForExit(15000)) { throw 'An owned process did not stop.' }
+              } catch {
+                # A previous tree stop may already have ended this snapshot's
+                # process. Anything still alive from our package is a failure.
+                if ($packageImage) {
+                  try { if (-not $candidate.HasExited) { $cleanupErrors.Add('process tree stop') } }
+                  catch { $cleanupErrors.Add('process identity check') }
+                }
+              } finally { $candidate.Dispose() }
+            }
+            foreach ($candidate in @(Get-Process -ErrorAction Stop)) {
+              try {
+                $image = $candidate.Path
+                if ($image -and $image.StartsWith($ownedPrefix, [StringComparison]::OrdinalIgnoreCase)) { $cleanupErrors.Add('package process remains') }
+              } catch {
+                # System processes and unrelated processes that exited during
+                # inventory need not expose their executable to this test.
+                Write-Verbose 'Cleanup inventory skipped an unavailable process image.'
+              } finally { $candidate.Dispose() }
+            }
+          } catch { $cleanupErrors.Add('process inventory') }
+        }
+        if ($runner) { $runner.Dispose() }
+        try {
+          Get-AppxPackage -Name $packageName -ErrorAction Stop | Remove-AppxPackage -ErrorAction Stop
+          if (@(Get-AppxPackage -Name $packageName -ErrorAction Stop).Count -gt 0) { throw 'The test package is still registered.' }
+        } catch { $cleanupErrors.Add('package removal') }
+        if ($certificate) {
+          foreach ($store in @('Cert:\LocalMachine\TrustedPeople\', 'Cert:\CurrentUser\My\')) {
+            $entry = $store + $certificate.Thumbprint
+            try {
+              if (Test-Path -LiteralPath $entry -ErrorAction Stop) {
+                if ($store -eq 'Cert:\CurrentUser\My\') { Remove-Item -LiteralPath $entry -DeleteKey -Force -Confirm:$false -ErrorAction Stop }
+                else { Remove-Item -LiteralPath $entry -Force -Confirm:$false -ErrorAction Stop }
+              }
+              if (Test-Path -LiteralPath $entry -ErrorAction Stop) { throw 'A test certificate entry remains.' }
+            } catch { $cleanupErrors.Add('certificate removal: ' + $store) }
+          }
+        }
+        try {
+          if (Test-Path -LiteralPath $testPackageRoot -ErrorAction Stop) { Remove-Item -LiteralPath $testPackageRoot -Recurse -Force -ErrorAction Stop }
+          if (Test-Path -LiteralPath $testPackageRoot -ErrorAction Stop) { throw 'The test package scratch folder remains.' }
+        } catch { $cleanupErrors.Add('scratch removal') }
+        if ($cleanupErrors.Count -gt 0) {
+          $failedTests += 'InstalledPackage cleanup'
+          Note ('CLEAN FAIL  InstalledPackage: ' + (($cleanupErrors | Sort-Object -Unique) -join ', '))
+        } else {
+          Note 'CLEAN OK    InstalledPackage (owned process trees, registration, certificates and scratch removed)'
+        }
+      }
+    } else {
+      # Discovery only outside the throwaway runner: never start the wrongly identified test host.
+      $project = 'src\TerminalDeck.Platform.Windows\Tests\TerminalDeck.Windows.Tests.csproj'
+      & dotnet test $project -c $Configuration --no-build -nologo --list-tests --filter 'Group=InstalledPackage'
+      Note 'TEST NOT RUN InstalledPackage: requires the signed test package on a disposable GitHub Windows runner.'
+      if ($Configuration -eq 'Release') { $failedTests += 'InstalledPackage (not run)' }
+    }
+  }
+
   # 5. The golden vectors on their own line: the Windows code must make the Mac's exact bytes.
   # (Only where the Cloud code is present: the golden-vector tests arrive with it.)
-  $hasVectors = @(Get-ChildItem 'tests\TerminalDeck.Core.Tests' -Recurse -Filter 'CloudGoldenVectorTests.cs' -ErrorAction SilentlyContinue).Count -gt 0
+  $hasVectors = -not $InstalledPackageOnly -and @(Get-ChildItem 'tests\TerminalDeck.Core.Tests' -Recurse -Filter 'CloudGoldenVectorTests.cs' -ErrorAction SilentlyContinue).Count -gt 0
   if (-not $hasVectors) { Note 'VECTORS SKIP (no Cloud golden-vector tests in this source)' }
   elseif ($failedBuilds -notcontains 'tests\TerminalDeck.Core.Tests\TerminalDeck.Core.Tests.csproj') {
     & dotnet test 'tests\TerminalDeck.Core.Tests\TerminalDeck.Core.Tests.csproj' -c $Configuration --no-build -nologo `
@@ -178,9 +345,10 @@ try {
   if (-not $CloudOnly) {
     $why = @{
       RealPc = 'need a real PC with Claude Code, Codex and Gemini installed (run them there: build-and-test.ps1 -RealPc)'
+      InstalledPackage = 'need the signed installed test caller (Release requires all six on the disposable GitHub runner)'
       Unix   = 'check the Linux server helper script with /bin/sh and run on Mac and Linux'
     }
-    foreach ($group in @('RealPc', 'Unix')) {
+    foreach ($group in @('RealPc', 'Unix', 'InstalledPackage')) {
       $rows = @($named[$group])
       Note ''
       Note ("{0} tests {1}:" -f $rows.Count, $why[$group])
@@ -188,7 +356,7 @@ try {
     }
     if ($env:GITHUB_STEP_SUMMARY) {
       Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### Windows tests in named groups`n"
-      foreach ($group in @('RealPc', 'Unix')) {
+      foreach ($group in @('RealPc', 'Unix', 'InstalledPackage')) {
         $rows = @($named[$group])
         Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ("**{0} tests {1}** (result on this machine in brackets)`n" -f $rows.Count, $why[$group])
         foreach ($row in $rows | Sort-Object Name) { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ("- ``{0}`` ({1})" -f $row.Name, $row.Outcome) }

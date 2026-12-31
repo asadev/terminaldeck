@@ -103,7 +103,7 @@ public sealed class CloudKindsJoinTests : IDisposable
     a.Appearance.Set(fontSize: 15);
     var b = Make(MacB);
     b.General.Save(b.General.Read() with { DefaultProvider = "codex" });
-    for (var round = 0; round < 2; round++) { await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default); }
+    for (var round = 0; round < 2; round++) { await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default); }
     Assert.Equal(new[] { "local:t1", "local:t2" }, b.Tasks.Read().Tasks.Select(t => t.Id).Order(StringComparer.Ordinal).ToArray());
     // A chosen value beats a default, in both directions; keep-awake is about each machine and never travels.
     Assert.Equal("True|True|True|codex|True|follow-app||15", Settings(a));
@@ -122,7 +122,7 @@ public sealed class CloudKindsJoinTests : IDisposable
     // Before it has read the whole feed once, the PC hands the engine nothing of its own.
     Assert.Empty((await pc.Kinds.Adapters[0].CaptureAsync(() => service.Now, default)).Operations);
     Assert.Empty((await pc.Kinds.Adapters[1].CaptureAsync(() => service.Now, default)).Operations);
-    for (var round = 0; round < 3; round++) await pc.Engine.SyncAsync(default);
+    for (var round = 0; round < 3; round++) await pc.Engine.SettledRoundAsync(default);
     // Nothing of its own: an empty PC is "nothing yet", never "everything removed" and never "all defaults".
     Assert.Equal(sent, service.Segments);
     Assert.Equal(CloudSyncPhase.Level, pc.Engine.State().Phase);
@@ -141,7 +141,7 @@ public sealed class CloudKindsJoinTests : IDisposable
     Assert.Equal("True|True|True|codex|False|follow-app||15", Settings(pc));
 
     // The Macs see nothing new and keep exactly what they had.
-    await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
     Same(tasksA, Tasks(a)); Same(tasksB, Tasks(b));
     Assert.Equal(settingsA, Settings(a)); Assert.Equal(settingsB, Settings(b));
@@ -149,7 +149,7 @@ public sealed class CloudKindsJoinTests : IDisposable
     // The PC restarts from its own disk: still nothing to send, nothing lost.
     var pcTasks = Tasks(pc); var pcSettings = Settings(pc);
     var again = Make(Pc);
-    for (var round = 0; round < 2; round++) await again.Engine.SyncAsync(default);
+    for (var round = 0; round < 2; round++) await again.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
     Same(pcTasks, Tasks(again));
     Assert.Equal(pcSettings, Settings(again));
@@ -173,7 +173,7 @@ public sealed class CloudKindsJoinTests : IDisposable
     var pc = Make(Pc);
     Assert.Empty((await pc.Kinds.Adapters[0].CaptureAsync(() => service.Now, default)).Operations);
     Assert.Empty((await pc.Kinds.Adapters[1].CaptureAsync(() => service.Now, default)).Operations);
-    for (var round = 0; round < 3; round++) await pc.Engine.SyncAsync(default);
+    for (var round = 0; round < 3; round++) await pc.Engine.SettledRoundAsync(default);
 
     // Rule J: the Cloud's task wins on the PC; the PC's own older value is kept on the PC for 30 days.
     var t1 = pc.Tasks.Read().Tasks.Single(t => t.Id == "local:t1");
@@ -186,7 +186,7 @@ public sealed class CloudKindsJoinTests : IDisposable
     Assert.Equal("True|True|True|codex|False|follow-app|Cascadia Code|18", Settings(pc));
 
     // The Macs keep exactly what they had, plus what was new from the PC: its own task and the font they never chose.
-    for (var round = 0; round < 2; round++) { await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default); }
+    for (var round = 0; round < 2; round++) { await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default); }
     Same(tasksA, Tasks(a, stamps: false).Where(t => !t.StartsWith("local:pc1|", StringComparison.Ordinal)).ToArray());
     Same(tasksB, Tasks(b, stamps: false).Where(t => !t.StartsWith("local:pc1|", StringComparison.Ordinal)).ToArray());
     foreach (var mac in new[] { a, b })

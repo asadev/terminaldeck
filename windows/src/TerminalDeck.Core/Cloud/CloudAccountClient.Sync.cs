@@ -55,7 +55,7 @@ public sealed partial class CloudAccountClient : ICloudSyncAccount
       if (record.Session.ExpiresAt <= Now + 60_000)
       {
         try { record = await RefreshTokenAsync(record, ct); }
-        catch (CloudFailure refused) when (SessionRefused(refused)) { await ClearSignInAsync(); throw new CloudFailure("sign_in_required", 401); }
+        catch (CloudFailure refused) when (SessionRefused(refused)) { await ClearSignInAsync(refused.Code == "device_revoked"); throw new CloudFailure("sign_in_required", 401); }
       }
       return new(record.Session.User.Id, record.Session.AccessToken, record.Session.ExpiresAt, record.DeviceId);
     }
@@ -71,6 +71,8 @@ public sealed partial class CloudAccountClient : ICloudSyncAccount
   private ListTrust? syncTrust;
   private sealed class ListTrust(CloudAccountClient account) : ICloudDeviceTrust
   {
+    public CloudHistoricalDeviceKey? HistoricalSigningKey(string deviceId) =>
+      account.CurrentTrustMode() == CloudTrustMode.Account ? account.SecretsTrust?.HistoricalSigningKey(deviceId) : null;
     public CloudPublicJwk? TrustedSigningKey(string deviceId)
     {
       try { return account.saved is { } record && account.TrustFor(record) is { } list ? list.TrustedSigningKey(deviceId) : null; }

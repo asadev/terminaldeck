@@ -127,12 +127,17 @@ public sealed class ClaudeMcpUserList(Func<string> claudeJsonPath, ICodeProcessR
 }
 
 /// Source `mcp-user`, domain mcp: one record per server name; value { definition, from? }.
-public sealed class CloudKeysMcpStore(ClaudeMcpUserList claude, Func<string?> thisDevice, string sourceId = "mcp-user") : ICloudSecretsStore, ICloudSecretsFileFound
+public sealed class CloudKeysMcpStore(ClaudeMcpUserList claude, Func<string?> thisDevice, string sourceId = "mcp-user") : ICloudSecretsStore, ICloudSecretsFileFound, ICloudSecretsChangeTrackedStore, ICloudSecretsTargetedStore
 {
   public string SourceId => sourceId;
   public string InventoryRow => "I16";
   public string Domain => CloudSecretsDomains.Mcp;
   private CloudSecretsDeleteOwner? exchanged;
+  public Task<string?> ChangeMarkAsync()
+  {
+    try { return Task.FromResult<string?>(CloudSecretsSourceMarks.File(claude.Path) + "|" + thisDevice()); }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return Task.FromResult<string?>(null); }
+  }
 
   private CloudSecretRecord Record(string name, CloudJson definition, string? from) =>
     new(SourceId, name, Domain, CloudJson.Obj(("definition", definition), ("from", from is { } f ? CloudJson.From(f) : null)));
@@ -153,16 +158,23 @@ public sealed class CloudKeysMcpStore(ClaudeMcpUserList claude, Func<string?> th
   /// or invalid file throws.
   public Task<(IReadOnlyList<CloudSecretRecord> Records, bool? FileFound)> CaptureReadAsync()
   {
-    var device = thisDevice();
     if (claude.Read() is not { } all) return Task.FromResult<(IReadOnlyList<CloudSecretRecord>, bool?)>(([], false));
+    return Task.FromResult<(IReadOnlyList<CloudSecretRecord>, bool?)>((Records(all, null), true));
+  }
+  public Task<IReadOnlyList<CloudSecretRecord>> ReadAsync(IReadOnlySet<string> recordIds) =>
+    Task.FromResult<IReadOnlyList<CloudSecretRecord>>(recordIds.Count == 0 || claude.Read() is not { } all ? [] : Records(all, recordIds));
+  private IReadOnlyList<CloudSecretRecord> Records(CloudJson.Object all, IReadOnlySet<string>? wanted)
+  {
+    var device = thisDevice();
     var output = new List<CloudSecretRecord>();
     foreach (var field in all.Members)
     {
+      if (wanted is not null && !wanted.Contains(field.Key)) continue;
       // Still the server last exchanged for this name: that very record again (no echo).
       if (exchanged?.LastExchanged(field.Key) is { } last && Definition(last) is { } before && ClaudeMcpUserList.Matches(field.Value, before)) { output.Add(last); continue; }
       output.Add(Record(field.Key, field.Value, device));
     }
-    return Task.FromResult<(IReadOnlyList<CloudSecretRecord>, bool?)>((output, true));
+    return output;
   }
   public Task ValidateAsync(CloudSecretRecord record) { _ = Value(record, SourceId); return Task.CompletedTask; }
   /// The copy's name for a different server under the same name: "<name>-<other device>" (the MCP name rule holds).

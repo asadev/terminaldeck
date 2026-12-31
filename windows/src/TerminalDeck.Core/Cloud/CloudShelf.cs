@@ -23,11 +23,17 @@ public static class CloudShelfWords
   private static readonly Regex[] Code =
   [
     new("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", RegexOptions.CultureInvariant),
-    new("[0-9a-fA-F]{12,}", RegexOptions.CultureInvariant),
-    new("[A-Za-z0-9+=]{28,}", RegexOptions.CultureInvariant),
-    new("\\b[A-Z0-9]{4}( [A-Z0-9]{4}){3,}\\b", RegexOptions.CultureInvariant),
+    new("(?=[0-9]*[a-fA-F])(?=[a-fA-F]*[0-9])[0-9a-fA-F]{12,}", RegexOptions.CultureInvariant),
+    new("\\b(?=(?:[A-Z0-9]{4} )*(?:[A-Z]+[0-9]|[0-9]+[A-Z]))[A-Z0-9]{4}( [A-Z0-9]{4}){3,}\\b", RegexOptions.CultureInvariant),
   ];
-  public static bool LooksLikeCode(string text) => Code.Any(p => p.IsMatch(text));
+  private static readonly Regex LongRun = new("[A-Za-z0-9+=]{28,}", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+  private static readonly Regex WordRun = new("^[0-9]{0,8}([A-Z]?[a-z]+(?:[A-Z][a-z]+)+)[0-9]{0,8}$", RegexOptions.CultureInvariant);
+  private static readonly Regex RunWord = new("[A-Z]?[a-z]+", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+  public static bool LooksLikeCode(string text) => Code.Any(p => p.IsMatch(text)) || LongRun.Matches(text).Any(m =>
+  {
+    var words = WordRun.Match(m.Value);
+    return !words.Success || m.Length < RunWord.Matches(words.Groups[1].Value).Count * 3;
+  });
 
   /// The text trimmed, one line, a long one cut between words at 120 characters; null when empty or code-like.
   public static string? Plain(string? text)

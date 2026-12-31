@@ -24,10 +24,13 @@ public static class SidebarRowLook
 public static class SidebarCloudRows
 {
   public const string Untitled = "Untitled session";
+  public static bool IsHoot(string? kind, string? id) => string.Equals(kind, "hoot", StringComparison.OrdinalIgnoreCase) ||
+    string.Equals(id, "hoot", StringComparison.OrdinalIgnoreCase) || id?.StartsWith("hoot-", StringComparison.OrdinalIgnoreCase) == true;
+  public static bool Shows(bool deviceOn, bool readable, bool hoot) => !hoot && (deviceOn || readable);
 
   /// This PC's rows: every listed session ONCE, in the order given, whichever window or tab strip holds it.
   public static IEnumerable<T> LocalRows<T>(IEnumerable<T> sessions, Func<T, string> id, Func<T, bool> listed) =>
-    sessions.Where(listed).DistinctBy(id);
+    sessions.Where(session => listed(session) && !IsHoot(null, id(session))).DistinctBy(id);
 
   /// The other machines' rows to list. A session shows ONCE: a row of this PC (its own, `Mine`), a row whose session is
   /// already in the side panel here (`localIds`: a live tab or a session moved here) and a second copy of the same session
@@ -41,12 +44,13 @@ public static class SidebarCloudRows
     foreach (var row in others.OrderByDescending(r => r.LastUsedAt ?? 0))
     {
       if (row.Mine == true || string.IsNullOrEmpty(row.Ref) || row.ClosedAt is not null) continue;
+      var machine = row.Machine is { } m && machines.TryGetValue(m, out var known) ? known : null;
+      var on = machine?.On ?? row.MachineOn ?? false;
+      if (!Shows(on, row.Readable == true && !string.Equals(row.Ai, "shell", StringComparison.OrdinalIgnoreCase), IsHoot(row.Kind, row.SessionId))) continue;
       if (row.SessionId is { Length: > 0 } sid && (local.Contains(sid) || !seenSessions.Add(sid))) continue;
       if (!seenRefs.Add(row.Ref)) continue;
-      var machine = row.Machine is { } m && machines.TryGetValue(m, out var known) ? known : null;
       var machineName = FirstText(machine?.Name, row.MachineName) ?? "another computer";
-      var on = machine?.On ?? row.MachineOn ?? false;
-      rows.Add(new(row.Ref, row.SessionId, FirstText(row.Name) ?? Untitled, IsChat(row.Kind), ReachMachineName(machineName), on, on && SidebarRowLook.NeedsYou(row.Status), row.LastUsedAt ?? 0, row.Status ?? "", row.Cwd ?? "", machine?.Platform ?? ""));
+      rows.Add(new(row.Ref, row.SessionId, TerminalDeck.Core.Sessions.SessionDisplayNames.For(FirstText(row.Name) ?? Untitled), IsChat(row.Kind), ReachMachineName(machineName), on, on && SidebarRowLook.NeedsYou(row.Status), row.LastUsedAt ?? 0, row.Status ?? "", row.Project?.Name ?? "", machine?.Platform ?? ""));
     }
     return rows;
   }
@@ -67,7 +71,8 @@ public static class SidebarCloudRows
       foreach (var session in computer.Sessions)
       {
         var id = Text(session, "id");
-        if (id is not { Length: > 0 } || local.Contains(id) || Text(session, "status") is "exited" or "ended") continue;
+        if (id is not { Length: > 0 } || local.Contains(id) || Text(session, "status") is "exited" or "ended" ||
+          !Shows(true, false, IsHoot(Text(session, "kind"), id))) continue;
         if (session.TryGetProperty("exitCode", out var exit) && exit.ValueKind == System.Text.Json.JsonValueKind.Number) continue;
         if (!seen.Add(id)) continue;
         var chat = session.TryGetProperty("chat", out var flag) && flag.ValueKind == System.Text.Json.JsonValueKind.True;

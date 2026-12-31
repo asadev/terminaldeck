@@ -65,6 +65,9 @@ public sealed class ReachAccountHttpService(Uri @base, ICloudSyncHttp http, Reac
   public Task WithdrawAsync(string deviceId, CancellationToken ct = default) =>
     CallAsync("DELETE", "/reach/presence", Encoding.UTF8.GetBytes(ReachWire.CanonicalObject([("deviceId", ReachWire.JsonString(deviceId))])), ct);
 
+  public Task WithdrawAsync(string deviceId, string expectedAccount, CancellationToken ct = default) =>
+    CallAsync("DELETE", "/reach/presence", Encoding.UTF8.GetBytes(ReachWire.CanonicalObject([("deviceId", ReachWire.JsonString(deviceId))])), ct, expectedAccount: expectedAccount);
+
   public Task RemoveDeviceAsync(string deviceId, CancellationToken ct = default)
   {
     if (!ReachWire.ValidDeviceId(deviceId)) throw new ReachRefusedException(ReachRefusal.UnknownDevice);
@@ -87,14 +90,16 @@ public sealed class ReachAccountHttpService(Uri @base, ICloudSyncHttp http, Reac
   public static string ProofText(string method, string path, long time, string requestId, byte[] body) =>
     "TD-CLOUD-1\n" + method + "\n" + path + "\n" + time.ToString(CultureInfo.InvariantCulture) + "\n" + requestId + "\n" + Convert.ToHexStringLower(SHA256.HashData(body));
 
-  internal async Task<CloudSyncHttpRequest> RequestAsync(string method, string path, byte[]? body, bool signed, CancellationToken ct)
+  internal async Task<CloudSyncHttpRequest> RequestAsync(string method, string path, byte[]? body, bool signed, CancellationToken ct, string? expectedAccount = null)
   {
+    RequireAccount(expectedAccount);
     var url = new Uri(root + path);
     var bytes = body ?? [];
     var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
       ["authorization"] = "Bearer " + await account.AccessToken(ct).ConfigureAwait(false), ["cache-control"] = "no-store"
     };
+    RequireAccount(expectedAccount);
     var requestId = Guid.NewGuid().ToString("D");
     if (signed)
     {
@@ -107,14 +112,18 @@ public sealed class ReachAccountHttpService(Uri @base, ICloudSyncHttp http, Reac
       headers["content-type"] = "application/json";
     }
     else headers["x-td-request"] = requestId;
+    RequireAccount(expectedAccount);
     return new(method, url, headers, bytes, 262_144);
   }
 
-  private async Task<JsonElement> CallAsync(string method, string path, byte[]? body, CancellationToken ct, bool signed = true)
+  private void RequireAccount(string? expected)
+  { if (expected is not null && account.Subject() != expected) throw new ReachRefusedException(ReachRefusal.OtherAccount); }
+
+  private async Task<JsonElement> CallAsync(string method, string path, byte[]? body, CancellationToken ct, bool signed = true, string? expectedAccount = null)
   {
-    var answer = await http.SendAsync(await RequestAsync(method, path, body, signed, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+    var answer = await http.SendAsync(await RequestAsync(method, path, body, signed, ct, expectedAccount).ConfigureAwait(false), ct).ConfigureAwait(false);
     // A refused access token: asked again once (the account renews it when it is about to expire).
-    if (answer.Status == 401) answer = await http.SendAsync(await RequestAsync(method, path, body, signed, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+    if (answer.Status == 401) answer = await http.SendAsync(await RequestAsync(method, path, body, signed, ct, expectedAccount).ConfigureAwait(false), ct).ConfigureAwait(false);
     if (answer.Status is < 200 or > 299)
     {
       var code = "unavailable";

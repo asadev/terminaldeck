@@ -27,6 +27,9 @@ public sealed partial class SessionPane
     var content = new StackPanel { Spacing = 8 }; endedTile.Child = endedGlyph; content.Children.Add(endedTile); content.Children.Add(endedTitle); content.Children.Add(endedDetail);
     endedDetail.SetResourceReference(TextBlock.ForegroundProperty, "DeckSecondaryInkBrush");
     startAgain = new Button { Content = "Start again here", Style = (Style)Application.Current.Resources["AccentButtonStyle"], Height = 28, MinHeight = 28, Padding = new(20, 0, 20, 0), CornerRadius = new(7), FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, Margin = new(0, 6, 0, 0) };
+    AutomationProperties.SetName(startAgain, "Start again here");
+    AutomationProperties.SetAutomationId(startAgain, "session.ended.restart");
+    AutomationProperties.SetAccessibilityView(startAgain, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Content);
     startAgain.Click += async (_, _) =>
     {
       if (RestartRequested is null) return;
@@ -37,6 +40,9 @@ public sealed partial class SessionPane
     };
     content.Children.Add(startAgain);
     var close = new Button { Content = "Close session", Style = (Style)Application.Current.Resources["DeckToolbarButtonStyle"], Width = double.NaN, MinWidth = 0, Height = 28, MinHeight = 28, FontSize = 12, Padding = new(8, 0, 8, 0), HorizontalAlignment = HorizontalAlignment.Center };
+    AutomationProperties.SetName(close, "Close session");
+    AutomationProperties.SetAutomationId(close, "session.ended.close");
+    AutomationProperties.SetAccessibilityView(close, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Content);
     close.SetResourceReference(Control.ForegroundProperty, "DeckSecondaryInkBrush"); close.Click += (_, _) => CloseEndedRequested?.Invoke(); content.Children.Add(close);
     var card = new Border { Child = content, MaxWidth = 340, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, CornerRadius = new(14), Padding = new(22), Margin = new(20), BorderThickness = new(.5), Shadow = new ThemeShadow(), Translation = new System.Numerics.Vector3(0, 0, 32) };
     card.SetResourceReference(Border.BackgroundProperty, "DeckCardBrush"); card.SetResourceReference(Border.BorderBrushProperty, "DeckTabRimBrush");

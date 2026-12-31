@@ -19,6 +19,8 @@ public sealed class CloudChatPage : UserControl
   private readonly SortedDictionary<long, CloudChatLine> lines = [];
   private int? lastEvent;
   private bool reading;
+  private int generation;
+  private bool active;
 
   public CloudChatPage(SidebarCloudRow row, Func<CloudChatsSend?> door)
   {
@@ -49,26 +51,41 @@ public sealed class CloudChatPage : UserControl
     Grid.SetRow(scroller, 1); page.Children.Add(scroller);
     Content = page;
     poll.Tick += async (_, _) => await ReadAsync(newer: true);
-    Loaded += async (_, _) => { poll.Start(); await ReadAsync(newer: false); };
-    Unloaded += (_, _) => poll.Stop();
+    Loaded += async (_, _) =>
+    {
+      active = true; ++generation; reading = false;
+      messages.Children.Clear(); messages.Children.Add(AiText("Reading this conversation…"));
+      poll.Start(); await ReadAsync(newer: false);
+    };
+    Unloaded += (_, _) => { active = false; ++generation; poll.Stop(); lines.Clear(); messages.Children.Clear(); lastEvent = null; };
   }
 
   private async Task ReadAsync(bool newer)
   {
-    if (reading || door() is not { } send) return;
+    if (!active || reading || door() is not { } send) return;
+    var turn = generation;
     reading = true;
     try
     {
       var chat = await CloudSessionsRead.ChatAsync(send, row.Ref, after: newer ? lastEvent : null);
-      if (chat is null) return;
+      if (!active || turn != generation) return;
+      if (chat is null)
+      {
+        if (!newer) { messages.Children.Clear(); messages.Children.Add(AiText("This conversation could not be read. Open it again to retry.")); }
+        return;
+      }
       // Asks again from the last event read; a line read twice is kept once (by its sequence).
       if (chat.Count > 0) lastEvent = chat.First + chat.Count - 1;
       var added = false;
       foreach (var line in CloudChatRules.Lines(chat.Events)) added |= lines.TryAdd(line.Sequence, line);
       if (added || !newer) Render();
     }
-    catch (Exception ex) when (ex is not OutOfMemoryException) { }
-    finally { reading = false; }
+    catch (Exception ex) when (ex is not OutOfMemoryException)
+    {
+      System.Diagnostics.Trace.WriteLine("A saved conversation could not be read (" + ex.GetType().Name + ").");
+      if (active && turn == generation && !newer) { messages.Children.Clear(); messages.Children.Add(AiText("This conversation could not be read. Open it again to retry.")); }
+    }
+    finally { if (turn == generation) reading = false; }
   }
 
   private void Render()

@@ -13,6 +13,7 @@ public sealed partial class AppRuntime
 {
   private ProviderHooksHost? providerHookHost;
   public ConcurrentDictionary<string, ProviderHookEvent> HookSessionEvents { get; } = new();
+  private KeyValuePair<string, ProviderHookEvent>[] initiallyRecoveredProviderEvents = [];
   private ProviderHooksHost HookHost
   {
     get
@@ -85,12 +86,47 @@ public sealed partial class AppRuntime
   private void InitializeProviderHooks()
   {
     _ = HookHost;
+    foreach (var account in Accounts.List().Where(a => a.Provider is "claude" or "codex" or "gemini"))
+    {
+      try { ProviderHooksHost.RepairInstalled(HookOwner(account.Id), account.Provider); }
+      catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+      { System.Diagnostics.Trace.WriteLine("Saved session-update hooks could not be repaired; their settings were kept."); }
+    }
     Door.Register("hooks.status", (context, args, ct) => { context.Require("settings", "hooks"); return ValueTask.FromResult(JsonSerializer.SerializeToElement(ProviderHookStatuses().Where(s => context.Has("accounts", s.AccountId)))); });
     Door.Register("hooks.change", async (context, args, ct) =>
     {
       context.Require("settings", "hooks"); var account = args.GetProperty("accountId").GetString()!; context.Require("accounts", account);
       await context.EnsureCurrentAsync(ct); return JsonSerializer.SerializeToElement(ChangeProviderHooks(account, args.GetProperty("install").GetBoolean()));
     });
+    _ = NotifyRecoveredProviderWaitingAsync();
+  }
+  private async Task NotifyRecoveredProviderWaitingAsync()
+  {
+    try
+    {
+      // This is a startup notice, not part of startup's readiness wait. Keep the
+      // sink on the existing UI context, after notification preferences exist.
+      await Task.Yield();
+      var recovered = Interlocked.Exchange(ref initiallyRecoveredProviderEvents, []);
+      foreach (var pair in recovered)
+      {
+        if (notificationDisposed || Notifications is null) return;
+        if (pair.Value.Event is not ("Notification" or "PermissionRequest")) continue;
+        try
+        {
+          var notices = TerminalDeck.Core.Sessions.RecoveredProviderActivity.WaitingNotices(Sessions, new[] { pair }, HookSessionEvents);
+          foreach (var notice in notices)
+          {
+            if (!ReferenceEquals(HookSessionEvents.GetValueOrDefault(pair.Key), pair.Value)) continue;
+            await Notifications.NotifyAsync(notice);
+          }
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        { System.Diagnostics.Trace.TraceWarning("A recovered waiting session notification could not be shown ({0}).", error.GetType().Name); }
+      }
+    }
+    catch (Exception error) when (error is not OutOfMemoryException)
+    { System.Diagnostics.Trace.TraceWarning("Recovered waiting session notification delivery could not finish ({0}).", error.GetType().Name); }
   }
   private PhonePanelOwner PhoneHooksPanel() => new("hooks", true, (device, request, ct) =>
     ValueTask.FromResult(Panel("Session updates", new JsonArray(ProviderHookStatuses().Select(row => (JsonNode)new JsonObject { ["id"] = row.AccountId, ["title"] = row.Name + " · " + row.Provider,

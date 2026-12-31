@@ -162,10 +162,18 @@ public sealed class ChatPipeWorker(AppDataRoot root, ChatWorkerPlan plan, ReadOn
       }
       finally { gate.Release(); }
     }
-    catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or OperationCanceledException)
+    catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or OperationCanceledException or System.ComponentModel.Win32Exception)
     {
       await gate.WaitAsync();
-      try { SetReceipt(new(new(message.ClientId, ChatMessageState.Uncertain), digest)); return new(message.ClientId, ChatMessageState.Uncertain); }
+      try
+      {
+        SetReceipt(new(new(message.ClientId, ChatMessageState.Uncertain), digest));
+        // The reader normally reports setup failure. A launch/write failure
+        // can happen before it exists: keep one durable outcome either way.
+        if (!journal.Signals.Any(s => s.ClientId == message.ClientId && s.Kind is "error" or "connectionLost" or "complete"))
+          Publish(new(0, "error", Text: "This chat could not connect. Your message is kept. Reconnect to check it before trying again.", ClientId: message.ClientId));
+        return new(message.ClientId, ChatMessageState.Uncertain);
+      }
       finally { gate.Release(); }
     }
   }
@@ -248,8 +256,11 @@ public sealed class ChatPipeWorker(AppDataRoot root, ChatWorkerPlan plan, ReadOn
             }
             break;
           case "send":
-            ChatDelivery delivery; await sends.WaitAsync(deadline.Token);
-            try { delivery = await SendAsync(request.Message ?? throw new ArgumentException(), deadline.Token); }
+            // A complete authenticated send belongs to this worker, including
+            // setup and its durable receipt. A closed/timed-out caller only
+            // loses its reply; reconnecting with the same id never sends twice.
+            ChatDelivery delivery; await sends.WaitAsync(ct);
+            try { delivery = await SendAsync(request.Message ?? throw new ArgumentException(), ct); }
             finally { sends.Release(); }
             await KeeperWire.WriteAsync(pipe, new ChatWorkerReply(Delivery: delivery, Success: true), true, ct); break;
           case "answer":

@@ -19,8 +19,11 @@ public static class KeeperSessionTools
       context.Require("sessions", id);
       return (await current().ListAsync(ct)).Sessions?.SingleOrDefault(s => s.Definition.Id == id) ?? throw new McpRefusal("This session was not found.");
     }
-    door.Register("sessions.list", async (c, a, ct) => JsonSerializer.SerializeToElement((await current().ListAsync(ct)).Sessions!
-      .Where(s => c.Has("sessions", s.Definition.Id) && SessionRows.InFolder(a, s.Definition.Cwd)).Select(View)));
+    door.Register("sessions.list", async (c, a, ct) =>
+    {
+      var sessions = (await current().ListAsync(ct)).Sessions ?? throw new McpRefusal("The session host is reconnecting. Try again in a moment.");
+      return JsonSerializer.SerializeToElement(DeckCoreTools.VisibleSessions(c, sessions, a).Select(View));
+    });
     door.Register("sessions.get", async (c, a, ct) => JsonSerializer.SerializeToElement(View(await Get(c, a, ct))));
     door.Register("sessions.screen", async (c, a, ct) => JsonSerializer.SerializeToElement(new { screen = TerminalReplayText.WithoutControlStrings((await Get(c, a, ct)).Replay), source = "terminal-replay", partial = true }));
     door.Register("sessions.rename", async (c, a, ct) =>

@@ -22,6 +22,9 @@ public sealed partial class CloudBootFilesAdapter
   private const long GoneLook = 3_000;
   private CloudBootFilesDeleteOptions del = null!;
   private CloudDeleteState marks = null!;
+  private Func<bool> deleteAccountActive = static () => true;
+  public void BindDeleteAccount(Func<bool> active) => deleteAccountActive = active;
+  private void RequireDeleteAccount() { if (!deleteAccountActive()) throw new CloudFailure("account_ended"); }
 
   private void InitDelete(CloudBootFilesDeleteOptions? options)
   {
@@ -129,17 +132,29 @@ public sealed partial class CloudBootFilesAdapter
     if (marks.Mark(pk) is not { } mark) return false;
     if (mark.Mark == CloudLocalMark.OnlyOnThisPc) return true;
     var ps = PathOf(pk);
-    if (ps.Head is not { } head) { marks.ClearMark(pk); return false; }
+    if (ps.Head is not { } head) return true;
     if (!head.Removal && hash == head.Hash) { ps.Base = hash; marks.ClearMark(pk); return true; }
     if (state.Known.Any(k => k.Key.StartsWith(pk + "\n", StringComparison.Ordinal) && k.Value.Hash == hash))
     {
-      marks.ClearMark(pk);
       try
       {
-        if (head.Removal) CloudBootFilesDisk.Remove(root, relative, hash);
-        else if (Retained(head.Hash) is { } newest) { CloudBootFilesDisk.Replace(root, relative, newest, hash); ps.Base = head.Hash; }
+        if (head.Removal)
+        {
+          CloudBootFilesDisk.Remove(root, relative, hash);
+          var after = CloudBootFilesDisk.Read(root, relative);
+          if (after.Blocked is not null || after.Bytes is not null) return true;
+        }
+        else
+        {
+          if (Retained(head.Hash) is not { } newest) return true;
+          CloudBootFilesDisk.Replace(root, relative, newest, hash);
+          if (CloudBootFilesDisk.Read(root, relative).Bytes is not { } after || CloudMemoryFormat.Hash(after) != head.Hash) return true;
+          CloudBootFilesDisk.SetModified(root, relative, head.CreatedAt);
+          ps.Base = head.Hash;
+        }
       }
-      catch (CloudBootFilesDisk.Stop) { }
+      catch (CloudBootFilesDisk.Stop) { return true; }
+      marks.ClearMark(pk);
       ps.Stamp = null;
       return true;
     }
@@ -254,14 +269,17 @@ public sealed partial class CloudBootFilesAdapter
       // "Put in Cloud again" on another device: this PC's differing text is kept, the Cloud's version placed.
       var local = CloudBootFilesDisk.Read(root, a.Relative);
       if (local.Bytes is { } mine && CloudMemoryFormat.Hash(mine) != a.Hash) keeper.Keep(PlaceName(a.SourceId) + "/" + a.Relative, mine, "this PC", localNow());
-      marks.ClearMark(pk);
       try
       {
         if (local.Bytes is { } b) CloudBootFilesDisk.Replace(root, a.Relative, body, CloudMemoryFormat.Hash(b));
         else CloudBootFilesDisk.Create(root, a.Relative, body);
       }
       catch (CloudBootFilesDisk.Stop stop) { a.Waiting = "blocked:" + stop.Reason; return true; }
+      if (CloudBootFilesDisk.Read(root, a.Relative).Bytes is not { } written || CloudMemoryFormat.Hash(written) != a.Hash)
+      { a.Waiting = "blocked:read-back"; return true; }
       Agree(ps, a);
+      marks.ClearMark(pk);
+      del.Bin.Take(pk, localNow());
       return true;
     }
     // Not on this PC / Only on this PC: nothing is placed; the newest the Cloud holds is remembered for "Bring back".
@@ -276,15 +294,18 @@ public sealed partial class CloudBootFilesAdapter
 
   public async Task<CloudBinGroup> DeleteItemsAsync(IReadOnlyList<CloudDeleteItem> items, CloudDeleteScope scope, CloudDeleteActor by)
   {
+    RequireDeleteAccount();
     if (!CloudDeleteText.IsUuid(by.Group) || items.Count == 0 || items.Select(i => i.Id).Distinct().Count() != items.Count) throw new CloudFailure("invalid_request");
     if (scope == CloudDeleteScope.Cloud && !GateOpen()) throw new InvalidOperationException(CloudDeleteWords.CloudNeedsUpdatedDevices);
     await turn.WaitAsync();
     try
     {
+      RequireDeleteAccount();
       foldersNow = null;
       var removed = new List<CloudDeleteItem>();
       foreach (var item in items)
       {
+        RequireDeleteAccount();
         if (Route(item.Id) is not { } route || FolderOf(route.SourceId, out _) is not { } root) continue;
         var ps = PathOf(item.Id);
         if (ps.Head is not { Removal: false } || CloudBootFilesDisk.Read(root, route.Relative).Bytes is not { } bytes) continue;
@@ -309,13 +330,16 @@ public sealed partial class CloudBootFilesAdapter
 
   public async Task<IReadOnlyList<CloudDeleteItem>> BringBackAsync(IReadOnlyList<CloudDeleteItem> items, CloudBringBackDestination to)
   {
+    RequireDeleteAccount();
     await turn.WaitAsync();
     try
     {
+      RequireDeleteAccount();
       foldersNow = null;
       var back = new List<CloudDeleteItem>();
       foreach (var item in items)
       {
+        RequireDeleteAccount();
         if (Route(item.Id) is not { } route || marks.Mark(item.Id) is not { } mark || FolderOf(route.SourceId, out _) is not { } root) continue;
         var ps = PathOf(item.Id);
         if (to == CloudBringBackDestination.Cloud)
@@ -350,15 +374,18 @@ public sealed partial class CloudBootFilesAdapter
   /// "Put back all": each item back in its project's folder (the text there now is kept); sent on top of its removal.
   public async Task<IReadOnlyList<CloudDeleteItem>> PutBackGroupAsync(string group)
   {
+    RequireDeleteAccount();
     var held = (await BinGroupsAsync()).FirstOrDefault(g => g.Id == group);
     if (held is null) return [];
     await turn.WaitAsync();
     try
     {
+      RequireDeleteAccount();
       foldersNow = null;
       var back = new List<CloudDeleteItem>();
       foreach (var item in held.Items)
       {
+        RequireDeleteAccount();
         if (Route(item.Id) is not { } route || FolderOf(route.SourceId, out _) is not { } root) continue;
         if (del.Bin.Get(item.Id) is not { } binned || del.Bin.Content(binned.Kind, binned.Sha256) is not { } bytes) continue;
         var local = CloudBootFilesDisk.Read(root, route.Relative);
@@ -389,6 +416,7 @@ public sealed partial class CloudBootFilesAdapter
 
   public Task DeleteForGoodAsync(IReadOnlyList<CloudDeleteItem> items)
   {
+    RequireDeleteAccount();
     foreach (var item in items) del.Bin.DeleteForGood(item.Id);
     return Task.CompletedTask;
   }

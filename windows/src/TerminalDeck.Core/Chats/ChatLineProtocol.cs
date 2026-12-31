@@ -98,7 +98,7 @@ public sealed class ChatLineProtocol(ChatRecord chat, IChatHistory media, bool c
     {
       if (line.TrimStart().StartsWith('{') || line.TrimStart().StartsWith('[')) throw new IOException("The coding AI returned malformed chat output.");
       var error = ChatErrors.FromProvider(provider, line);
-      return new([], error == ChatErrors.NotSignedIn(provider) ? [new(0, "error", Text: error)] : []);
+      return new([], error == ChatErrors.NotSignedIn(provider) || TerminalDeck.Core.Accounts.AccountRefusals.Reason(error) is not null ? [new(0, "error", Text: error)] : []);
     }
     var update = IsRpc ? ReceiveRpc(row) : provider == "claude" ? ReceiveClaude(row) : ReceiveExec(row);
     if (update.Signals.Any(s => s.Kind is "complete" or "error")) approvalInputs.Clear();

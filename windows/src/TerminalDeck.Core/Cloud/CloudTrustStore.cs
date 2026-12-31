@@ -17,6 +17,13 @@ public interface ICloudDeviceTrust
   /// The signing key stored on this PC for `deviceId`, only while that entry is trusted. Null for an unknown or stopped
   /// device and when the list cannot be read (its packs then wait: fail safe).
   CloudPublicJwk? TrustedSigningKey(string deviceId);
+  CloudHistoricalDeviceKey? HistoricalSigningKey(string deviceId) => null;
+}
+
+public sealed record CloudHistoricalDeviceKey(CloudPublicJwk Key, long? RegisteredAt, long StoppedAt)
+{
+  public bool Permits(long? writtenAt) => writtenAt is > 0 && StoppedAt > writtenAt
+    && (RegisteredAt is null || RegisteredAt is > 0 && writtenAt >= RegisteredAt);
 }
 
 /// Where the list lives. Windows: `WindowsCloudTrustStore` (a DPAPI file whose HMAC key sits in Credential Manager).

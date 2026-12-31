@@ -123,20 +123,52 @@ public static class CloudArtifactRules
 public static class CloudArtifactSecrets
 {
   private const string SecretHeaders = "authorization|proxy-authorization|www-authenticate|x-api-key|api-key|apikey|x-auth-token|x-access-token|cookie|set-cookie|x-csrf-token";
-  private const string SecretKey = @"[A-Za-z0-9_.\[\]-]*(?:token|secret|passwd|password|pwd|api[_-]?key|access[_-]?key|apikey|credential|auth(?!or)|bearer|private[_-]?key|client[_-]?secret|signature|session[_-]?key)[A-Za-z0-9_.\[\]-]*";
+  private const string SecretKey = @"[A-Za-z0-9_.\[\]-]{0,64}(?:token|secret|passwd|password|pwd|api[_-]?key|access[_-]?key|apikey|credential|auth(?!or)|bearer|private[_-]?key|client[_-]?secret|signature|session[_-]?key)[A-Za-z0-9_.\[\]-]{0,64}";
   private static Regex R(string pattern, bool insensitive = false) =>
-    new(pattern, RegexOptions.CultureInvariant | (insensitive ? RegexOptions.IgnoreCase : RegexOptions.None), TimeSpan.FromSeconds(2));
+    new(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking | (insensitive ? RegexOptions.IgnoreCase : RegexOptions.None), TimeSpan.FromSeconds(2));
+  // This look-ahead is used only on one bounded name, never searched through the whole document.
+  private static readonly Regex SecretName = new("^(?:" + SecretKey + ")$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(2));
+  private static readonly Regex Pair = R(@"\b(?:password|passwd|pwd|secret|api[_\- ]?key|access[_\- ]?token|auth[_\- ]?token|token)\b\s*[:=]\s*[""']?(?<value>[^\s""',;]{6,})", true);
   private static readonly Regex[] Structural =
   [
     R(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
     R(@"-----BEGIN (?:OPENSSH|PGP|RSA|EC|DSA) [A-Z ]*-----[\s\S]*?-----END [A-Z ]*-----"),
-    R(@"\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@", true),
-    R("(\"(?:" + SecretHeaders + ")\"\\s*:\\s*)\"[^\"]*\"", true),
-    R(@"\b((?:" + SecretHeaders + @")\s*:\s*)[^\r\n""']+", true),
-    R(@"\b(" + SecretKey + @")(""?\s*[:=]\s*)([""'])(?:\\.|(?!\3)[^\\])*\3", true),
-    R(@"\b(Bearer|Basic|Token|ApiKey)\s+[A-Za-z0-9._~+/=-]{8,}", true),
-    R(@"\b(password|passwd|pwd|secret|api[_\- ]?key|access[_\- ]?token|auth[_\- ]?token|token)\b(\s*[:=]\s*[""']?)(?=[^\s""',;]*\d)[^\s""',;]{6,}", true)
+    R(@"\b([a-z][a-z0-9+.-]{0,64}://)[^/\s:@]+:[^/\s@]+@", true),
   ];
+  private static readonly Regex[] Contextual =
+  [
+    R("\"(?:" + SecretHeaders + ")\"\\s*:\\s*\"(?<value>[^\"]*)\"", true),
+    R(@"\b(?:" + SecretHeaders + @")\s*:\s*(?<value>[^\r\n""']+)", true),
+    R(@"\b(?<name>[A-Za-z0-9_.\[\]-]+)""?\s*[:=]\s*(?:""(?<value>(?:\\.|[^""\\])*)""|'(?<value>(?:\\.|[^'\\])*)')", true),
+    R(@"\b(?:Bearer|Basic|Token|ApiKey)\s+(?<value>[A-Za-z0-9._~+/=-]{8,})", true)
+  ];
+  // One forward scan, with no unbounded look-ahead from each dash in a long ordinary string.
+  private static bool KeyShape(string value)
+  {
+    var length = 0; var letters = 0; var digits = 0; var consecutiveLetters = 0;
+    foreach (var c in value)
+    {
+      var letter = char.IsAsciiLetter(c); var digit = char.IsAsciiDigit(c);
+      if (!letter && !digit && c is not ('_' or '~' or '+' or '=' or '-'))
+      { length = letters = digits = consecutiveLetters = 0; continue; }
+      length++; if (letter) letters++; if (digit) digits++;
+      consecutiveLetters = letter ? consecutiveLetters + 1 : 0;
+      if (consecutiveLetters >= 20 || length >= 12 && letters > 0 && digits > 0) return true;
+    }
+    return false;
+  }
+  private static bool ShortQuoted(Match match)
+  {
+    var value = match.Groups["value"].Value;
+    return match.Groups["name"].Success && value.Length >= 6 && value[0] is not ('/' or '<' or '{' or '$')
+      && !value.Any(char.IsWhiteSpace) && value.Any(char.IsAsciiDigit) && value.Any(char.IsAsciiLetter);
+  }
+  private static bool ContextualValue(Match match)
+  {
+    var name = match.Groups["name"];
+    if (name.Success && (name.Length > 160 || !SecretName.IsMatch(name.Value))) return false;
+    return KeyShape(match.Groups["value"].Value) || ShortQuoted(match);
+  }
   private static readonly Regex[] Tokens =
   [
     R(@"\bsk-ant-[A-Za-z0-9_-]{10,}"), R(@"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}"), R(@"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}"),
@@ -149,8 +181,13 @@ public static class CloudArtifactSecrets
   public static bool ContainsKnownSecret(string text)
   {
     if (text.Length == 0) return false;
-    try { return Structural.Any(r => r.IsMatch(text)) || Tokens.Any(r => r.IsMatch(text)); }
-    catch (RegexMatchTimeoutException) { return true; }
+    try
+    {
+      return Structural.Any(r => r.IsMatch(text)) || Tokens.Any(r => r.IsMatch(text))
+        || Pair.Matches(text).Any(m => m.Groups["value"].Value.Any(char.IsAsciiDigit))
+        || Contextual.Any(r => r.Matches(text).Any(ContextualValue));
+    }
+    catch (RegexMatchTimeoutException) { throw new CloudFailure("unavailable"); }
   }
 }
 
@@ -199,6 +236,7 @@ public sealed class CloudArtifacts : ICloudDeleteOwning
   public string DeviceId { get; }
   private readonly CloudFileSlot feedSlot;
   private readonly Dictionary<string, Fed> fed;
+  private readonly HashSet<string> askedAgain = new(StringComparer.Ordinal);
   private readonly object gate = new();
 
   private sealed class Fed { public long Bytes { get; set; } public long Modified { get; set; } public string State { get; set; } = ""; public string Name { get; set; } = ""; }
@@ -261,7 +299,9 @@ public sealed class CloudArtifacts : ICloudDeleteOwning
       Fed? held;
       lock (gate) held = fed.GetValueOrDefault(path);
       // Unchanged since it was last looked at (copied, removed by him, or kept here): nothing to do.
-      if (held is not null && held.Bytes == stamp.Bytes && held.Modified == stamp.Modified) continue;
+      bool again;
+      lock (gate) again = held?.State == "secret" && askedAgain.Add(path);
+      if (held is not null && held.Bytes == stamp.Bytes && held.Modified == stamp.Modified && !again && held.State != "scan-wait") continue;
       void Mark(string what) { lock (gate) fed[path] = new Fed { Bytes = stamp.Bytes, Modified = stamp.Modified, State = what, Name = entry.Name }; SaveFeed(); }
       switch (Owner.Profile.Refusal(path))
       {
@@ -273,7 +313,8 @@ public sealed class CloudArtifacts : ICloudDeleteOwning
       var read = CloudFolderDisk.Read(entry.Root, entry.RelPath);
       if (!read.IsFile || CloudFolderDisk.StampOf(entry.Root, entry.RelPath) != stamp || read.Bytes!.LongLength != stamp.Bytes) continue;
       var bytes = read.Bytes!;
-      if (CloudArtifactsFormat.HoldsSecret(entry.RelPath, bytes)) { Mark("secret"); continue; }
+      try { if (CloudArtifactsFormat.HoldsSecret(entry.RelPath, bytes)) { Mark("secret"); continue; } }
+      catch (CloudFailure) { Mark("scan-wait"); continue; }
       var hash = CloudMemoryFormat.Hash(bytes);
       string? expecting;
       var there = CloudFolderDisk.Read(Store, path);
@@ -362,6 +403,7 @@ public sealed class CloudArtifacts : ICloudDeleteOwning
     var large = rows.Count(r => r.State == "large");
     if (large > 0) lines.Add(CloudArtifactsFormat.TooLargeLine(large));
     var secret = rows.Where(r => r.State == "secret").Select(r => r.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+    if (rows.Any(r => r.State == "scan-wait")) lines.Add("Some artifacts wait because their text could not be checked. They are tried again at the next sync.");
     if (secret.Length > 0) lines.Add(CloudArtifactsFormat.SecretNameLine(secret));
     return lines;
   }

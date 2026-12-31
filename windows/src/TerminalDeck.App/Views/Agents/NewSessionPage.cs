@@ -313,7 +313,7 @@ internal sealed class NewSessionPage : Grid
   }
 
   // The same account list as the chat's chip, grouped by AI: picking another AI's account picks
-  // that AI. An AI with no accounts (Shell) is one row under its name.
+  // that AI. Shell is one standalone choice, aligned with provider headings.
   private MenuFlyout AccountMenu()
   {
     var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
@@ -323,7 +323,7 @@ internal sealed class NewSessionPage : Grid
       foreach (var provider in services.World().Providers)
       {
         if (menu.Items.Count > 0) menu.Items.Add(new MenuFlyoutSeparator());
-        menu.Items.Add(new MenuFlyoutItem { Text = services.ProviderName(provider), IsEnabled = false });
+        if (NewSessionPresets.UsesAccount(provider)) menu.Items.Add(new MenuFlyoutItem { Text = services.ProviderName(provider), IsEnabled = false });
         var rows = NewSessionPresets.UsesAccount(provider) ? services.Accounts(provider) : Array.Empty<AccountProfile>();
         if (!NewSessionPresets.UsesAccount(provider) || rows.Count == 0)
         {

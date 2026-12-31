@@ -39,7 +39,14 @@ function Invoke-Dotnet([string[]] $Arguments, [string] $Log, [switch] $AllowFail
   if ($LASTEXITCODE -ne 0) { throw "dotnet failed ($LASTEXITCODE): $($Arguments -join ' ')" }
 }
 function Selection([string[]] $Names) {
-  '(' + (($Names | ForEach-Object { "FullyQualifiedName~$_" }) -join '|') + ')&Group!=RealPc&Group!=Unix'
+  '(' + (($Names | ForEach-Object { "FullyQualifiedName~$_" }) -join '|') + ')&Group!=RealPc&Group!=Unix&Group!=InstalledPackage'
+}
+function Built([string] $Folder, [string] $File) {
+  $found = @(Get-ChildItem -LiteralPath (Join-Path $root $Folder) -Recurse -File -Filter $File |
+    Where-Object { $_.FullName -match "\\bin\\($Platform\\)?$Configuration\\" -and $_.FullName -notmatch '\\(ref|obj)\\' } |
+    Sort-Object @{ Expression = { $_.FullName -match "\\bin\\$Platform\\" }; Descending = $true }, @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true })
+  if (-not $found.Count) { throw "$File was not built under $Folder." }
+  $found[0].FullName
 }
 # The reviewed release scope is committed with each part, so CI and receipts name the same classes.
 $scope = Get-Content (Join-Path $PSScriptRoot 'ui-check-scope.json') -Raw | ConvertFrom-Json
@@ -52,6 +59,10 @@ $checks = @($scope.checks | ForEach-Object {
 })
 $priorTemp = $env:TEMP; $priorTmp = $env:TMP
 $priorHoot = $env:TD_HOOT_TEST_ROOT; $priorChat = $env:TD_CHAT_PROOF_ROOT
+$priorDependencies = @{}
+foreach ($name in 'TD_KEEPER_EXE', 'TD_CHAT_WORKER_HOST', 'TD_SERVERS_ASKPASS', 'TD_SERVERS_PROOF_ROOT') {
+  $priorDependencies[$name] = [Environment]::GetEnvironmentVariable($name)
+}
 Push-Location $root
 try {
   $receipt.sourceCommit = (& git rev-parse HEAD).Trim(); $receipt.part = $scope.part
@@ -60,6 +71,23 @@ try {
   $env:TEMP = $scratch; $env:TMP = $scratch
   $env:TD_HOOT_TEST_ROOT = Join-Path $scratch 'hoot'; $env:TD_CHAT_PROOF_ROOT = Join-Path $scratch 'chat'
   New-Item -ItemType Directory -Force -Path $env:TD_HOOT_TEST_ROOT, $env:TD_CHAT_PROOF_ROOT | Out-Null
+  # The focused scope includes native worker, chat and SSH helper cases. Supply
+  # their real scratch-built dependencies just as the full release gate does.
+  foreach ($dependency in @('src\TerminalDeck.Keeper\TerminalDeck.Keeper.csproj', 'tests\TerminalDeck.Chat.WorkerHost\TerminalDeck.Chat.WorkerHost.csproj', 'tests\TerminalDeck.Servers.Askpass\TerminalDeck.Servers.Askpass.csproj')) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($dependency)
+    Invoke-Dotnet @('build', $dependency, '-c', $Configuration, "-p:Platform=$Platform", '-nologo', '-v', 'minimal') "$name.dependency.log"
+  }
+  $env:TD_KEEPER_EXE = Built 'src\TerminalDeck.Keeper' 'TerminalDeck.Keeper.exe'
+  $env:TD_CHAT_WORKER_HOST = Built 'tests\TerminalDeck.Chat.WorkerHost' 'TerminalDeck.Chat.WorkerHost.exe'
+  $env:TD_SERVERS_ASKPASS = Built 'tests\TerminalDeck.Servers.Askpass' 'TerminalDeck.Servers.Askpass.exe'
+  # The SSH fixture deliberately refuses every root outside this test-only tree.
+  $env:TD_SERVERS_PROOF_ROOT = if ($scratch.StartsWith('C:\TD-test\', [StringComparison]::OrdinalIgnoreCase)) { Join-Path $scratch 'servers' } else { Join-Path 'C:\TD-test' $run }
+  New-Item -ItemType Directory -Force -Path $env:TD_SERVERS_PROOF_ROOT | Out-Null
+  if (@($checks.Names | Where-Object { $_ -like 'TerminalDeck.Windows.Tests.Link.*' }).Count -and -not $LinkNative) {
+    $LinkNative = Join-Path $root '.artifacts\link-native'
+    & (Join-Path $root 'src\TerminalDeck.Link.Native\build.ps1') -Out $LinkNative
+    if ($LASTEXITCODE -ne 0) { throw 'The pinned direct-link test dependency did not build.' }
+  }
   $projects = @($checks | ForEach-Object { $_.Project })
   if ($BuildApp) { $projects = @('src\TerminalDeck.App\TerminalDeck.App.csproj') + $projects }
   foreach ($project in $projects) {
@@ -89,6 +117,18 @@ try {
     Note "TEST $project total=$($results.Count) passed=$passed failed=$failed skipped/other=$other"
     if ($testExit -ne 0 -or $failed -gt 0 -or $passed -eq 0) { throw "Focused tests did not pass in $project." }
   }
+  if ($env:GITHUB_ACTIONS -eq 'true') {
+    # Reuse the unchanged installed-caller trust gate on the disposable runner.
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'build-and-test.ps1') -Configuration $Configuration -Platform $Platform -InstalledPackageOnly
+    if ($LASTEXITCODE -ne 0) { throw 'The six installed-package integration tests did not pass.' }
+    $installed = Join-Path $root '.artifacts\windows-check\InstalledPackage.trx'
+    Copy-Item -LiteralPath $installed -Destination (Join-Path $out 'InstalledPackage.trx')
+    $xml = [xml](Get-Content -Raw -LiteralPath $installed)
+    $rows = @($xml.GetElementsByTagName('UnitTestResult'))
+    if ($rows.Count -ne 6 -or @($rows | Where-Object outcome -ne 'Passed').Count) { throw 'Expected six Passed installed-package results.' }
+    $receipt['installedPackage'] = @($rows | ForEach-Object { @{ name = $_.testName; outcome = $_.outcome } })
+    foreach ($row in $rows) { Note ("InstalledPackage {0}: {1}" -f $row.testName, $row.outcome) }
+  }
   $receipt.outcome = 'passed'
   Note "PASS: $($checks.Count) focused test-project invocations; no RealPc, Unix, global vectors or whole-suite invocation."
 }
@@ -102,6 +142,7 @@ finally {
   $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'receipt.json')
   $env:TEMP = $priorTemp; $env:TMP = $priorTmp
   $env:TD_HOOT_TEST_ROOT = $priorHoot; $env:TD_CHAT_PROOF_ROOT = $priorChat
+  foreach ($name in $priorDependencies.Keys) { [Environment]::SetEnvironmentVariable($name, $priorDependencies[$name]) }
   Pop-Location
   Write-Host "Receipts: $out"
 }

@@ -4,10 +4,11 @@ public sealed partial class ChatSessions
 {
   internal async ValueTask<ChatRecord> ImportBranchAsync(ChatDefinition definition, string[] sourceIds, ChatEvent[] events, ChatMessage[] messages, CancellationToken ct)
   {
+    definition.Validate();
+    var gate = Gate(definition.Id, creating: true);
     await gate.WaitAsync(ct);
     try
     {
-      definition.Validate();
       if (history is not ChatHistory files) throw new InvalidOperationException("This chat's history store cannot copy a conversation safely.");
       foreach (var sourceId in sourceIds) _ = Get(sourceId);
       var child = new ChatRecord(1, definition, Guid.NewGuid().ToString("N"), events, messages, HasCustomTitle: true, ReplayHistory: true);
@@ -19,6 +20,7 @@ public sealed partial class ChatSessions
   // provider fork API. Originals are never truncated to make a fork.
   public async ValueTask<ChatRecord> BranchAsync(string id, string? messageId, bool rewind, CancellationToken ct = default, string? title = null)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(ct);
     try
     {

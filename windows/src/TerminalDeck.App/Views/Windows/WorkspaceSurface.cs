@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Windowing;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 
@@ -62,9 +63,13 @@ internal sealed partial class WorkspaceSurface : Grid
   // per owner and set of tabs shown (an owner's single tabs, or a split); it is
   // rebuilt when that pane tree changes shape or ratio, and all are dropped when
   // the tabs themselves change (Render, ReleaseViews).
-  private sealed record PaneSet(string Key, FrameworkElement Tree, Dictionary<string, Border> Frames, Dictionary<string, Button> Accounts, List<(ContentControl Holder, string Tab)> Holders);
+  private sealed record PaneSet(string Key, FrameworkElement Tree, Dictionary<string, Border> Frames, Dictionary<string, Button> Accounts,
+    List<(ContentControl Holder, string Tab)> Holders, List<(ContentControl Holder, FrameworkElement View)> Meters);
   private readonly Dictionary<string, PaneSet> paneSets = [];
   private List<(ContentControl Holder, string Tab)> holders = [];
+  private List<(ContentControl Holder, FrameworkElement View)> meters = [];
+  private XamlRoot? activityRoot;
+  private AppWindow? activityWindow;
   // Which holder shows each view; a view moves only when another set needs it.
   private readonly Dictionary<UIElement, ContentControl> viewHolders = [];
   private readonly Dictionary<string, Grid> tabFrames = [];
@@ -80,6 +85,24 @@ internal sealed partial class WorkspaceSurface : Grid
     this.rename = rename; this.pop = pop; this.dock = dock; this.dockOwner = dockOwner; this.create = create; this.accountLabel = accountLabel; this.folder = folder; this.session = session; this.account = account; this.stop = stop; this.notice = notice;
     body.Margin = new(0);
     Children.Add(body);
+    Loaded += (_, _) =>
+    {
+      activityRoot = XamlRoot;
+      if (activityRoot is not null)
+      {
+        activityRoot.Changed += ActivityRootChanged;
+        activityWindow = AppWindow.GetFromWindowId(activityRoot.ContentIslandEnvironment.AppWindowId);
+        if (activityWindow is not null) activityWindow.Changed += ActivityWindowChanged;
+      }
+      UpdatePaneActivity();
+    };
+    Unloaded += (_, _) =>
+    {
+      if (activityRoot is not null) activityRoot.Changed -= ActivityRootChanged;
+      if (activityWindow is not null) activityWindow.Changed -= ActivityWindowChanged;
+      activityRoot = null; activityWindow = null;
+      UpdatePaneActivity();
+    };
     // Like Chrome: the new-tab buttons sit right after the last tab and move with
     // the tabs; when the strip is full they stay visible at its end.
     Header.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
@@ -133,6 +156,9 @@ internal sealed partial class WorkspaceSurface : Grid
   }
   public void ReleaseViews()
   {
+    foreach (var set in paneSets.Values)
+      foreach (var (holder, _) in set.Holders)
+        if (holder.Content is Views.Hoot.HootPage hoot) hoot.SetSurfaceVisible(false);
     void Release(DependencyObject parent)
     {
       for (var i = VisualTreeHelper.GetChildrenCount(parent) - 1; i >= 0; i--)
@@ -146,7 +172,7 @@ internal sealed partial class WorkspaceSurface : Grid
         else Release(child);
       }
     }
-    Release(body); body.Children.Clear(); paneSets.Clear(); viewHolders.Clear();
+    Release(body); body.Children.Clear(); paneSets.Clear(); viewHolders.Clear(); meters = [];
   }
   public void Render(string scope)
   {
@@ -170,7 +196,7 @@ internal sealed partial class WorkspaceSurface : Grid
     }
     if (!paneSets.TryGetValue(slot, out var shown))
     {
-      paneFrames = []; accountButtons = []; holders = [];
+      paneFrames = []; accountButtons = []; holders = []; meters = [];
       FrameworkElement tree;
       if (layout.Root is { } node) tree = RenderNode(node, layout);
       else
@@ -180,18 +206,39 @@ internal sealed partial class WorkspaceSurface : Grid
         empty.Children.Add(new TextBlock { Text = "Nothing here yet. Choose a session or browser tab, or start a new session.", TextWrapping = TextWrapping.Wrap, MaxWidth = 360, Opacity = 0.65 });
         var start = new Button { Content = "New session…" }; start.Click += (_, _) => Guard(() => create(state.CreationOwner(owner, Host), "chat")); empty.Children.Add(start); tree = empty;
       }
-      shown = new(key, tree, paneFrames, accountButtons, holders); paneSets.Add(slot, shown); body.Children.Add(tree);
+      shown = new(key, tree, paneFrames, accountButtons, holders, meters); paneSets.Add(slot, shown); body.Children.Add(tree);
     }
     paneFrames = shown.Frames; accountButtons = shown.Accounts;
     foreach (var (holder, tab) in shown.Holders) Show(holder, view(state.Get(tab)));
     foreach (var set in paneSets.Values) set.Tree.Visibility = ReferenceEquals(set, shown) ? Visibility.Visible : Visibility.Collapsed;
+    UpdatePaneActivity();
     UpdateFocus();
+  }
+  private void ActivityRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => UpdatePaneActivity();
+  private void ActivityWindowChanged(AppWindow sender, AppWindowChangedEventArgs args) => UpdatePaneActivity();
+  private void UpdatePaneActivity()
+  {
+    var shown = IsLoaded && activityRoot is { IsHostVisible: true } && activityWindow is not { IsVisible: false } &&
+      activityWindow?.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+    for (DependencyObject? parent = this; shown && parent is not null; parent = VisualTreeHelper.GetParent(parent))
+      if (parent is UIElement { Visibility: not Visibility.Visible }) shown = false;
+    foreach (var set in paneSets.Values)
+    {
+      var visible = shown && set.Tree.Visibility == Visibility.Visible;
+      // The terminal/page stays retained. Only the header samplers unload, so
+      // hidden panes stop their watchers/timers and resume with a fresh read.
+      foreach (var (holder, meter) in set.Meters)
+        if (visible ? !ReferenceEquals(holder.Content, meter) : holder.Content is not null) holder.Content = visible ? meter : null;
+      foreach (var (holder, _) in set.Holders)
+        if (holder.Content is Views.Hoot.HootPage hoot) hoot.SetSurfaceVisible(visible);
+    }
   }
   private void DropPanes(PaneSet set)
   {
     foreach (var (holder, _) in set.Holders)
       if (holder.Content is UIElement content)
       {
+        if (content is Views.Hoot.HootPage hoot) hoot.SetSurfaceVisible(false);
         holder.Content = null;
         if (viewHolders.GetValueOrDefault(content) == holder) viewHolders.Remove(content);
       }
@@ -473,8 +520,12 @@ internal sealed partial class WorkspaceSurface : Grid
       var closePane = new Button { Content = "Close this pane" }; closePane.Click += (_, _) => ClosePaneView(emptyId); empty.Children.Add(closePane);
       var frame = new Border { Child = empty, CornerRadius = new(0), Padding = new(12), BorderThickness = new(1) };
       frame.SetResourceReference(Border.BackgroundProperty, "DeckCanvasBrush"); frame.SetResourceReference(Border.BorderBrushProperty, layout.ActiveEmpty == emptyId ? "AccentFillColorDefaultBrush" : "DeckDividerBrush");
-      frame.AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => { state.FocusEmpty(owner, Host, emptyId); FocusPane(emptyId); }), true);
-      frame.GotFocus += (_, _) => state.FocusEmpty(owner, Host, emptyId);
+      // WinUI can deliver a queued focus event while the close button and its
+      // old pane are being detached. Cached panes can also belong to another
+      // owner now; neither event may focus a pane that is no longer visible.
+      bool CurrentEmptyPane() => owner == layout.Owner && state.Layout(layout.Owner, Host).Root?.EmptyIds.Contains(emptyId) == true;
+      frame.AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => { if (CurrentEmptyPane()) { state.FocusEmpty(layout.Owner, Host, emptyId); FocusPane(emptyId); } }), true);
+      frame.GotFocus += (_, _) => { if (CurrentEmptyPane()) state.FocusEmpty(layout.Owner, Host, emptyId); };
       paneFrames[emptyId] = frame; // Only the outer workspace clips a corner; pane frames meet each other and the window.
       RoundedContentClip.Attach(frame, radius: 0); return frame;
     }
@@ -637,7 +688,11 @@ internal sealed partial class WorkspaceSurface : Grid
           // WhatsApp agents (15 Nov): the chip and its switch, only while a WhatsApp agent is attached to this session.
           if (tab.Kind is "chat" or "terminal")
             location.Children.Add(new TerminalDeck.App.Views.WhatsApp.WhatsAppChip(TerminalDeck.Core.WhatsApp.WhatsAppReceiver.Session(tab.Subject, tab.Title), separated: location.Children.Count > 0));
-          if (UsageMeter?.Invoke(tab) is { } meter) controls.Children.Add(meter);
+          if (UsageMeter?.Invoke(tab) is { } meter)
+          {
+            var meterHost = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Center };
+            meters.Add((meterHost, meter)); controls.Children.Add(meterHost);
+          }
           if (TerminalControls?.Invoke(tab) is { } terminalControls) controls.Children.Add(terminalControls);
           identity.SizeChanged += (_, _) =>
           {
@@ -699,8 +754,10 @@ internal sealed partial class WorkspaceSurface : Grid
       var frame = new Border { Child = pane, BorderThickness = new(layout.Root?.Tab is null ? 1 : 0), CornerRadius = new(0) };
       frame.SetResourceReference(Border.BorderBrushProperty, layout.ActiveEmpty is null && layout.Active == id ? "AccentFillColorDefaultBrush" : "DeckDividerBrush");
       frame.ActualThemeChanged += (_, _) => frame.BorderBrush = (Brush)ShellTheme.Resource(frame, (state.Layout(owner, Host).ActiveEmpty ?? state.Layout(owner, Host).Active) == id ? "AccentFillColorDefaultBrush" : "DeckDividerBrush");
-      pane.AddHandler(PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => { state.Focus(id, owner, Host); focus(owner, id); }), true);
-      pane.GotFocus += (_, _) => { state.Focus(id, owner, Host); focus(owner, id); };
+      // A queued event from a just-closed or moved session must not restore it.
+      bool CurrentSessionPane() => owner == layout.Owner && state.ContainsPane(layout.Owner, Host, id);
+      pane.AddHandler(PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler((_, _) => { if (CurrentSessionPane()) { state.Focus(id, layout.Owner, Host); focus(layout.Owner, id); } }), true);
+      pane.GotFocus += (_, _) => { if (CurrentSessionPane()) { state.Focus(id, layout.Owner, Host); focus(layout.Owner, id); } };
       // Only the outer workspace clips a corner; pane frames meet each other and the window.
       RoundedContentClip.Attach(frame, radius: 0);
       paneFrames[id] = frame; return frame;

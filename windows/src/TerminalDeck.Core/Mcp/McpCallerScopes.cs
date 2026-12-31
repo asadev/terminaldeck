@@ -23,10 +23,23 @@ public static class McpCallerScopes
   // The same seat-defined allowance for every signed-in AI working in a project
   // (Mac BackendTAGTaskProjectScope): its project's folders, sessions, tasks and
   // agents, any web origin in the windows it opens, its own seat memory, and the
-  // project's private MCP servers. App-wide settings, other projects, devices,
-  // servers and Hoot's own desk stay outside; Hoot and the owner keep those.
+  // project's private MCP servers and local Android screens. App-wide settings,
+  // other projects, remote-computer trust, servers and Hoot's desk stay outside.
   public static IMcpCallerScope Session(ISessionCallerFacts facts, string sessionId, string projectId, string folder, string? seatKey)
     => new SessionScope(facts, sessionId, projectId, folder, seatKey);
+  // Connected assistants get the same Android screens as a local AI session.
+  // A delegated connection keeps the issuing caller's device boundary.
+  public static IMcpCallerScope AndroidScreens(McpGrant? boundary = null) => new AndroidScreensScope(boundary);
+  public static bool CanListAndroidScreens(McpGrant grant, IEnumerable<string> knownDevices)
+    => grant.Has("devices", "*") || grant.Resources.Any(r => r.StartsWith("devices:android:", StringComparison.Ordinal) || r.StartsWith("devices:avd:", StringComparison.Ordinal))
+      || (grant.Scope is AndroidScreensScope { Boundary: { } parent } && CanListAndroidScreens(parent, knownDevices))
+      || knownDevices.Any(id => grant.Has("devices", id));
+  private static bool IsAndroidScreen(string id) => id == "*" || id.StartsWith("android:", StringComparison.Ordinal) || id.StartsWith("avd:", StringComparison.Ordinal);
+  private sealed class AndroidScreensScope(McpGrant? boundary) : IMcpCallerScope
+  {
+    public McpGrant? Boundary => boundary;
+    public bool Has(string kind, string id) => kind == "devices" && IsAndroidScreen(id) && (boundary is null || boundary.Has(kind, id));
+  }
   // Hoot has every app capability. HootPolicy still fences his own settings.
   public static IMcpCallerScope Everything { get; } = new AllScope();
 
@@ -42,6 +55,7 @@ public static class McpCallerScopes
     {
       "origins" or "profiles" => true,
       "accounts" => true,
+      "devices" => IsAndroidScreen(id),
       "projects" => id == projectId,
       "folders" => InProject(id),
       "sessions" or "chats" => id == sessionId || (facts.SessionProject(id) is { } bound ? bound == projectId : InProject(facts.SessionFolder(id))),

@@ -7,7 +7,8 @@ namespace TerminalDeck.Core.Cloud;
 /// (CloudFeedClient: bearer token + the device proof over `TD-CLOUD-1\n{method}\n{/v1 path and query}\n{time}\n{request
 /// id}\n{sha256 of body}`), but with their own size (8 MiB a call) and their own door: never the feed's back-off.
 /// The Mac's CloudSyncTransport.chats(...). Only these routes and a plain query can be named.
-public sealed class CloudChatsClient(CloudSyncEndpoint endpoint, ICloudSyncAuth auth, ICloudSyncHttp http, Func<long>? serviceNow = null)
+public sealed class CloudChatsClient(CloudSyncEndpoint endpoint, ICloudSyncAuth auth, ICloudSyncHttp http, Func<long>? serviceNow = null,
+  string? expectedSubject = null, Func<bool>? accountActive = null)
 {
   public const int MaximumBytes = 8_388_608;
   public static readonly IReadOnlyList<string> Routes = ["/chats/tick", "/chats/piece", "/chats/snap", "/chats/head", "/chats/raw", "/chats/read", "/chats/bin", "/sessions", "/sessions/move"];
@@ -28,7 +29,10 @@ public sealed class CloudChatsClient(CloudSyncEndpoint endpoint, ICloudSyncAuth 
   public async Task<CloudChatsAnswer> SendAsync(string method, string path, byte[] body, CancellationToken ct = default)
   {
     if (method is not ("GET" or "POST") || !IsChatsPath(path) || method == "GET" && body.Length > 0 || body.Length > MaximumBytes) throw new CloudFailure("invalid_request");
+    RequireAccount();
     var credentials = await auth.CredentialsAsync(ct);
+    RequireAccount();
+    if (expectedSubject is not null && credentials.UserId != expectedSubject) throw new CloudFailure("account_ended");
     var requestId = Guid.NewGuid().ToString("D");
     var proof = auth.Proof(method, "/v1" + path, body, now(), requestId);
     if (!proof.TryGetValue("X-TD-Device", out var device) || device != credentials.DeviceId) throw new CloudFailure("invalid_request");
@@ -36,10 +40,13 @@ public sealed class CloudChatsClient(CloudSyncEndpoint endpoint, ICloudSyncAuth 
     {
       ["Authorization"] = "Bearer " + credentials.AccessToken, ["Cache-Control"] = "no-store", ["Content-Type"] = "application/json"
     };
+    RequireAccount();
     var answer = await http.SendAsync(new(method, endpoint.Control(path), headers, body, MaximumBytes), ct);
     if (answer.Body.Length > MaximumBytes) throw new CloudFailure("invalid_request");
     return new(answer.Status, answer.Body);
   }
+
+  private void RequireAccount() { if (accountActive?.Invoke() == false) throw new CloudFailure("account_ended"); }
 
   /// The uploader's and readers' door.
   public CloudChatsSend Door(CancellationToken ct = default) => (method, path, body) => SendAsync(method, path, body, ct);

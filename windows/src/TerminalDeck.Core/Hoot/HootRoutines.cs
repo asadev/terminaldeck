@@ -182,9 +182,14 @@ public sealed partial class HootRoutines : IDisposable
   }
   private async Task ExecuteAsync(HootRoutine routine, HootRoutineRun run, CancellationTokenSource stop)
   {
+    // Each persisted execution owns its deadline. Editing or triggering another
+    // routine cannot replace this timer or its cancellation identity.
+    using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3), clock);
+    using var execution = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, deadline.Token);
     string outcome = "finished"; string? error = null;
-    try { await dispatch(routine, stop.Token); }
-    catch (OperationCanceledException) when (stop.IsCancellationRequested) { outcome = "stopped"; error = "Routine cancelled."; }
+    try { await dispatch(routine, execution.Token).AsTask().WaitAsync(execution.Token); }
+    catch (OperationCanceledException) when (execution.IsCancellationRequested)
+    { outcome = "stopped"; error = deadline.IsCancellationRequested ? "Routine stopped after three minutes." : "Routine cancelled."; }
     catch (Exception e) { outcome = "failed"; error = e.Message; }
     finally
     {

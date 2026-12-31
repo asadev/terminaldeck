@@ -8,6 +8,7 @@ public sealed partial class ChatSessions
   {
     title = title.Trim();
     if (title.Length > 40 || title.Any(char.IsControl)) throw new ArgumentException("Use up to 40 characters on one line.");
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -19,6 +20,7 @@ public sealed partial class ChatSessions
   }
   public async ValueTask SetPermissionAsync(string id, AiPermissionMode mode, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {

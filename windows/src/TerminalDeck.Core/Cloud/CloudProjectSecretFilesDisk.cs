@@ -10,7 +10,8 @@ namespace TerminalDeck.Core.Cloud;
 // Every read, write and removal project secret files make in a folder of his, with the Mac's rules (the Mac's
 // BackendProjectSecretFilesStore.write / unlinkExactly / walk and CloudFolderDisk) in Windows terms:
 // - The project's registered folder is resolved ONCE to its real folder; BELOW it no link, junction or other reparse point
-//   is ever followed, on a walk, a read, a write or a removal.
+//   is followed as a folder. An eligible leaf alias alone may name a regular file; arrivals update that file and
+//   removals remove the alias alone. Each use checks that the alias still names the same regular file.
 // - A write goes through a temporary file named `.env.td-cloud-<uuid>.local` beside the target (the Code page holds such a
 //   name back), made create-new, flushed to disk, then moved in where nothing is (a new file) or over exactly the bytes
 //   expected (a replace). A new file is owner-only (the Mac's 0600); a replaced file keeps his own permissions.
@@ -122,6 +123,43 @@ public static class CloudProjectSecretFilesDisk
     return (parts[..^1], parts[^1]);
   }
 
+  private sealed record Leaf(string Name, string Target, string? Link)
+  {
+    public bool Current(string relative)
+    {
+      try { return ResolveLeaf(new FileInfo(Name), relative) == this; }
+      catch (Exception e) when (e is Refused or IOException or UnauthorizedAccessException) { return false; }
+    }
+  }
+  private static Leaf ResolveLeaf(FileSystemInfo info, string relative)
+  {
+    if (info is not FileInfo || (info.Attributes & FileAttributes.Directory) != 0) throw new Refused("in-the-way");
+    if (!IsLink(info)) return new(info.FullName, info.FullName, null);
+    if (CloudProjectSecretFilesRules.Judge(relative, null) == CloudProjectSecretFilesRules.Verdict.Never) throw new Refused("link");
+    var link = info.LinkTarget;
+    if (link is null || info.ResolveLinkTarget(returnFinalTarget: true) is not FileInfo target || !target.Exists
+      || IsLink(target) || (target.Attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0) throw new Refused("link");
+    // Resolve parents too, so the final name we write is the same real file the alias was checked against.
+    var parent = FinalFolder(Path.GetDirectoryName(target.FullName)!) ?? throw new Refused("link");
+    return new(info.FullName, Path.Combine(parent, target.Name), link);
+  }
+
+  private static byte[] ReadBounded(string path, int cap, bool prefix = false)
+  {
+    using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+    if (stream.Length > cap && !prefix) throw new Refused("too-large");
+    using var bytes = new MemoryStream();
+    var buffer = new byte[(int)Math.Min(65_536L, (long)cap + 1)];
+    while (bytes.Length <= cap)
+    {
+      var read = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, cap + 1L - bytes.Length));
+      if (read == 0) return bytes.ToArray();
+      bytes.Write(buffer, 0, read);
+    }
+    if (prefix) return bytes.ToArray();
+    throw new Refused("too-large");
+  }
+
   /// What stands at a path: nothing, a file's bytes, or why it was not read (link, twin, in-the-way, too-large, ...).
   public static Found Read(string root, string relative, int cap = CloudBootFilesFormat.MaximumFileBytes)
   {
@@ -137,11 +175,9 @@ public static class CloudProjectSecretFilesDisk
         case Lookup.Absent: return Found.Absent;
         case Lookup.Twin: return new(null, "twin");
       }
-      if (IsLink(info!)) return new(null, "link");
-      if (info is not FileInfo file) return new(null, "in-the-way");
-      if (file.Length > cap) return new(null, "too-large");
-      var bytes = File.ReadAllBytes(file.FullName);
-      return bytes.Length <= cap ? new(bytes, null) : new(null, "too-large");
+      var leaf = ResolveLeaf(info!, relative);
+      var bytes = ReadBounded(leaf.Target, cap);
+      return leaf.Current(relative) && Descend(root, folders, create: false) == folder ? new(bytes, null) : new(null, "changed");
     }
     catch (Refused stop) { return new(null, stop.Code); }
     catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new(null, "unreadable"); }
@@ -160,7 +196,13 @@ public static class CloudProjectSecretFilesDisk
     var folder = Descend(root, folders, create: true)!;
     var target = Inside(folder, name);
     if (!target.StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) throw new Refused("name");
-    var temporary = Path.Combine(folder, CloudProjectSecretFilesRules.TemporaryName());
+    Leaf? leaf = null;
+    if (Find(folder, name, out var initial) == Lookup.Exact)
+    {
+      leaf = ResolveLeaf(initial!, relative);
+      target = leaf.Target;
+    }
+    var temporary = Path.Combine(Path.GetDirectoryName(target)!, CloudProjectSecretFilesRules.TemporaryName());
     try
     {
       try
@@ -177,7 +219,7 @@ public static class CloudProjectSecretFilesDisk
         case Lookup.Twin: throw new Refused("twin");
         case Lookup.Absent: if (expecting is not null) throw new Refused("changed"); break;
         case Lookup.Exact:
-          if (expecting is null || IsLink(info!) || info is not FileInfo) throw new Refused("changed");
+          if (expecting is null || leaf is null || !leaf.Current(relative)) throw new Refused("changed");
           byte[] held;
           try { held = File.ReadAllBytes(target); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new Refused("changed"); }
           if (!held.AsSpan().SequenceEqual(expecting)) throw new Refused("changed");
@@ -187,6 +229,11 @@ public static class CloudProjectSecretFilesDisk
       if (expecting is null) OwnerOnly(temporary); else KeepPermissions(target, temporary);
       try { File.SetLastWriteTimeUtc(temporary, DateTimeOffset.FromUnixTimeMilliseconds(Math.Max(0, at)).UtcDateTime); }
       catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { }
+      if (Descend(root, folders, create: false) != folder || leaf is not null && !leaf.Current(relative)) throw new Refused("changed");
+      // On NTFS, hold the alias itself against replacement while the real target is exchanged.
+      using var alias = leaf?.Link is not null && OperatingSystem.IsWindows()
+        ? CreateFileW(leaf.Name, 0, 3, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero) : null;
+      if (alias is { IsInvalid: true } || leaf is not null && !leaf.Current(relative)) throw new Refused("changed");
       try { File.Move(temporary, target, overwrite: expecting is not null); }
       catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new Refused(expecting is null ? "changed" : "unwritable"); }
     }
@@ -236,11 +283,26 @@ public static class CloudProjectSecretFilesDisk
         case Lookup.Exact: break;
         default: return Unlinked.Kept;
       }
-      if (IsLink(info!) || info is not FileInfo) return Unlinked.Kept;
+      if (IsLink(info!))
+      {
+        var leaf = ResolveLeaf(info!, relative);
+        using var alias = OperatingSystem.IsWindows()
+          ? CreateFileW(leaf.Name, 0x00010000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero) : null;
+        if (alias is { IsInvalid: true } || !ReadBounded(leaf.Target, CloudProjectSecretFilesRules.FileBytes).AsSpan().SequenceEqual(expected)
+          || !leaf.Current(relative) || Descend(root, folders, create: false) != folder) return Unlinked.Kept;
+        if (alias is not null)
+        {
+          byte delete = 1;
+          return SetFileInformationByHandle(alias, 4, ref delete, 1) ? Unlinked.Removed : Unlinked.Kept;
+        }
+        File.Delete(leaf.Name);
+        return Unlinked.Removed;
+      }
+      if (info is not FileInfo) return Unlinked.Kept;
       target = info.FullName;
       if (!string.Equals(target, Inside(folder, name), StringComparison.OrdinalIgnoreCase)) return Unlinked.Kept;
     }
-    catch (Refused) { return Unlinked.Kept; }
+    catch (Exception e) when (e is Refused or IOException or UnauthorizedAccessException) { return Unlinked.Kept; }
     if (!OperatingSystem.IsWindows())
     {
       try
@@ -276,7 +338,8 @@ public static class CloudProjectSecretFilesDisk
   /// The secret files of one (real) project folder: no link followed, hidden and package folders skipped, as deep as a
   /// path may travel and 20,000 entries at most. Bytes are read only for files whose NAME is a candidate, and only up to
   /// the cap + 1. A temporary file a crash left behind (made over two minutes ago) is removed on the way.
-  public static IReadOnlyList<Walked> Walk(string root, long now)
+  public static IReadOnlyList<Walked> Walk(string root, long now) => Walk(root, now, null);
+  internal static IReadOnlyList<Walked> Walk(string root, long now, Action<string>? inspecting)
   {
     var found = new List<Walked>();
     if (!Directory.Exists(root)) return found;
@@ -293,37 +356,42 @@ public static class CloudProjectSecretFilesDisk
       {
         if (++seen > CloudProjectSecretFilesRules.WalkEntries) return found.OrderBy(f => f.Path, StringComparer.Ordinal).ToArray();
         var relative = prefix + entry.Name;
-        if (IsLink(entry)) continue;
         if (entry is DirectoryInfo)
         {
           // A file at most Depth + 1 names deep travels, so folders are opened down to Depth levels.
           if (entry.Name.StartsWith('.') || CloudProjectSecretFilesRules.RebuildableFolders.Contains(entry.Name.ToLowerInvariant()) || level + 1 > CloudProjectSecretFilesRules.Depth) continue;
+          inspecting?.Invoke(relative);
+          if (IsLink(entry)) continue;
           stack.Push((entry.FullName, relative + "/", level + 1));
           continue;
         }
         if (entry is not FileInfo file) continue;
-        if (CloudProjectSecretFilesRules.IsTemporary(entry.Name))
+        var temporary = CloudProjectSecretFilesRules.IsTemporary(entry.Name);
+        var byName = CloudProjectSecretFilesRules.Judge(relative, null);
+        if (!temporary && byName == CloudProjectSecretFilesRules.Verdict.Never) continue;
+        inspecting?.Invoke(relative);
+        if (temporary)
         {
+          if (IsLink(entry)) continue;
           // R4: our write sets the sender's date as the last-write date, so a leftover's age is when it was MADE.
           var made = new DateTimeOffset(file.CreationTimeUtc).ToUnixTimeMilliseconds();
           if (now - made > CloudProjectSecretFilesRules.StaleTemporaryMs) try { file.Delete(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
           continue;
         }
-        var byName = CloudProjectSecretFilesRules.Judge(relative, null);
-        if (byName == CloudProjectSecretFilesRules.Verdict.Never) continue;
-        var at = new DateTimeOffset(file.LastWriteTimeUtc).ToUnixTimeMilliseconds();
-        var size = (int)Math.Min(int.MaxValue, file.Length);
+        Leaf leaf;
+        try { leaf = ResolveLeaf(file, relative); }
+        catch (Exception e) when (e is Refused or IOException or UnauthorizedAccessException) { continue; }
+        var current = new FileInfo(leaf.Target);
+        var at = new DateTimeOffset(current.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+        var size = (int)Math.Min(int.MaxValue, current.Length);
         if (byName == CloudProjectSecretFilesRules.Verdict.StaysHere) { found.Add(new(relative, [], at, size, true)); continue; }
         byte[] bytes;
         try
         {
-          using var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-          var buffer = new byte[CloudProjectSecretFilesRules.FileBytes + 1];
-          var read = 0;
-          while (read < buffer.Length) { var n = stream.Read(buffer, read, buffer.Length - read); if (n <= 0) break; read += n; }
-          bytes = buffer[..read];
+          bytes = ReadBounded(leaf.Target, CloudProjectSecretFilesRules.FileBytes, prefix: true);
+          if (!leaf.Current(relative) || Descend(root, relative.Split('/')[..^1], create: false) != folder) continue;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+        catch (Exception e) when (e is Refused or IOException or UnauthorizedAccessException) { continue; }
         // An empty file: nothing to carry.
         if (bytes.Length == 0) continue;
         switch (CloudProjectSecretFilesRules.Judge(relative, bytes))

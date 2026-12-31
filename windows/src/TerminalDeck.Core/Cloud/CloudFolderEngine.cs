@@ -15,7 +15,7 @@ namespace TerminalDeck.Core.Cloud;
 //   ("newer_version"); anything else is kept beside (`kept_both`), never written over.
 // State: `<state>\engine\state.json` (one atomic file), `retained\<sha256>`, `parts\<op id>`. Saved by the owner.
 
-public sealed class CloudFolderEngine
+public sealed partial class CloudFolderEngine
 {
   public sealed class FileRow
   {
@@ -66,7 +66,7 @@ public sealed class CloudFolderEngine
   /// One version of one path as this engine holds it.
   public sealed record VersionInfo(string Version, IReadOnlyList<string> Parents, long CreatedAt, string RawHash, string OriginDevice);
   /// Where an arriving file goes: written into the copy, or kept unread (`ArchiveOnly`).
-  public sealed record Placement(bool Write, string? Reason);
+  public sealed record Placement(bool Write, string? Reason, Func<bool>? IsCurrent = null);
 
   public static readonly IReadOnlySet<string> PartKeys = CloudBootFilesFormat.PartKeys;
   public static readonly IReadOnlySet<string> MarkerKeys = CloudBootFilesFormat.MarkerKeys;
@@ -76,20 +76,41 @@ public sealed class CloudFolderEngine
   private readonly CloudFileSlot slot;
   private readonly Func<string, long?> modifiedAt;
   private State state;
+  private byte[]? savedState;
+  private long spaceRevision;
+  internal long SpaceRevision => Interlocked.Read(ref spaceRevision);
   private readonly Dictionary<string, List<string>> nextParents = new(StringComparer.Ordinal);
+  private readonly Dictionary<string, Dictionary<string, VersionInfo>> graph = new(StringComparer.Ordinal);
+  private readonly Dictionary<string, List<string>> partsByVersion = new(StringComparer.Ordinal);
+  private readonly Dictionary<string, HashSet<string>> resourcesByPath = new(StringComparer.Ordinal);
 
   public CloudFolderEngine(string stateRoot, string copyRoot, string deviceId, string inventoryRow, string sourceId, Func<long> now)
   {
     root = stateRoot; copy = copyRoot; this.deviceId = deviceId.ToLowerInvariant(); row = inventoryRow; this.sourceId = sourceId; this.now = now;
     domain = CloudFolderFormat.DomainOf(inventoryRow);
     slot = new CloudFileSlot(Path.Combine(stateRoot, "state.json"));
-    state = slot.Read() is { } bytes ? JsonSerializer.Deserialize<State>(bytes) ?? new State() : new State();
+    savedState = slot.Read();
+    state = savedState is { } bytes ? JsonSerializer.Deserialize<State>(bytes) ?? new State() : new State();
     if (!CloudDeleteText.IsUuid(state.StoreId)) state.StoreId = Guid.NewGuid().ToString("D");
     // The one rule: a version's time is when HIS file was changed (the copy carries the folder file's time).
     modifiedAt = relative => CloudFolderDisk.Modified(copy, relative);
+    foreach (var j in state.Journal) RememberVersion(j.Path, new(j.Version, j.Parents, j.CreatedAt, j.RawHash, deviceId));
+    foreach (var r in state.Resources.Values) RememberVersion(r.Relative, new(r.Version, r.Parents, r.CreatedAt, r.RawHash, r.OriginDevice));
+    foreach (var (identity, resource) in state.Resources) IndexResource(resource.Relative, identity);
+    foreach (var (path, f) in state.Files) RememberVersion(path, new(f.Version, f.Parents, f.CreatedAt, f.RawHash, f.OriginDevice));
+    foreach (var (id, part) in state.Parts)
+    {
+      if (!partsByVersion.TryGetValue(part.Identity, out var ids)) partsByVersion[part.Identity] = ids = [];
+      ids.Add(id);
+    }
   }
 
-  public void Save() => slot.Write(JsonSerializer.SerializeToUtf8Bytes(state));
+  public void Save()
+  {
+    var bytes = JsonSerializer.SerializeToUtf8Bytes(state);
+    if (savedState is not null && bytes.AsSpan().SequenceEqual(savedState)) return;
+    slot.Write(bytes); savedState = bytes; Interlocked.Increment(ref spaceRevision);
+  }
   public string Domain => domain;
   private string Retained(string hash) => Path.Combine(root, "retained", hash);
   private string PartFile(string opId) => Path.Combine(root, "parts", opId);
@@ -97,9 +118,56 @@ public sealed class CloudFolderEngine
 
   // ---- Versions ----
 
+  private void RememberVersion(string path, VersionInfo version)
+  {
+    if (!graph.TryGetValue(path, out var versions)) graph[path] = versions = new(StringComparer.Ordinal);
+    versions[version.Version] = version;
+  }
+  private void IndexResource(string path, string identity)
+  {
+    if (!resourcesByPath.TryGetValue(path, out var versions)) resourcesByPath[path] = versions = new(StringComparer.Ordinal);
+    versions.Add(identity);
+  }
+  /// A newly learned parent can connect a formerly held descendant to the current head. Decide those versions again
+  /// on this path only; an absent middle must not leave the rightful equal-time descendant permanently in history.
+  public IReadOnlyList<Part> RetainedDescendants(string path)
+  {
+    if (CurrentVersion(path) is not { } current || !resourcesByPath.TryGetValue(path, out var identities)) return [];
+    return identities.Select(RetainedPart).OfType<Part>().Where(p => p.Version != current.Version && Follows(path, p.Parents, current.Version)).ToArray();
+  }
+  /// Follow every known parent, including retained versions that never reached the working folder.
+  public bool Follows(string path, IEnumerable<string> parents, string ancestor) => Follow(path, parents, v => v.Version == ancestor, ancestor);
+  public bool DescendsFromBytes(string path, IEnumerable<string> parents, string hash) => Follow(path, parents, v => v.RawHash == hash);
+  private bool Follow(string path, IEnumerable<string> parents, Func<VersionInfo, bool> matches, string? target = null)
+  {
+    var pending = new Stack<string>(parents);
+    var seen = new HashSet<string>(StringComparer.Ordinal);
+    graph.TryGetValue(path, out var versions);
+    while (pending.TryPop(out var version))
+    {
+      if (!seen.Add(version)) continue;
+      if (version == target) return true;
+      if (versions is null || !versions.TryGetValue(version, out var known)) continue;
+      if (matches(known)) return true;
+      foreach (var parent in known.Parents) pending.Push(parent);
+    }
+    return false;
+  }
+
   public VersionInfo? CurrentVersion(string relative) =>
     state.Files.TryGetValue(Pk(relative), out var f) && !f.Archived ? new(f.Version, f.Parents.ToArray(), f.CreatedAt, f.RawHash, f.OriginDevice) : null;
   public void SetNextParents(string relative, IReadOnlyList<string> parents) => nextParents[relative] = parents.ToList();
+  /// The owner proved a case-only local rename of one file; its next capture uses the new spelling and the same parent.
+  public void RenameLocalPath(string oldPath, string path)
+  {
+    if (!state.Files.ContainsKey(path) && state.Files.Remove(oldPath, out var file))
+    {
+      file.Key = "file/" + sourceId + "/" + path;
+      state.Files[path] = file;
+      if (graph.TryGetValue(oldPath, out var known))
+        foreach (var version in known.Values) RememberVersion(path, version);
+    }
+  }
   /// The newest arrived version of a path with these bytes.
   public VersionInfo? ArrivedVersion(string relative, string rawHash) =>
     state.Resources.Values.Where(r => r.Relative == relative && r.RawHash == rawHash && r.Kind == "put").OrderByDescending(r => r.CreatedAt)
@@ -121,6 +189,7 @@ public sealed class CloudFolderEngine
   public byte[]? RetainedBytes(string rawHash)
   {
     if (!CloudBin.IsSha(rawHash)) return null;
+    if (new FileInfo(Retained(rawHash)) is { Exists: true, Length: > CloudFolderDisk.InMemoryBytes }) return null;
     try { var data = File.ReadAllBytes(Retained(rawHash)); return CloudMemoryFormat.Hash(data) == rawHash ? data : null; }
     catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
   }
@@ -145,6 +214,7 @@ public sealed class CloudFolderEngine
   /// The owner put an ARRIVED version into the copy itself: the row takes it as an import (no echo, no upload).
   public bool AdoptArrival(string relative, string version, IReadOnlyList<string> parents, long createdAt, string rawHash, long rawBytes, string originDevice)
   {
+    if (rawBytes > CloudFolderDisk.InMemoryBytes) return AdoptStream(relative, version, parents, createdAt, rawHash, rawBytes, originDevice);
     var held = CloudFolderDisk.Read(copy, relative);
     if (!held.IsFile || CloudMemoryFormat.Hash(held.Bytes!) != rawHash || !state.Files.TryGetValue(relative, out var f)) return false;
     var stamp = CloudFolderDisk.StampOf(copy, relative);
@@ -205,7 +275,9 @@ public sealed class CloudFolderEngine
     if (limit <= 0) throw new CloudFailure("invalid_request");
     int journaled = 0, archived = 0;
     var remaining = false;
-    var (files, reliable) = WalkCopy();
+    var selected = paths?.ToHashSet(StringComparer.Ordinal);
+    var (files, reliable) = selected is null ? WalkCopy()
+      : (selected.Where(p => !CloudFolderDisk.CaseClash(copy, p) && CloudFolderDisk.KindOf(copy, p) == CloudFolderDisk.Kind.File).Order(StringComparer.Ordinal).ToList(), CloudFolderDisk.IsPlainFolder(copy));
     var present = files.ToHashSet(StringComparer.Ordinal);
     foreach (var relative in files)
     {
@@ -214,7 +286,8 @@ public sealed class CloudFolderEngine
       if (Capture(relative)) journaled++;
     }
     if (!remaining && reliable)
-      foreach (var (relative, f) in state.Files.Where(f => !f.Value.Archived && !f.Value.Pending).ToArray())
+      foreach (var (relative, f) in (selected is null ? state.Files.ToArray()
+        : selected.Where(state.Files.ContainsKey).Select(p => new KeyValuePair<string, FileRow>(p, state.Files[p])).ToArray()).Where(f => !f.Value.Archived && !f.Value.Pending))
       {
         if (present.Contains(relative) || paths is not null && !paths.Contains(relative)) continue;
         if (File.Exists(CloudFolderDisk.Full(copy, relative))) continue;
@@ -227,11 +300,14 @@ public sealed class CloudFolderEngine
     return (journaled, archived, remaining);
   }
   /// Reconcile until nothing remains.
-  public void ReconcileAll(IReadOnlyCollection<string>? paths = null) { while (Reconcile(paths, 4096).Remaining) { } }
+  public void ReconcileAll(IReadOnlyCollection<string>? paths = null) => Reconcile(paths, int.MaxValue);
 
-  private void Journal(string kind, string relative, string storeId, string key, string version, List<string> parents, long at, string rawHash, long rawBytes) =>
+  private void Journal(string kind, string relative, string storeId, string key, string version, List<string> parents, long at, string rawHash, long rawBytes)
+  {
     state.Journal.Add(new JournalRow { Seq = state.NextSeq++, Kind = kind, Path = relative, StoreId = storeId, Key = key, Version = version, Parents = parents,
       CreatedAt = at, RawHash = rawHash, RawBytes = rawBytes });
+    RememberVersion(relative, new(version, parents, at, rawHash, deviceId));
+  }
 
   private bool Capture(string relative)
   {
@@ -239,6 +315,8 @@ public sealed class CloudFolderEngine
     if (stamp is null) return false;
     var mtime = MtimeOf(relative);
     state.Files.TryGetValue(relative, out var previous);
+    if (previous is { Archived: false, Pending: false } && previous.Bytes == stamp.Bytes && previous.Mtime == mtime) return false;
+    if (stamp.Bytes > CloudFolderDisk.InMemoryBytes) return CaptureStream(relative, stamp, mtime, previous);
     var read = CloudFolderDisk.Read(copy, relative);
     if (!read.IsFile) return false;
     var hash = CloudMemoryFormat.Hash(read.Bytes!);
@@ -291,6 +369,7 @@ public sealed class CloudFolderEngine
         r.Parents.Select(p => CloudMemoryFormat.OperationId(p + "\narchive")).ToArray(), "archive", null, null, new CloudSourceReference(source, r.Key, null, r.RawHash),
         r.CreatedAt, marker, CloudOperation.PayloadHashOf(marker))];
     }
+    if (r.RawBytes > CloudFolderDisk.InMemoryBytes) return Operations(r, 0, CloudMemoryFormat.PartCount(r.RawBytes));
     var data = RetainedBytes(r.RawHash) ?? throw new CloudFailure("checksum_mismatch");
     if (data.LongLength != r.RawBytes) throw new CloudFailure("checksum_mismatch");
     var count = CloudMemoryFormat.PartCount(data.Length);
@@ -302,9 +381,9 @@ public sealed class CloudFolderEngine
     }
     return operations;
   }
-  private CloudOperation PartOperation(JournalRow r, string source, int length, int index, int count, ReadOnlySpan<byte> slice)
+  private CloudOperation PartOperation(JournalRow r, string source, long length, int index, int count, ReadOnlySpan<byte> slice)
   {
-    var offset = index * CloudMemoryFormat.PartBytes;
+    var offset = (long)index * CloudMemoryFormat.PartBytes;
     var payload = new CloudMemoryPart(r.StoreId, row, r.Key, r.Version, r.RawHash, length, index, count, r.Parents, Convert.ToBase64String(slice)).ToJson();
     var suffix = "\n" + index.ToString(CultureInfo.InvariantCulture);
     var opId = CloudMemoryFormat.OperationId(r.Version + suffix);
@@ -322,9 +401,9 @@ public sealed class CloudFolderEngine
     var total = CloudMemoryFormat.PartCount(r.RawBytes);
     if (from < 0 || count <= 0 || from >= total) return [];
     count = Math.Min(count, total - from);
-    if (!IsHash(r.RawHash) || r.RawBytes > int.MaxValue) throw new CloudFailure("checksum_mismatch");
+    if (!IsHash(r.RawHash)) throw new CloudFailure("checksum_mismatch");
     var source = "files/" + row + "/" + sourceId;
-    var length = (int)r.RawBytes;
+    var length = r.RawBytes;
     try
     {
       using var file = new FileStream(Retained(r.RawHash), FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -416,13 +495,15 @@ public sealed class CloudFolderEngine
     if (!p.Archive) new CloudFileSlot(PartFile(p.Op.OpId)).Write(p.Body);
     state.Parts[p.Op.OpId] = new PartRow { OpHash = p.OpHash, Kind = p.Archive ? "archive" : "put", Identity = p.Identity, Index = p.Index, Count = p.Count,
       Bytes = p.Bytes, ResourceHash = p.ResourceHash, Body = !p.Archive };
+    if (!partsByVersion.TryGetValue(p.Identity, out var ids)) partsByVersion[p.Identity] = ids = [];
+    ids.Add(p.Op.OpId);
   }
 
   public Resource? ResourceOf(string identity) => state.Resources.GetValueOrDefault(identity);
 
   /// Takes one checked part: when its file is complete (or it is a removal), assembled, proven and placed through
   /// `projection`. Answers the resource's status, or null while parts are still missing. Placing twice changes nothing.
-  public string? Apply(Part p, Func<string, byte[], Placement> projection)
+  public string? Apply(Part p, Func<string, byte[], Placement> projection, Func<string, long, Placement>? streamProjection = null)
   {
     Stage(p);
     if (state.Resources.TryGetValue(p.Identity, out var done) && done.Status != "waiting") return done.Status;
@@ -432,9 +513,18 @@ public sealed class CloudFolderEngine
       Record(p, "archived", "archive_marker_kept");
       return "archived";
     }
-    var rows = state.Parts.Where(x => x.Value.Identity == p.Identity && x.Value.Kind == "put").ToArray();
+    var ids = partsByVersion[p.Identity];
+    var first = state.Parts[ids[0]];
+    if (first.Count != p.Count || first.Bytes != p.Bytes || first.ResourceHash != p.ResourceHash) throw new CloudFailure("invalid_request");
+    if (ids.Count != p.Count) return null;
+    var rows = ids.Select(id => new KeyValuePair<string, PartRow>(id, state.Parts[id])).ToArray();
     if (rows.Any(x => x.Value.Count != p.Count || x.Value.Bytes != p.Bytes || x.Value.ResourceHash != p.ResourceHash)) throw new CloudFailure("invalid_request");
     if (rows.Length != p.Count || !rows.Select(x => x.Value.Index).OrderBy(i => i).SequenceEqual(Enumerable.Range(0, p.Count))) return null;
+    if (p.Bytes > CloudFolderDisk.InMemoryBytes)
+    {
+      AssembleStream(p, rows);
+      return PlaceStream(p, streamProjection ?? ((_, _) => new(false, "stream-placement-unavailable")));
+    }
     if (RetainedBytes(p.ResourceHash) is null)
     {
       using var buffer = new MemoryStream();
@@ -461,6 +551,8 @@ public sealed class CloudFolderEngine
 
   private void Record(Part p, string status, string? reason)
   {
+    IndexResource(p.Relative, p.Identity);
+    RememberVersion(p.Relative, new(p.Version, p.Parents, p.Op.CreatedAt, p.ResourceHash, p.Op.OriginDevice));
     if (!state.Resources.TryGetValue(p.Identity, out var r)) state.Resources[p.Identity] = r = new Resource { Rowid = state.NextRowid++ };
     r.Kind = p.Archive ? "archive" : "put"; r.Relative = p.Relative; r.RawHash = p.ResourceHash; r.RawBytes = p.Bytes; r.Parents = p.Parents.ToList();
     r.OriginDevice = p.Op.OriginDevice; r.CreatedAt = p.Op.CreatedAt; r.Version = p.Version; r.Status = status; r.Reason = reason; r.FirstOp ??= p.Op.OpId;
@@ -468,6 +560,7 @@ public sealed class CloudFolderEngine
 
   private string Place(Part p, Func<string, byte[], Placement> projection)
   {
+    var previous = state.Files.GetValueOrDefault(p.Relative);
     var raw = RetainedBytes(p.ResourceHash) ?? throw new CloudFailure("checksum_mismatch");
     var placement = projection(p.Relative, raw);
     if (!placement.Write) { Record(p, "archived", placement.Reason); return "archived"; }
@@ -485,13 +578,18 @@ public sealed class CloudFolderEngine
       if (there.Kind != CloudFolderDisk.Kind.Absent || Directory.Exists(CloudFolderDisk.Full(copy, p.Relative)))
       {
         var existing = there.IsFile ? CloudMemoryFormat.Hash(there.Bytes!) : null;
+        // An ancestor arriving late is history, regardless of clocks. Descendants can pass through retained history.
+        if (state.Files.TryGetValue(p.Relative, out var held) && Follows(p.Relative, held.Parents, p.Version))
+        {
+          Record(p, "kept_both", "ancestor_kept");
+          return "kept_both";
+        }
         if (existing == p.ResourceHash) { Remember(false); Record(p, "already_present", null); return "already_present"; }
-        // A sequential newer version over an unchanged older import: the replaced bytes are retained first.
-        if (existing is not null && state.Files.TryGetValue(p.Relative, out var f) && f.Hash == existing && !f.Pending && p.Parents.Contains(f.Version))
+        if (existing is not null && state.Files.TryGetValue(p.Relative, out var f) && f.Hash == existing && !f.Pending && Follows(p.Relative, p.Parents, f.Version))
         {
           Retain(there.Bytes!, existing);
           Remember(true);
-          CloudFolderDisk.Write(copy, p.Relative, raw, existing);
+          CloudFolderDisk.Write(copy, p.Relative, raw, existing, placement.IsCurrent);
           Remember(false);
           Record(p, "applied", "newer_version");
           return "applied";
@@ -501,7 +599,7 @@ public sealed class CloudFolderEngine
         return "kept_both";
       }
       Remember(true);
-      CloudFolderDisk.Write(copy, p.Relative, raw, null);
+      CloudFolderDisk.Write(copy, p.Relative, raw, null, placement.IsCurrent);
       Remember(false);
       Record(p, "applied", null);
       return "applied";
@@ -510,11 +608,25 @@ public sealed class CloudFolderEngine
     {
       // Windows (a path this disk cannot take now, a file in use): nothing is written; it waits and is tried again
       // at the next look (`Reproject`), never dropped and never a stop of the whole feed.
-      if (state.Files.TryGetValue(p.Relative, out var f) && f.Pending && f.Version == p.Version) state.Files.Remove(p.Relative);
+      if (state.Files.TryGetValue(p.Relative, out var f) && f.Pending && f.Version == p.Version)
+      { if (previous is null) state.Files.Remove(p.Relative); else state.Files[p.Relative] = previous; }
       Record(p, "waiting", failure.Code);
       return "waiting";
     }
   }
+
+  /// A complete version already checked and retained, including one whose receiving path was blocked.
+  public Part? RetainedPart(string identity)
+  {
+    if (!state.Resources.TryGetValue(identity, out var r) || r.Kind != "put" || r.FirstOp is null) return null;
+    var fields = identity.Split('\n');
+    if (fields.Length != 3) return null;
+    return new Part(new CloudOperation(1, r.FirstOp, r.OriginDevice, domain, "", r.FirstOp, [], "put", null, null,
+      new CloudSourceReference("", fields[1]), r.CreatedAt, CloudJson.Obj(), ""), "", false, fields[0], fields[1], fields[2],
+      0, 1, r.RawBytes, r.RawHash, r.Parents, [], r.Relative);
+  }
+  public string ProjectRetained(Part part, Func<string, byte[], Placement> projection, Func<string, long, Placement>? streamProjection = null) =>
+    part.Bytes > CloudFolderDisk.InMemoryBytes ? PlaceStream(part, streamProjection ?? ((_, _) => new(false, "stream-placement-unavailable"))) : Place(part, projection);
 
   /// Places again what waited (parts are kept until then). Answers the relatives that were placed.
   public IReadOnlyList<string> Reproject(Func<string, byte[], Placement> projection)
@@ -535,11 +647,13 @@ public sealed class CloudFolderEngine
 
   /// Drops retained copies nothing needs any more: not a current file's, not one still to be handed to the sync engine,
   /// not one that arrived since the previous sweep (or waits). Answers how many went.
-  public int SweepRetained()
+  public int SweepRetained(IReadOnlyCollection<string>? pendingVersions = null)
   {
     var keep = state.Files.Values.Where(f => !f.Archived).Select(f => f.RawHash).ToHashSet(StringComparer.Ordinal);
     keep.UnionWith(state.Journal.Where(j => j.Seq > state.Cursor).Select(j => j.RawHash));
     keep.UnionWith(state.Resources.Values.Where(r => r.Rowid > state.SweptRowid || r.Status == "waiting").Select(r => r.RawHash));
+    if (pendingVersions is not null)
+      foreach (var identity in pendingVersions) if (state.Resources.TryGetValue(identity, out var pending)) keep.Add(pending.RawHash);
     var dropped = 0;
     var folder = Path.Combine(root, "retained");
     if (Directory.Exists(folder))

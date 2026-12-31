@@ -103,9 +103,7 @@ public sealed partial class BrowserPane
       await ShowShotAsync(tab, tab.CapturePath, original);
     }
   }
-  internal const string MinimisedPictureNote = "Terminal Deck's window is minimised, so Windows is not drawing this page and no picture can be taken. Reading, clicking and typing still work. Restore the window and try again.";
-  private static bool WindowNotShown(BrowserTab tab) => tab.View.XamlRoot is { } pageRoot && (!pageRoot.IsHostVisible || AppWindow.GetFromWindowId(pageRoot.ContentIslandEnvironment.AppWindowId).Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized });
-  private static async Task<byte[]> CaptureAsync(BrowserTab tab)
+  private static async Task<byte[]> CaptureAsync(BrowserTab tab, Func<Task>? afterPaintForProof = null)
   {
     static string Fingerprint(JsonElement result)
     {
@@ -118,23 +116,28 @@ public sealed partial class BrowserPane
     Task<JsonElement> Step(string method, object arguments, int seconds = 10) => tab.Model.CommandAsync(method, arguments).WaitAsync(TimeSpan.FromSeconds(seconds));
     if (!await tab.CaptureGate.WaitAsync(TimeSpan.FromSeconds(20))) throw new TimeoutException("Another picture of this page is still being taken. Try again in a moment.");
     int? contextId = null;
+    BrowserPaintHost? paintHost = null;
     try
     {
+      paintHost = await BrowserPaintHost.BeginAsync(tab.View, tab.RenderWidth, tab.RenderHeight);
       var frames = await Step("Page.getFrameTree", new { });
       var frameId = frames.GetProperty("frameTree").GetProperty("frame").GetProperty("id").GetString();
       var world = await Step("Page.createIsolatedWorld", new { frameId, worldName = "browser-private-capture" });
       contextId = world.GetProperty("executionContextId").GetInt32();
       var before = Fingerprint(await Step("Runtime.evaluate", new { expression = BrowserAutomation.HidePrivate, contextId, returnByValue = true }));
+      // The retained native host keeps this original page's frame callbacks
+      // running while parked. Wait for a complete masked paint before copying
+      // the surface, rather than accepting the last compositor frame.
+      await Step("Runtime.evaluate", new { expression = "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))", contextId, awaitPromise = true, returnByValue = true });
       JsonElement result;
       try
       {
-        // Windows stops drawing a page whose window is minimised or hidden. Say so
-        // in plain words instead of waiting for, or returning, a blank picture.
-        // Reading, clicking and typing keep working there.
-        if (WindowNotShown(tab)) throw new InvalidOperationException(MinimisedPictureNote);
-        result = await Step("Page.captureScreenshot", new { format = "png", fromSurface = true, captureBeyondViewport = false }, 15);
+        result = await BrowserBackgroundCapture.TakeAsync((method, arguments) => Step(method, arguments, 15));
       }
       catch (TimeoutException) { throw new TimeoutException("The page did not draw a picture within 15 seconds. Reload the page and try again."); }
+      // The marked native proof can inspect masks or deterministically move a
+      // protected field at this boundary, exercising the actual refusal below.
+      if (afterPaintForProof is not null) await afterPaintForProof();
       var after = Fingerprint(await Step("Runtime.evaluate", new { expression = BrowserAutomation.CaptureFingerprint, contextId, returnByValue = true }));
       if (before != after) throw new InvalidOperationException("A protected field or page changed during capture. No picture was saved; try after the page settles.");
       var bytes = Convert.FromBase64String(result.GetProperty("data").GetString()!);
@@ -151,7 +154,7 @@ public sealed partial class BrowserPane
     {
       try { if (contextId is not null) await Step("Runtime.evaluate", new { expression = BrowserAutomation.RestorePrivate, contextId }); }
       catch (TimeoutException) { }
-      finally { tab.CaptureGate.Release(); }
+      finally { try { if (paintHost is not null) await paintHost.DisposeAsync(); } finally { tab.CaptureGate.Release(); } }
     }
   }
 }

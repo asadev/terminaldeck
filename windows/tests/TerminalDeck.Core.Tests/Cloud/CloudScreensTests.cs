@@ -16,7 +16,7 @@ public sealed class CloudScreensTests
   };
 
   private static CloudSessionsRead.Row Row(string reference, string? session, string? name, string machine, string kind = "terminal", string? status = null, bool mine = false, double used = 1, double? closed = null) =>
-    new(reference, session, name, used, Kind: kind, Status: status, Machine: machine, Mine: mine, ClosedAt: closed);
+    new(reference, session, name, used, Kind: kind, Status: status, Machine: machine, Mine: mine, Readable: true, ClosedAt: closed);
 
   // ---- The side panel: one row per session, never twice ----
 

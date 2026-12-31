@@ -270,7 +270,8 @@ public sealed class WebRtcVideoTests(ITestOutputHelper output)
   public async Task ThisPcsVideoOnTheSameLink()
   {
     // (No relay rung: direct only, video never crosses the relay.)
-    await VideoRunAsync("win-link-video-host", new LinkServers([LinkPaths.CloudflareStun], "all"));
+    await VideoRunAsync("win-link-video-host", Environment.GetEnvironmentVariable("TD_LINK_TEST_LOCAL_ONLY") == "1"
+      ? new LinkServers([], "all") : new LinkServers([LinkPaths.CloudflareStun], "all"));
     var turnFile = Environment.GetEnvironmentVariable("TD_PEER_TEST_TURN");
     if (!string.IsNullOrEmpty(turnFile) && File.Exists(turnFile) && LinkIceSource.ParseList(File.ReadAllText(turnFile)) is { Count: > 0 } turn)
       await VideoRunAsync("win-link-video-turn", new LinkServers(turn, "relay"), measureOnly: true);

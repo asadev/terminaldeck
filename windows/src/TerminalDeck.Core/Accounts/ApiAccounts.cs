@@ -73,7 +73,9 @@ public static class ApiAccountFiles
 public static class ApiAccountEnvironment
 {
   public const string CompatibleKeyVariable = "TERMINALDECK_API_KEY";
-  public static (Dictionary<string, string> Variables, string[] Arguments) Build(string provider, ApiConnection connection, string? key)
+  public const string ClaudeHelperVariable = "INPUT_ANTHROPIC_API_KEY";
+  public static (Dictionary<string, string> Variables, string[] Arguments) Build(string provider, ApiConnection connection, string? key,
+    string? chosenPermission = null, bool terminalHelper = false)
   {
     var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); var arguments = new List<string>();
     if (connection.RequiresKey && string.IsNullOrEmpty(key)) throw new InvalidOperationException("This API account has no saved key. Edit it and paste the key.");
@@ -95,8 +97,35 @@ public static class ApiAccountEnvironment
     }
     if (provider == "claude")
     {
-      // Claude Code keeps its Anthropic credentials out of Bash, hooks and MCP children.
-      values["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1";
+      // The separate child credential filter was observed on the supported CLI
+      // for key and token accounts, with Auto/Ask/Plan left intact. The combined
+      // SUBPROCESS_ENV_SCRUB also forces default permissions and must stay off.
+      if (connection.Kind is ApiKinds.Anthropic or ApiKinds.AnthropicToken)
+      {
+        values["CLAUDE_CODE_ENTRYPOINT"] = "local-agent";
+        values["CLAUDE_CODE_MCP_ALLOWLIST_ENV"] = "0";
+      }
+      if (terminalHelper && connection.Kind == ApiKinds.Anthropic)
+      {
+        // Interactive Claude asks again about an ANTHROPIC_API_KEY from the
+        // environment. Its documented helper is already an explicit choice.
+        // Settings env is applied before that question; only terminal launches
+        // use these arguments. Chat's print path keeps its normal environment.
+        // The command contains no key, and no key or suffix is written to disk.
+        values.Remove("ANTHROPIC_API_KEY");
+        values[ClaudeHelperVariable] = key!;
+        var settings = new Dictionary<string, object>
+        {
+          ["apiKeyHelper"] = "powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"[Console]::Out.Write($env:INPUT_ANTHROPIC_API_KEY)\"",
+          ["env"] = new Dictionary<string, string>
+          {
+            ["ANTHROPIC_API_KEY"] = "", ["ANTHROPIC_AUTH_TOKEN"] = "", ["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "",
+            ["CLAUDE_CODE_ENTRYPOINT"] = "local-agent", ["CLAUDE_CODE_MCP_ALLOWLIST_ENV"] = "0"
+          }
+        };
+        if (chosenPermission == "auto") settings["skipAutoPermissionPrompt"] = true;
+        arguments.AddRange(["--settings", JsonSerializer.Serialize(settings)]);
+      }
       if (connection.BaseUrl is { Length: > 0 } url) values["ANTHROPIC_BASE_URL"] = url;
       if (connection.WorkspaceId is { Length: > 0 } workspace) values["ANTHROPIC_CUSTOM_HEADERS"] = "anthropic-workspace-id: " + workspace;
       if (connection.Model is { Length: > 0 } model) values["ANTHROPIC_MODEL"] = model;

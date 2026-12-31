@@ -27,8 +27,7 @@ public sealed partial class AppRuntime
   private ValueTask RequirePhoneCurrentAsync(ApprovedDevice before, CancellationToken ct)
   {
     ct.ThrowIfCancellationRequested();
-    var now = Remote.Trust.List().FirstOrDefault(d => d.Id == before.Id);
-    if (now is null || now.Access != before.Access) throw new PhoneRefusal("unauthorized", "This device's access changed. Reconnect first.");
+    _ = Remote.Trust.RequireSameAuthority(before);
     return ValueTask.CompletedTask;
   }
   private ServerCaller PhoneServerCaller(ApprovedDevice device) => new("phone:" + device.Id, Owner: device.Access == PhoneAccess.Full, PairedDevice: device.Access != PhoneAccess.Full, ManageServers: device.Access == PhoneAccess.Full,

@@ -34,7 +34,12 @@ public sealed class CloudSignOutTests : IDisposable
     await CloudJoinTests.SignInAsync(account);
     http.RemoveFails = true;
     await account.SignOutAsync();
-    Assert.Equal(CloudPhase.SignedOut, account.Snapshot.Phase); Assert.False(File.Exists(path));
+    Assert.Equal(CloudPhase.SignedOut, account.Snapshot.Phase); Assert.True(File.Exists(path));
+    using var saved = System.Text.Json.JsonDocument.Parse(new XorProtector().Unprotect(File.ReadAllBytes(path)));
+    Assert.True(saved.RootElement.GetProperty("signedOut").GetBoolean());
+    Assert.Single(saved.RootElement.GetProperty("leaveNotes").EnumerateArray());
+    Assert.False(saved.RootElement.TryGetProperty("session", out _));
+    Assert.False(saved.RootElement.TryGetProperty("signing", out _));
     Assert.Empty(http.Removed);
     Assert.Equal("cloud sign-out: remove this PC failed: service unavailable", log[^1]);
     Assert.EndsWith("/logout", http.Requests[^1].Url.AbsolutePath, StringComparison.Ordinal);

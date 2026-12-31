@@ -10,6 +10,19 @@ public sealed partial class AppRuntime
 {
   private void InitializePhoneManagementTools()
   {
+    Door.CallerBoundary = (grant, tool, args) => McpPhoneOwnerBoundary.Check(grant, tool.Id, args, HootStorage.At(Root).Load() ?? Hoot.Read(), Remote.Trust.CurrentDevice);
+    Door.AdditionalSessionOmissions = (grant, args) => DeckCoreTools.OmittedChats(grant, args, Chats.List());
+    // The workspace factory is already configured, and may run again when the
+    // remote service reconnects. Keep the existing chain and bind every new
+    // phone host to the current account grants without changing its adapter.
+    if (Remote.WrapApplication is { } wrap)
+      Remote.WrapApplication = (application, view) =>
+      {
+        var wrapped = wrap(application, view);
+        if (wrapped is PhoneHostFeatures features)
+          features.AccountAllowed = (device, account) => PhoneHostFeatures.AccountGrantAllows(device, Remote.Grants.Get(device.Id), account);
+        return wrapped;
+      };
     foreach (var spec in PhoneManagementTools.Specs.Where(s => s.Id != "hoot.routines.manage"))
       Door.Register(spec.Id, async (context, args, ct) =>
       {
@@ -19,11 +32,19 @@ public sealed partial class AppRuntime
         if (args.TryGetProperty("accountId", out var account)) context.Require("accounts", account.GetString()!);
         if (args.TryGetProperty("folder", out var folder)) context.Require("folders", folder.GetString()!);
         await context.EnsureCurrentAsync(ct);
-        var device = context.Grant.DeviceId is { } deviceId ? Remote.Trust.List().FirstOrDefault(d => d.Id == deviceId && d.Access == PhoneAccess.Full)
-          ?? throw new McpRefusal("This device cannot manage its host.") : new ApprovedDevice("mcp:" + context.Grant.CallerId, "Approved app caller", "mcp", PhoneAccess.Full);
+        var device = context.Grant.DeviceId is { } deviceId ? Remote.Trust.CurrentDevice(deviceId)
+          ?? throw new McpRefusal("This device cannot manage its host.") : new ApprovedDevice("mcp:" + context.Grant.CallerId, "Approved app caller", "mcp", PhoneAccess.Full) { IsOwner = true };
+        if (device.Access != PhoneAccess.Full) throw new McpRefusal("This device cannot manage its host.");
+        if (PhoneOwnerFeatures.RequiresOwner(type) && !device.IsOwner) throw new McpRefusal("Only the owner's own devices may manage this PC's settings and logins.");
+        async ValueTask Recheck(CancellationToken token)
+        {
+          await context.EnsureCurrentAsync(token);
+          if (context.Grant.DeviceId is not null) _ = Remote.Trust.RequireSameAuthority(device);
+        }
         var frame = JsonNode.Parse(args.GetRawText())!.AsObject(); frame["t"] = type; frame["rid"] = Guid.NewGuid().ToString("N");
         using var request = JsonDocument.Parse(frame.ToJsonString());
-        return JsonSerializer.SerializeToElement(await PhoneManagementWithAuthorityAsync(device, type, request.RootElement, frame["rid"]!.GetValue<string>(), ct, context.EnsureCurrentAsync));
+        await Recheck(ct);
+        return JsonSerializer.SerializeToElement(await PhoneManagementWithAuthorityAsync(device, type, request.RootElement, frame["rid"]!.GetValue<string>(), ct, Recheck));
       });
     Door.Register("hoot.routines.manage", async (context, args, ct) =>
     {

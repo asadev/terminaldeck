@@ -13,6 +13,9 @@ public sealed class McpHttpRequest
   public string? Origin { get; init; }
   public required string Authorization { get; init; }
   public required ReadOnlyMemory<byte> Body { get; init; }
+  // Set only by a transport that owns a stable connection/session identity.
+  // A JSON-RPC id, user agent or a credential shared by clients is not one.
+  public string? ConnectionId { get; init; }
   public override string ToString() => "<MCP HTTP request>";
 }
 public sealed record McpHttpReply(int Status, byte[] Body, string ContentType = "application/json");
@@ -24,8 +27,8 @@ public sealed class McpHttpEndpoint
   private readonly McpDoor door;
   private readonly string host;
   private readonly string version;
-  private readonly ConcurrentDictionary<Guid, string> initialized = [];
-  private readonly ConcurrentDictionary<(Guid Caller, string Request), CancellationTokenSource> active = [];
+  private readonly ConcurrentDictionary<(Guid Caller, string Connection), string> initialized = [];
+  private readonly ConcurrentDictionary<(Guid Caller, string Connection, string Request), CancellationTokenSource> active = [];
   private readonly Dictionary<Guid, Queue<DateTimeOffset>> rates = [];
   private readonly object rateGate = new();
   private readonly SemaphoreSlim slots = new(8);
@@ -42,6 +45,7 @@ public sealed class McpHttpEndpoint
     if (request.Path != "/mcp") return Empty(404);
     if (request.Origin is not null || !request.Host.Equals(host, StringComparison.OrdinalIgnoreCase)) return Empty(403);
     if (request.Body.Length > 65536) return Empty(413);
+    if (request.ConnectionId is { } suppliedConnection && (suppliedConnection.Length is < 1 or > 128 || suppliedConnection.Any(char.IsControl))) return Empty(400);
     Guid caller;
     try { caller = door.Authenticate(request.Authorization.StartsWith("Bearer ", StringComparison.Ordinal) ? request.Authorization[7..] : ""); }
     catch (McpRefusal) { return Empty(401); }
@@ -59,14 +63,20 @@ public sealed class McpHttpEndpoint
     var args = root.TryGetProperty("params", out var p) ? p : JsonSerializer.SerializeToElement(new { });
     if (method == "notifications/cancelled")
     {
-      if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("requestId", out var cancelled) && active.TryGetValue((caller, cancelled.GetRawText()), out var pending)) pending.Cancel();
+      // Keep the existing legacy cancellation contract until the HTTP/stdio
+      // adapters supply a stable identity. Scoped transports cannot cancel
+      // another connection. Legacy shared-key clients still need that adapter
+      // wiring; a request id or credential alone cannot identify their owner.
+      if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("requestId", out var cancelled) &&
+        active.TryGetValue((caller, request.ConnectionId ?? "", cancelled.GetRawText()), out var pending))
+        try { pending.Cancel(); } catch (ObjectDisposedException) { }
       return Empty(204);
     }
     if (method == "notifications/initialized") return Empty(204);
     if (id is null) return Empty(204);
     if (!await slots.WaitAsync(0, cancellationToken)) return Empty(429);
-    using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, door.Lifetime(caller)); source.CancelAfter(TimeSpan.FromSeconds(150));
-    var key = (caller, id.Value.GetRawText());
+    using var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, door.Lifetime(caller)); source.CancelAfter(TimeSpan.FromSeconds(McpRequestDeadline.ServerSeconds(root)));
+    var key = (caller, request.ConnectionId ?? "", id.Value.GetRawText());
     if (!active.TryAdd(key, source)) { slots.Release(); return Error(id, -32600, "This request id is already running."); }
     try
     {
@@ -76,22 +86,22 @@ public sealed class McpHttpEndpoint
         case "initialize":
           var requested = args.GetProperty("protocolVersion").GetString()!;
           var negotiated = Versions.Contains(requested) ? requested : Versions[^1];
-          initialized[caller] = negotiated;
+          initialized[(caller, request.ConnectionId ?? "")] = negotiated;
           result = new { protocolVersion = negotiated, capabilities = new { tools = new { listChanged = false } }, serverInfo = new { name = "deck-control", version } };
           break;
         case "ping": result = new { }; break;
         case "tools/list":
-          RequireInitialized(caller);
+          RequireInitialized(caller, request.ConnectionId);
           result = new { tools = door.List(caller).Select(t => new { name = t.Wire, description = t.Id, inputSchema = t.InputSchema, annotations = new { readOnlyHint = t.Tier == McpTier.Read, destructiveHint = t.Tier == McpTier.Alter, openWorldHint = true } }) };
           break;
         case "tools/call":
-          RequireInitialized(caller);
+          RequireInitialized(caller, request.ConnectionId);
           var name = args.GetProperty("name").GetString()!;
           var input = args.TryGetProperty("arguments", out var supplied) ? supplied : JsonSerializer.SerializeToElement(new { });
           try
           {
-            var output = await door.CallAsync(caller, name, input, source.Token).AsTask().WaitAsync(source.Token);
-            result = Content(output);
+            var output = await door.CallWithNotesAsync(caller, name, input, source.Token).AsTask().WaitAsync(source.Token);
+            result = Content(output.Value, output.Notes);
           }
           catch (SignInRequiredException ex) { result = ToolContent(JsonSerializer.Serialize(new { message = ex.Message, action = ex.ActionLabel, accountId = ex.AccountId }), true); }
           catch (TerminalDeck.Core.Platform.ProviderUnavailableException ex) { result = ToolContent(ex.Message, true); }
@@ -118,7 +128,7 @@ public sealed class McpHttpEndpoint
       queue.Enqueue(now); return true;
     }
   }
-  private void RequireInitialized(Guid caller) { if (!initialized.ContainsKey(caller)) throw new McpRefusal("Initialize this MCP connection first."); }
+  private void RequireInitialized(Guid caller, string? connection) { if (!initialized.ContainsKey((caller, connection ?? ""))) throw new McpRefusal("Initialize this MCP connection first."); }
   // Argument and state refusals are written for people (CAPTEST rerun: S6/S10
   // showed only "could not be completed"). Other failures can carry provider or
   // file text, so they name only their kind.
@@ -143,6 +153,14 @@ public sealed class McpHttpEndpoint
       return new { content = new object[] { new { type = "image", data = data.GetString(), mimeType = type.GetString() }, new { type = "text", text = JsonSerializer.Serialize(rest) } }, isError = false };
     }
     return ToolContent(output.GetRawText(), false);
+  }
+  private static object Content(JsonElement output, IReadOnlyList<string> notes)
+  {
+    if (notes.Count == 0) return Content(output);
+    var result = JsonSerializer.SerializeToNode(Content(output))?.AsObject() ?? throw new InvalidOperationException("The tool result could not be read.");
+    if (result["content"] is System.Text.Json.Nodes.JsonArray blocks)
+      foreach (var note in notes) blocks.Add(new System.Text.Json.Nodes.JsonObject { ["type"] = "text", ["text"] = note });
+    return result;
   }
   private static object ToolContent(string text, bool error) => new { content = new[] { new { type = "text", text } }, isError = error };
   private static McpHttpReply Empty(int status) => new(status, []);

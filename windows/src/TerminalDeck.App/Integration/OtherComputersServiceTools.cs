@@ -59,8 +59,11 @@ public static class OtherComputersServiceTools
           if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")) throw new McpRefusal("Supply an http or https URL.");
           await computers.SendAsync(id, new { t = "web.open", url }, ct); break;
         case "upload":
-          var path = Path.GetFullPath(Text("path")); context.Require("folders", Path.GetDirectoryName(path)!);
-          return await computers.UploadAsync(id, path, fields["dir"]?.GetValue<string>(), ct);
+          var path = Path.GetFullPath(Text("path"));
+          var sourceFolder = Path.GetDirectoryName(path) ?? throw new McpRefusal("Choose a file under an authorized folder.");
+          context.Require("folders", sourceFolder);
+          return await computers.UploadAsync(id, path, fields["dir"]?.GetValue<string>(), ct,
+            token => OtherComputersService.AuthorizeUploadSourceAsync(context, sourceFolder, token));
         case "cancel-upload": computers.CancelUpload(id); break;
         default: throw new McpRefusal("Choose a listed computer service action.");
       }

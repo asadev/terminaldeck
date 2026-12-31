@@ -17,6 +17,7 @@ public sealed class GeminiRefreshTests
     var provider = new WindowsAccountProvider("gemini", fixture.Root, fixture.Tools, (_, _) => throw new InvalidOperationException("No interactive sign-in."), check);
     var result = await provider.StatusAsync(fixture.Account, default);
     Assert.Equal(accepted, result.SignedIn); Assert.Equal(1, check.Calls);
+    Assert.False(Directory.Exists(Path.Combine(fixture.Root.DirectoryPath, "mcp")));
     Assert.Equal(accepted ? "fixture@example.invalid" : null, result.Email);
     Assert.Equal(fixture.Home, check.Launch!.Environment["GEMINI_CLI_HOME"]);
     Assert.Equal(["--acp"], check.Launch.Arguments); Assert.DoesNotContain("prompt", string.Join(' ', check.Launch.Arguments));
@@ -96,7 +97,7 @@ public sealed class GeminiRefreshTests
   }
   private sealed class Fixture : IDisposable
   {
-    public AppDataRoot Root = AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\v3a-gemini-tests", Guid.NewGuid().ToString("N")));
+    public AppDataRoot Root = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "v3a-gemini-tests", Guid.NewGuid().ToString("N")));
     public AccountProfile Account;
     public string Tools;
     public string Home;

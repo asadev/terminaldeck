@@ -80,9 +80,9 @@ public sealed class CloudMemoryJoinTests : IDisposable
     Seed(memA, "a", 120); Seed(memB, "b", 80);
     memA.PutRow(Setting("tidy.hour", "3"), null);
     var a = Make(MacA, memA); var b = Make(MacB, memB);
-    await a.Engine.SyncAsync(default);
-    await b.Engine.SyncAsync(default);
-    await a.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default);
+    await b.Engine.SettledRoundAsync(default);
+    await a.Engine.SettledRoundAsync(default);
     Assert.Equal(200, memA.ListFiles().Count);
     Assert.Equal(200, memB.ListFiles().Count);
     return (a, b, memA, memB);
@@ -96,8 +96,8 @@ public sealed class CloudMemoryJoinTests : IDisposable
     var sent = service.Segments;
 
     var pc = MakePc();
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     // Empty memory is "nothing yet": the PC sent no record at all.
     Assert.Equal(sent, service.Segments);
     Assert.Equal(CloudSyncPhase.Level, pc.Engine.State().Phase);
@@ -111,7 +111,7 @@ public sealed class CloudMemoryJoinTests : IDisposable
     Assert.Equal(0, pc.Adapter.WaitingCount);
 
     // The Macs see nothing new: same files, same labels, nothing listed.
-    await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.Equal(macFiles, Snapshot(memA));
     Assert.Equal(macFiles, Snapshot(memB));
     Assert.Equal(200, memA.Rows("notes").Count);
@@ -119,7 +119,7 @@ public sealed class CloudMemoryJoinTests : IDisposable
 
     // The PC restarts from its own disk: still nothing to send, nothing lost.
     var again = MakePc();
-    await again.Engine.SyncAsync(default);
+    await again.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
     Assert.Equal(macFiles, Snapshot(again.Memory));
     Assert.Equal(200, again.Memory.Rows("notes").Count);
@@ -137,8 +137,8 @@ public sealed class CloudMemoryJoinTests : IDisposable
     disk.Flush();
 
     var pc = MakePc();
-    await pc.Engine.SyncAsync(default);
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     // The Cloud's text and value are used on the PC; the PC's own are kept and listed (rule J: a joiner's first copy loses).
     Assert.Equal(macFiles, Snapshot(pc.Memory));
     Assert.Equal("3", Value(pc.Memory, "tidy.hour"));
@@ -146,7 +146,7 @@ public sealed class CloudMemoryJoinTests : IDisposable
     Assert.Equal(2, pc.Adapter.OtherVersions.Count);
 
     // The PC's own copies travel as baselines: the Macs keep theirs in use, no second live file appears.
-    await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.Equal(macFiles, Snapshot(memA));
     Assert.Equal(macFiles, Snapshot(memB));
     Assert.Equal("3", Value(memA, "tidy.hour"));
@@ -156,7 +156,7 @@ public sealed class CloudMemoryJoinTests : IDisposable
 
     // And everyone is level afterwards: another round sends nothing.
     var sent = service.Segments;
-    await pc.Engine.SyncAsync(default); await a.Engine.SyncAsync(default); await b.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default); await a.Engine.SettledRoundAsync(default); await b.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
   }
 
@@ -165,7 +165,7 @@ public sealed class CloudMemoryJoinTests : IDisposable
   {
     var (_, _, memA, _) = await TwoMacs();
     var pc = MakePc();
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     var text = Text(pc.Memory, "hoot/notes/a-5.md");
     Assert.NotEmpty(text);
 
@@ -187,9 +187,9 @@ public sealed class CloudMemoryJoinTests : IDisposable
     // A file gone from the PC's folder by hand (two looks 3 s apart) never travels: "Not on this PC", Cloud keeps it.
     var sent = service.Segments;
     File.Delete(Path.Combine(scratch, "memory", "files", "hoot", "notes", "a-6.md"));
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     service.Now += 4_000;
-    await pc.Engine.SyncAsync(default);
+    await pc.Engine.SettledRoundAsync(default);
     Assert.Equal(sent, service.Segments);
     Assert.NotEmpty(Text(memA, "hoot/notes/a-6.md"));
     Assert.Equal(CloudLocalMark.NotOnThisPc, Assert.Single(await pc.Adapter.NotHereAsync()).Mark);

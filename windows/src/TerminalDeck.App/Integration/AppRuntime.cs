@@ -96,6 +96,9 @@ public sealed partial class AppRuntime : IAsyncDisposable
   }
   public async Task InitializeAsync()
   {
+    try { TerminalDeck.Keeper.KeeperIdleClose.CancelPending(Path.Combine(Root.DirectoryPath, "keeper")); }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    { System.Diagnostics.Trace.TraceWarning("A previous idle keeper close request could not be cleared."); }
     foreach (var provider in new[] { "claude", "codex", "gemini" })
       await Accounts.EnsureDefaultAsync(provider, StableChannel.IsStable(AppContext.BaseDirectory) && !StableChannel.IsLegacyRoot(Root, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)));
     foreach (var account in Accounts.List())
@@ -127,6 +130,7 @@ public sealed partial class AppRuntime : IAsyncDisposable
       if (handover.Active) throw new IOException("Terminal Deck is updating. Your sessions reopen after the update.");
       Keeper = await KeeperConnection.AttachAsync(Root, KeeperExecutable);
       Keeper.Opening = OpeningInFolder;
+      Keeper.Preparing = PrepareTerminalLaunch;
       if (Chats is null)
       {
         Chats = await WindowsChatSessionsClient.ConnectAsync(Root, KeeperCredentials.GetOrCreate(Root));
@@ -136,10 +140,41 @@ public sealed partial class AppRuntime : IAsyncDisposable
       }
       else await Chats.RefreshAsync();
     }, observedGeneration);
+  private bool providerActivityRecovered;
+  private readonly SemaphoreSlim providerRecoveryGate = new(1, 1);
   public async Task RefreshSessionsAsync()
   {
     var response = await Keeper.ListAsync();
-    Volatile.Write(ref sessions, response.Sessions?.ToArray() ?? []);
+    var rows = response.Sessions?.ToArray() ?? [];
+    if (!Volatile.Read(ref providerActivityRecovered))
+    {
+      await providerRecoveryGate.WaitAsync();
+      try
+      {
+        // An overlapping refresh must not overwrite the first owner's notice
+        // snapshot after its TryAdd calls already populated the shared cache.
+        if (!providerActivityRecovered)
+        {
+          // Hydrate status before publishing the first header/list/phone snapshot.
+          // A hook that races this observation is already in the cache and wins.
+          var observedAt = DateTimeOffset.UtcNow;
+          var recovered = new System.Collections.Concurrent.ConcurrentDictionary<string, TerminalDeck.Core.Hooks.ProviderHookEvent>();
+          RecoveredProviderActivity.SeedSaved(recovered, rows, Path.Combine(Root.DirectoryPath, "hooks", "observations"), observedAt);
+          try
+          {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            var activity = await Keeper.ActivityAsync(deadline.Token);
+            RecoveredProviderActivity.Seed(recovered, rows, activity.Activity ?? [], observedAt);
+          }
+          catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException)
+          { System.Diagnostics.Trace.TraceWarning("The initial provider activity could not be read; session status will follow its next observation."); }
+          initiallyRecoveredProviderEvents = recovered.Where(pair => HookSessionEvents.TryAdd(pair.Key, pair.Value)).ToArray();
+          Volatile.Write(ref providerActivityRecovered, true);
+        }
+      }
+      finally { providerRecoveryGate.Release(); }
+    }
+    Volatile.Write(ref sessions, rows);
     if (Chats is not null) await Chats.RefreshAsync();
     Agents.ReconcileSessions(ProjectSessions()); TaskSessionsChanged(); Changed?.Invoke();
   }
@@ -187,13 +222,14 @@ public sealed partial class AppRuntime : IAsyncDisposable
     await RefreshSessionsAsync();
   }
   private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> inputGates = [];
-  public async Task SendAsync(string id, string text)
+  public Task SendAsync(string id, string text) => SendAsync(id, text, false);
+  public async Task SendAsync(string id, string text, bool clearRestartDraft)
   {
     var gate = inputGates.GetOrAdd(id, _ => new(1)); await gate.WaitAsync();
     try
     {
       if (Chats.List().Any(c => c.Definition.Id == id)) await Chats.SendAsync(id, Guid.NewGuid().ToString(), text.TrimEnd('\r'));
-      else await Keeper.WriteAsync(id, Encoding.UTF8.GetBytes(text));
+      else await Keeper.WriteAsync(id, Encoding.UTF8.GetBytes(text), clearRestartDraft: clearRestartDraft);
     } finally { gate.Release(); }
   }
   public Task SendBrowserContextAsync(string id, string draft) =>
@@ -237,7 +273,7 @@ public sealed partial class AppRuntime : IAsyncDisposable
     }
     if (relay && !RemoteToolsEnabled) throw new InvalidOperationException("Enable remote tools first.");
     var policy = new McpCallerPolicy("ai:" + Guid.NewGuid().ToString("N"), sessionId, run?.SeatKey, mode,
-      McpCatalogue.Load().Select(t => t.Id).ToArray(), Enum.GetValues<McpTier>(), resources.ToArray(), relay);
+      McpCatalogue.Load().Select(t => t.Id).ToArray(), Enum.GetValues<McpTier>(), resources.ToArray(), relay, Scope: McpCallerScopes.AndroidScreens(parent?.Grant));
     if (parent is not null)
     {
       if (sessionId != parent.Grant.SessionId || mode != parent.Grant.PermissionMode || relay && !parent.Grant.AllowRelay)
@@ -299,7 +335,7 @@ public sealed partial class AppRuntime : IAsyncDisposable
         var run = await projectTools.StartAsync(new(null, a.TryGetProperty("projectId", out var project) ? project.GetString() : null, folder, provider, account!.Id, mode, Title: a.TryGetProperty("title", out var title) ? title.GetString() : null, Permission: permission), c, ct);
         await RefreshSessionsAsync(); return run;
       }
-      if (mode != "chat" && account is not null) account = await Accounts.RequireSignedInAsync(account.Id, ct);
+      if (mode != "chat" && account is not null) account = await Accounts.RequireForSessionAsync(account.Id, folder, ct);
       var definition = await SessionLaunch.PrepareAsync(a, account, ct);
       if (permission is not null) definition = definition with { Permission = SessionStartPermission.TerminalValue(permission) };
       if (definition.Cwd != folder || definition.Provider != provider || account is not null && (definition.AccountId != account.Id || definition.AccountHome != account.HomeId)) throw new McpRefusal("The launch does not match this folder and account.");
@@ -514,7 +550,11 @@ public sealed partial class AppRuntime : IAsyncDisposable
     TerminalDeck.Core.Accounts.SignInRenewal.Patience);
   internal void ReleaseIdleStableKeeper()
   {
-    if (!StableChannel.IsStable(AppContext.BaseDirectory) || Keeper is null) return;
+    if (!StableChannel.IsStable(AppContext.BaseDirectory)) return;
+    try { TerminalDeck.Keeper.KeeperIdleClose.Request(Path.Combine(Root.DirectoryPath, "keeper")); }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+    { System.Diagnostics.Trace.TraceWarning("The idle keeper close request could not be saved; the existing service was left running."); }
+    if (Keeper is null) return;
     // Closed has no async deferral. Complete this tiny IO exchange before WinUI
     // ends the last window's message loop; no UI work runs on the worker thread.
     Task.Run(async () =>

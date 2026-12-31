@@ -66,7 +66,7 @@ public sealed class CloudRecordsDeleteRuleTests : IDisposable
     kinds.ConfigureDeleteRule(() => peer.Open, Name, () => peer.Ahead is { } ahead ? service.Now + ahead : null);
     return peer;
   }
-  private static async Task Sync(params Peer[] peers) { foreach (var p in peers) await p.Engine.SyncAsync(default); }
+  private static async Task Sync(params Peer[] peers) { foreach (var p in peers) await p.Engine.SettledRoundAsync(default); }
   /// Two devices level with each other.
   private async Task<(Peer A, Peer B)> Two(bool open = true, CloudDeleteWitnessSlot? witnessA = null, Action<Peer>? before = null)
   {

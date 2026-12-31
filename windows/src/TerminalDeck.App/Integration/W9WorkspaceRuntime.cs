@@ -39,7 +39,7 @@ public sealed partial class AppRuntime
     {
       var desk = HootStorage.At(Root).Load() ?? Hoot.Read();
       HootPolicy.Check(grant, spec.Id, arguments, desk);
-      HootPhoneAuthority.Check(grant, spec.Id, arguments, desk, id => Remote.Trust.List().FirstOrDefault(d => d.Id == id), PhoneHootHas, spec.Tier);
+      HootPhoneAuthority.Check(grant, spec.Id, arguments, desk, Remote.Trust.CurrentDevice, PhoneHootHas, spec.Tier);
     }
     if (ServersMcp.Specs.Any(s => s.Id == spec.Id) && (serverTools is null || !serverTools.Preflight(grant, spec, arguments)))
       throw new McpRefusal("This server action is outside the caller's current access.");
@@ -89,10 +89,13 @@ public sealed partial class AppRuntime
     if (state.ChatId != chatId || state.Settings is not { } settings || LocalToolAddress is null) throw new McpRefusal("Hoot's conversation is no longer current.");
     var callerId = "hoot:" + chatId;
     var phone = HootPhoneAuthority.Device(state);
-    var phoneDevice = phone is null ? null : Remote.Trust.List().FirstOrDefault(d => d.Id == phone);
+    var phoneDevice = phone is null ? null : Remote.Trust.CurrentDevice(phone);
     if (phone is not null && (phoneDevice is null || phoneDevice.Access != TerminalDeck.Core.Remote.PhoneAccess.Full && HootPhoneAuthority.Source(state)?.Restricted != true))
       throw new McpRefusal("This phone’s earlier Hoot authority was retired. Start a new scoped turn.");
     var phoneAccess = phoneDevice?.Access;
+    var phoneOwner = phoneDevice?.IsOwner;
+    if (phoneDevice is not null && !PhoneHootGrants.Allows(phoneDevice, state))
+      throw new McpRefusal("Hoot is no longer shared with this phone.");
     var fullAuthority = phone is null || phoneAccess == TerminalDeck.Core.Remote.PhoneAccess.Full;
     lock (hootConnections)
     {
@@ -109,7 +112,7 @@ public sealed partial class AppRuntime
       {
         var current = HootStorage.At(Root).Load();
         return current?.ChatId == chatId && current.Settings == settings && HootPhoneAuthority.Device(current) == phone &&
-          (phone is null || Remote.Trust.List().Any(d => d.Id == phone && d.Access == phoneAccess && PhoneHootGrants is not null && PhoneHootGrants.Allows(d, current))) && LocalToolAddress is not null;
+          (phone is null || Remote.Trust.CurrentDevice(phone) is { } d && d.Access == phoneAccess && d.IsOwner == phoneOwner && PhoneHootGrants is not null && PhoneHootGrants.Allows(d, current)) && LocalToolAddress is not null;
       });
       HootToolConnection.Save(Root, chatId, new(LocalToolAddress.AbsoluteUri, registration.Token));
       hootConnections.Add(chatId, registration);

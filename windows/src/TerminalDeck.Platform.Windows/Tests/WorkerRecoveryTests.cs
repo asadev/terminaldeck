@@ -10,7 +10,7 @@ namespace TerminalDeck.Platform.Windows.Tests;
 public sealed class WorkerRecoveryTests
 {
   private static string Executable => Environment.GetEnvironmentVariable("TD_KEEPER_EXE") ?? throw new InvalidOperationException("Set TD_KEEPER_EXE.");
-  private static AppDataRoot Root() => AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\w3-recovery-data", Guid.NewGuid().ToString("N")));
+  private static AppDataRoot Root() => AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w3-recovery-data", Guid.NewGuid().ToString("N")));
   private static SessionRecord Row(AppDataRoot root) => new(new(Guid.NewGuid().ToString(), "shell", root.DirectoryPath, "Recovery edge"), Guid.NewGuid().ToString("N"), SessionState.Starting);
   [Fact(Timeout = 45000)]
   public async Task PreparedCreateRecoversOnceAfterCrashBeforeSpawn()
@@ -32,6 +32,7 @@ public sealed class WorkerRecoveryTests
     finally { try { await adapter.QuitAsync(row.CreationKey, CancellationToken.None); } catch (IOException) { } }
   }
   [Fact(Timeout = 60000)]
+  [Trait("Group", "InstalledPackage")]
   public async Task ExitedWorkerRetainsFinalFrameAcrossSupervisorRestartAndExplicitClose()
   {
     var root = Root(); WindowsPrivateDirectory.Ensure(WorkerPaths.DirectoryFor(root));

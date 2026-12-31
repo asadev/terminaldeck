@@ -10,7 +10,7 @@ public sealed class W12McpSecretTests
   [Fact]
   public async Task SecureValueReplacementKeepsOtherValuesHiddenAndRemovalDeletesOnlyOwnedValues()
   {
-    var root = AppDataRoot.Explicit(Path.Combine(@"C:\TD-SettingsProof", "mcp-secret-" + Guid.NewGuid().ToString("N")));
+    var root = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "mcp-secret-" + Guid.NewGuid().ToString("N")));
     Directory.CreateDirectory(root.DirectoryPath);
     var store = new JsonStateStore<McpManagerState>(root, "mcp"); var vault = new WindowsCredentialStore(root);
     await using var manager = new McpManager(store, vault, root, new Commands(), new NeverConnect());

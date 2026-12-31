@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using TerminalDeck.Core.Storage;
 
 namespace TerminalDeck.Core.Accounts;
@@ -27,7 +28,7 @@ public sealed class AccountService
     {
       // Model discovery can take tens of seconds. Refresh identity immediately;
       // fetch models only when requested so login never waits behind that probe.
-      await RefreshAsync(id, ct);
+      if ((await RefreshAsync(id, ct)).SignedIn) await ClearRefusalAsync(id, ct);
     }
     catch (Exception ex) when (ex is IOException or InvalidOperationException or ArgumentException or OperationCanceledException) { }
   }
@@ -179,12 +180,68 @@ public sealed class AccountService
   public async ValueTask<AccountProfile> RequireSignedInAsync(string id, CancellationToken cancellationToken = default)
   {
     var row = await RefreshAsync(id, cancellationToken);
+    // A remembered system Claude login can be signed out while a saved copy of
+    // that same identity remains usable. Verify candidates now; never infer the
+    // identity from a display name or silently choose a different email.
+    if (!row.SignedIn && row.Provider == "claude" && row.Authentication == AccountAuthentication.Subscription &&
+        row.HomeId == AccountHomes.ExistingLogin && !string.IsNullOrWhiteSpace(row.Email))
+    {
+      var email = row.Email.Trim();
+      var preferred = Default("claude")?.Id;
+      var candidates = List("claude").Where(a => a.HomeId != AccountHomes.ExistingLogin && a.Authentication == AccountAuthentication.Subscription &&
+        string.Equals(a.Email?.Trim(), email, StringComparison.OrdinalIgnoreCase)).OrderByDescending(a => a.Id == preferred).ThenBy(a => a.Id, StringComparer.Ordinal).ToArray();
+      foreach (var candidate in candidates)
+      {
+        try
+        {
+          var verified = await RefreshAsync(candidate.Id, cancellationToken);
+          if (verified.SignedIn && string.Equals(verified.Email?.Trim(), email, StringComparison.OrdinalIgnoreCase)) return verified;
+        }
+        catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException)
+        { System.Diagnostics.Trace.WriteLine("A saved copy of the remembered Claude login could not be verified."); }
+      }
+    }
     if (!row.SignedIn)
     {
       if (row.Authentication == AccountAuthentication.ApiKey) throw new ApiAccountUnavailableException();
       throw new SignInRequiredException(row);
     }
     return row;
+  }
+
+  // Claude reads the project's settings itself. A project-owned key helper or
+  // supported provider environment is a valid way in even without CLI OAuth.
+  // Keep an explicitly selected API account's own validation unchanged.
+  public ValueTask<AccountProfile> RequireForSessionAsync(string id, string folder, CancellationToken cancellationToken = default)
+  {
+    cancellationToken.ThrowIfCancellationRequested();
+    var row = Get(id);
+    return row.Provider == "claude" && row.Authentication == AccountAuthentication.Subscription && HasProjectAuthentication(folder)
+      ? ValueTask.FromResult(row) : RequireSignedInAsync(row.Id, cancellationToken);
+  }
+  private static bool HasProjectAuthentication(string folder)
+  {
+    if (!Path.IsPathFullyQualified(folder)) return false;
+    string[] variables = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_BASE_URL"];
+    foreach (var name in new[] { "settings.json", "settings.local.json" })
+    {
+      var path = Path.Combine(folder, ".claude", name);
+      try
+      {
+        if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) continue;
+        using var stream = File.OpenRead(path);
+        if (stream.Length > 1_048_576) continue;
+        var bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes);
+        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 48 });
+        var settings = document.RootElement;
+        static bool Set(JsonElement value, string key) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(key, out var item) && item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString());
+        if (new[] { "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport" }.Any(key => Set(settings, key))) return true;
+        if (settings.ValueKind == JsonValueKind.Object && settings.TryGetProperty("env", out var environment) && variables.Any(key => Set(environment, key))) return true;
+      }
+      catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+      { System.Diagnostics.Trace.WriteLine("The project's Claude authentication settings could not be checked; the selected login will be checked instead."); }
+    }
+    return false;
   }
 
   public async ValueTask SignInAsync(string id, string folder, CancellationToken cancellationToken = default)
@@ -196,6 +253,7 @@ public sealed class AccountService
     try { InvalidateModels(row.Id); }
     finally { gate.Release(); }
     await providers[row.Provider].SignInAsync(row, folder, cancellationToken);
+    if (Get(row.Id).SignedIn) await ClearRefusalAsync(row.Id, cancellationToken);
   }
   public async ValueTask SignOutAsync(string id, CancellationToken cancellationToken = default)
   {
@@ -206,7 +264,7 @@ public sealed class AccountService
       var row = Get(id);
       if (row.Authentication == AccountAuthentication.ApiKey) throw new InvalidOperationException("This account uses an API key. Remove it, or edit its key.");
       await providers[row.Provider].SignOutAsync(row, cancellationToken);
-      Replace(row with { SignedIn = false }); InvalidateModels(row.Id);
+      Replace(row with { SignedIn = false, Refusal = null }); InvalidateModels(row.Id);
     }
     finally { gate.Release(); }
   }
@@ -233,7 +291,9 @@ public sealed class AccountService
       using var sharedLease = await EnterSharedAsync(cancellationToken);
       var row = Get(id);
       if (row.Authentication != AccountAuthentication.ApiKey) throw new ArgumentException("Choose an API-key account.");
-      var next = row with { SignedIn = configured, CredentialReference = credentialReference };
+      // Checking the same saved key (including a failed network check) is not a new sign-in.
+      var next = row with { SignedIn = configured, CredentialReference = credentialReference,
+        Refusal = configured && credentialReference != row.CredentialReference ? null : row.Refusal };
       Replace(next); InvalidateModels(row.Id); return next;
     }
     finally { gate.Release(); }
@@ -267,6 +327,29 @@ public sealed class AccountService
       if (inUse(row.Id)) throw new InvalidOperationException("This account is still used by a session. Switch that session first.");
       Save(state with { Accounts = state.Accounts.Where(a => a.Id != row.Id).ToArray(), Aliases = state.Aliases.Where(a => a.Into != row.Id).ToArray(), Defaults = state.Defaults.Where(d => d.AccountId != row.Id).ToArray() });
       InvalidateModels(row.Id);
+    }
+    finally { gate.Release(); }
+  }
+  public async ValueTask NoteChatOutcomeAsync(string id, string? error, bool answered, DateTimeOffset at, CancellationToken ct = default)
+  {
+    await gate.WaitAsync(ct);
+    try
+    {
+      using var sharedLease = await EnterSharedAsync(ct);
+      var row = Get(id);
+      var next = AccountRefusals.After(row.Refusal, error, answered, at);
+      if (next != row.Refusal) Replace(row with { Refusal = next });
+    }
+    finally { gate.Release(); }
+  }
+  private async ValueTask ClearRefusalAsync(string id, CancellationToken ct)
+  {
+    await gate.WaitAsync(ct);
+    try
+    {
+      using var sharedLease = await EnterSharedAsync(ct);
+      var row = Get(id);
+      if (row.Refusal is not null) Replace(row with { Refusal = null });
     }
     finally { gate.Release(); }
   }

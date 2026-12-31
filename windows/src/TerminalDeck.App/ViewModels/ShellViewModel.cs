@@ -24,7 +24,7 @@ public sealed class SessionDraft(string title, string provider, string folder, S
     if (lastOutput is not null && lastOutput != output) { Unread = true; PropertyChanged?.Invoke(this, new(nameof(Unread))); }
     lastOutput = output;
   }
-  public string Title { get; private set; } = title;
+  public string Title { get; private set; } = TerminalDeck.Core.Sessions.SessionDisplayNames.For(title);
   public string Provider { get; } = provider;
   public string Folder { get; } = folder;
   public SessionPresentation Presentation { get; } = presentation;
@@ -77,13 +77,13 @@ public sealed class SessionDraft(string title, string provider, string folder, S
   public void Update(TerminalDeck.Core.Chats.ChatRecord row)
   {
     ObserveOutput(row.Events.Length.ToString() + ":" + row.Events.LastOrDefault()?.Text);
-    Title = row.Definition.Title; State = row.Ended ? "ended" : row.Busy ? "working" : row.WaitingSince is not null ? "needs-input" : row.Problem is not null ? "needs attention" : "chat";
+    Title = TerminalDeck.Core.Sessions.SessionDisplayNames.For(row.Definition.Title, row.HasCustomTitle); State = row.Ended ? "ended" : row.Busy ? "working" : row.WaitingSince is not null ? "needs-input" : row.Problem is not null ? "needs attention" : "chat";
     PropertyChanged?.Invoke(this, new(nameof(Title))); PropertyChanged?.Invoke(this, new(nameof(Label))); PropertyChanged?.Invoke(this, new(nameof(State)));
   }
   public void Update(TerminalDeck.Core.Sessions.SessionRecord row)
   {
     ObserveOutput(row.Replay);
-    Title = row.Definition.Title; State = row.State.ToString().ToLowerInvariant();
+    Title = TerminalDeck.Core.Sessions.SessionDisplayNames.For(row.Definition.Title); State = row.State.ToString().ToLowerInvariant();
     PropertyChanged?.Invoke(this, new(nameof(Title))); PropertyChanged?.Invoke(this, new(nameof(Label))); PropertyChanged?.Invoke(this, new(nameof(State)));
   }
 }

@@ -3,6 +3,60 @@ namespace TerminalDeck.Core.Cloud;
 // "Automatically, with my account" (owner, 13 Nov; the Mac's trustByAccount / stopTrusting / trustChangedKey).
 public sealed partial class CloudTrustStore
 {
+  public sealed record HistoricalRegistration(string DeviceId, CloudPublicJwk SignPublicJwk, string Status, long? RegisteredAt = null,
+    long? RemovedAt = null, string? SupersededBy = null, long? SupersededAt = null);
+  private Dictionary<string, CloudHistoricalDeviceKey> historical = new(StringComparer.Ordinal);
+  /// Retired registration history is bounded verification authority only; it never adds current trust.
+  public void RememberHistoricalDevices(IReadOnlyList<HistoricalRegistration> rows)
+  {
+    lock (gate)
+    {
+      var stored = List(); var found = new Dictionary<string, CloudHistoricalDeviceKey>(StringComparer.Ordinal);
+      var byId = rows.GroupBy(r => r.DeviceId).ToDictionary(g => g.Key, g => g.ToArray());
+      var byKey = rows.GroupBy(r => CloudDeviceCode.KeyId(r.SignPublicJwk)).ToArray();
+      foreach (var row in rows)
+      {
+        if (!CloudDeviceCode.IsDeviceId(row.DeviceId) || byId[row.DeviceId].Length != 1 || CloudDeviceCode.KeyId(row.SignPublicJwk) is not { } keyId
+          || byKey.First(g => g.Key == keyId).Count() != 1 || stored.Devices.Any(d => d.DeviceId != row.DeviceId && d.KeyId == keyId)) continue;
+        var known = stored.Devices.FirstOrDefault(d => d.DeviceId == row.DeviceId);
+        if (known is not null && known.KeyId != keyId) continue;
+        if (row.Status != "revoked" && row.RemovedAt is null && row.SupersededBy is null) continue;
+        var stops = new List<long>();
+        if (row.RemovedAt is { } removed) { if (removed <= 0) continue; stops.Add(removed); }
+        else if (row.SupersededBy is null) continue;
+        if (row.SupersededBy is { } replacement)
+        {
+          if (!byId.TryGetValue(replacement, out var newer) || newer.Length != 1 || newer[0].RegisteredAt is not > 0) continue;
+          var replaced = row.SupersededAt ?? newer[0].RegisteredAt!.Value;
+          if (replaced <= 0) continue;
+          stops.Add(replaced);
+        }
+        if (known?.StopReason == "removed") { if (known.StoppedAt is not > 0) continue; stops.Add(known.StoppedAt.Value); }
+        var stop = stops.Min();
+        if (row.RegisteredAt is { } start && (start <= 0 || stop <= start)) continue;
+        found[row.DeviceId] = new(row.SignPublicJwk, row.RegisteredAt, stop);
+      }
+      historical = found;
+    }
+  }
+  public void ClearHistoricalDevices() { lock (gate) historical.Clear(); }
+  public CloudHistoricalDeviceKey? HistoricalSigningKey(string deviceId)
+  {
+    lock (gate)
+    {
+      try
+      {
+        var stored = List();
+        if (!historical.TryGetValue(deviceId, out var key)) return null;
+        var known = stored.Devices.FirstOrDefault(d => d.DeviceId == deviceId);
+        if (known is not null && known.SignKey != key.Key) return null;
+        if (known?.StopReason == "removed")
+          return known.StoppedAt is > 0 ? key with { StoppedAt = Math.Min(key.StoppedAt, known.StoppedAt.Value) } : null;
+        return key;
+      }
+      catch (CloudTrustRefusal) { return null; }
+    }
+  }
   /// Every row a dialog could offer (new, readable key, no same-code or same-key alarm, not removed) that this PC has
   /// NEVER listed is added with the key the service reports, `how: account`. A device already listed (trusted, or
   /// stopped by the person's Remove) is never touched: a changed key is not re-trusted here and a removed device does

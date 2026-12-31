@@ -11,6 +11,7 @@ public sealed partial class OtherComputersService
 {
   private readonly ConcurrentDictionary<string, byte> retrying = new();
   private readonly ConcurrentDictionary<string, byte> wanted = new();
+  private readonly ConcurrentDictionary<string, byte> approvalRefusals = new();
   private readonly CancellationTokenSource lifetime = new();
   private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> creating = new();
   private readonly ConcurrentDictionary<string, ComputerServices> services = new();
@@ -86,7 +87,7 @@ public sealed partial class OtherComputersService
   public void RequireCapability(string id, string capability)
   {
     RequireRemoteAccess();
-    var row = List().FirstOrDefault(c => c.Id == id);
+    var row = Connection(id);
     if (row?.State != "Online" || !row.Capabilities.Contains(capability)) throw new InvalidOperationException("This computer does not currently grant " + capability + ".");
   }
   public async Task<JsonElement> CreateSessionAsync(string id, JsonObject fields, CancellationToken ct = default)
@@ -158,7 +159,7 @@ public sealed partial class OtherComputersService
   }
   public void Nudge()
   {
-    foreach (var id in wanted.Keys) if (!List().Any(c => c.Id == id && c.State is "Online" or "Connecting")) ScheduleReconnect(id);
+    foreach (var id in wanted.Keys) if (Connection(id)?.State is not ("Online" or "Connecting")) ScheduleReconnect(id);
   }
   private void NetworkChanged(object? sender, System.Net.NetworkInformation.NetworkAvailabilityEventArgs e)
   {
@@ -166,8 +167,8 @@ public sealed partial class OtherComputersService
   }
   private void ScheduleReconnect(string id)
   {
-    if (!RemoteAllowed) return;
-    if (List().Any(c => c.Id == id && c.State == "Online")) return;
+    if (!RemoteAllowed || approvalRefusals.ContainsKey(id)) return;
+    if (Connection(id)?.State == "Online") return;
     FailRequests(id);
     if (lifetime.IsCancellationRequested || !wanted.ContainsKey(id) || !retrying.TryAdd(id, 0)) return;
     _ = RetryAsync();
@@ -176,10 +177,10 @@ public sealed partial class OtherComputersService
       try
       {
         var attempt = 0;
-        while (RemoteAllowed && wanted.ContainsKey(id) && !lifetime.IsCancellationRequested)
+        while (RemoteAllowed && wanted.ContainsKey(id) && !approvalRefusals.ContainsKey(id) && !lifetime.IsCancellationRequested)
         {
           await Task.Delay(TimeSpan.FromSeconds(Math.Min(30, Math.Pow(2, Math.Min(attempt++, 5)))), lifetime.Token);
-          try { await ConnectAsync(id, lifetime.Token); return; }
+          try { await ConnectAsync(id, lifetime.Token, automatic: true); return; }
           catch (Exception ex) when (ex is not OutOfMemoryException && !lifetime.IsCancellationRequested) { }
         }
       }

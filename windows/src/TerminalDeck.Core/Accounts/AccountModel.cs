@@ -2,7 +2,7 @@ namespace TerminalDeck.Core.Accounts;
 
 public enum AccountAuthentication { Subscription, ApiKey }
 public sealed record AccountProfile(string Id, string Provider, string Name, string? Email, AccountAuthentication Authentication,
-  bool SignedIn, string HomeId, string? CredentialReference = null, bool ShareHistory = false, string? Color = null, string? Plan = null);
+  bool SignedIn, string HomeId, string? CredentialReference = null, bool ShareHistory = false, string? Color = null, string? Plan = null, AccountRefusal? Refusal = null);
 // The account dot colours offered in Coding AIs (named tokens, drawn from the app palette).
 public static class AccountColors
 {

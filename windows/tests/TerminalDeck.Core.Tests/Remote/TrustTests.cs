@@ -5,6 +5,20 @@ namespace TerminalDeck.Core.Tests.Remote;
 public sealed class TrustTests
 {
   [Fact]
+  public void OwnerIdentityComesFromAuthenticatedAdmissionAndNeverFromFullGuestAccess()
+  {
+    var trust = new DeviceTrust(new TestTrustStore()); using var phone = NoiseIdentity.Generate();
+    var guest = trust.Redeem(trust.Pairing.Create().Code, "Guest", "ios", phone.PublicKey); trust.Approve(guest.DeviceId, PhoneAccess.Full);
+    Assert.False(trust.Authenticate(guest.Credential, phone.PublicKey).IsOwner);
+    Assert.False(trust.CurrentDevice(guest.DeviceId)!.IsOwner);
+    Assert.Null(trust.CurrentDevice("reach-unadmitted"));
+    trust.AdmitReachChannel("owner", new("owner", "Own phone", "ios", phone.PublicKey, false));
+    Assert.True(trust.AuthenticateReach("owner", "reach:owner", phone.PublicKey).IsOwner);
+    Assert.True(trust.CurrentDevice("reach-owner")!.IsOwner);
+    trust.DropReachDevices(null); Assert.Null(trust.CurrentDevice("reach-owner"));
+    var browser = trust.EnrollLocalWeb("Own browser"); Assert.True(trust.CurrentDevice(browser.DeviceId)!.IsOwner);
+  }
+  [Fact]
   public void PairingDoesNotApproveAndAStoredDeviceSurvivesRestart()
   {
     var store = new TestTrustStore(); var trust = new DeviceTrust(store);

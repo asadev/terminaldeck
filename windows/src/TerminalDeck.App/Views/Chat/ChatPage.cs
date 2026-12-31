@@ -198,7 +198,7 @@ public sealed partial class ChatPage : Grid, IAsyncDisposable
     PrepareUnread(nearBottom);
     messageElements.Clear();
     UpdateSearchMatches();
-    title.Text = Model.Snapshot.Definition.Title;
+    title.Text = TerminalDeck.Core.Sessions.SessionDisplayNames.For(Model.Snapshot.Definition.Title, Model.Snapshot.HasCustomTitle);
     var desired = new List<UIElement>();
     var rows = Model.Rows;
     if (searchWindowStart is null && rows.Count > visibleMessages) desired.Add(earlierMessages ??= Button("Show earlier messages", () => { visibleMessages += 200; Render(); return Task.CompletedTask; }));
@@ -400,7 +400,7 @@ public sealed partial class ChatPage : Grid, IAsyncDisposable
       actions.Children.Add(Button("Switch account", () => { ShowAccounts(); return Task.CompletedTask; }));
       if (Model.Snapshot.Messages.Any(m => m.State == ChatMessageState.Failed)) actions.Children.Add(Button("Retry message", () => Model.RetryAsync()));
     }
-    else if (text.StartsWith("Not signed in", StringComparison.Ordinal) || Model.Accounts.FirstOrDefault(a => a.Id == Model.Snapshot.Definition.AccountId)?.Authentication == TerminalDeck.Core.Accounts.AccountAuthentication.ApiKey && text.Contains("API key", StringComparison.OrdinalIgnoreCase))
+    else if (text == TerminalDeck.Core.Accounts.AccountRefusals.SignIn || text.StartsWith("Not signed in", StringComparison.Ordinal) || Model.Accounts.FirstOrDefault(a => a.Id == Model.Snapshot.Definition.AccountId)?.Authentication == TerminalDeck.Core.Accounts.AccountAuthentication.ApiKey && text.Contains("API key", StringComparison.OrdinalIgnoreCase))
     {
       actions.Children.Add(AccountRenewalButton());
       if (Model.Snapshot.Messages.Any(m => m.State == ChatMessageState.Failed)) actions.Children.Add(Button("Retry message", () => Model.RetryAsync()));

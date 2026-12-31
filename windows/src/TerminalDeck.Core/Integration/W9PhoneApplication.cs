@@ -44,8 +44,9 @@ public sealed class W9PhoneHootGrants(IStateStore<W9PhoneHootGrantState> store)
   }
   public bool Allows(ApprovedDevice device, HootState hoot)
   {
-    lock (gate) return hoot.Settings is { } settings && state.Grants.Any(g => g.DeviceId == device.Id && g.Enabled &&
-      g.AccountId == settings.AccountId && ProjectPaths.Equal(g.Folder, settings.Folder));
+    lock (gate) return hoot.Settings is { } settings &&
+      (device.IsOwner && device.Access == PhoneAccess.Full || state.Grants.Any(g => g.DeviceId == device.Id && g.Enabled &&
+      g.AccountId == settings.AccountId && ProjectPaths.Equal(g.Folder, settings.Folder)));
   }
 }
 

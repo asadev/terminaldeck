@@ -459,6 +459,6 @@ public sealed partial class TerminalRedrawTests
     // Real recordings through the console host: its own painting is not taken for new text.
     var before = TerminalRedraw.Before.Read([new(Recorded["before"], Wide)])!;
     TerminalRedraw.Compose(before, Narrow, 1000, Recorded["narrowTall"], true, Recorded["narrow"], "", out _, out var measure);
-    Assert.Equal(0, measure.Kept); Assert.Equal(0, measure.Copies); Assert.Equal(Shown(Recorded["before"], Wide).Length, measure.Old);
+    Assert.True(measure.Kept == 0, measure.Line); Assert.Equal(0, measure.Copies); Assert.Equal(Shown(Recorded["before"], Wide).Length, measure.Old);
   }
 }

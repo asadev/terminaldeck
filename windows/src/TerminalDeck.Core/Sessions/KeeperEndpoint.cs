@@ -37,10 +37,11 @@ public sealed class KeeperEndpoint(SessionKeeper keeper, ReadOnlyMemory<byte> se
         return new(Success: true);
       case "forget-held": await keeper.ForgetHeldAsync(Id(request), cancellationToken); return new(Success: true);
       case "reopen": return new(Session: await keeper.ReopenAsync(Id(request), cancellationToken));
+      case "start-again": return new(Session: await keeper.StartAgainAsync(Id(request), cancellationToken));
       case "create": return new(Session: await keeper.CreateAsync(request.Launch ?? throw new ArgumentException("Choose a session to create."), cancellationToken));
       case "account-rollback": return new(Session: await keeper.RollbackAccountAsync(request.Launch ?? throw new ArgumentException("Choose the original account."), request.Transaction ?? "", cancellationToken));
       case "account": return new(Session: await keeper.SwitchAccountAsync(request.Launch ?? throw new ArgumentException("Choose an account."), request.Revision ?? -1, request.Transaction ?? "", cancellationToken));
-      case "write": await keeper.WriteAsync(Id(request), keeper.Instance, request.Bytes ?? throw new ArgumentException("Choose input to send."), cancellationToken); break;
+      case "write": await keeper.WriteAsync(Id(request), keeper.Instance, request.Bytes ?? throw new ArgumentException("Choose input to send."), cancellationToken, request.ClearRestartDraft); break;
       case "resize": await keeper.ResizeAsync(Id(request), keeper.Instance, new TerminalSize(request.Cols ?? 0, request.Rows ?? 0), cancellationToken); break;
       case "conversation": await keeper.UpdateConversationAsync(Id(request), request.Conversation ?? throw new ArgumentException("Choose a conversation."), cancellationToken); break;
       case "rename": await keeper.RenameAsync(Id(request), request.Title ?? throw new ArgumentException("Choose a title."), cancellationToken); break;

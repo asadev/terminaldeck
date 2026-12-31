@@ -76,6 +76,12 @@ public partial class App : Application
         window.AppWindow.Show(false);
         return;
       }
+      if (DevelopmentRun && Environment.GetEnvironmentVariable("TD_W31_BROWSER_COMPONENT_PROOF") == "1")
+      {
+        window = new Verification.W31BrowserComponentProofWindow(root);
+        window.AppWindow.Show(false);
+        return;
+      }
       // Explicit component proof branches before accounts, keeper, hooks and shared activation pointers.
       if (DevelopmentRun && Environment.GetEnvironmentVariable("TD_C_PARITY_PROOF") is { } cPictures)
       {
@@ -90,7 +96,9 @@ public partial class App : Application
       {
         try
         {
-          window = new Views.UmerPortsProofWindow(root, proof);
+          window = File.Exists(Path.Combine(root.DirectoryPath, ".w31-pc-review"))
+            ? new Verification.W31PcReviewWindow(root, proof)
+            : new Views.UmerPortsProofWindow(root, proof);
           window.AppWindow.Show(false);
         }
         catch (Exception error) when (error is not OutOfMemoryException)

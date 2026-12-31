@@ -109,15 +109,29 @@ public static class CloudChatsContents
     CloudChatsDeleteOwner.Item DeleteItem);
   public const string NoProject = "Independent";
   public const string EarlierChats = "Earlier chats";
+  public static IReadOnlyList<CloudSessionsRead.Row> WithLocalMetadata(IEnumerable<CloudSessionsRead.Row> rows,
+    IEnumerable<CloudChatsSession> local, Func<CloudChatsSession, CloudChats.Source> source)
+  {
+    var own = local.DistinctBy(s => s.Id).ToDictionary(s => s.Id);
+    return rows.DistinctBy(r => r.Ref).Select(row => row.Mine == true && row.SessionId is { } id && own.TryGetValue(id, out var session)
+      ? row with { Name = session.Title, LastUsedAt = CloudChats.ConversationChangedAt(source(session), (long)(row.LastUsedAt ?? 0)) } : row).ToArray();
+  }
   public static IReadOnlyList<Entry> Items(IEnumerable<CloudSessionsRead.Row> rows) => rows.Select(row =>
   {
-    var name = Plain(row.Name) ?? "Session";
+    var name = ConversationName(row.Name);
     var machine = Plain(row.MachineName) ?? "another computer";
     var place = new[] { row.Project is { Name.Length: > 0 } p ? p.Name : null, row.ClosedAt is not null ? "Earlier chat" : null }.OfType<string>().ToArray();
     var project = Plain(row.Project?.Name) ?? NoProject;
     return new Entry("sessions|" + row.Ref, name, place.Length == 0 ? null : string.Join(" · ", place), machine, (long)(row.LastUsedAt ?? row.ClosedAt ?? 0),
       row.ClosedAt is not null ? [project, EarlierChats] : [project], new CloudChatsDeleteOwner.Item(row.Ref, CloudChatsDeleteOwner.Kind, name, row.Mine == true ? row.SessionId : null));
   }).ToArray();
+  public static string ConversationName(string? text)
+  {
+    var name = Plain(text);
+    return name is null || name.StartsWith('/') || name.StartsWith('\\') || name.StartsWith("~/", StringComparison.Ordinal)
+      || name.StartsWith("file:", StringComparison.OrdinalIgnoreCase) || name.Length > 2 && char.IsAsciiLetter(name[0]) && name[1] == ':' && name[2] is '/' or '\\'
+      ? "Chat" : name;
+  }
   private static string? Plain(string? text)
   {
     var line = string.Join(' ', new string((text ?? "").Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Split(' ', StringSplitOptions.RemoveEmptyEntries));

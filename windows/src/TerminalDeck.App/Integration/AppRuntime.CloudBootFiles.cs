@@ -10,7 +10,7 @@ public sealed partial class AppRuntime
   private ICloudSyncAdapter CloudBootFilesOwner(string subject, string deviceId, Func<bool> autoAccept, CloudAnnounce announce)
   {
     var adapter = CloudBootFilesAdapter.ForAccount(CloudAccountFolder(subject), deviceId, CloudBootProjectFolders, autoAccept, announce,
-      deviceName: CloudDeviceName, thisDeviceName: Environment.MachineName);
+      deviceName: CloudDeviceName, thisDeviceName: Environment.MachineName, log: WriteCloudLog);
     // One setup for every AI (19 Nov): before each project's files are looked at (AppRuntime.AiSetup.cs).
     adapter.SetupKeeper = AlignAiSetup;
     return adapter;

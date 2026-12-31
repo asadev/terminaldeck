@@ -57,7 +57,7 @@ public sealed class CloudAccountTests : IDisposable
     Assert.Equal(22, q["callback"].Length); Assert.Equal(43, q["state"].Length); Assert.Equal(43, q["challenge"].Length);
     Assert.Equal(("windows", "OFFICE-PC"), (q["platform"], q["device"]));
     Assert.DoesNotContain("port", url.Query);
-    Assert.Single(c.Browser.Opened); Assert.Empty(c.Http.Requests); Assert.False(Directory.Exists(folder));
+    Assert.Single(c.Browser.Opened); Assert.Empty(c.Http.Requests); Assert.True(File.Exists(c.Path)); // protected pending return survives app restart
     Assert.Equal(CloudPhase.SigningIn, c.Account.Snapshot.Phase); Assert.True(c.Account.HasPendingSignIn);
     c.Account.CancelSignIn();
     Assert.Equal(CloudPhase.SignedOut, c.Account.Snapshot.Phase); Assert.False(c.Account.HasPendingSignIn);
@@ -79,7 +79,7 @@ public sealed class CloudAccountTests : IDisposable
       new Uri($"terminaldeck://cloud/return/{q["callback"]}?code={Code}&code={Code}&state={q["state"]}"),
       new Uri($"terminaldeck://elsewhere/return/{q["callback"]}?code={Code}&state={q["state"]}") })
       Assert.False(await c.Account.FinishAppReturnAsync(link));
-    Assert.Empty(c.Http.Requests); Assert.False(Directory.Exists(folder));
+    Assert.Empty(c.Http.Requests); Assert.True(File.Exists(c.Path)); // mismatched returns keep the protected pending flow
     Assert.Equal(CloudPhase.SigningIn, c.Account.Snapshot.Phase); Assert.True(c.Account.HasPendingSignIn);
     Assert.Equal(7, c.Log.Count);
     Assert.All(c.Log, line => Assert.StartsWith("cloud sign-in: return to app failed: ", line));

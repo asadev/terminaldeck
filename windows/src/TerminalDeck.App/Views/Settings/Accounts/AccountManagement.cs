@@ -107,13 +107,16 @@ public sealed partial class SettingsPane
   {
     var api = account.Authentication == AccountAuthentication.ApiKey;
     var connection = api ? runtime.ApiAccounts.Read(account.Id) : null;
-    var ready = api ? ApiAccountService.CanUse(connection) : account.SignedIn;
+    var ready = AccountRefusals.Ready(api ? ApiAccountService.CanUse(connection) : account.SignedIn, account.Refusal);
     var state = api ? connection?.CheckState switch
     {
       "valid" => "Valid key", "invalid" => "Invalid key", "no-access" => "No access", "needs-key" => "Needs key", "unreadable" => "Windows could not open the key", "unavailable" => "Couldn’t check key", _ => connection?.Configured == true ? "Key not checked" : "Needs key"
     } : account.SignedIn ? "Signed in" : "Needs sign-in";
+    if (account.Refusal is not null) state = "Needs attention";
     var plan = api ? "API key" : string.IsNullOrWhiteSpace(account.Plan) ? null : PlanName(account.Plan);
     var info = new List<string>();
+    if (account.Refusal is { } refusal)
+      info.Add((AccountRefusals.Line(refusal.Reason) ?? "The provider refused this account.") + " · " + refusal.At.ToLocalTime().ToString("g"));
     if (!api && account.Email is not null) info.Add(account.Email);
     if (api && connection is not null)
       info.Add(ApiKinds.For(account.Provider).FirstOrDefault(k => k.Kind == connection.Kind).Name + (connection.CheckedAt is { } at ? " · Checked " + at.ToLocalTime().ToString("g") : ""));

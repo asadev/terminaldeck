@@ -311,4 +311,26 @@ public sealed class W9PhoneTests
     Assert.False(grants.Allows(device, state with { Settings = state.Settings! with { AccountId = "different" } }));
     Assert.False(grants.Allows(device, state with { Settings = state.Settings! with { Folder = "C:/Work/Other" } }));
   }
+  [Fact] public async Task OwnAccountPhoneUsesHootWithoutGuestGrantWhileGuestAndRevocationStayEnforced()
+  {
+    var trust = new DeviceTrust(new TrustStore()); var hoot = new Hoot();
+    var grants = new W9PhoneHootGrants(new Store<W9PhoneHootGrantState>(new([])));
+    var admission = new ReachAdmission("fixture-owner", "Own phone", "ios", Enumerable.Repeat((byte)8, 32).ToArray(), false);
+    var admitted = true; trust.SetReachJudge(this, _ => admitted); trust.AdmitReachChannel("owner", admission);
+    var owner = trust.AuthenticateReach("owner", admission.HelloToken, admission.ReachKey);
+    Assert.Empty(trust.List()); Assert.True(trust.CurrentDevice(owner.Id)!.IsOwner);
+    Assert.True(trust.RequireSameAuthority(owner).IsOwner);
+    Assert.Throws<PhoneRefusal>(() => trust.RequireSameAuthority(owner with { IsOwner = false }));
+    Assert.True(grants.Allows(trust.CurrentDevice(owner.Id)!, hoot.Read()));
+    using var app = new W9PhoneApplication(new PhoneLink(trust, "Fixture", "test", new Sessions()), trust, hoot, new Sessions(), grants.Allows);
+    await app.ReceiveAsync("owner", admission.ReachKey, JsonSerializer.SerializeToUtf8Bytes(new { t = "hello", protocol = 1, token = admission.HelloToken, device = new { name = "Own phone", platform = "ios" } }), default);
+    await app.ReceiveAsync("owner", admission.ReachKey, JsonSerializer.SerializeToUtf8Bytes(new { t = "hoot.say", text = "hello", clientMessageId = Guid.NewGuid().ToString() }), default);
+    Assert.Equal(owner.Id, hoot.LastSource?.DeviceId);
+    var guest = new ApprovedDevice("guest", "Guest", "ios", PhoneAccess.Full); Assert.False(grants.Allows(guest, hoot.Read()));
+    grants.Set(new(guest.Id, hoot.Read().Settings!.Folder, hoot.Read().Settings!.AccountId, true)); Assert.True(grants.Allows(guest, hoot.Read()));
+    grants.Set(new(guest.Id, hoot.Read().Settings!.Folder, hoot.Read().Settings!.AccountId, false)); Assert.False(grants.Allows(guest, hoot.Read()));
+    admitted = false; Assert.Null(trust.CurrentDevice(owner.Id));
+    Assert.Throws<PhoneRefusal>(() => trust.RequireSameAuthority(owner));
+    await Assert.ThrowsAsync<ProtocolException>(async () => await app.ReceiveAsync("owner", admission.ReachKey, JsonSerializer.SerializeToUtf8Bytes(new { t = "hoot.state" }), default));
+  }
 }

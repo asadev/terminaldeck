@@ -50,6 +50,13 @@ public sealed partial class HootPage : Grid, IDisposable
     richMessages[line.Id] = view; return view;
   }
   private int visibleMessages = 300;
+  private bool surfaceVisible = true;
+  internal void SetSurfaceVisible(bool visible)
+  {
+    if (surfaceVisible == visible) return;
+    surfaceVisible = visible;
+    if (visible) { Render(); Controls(); }
+  }
   private long renderedSequence = -1;
   private string renderedChanges = "";
   // The "/" menu's list (the shell supplies it from Hoot's chat, folder and account).
@@ -183,7 +190,7 @@ public sealed partial class HootPage : Grid, IDisposable
     Render(); Controls();
     // Hoot is set up without a setup screen: whenever the page shows with Hoot
     // unconfigured and an AI signed in (here, in Settings or a chat), connect it.
-    Loaded += async (_, _) => { await ReadyIfSignedInAsync(); Controls(); };
+    Loaded += async (_, _) => { await ReadyIfSignedInAsync(); Render(); Controls(); };
   }
   private bool AnySignedIn() => accounts().Any(a => a.SignedIn);
   private async Task ReadyIfSignedInAsync()
@@ -207,6 +214,7 @@ public sealed partial class HootPage : Grid, IDisposable
   private Border Card(UIElement child) => new() { Child = child, Style = (Style)Resources["Card"], HorizontalAlignment = HorizontalAlignment.Stretch };
   private void Controls()
   {
+    if (!surfaceVisible || !IsLoaded) return;
     var state = Model.State; status.Text = state.Status + (state.Waiting > 0 ? $" · {state.Waiting} waiting" : "");
     feedback.Text = Model.Error ?? state.Problem ?? "";
     feedback.Visibility = feedback.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
@@ -242,6 +250,7 @@ public sealed partial class HootPage : Grid, IDisposable
   }
   private void Render()
   {
+    if (!surfaceVisible || !IsLoaded) return;
     if (selectedSection != "Chat")
     {
       // Background chat tokens must not replace a focused memory editor.

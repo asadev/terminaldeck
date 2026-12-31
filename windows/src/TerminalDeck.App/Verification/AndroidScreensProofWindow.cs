@@ -17,7 +17,7 @@ using TerminalDeck.Core.Storage;
 namespace TerminalDeck.App.Verification;
 
 /// Real Android inventory, real page, isolated before AppRuntime/accounts/hooks/keeper start.
-internal sealed class AndroidScreensProofWindow : Window
+internal sealed partial class AndroidScreensProofWindow : Window
 {
   private readonly Grid host = new();
   internal AndroidScreensProofWindow(AppDataRoot data, string output)
@@ -33,6 +33,42 @@ internal sealed class AndroidScreensProofWindow : Window
         var screens = new AndroidScreensController(Path.Combine(root, "Pictures"));
         var page = new AndroidScreensPage(screens) { AppWindowForPicker = this };
         host.Width = 1600; host.Height = 860; host.Children.Add(page);
+        if (Environment.GetEnvironmentVariable("TD_ANDROID_SCREENS_W31_PROOF") == "1") {
+          if (Environment.GetEnvironmentVariable("TD_ANDROID_SCREENS_W31_BASELINE") == "1")
+            await RunW31BaselineAsync(screens, page, root, output, passed, values);
+          else await RunW31Async(screens, page, root, output, passed, values, Shot);
+          return;
+        }
+        if (Environment.GetEnvironmentVariable("TD_ANDROID_SETTINGS_STARTUP_PROOF") == "1") {
+          const string testRoot = @"C:\TD-test\w30-fix4-20261231\";
+          const string testAvd = "TD_W31_APPEARANCE_20261231";
+          if (!root.StartsWith(testRoot, StringComparison.OrdinalIgnoreCase) ||
+            Environment.GetEnvironmentVariable("TD_W30_TEST_AVD") != testAvd ||
+            Environment.GetEnvironmentVariable("ANDROID_AVD_HOME") is not { } home ||
+            !Path.GetFullPath(home).StartsWith(testRoot, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Startup proof requires its own isolated W31 AVD.");
+          var started = DateTimeOffset.UtcNow;
+          await Until(() => page.Ready && screens.Devices.Any(d => d.AvdId == "avd:" + testAvd && d.Running), "Own startup device did not arrive", 120);
+          var device = screens.Devices.Single(d => d.AvdId == "avd:" + testAvd && d.Running);
+          await Until(() => Tree(page).OfType<Button>().Any(b => AutomationProperties.GetAutomationId(b) == "ScreensAppearance") &&
+            Tree(page).OfType<Slider>().Any(s => AutomationProperties.GetAutomationId(s) == "ScreensTextSize"), "Startup settings did not become readable", 120);
+          var choice = Button(page, "ScreensAppearance");
+          var slider = Tree(page).OfType<Slider>().Single(s => AutomationProperties.GetAutomationId(s) == "ScreensTextSize");
+          var sdk = AndroidSdkBridge.Sdk() ?? throw new InvalidOperationException("SDK unavailable");
+          var adb = Path.Combine(sdk, "platform-tools", "adb.exe");
+          var appearance = Encoding.UTF8.GetString(await AndroidSdkBridge.RunAsync(adb, ["-s", AndroidSdkBridge.Serial(device.Id), "shell", "cmd", "uimode", "night"], 64_000, 12, CancellationToken.None)).Trim();
+          var size = Encoding.UTF8.GetString(await AndroidSdkBridge.RunAsync(adb, ["-s", AndroidSdkBridge.Serial(device.Id), "shell", "settings", "get", "system", "font_scale"], 64_000, 12, CancellationToken.None)).Trim();
+          var actual = AndroidSdkBridge.ParseSettings(appearance, size);
+          var label = actual.Appearance switch { "light" => "Light", "dark" => "Dark", "auto" => "Automatic", _ => throw new InvalidOperationException("Android has no real appearance value") };
+          if (!Equals(choice.Content, label) || actual.TextSize is not { } scale || Math.Abs(slider.Value - scale) > .001)
+            throw new InvalidOperationException("Page values differ from independent Android reads");
+          values["appearanceOutput"] = appearance; values["textSizeOutput"] = size;
+          values["settings"] = actual; values["appearanceLabel"] = choice.Content;
+          values["secondsToValues"] = (DateTimeOffset.UtcNow - started).TotalSeconds;
+          passed.Add("Startup Appearance and Text size present with independently verified real values; no manual refresh");
+          await Shot(page, "startup-settings", ElementTheme.Light);
+          return;
+        }
         await Until(() => page.Ready, "The Android inventory did not finish", 90);
         passed.Add("Real Android inventory read");
         var expected = Environment.GetEnvironmentVariable("TD_W30_TEST_AVD");
@@ -124,7 +160,10 @@ internal sealed class AndroidScreensProofWindow : Window
       }
       catch (Exception error) when (error is not OutOfMemoryException) {
         failures.Add(error.ToString());
-        if (host.Children.OfType<AndroidScreensPage>().SingleOrDefault() is { } failedPage) {
+        if (Tree(host).OfType<AndroidScreensPage>().FirstOrDefault() is { } diagnosticPage) values["pageActivityAtFailure"] = diagnosticPage.ActivityForProof;
+        await File.WriteAllLinesAsync(Path.Combine(output, "failure-tree.txt"), Tree(host).OfType<FrameworkElement>()
+          .Select(element => element.GetType().Name + " | " + AutomationProperties.GetAutomationId(element) + " | " + AutomationProperties.GetName(element)));
+        if (Tree(host).OfType<AndroidScreensPage>().SingleOrDefault() is { } failedPage) {
           try { await Shot(failedPage, "failure", host.ActualTheme); }
           catch (Exception captureError) when (captureError is not OutOfMemoryException) { failures.Add("Failure capture: " + captureError.Message); }
         }

@@ -4,6 +4,36 @@ using TerminalDeck.Core.Receiver;
 
 namespace TerminalDeck.Core.Tests.Cloud;
 
+public sealed class CloudArtifactSecretParityTests
+{
+  [Fact]
+  public void Ordinary_words_and_placeholders_are_not_credentials()
+  {
+    string[] ordinary = ["This page gives basic information about token validation and bearer authentication.",
+      "Authorization: Bearer YOUR_ACCESS_TOKEN_HERE", "Cookie: the browser sends it by itself.",
+      "{\"password\": \"At least 8 characters\"}", "resetPassword: '/reset/2'", "\"api_key\": \"${API_KEY_1}\""];
+    foreach (var text in ordinary) Assert.False(CloudArtifactSecrets.ContainsKnownSecret(text));
+  }
+
+  [Fact]
+  public void Contextual_values_and_short_quoted_values_are_still_detected()
+  {
+    string[] credentials = ["Authorization: Bearer a1b2c3d4e5f6g7h8", "{\"password\":\"fixture7!\"}",
+      "{\"clientSecret\":\"x9!kd83\"}", "Basic information followed by Bearer a1b2c3d4e5f6g7h8"];
+    foreach (var text in credentials) Assert.True(CloudArtifactSecrets.ContainsKnownSecret(text));
+  }
+
+  [Fact]
+  public void A_long_dashed_string_finishes_quickly_and_a_credential_at_the_end_is_found()
+  {
+    var text = string.Concat(Enumerable.Repeat("ab-", 100_000));
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    Assert.False(CloudArtifactSecrets.ContainsKnownSecret(text));
+    Assert.True(CloudArtifactSecrets.ContainsKnownSecret(text + " API_KEY='fixture123456'") );
+    Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2));
+  }
+}
+
 // Lane F: artifacts that travel, case for case the Mac's CloudArtifactsTests.swift (suites Travel, Safety, Limit,
 // OlderBuild). Two "devices" (each with its own scratch project folder, store, state and keeper) and the records passed
 // between them as the Windows sync passes them. Everything lives under this test run's own output folder.

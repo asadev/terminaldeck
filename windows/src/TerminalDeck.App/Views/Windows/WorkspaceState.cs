@@ -39,6 +39,8 @@ public sealed class WorkspaceState
   public void Reveal(string id) => closed.Remove(id);
   public IReadOnlyList<WorkspaceTab> Tabs => tabs;
   public IReadOnlyList<WorkspaceLayout> Layouts => layouts;
+  public bool ContainsPane(string owner, string host, string id) =>
+    tabs.Any(tab => tab.Id == id && tab.Host == host) && Layout(owner, host).Root?.Tabs.Contains(id) == true;
   public event Action? Changed;
   public WorkspaceState(WorkspaceSaved? saved = null, Action<WorkspaceSaved>? persist = null)
   {

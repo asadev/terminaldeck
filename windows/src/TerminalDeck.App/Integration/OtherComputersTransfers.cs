@@ -4,13 +4,20 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using TerminalDeck.Core.Mcp;
 
 namespace TerminalDeck.App.Integration;
 
 public sealed partial class OtherComputersService
 {
   private readonly ConcurrentDictionary<string, (string Transfer, CancellationTokenSource Stop)> uploads = new();
-  public async Task<JsonElement> UploadAsync(string computer, string path, string? folder, CancellationToken ct)
+  internal static async ValueTask AuthorizeUploadSourceAsync(McpCallContext context, string sourceFolder, CancellationToken ct)
+  {
+    context.Require("folders", sourceFolder);
+    await context.EnsureCurrentAsync(ct);
+    context.Require("folders", sourceFolder);
+  }
+  public async Task<JsonElement> UploadAsync(string computer, string path, string? folder, CancellationToken ct, Func<CancellationToken, ValueTask>? authorizeSource = null)
   {
     RequireCapability(computer, "upload");
     path = Path.GetFullPath(path);
@@ -26,26 +33,16 @@ public sealed partial class OtherComputersService
     if (!uploads.TryAdd(computer, (transfer, stop))) throw new InvalidOperationException("Finish or cancel this computer's current upload first.");
     try
     {
+      if (authorizeSource is not null) await authorizeSource(stop.Token);
+      // Authorization may wait. Recheck the exact spelling for links after
+      // that wait, then open once and keep that handle through every reply.
+      for (var ancestor = new FileInfo(path).Directory; ancestor is not null; ancestor = ancestor.Parent)
+        if (ancestor.LinkTarget is not null || (ancestor.Attributes & FileAttributes.ReparsePoint) != 0) throw new UnauthorizedAccessException("The source folder became a link or junction.");
+      var currentSource = new FileInfo(path);
+      if (currentSource.LinkTarget is not null || (currentSource.Attributes & FileAttributes.ReparsePoint) != 0) throw new UnauthorizedAccessException("The source file became a link.");
       await using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 24576, FileOptions.Asynchronous | FileOptions.SequentialScan);
-      var size = file.Length;
-      var begin = new JsonObject { ["name"] = Path.GetFileName(path), ["size"] = size };
-      if (!string.IsNullOrEmpty(folder)) begin["dir"] = folder;
-      await RequestAsync(computer, "upload", "upload.begin", begin, ["upload.ready"], stop.Token, "id", transfer);
-      using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-      var buffer = new byte[24576]; long sent = 0;
-      while (sent < size)
-      {
-        var amount = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, size - sent)), stop.Token);
-        if (amount == 0) throw new IOException("The file changed before it could be sent.");
-        hash.AppendData(buffer, 0, amount);
-        var ack = await RequestAsync(computer, "upload", "upload.data", new() { ["data"] = Convert.ToBase64String(buffer, 0, amount) }, ["upload.ack"], stop.Token, "id", transfer);
-        if (!ack.TryGetProperty("bytes", out var bytes) || bytes.GetInt32() != amount) throw new IOException("The receiver acknowledged the wrong number of bytes.");
-        sent += amount;
-      }
-      var digest = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
-      var receipt = await RequestAsync(computer, "upload", "upload.end", new() { ["sha256"] = digest }, ["upload.done"], stop.Token, "id", transfer);
-      if (receipt.GetProperty("bytes").GetInt64() != size || !string.Equals(Text(receipt, "sha256", ""), digest, StringComparison.OrdinalIgnoreCase)) throw new IOException("The upload receipt did not match the sent file.");
-      return receipt;
+      return await TransferSourceAsync(file, Path.GetFileName(path), folder,
+        (type, fields, replies, token) => RequestAsync(computer, "upload", type, fields, replies, token, "id", transfer), authorizeSource, stop.Token);
     }
     catch
     {
@@ -53,6 +50,34 @@ public sealed partial class OtherComputersService
       throw;
     }
     finally { uploads.TryRemove(computer, out _); }
+  }
+  internal static async Task<JsonElement> TransferSourceAsync(Stream file, string name, string? folder,
+    Func<string, JsonObject, string[], CancellationToken, Task<JsonElement>> request, Func<CancellationToken, ValueTask>? authorizeSource, CancellationToken ct)
+  {
+    var size = file.Length;
+    var begin = new JsonObject { ["name"] = name, ["size"] = size };
+    if (!string.IsNullOrEmpty(folder)) begin["dir"] = folder;
+    await request("upload.begin", begin, ["upload.ready"], ct);
+    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+    var buffer = new byte[24576]; long sent = 0;
+    while (sent < size)
+    {
+      if (authorizeSource is not null) await authorizeSource(ct);
+      ct.ThrowIfCancellationRequested();
+      var amount = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, size - sent)), ct);
+      if (amount == 0) throw new IOException("The file changed before it could be sent.");
+      if (authorizeSource is not null) await authorizeSource(ct);
+      ct.ThrowIfCancellationRequested();
+      hash.AppendData(buffer, 0, amount);
+      var ack = await request("upload.data", new() { ["data"] = Convert.ToBase64String(buffer, 0, amount) }, ["upload.ack"], ct);
+      if (!ack.TryGetProperty("bytes", out var bytes) || bytes.GetInt32() != amount) throw new IOException("The receiver acknowledged the wrong number of bytes.");
+      sent += amount;
+    }
+    var digest = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+    if (authorizeSource is not null) await authorizeSource(ct);
+    var receipt = await request("upload.end", new() { ["sha256"] = digest }, ["upload.done"], ct);
+    if (receipt.GetProperty("bytes").GetInt64() != size || !string.Equals(Text(receipt, "sha256", ""), digest, StringComparison.OrdinalIgnoreCase)) throw new IOException("The upload receipt did not match the sent file.");
+    return receipt;
   }
   public void CancelUpload(string computer) { if (uploads.TryGetValue(computer, out var upload)) upload.Stop.Cancel(); }
 
@@ -99,6 +124,15 @@ public sealed partial class OtherComputersService
     foreach (var pair in streams.Where(s => ReferenceEquals(s.Value.Reach, reach))) DropStream(pair.Key);
     try { await SendAsync(computer, new { t = "tunnel.close", id = reach.Id }); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
   }
+  private void DropConnectionPorts(string computer)
+  {
+    foreach (var pair in reaches.Where(r => r.Key.Computer == computer).ToArray())
+      if (((ICollection<KeyValuePair<(string Computer, int Port), Reach>>)reaches).Remove(pair))
+      {
+        pair.Value.Stop.Cancel(); pair.Value.Listener.Stop();
+        foreach (var stream in streams.Where(s => ReferenceEquals(s.Value.Reach, pair.Value))) DropStream(stream.Key);
+      }
+  }
   private void DropStream((string Computer, string Channel) key)
   {
     if (streams.TryRemove(key, out var stream)) { stream.Socket.Dispose(); try { stream.Credit.Release(); } catch (SemaphoreFullException) { } }
@@ -135,7 +169,12 @@ public sealed partial class OtherComputersService
       }
     }
     catch (Exception ex) when (ex is not OutOfMemoryException) { }
-    finally { DropStream((reach.Computer, ch)); try { await SendAsync(reach.Computer, new { t = "net.close", ch }); } catch (Exception ex) when (ex is not OutOfMemoryException) { } }
+    finally
+    {
+      DropStream((reach.Computer, ch));
+      if (!reach.Stop.IsCancellationRequested)
+        try { await SendAsync(reach.Computer, new { t = "net.close", ch }, reach.Stop.Token); } catch (Exception ex) when (ex is not OutOfMemoryException) { }
+    }
   }
   private async Task HandlePortAsync(string computer, JsonElement frame)
   {

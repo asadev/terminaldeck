@@ -1,8 +1,7 @@
 using System.Net;
-using System.Net.Http.Headers;
-using System.Text;
 using System.Text.Json;
 using TerminalDeck.Core.Storage;
+using TerminalDeck.Core.Mcp;
 using TerminalDeck.Platform.Windows.Integration;
 
 // Private stdio-to-HTTP adapter. Its argv contains identities and paths only.
@@ -14,8 +13,10 @@ AppDataRoot root;
 try { root = AppDataRoot.Explicit(args[1]); }
 catch (ArgumentException) { return 2; }
 var chat = args[3];
-using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(140) };
+using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+var transport = new McpHttpBridgeClient();
+using var callerGone = new CancellationTokenSource();
 string? initialize = null, keyInUse = null;
 
 async Task<ChatToolConnection?> ConnectionAsync(bool renew)
@@ -28,7 +29,7 @@ async Task<ChatToolConnection?> ConnectionAsync(bool renew)
   var saved = renew ? null : Read();
   if (saved is not null) return saved;
   // The open window provisions (or hands back) this chat's key from its live seat and permission.
-  try { await new HootToolConnection(root, TerminalDeck.Platform.Windows.KeeperCredentials.GetOrCreate(root)).PrepareAsync(chat, CancellationToken.None); }
+  try { await new HootToolConnection(root, TerminalDeck.Platform.Windows.KeeperCredentials.GetOrCreate(root)).PrepareAsync(chat, callerGone.Token); }
   catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or InvalidOperationException) { }
   return Read();
 }
@@ -37,14 +38,14 @@ async Task<ChatToolConnection?> ConnectionAsync(bool renew)
 // under the same id and answered "This request id is already running").
 async Task<(HttpResponseMessage? Response, bool Reached)> PostAsync(ChatToolConnection connection, string body)
 {
-  using var request = new HttpRequestMessage(HttpMethod.Post, connection.Url) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
-  request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", connection.Token);
-  try { return (await http.SendAsync(request), true); }
+  using var deadline = CancellationTokenSource.CreateLinkedTokenSource(callerGone.Token);
+  deadline.CancelAfter(TimeSpan.FromSeconds(McpRequestDeadline.BridgeSeconds(body)));
+  try { return (await transport.PostAsync(http, new Uri(connection.Url), connection.Token, body, deadline.Token), true); }
   catch (HttpRequestException ex) when (ex.InnerException is System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.ConnectionRefused }) { return (null, false); }
   catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or InvalidOperationException) { return (null, true); }
 }
-// The app's door keys MCP sessions by caller. A renewed key is a new caller,
-// so repeat the AI's own handshake for it before forwarding the next request.
+// A renewed key has a fresh transport identity as well as a new caller. Repeat
+// the AI's own handshake before forwarding requests on that connection.
 var handshakeGate = new SemaphoreSlim(1);
 async Task<bool> ReadyAsync(ChatToolConnection connection, string? method)
 {
@@ -77,6 +78,7 @@ async Task ForwardAsync(string line, JsonElement? id, string? method)
     if (connection is null || !await ReadyAsync(connection, method)) continue;
     last = connection;
     var (response, reached) = await PostAsync(connection, line);
+    if (callerGone.IsCancellationRequested) { response?.Dispose(); return; }
     if (response is null)
     {
       if (!reached) continue;
@@ -85,7 +87,7 @@ async Task ForwardAsync(string line, JsonElement? id, string? method)
         // Stop the app's copy of this call too; the AI gets one clear answer.
         var (cancel, _) = await PostAsync(connection, JsonSerializer.Serialize(new { jsonrpc = "2.0", method = "notifications/cancelled", @params = new { requestId = lost, reason = "timeout" } }));
         cancel?.Dispose();
-        await WriteAsync(Error(lost, "Terminal Deck did not finish this tool call within 140 seconds, so it was stopped. Try once more; a page action needs its browser window to be open."));
+        await WriteAsync(Error(lost, "Terminal Deck did not finish this tool call within " + McpRequestDeadline.BridgeSeconds(line) + " seconds, so it was stopped. Try once more; a page action needs its browser window to be open."));
       }
       return;
     }
@@ -128,5 +130,8 @@ while (await Console.In.ReadLineAsync() is { } line)
   if (method is "tools/call") calls.Add(Task.Run(() => ForwardAsync(line, id, method)));
   else await ForwardAsync(line, id, method);
 }
+// EOF is the AI leaving, not a request to keep its HTTP calls alive until their
+// deadlines. Disposing those exact requests closes their sockets at the app.
+callerGone.Cancel();
 await Task.WhenAll(calls);
 return 0;

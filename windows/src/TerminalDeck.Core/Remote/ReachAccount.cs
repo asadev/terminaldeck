@@ -48,6 +48,10 @@ public interface IReachAccountService
   Task<ReachRelayToken> RelayTokenAsync(CancellationToken ct = default);
   Task PublishAsync(ReachPresenceRecord presence, CancellationToken ct = default);
   Task WithdrawAsync(string deviceId, CancellationToken ct = default);
+  // A saved off intention belongs to its account, never whichever account
+  // happens to be signed in when an asynchronous retry resumes.
+  Task WithdrawAsync(string deviceId, string expectedAccount, CancellationToken ct = default) =>
+    SignedInAccount() == expectedAccount ? WithdrawAsync(deviceId, ct) : Task.FromException(new ReachRefusedException(ReachRefusal.OtherAccount));
   /// `POST /v1/reach/devices/remove {deviceId}`: final for that device id.
   Task RemoveDeviceAsync(string deviceId, CancellationToken ct = default);
 }
@@ -248,6 +252,7 @@ public sealed class ReachAccountDoor(ReachAccountGate gate)
 
 public enum ReachPresenceStatus { Off, SignedOut, NotEntitled, NotRegistered, Published, Failed }
 public sealed record ReachHostCard(string HostId, string HostKey, string Name);
+public sealed record ReachPresenceTarget(string Account, string DeviceId);
 
 /// Publishes this PC for its account while reach is on, and withdraws it when it is not (a machine appears only while
 /// signed in, entitled, running and switched on). The coordinator syncs every 60 s, on sign-in/out and when the switch
@@ -257,7 +262,7 @@ public sealed class ReachPresence(ReachAccountGate gate, IReachAccountService se
   public const double TokenRenewMs = 300_000;
   private readonly Func<double> now = now ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
   private readonly SemaphoreSlim one = new(1, 1);
-  private string? publishedAs;
+  private ReachPresenceTarget? publishedAs;
   private ReachRelayToken? token;
   public ReachPresenceStatus Last { get; private set; } = ReachPresenceStatus.Off;
 
@@ -271,24 +276,38 @@ public sealed class ReachPresence(ReachAccountGate gate, IReachAccountService se
   private async Task<ReachPresenceStatus> DecideAsync(CancellationToken ct)
   {
     var settings = gate.Settings();
-    if (!settings.Enabled) { await WithdrawCoreAsync().ConfigureAwait(false); return ReachPresenceStatus.Off; }
-    if (service.SignedInAccount() is null) { await WithdrawCoreAsync().ConfigureAwait(false); return ReachPresenceStatus.SignedOut; }
-    if (await gate.EntitledNowAsync(ct).ConfigureAwait(false) != true) { await WithdrawCoreAsync().ConfigureAwait(false); return ReachPresenceStatus.NotEntitled; }
-    if (service.MachineDeviceId() is not { } deviceId || host() is not { } card) { await WithdrawCoreAsync().ConfigureAwait(false); return ReachPresenceStatus.NotRegistered; }
+    if (!settings.Enabled) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return ReachPresenceStatus.Off; }
+    if (service.SignedInAccount() is not { } account) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return ReachPresenceStatus.SignedOut; }
+    if (await gate.EntitledNowAsync(ct).ConfigureAwait(false) != true) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return ReachPresenceStatus.NotEntitled; }
+    if (service.MachineDeviceId() is not { } deviceId || host() is not { } card) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return ReachPresenceStatus.NotRegistered; }
+    var target = new ReachPresenceTarget(account, deviceId);
+    if (!StillWanted(target)) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return OvertakenStatus(); }
     try
     {
+      if (publishedAs is not null && publishedAs != target)
+      { token = null; await relay.DetachAccountAsync().ConfigureAwait(false); }
       if (token is null || token.ExpiresAtMs - now() < TokenRenewMs)
       {
         var fresh = await service.RelayTokenAsync(ct).ConfigureAwait(false);
+        if (!StillWanted(target)) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return OvertakenStatus(); }
         token = fresh;
         await relay.AttachAccountAsync(fresh).ConfigureAwait(false);
       }
-      publishedAs = deviceId; // from here a later withdraw also unties the relay room
+      if (!StillWanted(target)) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return OvertakenStatus(); }
+      gate.RememberPresence(target); // before publish: a failed reply may still have arrived
+      publishedAs = target;
       await service.PublishAsync(new(deviceId, card.HostId, card.HostKey, card.Name, "windows", settings.Policy), ct).ConfigureAwait(false);
+      if (!StillWanted(target)) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return OvertakenStatus(); }
       return ReachPresenceStatus.Published;
     }
-    catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { return ReachPresenceStatus.Failed; }
+    catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+    {
+      if (!StillWanted(target)) { await WithdrawCoreAsync(ct).ConfigureAwait(false); return OvertakenStatus(); }
+      return ReachPresenceStatus.Failed;
+    }
   }
+  private bool StillWanted(ReachPresenceTarget target) => gate.Settings().Enabled && service.SignedInAccount() == target.Account && service.MachineDeviceId() == target.DeviceId;
+  private ReachPresenceStatus OvertakenStatus() => !gate.Settings().Enabled ? ReachPresenceStatus.Off : service.SignedInAccount() is null ? ReachPresenceStatus.SignedOut : ReachPresenceStatus.Failed;
 
   /// Off, signed out, not entitled or the app quitting: the record goes and the relay room is untied.
   public async Task WithdrawAsync()
@@ -297,14 +316,22 @@ public sealed class ReachPresence(ReachAccountGate gate, IReachAccountService se
     try { await WithdrawCoreAsync().ConfigureAwait(false); }
     finally { one.Release(); }
   }
-  private async Task WithdrawCoreAsync()
+  private async Task WithdrawCoreAsync(CancellationToken ct = default)
   {
     token = null;
-    if (publishedAs is not { } deviceId) return;
     publishedAs = null;
     await relay.DetachAccountAsync().ConfigureAwait(false);
-    try { await service.WithdrawAsync(deviceId).ConfigureAwait(false); }
-    catch (Exception ex) when (ex is not OutOfMemoryException) { }
+    foreach (var target in gate.PresenceTargets())
+    {
+      if (service.SignedInAccount() != target.Account) continue;
+      try
+      {
+        await service.WithdrawAsync(target.DeviceId, target.Account, ct).ConfigureAwait(false);
+        gate.ConfirmWithdrawn(target);
+      }
+      catch (Exception ex) when (ex is not OutOfMemoryException)
+      { System.Diagnostics.Trace.WriteLine("reach: withdrawal pending: " + ex.GetType().Name); }
+    }
   }
 }
 

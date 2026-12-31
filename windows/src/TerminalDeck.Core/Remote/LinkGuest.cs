@@ -37,7 +37,8 @@ public sealed class LinkGuest : IDisposable
   private readonly TaskCompletionSource endedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
   private readonly CancellationTokenSource stop = new();
   private readonly List<(string Candidate, string? Mid, int Index)> early = [];
-  private readonly List<byte[]> held = [];
+  private readonly Queue<byte[]> held = new();
+  private bool drainingControl;
   private ILinkAnswerConnection? link;
   private int remoteCandidates;
   private bool hostOnly, hostMoved, serverHost;
@@ -268,20 +269,51 @@ public sealed class LinkGuest : IDisposable
 
   private void HostMarker()
   {
-    List<byte[]> waiting;
-    lock (gate) { hostMoved = true; waiting = [.. held]; held.Clear(); }
-    foreach (var data in waiting) Take(data, LinkLane.Control);
+    lock (gate)
+    {
+      hostMoved = true;
+      if (drainingControl) return;
+      drainingControl = true;
+    }
+    DrainControl();
   }
 
   private void Arrived(byte[] data, LinkLane lane)
   {
     if (Volatile.Read(ref ended) != 0) return;
+    if (lane != LinkLane.Control) { Take(data, lane); return; }
     lock (gate)
     {
       // §5: td.ctl waits for the host's marker, unless both speak link only (§11.2).
-      if (lane == LinkLane.Control && !hostOnly && !hostMoved) { held.Add(data); return; }
+      held.Enqueue(data);
+      if (!hostOnly && !hostMoved || drainingControl) return;
+      drainingControl = true;
     }
-    Take(data, lane);
+    DrainControl();
+  }
+
+  // One consumer owns the entire hand-over, including arrivals during delivery.
+  // Delivery stays outside gate so a consumer may send/re-enter the link safely.
+  private void DrainControl()
+  {
+    try
+    {
+      while (true)
+      {
+        byte[] data;
+        lock (gate)
+        {
+          if (held.Count == 0) { drainingControl = false; return; }
+          data = held.Dequeue();
+        }
+        if (Volatile.Read(ref ended) == 0) Take(data, LinkLane.Control);
+      }
+    }
+    catch
+    {
+      lock (gate) drainingControl = false;
+      throw;
+    }
   }
 
   private void Take(byte[] data, LinkLane lane)

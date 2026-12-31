@@ -150,19 +150,8 @@ internal static class AccountPages
 
   internal static bool SignedIn(CloudSnapshot snapshot) => snapshot.Phase is CloudPhase.SignedIn or CloudPhase.Paused or CloudPhase.NotAllowed;
 
-  // One second line per device: "This PC", "Active now", "Last seen today", "Last seen 3 Nov 2026".
-  internal static string DeviceLine(CloudDeviceRow device)
-  {
-    if (device.ThisDevice) return "This PC";
-    if (device.Trust is { CanBeTrusted: true }) return "Waiting for you";
-    if (device.LastSeen is not { } seen) return "Not seen yet";
-    var now = DateTimeOffset.Now;
-    if (now - seen < TimeSpan.FromMinutes(5)) return "Active now";
-    var day = seen.ToLocalTime().Date;
-    if (day == now.Date) return "Last seen today";
-    if (day == now.Date.AddDays(-1)) return "Last seen yesterday";
-    return "Last seen " + seen.ToLocalTime().ToString(seen.Year == now.Year ? "d MMM" : "d MMM yyyy", CultureInfo.CurrentCulture);
-  }
+  // The list and device page use the same presence words for every device kind.
+  internal static string DeviceLine(CloudDeviceRow device) => DevicePresenceWords.For(device, DateTimeOffset.Now, TimeZoneInfo.Local);
 
   internal static string Date(DateTimeOffset at) => at.ToLocalTime().ToString("d MMM yyyy", CultureInfo.CurrentCulture);
 

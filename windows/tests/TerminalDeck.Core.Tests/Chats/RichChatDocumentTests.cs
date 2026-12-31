@@ -5,6 +5,15 @@ namespace TerminalDeck.Core.Tests.Chats;
 
 public sealed class RichChatDocumentTests
 {
+  [Theory]
+  [InlineData(22, 22)]
+  [InlineData(21.6, 22)]
+  [InlineData(88, 88)]
+  [InlineData(0, 1)]
+  [InlineData(40000, 30000)]
+  public void Message_height_follows_the_text_without_a_forty_pixel_floor(double measured, double expected) =>
+    Assert.Equal(expected, RichChatDocument.ContentHeight(measured));
+
   [Fact]
   public void Own_unicode_document_can_navigate_and_send_native_messages()
   {

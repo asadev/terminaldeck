@@ -20,6 +20,7 @@ public sealed partial class SessionPane : Grid
   private readonly AppDataRoot root;
   private readonly Action<string> notice;
   private WebView2? terminal;
+  private StackPanel? restoredMessage;
   private bool disposed;
   private bool initialized;
   private bool replayReady;
@@ -47,7 +48,9 @@ public sealed partial class SessionPane : Grid
     header.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
     header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
     var identity = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-    identity.Children.Add(new TextBlock { Text = session.Title, FontSize = 15, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 });
+    var title = new TextBlock { FontSize = 15, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1 };
+    title.SetBinding(TextBlock.TextProperty, new Microsoft.UI.Xaml.Data.Binding { Source = session, Path = new PropertyPath(nameof(SessionDraft.Title)), Mode = Microsoft.UI.Xaml.Data.BindingMode.OneWay });
+    identity.Children.Add(title);
     header.Children.Add(identity);
     // The workspace supplies its own header; standalone panes keep the folder in info too.
     var info = new Button { Content = new DeckIcon { Glyph = "\uE946", FontSize = 14 }, Style = (Style)Application.Current.Resources["DeckToolbarButtonStyle"] };
@@ -70,7 +73,11 @@ public sealed partial class SessionPane : Grid
     else
     {
       ActualThemeChanged += async (_, _) => await ApplyTerminalThemeAsync();
-      terminal = new WebView2 { DefaultBackgroundColor = Microsoft.UI.Colors.Transparent }; BuildTerminalActions(area); area.Children.Add(terminal); InitializeSessionNotices(area);
+      terminal = new WebView2 { DefaultBackgroundColor = Microsoft.UI.Colors.Transparent }; BuildTerminalActions(area);
+      area.RowDefinitions.Add(new() { Height = GridLength.Auto });
+      area.Children.Add(terminal); InitializeSessionNotices(area);
+      BuildRestoredMessage(area);
+      RestoreFirstMessage(runtime?.Sessions.FirstOrDefault(row => row.Definition.Id == draft.Id)?.RestartDraft);
       if (session.IsLive) { session.PropertyChanged += DraftStateChanged; ShowEnded(IsEnded); }
       GotFocus += (_, _) => Looked();
       Loaded += async (_, _) =>
@@ -159,6 +166,35 @@ public sealed partial class SessionPane : Grid
     var save = new Button { Content = "Keep draft", HorizontalAlignment = HorizontalAlignment.Right };
     save.Click += (_, _) => ShowSessionNotice("Message kept in this window.");
     compose.Children.Add(save); SetRow(compose, 1); area.Children.Add(compose);
+  }
+  private void BuildRestoredMessage(Grid area)
+  {
+    var recovery = new StackPanel { Spacing = 8, Margin = new Thickness(16, 8, 16, 12), Visibility = Visibility.Collapsed }; restoredMessage = recovery;
+    recovery.Children.Add(new TextBlock { Text = "Your first message was not sent. Edit it here, then send when you’re ready.", TextWrapping = TextWrapping.Wrap });
+    var input = new TextBox { PlaceholderText = "Write a message…", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 64, MaxHeight = 160, MaxLength = 4000 };
+    input.SetBinding(TextBox.TextProperty, new Microsoft.UI.Xaml.Data.Binding { Source = draft, Path = new PropertyPath(nameof(SessionDraft.Message)), Mode = Microsoft.UI.Xaml.Data.BindingMode.TwoWay, UpdateSourceTrigger = Microsoft.UI.Xaml.Data.UpdateSourceTrigger.PropertyChanged });
+    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input, "Unsent first message");
+    recovery.Children.Add(input);
+    var send = new Button { Content = "Send message", HorizontalAlignment = HorizontalAlignment.Right };
+    send.Click += async (_, _) =>
+    {
+      if (runtime is null || string.IsNullOrWhiteSpace(draft.Message)) return;
+      send.IsEnabled = false;
+      try
+      {
+        await runtime.SendAsync(draft.Id, draft.Message + "\r", clearRestartDraft: true);
+        draft.Message = ""; recovery.Visibility = Visibility.Collapsed;
+      }
+      catch (Exception error) when (error is IOException or InvalidOperationException or ArgumentException)
+      { UiRecovery.Log("Recovered first message", error); ShowSessionNotice("This message could not be sent. It is kept in the box."); }
+      finally { send.IsEnabled = true; }
+    };
+    recovery.Children.Add(send); SetRow(recovery, 2); area.Children.Add(recovery);
+  }
+  internal void RestoreFirstMessage(string? message)
+  {
+    if (string.IsNullOrEmpty(message) || restoredMessage is null) return;
+    draft.Message = message; restoredMessage.Visibility = Visibility.Visible;
   }
   internal async Task SetSurfaceThemeAsync(ElementTheme theme)
   {

@@ -30,10 +30,12 @@ public sealed partial class AppRuntime
   }
   private bool PhoneAttachmentAllowed(ApprovedDevice device, string path)
   {
-    var latest = Remote.Trust.List().FirstOrDefault(d => d.Id == device.Id);
-    if (latest is null || latest.Access is not (PhoneAccess.Full or PhoneAccess.Work or PhoneAccess.Hoot)) return false;
-    var host = new PhoneSessionsHost(this);
-    try { return string.Equals(PhoneUploadDestination(latest, Path.GetDirectoryName(path), host), PhoneWorkspacePaths.Resolve(Path.GetDirectoryName(path)!), StringComparison.OrdinalIgnoreCase); }
+    try
+    {
+      var latest = PhoneHostDeviceAuthority.Attachment(Remote.Trust, device);
+      var host = new PhoneSessionsHost(this);
+      return string.Equals(PhoneUploadDestination(latest, Path.GetDirectoryName(path), host), PhoneWorkspacePaths.Resolve(Path.GetDirectoryName(path)!), StringComparison.OrdinalIgnoreCase);
+    }
     catch (Exception ex) when (ex is PhoneRefusal or IOException or UnauthorizedAccessException or ArgumentException) { return false; }
   }
   private ValueTask<ChatAttachmentData[]> ReadPhoneHootAttachmentsAsync(ApprovedDevice device, IReadOnlyList<string> paths, CancellationToken ct) =>
@@ -126,17 +128,18 @@ public sealed partial class AppRuntime
     var folder = Path.Combine(Root.DirectoryPath, "phone-annotations"); TerminalDeck.Platform.Windows.WindowsPrivateDirectory.Ensure(folder);
     var path = Path.Combine(folder, DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..6] + ".png");
     await File.WriteAllBytesAsync(path, png, ct);
+    var caller = RequireCurrentAnnotationDevice(device);
     var text = note.Trim().Length > 0 ? note.Trim() : "Look at this screenshot from " + device.Name + ".";
     if (to == "hoot")
     {
       if (Hoot.Read().Settings is null) throw new PhoneRefusal("unavailable", "Hoot is not set up on this PC yet.");
       // The device dialog's "Allow this phone to use Hoot" decides, as it does for hoot.say.
-      if (!PhoneHootGrants.Allows(device, Hoot.Read())) throw new PhoneRefusal("unauthorized", "Hoot is not shared with this phone.");
+      if (!PhoneHootGrants.Allows(caller, Hoot.Read())) throw new PhoneRefusal("unauthorized", "Hoot is not shared with this phone.");
       var image = await PhoneImageCodec.AnnotationPngAsync(png, ct);
       // Resizing is asynchronous. Consult current device access again before
       // a provider sees any content, rather than retaining an old Full grant.
-      var current = Remote.Trust.List().FirstOrDefault(d => d.Id == device.Id);
-      if (current is null || current.Access is not (PhoneAccess.Work or PhoneAccess.Full) || !PhoneHootGrants.Allows(current, Hoot.Read())) throw new PhoneRefusal("unauthorized", "Hoot is no longer shared with this phone.");
+      var current = RequireCurrentAnnotationDevice(device);
+      if (!PhoneHootGrants.Allows(current, Hoot.Read())) throw new PhoneRefusal("unauthorized", "Hoot is no longer shared with this phone.");
       var (width, height) = PngSize(image);
       var attachment = new ChatAttachmentData(Path.GetFileName(path), "image/png", image, width, height);
       await Hoot.SayWithAttachmentsAsync(Guid.NewGuid().ToString(), text, [attachment], new TerminalDeck.Core.Hoot.HootSource("person") { DeviceId = current.Id, Restricted = current.Access != PhoneAccess.Full }, ct);
@@ -144,18 +147,18 @@ public sealed partial class AppRuntime
     }
     if (Chats?.List().FirstOrDefault(c => c.Definition.Id == to && !c.Ended) is { } chat)
     {
-      if (device.Access != PhoneAccess.Full && !Remote.Grants.Allows(device, ChatSessions.Session(chat))) throw new PhoneRefusal("unauthorized", "That chat is not shared with this phone.");
+      if (caller.Access != PhoneAccess.Full && !Remote.Grants.Allows(caller, ChatSessions.Session(chat))) throw new PhoneRefusal("unauthorized", "That chat is not shared with this phone.");
       var (width, height) = PngSize(png);
       var media = await Chats.AddImageAsync(chat.Definition.Id, Path.GetFileName(path), "image/png", png, width, height, ct);
-      var caller = RequireCurrentAnnotationDevice(device.Id);
+      caller = RequireCurrentAnnotationDevice(device);
       if (caller.Access != PhoneAccess.Full && !Remote.Grants.Allows(caller, ChatSessions.Session(chat))) throw new PhoneRefusal("unauthorized", "That chat is no longer shared with this phone.");
       await Chats.SendAsync(chat.Definition.Id, Guid.NewGuid().ToString(), text, [media], ct);
       return "Sent to " + chat.Definition.Title + ".";
     }
     if (Sessions.FirstOrDefault(s => s.Definition.Id == to && s.State == SessionState.Running) is { } session)
     {
-      if (device.Access != PhoneAccess.Full && !Remote.Grants.Allows(device, session)) throw new PhoneRefusal("unauthorized", "That session is not shared with this phone.");
-      var caller = RequireCurrentAnnotationDevice(device.Id);
+      if (caller.Access != PhoneAccess.Full && !Remote.Grants.Allows(caller, session)) throw new PhoneRefusal("unauthorized", "That session is not shared with this phone.");
+      caller = RequireCurrentAnnotationDevice(device);
       if (caller.Access != PhoneAccess.Full && !Remote.Grants.Allows(caller, session)) throw new PhoneRefusal("unauthorized", "That session is no longer shared with this phone.");
       await Keeper.WriteAsync(session.Definition.Id, Encoding.UTF8.GetBytes(text.Replace('\n', ' ') + " (screenshot: " + path + ")\r"), ct);
       return "Sent to " + session.Definition.Title + ".";
@@ -163,8 +166,7 @@ public sealed partial class AppRuntime
     throw new PhoneRefusal("unknown-session", "That session is not on this PC any more.");
   }
 
-  private ApprovedDevice RequireCurrentAnnotationDevice(string id) => Remote.Trust.List().FirstOrDefault(d => d.Id == id && d.Access is PhoneAccess.Full or PhoneAccess.Work)
-    ?? throw new PhoneRefusal("unauthorized", "This phone no longer has permission to send an annotation.");
+  private ApprovedDevice RequireCurrentAnnotationDevice(ApprovedDevice captured) => PhoneHostDeviceAuthority.Annotation(Remote.Trust, captured);
 
   private static (int Width, int Height) PngSize(byte[] png) => png.Length >= 24
     ? ((png[16] << 24) | (png[17] << 16) | (png[18] << 8) | png[19], (png[20] << 24) | (png[21] << 16) | (png[22] << 8) | png[23]) : (0, 0);
@@ -175,7 +177,10 @@ public sealed partial class AppRuntime
     public IReadOnlyList<SessionRecord> Terminals() => app.Sessions;
     public IReadOnlyList<ChatRecord> Chats()
     {
-      try { return app.Chats?.List() ?? []; } catch (Exception ex) when (ex is IOException or InvalidOperationException) { return []; }
+      try {
+        var hoot = app.Hoot?.Read();
+        return PhoneSessionRows.OrdinaryChats(app.Chats?.List() ?? [], hoot?.Turns.Select(turn => turn.ChatId) ?? [], hoot?.ChatId);
+      } catch (Exception ex) when (ex is IOException or InvalidOperationException) { return []; }
     }
     public string? ObservedStatus(SessionRecord session) => app.HookPhoneStatus(session);
     public IChatSessions? ChatEngine => app.Chats;

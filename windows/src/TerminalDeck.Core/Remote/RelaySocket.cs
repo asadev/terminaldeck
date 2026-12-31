@@ -315,7 +315,7 @@ public sealed partial class RelayHostConnection(NoiseIdentity identity, IRelayPh
             if (LinkSignal(id, clear)) return [];
             // Link only (§11.1): a link-only phone sends nothing else on the relay; anything else is dropped and logged,
             // never handled. (An older dc2 phone's relay messages are handled; their answers wait for the link.)
-            if (links.TryGetValue(id, out var only) && only.LinkOnly)
+            if (links.TryGetValue(id, out var only) && only.LinkOnly && !only.RelayMode && !only.Returning && !(only.Keep && LinkAsk.Type(clear) == "ping"))
             {
               Trace.WriteLine(Stamp() + " link: dropped a relay message (" + (LinkAsk.Type(clear) ?? "unreadable") + "): it belongs on the direct link");
               return [];
@@ -342,7 +342,7 @@ public sealed partial class RelayHostConnection(NoiseIdentity identity, IRelayPh
   // hello's replies go on the relay (the meeting); every other reply goes the connection's way out (Outgoing: the link,
   // or waiting for it; a desktop guest's relay). Called holding `serial`.
   private async ValueTask<IReadOnlyList<byte[]>> DeliverAsync(string id, Channel channel, byte[] clear, LinkAsk ask, CancellationToken cancellationToken,
-    bool hello = false)
+    bool hello = false, bool viaLink = false)
   {
     try
     {
@@ -363,8 +363,8 @@ public sealed partial class RelayHostConnection(NoiseIdentity identity, IRelayPh
       // carries its credential and closes, as before.
       if (hello && !replies.Close && ApprovedWelcome(messages))
       {
-        if (ask.Dc2 && linkSetup?.Eligible(channel.Peer!) is { } device && WithLinkCapability(messages, ask.Only) is { } welcomed)
-        { messages = welcomed; offer = NewLink(id, channel, device, ask.Only); }
+        if (ask.Dc2 && linkSetup?.Eligible(channel.Peer!) is { } device && WithLinkCapability(messages, ask) is { } welcomed)
+        { messages = welcomed; offer = NewLink(id, channel, device, ask); }
         else if (ask.Phone)
         {
           Trace.WriteLine(Stamp() + " link: refused a " + ask.Platform + " that cannot make the direct link (" + (!ask.Dc2 ? "an app too old for it" : linkSetup is null ? "no link on this connection" : "not approved") + ")");
@@ -375,7 +375,7 @@ public sealed partial class RelayHostConnection(NoiseIdentity identity, IRelayPh
         }
         else guests.Add(id);
       }
-      var packets = messages.Select(reply => Outgoing(id, channel, reply, meeting: hello)).OfType<byte[]>().ToList();
+      var packets = messages.Select(reply => Outgoing(id, channel, reply, meeting: hello, relayHeartbeat: !viaLink)).OfType<byte[]>().ToList();
       if (replies.Close)
       {
         packets.Add(Close(channel.Id));
@@ -397,12 +397,18 @@ public sealed partial class RelayHostConnection(NoiseIdentity identity, IRelayPh
   // replies (`meeting`) are sealed onto the relay; anything else waits for the link and goes first on td.ctl right
   // after the marker (Hold, §11.2). A desktop guest's channel (no link) is today's relay connection. Anything else is
   // dropped: never the relay instead of the link.
-  private byte[]? Outgoing(string id, Channel channel, byte[] message, bool meeting = false)
+  private byte[]? Outgoing(string id, Channel channel, byte[] message, bool meeting = false, bool relayHeartbeat = false)
   {
     links.TryGetValue(id, out var link);
+    if (!meeting && link is not null && (link.Returning || link.RelayMode && !link.HostMoved)) {
+      if (link.Returning && LinkAsk.Type(message) is not ("ping" or "pong")) { Hold(link, message); return null; }
+      return Sealed(channel, message);
+    }
+    if (!meeting && relayHeartbeat && link is { Keep: true } && LinkAsk.Type(message) is "ping" or "pong") return Sealed(channel, message);
     if (link is { HostMoved: true })
     {
-      if (!link.Dead && link.Connection?.Send(message, LinkLane.Control) == true) return null;
+      if (!link.Dead && SendControl(link, message)) return null;
+      if (link.Keep) { lock (link.Gate) { link.Held.Add(message); link.HeldBytes += message.Length; } }
       if (!link.Dead) { link.Dead = true; _ = Task.Run(() => EndLinkAsync(link, "A message could not go on the direct link.")); }
       return null;
     }

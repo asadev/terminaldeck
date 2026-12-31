@@ -45,11 +45,13 @@ public sealed class DeckToolsAccessTests
     Assert.True(grant.Has("agents", "tester")); Assert.True(grant.Has("agents", "free")); Assert.True(grant.Has("agents", "lead:" + Project));
     Assert.True(grant.Has("memory", "role:captest/tester"));
     Assert.True(grant.Has("mcp", @"local:C:\TD\captest\scenarios:Captest-Echo"));
-    // Designed fences stay: other projects, app settings, app-wide MCP, Hoot's desk, devices.
+    // Designed fences stay: other projects, app settings, app-wide MCP, Hoot's desk and remote-computer trust.
     Assert.False(grant.Has("folders", @"C:\TD\other")); Assert.False(grant.Has("sessions", "foreign")); Assert.False(grant.Has("sessions", "bound-elsewhere"));
     Assert.False(grant.Has("tasks", "theirs")); Assert.False(grant.Has("agents", "stranger")); Assert.False(grant.Has("agents", "*"));
     Assert.False(grant.Has("projects", "other")); Assert.False(grant.Has("settings", "mcp")); Assert.False(grant.Has("settings", "browser"));
     Assert.False(grant.Has("mcp", "user:Everywhere")); Assert.False(grant.Has("hoot", "main")); Assert.False(grant.Has("devices", "phone"));
+    Assert.True(grant.Has("devices", "android:emulator-5554"));
+    Assert.True(grant.Has("devices", "avd:Screens_Test"));
     Assert.False(grant.Has("memory", "orchestrator"));
   }
   [Fact] public void KindWideAndExactItemsStillWorkWithoutAScope()

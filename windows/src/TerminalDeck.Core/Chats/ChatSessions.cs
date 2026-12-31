@@ -12,8 +12,16 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
 {
   public AppDataRoot? DataRoot => history.DataRoot;
   private readonly SemaphoreSlim gate = new(1);
+  private readonly ConcurrentDictionary<string, SemaphoreSlim> chatGates = new();
+  private SemaphoreSlim Gate(string id, bool creating = false)
+  {
+    // Unknown caller-supplied ids must not accumulate lock entries. A known
+    // chat keeps one gate for its saved lifetime, including worker replacement.
+    if (!creating) _ = Get(id);
+    return chatGates.GetOrAdd(id, _ => new(1));
+  }
   private readonly ConcurrentDictionary<string, ChatRecord> chats = new(history.List().ToDictionary(c => c.Definition.Id));
-  private readonly Dictionary<string, Task> followers = [];
+  private readonly ConcurrentDictionary<string, Task> followers = new();
   private readonly ConcurrentDictionary<Guid, (string Id, Channel<ChatRecord> Channel)> watchers = new();
   private readonly CancellationTokenSource lifetime = new();
   private readonly TimeProvider clock = time ?? TimeProvider.System;
@@ -50,6 +58,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   public async ValueTask SendAsync(string id, string clientId, string text, ChatMedia[]? media = null, CancellationToken cancellationToken = default)
   {
     ValidateMessage(clientId, text, media ?? []);
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -76,24 +85,6 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
       }
       if (chat.Messages.Any(m => Unconfirmed(chat, m)))
         throw new InvalidOperationException("Check the previous message’s delivery before sending again. Reconnect, or keep it without resending.");
-      // Signing in again can move an account's login to a newer folder (the old one is
-      // signed out). An idle chat follows its account there before this turn, keeping
-      // its conversation, so chats and terminals of one account use the same login.
-      if (!chat.Busy && !chat.Stopping && !chat.Messages.Any(m => m.State == ChatMessageState.Queued || Unconfirmed(chat, m)))
-      {
-        AccountProfile? owner = null;
-        try { owner = accounts.Get(chat.Definition.AccountId); } catch (Exception ex) when (ex is ArgumentException or KeyNotFoundException or InvalidOperationException) { }
-        if (owner is { SignedIn: true } && owner.Provider == chat.Definition.Provider && owner.HomeId != chat.Definition.AccountHome)
-        {
-          try
-          {
-            if (chat.ConversationId is not null) await Switches.SwitchAsync(id, owner.Id, cancellationToken);
-            else { await RetireWorkerAsync(chat, cancellationToken); Save(chat with { Definition = chat.Definition with { AccountId = owner.Id, AccountHome = owner.HomeId }, CreationKey = Guid.NewGuid().ToString("N"), WorkerSequence = 0 }); }
-          }
-          catch (Exception ex) when (ex is IOException or InvalidOperationException && !cancellationToken.IsCancellationRequested) { }
-          chat = Get(id);
-        }
-      }
       if (Get(id).Definition.Provider != "claude" && (media ?? []).Any(m => m.MimeType == "application/pdf")) throw new ArgumentException("This coding AI connection does not accept PDF attachments. Choose Claude for this document.");
       long imageBytes = 0;
       foreach (var item in media ?? [])
@@ -118,6 +109,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   public async ValueTask SendNowAsync(string id, string clientId, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -131,18 +123,21 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   public async ValueTask EditQueuedAsync(string id, string clientId, string text, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try { var chat = Get(id); RequireActive(chat); var message = Queued(chat, clientId); ValidateMessage(clientId, text, message.Media); Save(Replace(chat, message with { Text = text })); }
     finally { gate.Release(); }
   }
   public async ValueTask RemoveQueuedAsync(string id, string clientId, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try { var chat = Get(id); RequireActive(chat); var message = Queued(chat, clientId); Save(Replace(chat, message with { State = ChatMessageState.Removed })); }
     finally { gate.Release(); }
   }
   public async ValueTask AnswerAsync(string id, string requestId, bool allow, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -158,6 +153,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   public async ValueTask StopAsync(string id, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -175,6 +171,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   public async ValueTask ContinueWithoutResendingAsync(string id, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -193,6 +190,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   public async ValueTask EndAsync(string id, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -202,6 +200,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   public async ValueTask<bool> TryEndIdleAsync(ChatRecord expected, CancellationToken ct = default)
   {
+    var gate = Gate(expected.Definition.Id);
     await gate.WaitAsync(ct);
     try
     {
@@ -226,6 +225,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   public async ValueTask RetryAsync(string id, CancellationToken cancellationToken = default)
   {
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -248,6 +248,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
     if (chat.Definition.Provider == "gemini" && options.Effort is not ("" or "auto")) throw new ArgumentException("Gemini does not offer an effort choice in this chat mode.");
     var models = options.Model.Length == 0 ? [] : await ModelsAsync(id, cancellationToken);
     if (options.Model.Length > 0 && !models.Any(m => m.Id == options.Model)) throw new ArgumentException("Choose a model offered by this account.");
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
@@ -260,16 +261,17 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   public async ValueTask SetAccountAsync(string id, string accountId, CancellationToken cancellationToken = default)
   {
     var account = await accounts.RequireSignedInAsync(accountId, cancellationToken);
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try
     {
-      await RecoverAccountSwitchesAsync(cancellationToken);
+      await RecoverAccountSwitchesAsync(id, cancellationToken);
       var chat = Get(id); RequireIdle(chat);
       if (account.Provider != chat.Definition.Provider) throw new ArgumentException("Choose an account for this coding AI.");
       if (account.Id == chat.Definition.AccountId && account.HomeId == chat.Definition.AccountHome) return;
       if (chat.ConversationId is not null)
       {
-        await Switches.SwitchAsync(id, account.Id, cancellationToken);
+        await Switches(id).SwitchAsync(id, account.Id, cancellationToken);
         return;
       }
       if (chat.Definition.Options.Model.Length > 0 && !(await accounts.ModelsAsync(account.Id, cancellationToken: cancellationToken)).Models.Any(m => m.Id == chat.Definition.Options.Model))
@@ -291,13 +293,42 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
     var id = chat.Definition.Id;
     try
     {
-      await RecoverAccountSwitchesAsync(ct);
+      await RecoverAccountSwitchesAsync(id, ct);
       chat = Get(id);
       if (!HaveOriginalFiles(chat, message))
       { Save(Replace(chat, message with { State = ChatMessageState.Failed }) with { Problem = ChatErrors.OriginalFilesNeeded, Busy = false, ActiveClientId = null, WaitingSince = null }); return; }
       // A signed-out account gives the same plain sentence as the CLI parser.
-      await accounts.RequireSignedInAsync(chat.Definition.AccountId, ct);
+      var account = await accounts.RequireSignedInAsync(chat.Definition.AccountId, ct);
+      // Resolve login ownership when a queued turn actually starts. Signing in
+      // again may have moved this account's home while an earlier turn ran.
+      if (account.Provider != chat.Definition.Provider) throw new InvalidOperationException("Choose an account for this coding AI.");
+      if (account.Id != chat.Definition.AccountId || account.HomeId != chat.Definition.AccountHome)
+      {
+        if (chat.ConversationId is not null) await Switches(id).SwitchAsync(id, account.Id, ct);
+        else
+        {
+          await RetireWorkerAsync(chat, ct);
+          Save(chat with { Definition = chat.Definition with { AccountId = account.Id, AccountHome = account.HomeId }, CreationKey = Guid.NewGuid().ToString("N"), WorkerSequence = 0 });
+        }
+        chat = Get(id);
+      }
+      // A retired detached worker's identity is never reused on Windows. Its
+      // conversation remains resumable; only the new worker's lease changes.
+      var before = await processes.ObserveAsync(Session(chat), ct);
+      if (before.Presence == ProcessPresence.Dead && chat.WorkerSequence > 0)
+      {
+        chat = chat with { CreationKey = Guid.NewGuid().ToString("N"), WorkerSequence = 0 };
+        Save(chat);
+      }
+      else if (before.Presence == ProcessPresence.Unknown) throw new IOException("This chat is waiting to reconnect.");
       var observation = await processes.EnsureAsync(Session(chat), chat.ConversationId is not null, ct);
+      if (observation.Presence == ProcessPresence.Dead)
+      {
+        // A worker can die before its first saved signal. Ensure distinguishes
+        // that retired identity from a pristine key, which starts unchanged.
+        chat = chat with { CreationKey = Guid.NewGuid().ToString("N"), WorkerSequence = 0 }; Save(chat);
+        observation = await processes.EnsureAsync(Session(chat), chat.ConversationId is not null, ct);
+      }
       if (observation.Presence != ProcessPresence.Live) throw new IOException("This chat is waiting to reconnect.");
       Follow(chat);
       message = message with { State = ChatMessageState.Dispatching };
@@ -330,13 +361,18 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   public ValueTask RecoverAsync(CancellationToken cancellationToken = default) => RecoverSelectedAsync(List(), cancellationToken);
   private async ValueTask RecoverSelectedAsync(IReadOnlyList<ChatRecord> selected, CancellationToken cancellationToken)
   {
-    await gate.WaitAsync(cancellationToken);
-    try
+    // A slow worker must not hold another chat's recovery or next turn.
+    await Task.WhenAll(selected.Select(async original =>
     {
-      await RecoverAccountSwitchesAsync(cancellationToken);
-      foreach (var original in selected) await RecoverChatAsync(original, cancellationToken);
-    }
-    finally { gate.Release(); }
+      var id = original.Definition.Id; var gate = Gate(id);
+      await gate.WaitAsync(cancellationToken);
+      try
+      {
+        await RecoverAccountSwitchesAsync(id, cancellationToken);
+        await RecoverChatAsync(original, cancellationToken);
+      }
+      finally { gate.Release(); }
+    }));
   }
   // Caller holds gate, including sends: a completion cannot race this decision.
   private async ValueTask RecoverChatAsync(ChatRecord original, CancellationToken cancellationToken, bool sending = false)
@@ -349,7 +385,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
       {
         if (signal.Sequence <= chat.WorkerSequence) continue;
         if (signal.Sequence != chat.WorkerSequence + 1) throw new IOException("This chat’s saved events have a gap. Its messages are kept.");
-        chat = ApplySignal(chat, signal); Save(chat);
+        chat = await ApplySignalAsync(chat, signal); Save(chat);
       }
     }
     var observation = await processes.ObserveAsync(Session(chat), cancellationToken);
@@ -385,8 +421,13 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   public async ValueTask<int> PrepareUpdateAsync(CancellationToken cancellationToken = default)
   {
     await gate.WaitAsync(cancellationToken);
+    var owned = new List<SemaphoreSlim>();
     try
     {
+      foreach (var id in chats.Keys.Order(StringComparer.Ordinal))
+      {
+        var ownedGate = Gate(id); await ownedGate.WaitAsync(cancellationToken); owned.Add(ownedGate);
+      }
       var open = chats.Values.Where(c => !c.Ended).ToArray();
       foreach (var chat in open)
         if ((await processes.ObserveAsync(Session(chat), cancellationToken)).Presence == ProcessPresence.Unknown)
@@ -402,7 +443,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
       }
       return open.Length;
     }
-    finally { gate.Release(); }
+    finally { foreach (var ownedGate in owned) ownedGate.Release(); gate.Release(); }
   }
   private void Follow(ChatRecord chat)
   {
@@ -411,6 +452,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   private async Task ConsumeAsync(ChatRecord original)
   {
+    var gate = Gate(original.Definition.Id);
     try
     {
       await foreach (var signal in processes.WatchAsync(original, original.WorkerSequence, lifetime.Token))
@@ -423,7 +465,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
           if (signal.Sequence <= chat.WorkerSequence) continue;
           if (signal.Sequence != chat.WorkerSequence + 1) { Save(chat with { Problem = "This chat needs to reconnect before more messages can be sent." }); return; }
           var shouldDrain = chat.Busy && !chat.Paused && (signal.ClientId is null || signal.ClientId == chat.ActiveClientId) && signal.Kind == "complete";
-          chat = ApplySignal(chat, signal);
+          chat = await ApplySignalAsync(chat, signal);
           Save(chat);
           if (shouldDrain && chat.Messages.FirstOrDefault(m => m.State == ChatMessageState.Queued) is { } pending)
             await DispatchAsync(chat, pending, lifetime.Token);
@@ -439,10 +481,20 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
       finally { gate.Release(); }
     }
   }
-  private ChatRecord ApplySignal(ChatRecord chat, ChatSignal signal)
+  private async ValueTask<ChatRecord> ApplySignalAsync(ChatRecord chat, ChatSignal signal)
   {
+    // Protocol errors do not know whether the selected account uses a key or a
+    // subscription. Resolve that here before saving or displaying the error.
+    if (signal.Kind == "error") signal = signal with { Text = ChatErrors.ForAccount(signal.Text, accounts.List().FirstOrDefault(a => a.Id == chat.Definition.AccountId)) };
     var matchesActive = signal.ClientId is null || signal.ClientId == chat.ActiveClientId;
     var wasStopping = chat.Stopping;
+    if (matchesActive && signal.Kind is "error" or "complete")
+    {
+      var answered = !wasStopping && chat.Busy && signal.Kind == "complete"
+        && chat.Messages.FirstOrDefault(m => m.ClientId == chat.ActiveClientId)?.State != ChatMessageState.Failed
+        && chat.Events.Any(e => e.ClientId == chat.ActiveClientId && e.Kind is "message" or "textDelta" && e.Text.Length > 0);
+      await accounts.NoteChatOutcomeAsync(chat.Definition.AccountId, signal.Kind == "error" ? signal.Text : null, answered, clock.GetUtcNow(), lifetime.Token);
+    }
     chat = chat with { WorkerSequence = signal.Sequence };
     if (signal.Kind == "conversation") chat = chat with { ConversationId = signal.Text, Definition = chat.Definition with { ForkSession = false } };
     if (signal.Kind == "accepted" && signal.ClientId is not null)
@@ -471,6 +523,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   }
   private async Task NoAnswerAsync(string id, string clientId, DateTimeOffset since)
   {
+    var gate = Gate(id);
     try
     {
       var remaining = TimeSpan.FromMinutes(1) - (clock.GetUtcNow() - since);
@@ -489,6 +542,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   public async IAsyncEnumerable<ChatRecord> WatchAsync(string id, [EnumeratorCancellation] CancellationToken cancellationToken = default)
   {
     var key = Guid.NewGuid(); var channel = Channel.CreateBounded<ChatRecord>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
+    var gate = Gate(id);
     await gate.WaitAsync(cancellationToken);
     try { watchers[key] = (id, channel); channel.Writer.TryWrite(Get(id)); }
     finally { gate.Release(); }
@@ -507,7 +561,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   public static bool Unconfirmed(ChatRecord chat, ChatMessage message) => message.State == ChatMessageState.Dispatching ||
     message.State == ChatMessageState.Uncertain && !chat.Events.Any(e => e.Kind == "uncertaintyAcknowledged" && e.ClientId == message.ClientId);
   private static void RequireActive(ChatRecord chat) { if (chat.Ended) throw new InvalidOperationException("This chat has ended. Start a new chat to continue."); }
-  private static void RequireIdle(ChatRecord chat) { RequireActive(chat); if (chat.Busy || chat.Stopping || chat.Messages.Any(m => m.State == ChatMessageState.Queued || Unconfirmed(chat, m)) || chat.Events.Any(e => e.Kind == "approval" && !chat.Events.Any(answer => answer.Kind == "approvalResolved" && answer.Id == e.Id))) throw new InvalidOperationException("Finish this answer, its approval requests and its queued messages first."); }
+  private static void RequireIdle(ChatRecord chat, bool allowQueued = false) { RequireActive(chat); if (chat.Busy || chat.Stopping || chat.Messages.Any(m => !allowQueued && m.State == ChatMessageState.Queued || Unconfirmed(chat, m)) || chat.Events.Any(e => e.Kind == "approval" && !chat.Events.Any(answer => answer.Kind == "approvalResolved" && answer.Id == e.Id))) throw new InvalidOperationException("Finish this answer, its approval requests and its queued messages first."); }
   private async ValueTask RetireWorkerAsync(ChatRecord chat, CancellationToken ct)
   {
     var observation = await processes.ObserveAsync(Session(chat), ct);
@@ -530,7 +584,7 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
   public async ValueTask DisposeAsync()
   {
     lifetime.Cancel();
-    Task[] tasks; await gate.WaitAsync(); try { tasks = followers.Values.ToArray(); } finally { gate.Release(); }
+    var tasks = followers.Values.ToArray();
     await Task.WhenAll(tasks);
     foreach (var watcher in watchers.Values) watcher.Channel.Writer.TryComplete();
     lifetime.Dispose();
@@ -539,6 +593,9 @@ public sealed partial class ChatSessions(IChatHistory history, IChatProcessKeepe
 public sealed class ChatFilesNeededException() : InvalidOperationException(ChatErrors.OriginalFilesNeeded);
 public static class ChatErrors
 {
+  public const string ApiKeyRefused = "This API key is missing or was refused. Edit API key to replace it, then check it again.";
+  public static string ForAccount(string text, AccountProfile? account) => account is { Authentication: AccountAuthentication.ApiKey } &&
+    (AccountRefusals.Reason(text) == "sign-in" || text == NotSignedIn(account.Provider)) ? ApiKeyRefused : text;
   public const string OriginalFilesNeeded = "Original files are needed. Add the original files again before sending this prompt. Nothing has been resent.";
   public static string NotSignedIn(string provider) => $"Not signed in to {provider switch { "claude" => "Claude", "codex" => "Codex", _ => "Gemini" }}. Sign in to continue.";
   public const string LimitPrefix = "This account has reached its ";
@@ -550,12 +607,21 @@ public static class ChatErrors
     var hit = System.Text.RegularExpressions.Regex.Match(message, @"hit your (?<kind>[\w\s-]{0,30}?)\s*limit(?:.*?\b(?:resets|try again at|try again)\s+(?<reset>[^.\n]{1,60}))?", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline);
     string kind, reset;
     if (hit.Success) { kind = hit.Groups["kind"].Value.Trim().ToLowerInvariant(); reset = hit.Groups["reset"].Value.Trim(); }
-    else if (new[] { "usage limit", "rate limit", "rate_limit", "quota exceeded", "resource_exhausted" }.Any(s => message.Contains(s, StringComparison.OrdinalIgnoreCase))) { kind = "usage"; reset = ""; }
+    else if (new[] { "usage limit", "rate limit", "rate_limit", "quota exceeded", "resource_exhausted", "too many requests", "429", "limit reached" }.Any(s => message.Contains(s, StringComparison.OrdinalIgnoreCase))) { kind = "usage"; reset = ""; }
     else return null;
     var name = kind is "" or "usage" ? "usage limit" : kind == "session" ? "session limit (5 hours)" : kind + " limit";
     return LimitPrefix + name + (reset.Length > 0 ? " — resets " + reset : "") + ". Switch account?";
   }
-  public static string FromProvider(string provider, string message) =>
-    UsageLimit(message) ?? (new[] { "not logged in", "not signed in", "authentication", "unauthorized", "login", "sign in", "api key", "credentials" }.Any(s => message.Contains(s, StringComparison.OrdinalIgnoreCase))
-      ? NotSignedIn(provider) : "The coding AI could not answer. Retry when you’re ready.");
+  public static string FromProvider(string provider, string message)
+  {
+    if (AccountRefusals.Line(AccountRefusals.Reason(message)) is { } refusal) return refusal;
+    if (UsageLimit(message) is { } limit) return limit;
+    var said = message.ToLowerInvariant();
+    bool Has(params string[] words) => words.Any(said.Contains);
+    if (Has("overloaded", "529", "503", "temporarily unavailable", "service unavailable")) return "The AI is overloaded right now. Try again in a minute.";
+    if (Has("prompt is too long", "context length", "maximum context", "too many tokens")) return "The conversation is too long for the AI.";
+    if (Has("timed out", "timeout", "network", "connection", "econnreset", "socket")) return "This PC could not reach the AI. Try again.";
+    if (Has("login", "sign in", "api key", "credentials")) return NotSignedIn(provider);
+    return "The coding AI could not answer. Retry when you’re ready.";
+  }
 }

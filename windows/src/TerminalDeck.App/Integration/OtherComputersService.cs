@@ -31,7 +31,11 @@ public sealed partial class OtherComputersService : IAsyncDisposable
   private readonly SemaphoreSlim mutations = new(1);
   public event Action? Changed;
   public event Action<string, JsonElement>? Frame;
+  internal ComputerConnection? Connection(string id) { lock (views) return views.GetValueOrDefault(id); }
+  // Existing panes use List for exact route health. Presentation must never
+  // hide their connection id while a duplicate account route is online.
   public IReadOnlyList<ComputerConnection> List() { lock (views) return views.Values.OrderBy(v => v.Name).ToArray(); }
+  public IReadOnlyList<ComputerConnection> PresentationList(Func<ComputerConnection, bool>? visible = null) { lock (views) return ListedComputers(visible is null ? views.Values : views.Values.Where(visible)); }
   internal string DataFolder { get; }
   public OtherComputersService(AppDataRoot root)
   {
@@ -92,14 +96,25 @@ public sealed partial class OtherComputersService : IAsyncDisposable
     }
     finally { mutations.Release(); }
   }
-  public async Task ConnectAsync(string id, CancellationToken ct = default)
+  private sealed class ApprovalRefusedException(string message) : Exception(message);
+  private static void RequireWelcome(JsonElement answer)
+  {
+    if (Text(answer, "t", "") == "welcome") return;
+    if (Text(answer, "t", "") == "error") throw new ApprovalRefusedException(Text(answer, "message", "That computer has not approved this connection."));
+    throw new ProtocolException("That computer did not send a connection welcome.");
+  }
+  private void ApprovalRefused(string id) { approvalRefusals[id] = 0; wanted.TryRemove(id, out _); }
+  public async Task ConnectAsync(string id, CancellationToken ct = default, bool automatic = false)
   {
     RequireRemoteAccess();
-    if (ReachGuest.IsReachLink(id)) { await ConnectReachAsync(id, ct); return; }
+    if (automatic && approvalRefusals.ContainsKey(id)) return;
+    if (!automatic) approvalRefusals.TryRemove(id, out _);
+    if (ReachGuest.IsReachLink(id)) { await ConnectReachAsync(id, ct, automatic); return; }
     await mutations.WaitAsync(ct);
     try
     {
       RequireRemoteAccess();
+      if (automatic && approvalRefusals.ContainsKey(id)) return;
       if (links.ContainsKey(id)) return;
       if (!saved.TryGetValue(id, out var row)) throw new ArgumentException("Choose a paired computer.");
       wanted.TryAdd(id, 0);
@@ -113,7 +128,7 @@ public sealed partial class OtherComputersService : IAsyncDisposable
         // link.dc2 + link.only: everything after the welcome on the direct link when the other computer offers it (§11).
         await channel.SendAsync(new { t = "hello", protocol = 1, token = row.Token, device = new { name = Environment.MachineName, platform = "win32" }, capabilities = (browserDoor is null ? Array.Empty<string>() : new[] { "windows" }).Concat(channel.LinkCapabilities).ToArray() }, deadline.Token);
         var answer = await channel.ReceiveAsync(deadline.Token);
-        if (answer.GetProperty("t").GetString() != "welcome") throw new ProtocolException(Text(answer, "message", "That computer has not approved this connection."));
+        RequireWelcome(answer);
         var caps = answer.GetProperty("capabilities").EnumerateArray().Take(128).Select(c => c.GetString() ?? "").ToArray();
         RequireRemoteAccess();
         links[id] = (channel, stop);
@@ -124,24 +139,29 @@ public sealed partial class OtherComputersService : IAsyncDisposable
         _ = RestoreWatchesAsync(id, stop.Token);
         if (caps.Contains("sims")) await channel.SendAsync(new { t = "sims.list", rid = "computers-displays" }, ct);
       }
-      catch
+      catch (Exception ex)
       {
-        await channel.DisposeAsync(); stop.Dispose(); Set(new(id, row.Offer.Name, row.Offer.Platform, "Disconnected", "Couldn’t connect. Check approval and connectivity on that computer. Retrying automatically.", [], [], PairingCode.Fingerprint(row.Offer.PublicKey))); ScheduleReconnect(id); throw;
+        await channel.DisposeAsync(); stop.Dispose();
+        if (ex is ApprovalRefusedException) ApprovalRefused(id);
+        Set(new(id, row.Offer.Name, row.Offer.Platform, "Disconnected", ex is ApprovalRefusedException ? ex.Message + " Connect again after approval changes." : "Couldn’t connect. Check connectivity on that computer. Retrying automatically.", [], [], PairingCode.Fingerprint(row.Offer.PublicKey)));
+        ScheduleReconnect(id); throw;
       }
     }
     finally { mutations.Release(); }
   }
   private async Task ReadAsync(string id, ComputerChannel channel, CancellationTokenSource stop)
   {
+    Exception? failure = null;
     try
     {
       while (!stop.IsCancellationRequested)
       {
         var frame = await channel.ReceiveAsync(stop.Token);
+        stop.Token.ThrowIfCancellationRequested();
         RequireRemoteAccess();
         var tag = frame.GetProperty("t").GetString();
         // One refused message (Work or Look only access, a paid kind) leaves the connection up.
-        if (ComputerRefusal.EndsConnection(frame)) throw new ProtocolException(Text(frame, "message", "The other computer changed access."));
+        if (ComputerRefusal.EndsConnection(frame)) throw new ApprovalRefusedException(Text(frame, "message", "The other computer changed access."));
         AcceptSnapshot(id, frame);
         CompleteRequest(id, frame);
         if (tag == "window.call") _ = ServeBrowserAsync(id, frame.Clone(), stop.Token);
@@ -154,26 +174,35 @@ public sealed partial class OtherComputersService : IAsyncDisposable
         Frame?.Invoke(id, frame);
       }
     }
-    catch (Exception ex) when (ex is IOException or System.Net.WebSockets.WebSocketException or ProtocolException or OperationCanceledException or JsonException or InvalidOperationException)
+    catch (Exception ex) when (ex is IOException or System.Net.WebSockets.WebSocketException or ProtocolException or ApprovalRefusedException or OperationCanceledException or JsonException or InvalidOperationException)
     {
-      if (!stop.IsCancellationRequested)
-      {
-        ComputerConnection? view; lock (views) views.TryGetValue(id, out view);
-        // No direct path (contract §11.3): the plain truth, and the normal retries.
-        var note = ex is IOException { Message: LinkGuest.Unreachable } ? "Can't reach " + (view?.Name ?? "that computer") + " — this network blocks the direct connection. Retrying automatically." : "The connection ended. Connect again to resume.";
-        if (view is not null) Set(view with { State = "Disconnected", Note = note, Displays = [] });
-      }
+      failure = ex;
     }
     finally
     {
+      var owned = false;
       await mutations.WaitAsync();
-      try { if (links.TryGetValue(id, out var current) && ReferenceEquals(current.Channel, channel)) links.Remove(id); }
+      try
+      {
+        if (links.TryGetValue(id, out var current) && ReferenceEquals(current.Channel, channel))
+        {
+          owned = true;
+          if (failure is ApprovalRefusedException) ApprovalRefused(id);
+          // The state and every dependent resource belong to this generation.
+          // Detach them before another connection can acquire this id.
+          var view = Connection(id);
+          if (view is not null && !stop.IsCancellationRequested)
+          {
+            var note = failure is ApprovalRefusedException ? failure.Message + " Connect again after approval changes." : failure is IOException { Message: LinkGuest.Unreachable } ? "Can't reach " + view.Name + " — this network blocks the direct connection. Retrying automatically." : "The connection ended. Connect again to resume.";
+            Set(view with { State = "Disconnected", Note = note, Displays = [] });
+          }
+          stop.Cancel(); CancelUpload(id); RevokeBrowser(id); DropConnectionPorts(id); FailRequests(id);
+          links.Remove(id);
+        }
+      }
       finally { mutations.Release(); }
       await channel.DisposeAsync(); stop.Dispose();
-      CancelUpload(id);
-      RevokeBrowser(id);
-      foreach (var reach in reaches.Values.Where(r => r.Computer == id)) await ClosePortAsync(id, reach.Remote);
-      ScheduleReconnect(id);
+      if (owned) ScheduleReconnect(id);
     }
   }
   public async Task SendAsync(string id, object message, CancellationToken ct = default)

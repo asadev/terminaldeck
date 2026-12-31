@@ -15,6 +15,23 @@ namespace TerminalDeck.Core.Cloud;
 /// saved-passwords seal.
 public sealed record CloudSecretRecord(string SourceId, string RecordId, string Domain, CloudJson Payload)
 {
+  private CloudJson payload = Payload;
+  private Func<CloudJson>? openPayload;
+  private WeakReference<CloudJson>? opened;
+  public CloudJson Payload
+  {
+    get
+    {
+      if (openPayload is null) return payload;
+      if (opened?.TryGetTarget(out var cached) == true) return cached;
+      var value = openPayload(); opened = new(value); return value;
+    }
+    init { payload = value; openPayload = null; opened = null; HoldingReference = null; HoldingOwner = null; }
+  }
+  internal CloudJson.Object? HoldingReference { get; private init; }
+  internal object? HoldingOwner { get; private init; }
+  internal CloudSecretRecord InHolding(CloudJson.Object reference, object owner, Func<CloudJson> open) => this with
+    { payload = CloudJson.Null.Value, openPayload = open, opened = null, HoldingReference = reference, HoldingOwner = owner };
   public CloudJson.Object ToJson() => CloudJson.Obj(("sourceId", CloudJson.From(SourceId)), ("recordId", CloudJson.From(RecordId)),
     ("domain", CloudJson.From(Domain)), ("payload", Payload));
   public byte[] Canonical() => CloudCanonical.Encode(ToJson());

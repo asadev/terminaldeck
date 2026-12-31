@@ -123,10 +123,35 @@ public sealed class PhonePushFeatures(IStateStore<PhonePushState> store,
   }
   public static string Redact(string value)
   {
-    value = Regex.Replace(value, @"\s+", " ");
-    value = Regex.Replace(value, @"(?i)(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+|[A-Za-z0-9+/_=-]{32,}", "•••");
-    return Cut(value.Trim(), 180);
+    // Scrub structure before folding lines or clipping: a multi-word password,
+    // quoted JSON value or URL credential must never leave a readable suffix.
+    try
+    {
+      foreach (var (pattern, replacement) in PreviewRules) value = Regex.Replace(value, pattern, replacement,
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+      return Cut(Regex.Replace(value, @"\s+", " ").Trim(), 180);
+    }
+    catch (RegexMatchTimeoutException) { return "Open the app to see it."; }
   }
+  private const string SecretName = @"[A-Za-z0-9_.-]*(?:password|passwd|passphrase|pwd|passcode|secret|token|api[_-]?key|access[_-]?key|credential|private[_-]?key|session[_-]?key|authorization|cookie|signature)[A-Za-z0-9_.-]*";
+  private static readonly (string Pattern, string Replacement)[] PreviewRules =
+  [
+    ("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "•••"),
+    ("-----BEGIN (?:OPENSSH|PGP|RSA|EC|DSA) [A-Z ]*-----[\\s\\S]*?-----END [A-Z ]*-----", "•••"),
+    (@"(\b[a-z][a-z0-9+.-]*://)[^\s:@/]+:[^\s@]+@", "$1•••@"),
+    ("(\\\"" + SecretName + "\\\"\\s*:\\s*)(?:\\\"(?:\\\\.|[^\\\"\\\\])*\\\"|'(?:\\\\.|[^'\\\\])*'|[^\\s,}\\]]+)", "$1\"•••\""),
+    (@"(\b" + SecretName + @"\s*[:=]\s*)([""'])(?:\\.|(?!\2)[^\\])*\2", "$1•••"),
+    (@"(\b(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*:\s*)[^\r\n]+", "$1•••"),
+    (@"\b(Bearer|Basic|ApiKey)\s+[A-Za-z0-9._~+/=-]{8,}", "$1 •••"),
+    (@"(\b(?:curl|wget|http)\b[^\r\n;|]{0,400}?\s(?:-u|--user|--proxy-user|-U)[ =]{0,4}[""']?[^\s:""'/]{1,128}:)[^\s""']+", "$1•••"),
+    (@"(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\r\n;|]{0,400}?\s-p)(?!\s|[0-9.:]*:|[-$<{%/~.])([""']?)[^\s""'=]+\2", "$1•••"),
+    (@"(\b(?:(?:docker|podman|nerdctl|buildah|skopeo)\s+login\b[^\r\n;|]{0,400}?\s-p|sshpass\s+-p)[ =]{0,4})(?![-$<{%/~.])(?:""[^""\r\n]*""|'[^'\r\n]*'|[^\s""']+)", "$1•••"),
+    (@"(?<![A-Za-z0-9_-])(--?(?:[a-z0-9]+[-_]){0,4}(?:password|passwd|passphrase|pwd|token|secret|api[-_]?key)[ \t]+)(?![-$<{%/~.])(?:""[^""\r\n]*""|'[^'\r\n]*'|(?!the\b|is\b|missing\b|field\b|value\b)[^\s""'`|;&<>()]+)", "$1•••"),
+    (@"((?:^|[\r\n])[ \t>*-]{0,8}(?:password|passphrase|passwd|pwd)[ \t]*[:=][ \t]*)(?!the\b|is\b|missing\b|[$<])[^\r\n]+", "$1•••"),
+    (@"(\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*)(?![$<]|the\b|is\b|missing\b)[^\s,;)}\]""']+", "$1•••"),
+    (@"\b(?:sk-ant-|sk-(?:proj-|svcacct-)?|glpat-)[A-Za-z0-9_-]{10,}|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[abprse]-[A-Za-z0-9-]{10,}|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", "•••"),
+    (@"[A-Za-z0-9+/_=-]{32,}", "•••")
+  ];
   private static string Cut(string s, int max) => s[..Math.Min(max, s.Length)];
   private static byte[] Decode(string s) => Convert.FromBase64String(s.Replace('-', '+').Replace('_', '/').PadRight((s.Length + 3) / 4 * 4, '='));
   private static string Encode(byte[] b) => Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
@@ -37,7 +38,7 @@ public sealed partial class PhoneScreens : IDisposable
     public string Device { get; } = device;
     public string Phone { get; } = phone;
     public string Display { get; } = display;
-    public int MaxSide; public int Fps; public bool Cursor;
+    public int MaxSide; public int Fps; public bool Cursor; public int DesktopCount;
     public readonly CancellationTokenSource Stop = new();
     public readonly object Gate = new();
     public readonly object InputGate = new();
@@ -53,6 +54,7 @@ public sealed partial class PhoneScreens : IDisposable
     // stream step 2 (video): the H.264 source, and a keyframe asked (sims.key, the hand-over).
     public IScreenVideoSource? Source;
     public int KeyAsked;
+    public int Released;
     /// M5: the keyframe (or still) that went on `td.rel` and when; the next frame waits for its ack (KeyGateMs at most).
     public int KeyGate = -1;
     public long KeyGateAt;
@@ -66,12 +68,20 @@ public sealed partial class PhoneScreens : IDisposable
   private sealed record Still(string Channel, string Device, ScreenStill Picture, ScreenInspection Inspection, long At);
 
   private readonly IScreenHost host;
+  private readonly TimeProvider clock;
+  private long StillNow => clock.GetUtcNow().ToUnixTimeMilliseconds();
   private readonly Func<bool> allowed;
   private readonly string refusal;
   private readonly Func<IReadOnlyList<JsonObject>> otherDevices;
   private readonly Func<byte[], string, string, ApprovedDevice, CancellationToken, ValueTask<string>> deliver;
   private readonly ConcurrentDictionary<(string Channel, string Device), Watch> watches = new();
   private readonly ConcurrentDictionary<string, Still> stills = new();
+  private readonly object stillGate = new();
+  private ITimer? stillExpiry;
+  private readonly object watchGate = new();
+  private readonly Dictionary<string, object> channelLifetimes = [];
+  private readonly Dictionary<(string Channel, string Device), TaskCompletionSource> endingWatches = [];
+  private volatile bool disposed, authorityBound;
   private Func<string, byte[], ValueTask> send = (_, _) => ValueTask.CompletedTask;
   private Func<string, ApprovedDevice?> deviceFor = _ => null;
   private CancellationTokenSource? focusLoop;
@@ -79,12 +89,13 @@ public sealed partial class PhoneScreens : IDisposable
   public event Action? ViewersChanged;
 
   public PhoneScreens(IScreenHost host, Func<bool> allowed, string refusal, Func<IReadOnlyList<JsonObject>> otherDevices,
-    Func<byte[], string, string, ApprovedDevice, CancellationToken, ValueTask<string>> deliver)
+    Func<byte[], string, string, ApprovedDevice, CancellationToken, ValueTask<string>> deliver, TimeProvider? clock = null)
   {
     this.host = host; this.allowed = allowed; this.refusal = refusal; this.otherDevices = otherDevices; this.deliver = deliver;
+    this.clock = clock ?? TimeProvider.System;
   }
 
-  internal void Bind(Func<string, byte[], ValueTask> publish, Func<string, ApprovedDevice?> device) { send = publish; deviceFor = device; }
+  internal void Bind(Func<string, byte[], ValueTask> publish, Func<string, ApprovedDevice?> device) { send = publish; deviceFor = device; authorityBound = true; }
 
   private static long Now => Environment.TickCount64;
   private static bool MayWatch(ApprovedDevice device) => device.Access is PhoneAccess.Work or PhoneAccess.Full;
@@ -162,14 +173,24 @@ public sealed partial class PhoneScreens : IDisposable
     return host.Displays().FirstOrDefault(d => d.Id == id) ?? throw new PhoneRefusal("unavailable", "That display is no longer connected to this PC. Pull to refresh the list.");
   }
 
-  private ValueTask<JsonObject> WatchAsync(string channel, ApprovedDevice device, JsonElement message)
+  private async ValueTask<JsonObject> WatchAsync(string channel, ApprovedDevice device, JsonElement message)
   {
+    object lifetime;
+    lock (watchGate)
+    {
+      ObjectDisposedException.ThrowIf(disposed, this);
+      if (!channelLifetimes.TryGetValue(channel, out var existingLifetime)) channelLifetimes[channel] = existingLifetime = new();
+      lifetime = existingLifetime;
+    }
     var id = DeviceId(message);
+    if (!await WaitForEndingAsync((channel, id), lifetime)) return State(id, "ended", "The connection closed while opening the screen.");
+    if (authorityBound) device = deviceFor(channel) ?? throw new PhoneRefusal("unauthorized", WatchRefused);
     if (!MayWatch(device)) throw new PhoneRefusal("unauthorized", WatchRefused);
     if (DeviceId(message).StartsWith("mac:", StringComparison.Ordinal) && !allowed()) throw new PhoneRefusal("unavailable", refusal);
     // Contract §11.7: H.264 on the connection's direct link, or nothing (no pictures, never another way).
     if (!WantsVideo(message) || HasLink?.Invoke(channel) != true) throw new PhoneRefusal("unavailable", NeedsLink);
     var display = Display(id);
+    var desktopCount = id.StartsWith("mac:", StringComparison.Ordinal) ? host.Displays().Count : 0;
     var maxSide = Math.Clamp(Number(message, "maxWidth") ?? 1920, 160, 2560);
     var fps = Math.Clamp(Number(message, "fps") ?? 30, 1, VideoMostFps);
     var cursor = message.TryGetProperty("cursor", out var c) && c.ValueKind == JsonValueKind.True;
@@ -178,7 +199,7 @@ public sealed partial class PhoneScreens : IDisposable
       // Again from the same phone: the new rate, nothing restarted; the next picture is a keyframe.
       current.MaxSide = maxSide; current.Fps = fps; current.Resend = true;
       Volatile.Write(ref current.KeyAsked, 1);
-      return ValueTask.FromResult(State(id, "live", ""));
+      return State(id, "live", "");
     }
     if (watches.Keys.Count(k => k.Channel == channel) >= MaxWatches) throw new PhoneRefusal("unavailable", "This phone already watches two devices. Close one first.");
     // A screen this PC cannot encode ends the watch (no picture fallback).
@@ -187,16 +208,44 @@ public sealed partial class PhoneScreens : IDisposable
     if (source is null)
     {
       Trace.WriteLine(DateTimeOffset.Now.ToString("o") + " This PC video unavailable for " + id + ": " + (Video is null ? "no encoder" : problem));
-      return ValueTask.FromResult(State(id, "ended", CannotShow));
+      return State(id, "ended", CannotShow);
     }
-    var watch = new Watch(channel, id, device.Name, display.Name) { MaxSide = maxSide, Fps = fps, Cursor = cursor, Source = source };
-    if (!watches.TryAdd((channel, id), watch)) { source.Dispose(); return ValueTask.FromResult(State(id, "live", "")); }
+    var watch = new Watch(channel, id, device.Name, display.Name) { MaxSide = maxSide, Fps = fps, Cursor = cursor, Source = source, DesktopCount = desktopCount };
+    Task? lateEnd = null;
+    lock (watchGate)
+    {
+      if (disposed || !channelLifetimes.TryGetValue(channel, out var currentLifetime) || !ReferenceEquals(lifetime, currentLifetime))
+      { source.Dispose(); return State(id, "ended", "The connection closed while opening the screen."); }
+      if (endingWatches.TryGetValue((channel, id), out var ending)) lateEnd = ending.Task;
+      else if (!watches.TryAdd((channel, id), watch)) { source.Dispose(); return State(id, "live", ""); }
+    }
+    if (lateEnd is not null)
+    {
+      source.Dispose();
+      if (!await WaitForEndingAsync((channel, id), lifetime)) return State(id, "ended", "The connection closed while opening the screen.");
+      return await WatchAsync(channel, device, message);
+    }
     _ = Task.Run(() => VideoPumpAsync(watch));
     _ = Task.Run(() => InputsAsync(watch));
     if (cursor) _ = Task.Run(() => PointerAsync(watch));
     StartFocusLoop();
     ViewersChanged?.Invoke();
-    return ValueTask.FromResult(State(id, "opening", ""));
+    return State(id, "opening", "");
+  }
+
+  private async Task<bool> WaitForEndingAsync((string Channel, string Device) key, object lifetime)
+  {
+    while (true)
+    {
+      Task? waiting;
+      lock (watchGate)
+      {
+        if (disposed || !channelLifetimes.TryGetValue(key.Channel, out var current) || !ReferenceEquals(lifetime, current)) return false;
+        waiting = endingWatches.TryGetValue(key, out var ending) ? ending.Task : null;
+      }
+      if (waiting is null) return true;
+      await waiting.ConfigureAwait(false);
+    }
   }
 
   private static JsonObject State(string id, string state, string note) => new() { ["t"] = "sims.state", ["id"] = id, ["state"] = state, ["note"] = note.Length > 400 ? note[..400] : note };
@@ -204,22 +253,42 @@ public sealed partial class PhoneScreens : IDisposable
   private async Task EndAsync(Watch watch, string why)
   {
     Trace.WriteLine(DateTimeOffset.Now.ToString("o") + " This PC watch by " + watch.Phone + " ended: " + why);
-    if (!watches.TryRemove((watch.Channel, watch.Device), out _)) return;
-    Release(watch);
-    await send(watch.Channel, Json(State(watch.Device, "ended", why)));
-    ViewersChanged?.Invoke();
+    await StopWatchAsync(watch, why);
   }
 
   private async ValueTask StopAsync((string Channel, string Device) key, string? why)
   {
-    if (!watches.TryRemove(key, out var watch)) return;
-    Release(watch);
-    if (why is not null) await send(watch.Channel, Json(State(watch.Device, "ended", why)));
-    ViewersChanged?.Invoke();
+    if (!watches.TryGetValue(key, out var watch)) return;
+    await StopWatchAsync(watch, why);
+  }
+
+  private async ValueTask StopWatchAsync(Watch watch, string? why)
+  {
+    bool removed;
+    var key = (watch.Channel, watch.Device);
+    var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    lock (watchGate)
+    {
+      removed = ((ICollection<KeyValuePair<(string Channel, string Device), Watch>>)watches).Remove(new(key, watch));
+      if (removed) { endingWatches[key] = ended; Release(watch); }
+    }
+    if (!removed) { Release(watch); return; }
+    try
+    {
+      if (why is not null) await send(watch.Channel, Json(State(watch.Device, "ended", why)));
+      ViewersChanged?.Invoke();
+    }
+    finally
+    {
+      lock (watchGate)
+        if (endingWatches.TryGetValue(key, out var current) && ReferenceEquals(current, ended)) endingWatches.Remove(key);
+      ended.TrySetResult();
+    }
   }
 
   private void Release(Watch watch)
   {
+    if (Interlocked.Exchange(ref watch.Released, 1) != 0) return;
     watch.Inputs.Writer.TryComplete();
     watch.Stop.Cancel(); // a video pump disposes its source itself when it stops (it may be inside Next())
     _ = CancelRecordingAsync((watch.Channel, watch.Device));
@@ -241,8 +310,10 @@ public sealed partial class PhoneScreens : IDisposable
 
   public async ValueTask ClosedAsync(string channel)
   {
+    Watch[] closing;
+    lock (watchGate) { channelLifetimes.Remove(channel); closing = watches.Values.Where(w => w.Channel == channel).ToArray(); }
     foreach (var token in stills.Where(s => s.Value.Channel == channel).Select(s => s.Key).ToArray()) stills.TryRemove(token, out _);
-    foreach (var key in watches.Keys.Where(k => k.Channel == channel).ToArray()) await StopAsync(key, null);
+    foreach (var watch in closing) await StopWatchAsync(watch, null);
   }
 
   // ---- input -----------------------------------------------------------------------------------
@@ -395,6 +466,22 @@ public sealed partial class PhoneScreens : IDisposable
         while (!ct.IsCancellationRequested)
         {
           await Task.Delay(300, ct);
+          // Reuse the shared lifetime loop: even a blocked native capture or a
+          // link waiting to move must promptly lose a revoked/removed screen.
+          var active = watches.Values.ToArray();
+          IReadOnlyList<ScreenDisplay> displays = active.Any(w => w.Device.StartsWith("mac:", StringComparison.Ordinal)) ? host.Displays() : [];
+          foreach (var watch in active)
+          {
+            var problem = WatchProblem(watch);
+            if (problem is null && watch.Device.StartsWith("mac:", StringComparison.Ordinal))
+            {
+              // Native desktop ids are ordinal. When one monitor leaves,
+              // Windows may reuse its id for another; never follow that id.
+              if (displays.Count < watch.DesktopCount) problem = "A display disconnected from this PC. Open the screen again.";
+              else if (!displays.Any(d => d.Id == watch.Device)) problem = "That display is no longer connected to this PC.";
+            }
+            if (problem is not null) await EndAsync(watch, problem);
+          }
           var controlling = watches.Values.Where(w => w.Device.StartsWith("mac:", StringComparison.Ordinal) && Now - Volatile.Read(ref w.ControlledAt) < 15_000).ToArray();
           if (controlling.Length == 0) { if (watches.IsEmpty) break; continue; }
           bool? text;
@@ -410,7 +497,12 @@ public sealed partial class PhoneScreens : IDisposable
         }
       }
       catch (OperationCanceledException) { }
-      finally { lock (focusGate) { focusLoop?.Dispose(); focusLoop = null; } }
+      finally
+      {
+        bool again;
+        lock (focusGate) { focusLoop?.Dispose(); focusLoop = null; again = !disposed && !watches.IsEmpty; }
+        if (again) StartFocusLoop();
+      }
     }, CancellationToken.None);
   }
 
@@ -418,16 +510,20 @@ public sealed partial class PhoneScreens : IDisposable
 
   private IReadOnlyList<JsonObject> Shot(ApprovedDevice device, JsonElement message, string rid, string channel)
   {
+    object lifetime;
+    lock (watchGate)
+    {
+      ObjectDisposedException.ThrowIf(disposed, this);
+      if (!channelLifetimes.TryGetValue(channel, out var current)) channelLifetimes[channel] = current = new();
+      lifetime = current;
+    }
     var id = DeviceId(message);
     if (!MayWatch(device)) throw new PhoneRefusal("unauthorized", WatchRefused);
     if (DeviceId(message).StartsWith("mac:", StringComparison.Ordinal) && !allowed()) throw new PhoneRefusal("unavailable", refusal);
     _ = Display(id);
     var still = host.Still(id, out var problem) ?? throw new PhoneRefusal("unavailable", problem ?? "This PC's screen can't be read right now.");
     var token = Guid.NewGuid().ToString("N")[..16];
-    foreach (var old in stills.Where(s => Now - s.Value.At > 600_000).Select(s => s.Key).ToArray()) stills.TryRemove(old, out _);
-    while (stills.Count >= 4) { var oldest = stills.OrderBy(s => s.Value.At).First().Key; stills.TryRemove(oldest, out _); }
     var inspection = new ScreenInspection([]);
-    stills[token] = new(channel, id, still, inspection, Now);
     byte[] jpeg = []; int width = 0, height = 0;
     foreach (var (side, quality) in new[] { (1600, 75), (1280, 65), (1024, 55), (800, 50), (640, 40) })
     {
@@ -435,6 +531,18 @@ public sealed partial class PhoneScreens : IDisposable
       if (jpeg.Length <= ShotBudget) break;
     }
     if (jpeg.Length == 0 || jpeg.Length > ShotBudget) throw new PhoneRefusal("unavailable", "This PC's screen is too detailed to send as one still. Try again.");
+    lock (watchGate)
+    {
+      if (disposed || !channelLifetimes.TryGetValue(channel, out var current) || !ReferenceEquals(current, lifetime)) throw new PhoneRefusal("unavailable", "The connection closed while taking the picture.");
+      if (authorityBound && (deviceFor(channel) is not { } latest || !MayWatch(latest))) throw new PhoneRefusal("unauthorized", WatchRefused);
+      if (id.StartsWith("mac:", StringComparison.Ordinal) && !allowed()) throw new PhoneRefusal("unavailable", refusal);
+      lock (stillGate)
+      {
+        while (stills.Count >= 4) { var oldest = stills.OrderBy(s => s.Value.At).First().Key; stills.TryRemove(oldest, out _); }
+        stills[token] = new(channel, id, still, inspection, StillNow);
+        ScheduleStillExpiry();
+      }
+    }
     var answer = new List<JsonObject> { new() { ["t"] = "sims.shot", ["rid"] = rid, ["id"] = id, ["shot"] = token, ["w"] = width, ["h"] = height, ["data"] = Convert.ToBase64String(jpeg) } };
     if (message.TryGetProperty("inspect", out var inspect) && inspect.ValueKind == JsonValueKind.True)
     {
@@ -450,7 +558,7 @@ public sealed partial class PhoneScreens : IDisposable
     var token = PhoneHostFeatures.Text(message, "shot", 64);
     if (!MayWatch(device)) throw new PhoneRefusal("unauthorized", WatchRefused);
     if (DeviceId(message).StartsWith("mac:", StringComparison.Ordinal) && !allowed()) throw new PhoneRefusal("unavailable", refusal);
-    if (!stills.TryGetValue(token, out var still) || still.Channel != channel || still.Device != DeviceId(message) || Now - still.At > 600_000) throw new PhoneRefusal("unavailable", "That picture is no longer kept on this PC. Take it again.");
+    if (!stills.TryGetValue(token, out var still) || still.Channel != channel || still.Device != DeviceId(message) || StillNow - still.At >= 600_000) throw new PhoneRefusal("unavailable", "That picture is no longer kept on this PC. Take it again.");
     var note = message.TryGetProperty("note", out var n) && n.ValueKind == JsonValueKind.String ? n.GetString()! : "";
     if (note.Length > 4_000) note = note[..4_000];
     var to = PhoneHostFeatures.Text(message, "to", 128);
@@ -502,11 +610,30 @@ public sealed partial class PhoneScreens : IDisposable
   private static int? Number(JsonElement message, string key) => message.TryGetProperty(key, out var v) && v.TryGetDouble(out var d) && double.IsFinite(d) ? (int)Math.Round(d) : null;
   private static byte[] Json(JsonObject message) => JsonSerializer.SerializeToUtf8Bytes(message);
 
+  private void ScheduleStillExpiry()
+  {
+    if (disposed) return;
+    var due = stills.IsEmpty ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(Math.Max(1, stills.Values.Min(s => s.At) + 600_000 - StillNow));
+    stillExpiry ??= clock.CreateTimer(_ => ExpireStills(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+    stillExpiry.Change(due, Timeout.InfiniteTimeSpan);
+  }
+
+  private void ExpireStills()
+  {
+    lock (stillGate)
+    {
+      foreach (var entry in stills.Where(s => StillNow - s.Value.At >= 600_000))
+        ((ICollection<KeyValuePair<string, Still>>)stills).Remove(entry);
+      ScheduleStillExpiry();
+    }
+  }
+
   public void Dispose()
   {
+    lock (watchGate) { disposed = true; channelLifetimes.Clear(); foreach (var ended in endingWatches.Values) ended.TrySetResult(); endingWatches.Clear(); }
     foreach (var watch in watches.Values) Release(watch);
     watches.Clear();
-    stills.Clear();
+    lock (stillGate) { stillExpiry?.Dispose(); stillExpiry = null; stills.Clear(); }
     lock (focusGate) { focusLoop?.Cancel(); }
   }
 }
@@ -599,8 +726,7 @@ public static class AndroidDeviceList
   {
     try
     {
-      var start = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-      foreach (var argument in arguments) start.ArgumentList.Add(argument);
+      var start = Command(file, arguments);
       using var process = Process.Start(start);
       if (process is null) return "";
       var output = process.StandardOutput.ReadToEndAsync();
@@ -608,5 +734,11 @@ public static class AndroidDeviceList
       return output.Wait(1_000) ? output.Result.Replace("\r", "") : "";
     }
     catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException) { return ""; }
+  }
+  internal static ProcessStartInfo Command(string file, string[] arguments)
+  {
+    var start = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8, UseShellExecute = false, CreateNoWindow = true };
+    foreach (var argument in arguments) start.ArgumentList.Add(argument);
+    return start;
   }
 }

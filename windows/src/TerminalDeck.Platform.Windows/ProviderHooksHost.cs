@@ -31,6 +31,13 @@ public sealed class ProviderHooksHost : IDisposable
   }
   public ProviderHooks ForHomes(IReadOnlyDictionary<string, string> homes) => new(homes.ToDictionary(p => p.Key, p => p.Key == "gemini" ? Path.Combine(p.Value, ".gemini", "settings.json") : Path.Combine(p.Value, p.Key == "codex" ? "hooks.json" : "settings.json")),
     Path.Combine(Path.GetDirectoryName(script)!, "backups"), Command);
+  // Absence is the person's choice. Repair only hooks that this app already
+  // owns, including a partial installation or an old app's command path.
+  public static ProviderHookStatus RepairInstalled(ProviderHooks owner, string provider)
+  {
+    var status = owner.Status(provider);
+    return status.State is "partial" or "stale" ? owner.Install(provider) : status;
+  }
   public string Command(string provider, string eventName)
   {
     if (!ProviderHooks.Events.TryGetValue(provider, out var events) || !events.Contains(eventName)) throw new ArgumentException("Choose a known hook event.");
@@ -86,16 +93,42 @@ public sealed class ProviderHooksHost : IDisposable
     }
   }
   public void Dispose() { stop.Cancel(); listener.Stop(); CryptographicOperations.ZeroMemory(secret); stop.Dispose(); }
-  private const string Script = """
+  public const string Script = """
 param([string]$Endpoint,[string]$Provider,[string]$EventName,[string]$DeckHook)
 $ErrorActionPreference='Stop'
 try {
   $raw=[Console]::In.ReadToEnd()
-  if($raw.Length -gt 60000){exit 0}
   $source=@{}
   if($raw.Trim().Length -gt 0){$source=$raw|ConvertFrom-Json}
+  # Provider tool arguments/results can be much larger than the observation.
+  # Keep only bounded identity fields; the HTTP listener retains its 64 KiB limit.
+  function Identity($value) {
+    if($value -is [string] -and $value.Length -le 4096 -and $value -notmatch '[\x00-\x1f\x7f-\x9f]'){return $value}
+    return $null
+  }
+  $envelope=@{provider=$Provider;event=$EventName;deckSession=(Identity $env:DECK_SESSION_ID);conversation=(Identity $source.session_id);folder=(Identity $source.cwd);at=[DateTimeOffset]::UtcNow.ToString('O')}|ConvertTo-Json -Compress
+  # The provider keeps running after the app closes. Keep only this bounded
+  # observation so its next app can show the current status before a new event.
+  # A failed local write must never suppress a working live notification.
+  $temporary=$null
+  try {
+    $session=[Guid]::Empty
+    if([Guid]::TryParse($env:DECK_SESSION_ID,[ref]$session) -and $Provider -in @('claude','codex','gemini')) {
+      $directory=Join-Path $PSScriptRoot 'observations'
+      [IO.Directory]::CreateDirectory($directory)|Out-Null
+      $saved=Join-Path $directory ($session.ToString('D')+'.json')
+      $temporary=$saved+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
+      [IO.File]::WriteAllText($temporary,$envelope,[Text.UTF8Encoding]::new($false))
+      # Windows PowerShell coerces $null to an empty string for .NET string
+      # parameters. File.Replace needs an actual null when no backup is wanted.
+      if([IO.File]::Exists($saved)){[IO.File]::Replace($temporary,$saved,[NullString]::Value)}
+      else {
+        try {[IO.File]::Move($temporary,$saved)}
+        catch {if([IO.File]::Exists($saved)){[IO.File]::Replace($temporary,$saved,[NullString]::Value)}else{throw}}
+      }
+    }
+  }catch{}finally{try{if($temporary -and [IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}catch{}}
   $destination=Get-Content -Raw -LiteralPath $Endpoint|ConvertFrom-Json
-  $envelope=@{provider=$Provider;event=$EventName;deckSession=$env:DECK_SESSION_ID;conversation=$source.session_id;folder=$source.cwd}|ConvertTo-Json -Compress
   Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:'+$destination.port+'/hook') -Headers @{'X-Deck-Hook-Secret'=$destination.secret} -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($envelope)) -TimeoutSec 3|Out-Null
 }catch{}
 exit 0

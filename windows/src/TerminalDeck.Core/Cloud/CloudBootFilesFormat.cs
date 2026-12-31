@@ -87,29 +87,26 @@ public static class CloudBootFilesFormat
 
   // ---- The list (CloudBootFilesRules) ----
 
-  public static IReadOnlyList<string> Files(CloudBootFilesPlaceKind kind) => kind switch
-  {
-    CloudBootFilesPlaceKind.Project => ["CLAUDE.md", "AGENTS.md", "GEMINI.md"],
-    CloudBootFilesPlaceKind.Claude => ["CLAUDE.md"],
-    CloudBootFilesPlaceKind.Codex => ["AGENTS.md"],
-    CloudBootFilesPlaceKind.Gemini => ["GEMINI.md"],
-    _ => []
-  };
+  private static readonly IReadOnlyList<string>[] ListedFiles =
+  [Array.AsReadOnly<string>(["CLAUDE.md", "AGENTS.md", "GEMINI.md"]), Array.AsReadOnly<string>(["CLAUDE.md"]),
+    Array.AsReadOnly<string>(["AGENTS.md"]), Array.AsReadOnly<string>(["GEMINI.md"]), Array.Empty<string>()];
+  private static int KindIndex(CloudBootFilesPlaceKind kind) => kind is >= CloudBootFilesPlaceKind.Project and <= CloudBootFilesPlaceKind.Agents ? (int)kind : 4;
+  public static IReadOnlyList<string> Files(CloudBootFilesPlaceKind kind) => ListedFiles[KindIndex(kind)];
   /// Setup travels (Asad, 19 Nov 2026: "the guard should be traveling"): a project's hooks, rules and each AI's agents
   /// too, and the whole shared `.agents` folder (Codex and Gemini read skills from `.agents/skills`). The Mac's list
   /// (CloudBootFilesRules.folders), in the same order.
-  public static IReadOnlyList<string> Folders(CloudBootFilesPlaceKind kind) => kind switch
-  {
-    CloudBootFilesPlaceKind.Project => [".claude/agents", ".claude/skills", ".claude/commands", ".claude/hooks", ".claude/rules", ".agents",
-      ".codex/agents", ".codex/skills", ".gemini/agents", ".gemini/commands", ".gemini/hooks", ".gemini/skills"],
-    CloudBootFilesPlaceKind.Claude => ["agents", "skills", "commands"],
-    _ => ["skills"]
-  };
+  private static readonly IReadOnlyList<string>[] ListedFolders =
+  [Array.AsReadOnly<string>([".claude/agents", ".claude/skills", ".claude/commands", ".claude/hooks", ".claude/rules", ".agents",
+      ".codex/agents", ".codex/skills", ".gemini/agents", ".gemini/commands", ".gemini/hooks", ".gemini/skills"]),
+    Array.AsReadOnly<string>(["agents", "skills", "commands"]), Array.AsReadOnly<string>(["skills"]),
+    Array.AsReadOnly<string>(["skills"]), Array.AsReadOnly<string>(["skills"])];
+  private static readonly string[][][] FolderParts = ListedFolders.Select(folders => folders.Select(folder => folder.Split('/')).ToArray()).ToArray();
+  public static IReadOnlyList<string> Folders(CloudBootFilesPlaceKind kind) => ListedFolders[KindIndex(kind)];
   /// Setup files of a project by exact path: each AI's project settings (where its hooks, the guards, live) and the
   /// project's Codex configuration. They travel like any boot file; one that holds a password or key stays on this PC
   /// (`HoldsSecret`, asked when it is sent and again before it is written).
-  public static IReadOnlyList<string> SetupFiles(CloudBootFilesPlaceKind kind) =>
-    kind == CloudBootFilesPlaceKind.Project ? [".claude/settings.json", ".codex/hooks.json", ".codex/config.toml", ".gemini/settings.json"] : [];
+  private static readonly IReadOnlyList<string> ListedSetupFiles = Array.AsReadOnly<string>([".claude/settings.json", ".codex/hooks.json", ".codex/config.toml", ".gemini/settings.json"]);
+  public static IReadOnlyList<string> SetupFiles(CloudBootFilesPlaceKind kind) => kind == CloudBootFilesPlaceKind.Project ? ListedSetupFiles : Array.Empty<string>();
   private static readonly string[] SecretCheckedFolders = [".claude/hooks/", ".claude/rules/", ".codex/", ".gemini/hooks/", ".gemini/commands/"];
   /// Paths whose text is checked for a key, token or password before they travel: the setup files and everything under
   /// the hook folders and the Codex folder (scripts and settings, where a key is most likely to be written).
@@ -180,9 +177,8 @@ public static class CloudBootFilesFormat
     if (pieces.Length == 1 && Files(kind).Contains(pieces[0], StringComparer.Ordinal)) return null;
     if (SetupFiles(kind).Contains(relative, StringComparer.Ordinal)) return null;
     string[]? below = null;
-    foreach (var folder in Folders(kind))
+    foreach (var lead in FolderParts[KindIndex(kind)])
     {
-      var lead = folder.Split('/');
       if (pieces.Length > lead.Length && lead.Select((x, i) => string.Equals(x, pieces[i], StringComparison.Ordinal)).All(b => b)) { below = pieces[lead.Length..]; break; }
     }
     if (below is null) return CloudBootFilesRefusal.NotListed;
@@ -200,6 +196,13 @@ public static class CloudBootFilesFormat
     }
     return null;
   }
+
+  // Read once per capture, not per name. Public rule sets can be extended by an owner; cached answers must then expire.
+  internal static string NameRuleMark() => string.Join("\n", new[]
+  {
+    string.Join('\0', NeverFileNames.Order(StringComparer.Ordinal)), string.Join('\0', NeverFileEndings), string.Join('\0', NeverNameParts),
+    string.Join('\0', NeverNamePrefixes), string.Join('\0', NeverFolderNames.Order(StringComparer.Ordinal)), string.Join('\0', RebuildableFolderNames.Order(StringComparer.Ordinal))
+  });
 
   /// Text: valid UTF-8 with no zero byte.
   public static bool IsText(ReadOnlySpan<byte> bytes)
@@ -221,6 +224,10 @@ public static class CloudBootFilesFormat
     if (mine != theirs) return mine > theirs ? CloudBootFilesNewest.Local : CloudBootFilesNewest.Arrived;
     return string.CompareOrdinal(local.Device.ToLowerInvariant(), arrived.Device.ToLowerInvariant()) > 0 ? CloudBootFilesNewest.Local : CloudBootFilesNewest.Arrived;
   }
+
+  /// Instruction files always use their change times, including a device's first saved copy.
+  public static CloudBootFilesNewest NewestInstructionFile(CloudBootFilesVersionTime local, CloudBootFilesVersionTime arrived, long now) =>
+    Newest(local with { FirstCopy = false }, arrived with { FirstCopy = false }, now);
 
   // ---- What can run a command (CloudBootFilesRuns.swift) ----
 
@@ -423,11 +430,12 @@ public static class CloudBootFilesFormat
 
   /// Every check the Mac makes before it keeps a byte: the record's own identity, then the boot-file rules for its key.
   /// Throws `invalid_request` (the engine passes the record over for good) for anything that is not a boot file.
-  public static CloudBootFilesIncoming Describe(CloudOperation op)
+  public static CloudBootFilesIncoming Describe(CloudOperation op, Action<string>? refusal = null)
   {
-    static CloudFailure Refused() => new("invalid_request");
+    CloudFailure Refused(string reason = "The instruction-file record's identity or file description is invalid.")
+    { refusal?.Invoke(reason); return new("invalid_request"); }
     if (op.V != 1 || op.Domain != Domain || op.OpId != op.Revision || !IsUuid(op.OriginDevice) || !IsUuid(op.OpId)) throw Refused();
-    if (CloudOperation.PayloadHashOf(op.Payload) != op.PayloadHash) throw Refused();
+    if (CloudOperation.PayloadHashOf(op.Payload) != op.PayloadHash) throw Refused("The instruction-file record does not match its content fingerprint.");
     if (op.Payload is not CloudJson.Object o) throw Refused();
     string Text(string k) => o[k]?.AsString ?? throw Refused();
     var archive = op.Kind switch { "put" => false, "archive" => true, _ => throw Refused() };
@@ -466,7 +474,7 @@ public static class CloudBootFilesFormat
     var sourceId = string.Join('/', fields[1..head]);
     if (!ValidSourceId(sourceId) || ParseSourceId(sourceId) is not { } place) throw Refused();
     var relative = string.Join('/', fields[head..]);
-    if (Refusal(place.Kind, relative) is not null) throw Refused();
+    if (Refusal(place.Kind, relative) is { } reason) throw Refused("The instruction-file path is refused by the " + reason.ToString().ToLowerInvariant() + " rule.");
     return new(op, archive, sourceId, place.Kind, place.Token, relative, storeId, key, version, hash, size, index, count, parents, data);
   }
 }

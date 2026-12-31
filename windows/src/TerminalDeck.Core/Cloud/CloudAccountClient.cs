@@ -54,7 +54,9 @@ public sealed partial class CloudAccountClient : IDisposable
 {
   private sealed record Flow(string Verifier, string State, CloudHandoffCallback Callback, DateTimeOffset Expires);
   /// `CloudOff`: the person turned "Use Cloud on this PC" off. A sign-in always starts with it on (joining is automatic).
-  private sealed record Saved(CloudAuthSession Session, string DeviceId, string Signing, string Wrapping, bool Registered, bool CloudOff = false);
+  private sealed record Saved(CloudAuthSession Session, string DeviceId, string Signing, string Wrapping, bool Registered, bool CloudOff = false, IReadOnlyList<LeaveNote>? LeaveNotes = null);
+  private sealed record LeaveNote(string Sub, string DeviceId, string SignedAt, string Signature);
+  private List<LeaveNote> leaveNotes = [];
 
   private readonly CloudConfiguration configuration;
   private readonly ICloudSecretStore store;
@@ -70,8 +72,11 @@ public sealed partial class CloudAccountClient : IDisposable
   private Saved? saved;
   private CloudDeviceKeys? keys;
   private int generation;
+  private long serviceOffset;
 
   public event Action<CloudSnapshot>? Changed;
+  /// Authenticated service refusal of THIS registration. Runs before its identity is forgotten, even with sync off.
+  public event Action<string, string>? RemoteDeviceRemoved;
   public CloudSnapshot Snapshot { get { lock (gate) return current; } }
   /// One plain line per sign-in stage (`cloud sign-in: <stage> ok|failed: <kind>`), never a token, code, key, e-mail or
   /// name. The app appends it to its log.
@@ -85,7 +90,8 @@ public sealed partial class CloudAccountClient : IDisposable
     this.clock = clock ?? TimeProvider.System; trustPorts = trust;
   }
 
-  private long Now => clock.GetUtcNow().ToUnixTimeMilliseconds();
+  private long LocalNow => clock.GetUtcNow().ToUnixTimeMilliseconds();
+  private long Now => LocalNow + serviceOffset;
   private void Publish(CloudSnapshot next)
   {
     next = next with { SubscriptionState = subscription };
@@ -117,7 +123,9 @@ public sealed partial class CloudAccountClient : IDisposable
     await work.WaitAsync(ct);
     try
     {
-      if (!Load()) { Publish(CloudSnapshot.Dormant); return; }
+      var loaded = Load();
+      await SendLeaveNotesAsync(ct);
+      if (!loaded) { Publish(HasPendingSignIn ? new(CloudPhase.SigningIn) : CloudSnapshot.Dormant); return; }
       Publish(new(CloudPhase.SignedIn, saved!.Session.User.Email, saved.Session.User.DisplayName, saved.DeviceId, configuration.DeviceLabel, Problem: "Checking Cloud…"));
       await RefreshLockedAsync(generation, ct);
     }
@@ -139,12 +147,13 @@ public sealed partial class CloudAccountClient : IDisposable
       var challenge = CloudWire.Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
       var callback = CloudHandoffCallback.App(configuration.Platform, token);
       flow = new(verifier, state, callback, clock.GetUtcNow() + CloudWire.SignInLifetime);
+      SavePendingFlow(flow);
       var query = $"challenge={challenge}&state={state}&callback={token}&platform={Uri.EscapeDataString(configuration.Platform)}"
         + $"&device={Uri.EscapeDataString(StartDeviceLabel(configuration.DeviceLabel))}";
       var url = new Uri(configuration.Endpoints.SignInStart.GetLeftPart(UriPartial.Path) + "?" + query);
       Publish(new(CloudPhase.SigningIn));
       try { await browser.OpenAsync(url, ct); }
-      catch { flow = null; Publish(new(CloudPhase.SignedOut, Problem: "Could not open the browser. Try again.")); throw; }
+      catch { flow = null; SaveSignedOut(); Publish(new(CloudPhase.SignedOut, Problem: "Could not open the browser. Try again.")); throw; }
       _ = ForgetLaterAsync(version);
       return url;
     }
@@ -157,19 +166,26 @@ public sealed partial class CloudAccountClient : IDisposable
     var cut = label[..64];
     return char.IsHighSurrogate(cut[^1]) ? cut[..^1] : cut;
   }
-  private async Task ForgetLaterAsync(int version)
+  private async Task ForgetLaterAsync(int version, TimeSpan? remaining = null)
   {
-    try { await Task.Delay(CloudWire.SignInLifetime, clock); } catch (Exception) { return; }
-    Abandon(version);
+    try { await Task.Delay(remaining ?? CloudWire.SignInLifetime, clock); } catch (Exception) { return; }
+    await AbandonAsync(version);
   }
 
   /// The person closed the sign-in, or five minutes passed: nothing is left behind.
-  public void CancelSignIn() => Abandon(Volatile.Read(ref generation));
-  private void Abandon(int version)
+  public void CancelSignIn() => _ = AbandonAsync(Volatile.Read(ref generation));
+  private async Task AbandonAsync(int version)
   {
-    if (version != Volatile.Read(ref generation) || Snapshot.Phase != CloudPhase.SigningIn) return;
-    flow = null;
-    Publish(new(CloudPhase.SignedOut));
+    try { await work.WaitAsync(); }
+    catch (ObjectDisposedException) { return; }
+    try
+    {
+      if (version != Volatile.Read(ref generation) || Snapshot.Phase != CloudPhase.SigningIn || flow is null) return;
+      flow = null;
+      if (saved is null) SaveSignedOut();
+      Publish(new(CloudPhase.SignedOut));
+    }
+    finally { work.Release(); }
   }
 
   /// Is a sign-in this app started still waiting for its return?
@@ -185,6 +201,7 @@ public sealed partial class CloudAccountClient : IDisposable
     await work.WaitAsync(ct);
     try
     {
+      if (flow is null && saved is null) Load();
       var pending = flow;
       var refused = back is null ? "not a sign-in return"
         : pending is null || !pending.Callback.IsApp ? "no pending sign-in"
@@ -193,6 +210,8 @@ public sealed partial class CloudAccountClient : IDisposable
         : null;
       if (refused is not null) { Log("cloud sign-in: return to app failed: " + refused); return false; }
       flow = null;
+      ++generation; // a pending-flow expiry can no longer abandon the exchange now in progress
+      SaveSignedOut(); // consume durably before exchange while preserving earlier pending removal notes
       stage = "";
       Stage("return to app");
       await FinishLockedAsync(pending!, back!.Code, generation, ct);
@@ -315,6 +334,17 @@ public sealed partial class CloudAccountClient : IDisposable
       await DescribeSelfOnceAsync(record, listed, ct);
       if (firstSignIn && trustPorts is not null) Stage("device trust");
       var (trust, notice, mode) = TrustRowsLocked(record, list);
+      if (mode == CloudTrustMode.Account && notice is null && TrustFor(record) is { } historyTrust)
+      {
+        try
+        {
+          var history = await SignedAsync(record, HttpMethod.Get, "/devices?include=retired", [], ct);
+          using var document = JsonDocument.Parse(history);
+          historyTrust.RememberHistoricalDevices(document.RootElement.GetProperty("devices").Deserialize<List<CloudTrustStore.HistoricalRegistration>>(CloudWire.Json) ?? []);
+        }
+        catch (Exception error) when (error is CloudFailure or JsonException or HttpRequestException)
+        { Log("cloud devices: retired history unavailable: " + Kind(error)); }
+      }
       // This PC is called what the service calls it (its friendly name), as the Mac names itself; else its label.
       var rows = Rows(list, record.DeviceId, trust);
       Publish(new(record.CloudOff ? CloudPhase.Paused : CloudPhase.SignedIn, user.Email, user.DisplayName, record.DeviceId,
@@ -329,7 +359,7 @@ public sealed partial class CloudAccountClient : IDisposable
         await RefreshLockedAsync(version, ct, firstSignIn, triedToken: true, triedRegister); return;
       }
       if (failure.Code == "bad_device_proof" && !triedRegister) { await RefreshLockedAsync(version, ct, firstSignIn, triedToken, triedRegister: true); return; }
-      if (SessionRefused(failure) || failure.Code is "sign_in_required" or "token_expired") { await ClearSignInAsync(); throw; }
+      if (SessionRefused(failure) || failure.Code is "sign_in_required" or "token_expired") { await ClearSignInAsync(failure.Code == "device_revoked"); throw; }
       if (firstSignIn) throw;
       var now = Snapshot;
       var phase = now.Phase is CloudPhase.SignedIn or CloudPhase.NotAllowed or CloudPhase.Paused ? now.Phase : CloudPhase.SignedIn;
@@ -347,15 +377,16 @@ public sealed partial class CloudAccountClient : IDisposable
   public static bool SessionRefused(CloudFailure failure) => !failure.Retryable && failure.Code is "session_not_found" or "refresh_token_not_found" or "user_not_found"
     or "invalid_grant" or "session_revoked" or "session_invalid" or "invalid_session" or "device_revoked" or "user_banned";
 
-  private async Task ClearSignInAsync()
+  private async Task ClearSignInAsync(bool remotelyRemoved = false)
   {
+    if (remotelyRemoved && saved is { } removed) RemoteDeviceRemoved?.Invoke(removed.Session.User.Id, removed.DeviceId);
     var session = saved?.Session;
     flow = null;
     ClearLocal();
     Publish(new(CloudPhase.SignedOut));
     if (session is not null) await LogoutAsync(session.AccessToken);
   }
-  private void ClearLocal() { subscriptionReadAt = null; subscription = CloudSubscriptionSnapshot.Unknown; saved = null; keys = null; ForgetTrust(); store.Remove(); }
+  private void ClearLocal() { subscriptionReadAt = null; subscription = CloudSubscriptionSnapshot.Unknown; saved = null; keys = null; ForgetTrust(); SaveSignedOut(); }
 
   private bool Load()
   {
@@ -364,6 +395,21 @@ public sealed partial class CloudAccountClient : IDisposable
     if (bytes is null) return false;
     try
     {
+      using var document = JsonDocument.Parse(bytes);
+      leaveNotes = document.RootElement.TryGetProperty("leaveNotes", out var notes) && notes.ValueKind == JsonValueKind.Array
+        ? notes.Deserialize<List<LeaveNote>>(CloudWire.Json) ?? [] : [];
+      if (document.RootElement.TryGetProperty("signedOut", out var ended) && ended.ValueKind == JsonValueKind.True) return false;
+      if (document.RootElement.TryGetProperty("pendingSignIn", out var pending))
+      {
+        var recovered = pending.Deserialize<Flow>(CloudWire.Json) ?? throw new CloudFailure("invalid_response");
+        if (recovered.Expires <= clock.GetUtcNow()) { flow = null; SaveSignedOut(); }
+        else if (flow != recovered)
+        {
+          flow = recovered;
+          _ = ForgetLaterAsync(++generation, recovered.Expires - clock.GetUtcNow());
+        }
+        return false;
+      }
       var record = CloudWire.Decode<Saved>(bytes);
       keys = CloudDeviceKeys.Load(record.DeviceId, record.Signing, record.Wrapping);
       saved = record;
@@ -371,11 +417,23 @@ public sealed partial class CloudAccountClient : IDisposable
     }
     finally { CryptographicOperations.ZeroMemory(bytes); }
   }
+  private void SavePendingFlow(Flow pending)
+  {
+    var bytes = CloudWire.Canonical(new { pendingSignIn = pending, leaveNotes });
+    try { store.Write(bytes); }
+    finally { CryptographicOperations.ZeroMemory(bytes); }
+  }
   private void Save(Saved record)
   {
+    record = record with { LeaveNotes = leaveNotes.Count > 0 ? leaveNotes.ToArray() : null };
     var bytes = CloudWire.Canonical(record);
     try { store.Write(bytes); saved = record; }
     finally { CryptographicOperations.ZeroMemory(bytes); }
+  }
+  private void SaveSignedOut()
+  {
+    if (leaveNotes.Count == 0) { store.Remove(); return; }
+    store.Write(CloudWire.Canonical(new { signedOut = true, leaveNotes }));
   }
 
   private async Task<CloudGate?> CapabilitiesAsync(Saved record, CancellationToken ct)
@@ -403,7 +461,7 @@ public sealed partial class CloudAccountClient : IDisposable
     using var doc = JsonDocument.Parse(answer);
     var raw = doc.RootElement;
     if (!raw.TryGetProperty("access_token", out var access) || !raw.TryGetProperty("refresh_token", out var refresh) || !raw.TryGetProperty("expires_at", out var expiry)
-      || expiry.GetDouble() * 1000 <= Now || !raw.TryGetProperty("user", out var user) || user.GetProperty("id").GetString() != record.Session.User.Id)
+      || !double.IsFinite(expiry.GetDouble()) || expiry.GetDouble() <= 0 || expiry.GetDouble() >= 1e12 || !raw.TryGetProperty("user", out var user) || user.GetProperty("id").GetString() != record.Session.User.Id)
       throw new CloudFailure("invalid_response");
     var session = record.Session with { AccessToken = access.GetString()!, RefreshToken = refresh.GetString()!, ExpiresAt = (long)(expiry.GetDouble() * 1000) };
     Validate(session);
@@ -414,8 +472,7 @@ public sealed partial class CloudAccountClient : IDisposable
 
   private void Validate(CloudAuthSession session)
   {
-    var now = Now;
-    if (!Guid.TryParse(session.User.Id, out _) || session.RefreshToken.Length == 0 || session.ExpiresAt <= now || session.ExpiresAt > now + 3_630_000)
+    if (!Guid.TryParse(session.User.Id, out _) || session.RefreshToken.Length == 0)
       throw new CloudFailure("invalid_request");
     var parts = session.AccessToken.Split('.');
     if (parts.Length != 3 || CloudWire.FromBase64Url(parts[1]) is not { } payload) throw new CloudFailure("invalid_request");
@@ -424,18 +481,49 @@ public sealed partial class CloudAccountClient : IDisposable
     string? S(string name) => c.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     double? N(string name) => c.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
     if (S("iss") != configuration.Endpoints.Issuer || S("sub") != session.User.Id || S("role") != "authenticated" || S("aud") != "authenticated"
-      || N("exp") is not { } exp || N("iat") is not { } iat || exp * 1000 < now - 30_000 || iat * 1000 > now + 30_000 || exp - iat > 3600
+      || N("exp") is not { } exp || N("iat") is not { } iat || !double.IsFinite(exp) || !double.IsFinite(iat)
+      || iat <= 0 || exp >= 1e12 || exp <= iat || exp - iat > 3600 || session.ExpiresAt <= iat * 1000 || session.ExpiresAt > exp * 1000 + 30_000
       || !Guid.TryParse(S("session_id"), out _))
       throw new CloudFailure("invalid_request");
+    // Only a newly issued pair from the authenticated exchange/refresh teaches time. Loading an old pair never does.
+    var offset = checked((long)(iat * 1000)) - LocalNow;
+    serviceOffset = Math.Abs(offset) > 30_000 ? offset : 0;
   }
 
-  private Task<byte[]> SignedAsync(Saved record, HttpMethod method, string path, byte[] body, CancellationToken ct)
+  private async Task<byte[]> SignedAsync(Saved record, HttpMethod method, string path, byte[] body, CancellationToken ct)
   {
     var url = configuration.Endpoints.Cloud(path);
-    var headers = Bearer(record.Session.AccessToken);
-    if (body.Length > 0) headers["content-type"] = "application/json";
-    foreach (var (name, value) in keys!.Proof(method.Method, url.PathAndQuery, body, Now, Guid.NewGuid().ToString("D"))) headers[name] = value;
-    return SendAsync(method, url, body, headers, ct);
+    var requestId = Guid.NewGuid().ToString("D");
+    for (var attempt = 0; ; attempt++)
+    {
+      var headers = Bearer(record.Session.AccessToken);
+      if (body.Length > 0) headers["content-type"] = "application/json";
+      foreach (var (name, value) in keys!.Proof(method.Method, url.PathAndQuery, body, Now, requestId)) headers[name] = value;
+      var sent = LocalNow;
+      var response = await http.SendAsync(new(method, url, headers, body), ct);
+      if (response.Status is >= 200 and <= 299) return response.Body;
+      if (attempt == 0 && response.Status == 400)
+      {
+        if (ClockCorrection(response.Body) is { } service)
+        {
+          serviceOffset = service - (sent + Math.Max(0, LocalNow - sent) / 2);
+          continue; // same request id and body, signed once more with the service's correction
+        }
+      }
+      throw CloudFailure.From(response.Status, response.Body);
+    }
+  }
+  private static long? ClockCorrection(byte[] body)
+  {
+    try
+    {
+      using var doc = JsonDocument.Parse(body);
+      if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+        && error.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String && code.GetString() == "clock_skew"
+        && error.TryGetProperty("serverTime", out var time) && time.ValueKind == JsonValueKind.Number && time.TryGetInt64(out var service) && service > 0) return service;
+    }
+    catch (JsonException) { }
+    return null;
   }
   private async Task<byte[]> SendAsync(HttpMethod method, Uri url, byte[] body, Dictionary<string, string> headers, CancellationToken ct)
   {

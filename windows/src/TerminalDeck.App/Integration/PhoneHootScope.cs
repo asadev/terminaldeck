@@ -28,7 +28,7 @@ public sealed partial class AppRuntime
     {
       var state = HootStorage.At(runtime.Root).Load() ?? runtime.Hoot.Read();
       if (HootPhoneAuthority.Device(state) is not { } phone) return McpCallerScopes.Everything.Has(kind, id);
-      var current = runtime.Remote.Trust.List().FirstOrDefault(d => d.Id == phone);
+      var current = runtime.Remote.Trust.CurrentDevice(phone);
       return current is not null && runtime.PhoneHootHas(current, kind, id);
     }
   }

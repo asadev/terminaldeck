@@ -231,18 +231,21 @@ public sealed class ReviewFixTests
     Assert.NotEqual(ai.CreationKey, keeper.Get(ai.Definition.Id).CreationKey);
   }
 
-  [Fact] public async Task S1CoreOpenAndRestoreKeepAtMostTwelvePagesIncludingSelected()
+  [Fact] public async Task S1CoreOpenAndRestoreKeepAtMostSixtyFourPagesIncludingSelected()
   {
+    // The browser parity change intentionally raised the old twelve-page cap.
+    Assert.Equal(64, BrowserModel.MaximumRetainedPages);
+    const int limit = BrowserModel.MaximumRetainedPages;
     var store = new MemoryState<BrowserState>(); var factory = new FakeBrowserFactory();
     await using (var browser = new BrowserModel(store, factory, new FakeBrowserStorage()))
     {
-      for (var i = 0; i < 12; i++) await browser.OpenAsync("https://fixture.test/" + i);
-      await Assert.ThrowsAsync<InvalidOperationException>(async () => await browser.OpenAsync("https://fixture.test/extra")); Assert.Equal(12, factory.Created.Count);
+      for (var i = 0; i < limit; i++) await browser.OpenAsync("https://fixture.test/" + i);
+      await Assert.ThrowsAsync<InvalidOperationException>(async () => await browser.OpenAsync("https://fixture.test/extra")); Assert.Equal(limit, factory.Created.Count);
     }
-    var old = store.Value!; var extra = new BrowserTab(Guid.NewGuid().ToString("N"), "W13", "https://fixture.test/extra", "", "default", false);
-    store.Save(old with { Tabs = [.. old.Tabs, extra], SelectedTabId = extra.Id, NextWindow = 14 });
+    var old = store.Value!; var extra = new BrowserTab(Guid.NewGuid().ToString("N"), "W" + (limit + 1), "https://fixture.test/extra", "", "default", false);
+    store.Save(old with { Tabs = [.. old.Tabs, extra], SelectedTabId = extra.Id, NextWindow = limit + 2 });
     var restored = new FakeBrowserFactory(); await using var next = new BrowserModel(store, restored, new FakeBrowserStorage()); await next.RestoreAsync();
-    Assert.Equal(12, restored.Created.Count); Assert.Equal(extra.Id, next.Read().SelectedTabId); Assert.Contains(next.Read().Tabs, t => t.Id == extra.Id);
+    Assert.Equal(limit, restored.Created.Count); Assert.Equal(extra.Id, next.Read().SelectedTabId); Assert.Contains(next.Read().Tabs, t => t.Id == extra.Id);
   }
 
   [Fact] public async Task S5SavedGeminiAndDirectChatStartRejectUnsupportedEffort()

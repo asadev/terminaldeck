@@ -8,23 +8,35 @@ namespace TerminalDeck.Core.Tests.Cloud;
 // row's visible text is an id or a path.
 public sealed class CloudContentsTests
 {
+  [Fact]
+  public void The_password_kind_names_keys_and_server_sign_ins_too()
+  {
+    Assert.Equal("Passwords and keys", CloudContentsWords.Title(CloudContentsKind.Passwords));
+    Assert.Equal("passwords and keys", CloudContentsWords.Noun(CloudContentsKind.Passwords, 2));
+  }
   private sealed class Owner : ICloudDeleteOwning
   {
     public List<CloudNotHereItem> Marks = [];
     public List<CloudBinGroup> Bin = [];
     public bool CanDelete = true;
     public bool Throws;
+    public int? BackLimit;
+    public int? DeleteLimit;
+    public Action? AfterBack;
+    public Func<Task<bool>>? CheckDelete;
     public readonly List<string> Calls = [];
     public Task<CloudBinGroup> DeleteItemsAsync(IReadOnlyList<CloudDeleteItem> items, CloudDeleteScope scope, CloudDeleteActor by)
     {
       Calls.Add("delete " + scope + " " + string.Join(",", items.Select(i => i.Id)) + " " + by.Group);
       if (Throws) throw new CloudFailure("unavailable");
-      return Task.FromResult(new CloudBinGroup(by.Group, by.By, by.MacName, null, null, by.At, items));
+      return Task.FromResult(new CloudBinGroup(by.Group, by.By, by.MacName, null, null, by.At,
+        DeleteLimit is { } limit ? items.Take(limit).ToArray() : items));
     }
     public Task<IReadOnlyList<CloudDeleteItem>> BringBackAsync(IReadOnlyList<CloudDeleteItem> items, CloudBringBackDestination to)
     {
       Calls.Add("back " + to + " " + string.Join(",", items.Select(i => i.Id)));
-      return Task.FromResult(items);
+      AfterBack?.Invoke();
+      return Task.FromResult<IReadOnlyList<CloudDeleteItem>>(BackLimit is { } limit ? items.Take(limit).ToArray() : items);
     }
     public Task<IReadOnlyList<CloudNotHereItem>> NotHereAsync() => Task.FromResult<IReadOnlyList<CloudNotHereItem>>(Marks);
     public Task<IReadOnlyList<CloudBinGroup>> BinGroupsAsync() => Task.FromResult<IReadOnlyList<CloudBinGroup>>(Bin);
@@ -34,7 +46,7 @@ public sealed class CloudContentsTests
       return Task.FromResult(Bin.Where(g => g.Id == group).SelectMany(g => g.Items).ToList() as IReadOnlyList<CloudDeleteItem>);
     }
     public Task DeleteForGoodAsync(IReadOnlyList<CloudDeleteItem> items) { Calls.Add("forgood " + string.Join(",", items.Select(i => i.Id))); return Task.CompletedTask; }
-    public Task<bool> CanDeleteEverywhereAsync() => Task.FromResult(CanDelete);
+    public Task<bool> CanDeleteEverywhereAsync() => CheckDelete?.Invoke() ?? Task.FromResult(CanDelete);
   }
 
   private sealed class Source(CloudContentsKind kind, Owner? owner, params (string Path, string Name)[] items) : ICloudContentsSource
@@ -59,6 +71,113 @@ public sealed class CloudContentsTests
   private static readonly string Group = "00000000-0000-4000-8000-000000000001";
   private static CloudDeleteActor Person() => new(CloudDeleteBy.Person, "11111111-1111-4111-8111-111111111111", "Office PC", null, null, 50, Group);
   private static CloudDeleteItem Item(string kind, string id, string name) => new(id, kind, name, null);
+
+  [Theory]
+  [InlineData(true)]
+  [InlineData(false)]
+  public async Task An_account_ending_during_a_slow_bin_check_refuses_both_scopes(bool cloudOnly)
+  {
+    string? current = "first";
+    var owner = new Owner();
+    var contents = new CloudContents(() => true, Person);
+    contents.Register(new Source(CloudContentsKind.Memory, owner, ("a.md", "A")));
+    contents.BindAccount("first", "unused", () => current);
+    var rows = (await contents.ReadAsync()).Rows;
+    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    owner.CheckDelete = () => { entered.SetResult(); return release.Task; };
+    var pending = cloudOnly ? contents.RemoveFromCloudAsync(rows) : contents.RemoveEverywhereAsync(rows);
+    await entered.Task; current = "second"; release.SetResult(true);
+    var result = await pending;
+    Assert.Equal(0, result.Done); Assert.Empty(owner.Calls);
+    Assert.Contains("account has ended", result.Line);
+    current = "first";
+    Assert.False(contents.HasAccess);
+  }
+
+  [Fact]
+  public async Task Bring_back_stops_before_the_next_owner_when_its_original_account_ends()
+  {
+    var first = new Owner(); var second = new Owner();
+    first.Marks.Add(new(Item("memory", "a.md", "A"), CloudLocalMark.NotOnThisPc, 7));
+    second.Marks.Add(new(Item("boot", "b.md", "B"), CloudLocalMark.NotOnThisPc, 7));
+    var contents = new CloudContents(() => true, Person);
+    contents.Register(new Source(CloudContentsKind.Memory, first, ("a.md", "A")));
+    contents.Register(new Source(CloudContentsKind.InstructionFiles, second, ("b.md", "B")));
+    contents.BindAccount("first", "unused", () => "first");
+    var rows = (await contents.ReadAsync()).Rows;
+    first.AfterBack = contents.EndAccount;
+    var result = await contents.BringBackAsync(rows);
+    Assert.Equal(1, result.Done); Assert.Single(result.ChangedRows); Assert.Empty(second.Calls);
+    Assert.Contains("account has ended", result.Line);
+  }
+
+  [Fact]
+  public async Task Password_owner_suppliers_are_bound_once_even_when_the_page_reopens()
+  {
+    var calls = 0;
+    var source = new CloudPasswordsContentsSource(() => { calls++; return []; });
+    await source.RowsAsync(CancellationToken.None); source.ReleasePageDetails();
+    await source.RowsAsync(CancellationToken.None); await source.CanDeleteEverywhereAsync();
+    Assert.Equal(1, calls);
+  }
+
+  [Fact]
+  public async Task A_partial_cloud_bin_press_changes_only_the_returned_row_and_reports_the_rest()
+  {
+    var owner = new Owner { DeleteLimit = 1 };
+    var contents = new CloudContents(() => true, Person);
+    contents.Register(new Source(CloudContentsKind.Memory, owner, ("a.md", "A"), ("b.md", "B")));
+    var page = await contents.ReadAsync();
+    var result = await contents.RemoveFromCloudAsync(page.Rows);
+    var shown = TerminalDeck.App.Views.Settings.YourCloudRules.ApplyResult(page, result);
+    Assert.Equal(1, result.Done);
+    Assert.Contains("Partly", result.Line);
+    Assert.Contains("1 item could not be changed", result.Line);
+    Assert.Equal(CloudItemState.OnlyOnThisPc, shown.Rows[0].State);
+    Assert.Equal(page.Rows[1], shown.Rows[1]);
+  }
+
+  [Fact]
+  public async Task A_partial_everywhere_bin_press_removes_only_the_returned_row_before_another_read()
+  {
+    var owner = new Owner { DeleteLimit = 1 };
+    var contents = new CloudContents(() => true, Person);
+    contents.Register(new Source(CloudContentsKind.Memory, owner, ("a.md", "A"), ("b.md", "B")));
+    var page = await contents.ReadAsync();
+    var result = await contents.RemoveEverywhereAsync(page.Rows);
+    var shown = TerminalDeck.App.Views.Settings.YourCloudRules.ApplyResult(page, result);
+    Assert.Equal(1, result.Done); Assert.Contains("Partly", result.Line);
+    Assert.Equal(page.Rows[1], Assert.Single(shown.Rows));
+    Assert.Equal(1, Assert.Single(shown.Places).Count);
+  }
+
+  [Fact]
+  public async Task Bring_back_publishes_only_the_actual_partial_owner_answer_without_another_read()
+  {
+    var owner = new Owner { BackLimit = 1 };
+    owner.Marks.Add(new(Item("memory", "a.md", "A"), CloudLocalMark.NotOnThisPc, 7));
+    owner.Marks.Add(new(Item("memory", "b.md", "B"), CloudLocalMark.NotOnThisPc, 8));
+    var contents = new CloudContents(() => true, Person);
+    contents.Register(new Source(CloudContentsKind.Memory, owner, ("a.md", "A"), ("b.md", "B")));
+    var snap = await contents.ReadAsync();
+    var result = await contents.BringBackAsync(snap.Rows);
+    Assert.Equal(1, result.Done); Assert.Equal("1 item could not be changed.", result.Line);
+    var row = Assert.Single(result.ChangedRows); Assert.Equal("A", row.Name); Assert.Equal(CloudItemState.InSync, row.State);
+    Assert.Single(owner.Calls);
+  }
+
+  [Fact]
+  public async Task Leaving_during_a_bring_back_keeps_its_actual_owner_result()
+  {
+    var owner = new Owner(); owner.Marks.Add(new(Item("memory", "gone.md", "Gone"), CloudLocalMark.NotOnThisPc, 7));
+    var contents = new CloudContents(() => true, Person);
+    contents.Register(new Source(CloudContentsKind.Memory, owner));
+    var row = Assert.Single((await contents.ReadAsync()).Rows);
+    owner.AfterBack = contents.ReleasePageDetails;
+    var result = await contents.BringBackAsync([row]);
+    Assert.Equal(1, result.Done); Assert.Equal("Gone", Assert.Single(result.ChangedRows).Name);
+  }
 
   [Fact]
   public async Task Retained_manager_callbacks_cannot_open_or_change_any_cloud_owner_after_access_loss()

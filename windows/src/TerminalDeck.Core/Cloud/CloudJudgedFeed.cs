@@ -11,7 +11,7 @@ namespace TerminalDeck.Core.Cloud;
 // W2 skeleton: the feed transport and the record adapters are W3 (`ICloudFeed`, `ICloudPackSink`).
 
 /// One entry of the change feed as the service lists it. `Descriptor` is null when a stated field is missing.
-public sealed record CloudFeedEntry(ulong Seq, string StorageClass, string? DeviceId, CloudSegmentDescriptor? Descriptor, bool Locked = false, long? CreatedAt = null);
+public sealed record CloudFeedEntry(ulong Seq, string StorageClass, string? DeviceId, CloudSegmentDescriptor? Descriptor, bool Locked = false, long? CreatedAt = null, bool Cleared = false);
 
 /// W3: the service's feed, in order, after a position.
 public interface ICloudFeed { Task<IReadOnlyList<CloudFeedEntry>> ChangesAsync(ulong after, int limit, CancellationToken ct); }
@@ -35,6 +35,7 @@ public abstract record CloudPackVerdict
 public sealed record CloudHeldDevice(string DeviceId, ulong? FirstSeq, int Packs, int Operations, long FirstSeenAt, bool Releasing);
 public sealed record CloudRefusedPack(ulong Seq, string? DeviceId, string Reason, long FirstAt, int Checks);
 public sealed record CloudAppliedPack(string SegmentId, ulong Seq, string Digest);
+public sealed record CloudDeferredPack(ulong Seq, string DeviceId, IReadOnlyList<string> Domains, string Reason, int Attempts, long RetryAt, string? SegmentId = null, string? Digest = null);
 
 /// Where the feed's own rows are kept (W3: a file in this copy's data folder). `Read` returns null when nothing was saved.
 public interface ICloudLedgerSlot { byte[]? Read(); void Write(byte[] bytes); }
@@ -50,6 +51,9 @@ public sealed class CloudFeedLedger
   private readonly List<CloudHeldDevice> held = [];
   private readonly List<CloudRefusedPack> refused = [];
   private readonly List<CloudAppliedPack> applied = [];
+  private readonly List<CloudDeferredPack> deferred = [];
+  public IReadOnlyList<CloudDeferredPack> Deferred => deferred.OrderBy(r => r.Seq).ToArray();
+  public long Now => now();
   public IReadOnlyList<CloudHeldDevice> Held => held.OrderBy(h => h.FirstSeenAt).ThenBy(h => h.DeviceId, StringComparer.Ordinal).ToArray();
   public IReadOnlyList<CloudRefusedPack> Refused => refused.OrderBy(r => r.Seq).ToArray();
   public IReadOnlyList<CloudAppliedPack> Applied => applied.ToArray();
@@ -67,6 +71,10 @@ public sealed class CloudFeedLedger
       refused.Add(new(Seq(CloudFields.Text(row, "seq")), CloudFields.OptionalText(row, "deviceId"), CloudFields.Text(row, "reason"), CloudFields.Integer(row, "firstAt"), (int)CloudFields.Integer(row, "checks")));
     foreach (var row in Rows(o, "applied"))
       applied.Add(new(CloudFields.Text(row, "segmentId"), Seq(CloudFields.Text(row, "seq")), CloudFields.Text(row, "digest")));
+    if (o["deferred"] is CloudJson.Array waiting)
+      foreach (var row in waiting.Items.Cast<CloudJson.Object>())
+        deferred.Add(new(Seq(CloudFields.Text(row, "seq")), CloudFields.Text(row, "deviceId"), ((CloudJson.Array)row["domains"]!).Items.Select(d => d.AsString!).ToArray(),
+          CloudFields.Text(row, "reason"), (int)CloudFields.Integer(row, "attempts"), CloudFields.Integer(row, "retryAt"), CloudFields.OptionalText(row, "segmentId"), CloudFields.OptionalText(row, "digest")));
   }
   private static IEnumerable<CloudJson.Object> Rows(CloudJson.Object o, string key) =>
     o[key] is CloudJson.Array a ? a.Items.Select(i => i as CloudJson.Object ?? throw new CloudFailure("unsupported_format")) : throw new CloudFailure("unsupported_format");
@@ -81,8 +89,23 @@ public sealed class CloudFeedLedger
         ("packs", CloudJson.From(h.Packs)), ("operations", CloudJson.From(h.Operations)), ("firstSeenAt", CloudJson.From(h.FirstSeenAt)), ("releasing", CloudJson.From(h.Releasing)))))),
       ("refused", CloudJson.Arr(refused.Select(r => (CloudJson)CloudJson.Obj(("seq", Text(r.Seq)), ("deviceId", r.DeviceId is { } d ? CloudJson.From(d) : null),
         ("reason", CloudJson.From(r.Reason)), ("firstAt", CloudJson.From(r.FirstAt)), ("checks", CloudJson.From(r.Checks)))))),
-      ("applied", CloudJson.Arr(applied.Select(a => (CloudJson)CloudJson.Obj(("segmentId", CloudJson.From(a.SegmentId)), ("seq", Text(a.Seq)), ("digest", CloudJson.From(a.Digest)))))))));
+      ("applied", CloudJson.Arr(applied.Select(a => (CloudJson)CloudJson.Obj(("segmentId", CloudJson.From(a.SegmentId)), ("seq", Text(a.Seq)), ("digest", CloudJson.From(a.Digest)))))),
+      ("deferred", CloudJson.Arr(deferred.Select(r => (CloudJson)CloudJson.Obj(("seq", Text(r.Seq)), ("deviceId", CloudJson.From(r.DeviceId)),
+        ("domains", CloudJson.Arr(r.Domains.Select(CloudJson.From))), ("reason", CloudJson.From(r.Reason)), ("attempts", CloudJson.From(r.Attempts)), ("retryAt", CloudJson.From(r.RetryAt)),
+        ("segmentId", r.SegmentId is { } id ? CloudJson.From(id) : null), ("digest", r.Digest is { } digest ? CloudJson.From(digest) : null))))))));
   }
+  public bool EarlierDeferred(CloudFeedEntry entry) => deferred.Any(r => r.Seq < entry.Seq && entry.Descriptor is { } d && r.Domains.Intersect(d.Domains).Any());
+  public void Defer(CloudFeedEntry entry, string reason, bool advance, bool failed)
+  {
+    var old = deferred.FirstOrDefault(r => r.Seq == entry.Seq);
+    var attempts = Math.Min(30, (old?.Attempts ?? 0) + (failed ? 1 : 0));
+    var retryAt = failed && reason != "owner_busy" ? now() + Math.Min(21_600_000, 60_000L << Math.Min(attempts - 1, 20)) : 0;
+    deferred.RemoveAll(r => r.Seq == entry.Seq);
+    deferred.Add(new(entry.Seq, entry.DeviceId!, entry.Descriptor!.Domains.ToArray(), reason, attempts, retryAt, entry.Descriptor.SegmentId, entry.Descriptor.Sha256));
+    if (advance) Move(entry.Seq);
+    Save();
+  }
+  public void DeferredTaken(ulong seq) { if (deferred.RemoveAll(r => r.Seq == seq) > 0) Save(); }
   private void Move(ulong? cursor) { if (cursor is { } c) Cursor = c; }
 
   public CloudHeldDevice? HeldRow(string deviceId) => held.FirstOrDefault(h => h.DeviceId == deviceId);
@@ -158,6 +181,9 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
   /// The feed's other storage class (saved passwords), read by its own position.
   private string OtherClass => storageClass == "brain" ? "secrets" : "brain";
   public CloudFeedLedger Ledger { get; } = ledger;
+  public int MaximumPagesPerPull { get; set; } = int.MaxValue;
+  public bool ReachedEnd { get; private set; }
+  public bool CatchUpPending { get; private set; }
 
   /// Judged before anything of the pack is downloaded. The device the service names selects the stored key; the
   /// signature under that key decides. "Own" is nothing special: an entry carrying this PC's id applies only if it
@@ -165,7 +191,9 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
   public CloudPackVerdict Judge(CloudFeedEntry entry)
   {
     if (entry.DeviceId is not { } device || !CloudBytes.IsTransportId(device)) return new CloudPackVerdict.Refused(CloudPackVerdict.NoDevice);
-    if (trust.TrustedSigningKey(device) is not { } key) return new CloudPackVerdict.Held(device);
+    var historical = trust.HistoricalSigningKey(device);
+    var key = historical is not null ? historical.Permits(entry.CreatedAt) ? historical.Key : null : trust.TrustedSigningKey(device);
+    if (key is null) return new CloudPackVerdict.Held(device);
     if (entry.Locked || entry.Descriptor is not { } descriptor || descriptor.StorageClass != entry.StorageClass) return new CloudPackVerdict.Refused(CloudPackVerdict.Malformed);
     switch (descriptor.Check(key, subject))
     {
@@ -183,21 +211,28 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
   /// that cannot be opened (the position stays there, as on the Mac).
   public async Task PullAsync(CancellationToken ct)
   {
+    ReachedEnd = false; CatchUpPending = false;
+    await RetryDeferredAsync(ct);
     await ReleaseTrustedHeldAsync(null, ct);
-    while (true)
+    for (var pages = 0; pages < MaximumPagesPerPull; pages++)
     {
       var page = await feed.ChangesAsync(Ledger.Cursor, PageLimit, ct);
-      if (page.Count == 0) return;
+      if (page.Count == 0) { ReachedEnd = true; return; }
       foreach (var entry in page)
       {
         if (entry.Seq != Ledger.Cursor + 1) throw new CloudFailure("invalid_request");
+        // The authenticated service's exact cleared-position marker carries no pack to open. It is never a locked
+        // password wait or authority to discard an owner's local version.
+        if (entry.Cleared) { Ledger.Pass(entry.Seq); continue; }
         // Saved passwords share the feed but are not this loop's to judge: passed over without a record.
         if (entry.StorageClass == OtherClass) { Ledger.Pass(entry.Seq); continue; }
         if (entry.StorageClass != storageClass) { Ledger.Refuse(entry.Seq, entry.DeviceId, CloudPackVerdict.Malformed, entry.Seq); continue; }
         if (passOver?.Invoke(entry) is { } reason) { Ledger.Refuse(entry.Seq, entry.DeviceId, reason, entry.Seq); continue; }
         await ReceiveAsync(entry, ct);
       }
+      if (page.Count < PageLimit) { ReachedEnd = true; return; }
     }
+    CatchUpPending = true;
   }
 
   /// After the person trusted devices (a press in this PC's window), their waiting packs are released at once.
@@ -210,6 +245,7 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
       case CloudPackVerdict.Held held: Ledger.Hold(held.Device, entry.Seq, entry.Descriptor?.OpCount ?? 0, entry.Seq); return;
       case CloudPackVerdict.Refused refused: Ledger.Refuse(entry.Seq, entry.DeviceId, refused.Reason, entry.Seq); return;
       case CloudPackVerdict.Apply apply:
+        if (Ledger.EarlierDeferred(entry)) { Ledger.Defer(entry, "earlier-kind", advance: true, failed: false); return; }
         // R6: nothing of a device is applied while its older packs still wait here. Their release runs first; if
         // they still wait (trust withdrawn, a pack that cannot be opened), this pack waits with them.
         if (Ledger.HeldRow(apply.Signer)?.FirstSeq is not null)
@@ -217,9 +253,55 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
           await ReleaseTrustedHeldAsync(new HashSet<string>(StringComparer.Ordinal) { apply.Signer }, ct);
           if (Ledger.HeldRow(apply.Signer)?.FirstSeq is not null) { Ledger.Hold(apply.Signer, entry.Seq, apply.Descriptor.OpCount, entry.Seq); return; }
         }
-        await sink.ApplyAsync(entry, apply.Descriptor, apply.Signer, late: false, ct);
+        try { await sink.ApplyAsync(entry, apply.Descriptor, apply.Signer, late: false, ct); }
+        catch (Exception error) when (CanWait(error, ct))
+        { Ledger.Defer(entry, WaitReason(error), advance: true, failed: true); return; }
         Ledger.MarkApplied(apply.Descriptor, entry.Seq, entry.Seq);
         return;
+    }
+  }
+  private static bool CanWait(Exception error, CancellationToken ct) => !ct.IsCancellationRequested
+    && (error is HttpRequestException || error is CloudFailure { Code: "checksum_mismatch" or "unsupported_format" or "unavailable" or "read_expired" or "owner_busy" } || error is CloudFailure { Retryable: true });
+  private static string WaitReason(Exception error) => error is CloudFailure failed ? failed.Code : "network";
+  private async Task RetryDeferredAsync(CancellationToken ct)
+  {
+    var waiting = Ledger.Deferred;
+    var positions = new Dictionary<string, SortedSet<ulong>>(StringComparer.Ordinal);
+    foreach (var row in waiting) foreach (var domain in row.Domains)
+    {
+      if (!positions.TryGetValue(domain, out var set)) positions[domain] = set = [];
+      set.Add(row.Seq);
+    }
+    var budget = MaximumPagesPerPull > int.MaxValue / PageLimit ? int.MaxValue : MaximumPagesPerPull * PageLimit;
+    var tried = 0;
+    foreach (var row in waiting)
+    {
+      if (row.RetryAt > Ledger.Now || row.Domains.Any(d => positions[d].Min < row.Seq)) continue;
+      if (tried++ >= budget) { CatchUpPending = true; break; }
+      var page = await feed.ChangesAsync(row.Seq - 1, 1, ct);
+      if (page.FirstOrDefault() is not { } entry || entry.Seq != row.Seq) throw new CloudFailure("invalid_response");
+      if (entry.DeviceId != row.DeviceId || entry.Descriptor is not { } descriptor
+        || row.SegmentId is { } id && id != descriptor.SegmentId || row.Digest is { } digest && digest != descriptor.Sha256
+        || !row.Domains.ToHashSet(StringComparer.Ordinal).SetEquals(descriptor.Domains)) throw new CloudFailure("checksum_mismatch");
+      if (Ledger.EarlierDeferred(entry)) continue;
+      switch (Judge(entry))
+      {
+        case CloudPackVerdict.Apply apply:
+          try
+          {
+            if (!Ledger.IsApplied(apply.Descriptor.SegmentId, entry.Seq, apply.Descriptor.Sha256))
+              await sink.ApplyAsync(entry, apply.Descriptor, apply.Signer, late: true, ct);
+            Ledger.MarkApplied(apply.Descriptor, entry.Seq, null);
+            Ledger.DeferredTaken(entry.Seq);
+            foreach (var domain in row.Domains) positions[domain].Remove(row.Seq);
+          }
+          catch (Exception error) when (CanWait(error, ct)) { Ledger.Defer(entry, WaitReason(error), advance: false, failed: true); }
+          break;
+        case CloudPackVerdict.Refused refused:
+          Ledger.Refuse(entry.Seq, entry.DeviceId, refused.Reason, null); Ledger.DeferredTaken(entry.Seq);
+          foreach (var domain in row.Domains) positions[domain].Remove(row.Seq);
+          break;
+      }
     }
   }
 
@@ -232,7 +314,7 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
     var devices = new HashSet<string>(StringComparer.Ordinal); var withdrawn = new List<string>();
     foreach (var device in candidates)
     {
-      if (trust.TrustedSigningKey(device) is null) { if (resuming.Contains(device)) withdrawn.Add(device); continue; }
+      if (trust.TrustedSigningKey(device) is null && trust.HistoricalSigningKey(device) is null) { if (resuming.Contains(device)) withdrawn.Add(device); continue; }
       if (Ledger.HeldRow(device)?.FirstSeq is not null) devices.Add(device);
     }
     if (withdrawn.Count > 0) Ledger.SetReleasing(withdrawn, false);
@@ -253,7 +335,8 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
     var start = active.Values.Min();
     if (start == 0) throw new CloudFailure("invalid_request");
     var end = Ledger.Cursor; var cursor = start - 1;
-    while (cursor < end && active.Count > 0)
+    var pages = 0;
+    while (cursor < end && active.Count > 0 && pages++ < MaximumPagesPerPull)
     {
       var page = await feed.ChangesAsync(cursor, PageLimit, ct);
       if (page.Count == 0) throw new CloudFailure("invalid_request");
@@ -271,8 +354,9 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
           case CloudPackVerdict.Refused refused: Ledger.Refuse(entry.Seq, entry.DeviceId, refused.Reason, null); break;
           case CloudPackVerdict.Apply apply:
             if (Ledger.IsApplied(apply.Descriptor.SegmentId, entry.Seq, apply.Descriptor.Sha256)) break;
+            if (Ledger.EarlierDeferred(entry)) { Ledger.Defer(entry, "earlier-kind", advance: false, failed: false); break; }
             try { await sink.ApplyAsync(entry, apply.Descriptor, apply.Signer, late: true, ct); Ledger.MarkApplied(apply.Descriptor, entry.Seq, null); }
-            catch (CloudFailure failure) when (failure.Code is "checksum_mismatch" or "unsupported_format") { stopped = true; }
+            catch (Exception error) when (CanWait(error, ct)) { Ledger.Defer(entry, WaitReason(error), advance: false, failed: true); }
             break;
         }
         if (stopped)
@@ -285,6 +369,7 @@ public sealed class CloudJudgedFeed(string subject, string storageClass, ICloudF
       }
     }
     // The pass reached this PC's position: nothing of these devices waits any more.
-    foreach (var device in active.Keys) Ledger.SetHeldPosition(device, null);
+    if (cursor >= end) foreach (var device in active.Keys) Ledger.SetHeldPosition(device, null);
+    else CatchUpPending = true;
   }
 }

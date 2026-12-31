@@ -9,7 +9,7 @@ namespace TerminalDeck.Platform.Windows.Accounts;
 public static class WindowsApiAccountLaunch
 {
   public static (IReadOnlyDictionary<string, string> Environment, string[] Arguments) Apply(AppDataRoot root, string provider, string homeId,
-    IReadOnlyDictionary<string, string> environment)
+    IReadOnlyDictionary<string, string> environment, string? chosenPermission = null, bool terminalHelper = true)
   {
     if (provider is not ("claude" or "codex" or "gemini") || homeId == AccountHomes.ExistingLogin) return (environment, []);
     var connection = ApiAccountFiles.Read(root, homeId);
@@ -35,7 +35,7 @@ public static class WindowsApiAccountLaunch
     }
     // Never fall through to a subscription login when this account's key is absent.
     if (connection.RequiresKey && key is null) throw new ApiAccountUnavailableException();
-    var (variables, arguments) = ApiAccountEnvironment.Build(provider, connection, key);
+    var (variables, arguments) = ApiAccountEnvironment.Build(provider, connection, key, chosenPermission, terminalHelper);
     var result = new Dictionary<string, string>(environment, StringComparer.OrdinalIgnoreCase);
     foreach (var (name, value) in variables) result[name] = value;
     return (result, arguments);

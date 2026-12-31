@@ -50,8 +50,8 @@ internal sealed partial class CloudScreensProofWindow : Window
       {
         await File.WriteAllTextAsync(Path.Combine(output, cParity ? "c-parity-proof.json" : "cloud-screens-proof.json"), JsonSerializer.Serialize(new
         {
-          at = DateTimeOffset.UtcNow, written, passed, failed,
-          standIns = cParity ? new[] { "Agents: actual pages with in-memory made-up projects/runs; Skills: scratch SKILL.md files", "Remote: actual header and capability owner with made-up welcome snapshot; no live host", "Payment: actual Profile/plan pages against in-memory service answers" } : new[] { "side panel frame: the real session and project row builders in a plain column", "agent menu: the real menu's items drawn as a list beside the real Agents page" },
+          at = DateTimeOffset.UtcNow, proofScope = cParity ? (CEfficiencyOnly ? "agent-efficiency-only" : "full-c-parity") : "cloud-screens", written, passed, failed,
+          standIns = cParity && CEfficiencyOnly ? new[] { "Efficiency: actual editor and budget policy against local fixtures; no account or provider turn" } : cParity ? new[] { "Agents: actual pages with in-memory made-up projects/runs; Skills: scratch SKILL.md files", "Remote: actual header and capability owner with made-up welcome snapshot; no live host", "Payment: actual Profile/plan pages against in-memory service answers" } : new[] { "side panel frame: the real session and project row builders in a plain column", "agent menu: the real menu's items drawn as a list beside the real Agents page" },
           notDrawn = cParity ? new[] { "Live provider turn, Hoot response, relay recovery and connected account behavior", "Move/take and remote simulator layout: no supported Windows protocol", "Efficiency proof uses local policy/ledger fixtures; no paid turn, child provider or OS process is started" } : new[] { "Devices with the reach switch on and off: the page needs the app's runtime (reach coordinator)", "GitHub page code-backup line and its menu: needs the app's runtime (CodeBackupHolder)" }
         }, new JsonSerializerOptions { WriteIndented = true }));
         Close();

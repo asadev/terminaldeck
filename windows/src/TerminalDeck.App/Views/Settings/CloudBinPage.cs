@@ -22,6 +22,8 @@ public sealed class CloudBinPage : Grid
   private readonly TextBlock emptyLine = new() { FontSize = 13, Margin = new Thickness(12, 16, 12, 0), Visibility = Visibility.Collapsed };
   private readonly TextBlock problem = new() { FontSize = 13, Margin = new Thickness(12, 0, 12, 8), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
   private Action? goBack, goForward;
+  private CancellationTokenSource? pageCancel;
+  private CancellationToken PageToken => pageCancel?.Token ?? new CancellationToken(canceled: true);
 
   /// The one call the other screens use: a new Bin page reading `contents`; the caller places the element in the main
   /// window's page area. (Back / forward stay greyed until the caller hands its history over with SetHistory.)
@@ -79,7 +81,14 @@ public sealed class CloudBinPage : Grid
     host.Children.Add(emptyLine);
     SetRow(host, 2); Children.Add(host);
 
-    Loaded += async (_, _) => { await rules.RefreshAsync(); Draw(); };
+    Loaded += async (_, _) =>
+    {
+      pageCancel?.Cancel(); pageCancel?.Dispose();
+      var cancel = (pageCancel = new()).Token;
+      try { await rules.RefreshAsync(cancel); if (IsLoaded && !cancel.IsCancellationRequested) Draw(); }
+      catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+    };
+    Unloaded += (_, _) => { pageCancel?.Cancel(); pageCancel?.Dispose(); pageCancel = null; };
   }
 
   /// The Your Cloud page's history: whether back / forward can be pressed and what they do.
@@ -92,12 +101,12 @@ public sealed class CloudBinPage : Grid
   private void Draw()
   {
     var keep = SelectedLines().Select(l => l.Id).ToHashSet(StringComparer.Ordinal);
-    var shown = rules.Shown();
+    var view = rules.View();
     list.Items.Clear();
-    foreach (var line in shown) list.Items.Add(Row(line));
+    foreach (var line in view.Lines) list.Items.Add(Row(line));
     // Rows are ListViewItems carrying their line, so the selection survives a redraw by id.
     foreach (var item in list.Items.OfType<ListViewItem>()) if (item.Tag is CloudBinLine l && keep.Contains(l.Id)) item.IsSelected = true;
-    emptyLine.Text = rules.EmptyLine() ?? ""; emptyLine.Visibility = rules.EmptyLine() is null ? Visibility.Collapsed : Visibility.Visible;
+    emptyLine.Text = view.EmptyLine ?? ""; emptyLine.Visibility = view.IsEmpty ? Visibility.Visible : Visibility.Collapsed;
     problem.Text = rules.Line ?? ""; problem.Visibility = rules.Line is null ? Visibility.Collapsed : Visibility.Visible;
     Actions();
   }
@@ -140,8 +149,9 @@ public sealed class CloudBinPage : Grid
     var selected = SelectedLines();
     if (!rules.CanPutBackAll(selected)) return;
     putBackAll.IsEnabled = false;
-    await rules.PutBackAsync(selected);
-    Draw();
+    var cancel = PageToken;
+    try { await rules.PutBackAsync(selected, cancel); if (IsLoaded && !cancel.IsCancellationRequested) Draw(); }
+    catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
   }
 
   private async Task DeleteForGoodAsync()
@@ -150,8 +160,9 @@ public sealed class CloudBinPage : Grid
     if (selected.Count == 0 || rules.Working) return;
     var (title, text) = CloudBinRules.DeleteForGoodQuestion(selected);
     if (!await TerminalDeck.App.Views.Projects.ProjectAgentUi.ConfirmAsync(XamlRoot, title, text, CloudBinRules.DeleteForGood)) return;
-    await rules.DeleteForGoodAsync(selected);
-    Draw();
+    var cancel = PageToken;
+    try { await rules.DeleteForGoodAsync(selected, cancel); if (IsLoaded && !cancel.IsCancellationRequested) Draw(); }
+    catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
   }
 
   private static Button NavButton(string glyph, string name)

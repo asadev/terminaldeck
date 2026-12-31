@@ -33,18 +33,29 @@ public sealed class PhoneWorkspaceFeatures(Func<ApprovedDevice, IReadOnlyList<st
   public async ValueTask<IReadOnlyList<JsonObject>> HandleAsync(string channel, ApprovedDevice device, string type, JsonElement message, string? rid, CancellationToken ct)
   {
     if (!Permits(device.Access, type)) throw new PhoneRefusal("unauthorized", "This action needs Full control. Change this device's access on the PC.");
-    if (Owner.Contains(type) && owner is not null) return [await owner(device, type, message, rid, ct)];
+    if (Owner.Contains(type) && owner is not null)
+    {
+      if (!device.IsOwner || device.Access != PhoneAccess.Full) throw new PhoneRefusal("unauthorized", "Only the owner's own devices may read usage or manage this PC's accounts and devices.");
+      return [await owner(device, type, message, rid, ct)];
+    }
     var roots = folders(device);
     var requested = Text(message, "path", false) ?? (device.Access == PhoneAccess.Full ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) : roots.FirstOrDefault());
     if (requested is null) throw new PhoneRefusal("unauthorized", "This PC does not share a folder with this device.");
     var path = PhoneWorkspacePaths.Require(requested, roots, device.Access == PhoneAccess.Full);
     if (type is "folders.browse" or "files.list") return [List(path, roots, device.Access == PhoneAccess.Full, type == "folders.browse", ct)];
     if (type == "files.read") return [await ReadAsync(path, message, ct)];
-    if (type == "git.status") return [new() { ["t"] = "git.state", ["path"] = path, ["status"] = Status(await git.StatusAsync(path, ct)) }];
+    // Git works on the whole repository even when -C names a lent subfolder.
+    // Check its resolved top-level root before releasing a status or doing any
+    // diff/stage/commit/push. Require keeps intermediate junction checks too.
+    var status = await git.StatusAsync(path, ct);
+    if (status.Repo is { } repository) _ = PhoneWorkspacePaths.Require(repository.Root, roots, device.Access == PhoneAccess.Full);
+    else if (type != "git.status") throw new PhoneRefusal("unavailable", "This folder's repository is not available on the PC.");
+    if (type == "git.status") return [new() { ["t"] = "git.state", ["path"] = path, ["status"] = Status(status) }];
     if (type == "git.diff")
     {
       var file = Text(message, "file")!;
-      _ = PhoneWorkspacePaths.Require(Path.GetFullPath(Path.Combine(path, file)), [path], false);
+      var root = status.Repo?.Root ?? throw new PhoneRefusal("unavailable", "This folder's repository is not available on the PC.");
+      _ = PhoneWorkspacePaths.Require(Path.GetFullPath(Path.Combine(root, file)), roots, device.Access == PhoneAccess.Full);
       var staged = Bool(message, "staged");
       var diff = await git.DiffAsync(path, file, staged ? GitFileGroup.Staged : Bool(message, "untracked") ? GitFileGroup.Untracked : GitFileGroup.Unstaged, ct);
       var patch = Cut(string.Join("\n", diff.Lines.Select(l => (l.Kind == GitDiffLineKind.Add ? "+" : l.Kind == GitDiffLineKind.Del ? "-" : l.Kind == GitDiffLineKind.Context ? " " : "") + l.Text)) + (diff.Hidden > 0 ? "\n[Open this change on the computer to read the rest.]" : ""));
@@ -53,7 +64,6 @@ public sealed class PhoneWorkspaceFeatures(Func<ApprovedDevice, IReadOnlyList<st
     if (type == "git.commit")
     {
       var text = Text(message, "message")!;
-      var status = await git.StatusAsync(path, ct);
       if (status.Repo is not { } repo) throw new PhoneRefusal("unavailable", status.Message);
       if (repo.Conflicted.Count > 0) throw new PhoneRefusal("unavailable", "Resolve the conflicting files on the PC before committing.");
       var changes = repo.Unstaged.Concat(repo.Untracked).Select(f => f.Path).Distinct().ToArray();

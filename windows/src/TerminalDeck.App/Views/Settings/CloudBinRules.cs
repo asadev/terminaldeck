@@ -41,6 +41,14 @@ public sealed class CloudBinRules
   /// The one calm line when nothing is shown, or null when lines are shown.
   public string? EmptyLine() => Shown().Count > 0 ? null : Lines.Count == 0 ? Empty : NoMatch;
 
+  /// Everything one draw uses, including the empty line and its visibility.
+  public (IReadOnlyList<CloudBinLine> Lines, string? EmptyLine, bool IsEmpty) View()
+  {
+    var shown = Shown();
+    var line = shown.Count > 0 ? null : Lines.Count == 0 ? Empty : NoMatch;
+    return (shown, line, line is not null);
+  }
+
   /// The top bar's one action: greyed with nothing selected or while a press runs.
   public bool CanPutBackAll(IReadOnlyCollection<CloudBinLine> selected) => selected.Count > 0 && !Working;
 
@@ -54,24 +62,26 @@ public sealed class CloudBinRules
 
   public async Task RefreshAsync(CancellationToken cancel = default)
   {
-    try { Lines = await read(cancel); }
+    cancel.ThrowIfCancellationRequested();
+    try { var made = await read(cancel); cancel.ThrowIfCancellationRequested(); Lines = made; }
     catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException) { Lines = []; Line = Failed; }
   }
 
   /// "Put back all" and the menu's "Put back": ONE call with every selected line, then the Bin is read again.
-  public Task PutBackAsync(IReadOnlyList<CloudBinLine> selected) => PressAsync(selected, putBack);
+  public Task PutBackAsync(IReadOnlyList<CloudBinLine> selected, CancellationToken cancel = default) => PressAsync(selected, putBack, cancel);
   /// "Delete for good" after its one confirm: ONE call with every selected line, then the Bin is read again.
-  public Task DeleteForGoodAsync(IReadOnlyList<CloudBinLine> selected) => PressAsync(selected, deleteForGood);
+  public Task DeleteForGoodAsync(IReadOnlyList<CloudBinLine> selected, CancellationToken cancel = default) => PressAsync(selected, deleteForGood, cancel);
 
-  private async Task PressAsync(IReadOnlyList<CloudBinLine> selected, Func<IReadOnlyList<CloudBinLine>, Task<CloudContentsResult>> press)
+  private async Task PressAsync(IReadOnlyList<CloudBinLine> selected, Func<IReadOnlyList<CloudBinLine>, Task<CloudContentsResult>> press, CancellationToken cancel)
   {
-    if (selected.Count == 0 || Working) return;
+    if (selected.Count == 0 || Working || cancel.IsCancellationRequested) return;
     Working = true; Line = null;
     try { Line = (await press(selected.ToArray())).Line; }
     catch (Exception ex) when (ex is not OutOfMemoryException) { Line = Failed; }
     finally { Working = false; }
+    if (cancel.IsCancellationRequested) return; // Finish the requested action, but do not read a closed page again.
     var line = Line;
-    await RefreshAsync();
+    await RefreshAsync(cancel);
     Line ??= line;
   }
 

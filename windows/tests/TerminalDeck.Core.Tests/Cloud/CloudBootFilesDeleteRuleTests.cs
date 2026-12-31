@@ -97,6 +97,37 @@ public sealed class CloudBootFilesDeleteRuleTests : IDisposable
   }
   private async Task Looks(Device d) { await Capture(d); now += 4_000; await Capture(d); }
 
+  [Theory]
+  [InlineData(true)]
+  [InlineData(false)]
+  public async Task An_owner_waiting_for_its_turn_cannot_use_a_replacement_accounts_folders(bool bringBack)
+  {
+    var device = Make(A);
+    Write(device, "CLAUDE.md", "Original rules.\n", now - 60_000);
+    await Capture(device);
+    var active = true;
+    new CloudBootFilesContentsSource(() => [], device.Adapter).BindAccountLifetime(() => active);
+    var field = typeof(CloudBootFilesAdapter).GetField("turn", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+    var turn = Assert.IsType<SemaphoreSlim>(field?.GetValue(device.Adapter));
+    await turn.WaitAsync();
+    var target = CloudBootFilesAdapter.Item("project/" + CloudBootFilesFormat.Token(Project), "CLAUDE.md");
+    Task pending;
+    try
+    {
+      pending = bringBack ? device.Adapter.BringBackAsync([target], CloudBringBackDestination.ThisPc)
+        : device.Adapter.DeleteItemsAsync([target], CloudDeleteScope.Everywhere, new(CloudDeleteBy.Person, A, "PC", null, null, now, Group));
+      Assert.False(pending.IsCompleted);
+      var replacement = Path.Combine(scratch, "replacement"); Directory.CreateDirectory(replacement);
+      File.WriteAllText(Path.Combine(replacement, "CLAUDE.md"), "Other rules.\n");
+      device.Folders[Project] = replacement; active = false;
+    }
+    finally { turn.Release(); }
+    var failure = await Assert.ThrowsAsync<CloudFailure>(() => pending);
+    Assert.Equal("account_ended", failure.Code);
+    Assert.Equal("Original rules.\n", Read(device, "CLAUDE.md"));
+    Assert.Equal("Other rules.\n", File.ReadAllText(Path.Combine(scratch, "replacement", "CLAUDE.md")));
+  }
+
   [Fact]
   public async Task By_hand_is_a_mark_after_two_looks_three_seconds_apart_and_never_sent()
   {
@@ -180,6 +211,7 @@ public sealed class CloudBootFilesDeleteRuleTests : IDisposable
     Assert.Equal("Rules.\n", Read(b, "CLAUDE.md"));
     Assert.Empty(await b.Adapter.NotHereAsync());
     Assert.Contains(b.Kept.Kept, k => Encoding.UTF8.GetString(k.Bytes) == "Rules, only here.\n");
+    Assert.Empty(await b.Adapter.BinGroupsAsync());
   }
 
   [Fact]
@@ -241,6 +273,42 @@ public sealed class CloudBootFilesDeleteRuleTests : IDisposable
     now += 1_000;
     await Sync(a, b);
     Write(b, "CLAUDE.md", "Rules.\n", now - 500_000);
+    Assert.Empty(await Capture(b));
+    Assert.Equal("Rules v2.\n", Read(b, "CLAUDE.md"));
+    Assert.Empty(await b.Adapter.NotHereAsync());
+  }
+
+  [Fact]
+  public async Task A_marked_file_reappearing_with_its_original_size_and_time_is_still_verified()
+  {
+    var (_, b) = await Shared();
+    var original = File.GetLastWriteTimeUtc(Path.Combine(b.Folder, "CLAUDE.md"));
+    File.Delete(Path.Combine(b.Folder, "CLAUDE.md"));
+    await Looks(b);
+    Write(b, "CLAUDE.md", "Rules.\n", new DateTimeOffset(original).ToUnixTimeMilliseconds());
+    Assert.Empty(await Capture(b));
+    Assert.Empty(await b.Adapter.NotHereAsync());
+    Assert.Equal("Rules.\n", Read(b, "CLAUDE.md"));
+  }
+
+  [Fact]
+  public async Task A_reappearing_old_file_keeps_its_mark_until_the_newest_bytes_can_be_read_and_restored()
+  {
+    var (a, b) = await Shared();
+    File.Delete(Path.Combine(b.Folder, "CLAUDE.md"));
+    await Looks(b);
+    Write(a, "CLAUDE.md", "Rules v2.\n", now);
+    now += 1_000;
+    await Sync(a, b);
+    var newest = Encoding.UTF8.GetBytes("Rules v2.\n");
+    var retained = Path.Combine(scratch, B, "state", "retained", CloudMemoryFormat.Hash(newest));
+    File.Delete(retained);
+    Write(b, "CLAUDE.md", "Rules.\n", now - 500_000);
+    Assert.Empty(await Capture(b));
+    Assert.Single(await b.Adapter.NotHereAsync());
+    Assert.Equal("Rules.\n", Read(b, "CLAUDE.md"));
+    Assert.Empty(await Capture(b));
+    new CloudFileSlot(retained).Write(newest);
     Assert.Empty(await Capture(b));
     Assert.Equal("Rules v2.\n", Read(b, "CLAUDE.md"));
     Assert.Empty(await b.Adapter.NotHereAsync());

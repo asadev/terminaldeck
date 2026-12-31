@@ -26,7 +26,8 @@ public interface ICloudSyncAuth
 }
 
 /// Raw HTTP for sync: any method, content headers allowed, bounded answers, no redirects.
-public sealed record CloudSyncHttpRequest(string Method, Uri Url, IReadOnlyDictionary<string, string> Headers, byte[] Body, int MaximumAnswerBytes)
+public sealed record CloudSyncHttpRequest(string Method, Uri Url, IReadOnlyDictionary<string, string> Headers, byte[] Body, int MaximumAnswerBytes,
+  TimeSpan? MaximumDuration = null)
 {
   public override string ToString() => Method + " " + Url.AbsolutePath;
 }
@@ -189,9 +190,9 @@ public sealed record CloudCommitReceipt(string SegmentId, ulong Seq, ulong HeadS
 /// One feed entry as the service lists it (feed.ts `changes`): the descriptor fields flattened, the device the service
 /// recorded, a one-minute download link. A locked entry (saved passwords this device cannot open) has seq and class only.
 public sealed record CloudChangeEntry(ulong Seq, string StorageClass, bool Locked, string? DeviceId, long? CreatedAt, Uri? GetUrl, long? ExpiresAt,
-  CloudSegmentDescriptor? Descriptor, string? SegmentId, string? Sha256, long? Bytes)
+  CloudSegmentDescriptor? Descriptor, string? SegmentId, string? Sha256, long? Bytes, bool Cleared = false)
 {
-  public CloudFeedEntry ToFeedEntry() => new(Seq, StorageClass, DeviceId, Descriptor, Locked, CreatedAt);
+  public CloudFeedEntry ToFeedEntry() => new(Seq, StorageClass, DeviceId, Descriptor, Locked, CreatedAt, Cleared);
 }
 public sealed record CloudChangePage(IReadOnlyList<CloudChangeEntry> Segments, ulong HeadSeq, ulong NextAfter, bool HasMore);
 public sealed record CloudBlobUpload(string UploadId, string BlobId, string StorageClass, string Purpose, int KeyEpoch, long Bytes, string Sha256, string Md5)
@@ -206,7 +207,7 @@ public sealed record CloudSyncEvent(string Type, string Id, CloudJson Payload);
 public sealed record CloudCurrentCheckpoint(string CheckpointId, ulong ThroughSeq);
 
 /// The transport. One instance per signed-in account and device; never shared across accounts.
-public sealed class CloudFeedClient
+public sealed partial class CloudFeedClient
 {
   public const int MaximumControlBytes = 409_600, MaximumSegmentBytes = 262_144, FeedPageLimit = 128;
   private readonly CloudSyncEndpoint endpoint;
@@ -266,7 +267,11 @@ public sealed class CloudFeedClient
     var answer = await SendAsync(method, pathAndQuery, bytes, requestId, credentials, packScoped, ct);
     if (method != "GET" && id is null) metadata.Set(key, null);
     try { return CloudJson.Parse(answer); }
-    catch (CloudFailure) { Backoff.Failed(new CloudFailure("invalid_response")); throw new CloudFailure("invalid_response"); }
+    catch (CloudFailure)
+    {
+      if (pathAndQuery != "/space/may-go") Backoff.Failed(new CloudFailure("invalid_response"));
+      throw new CloudFailure("invalid_response");
+    }
   }
 
   private async Task<byte[]> SendAsync(string method, string pathAndQuery, byte[] bytes, string requestId, CloudSyncCredentials credentials, bool packScoped, CancellationToken ct)
@@ -311,7 +316,10 @@ public sealed class CloudFeedClient
       try { RemovedByAnotherDevice?.Invoke(by, detail.RemovedAt.Value); } catch (Exception) { }
     var failure = new CloudFailure(detail.Code ?? "unavailable", response.Status, detail.Retryable ?? response.Status is >= 500 or 429);
     var retryAfter = response.RetryAfterSeconds is { } s ? s * 1000 : detail.RetryAfterMs;
-    Backoff.Failed(failure, retryAfter, packScoped);
+    // A disabled/older inventory route must not sign the account out or stop ordinary record sync. Real account,
+    // network and allowance refusals keep their existing handling.
+    if (pathAndQuery != "/space/may-go" || failure.Code is not ("not_found" or "unsupported_format" or "invalid_request" or "storage_required"))
+      Backoff.Failed(failure, retryAfter, packScoped);
     throw failure;
   }
 
@@ -422,7 +430,8 @@ public sealed class CloudFeedClient
     }
     Uri? url = o["getUrl"]?.AsString is { } u && Uri.TryCreate(u, UriKind.Absolute, out var parsed) ? parsed : null;
     return new(seq, storageClass, locked, o["deviceId"]?.AsString, o["createdAt"]?.AsInteger, url, o["expiresAt"]?.AsInteger, descriptor,
-      o["segmentId"]?.AsString, o["sha256"]?.AsString, o["bytes"]?.AsInteger);
+      o["segmentId"]?.AsString, o["sha256"]?.AsString, o["bytes"]?.AsInteger,
+      storageClass == "secrets" && locked && o["keyEpoch"]?.AsInteger == 0 && o["segmentId"] is null && o["deviceId"] is null);
   }
 
   /// POST /applied: this PC's applied positions (advisory on the service).
@@ -507,7 +516,8 @@ public sealed class CloudFeedClient
     var md5 = Convert.ToBase64String(MD5.HashData(bytes));
     if (prepared is null || Text(prepared, "blobId") != ticket.BlobId || Integer(prepared, "bytes") != bytes.Length || Text(prepared, "sha256") != CloudBytes.Sha256Hex(bytes)
       || Text(prepared, "md5") != md5) throw new CloudFailure("checksum_mismatch");
-    var headers = await TransferHeadersAsync("PUT", url, bytes, ct);
+    var grant = await TransferHeadersAsync("PUT", url, bytes, ct);
+    var headers = grant.Headers;
     foreach (var (name, value) in ticket.Headers)
     {
       if (name.ToLowerInvariant() is not ("content-type" or "content-md5")) throw new CloudFailure("unsafe_configuration");
@@ -515,7 +525,8 @@ public sealed class CloudFeedClient
     }
     if (!headers.TryGetValue("Content-Type", out var type) || type != "application/octet-stream" || !headers.TryGetValue("Content-MD5", out var sent) || sent != md5)
       throw new CloudFailure("checksum_mismatch");
-    var response = await Guard(() => http.SendAsync(new("PUT", url, headers, bytes, MaximumControlBytes), ct), ct);
+    var remaining = TransferRemaining(Math.Min(ticket.ExpiresAt, grant.ExpiresAt));
+    var response = await Guard(() => http.SendAsync(new("PUT", url, headers, bytes, MaximumControlBytes, remaining), ct), ct);
     if (response.Status is >= 200 and < 300) { Backoff.Succeeded(); return; }
     if (ErrorDetail(response.Body).Code is { } code && CloudRefusal.ProtectedOnlyCodes.Contains(code)) throw new CloudFailure(code, response.Status);
     if (response.Status == 404) { metadata.Set("refresh-upload:" + ticket.UploadId, "1"); throw new CloudFailure("upload_expired", 404); }
@@ -529,8 +540,9 @@ public sealed class CloudFeedClient
   {
     if (maximumBytes <= 0 || maximumBytes > CloudPackFormat.MaximumBlobBytes) throw new CloudFailure("unavailable");
     endpoint.PermitObject(url);
-    var headers = await TransferHeadersAsync("GET", url, [], ct);
-    var response = await Guard(() => http.SendAsync(new("GET", url, headers, [], maximumBytes), ct), ct);
+    var grant = await TransferHeadersAsync("GET", url, [], ct);
+    var remaining = TransferRemaining(grant.ExpiresAt);
+    var response = await Guard(() => http.SendAsync(new("GET", url, grant.Headers, [], maximumBytes, remaining), ct), ct);
     if (response.Status == 200)
     {
       if (response.Body.Length > maximumBytes) throw new CloudFailure("checksum_mismatch");
@@ -542,9 +554,11 @@ public sealed class CloudFeedClient
     Backoff.Failed(failure);
     throw failure;
   }
+  private TimeSpan TransferRemaining(long expiresAt) =>
+    TimeSpan.FromMilliseconds(Math.Clamp((double)expiresAt - ServiceNow(), 1, 1_800_000));
 
   /// Transfer proofs are single use: a fresh id and time every attempt, the content hash in X-TD-Content-SHA256.
-  private async Task<Dictionary<string, string>> TransferHeadersAsync(string method, Uri url, byte[] bytes, CancellationToken ct)
+  private async Task<(Dictionary<string, string> Headers, long ExpiresAt)> TransferHeadersAsync(string method, Uri url, byte[] bytes, CancellationToken ct)
   {
     var credentials = await Guard(() => auth.CredentialsAsync(ct), ct);
     if (credentials.UserId != subject) throw new CloudFailure("unsafe_configuration");
@@ -553,10 +567,10 @@ public sealed class CloudFeedClient
     var id = CloudBytes.NewTransportId();
     var proof = auth.Proof(method, url.AbsolutePath + url.Query, bytes, time, id);
     if (!proof.TryGetValue("X-TD-Device", out var device) || device != credentials.DeviceId) throw new CloudFailure("invalid_request");
-    return new Dictionary<string, string>(proof, StringComparer.OrdinalIgnoreCase)
+    return (new Dictionary<string, string>(proof, StringComparer.OrdinalIgnoreCase)
     {
       ["Authorization"] = "Bearer " + credentials.AccessToken, ["Cache-Control"] = "no-store", ["X-TD-Content-SHA256"] = CloudBytes.Sha256Hex(bytes)
-    };
+    }, credentials.ExpiresAt);
   }
 
   // ---- Events ----
@@ -648,35 +662,114 @@ public sealed class CloudFeedClient
 /// Production HTTP for sync: HTTPS only, no redirects, no cookies, bounded answers, content headers placed on content.
 public sealed class HttpClientCloudSyncHttp : ICloudSyncHttp, IDisposable
 {
-  private readonly HttpClient client = new(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, MaxConnectionsPerServer = 2 }) { Timeout = TimeSpan.FromSeconds(60) };
+  private readonly HttpClient client;
+  internal CloudTransferLoad Transfers { get; } = new();
+  public HttpClientCloudSyncHttp(HttpMessageHandler? handler = null)
+  {
+    // At most two object transfers run together, leaving two connections for short control calls.
+    client = new(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, MaxConnectionsPerServer = 4 })
+      { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+  }
   public async Task<CloudSyncHttpResponse> SendAsync(CloudSyncHttpRequest request, CancellationToken ct)
   {
     if (request.Url.Scheme != "https") throw new CloudFailure("unsafe_configuration");
-    using var message = new HttpRequestMessage(new HttpMethod(request.Method), request.Url);
-    if (request.Method != "GET")
+    var transfer = request.Url.AbsolutePath.StartsWith("/v1/transfers/", StringComparison.Ordinal);
+    var size = request.Method == "PUT" ? request.Body.LongLength : request.MaximumAnswerBytes;
+    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    deadline.CancelAfter(transfer ? Transfers.Deadline(size, request.MaximumDuration) : TimeSpan.FromSeconds(60));
+    var token = deadline.Token;
+    var slot = transfer ? await Transfers.EnterAsync(token) : (Width: 0, Started: 0L);
+    var success = false; var timedOut = false; long travelled = 0;
+    try
     {
-      message.Content = new ByteArrayContent(request.Body);
-      message.Content.Headers.ContentLength = request.Body.Length;
+      using var message = new HttpRequestMessage(new HttpMethod(request.Method), request.Url);
+      if (request.Method != "GET")
+      {
+        message.Content = new ByteArrayContent(request.Body);
+        message.Content.Headers.ContentLength = request.Body.Length;
+      }
+      foreach (var (name, value) in request.Headers)
+      {
+        if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) { if (message.Content is not null) message.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(value); }
+        else if (name.Equals("Content-MD5", StringComparison.OrdinalIgnoreCase)) { if (message.Content is not null) message.Content.Headers.ContentMD5 = Convert.FromBase64String(value); }
+        else message.Headers.TryAddWithoutValidation(name, value);
+      }
+      using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token);
+      if (response.Content.Headers.ContentLength > request.MaximumAnswerBytes) throw new CloudFailure("checksum_mismatch");
+      await using var stream = await response.Content.ReadAsStreamAsync(token);
+      using var buffer = new MemoryStream(); var chunk = new byte[16_384]; int read;
+      while ((read = await stream.ReadAsync(chunk, token)) > 0)
+      {
+        if (buffer.Length + read > request.MaximumAnswerBytes) throw new CloudFailure("checksum_mismatch");
+        buffer.Write(chunk, 0, read);
+      }
+      long? retryAfter = response.Headers.RetryAfter?.Delta is { } d ? (long)d.TotalSeconds : null;
+      success = response.IsSuccessStatusCode;
+      travelled = request.Body.LongLength + buffer.Length;
+      return new((int)response.StatusCode, buffer.ToArray(), retryAfter);
     }
-    foreach (var (name, value) in request.Headers)
+    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { timedOut = true; throw; }
+    finally
     {
-      if (name.Equals("Content-Type", StringComparison.OrdinalIgnoreCase)) { if (message.Content is not null) message.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(value); }
-      else if (name.Equals("Content-MD5", StringComparison.OrdinalIgnoreCase)) { if (message.Content is not null) message.Content.Headers.ContentMD5 = Convert.FromBase64String(value); }
-      else message.Headers.TryAddWithoutValidation(name, value);
+      if (transfer) Transfers.Leave(slot.Width, Stopwatch.GetElapsedTime(slot.Started), travelled, success, timedOut);
     }
-    using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct);
-    if (response.Content.Headers.ContentLength > request.MaximumAnswerBytes) throw new CloudFailure("checksum_mismatch");
-    await using var stream = await response.Content.ReadAsStreamAsync(ct);
-    var buffer = new MemoryStream(); var chunk = new byte[16_384]; int read;
-    while ((read = await stream.ReadAsync(chunk, ct)) > 0)
-    {
-      if (buffer.Length + read > request.MaximumAnswerBytes) throw new CloudFailure("checksum_mismatch");
-      buffer.Write(chunk, 0, read);
-    }
-    long? retryAfter = response.Headers.RetryAfter?.Delta is { } d ? (long)d.TotalSeconds : null;
-    return new((int)response.StatusCode, buffer.ToArray(), retryAfter);
   }
   public void Dispose() => client.Dispose();
+}
+
+/// Scheduling and deadlines only: the same bytes, grants, proofs and response limits still pass through HTTP.
+internal sealed class CloudTransferLoad
+{
+  private const int Capacity = 2;
+  private readonly object gate = new();
+  private int active, width = Capacity;
+  private double bytesPerSecond;
+  private TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+  internal int Width { get { lock (gate) return width; } }
+  internal TimeSpan Deadline(long bytes, TimeSpan? remaining = null)
+  {
+    lock (gate) return ForSize(bytes, bytesPerSecond, remaining);
+  }
+  internal static TimeSpan ForSize(long bytes, double observedBytesPerSecond = 0, TimeSpan? remaining = null)
+  {
+    // The Mac's 8 KiB/s floor, with room for the answer. A measured slower connection gets more time, up to 30 min.
+    var rate = observedBytesPerSecond > 0 ? Math.Clamp(observedBytesPerSecond / 2, 1_024, 8_192) : 8_192;
+    var seconds = Math.Clamp(Math.Max(0, bytes) / rate + 60, 60, 1_800);
+    if (remaining is { } left) seconds = Math.Min(seconds, Math.Max(0.001, left.TotalSeconds));
+    return TimeSpan.FromSeconds(seconds);
+  }
+  internal async Task<(int Width, long Started)> EnterAsync(CancellationToken ct)
+  {
+    while (true)
+    {
+      ct.ThrowIfCancellationRequested();
+      Task wait;
+      lock (gate)
+      {
+        if (active < width) { active++; return (width, Stopwatch.GetTimestamp()); }
+        wait = changed.Task;
+      }
+      await wait.WaitAsync(ct);
+    }
+  }
+  internal void Leave(int startedWidth, TimeSpan elapsed, long bytes, bool success, bool timedOut)
+  {
+    lock (gate)
+    {
+      if (timedOut && width == startedWidth) width = Math.Max(1, width / 2);
+      if (success)
+      {
+        if (bytes > 0 && elapsed.TotalSeconds > 0)
+        {
+          var pace = bytes / elapsed.TotalSeconds;
+          bytesPerSecond = bytesPerSecond == 0 ? pace : bytesPerSecond * 0.75 + pace * 0.25;
+        }
+        if (elapsed < TimeSpan.FromMinutes(1) && width < Capacity) width++;
+      }
+      active--;
+      var wake = changed; changed = new(TaskCreationOptions.RunContinuationsAsynchronously); wake.TrySetResult();
+    }
+  }
 }
 
 /// Production event socket over ClientWebSocket. Text frames only, bounded.

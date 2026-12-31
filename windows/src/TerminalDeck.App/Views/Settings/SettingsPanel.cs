@@ -306,8 +306,9 @@ public sealed partial class SettingsPanel : Grid
       var words = new TextBlock { Text = label, FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center };
       var stack = new StackPanel { Spacing = 8, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
       stack.Children.Add(ring); stack.Children.Add(words);
-      var tile = new ContentControl { Content = stack, IsTabStop = true, UseSystemFocusVisuals = true };
+      var tile = new Button { Content = stack, IsTabStop = true, UseSystemFocusVisuals = true, Padding = new(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new(0) };
       AutomationProperties.SetName(tile, label + " appearance");
+      AutomationProperties.SetAutomationId(tile, "settings.appearance." + theme);
       void Choose()
       {
         try { saveStatus.Text = "Saving…"; changeTheme(theme); saveStatus.IsOpen = false; }
@@ -315,8 +316,7 @@ public sealed partial class SettingsPanel : Grid
         { saveStatus.Text = "The appearance could not be saved. Please try again."; }
         RefreshChoice();
       }
-      tile.Tapped += (_, _) => Choose();
-      tile.KeyDown += (_, args) => { if (args.Key is Windows.System.VirtualKey.Enter or Windows.System.VirtualKey.Space) { Choose(); args.Handled = true; } };
+      tile.Click += (_, _) => Choose();
       rings.Add(ring); tiles.Children.Add(tile);
     }
     tiles.Loaded += (_, _) => RefreshChoice();

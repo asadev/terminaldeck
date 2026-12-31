@@ -460,17 +460,70 @@ public static class AiSetupKeeper
   private static readonly HashSet<string> ToolEvents = ["PreToolUse", "PostToolUse", "PermissionRequest"];
 
   /// The guard is told what Claude would tell it: tool and event names in Claude's words, so a guard written for Claude
-  /// works unchanged. POSIX `sed`; the same bytes on every device.
-  internal static List<string> Translator(IEnumerable<(string From, string To)> pairs, string field) =>
-    pairs.Select(p => "-e 's/\"" + field + "\"[[:space:]]*:[[:space:]]*\"" + p.From + "\"/\"" + field + "\":\"" + p.To + "\"/g'").ToList();
-  internal static string Wrap(string command, IReadOnlyList<string> translate, bool findProject)
+  /// works unchanged. Keep the JSON text intact apart from the translated fields.
+  internal static List<string> Translator(IEnumerable<(string From, string To)> pairs, string field)
   {
-    var output = "";
-    // Codex gives hooks no project folder: the nearest folder holding `.codex/hooks.json` is it (no path of this PC).
+    var names = pairs.ToArray();
+    if (names.Length == 0) return [];
+    // One compact map per field keeps the encoded Gemini command below cmd's
+    // command-line bound. Keys and values are our fixed provider-name tables.
+    return ["$map = @{" + string.Join(';', names.Select(p => "'" + p.From + "'='" + p.To + "'")) + "}\n"
+      + "$json = [regex]::Replace($json, '\"" + field + "\"\\s*:\\s*\"(" + string.Join('|', names.Select(p => p.From)) + ")\"', { param($m) '\"" + field + "\":\"'+$map[$m.Groups[1].Value]+'\"' })"];
+  }
+  internal static string Wrap(string command, IReadOnlyList<string> translate, bool findProject, string projectFile = ".codex/hooks.json")
+  {
+    if (translate.Count == 0 && !findProject) return command;
+    var output = "$ErrorActionPreference = 'Stop'\n[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)\n";
+    // Find this provider's nearest project settings using native paths,
+    // including a drive root or UNC share root. Neither provider needs an
+    // inherited Claude variable for a copied guard to find its own script.
     if (findProject)
-      output += "d=\"$PWD\"; while [ \"$d\" != / ] && [ ! -f \"$d/.codex/hooks.json\" ]; do d=\"$(dirname \"$d\")\"; done; export CLAUDE_PROJECT_DIR=\"$d\"; ";
-    if (translate.Count == 0) return output + command;
-    return output + "sed -E " + string.Join(' ', translate) + " | { " + command + "\n}";
+    {
+      output += "$projectFile = '" + projectFile + "'\n";
+      output += """
+        $directory = Get-Item -LiteralPath (Get-Location).ProviderPath
+        while ($null -ne $directory.Parent -and -not (Test-Path -LiteralPath (Join-Path $directory.FullName $projectFile) -PathType Leaf)) {
+          $directory = $directory.Parent
+        }
+        $env:CLAUDE_PROJECT_DIR = $directory.FullName
+
+        """;
+    }
+    output += "$json = [Console]::In.ReadToEnd()\n" + string.Join('\n', translate) + "\n";
+    // Claude project commands use this variable too. cmd expands the native
+    // spelling in the original command; paths/spaces and command syntax remain
+    // the guard's own. Encode the command separately so quotes cannot escape
+    // the PowerShell wrapper. No project path is baked into the settings.
+    var native = command.Replace("${CLAUDE_PROJECT_DIR}", "%CLAUDE_PROJECT_DIR%", StringComparison.Ordinal)
+      .Replace("$CLAUDE_PROJECT_DIR", "%CLAUDE_PROJECT_DIR%", StringComparison.Ordinal);
+    output += "$command = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + Convert.ToBase64String(Encoding.UTF8.GetBytes(native)) + "'))\n";
+    // Framework ProcessStartInfo lacks StandardInputEncoding. Keep this note out
+    // of the encoded payload; copied Gemini commands must fit cmd's size bound.
+    output += """
+      $child = New-Object System.Diagnostics.Process
+      try {
+        $child.StartInfo.FileName = $env:ComSpec
+        $child.StartInfo.Arguments = '/d /s /c "' + $command + '"'
+        $child.StartInfo.UseShellExecute = $false
+        $child.StartInfo.CreateNoWindow = $true
+        $child.StartInfo.RedirectStandardInput = $true
+        if (-not $child.Start()) { throw 'Guard did not start' }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+        try { $child.StandardInput.BaseStream.Write($bytes,0,$bytes.Length) }
+        catch [System.IO.IOException] { } # A guard may exit without reading its input.
+        finally { try { $child.StandardInput.Close() } catch [System.IO.IOException] { } }
+        $child.WaitForExit()
+        $code = $child.ExitCode
+      } catch {
+        [Console]::Error.WriteLine('The project guard could not run.')
+        $code = 1
+      } finally { $child.Dispose() }
+      exit $code
+      """;
+    // Windows PowerShell 5.1 accepts UTF-16LE here. stdout/stderr are inherited
+    // by cmd and the guard, and its exact exit status becomes the hook status.
+    return "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "
+      + Convert.ToBase64String(Encoding.Unicode.GetBytes(output));
   }
 
   /// Swift's `split(separator: "|")`: empty pieces left out; each piece trimmed of spaces and tabs.
@@ -548,7 +601,7 @@ public static class AiSetupKeeper
               : new List<(string, string)>();
             var translate = Translator(pairs, "tool_name");
             translate.AddRange(Translator(GeminiEvents.OrderBy(e => e.Key, StringComparer.Ordinal).Where(e => e.Key != e.Value).Select(e => (e.Value, e.Key)), "hook_event_name"));
-            made["command"] = Wrap(command, translate, findProject: false);
+            made["command"] = Wrap(command, translate, findProject: command.Contains("CLAUDE_PROJECT_DIR", StringComparison.Ordinal), projectFile: ".gemini/settings.json");
             // Gemini counts milliseconds; Claude seconds.
             if (timeout is { } seconds && SetupJson.Rounded(seconds * 1000) is { } ms) made["timeout"] = ms;
             made["name"] = HookMarker;

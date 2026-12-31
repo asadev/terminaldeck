@@ -49,7 +49,7 @@ internal sealed class CloudChatsFakeService
           if (!sessions.TryGetValue(parts[0], out var streams)) sessions[parts[0]] = streams = [];
           streams[parts[1]] = new { gen = held.Gen, length = held.Bytes.Count, pieced = held.Pieced, pieces = held.Pieces.Count, tailParts = held.Tail };
         }
-        return Json(200, new { sessions = sessions.Select(s => new { session = s.Key, @ref = s.Key, binned = false, closed = false, streams = s.Value }) });
+        return Json(200, new { sessions = sessions.Select(s => new { session = s.Key, @ref = s.Key, binned = Binned.ContainsKey(s.Key), closed = false, streams = s.Value }) });
       }
       if (path == "/chats/tick")
       {
@@ -358,6 +358,29 @@ public sealed class CloudChatsTests : IDisposable
     Assert.False(service.Binned.ContainsKey("ref-1"));
     Assert.Empty(await owner.BinGroupsAsync());
     Assert.False(uploader.Saved.Sessions["tab-1"].Binned);
+  }
+
+  [Fact] public async Task A_chat_restored_elsewhere_resumes_on_its_owning_PC_after_a_slow_head_check()
+  {
+    var service = new CloudChatsFakeService(); var history = History(User(1));
+    var time = new Clock();
+    var uploader = new CloudChatsUploader(service.Send, State, time.Now);
+    await uploader.RoundAsync([Listed(history)]);
+    Assert.True(await uploader.BinAsync("tab-1", null, "bin"));
+    File.AppendAllText(history, Assistant(1));
+    time.Value += 300_001;
+    await uploader.RoundAsync([Listed(history)]);
+    Assert.True(uploader.Saved.Sessions["tab-1"].Binned);
+    service.Binned.Remove("tab-1"); // Another device's successful Restore.
+    var heads = service.Calls.Count(c => c.Path.StartsWith("/chats/head", StringComparison.Ordinal));
+    time.Value += 1_000;
+    await uploader.RoundAsync([Listed(history)]);
+    Assert.Equal(heads, service.Calls.Count(c => c.Path.StartsWith("/chats/head", StringComparison.Ordinal)));
+    Assert.True(uploader.Saved.Sessions["tab-1"].Binned);
+    time.Value += 300_001;
+    await uploader.RoundAsync([Listed(history)]);
+    Assert.False(uploader.Saved.Sessions["tab-1"].Binned);
+    Assert.Equal(File.ReadAllBytes(history), service.BytesOf("tab-1", "raw"));
   }
 
   [Fact] public void TheLocatorFindsAClaudeHistoryByItsFolderAndItsToolResults()

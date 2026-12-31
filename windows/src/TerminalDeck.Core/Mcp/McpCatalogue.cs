@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace TerminalDeck.Core.Mcp;
 
@@ -55,6 +56,18 @@ public static class McpCatalogue
     foreach (var spec in TerminalDeck.Core.Agents.AgentLibraryTools.Specs) result[spec.Id] = spec;
     foreach (var spec in TerminalDeck.Core.Agents.AgentEfficiencyMcp.Specs) result[spec.Id] = spec;
     foreach (var spec in TerminalDeck.Core.Agents.AgentHeavyWorkMcp.Specs) result[spec.Id] = spec;
+    // Screens already has a native window destination. The shared snapshot's
+    // older page enum must not stop this existing Windows action at the door.
+    // Only its argument enum changes; the tool's identity and inventory stay.
+    if (result.TryGetValue("ui.workspace", out var workspace))
+    {
+      var schema = JsonNode.Parse(workspace.InputSchema.GetRawText());
+      if (schema?["properties"]?["page"]?["enum"] is JsonArray pages && !pages.Any(p => p?.GetValue<string>() == "screens"))
+      {
+        pages.Add("screens");
+        result[workspace.Id] = workspace with { InputSchema = JsonSerializer.SerializeToElement(schema) };
+      }
+    }
     return result.Values.ToArray();
   }
   public static McpTier EffectiveTier(McpToolSpec spec, JsonElement arguments, bool ownsSession = false)
