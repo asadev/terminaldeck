@@ -34,6 +34,19 @@ public static partial class CloudFolderDisk
   [DllImport("libSystem.B.dylib", EntryPoint = "lstat", SetLastError = true)]
   private static extern int DarwinLStat([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out DarwinInformation information);
 
+  // Fixed Linux statx UAPI layout, including its reserved space:
+  // https://github.com/torvalds/linux/blob/master/include/uapi/linux/stat.h
+  [StructLayout(LayoutKind.Explicit, Size = 256)]
+  private struct LinuxInformation
+  {
+    [FieldOffset(0)] public uint Mask;
+    [FieldOffset(28)] public ushort Mode;
+    [FieldOffset(96)] public long ChangeSeconds;
+    [FieldOffset(104)] public uint ChangeNanoseconds;
+  }
+  [DllImport("libc.so.6", EntryPoint = "statx", SetLastError = true)]
+  private static extern int LinuxStatx(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, out LinuxInformation information);
+
   /// The disk's change time, in UTC ticks. A hint to read again, never evidence of different content or delete intent.
   /// NTFS changes it even when a writer puts the original size and last-write time back. Zero means unavailable.
   public static long ChangeStamp(string path)
@@ -49,8 +62,12 @@ public static partial class CloudFolderDisk
       }
       else if (OperatingSystem.IsMacOS() && DarwinLStat(path, out var info) == 0 && (info.Mode & 0xf000) == 0x8000)
         return checked(DateTime.UnixEpoch.Ticks + info.ChangeSeconds * TimeSpan.TicksPerSecond + info.ChangeNanoseconds / 100);
+      else if (OperatingSystem.IsLinux() && LinuxStatx(-100, path, 0x100, 0x81, out var linux) == 0
+        && (linux.Mask & 0x81) == 0x81 && (linux.Mode & 0xf000) == 0x8000 && linux.ChangeNanoseconds < 1_000_000_000)
+        return checked(DateTime.UnixEpoch.Ticks + linux.ChangeSeconds * TimeSpan.TicksPerSecond + linux.ChangeNanoseconds / 100);
     }
-    catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or OverflowException) { return 0; }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or OverflowException
+      or DllNotFoundException or EntryPointNotFoundException) { return 0; }
     return 0;
   }
 }
