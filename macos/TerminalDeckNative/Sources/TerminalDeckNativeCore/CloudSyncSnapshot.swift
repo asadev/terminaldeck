@@ -126,6 +126,30 @@ extension CloudSyncStore {
       walk.round = through; slices += 1
     }
     if walk != saved { try set(Self.settledWalkKey, walk) }
+    try emptyLeftOutRecords()
+  }
+  /// 31 Dec (row 27): a record that is never sent (`leaveOut`: a file of a code checkout, an AI app's own cache) kept a
+  /// whole copy of its file here for good: 21,187 records, 311 MB on his Mac. The file itself is on this Mac's disk and
+  /// is untouched; the row keeps its ids and hashes. A few per step.
+  static let leftOutSlice = 256
+  func emptyLeftOutRecords() throws {
+    guard let after = leftOutLooked, try releaseAllowed() else { return }
+    let page = try rows("SELECT opId FROM outbox INDEXED BY outbox_left_out WHERE state='left-out' AND opId>? ORDER BY opId LIMIT \(Self.leftOutSlice)", [after])
+    guard let last = page.last else { leftOutLooked = nil; return }
+    var found: [(id: Data, full: Data, stub: Data)] = []
+    for row in page {
+      guard let full = try rows("SELECT r.bytes FROM records r WHERE r.opId=? AND " + Self.settledCondition, [row[0]]).first?[0] else { continue }
+      found.append((row[0], full, try CloudSyncCanonical.encode(Self.skeleton(JSONDecoder().decode(CloudOperation.self, from: full)))))
+    }
+    if !found.isEmpty {
+      try transaction {
+        for row in found where try !rows("SELECT 1 FROM outbox WHERE opId=? AND state='left-out'", [row.id]).isEmpty {
+          try execute("UPDATE records SET bytes=? WHERE opId=? AND bytes=?", [row.stub, row.id, row.full])
+          try execute("INSERT OR IGNORE INTO record_stubs(opId) VALUES (?)", [row.id])
+        }
+      }
+    }
+    leftOutLooked = last[0]
   }
   static let settledWalkKey = "settledWalk-v1"
   /// Rows looked at in one hold of the store's lock.

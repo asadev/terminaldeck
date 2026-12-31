@@ -37,6 +37,20 @@ import TerminalDeckNativeCore
         }
     }
 
+    /// 31 Dec: Hoot's @ list said "Desk App · Session 2" for a session the side panel calls "Desk App".
+    func testHootsMentionListSaysTheSidePanelsNames() throws {
+        try SessionPictureFixture.prepare()
+        withSessions { store in
+            let mentions = [HootMention(id: deck, kind: .session, name: "Desk App · Session 2"), HootMention(id: island, kind: .session, name: "island-app · Session 1"),
+                            HootMention(id: "tasks", kind: .page, name: "Tasks")]
+            let rows = DeckMentionRows.live(for: mentions)
+            XCTAssertEqual(rows.map(\.title), ["Desk App", "Island", "Tasks"])
+            XCTAssertEqual(rows.map(\.mention.name), ["Desk App", "Island", "Tasks"], "the chip in the message says the same")
+            store.sessionTitles[island] = "Fix login"
+            XCTAssertEqual(DeckMentionRows.live(for: mentions)[1].title, "Fix login", "a new name shows without reading the list again")
+        }
+    }
+
     func testANumberIsNeverAName() throws {
         try SessionPictureFixture.prepare()
         XCTAssertNil(SIDEBARSessionLine.name(of: "24241719-unknown", page: "Session 2", store: .shared))

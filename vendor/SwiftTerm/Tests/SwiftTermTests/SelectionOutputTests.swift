@@ -265,6 +265,17 @@ final class SelectionOutputTests: XCTestCase {
         XCTAssertEqual(view.selection.textToCopy, "some")
         view.keyDown(with: event(.keyDown, [], "a", 0))
         XCTAssertNil(view.selection.textToCopy, "Typing still ends it")
+
+        // The text he scrolled up to stays in view when Command goes down.
+        view.feed(text: (0..<200).map { "line \($0)" }.joined(separator: "\r\n"))
+        view.scrollTo(row: 3)
+        XCTAssertEqual(view.terminal.displayBuffer.yDisp, 3)
+        view.flagsChanged(with: event(.flagsChanged, .command, "", 55))
+        view.keyUp(with: event(.keyUp, .command, "c", 8))
+        view.flagsChanged(with: event(.flagsChanged, [], "", 55))
+        XCTAssertEqual(view.terminal.displayBuffer.yDisp, 3)
+        view.keyDown(with: event(.keyDown, [], "a", 0))
+        XCTAssertGreaterThan(view.terminal.displayBuffer.yDisp, 3, "Typing goes back to the prompt")
     }
 
     func testAClickInAProgramWithTheMouseEndsIt() {

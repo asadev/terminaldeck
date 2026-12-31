@@ -62,6 +62,32 @@ enum BackendCloudAISettingsDocument {
     return String(first.dropFirst())
   }
   static func id(_ place: BackendCloudBootFilesPlace, relative: String) -> String { "file/" + place.sourceId + "/" + relative }
+  // MARK: a Mac that is new to a file
+
+  /// Written like a removed setting, which every version keeps beside the file and none writes into it.
+  private static let newcomer = "$terminaldeck-new"
+  /// "This Mac first looked at this file at `at` and has not yet seen what the account had": everything in it up to that
+  /// moment is what it found, no change of his. Said for every Mac named in it, for it can only know other new ones.
+  static func saying(newcomer at: Int64, device: String, in document: Document) throws -> Document {
+    guard document.record.format != .asset else { return document }
+    var fields = document.record.fields
+    for by in Set(fields.values.map(\.by)).union([device]) { fields[Fields.pointer([newcomer, by])] = .removal(changedAt: at, by: by) }
+    return try holding(fields, in: document)
+  }
+  static func withoutNewcomers(_ document: Document) throws -> (document: Document, newcomers: [String: Int64]) {
+    let mark = Fields.pointer([newcomer]) + "/"
+    let said = document.record.fields.filter { $0.key.hasPrefix(mark) && $0.value.isRemoved }
+    guard !said.isEmpty else { return (document, [:]) }
+    return (try holding(document.record.fields.filter { said[$0.key] == nil }, in: document),
+      Dictionary(said.values.map { ($0.by, $0.changedAt) }, uniquingKeysWith: max))
+  }
+  private static func holding(_ fields: [String: Fields.Field], in document: Document) throws -> Document {
+    let record = document.record
+    return .init(kind: document.kind, identity: document.identity, relative: document.relative,
+      record: try Settings.makeRecord(id: record.recordId, provider: record.provider, profileId: record.profileId, scope: record.scope,
+        format: record.format, file: record.files[0], fields: fields, document: record.document, beforeSession: record.beforeSession,
+        executable: record.executable, rawBytes: record.rawBytes, rawSha256: record.rawSha256, original: record.original))
+  }
   static func capture(place: BackendCloudBootFilesPlace, relative: String, bytes: Data,
     context: BackendCloudAISettingsStore.Context, previous: Settings.Record?, device: String, at: Int64,
     remade: Bool = false) throws -> Document {

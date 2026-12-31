@@ -80,16 +80,32 @@ struct S71KeyFilesBehindALinkTests {
         _ = try await a.changeMark()   // the 10-minute look does not stop either
     }
 
-    /// 30 Dec: a key file that is itself a link, in a key folder (`BackendArrivalKeys` alone would report it as waiting; the
-    /// owner's walk passes every link over before that).
+    /// 30 Dec: a key file that is itself a link, in a key folder. Since 31 Dec the file behind it travels under its name.
     @Test func aKeyFileThatIsItselfALinkHoldsNothingBack() async throws {
         let disk = try Disk(); defer { try? FileManager.default.removeItem(at: disk.root) }
         let a = try await owner(disk, "A")
         try disk.write("A/home/keys/one.key", Data("made up 2".utf8))
         try disk.write("A/dotfiles/linked.key", Data("made up 7".utf8))
         try FileManager.default.createSymbolicLink(at: disk.url("A/home/keys/linked.key"), withDestinationURL: disk.url("A/dotfiles/linked.key"))
-        #expect(names(try await a.capture()) == ["one.key"])
+        #expect(names(try await a.capture()) == ["linked.key", "one.key"])
         _ = try await a.changeMark()
+    }
+
+    /// 31 Dec: a link with no file behind it is not sent, and that is counted (the count goes to the log).
+    @Test func linksWithNothingBehindThemAreCounted() async throws {
+        let disk = try Disk(); defer { try? FileManager.default.removeItem(at: disk.root) }
+        try disk.write("A/home/keys/one.key", Data("made up 2".utf8))
+        try disk.write("A/dotfiles/linked.key", Data("made up 7".utf8))
+        let keys = disk.url("A/home/keys").path
+        for (name, target) in [("linked.key", "linked.key"), ("gone.pem", "never-there")] {
+            try FileManager.default.createSymbolicLink(at: disk.url("A/home/keys/" + name), withDestinationURL: disk.url("A/dotfiles/" + target))
+        }
+        let files = BackendCloudLooseKeyFiles(stateRoot: disk.url("A/state"), paths: {
+            try .init(anchors: [.init(identity: PortablePath(anchor: .home), localPath: disk.url("A/home").path)])
+        }, roots: { [keys] }, requireWriter: {})
+        await files.use(keys: disk.keys(71))
+        #expect(names(try await files.capture()) == ["linked.key", "one.key"])
+        #expect(await files.linksPassedOver == 1)
     }
 
     /// 30 Dec: the 10-minute look reads everything only when its mark moved. A link that is gone moved nothing it stood on,

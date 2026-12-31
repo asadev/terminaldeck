@@ -143,7 +143,9 @@ extension NativeCloudChats {
         seenMeta[sessionId] = meta
         let projects = SIDEBARProjectStore.shared.projects.isEmpty ? PROJProjects.defaults : SIDEBARProjectStore.shared.projects
         let project = PROJProjects.resolve(projectID: meta.projectId, folder: meta.cwd, projects: projects)
-        let row = BackendCloudChats.row(item, name: nil, projects: projects)
+        // cloudListed already resolved generated versus explicit names. Do not interpret that string again.
+        let name = NativeSessionNames.shared.names[meta.id] ?? meta.title
+        let row = BackendCloudChats.row(item, name: name, projects: projects)
         return .init(id: meta.id, sessionId: sessionId, status: row.status ?? "idle", kind: row.kind ?? "terminal", cwd: meta.cwd,
                      provider: meta.provider, conversationId: meta.agentSessionId,
                      projectID: project == PROJProjects.independentID ? nil : project, name: row.name)

@@ -116,9 +116,9 @@ import TerminalDeckNativeCore
         let groups = await savedLoginGroups()
         let rows = groups.flatMap(\.accounts)
         XCTAssertEqual(rows.map(\.name), [
-            "studio", "original", "client.work",
-            "studio · copy 2", "client.work · copy 2", "Personal"
+            "studio", "original", "client.work", "Personal"
         ])
+        XCTAssertEqual(Set(rows.map(\.id)).count, rows.count, "the checked login is listed once, as in Settings and New session")
         for row in rows {
             let selected = SessionAccountMenu.selected(in: groups, id: row.id)
             XCTAssertEqual(selected?.name, row.name)

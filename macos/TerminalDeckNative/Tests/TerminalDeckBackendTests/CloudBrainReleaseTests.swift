@@ -70,10 +70,9 @@ struct CloudBrainReleaseTests {
         if !pending.isEmpty { _ = try await b.apply(pending, row: "I05") }
         #expect(try await b.store.cloudWaitingCount() == 4_824, "Memory arrived before its projects: all of it waits")
 
-        // One row in the MIDDLE of crm's rows cannot be placed (its kept copy is gone). It must not stop the rest.
+        // One row in the MIDDLE of crm's rows cannot be placed (its kept bytes are gone). It must not stop the rest.
         let bad = try #require(all.first { $0.project == "crm" && $0.index == 100 })
-        let raw = try await b.store.cloudIncomingFolder().appendingPathComponent(Self.otherStore + "/" + bad.hash)
-        try FileManager.default.removeItem(at: raw)
+        #expect(try await b.store.cloudFixtureTakeRecordBody(bad.hash) != nil)
 
         // The four project records arrive. ONE release, with no page opened and no click, places everything.
         for project in ["terminal-deck", "imatch", "ipresent", "crm"] { known.add(project) }
@@ -184,17 +183,15 @@ struct CloudBrainReleaseTests {
         var rows: [(CloudOperation, String)] = []
         for index in 0..<3 { rows.append(try setting(project: "crm", index: index)) }
         _ = try await b.apply(rows.map(\.0), row: "I05")
-        let folder = try await b.store.cloudIncomingFolder().appendingPathComponent(Self.otherStore)
-        let kept1 = try Data(contentsOf: folder.appendingPathComponent(rows[1].1)), kept2 = try Data(contentsOf: folder.appendingPathComponent(rows[2].1))
-        try FileManager.default.removeItem(at: folder.appendingPathComponent(rows[1].1))
-        try FileManager.default.removeItem(at: folder.appendingPathComponent(rows[2].1))
+        // 31 Dec: a record that waits for its project has no file of its own; its bytes stand in memory's database.
+        let kept1 = try #require(try await b.store.cloudFixtureTakeRecordBody(rows[1].1)), kept2 = try #require(try await b.store.cloudFixtureTakeRecordBody(rows[2].1))
         known.add("crm")
         let first = try await b.store.cloudReleaseWaitingProjects()
         #expect(first.placed == 1 && first.parkedNow == 2, "\(first.line)")
         #expect(first.line.contains("tried again within 10 minutes"))
 
         // The copy is back, but nothing new happened and 10 minutes have not passed: not tried yet.
-        try kept1.write(to: folder.appendingPathComponent(rows[1].1))
+        try await b.store.cloudFixturePutRecordBody(kept1, rows[1].1)
         #expect(try await b.store.cloudReleaseWaitingProjects().parkedNow == 2)
         // 10 minutes later the next release tries every set-aside row again: one is placed, one is set aside again.
         clock.advance(601)
@@ -203,7 +200,7 @@ struct CloudBrainReleaseTests {
         #expect(try await b.store.value("card.limit", owner: .role(project: "crm", role: "r1")) == "value 1")
 
         // A project or agent record is applied: tried again at once, no clock needed.
-        try kept2.write(to: folder.appendingPathComponent(rows[2].1))
+        try await b.store.cloudFixturePutRecordBody(kept2, rows[2].1)
         #expect(try await b.store.cloudReleaseWaitingProjects().parkedNow == 1)
         await b.store.cloudRetrySetAsideNow()
         let applied = try await b.store.cloudReleaseWaitingProjects()
@@ -438,6 +435,23 @@ struct CloudBrainReleaseTests {
         await b.close()
     }
 
+    /// Idle load (31 Dec): "not the same project" is asked of the kept versions once, then only of the ones added since.
+    @Test func aNoAboutAnArchivedProjectIsAskedOnlyOfWhatCameSince() async throws {
+        let b = try CloudBrainMemoryFixture()
+        try await b.activate("I01"); try await b.activate("I05"); try await b.activate("I06")
+        _ = try await b.store.cloudUseLeanProjectRule(then: { _, _ in nil })
+        let archived = "old-archived", third = "33333333-3333-4333-8333-333333333333"
+        _ = try await b.apply([try archiveFile("archive/projects/\(archived)/notes/kept.md", Self.archivedNote).0], row: "I06")
+        #expect(try await b.store.cloudArchiveSharedWith(origin: third, project: archived) == false)
+        let reads = await b.store.cloudArchiveReads
+        for _ in 0..<3 { #expect(try await b.store.cloudArchiveSharedWith(origin: third, project: archived) == false) }
+        #expect(await b.store.cloudArchiveReads == reads, "nothing came, nothing is read")
+        let theirs = "---\nid: n-theirs\ndate: 2026-10-11T10:00:00Z\nseat: project:old-archived\ntype: note\n---\n# Theirs\nOld too.\n"
+        _ = try await b.apply([try archiveFile("archive/projects/\(archived)/notes/theirs.md", theirs, store: third).0], row: "I06")
+        #expect(try await b.store.cloudArchiveSharedWith(origin: third, project: archived), "a file that came later is seen")
+        await b.close()
+    }
+
     /// Review M2: an archived project's index entry that arrives BEFORE its file is kept (marked), not dropped, and is
     /// restored with its own labels when the file comes.
     @Test func anArchivedIndexEntryThatArrivesBeforeItsFileIsRestoredWhenTheFileComes() async throws {
@@ -574,6 +588,15 @@ struct CloudLeanFullAccessTests {
 }
 
 extension DeckMemoryStore {
+    /// The kept bytes of a record, taken away ("{}" stands there; an index of the table reads JSON), and given back.
+    func cloudFixtureTakeRecordBody(_ hash: String) throws -> Data? {
+        let body = try db.first("SELECT body FROM cloud_memory_versions WHERE content_hash=?", [.text(hash)])?.data(0)
+        try db.run("UPDATE cloud_memory_versions SET body=X'7B7D' WHERE content_hash=?", [.text(hash)])
+        return body
+    }
+    func cloudFixturePutRecordBody(_ body: Data, _ hash: String) throws {
+        try db.run("UPDATE cloud_memory_versions SET body=? WHERE content_hash=?", [.blob(body), .text(hash)])
+    }
     /// Test-only: the kept projection of the newest version of one memory record.
     func cloudFixtureProjection(key: String) throws -> String? {
         try db.first("SELECT projection FROM cloud_memory_versions WHERE resource_key=? ORDER BY rowid DESC LIMIT 1", [.text(key)])?.string(0)

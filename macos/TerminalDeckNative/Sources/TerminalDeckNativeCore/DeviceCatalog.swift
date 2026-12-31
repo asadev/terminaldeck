@@ -60,6 +60,9 @@ public struct DeviceEntry: Equatable, Hashable, Sendable, Identifiable {
 
     public var kindWords: String { Self.kindWords(platform: platform, kind: kind) }
 
+    /// A simulator that is on and has no screen to show (31 Dec 2026).
+    public var hasNoPicture: Bool { kind == "simulator" && state == "offline" }
+
     /// The state, in words.
     public var stateLine: String {
         if !note.isEmpty { return note }

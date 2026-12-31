@@ -18,7 +18,7 @@ Changed here (search for "Terminal Deck:" in the sources):
    and compared after each drawn frame (at most 2,000 rows, only changed rows are read). The highlight stays while at
    least half of its rows still show their text, and moves with it, also when a full history throws rows away. When the
    text has been away for a quarter of a second the highlight ends, but Copy still takes what was highlighted, until a
-   click, a new selection or typing. A modifier key alone (Command for Copy) and a released key never end it, also in
+   click, a new selection or typing. A modifier key alone (Command for Copy) and a released key never end it nor scroll, also in
    programs that ask for every key. During a drag nothing ends it. The selection has a lock, because `feed` may run on
    another thread. `Terminal.joinSelectedRows` is the old `_getSelectedLines`, which now also joins the noted rows.
    Tests: `swift test --package-path vendor/SwiftTerm --filter SelectionOutputTests`.

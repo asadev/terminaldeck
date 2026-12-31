@@ -63,10 +63,14 @@ enum Sidebar21MCP {
         })), .init("pinnedPages", .array(pins.ids.map(NativeRPCValue.string)))])
     }
 
+    /// The More pages of this Mac now.
+    @MainActor static func pages() -> [Sidebar21Page] {
+        Sidebar21Pages.catalogue(AppModel.shared.visibleSidebar, cloud: NativeCloudDisplayGate.shared.shows,
+                                 screens: NativeScreensModel.shared.macHasDevices)
+    }
     @MainActor static func live(_ id: String, _ args: NativeRPCValue) throws -> NativeRPCValue {
         let model = AppModel.shared
-        let pages = Sidebar21Pages.catalogue(model.visibleSidebar, cloud: NativeCloudDisplayGate.shared.shows,
-                                             screens: NativeScreensModel.shared.macHasDevices)
+        let pages = Self.pages()
         let pins = Sidebar21Store.shared
         guard model.canRun, model.visibleSidebar != nil else {
             throw NativeRPCError(code: "unavailable", message: "The side panel is still starting. Please try again.")

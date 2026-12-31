@@ -279,6 +279,69 @@ struct CodeBackupLimitTests {
     await enough.stop()
   }
 
+  /// 31 Dec, row 31: with its project files saved by their own owner, such a folder is copied without them.
+  @Test func aFolderWithTooManyFilesGoesWithoutItsProjectFiles() async throws {
+    let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }
+    let project = base.appendingPathComponent("Project"), queue = SmallQueue(), log = Box<[String]>([])
+    CloudSyncDiagnostics.shared.setSink { log.value.append($0) }
+    defer { CloudSyncDiagnostics.shared.setSink(nil) }
+    for name in ["a.md", "b.md", "c.md"] { try Self.put(project, "notes/" + name, 10) }
+    try Self.put(project, "code/a.swift", 10)
+    let content = try CloudSyncContent(subject: U.subject.sub, epoch: 1, keyProvider: { _ in U.rootKey })
+    let key = CloudProjectFoldersRules.key(projectId: "big")
+    let owner = try BackendCloudCodeBackup(directory: base.appendingPathComponent("code-backup"), deviceId: UUID().uuidString.lowercased(),
+      brain: content, secrets: BothKeys(), outbox: queue, fetch: { _, _ in throw CloudFailure.unavailable },
+      projects: { [.init(id: "big", name: "Big", folders: [project.path])] }, roots: { _ in [key: project] },
+      recover: { _, _, _, _, _ in }, limit: { nil }, freeRoom: { _ in nil }, mostItems: 3,
+      carried: { CloudProjectFoldersRules.carried(in: $0) })
+    // They go first: they are the other half of it.
+    await queue.setProjectFiles(8_000_000)
+    try await owner.start()
+    #expect(try await Self.lines(owner) == ["Code for Big waits until your project files are up. It goes on by itself."])
+    #expect(await queue.tries == 0)
+    await queue.setProjectFiles(0)
+    await owner.look()
+    #expect(try await Self.lines(owner).isEmpty)
+    #expect(await queue.operations.count == 1)
+    #expect(log.value.filter { $0.contains("code backup: big holds more than 3 files") }.count == 1)
+    await owner.stop()
+  }
+  @Test func whatTheProjectFoldersCarryIsToldByTheirOwnRule() throws {
+    let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }
+    let all = CloudProjectFoldersRules.carried(in: base)
+    for path in ["notes/a.md", "README.md", "memory/deep/er/film.mov"] { #expect(all(path), "\(path)") }
+    for path in ["code/a.swift", "notes/code/a.swift", ".claude/skills/a.md", "CLAUDE.md", "installers/x.zip"] { #expect(!all(path), "\(path)") }
+    // His own list of folders: only those travel, so the rest stays in the copy.
+    try Self.put(base, CloudProjectFoldersRules.listFile, 0)
+    try Data("notes\n".utf8).write(to: base.appendingPathComponent(CloudProjectFoldersRules.listFile))
+    let some = CloudProjectFoldersRules.carried(in: base)
+    #expect(some("notes/a.md") && !some("memory/a.md"))
+  }
+  /// 31 Dec, the review of row 31: a folder named like a half-finished download is never entered by the project folders'
+  /// look, and the code copy took its files as saved there. Every file must be in at least one of the two copies.
+  @Test func everyFileIsInAtLeastOneOfTheTwoCopies() throws {
+    let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }
+    let files = ["README.md", "notes/a.md", "notes/deep/er/film.mov", "Footage/clip.download/movie.mov", "Footage/clip.mov",
+      "Book.partial/ch1.txt", "Book/part.one/b.part/c/d.txt", "Film.PART/x.mov", ".hidden/x.txt", "notes/._a", "notes/~$letter.docx",
+      "notes/~$folder/a.txt", "notes/half.crdownload", "notes/.DS_Store", "installers/x.zip", "notes/build/out.o", "code/a.swift",
+      ".claude/skills/a.md", "notes/.claude/a.md", "CLAUDE.md", ".terminaldeck/roots/one/a.txt", ".terminaldeck/plan.md"]
+    for file in files { try Self.put(base, file, 3) }
+    let key = CloudProjectFoldersRules.key(projectId: "both")
+    func compare() {
+      let walk = CloudFolderWalk.run(CloudFolderRoots(many: [key: base]), kind: .projectFolders)
+      let carried = CloudProjectFoldersRules.carried(in: base)
+      #expect(walk.reliable)
+      for file in files { #expect((walk.files[key + "/" + file] != nil) == carried(file), "\(file): the two copies do not agree") }
+    }
+    compare()
+    let carried = CloudProjectFoldersRules.carried(in: base)
+    #expect(carried("Footage/clip.mov") && carried("notes/deep/er/film.mov") && carried(".hidden/x.txt"))
+    for file in ["Footage/clip.download/movie.mov", "Book.partial/ch1.txt", "Book/part.one/b.part/c/d.txt"] { #expect(!carried(file), "\(file)") }
+    // The same with his own list of folders.
+    try Data("notes\nFootage\n".utf8).write(to: base.appendingPathComponent(CloudProjectFoldersRules.listFile))
+    compare()
+  }
+
   /// d24: a failed copy was cloned, read and sealed again every five minutes. Now after 6 hours, or when the app starts again.
   @Test func aFailedCopyIsNotMadeAgainForSixHours() async throws {
     let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }

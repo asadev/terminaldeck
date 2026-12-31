@@ -79,6 +79,15 @@ struct CloudBootFilesLooksTests {
         #expect(hash(walk(f, try looks(db, rules: "two")), guardFile) == nil)
     }
 
+    /// Idle load (31 Dec): the name of a place is made for every file; the quick way gives the same names as before.
+    @Test func thePlaceTokenIsTheSameAsBefore() {
+        for value in ["", "a", "/Users/a/.claude", "caf\u{e9}", String(repeating: "x", count: 40), String(repeating: "x", count: 41), String(repeating: "\u{e9}", count: 21)] {
+            let hex = Data(value.utf8).map { String(format: "%02x", $0) }.joined()
+            let before = hex.count <= 80 ? hex : "h" + String(BackendCloudBrainMemoryHash.bytes(Data(value.utf8)).prefix(40))
+            #expect(BackendCloudBrainFilesNames.token(value) == before)
+        }
+    }
+
     @Test func aFileThatJustChangedIsNotRememberedYet() throws {
         let f = try F(); defer { f.close() }
         try f.write("app/CLAUDE.md", "rules\n")
@@ -108,6 +117,9 @@ struct CloudBootFilesLooksTests {
         // A changed file does not count as "here" until it is looked at again: the count reads it.
         try f.write("a/app/CLAUDE.md", "newest rules\n")
         #expect(try await a.releasedPlacementMeasurement().counts.arrivedItems.value == 12)
+        // A placed file that is gone from the disk is not "here" either (31 Dec: seen without listing its folders).
+        try FileManager.default.removeItem(at: f.url("a/app/.claude/skills/s3"))
+        #expect(try await a.releasedPlacementMeasurement().counts.arrivedItems.value == 11)
     }
 
     @Test func aRemovedFileIsSeenByTheSecondLookAtItsFolderOnly() async throws {

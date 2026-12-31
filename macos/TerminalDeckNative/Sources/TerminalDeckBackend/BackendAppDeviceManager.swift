@@ -160,13 +160,16 @@ public actor BackendAppDeviceManager {
     /// An emulator started outside the app has no file event for the moment it is ready: one command waits for it (adb's
     /// own wait, no asking again and again) and then the change is said once. A simulator writes its own folder then.
     private func awaitStarting(_ rows: [NativeRPCValue]) {
-        let starting = rows.filter { $0["kind"].string == "emulator" && ["booting", "offline"].contains($0["state"].string ?? "") }
+        let starting = rows.filter { row in
+            let state = row["state"].string ?? ""
+            return row["kind"].string == "emulator" ? ["booting", "offline"].contains(state) : row["kind"].string == "simulator" && state == "booting"
+        }
         let ids = Set(starting.compactMap { $0["id"].string })
         awaited.formIntersection(ids) // one wait for one start
         guard news != nil, sources == nil else { return }
         for id in ids where !booting.contains(id) && awaited.insert(id).inserted {
             Task { [weak self, platform] in
-                guard await platform.emulatorAnswers(id) else { return }
+                guard await platform.startEnds(id) else { return }
                 await self?.devicesChanged()
             }
         }
@@ -224,7 +227,7 @@ public actor BackendAppDeviceManager {
                     if id.hasPrefix("avd:"), rows.contains(where: { $0["avd"].string == String(id.dropFirst(4)) }) { return nil }
                     return id
                 }
-                if ["ready", "booting"].contains(row["state"].string ?? ""), current[id]?["state"].string == "shutdown" { return id }
+                if ["ready", "booting", "offline"].contains(row["state"].string ?? ""), current[id]?["state"].string == "shutdown" { return id }
                 return nil
             })
             lastListed = current

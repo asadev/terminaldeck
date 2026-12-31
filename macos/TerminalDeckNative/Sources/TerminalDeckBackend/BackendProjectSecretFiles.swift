@@ -60,13 +60,16 @@ public enum BackendProjectSecretFilesRules {
     /// programs. `bytes` nil: by name only (a `.pem`/`.key`/`.asc` or `.npmrc` then counts as a candidate whose bytes
     /// decide). The same check runs on the sending Mac and on the receiving one.
     public static func verdict(_ relative: String, bytes: Data?) -> Verdict {
+        // The name first: almost every file of a project is not a secret file, and the path rules cost far more.
+        let kind = BackendCodeBackupGitReader.secretKind(relative)
+        guard kind != .none else { return .never }
         guard CloudBootFilesRules.cleanRelative(relative), let parts = CloudBootFilesRules.parts(relative), parts.count <= depth + 1,
               let name = parts.last?.lowercased() else { return .never }
         for folder in parts.dropLast() {
             if folder.hasPrefix(".") || CloudFolderRules.rebuildableFolders.contains(folder.lowercased()) { return .never }
         }
         if personalKeyPrefixes.contains(where: { name.hasPrefix($0) }) || isTemporary(name) { return .never }
-        switch BackendCodeBackupGitReader.secretKind(relative) {
+        switch kind {
         case .none: return .never
         case .maybeKey: if let bytes, !BackendCodeBackupGitReader.privateKey(bytes) { return .never }
         case .credential, .leaveOut: break
@@ -1521,15 +1524,18 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
         guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return [] }
         let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey]
         guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in true }) else { return [] }
-        let base = root.standardizedFileURL.path
+        // Idle load (31 Dec): this look runs every 10 minutes over every project. The path is used as the walk gives it
+        // (standardised only when it is spelled another way), and a file is looked at on disk only when its name counts.
+        let base = root.standardizedFileURL.path + "/", given = root.path + "/", wanted = Set(keys)
         var found: [Found] = [], seen = 0
         for case let url as URL in walker {
             seen += 1
             if seen > BackendProjectSecretFilesRules.walkEntries { break }
-            let path = url.standardizedFileURL.path
-            guard path.hasPrefix(base + "/") else { continue }
-            let relative = String(path.dropFirst(base.count + 1))
-            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.isSymbolicLink != true else { continue }
+            let raw = url.path, asGiven = raw.hasPrefix(given)
+            let path = asGiven ? raw : url.standardizedFileURL.path
+            guard asGiven || path.hasPrefix(base) else { continue }
+            let relative = String(path.dropFirst(asGiven ? given.count : base.count))
+            guard let values = try? url.resourceValues(forKeys: wanted), values.isSymbolicLink != true else { continue }
             if values.isDirectory == true {
                 let name = url.lastPathComponent
                 // A file at most `depth + 1` names deep travels, so folders are opened down to `depth` levels.
@@ -1538,17 +1544,18 @@ public actor BackendProjectSecretFilesStore: CloudSecretsLogicalStore, CloudSecr
                 }
                 continue
             }
-            guard values.isRegularFile == true, lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+            guard values.isRegularFile == true else { continue }
+            let temporary = BackendProjectSecretFilesRules.isTemporary(url.lastPathComponent)
+            let byName: BackendProjectSecretFilesRules.Verdict = temporary ? .never : BackendProjectSecretFilesRules.verdict(relative, bytes: nil)
+            guard temporary || byName != .never, lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
             let at = Int64(info.st_mtimespec.tv_sec) * 1000 + Int64(info.st_mtimespec.tv_nsec) / 1_000_000
-            if BackendProjectSecretFilesRules.isTemporary(url.lastPathComponent) {
+            if temporary {
                 // Review 14 Nov (R4): a write sets the sender's date as the last-changed date, so age is the time the
                 // file's details last changed (that moves to now at the write).
                 let changed = Int64(info.st_ctimespec.tv_sec) * 1000 + Int64(info.st_ctimespec.tv_nsec) / 1_000_000
                 if now - changed > BackendProjectSecretFilesRules.staleTemporaryMs { unlink(path) }
                 continue
             }
-            let byName = BackendProjectSecretFilesRules.verdict(relative, bytes: nil)
-            guard byName != .never else { continue }
             let mode = Int(info.st_mode & 0o777), size = Int(info.st_size)
             if byName == .staysHere {
                 found.append(.init(path: relative, data: Data(), mode: mode, at: at, size: size, stays: true)); continue

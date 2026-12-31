@@ -40,6 +40,8 @@ private final class S6C4Confinement: BackendConfinementLaunchResolver, @unchecke
 
 private final class S6C4Accounts: BackendAccountLaunchResolver, @unchecked Sendable {
     let readiness: BackendLaunchReadiness = .ready
+    let home: URL
+    init(home: URL) { self.home = home }
     private let lock = NSLock()
     private var identity: BackendAccountIdentity?
     private var abandoned = 0
@@ -47,7 +49,8 @@ private final class S6C4Accounts: BackendAccountLaunchResolver, @unchecked Senda
     func set(profile: BackendAccountIdentity?) { lock.withLock { identity = profile } }
     func resolve(_ input: BackendCreateSessionInput, provider: BackendProviderSpec, loginPath: String,
                  context: BackendLaunchContext) async throws -> BackendAccountLaunch {
-        BackendAccountLaunch(profile: lock.withLock { identity }, environment: [:], path: "/usr/bin:/bin")
+        BackendAccountLaunch(profile: lock.withLock { identity }, environment: ["HOME": home.path,
+            "CLAUDE_CONFIG_DIR": home.appendingPathComponent(".claude").path], path: "/usr/bin:/bin")
     }
     /// The folder's newest unclaimed conversation, as the real resolver would find it (FIXFORK: another tab's chat).
     var newest: String? { get { lock.withLock { newestValue } } set { lock.withLock { newestValue = newValue } } }
@@ -89,12 +92,13 @@ private final class S6C4Rig: @unchecked Sendable {
     let store = NativeStateStore()
     let manager: BackendPTYManager
     let confinement = S6C4Confinement()
-    let accounts = S6C4Accounts()
+    let accounts: S6C4Accounts
     let launcher: BackendSessionLauncher
 
     init(instructions: any BackendInstructionLaunchResolver = S6C4NoInstructions()) async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("S6C4-" + UUID().uuidString).resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        accounts = S6C4Accounts(home: root.appendingPathComponent("home"))
         let manager = BackendPTYManager(inheritedEnvironment: [:]) { _ in }
         self.manager = manager
         let ledger = try await BackendNativeLedger.activate(store: store)

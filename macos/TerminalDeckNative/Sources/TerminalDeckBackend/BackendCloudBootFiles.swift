@@ -108,6 +108,9 @@ public actor BackendCloudBootFiles {
     var watch: BackendCloudBootFilesWatch?
     var looked: [String: Looked] = [:]
     var frontLookAt: Int64?
+    /// What the last walk of each place counted (`keptCount`), and for tests how often `coverage` had to walk one.
+    var counted: [String: Counted] = [:]
+    private(set) var coverageWalks = 0
     /// Tests: how many places were looked at since the start.
     private(set) var placesLooked = 0
     private var witness = CloudDeleteWitnessSlot.shared
@@ -195,7 +198,12 @@ public actor BackendCloudBootFiles {
         var next = Array(places.values), seen = Set<String>(), changed = false
         for operation in operations where !CloudFileDeleteRecords.isAbout(operation) {
             let item = try Self.describe(operation)
-            _ = try await core().check(operation)
+            // 31 Dec (row 29): said as what it is, a record that is wrong, and never a bare "invalidRequest".
+            do { _ = try await core().check(operation) }
+            catch let failure as CloudFailure {
+                guard let refusal = Self.refusal(failure) else { throw failure }
+                throw CloudRecordRefusal(operationIds: [operation.opId], reason: refusal.reason)
+            }
             guard seen.insert(item.sourceId).inserted else { continue }
             if let current = places[item.sourceId], rootAvailable(current) { continue }
             let resolved: BackendCloudBootFilesPlace?
@@ -212,7 +220,14 @@ public actor BackendCloudBootFiles {
                 if next[index] != place { next[index] = place; changed = true }
             } else { next.append(place); changed = true }
         }
-        if changed { try await setPlaces(next) }
+        guard changed else { return }
+        do { try await setPlaces(next) }
+        catch let failure as CloudFailure where Self.refusal(failure) != nil {
+            // 31 Dec (row 29): the new place is known now; the look over ALL places that follows it met a fault of some
+            // other file on this Mac. That is no fault of the record that arrives: before, it was refused for it, with
+            // the bare word "invalidRequest", and waited for the next start.
+            CloudSyncDiagnostics.shared.info("AI instruction files: the look after a new folder did not finish (" + CloudSyncDiagnostics.kind(failure) + "); what arrives goes on")
+        }
     }
 
     // MARK: Identity of a place (what the key is made of)
@@ -583,6 +598,8 @@ public actor BackendCloudBootFiles {
         // Each saved intent on its own; nothing here can stop the refresh (MUST 2).
         await recoverBootIntents(engine: engine)
         await withdrawBootCloudRemovals(engine: engine)
+        // 31 Dec (row 53): the hourly look by name, so the log shows that it happened and what it cost.
+        let hourly = onlyDue && netIsDue() ? (places: placesLooked, files: settledFiles, at: DispatchTime.now().uptimeNanoseconds) : nil
         for id in order {
             guard let place = places[id] else { continue }
             if onlyDue, !placeDue(place, at: now()) { await retryBootRemovals(place, engine: engine); continue }
@@ -590,6 +607,11 @@ public actor BackendCloudBootFiles {
             do { try await settlePlace(place, engine: engine) } catch { watch?.putBack(id, asked ?? .now); throw error }
             // In small steps: whatever else waits goes between two folders.
             await Task.yield()
+        }
+        if let hourly {
+            let files = settledFiles - hourly.files, tenths = (DispatchTime.now().uptimeNanoseconds - hourly.at) / 100_000_000
+            CloudSyncDiagnostics.shared.info("AI instruction files: the hourly look visited \(placesLooked - hourly.places) of \(order.count) folders, "
+                + (files == 0 ? "everything in step" : "\(files) files compared one by one") + ", \(tenths / 10).\(tenths % 10) s")
         }
         // 14 Dec (SYNC-UPLOADER.md, B): versions held from the kind-waiting backlog are decided once nothing of it waits.
         // A waiting pack that can never be applied (gone from the service, a checksum fault) would hold them for ever:
@@ -615,7 +637,9 @@ public actor BackendCloudBootFiles {
         placesLooked += 1
         let before = looked[place.sourceId]
         looked[place.sourceId] = nil
+        let moves = watch?.moves(place.sourceId)
         let walk = look(place.root, place.kind, skipSetup: settingsManaged)
+        keepCount(place, walk, moves: moves)
         // A missing/unreadable/empty project or AI home is never evidence of a deletion.
         guard rootAvailable(place) else {
             missing = missing.filter { !$0.key.hasPrefix(place.sourceId + "\n") }
@@ -640,9 +664,9 @@ public actor BackendCloudBootFiles {
         // syncs normally.
         let present = Set(walk.files.map(\.relative))
         // Read once for the whole look. A mark cleared just below names a file that is not here, so nothing later asks for it.
-        let marks = try deleteState().marks(of: place.sourceId)
+        let marks = try deleteState().marks(of: place.sourceId), prefix = place.sourceId + "\n", lead = prefix.count
         for mark in marks where mark.mark == .onlyOnThisMac {
-            let relative = String(mark.place.dropFirst(place.sourceId.count + 1))
+            let relative = String(mark.place.dropFirst(lead))
             if !present.contains(relative), !walk.present.contains(relative), case .absent = BackendCloudBootFilesDisk.read(root: place.root, relative: relative) {
                 try deleteState().clearMark(at: mark.place)
                 try CloudFileDeleteRecords.rememberCleared(mark.place, in: state())
@@ -659,15 +683,17 @@ public actor BackendCloudBootFiles {
         // 26 Dec (s39): a file marked "Not on this Mac" that this reliable walk did not find has nothing to settle, so it is
         // passed over: no disk, no query, and the place can rest. One AI account had 4,738 of them (old plugin versions its
         // program had replaced), each read, hashed and searched for again at every look. One that comes back is in `walk.files`.
-        let notWanted = Set(marks.filter { $0.mark == .notOnThisMac }.map { String($0.place.dropFirst(place.sourceId.count + 1)) })
+        let notWanted = Set(marks.filter { $0.mark == .notOnThisMac }.map { String($0.place.dropFirst(lead)) })
         var absent: Set<String> = [], removing = false
-        for relative in try known(place, copied: copied) where !present.contains(relative) && !walk.present.contains(relative) {
+        // 31 Dec: what is an AI app's own (`appsOwn`) is not looked at, so it is never taken for a file he removed.
+        for relative in try known(place, copied: copied) where !present.contains(relative) && !walk.present.contains(relative)
+            && !CloudBootFilesRules.appsOwn(kind: place.kind, relative: relative) {
             if notWanted.contains(relative) {
-                if !missing.isEmpty { missing.removeValue(forKey: place.sourceId + "\n" + relative) }
+                if !missing.isEmpty { missing.removeValue(forKey: prefix + relative) }
                 continue
             }
             _ = try await settle(place, relative, engine: engine)
-            let key = place.sourceId + "\n" + relative
+            let key = prefix + relative
             // Seen gone once: the second look marks it, so the place is due for that.
             if missing[key] != nil { removing = true }
             else if try deleteState().mark(at: key) == nil { absent.insert(relative + "\ngone") }
@@ -709,11 +735,11 @@ public actor BackendCloudBootFiles {
     /// When each file was last seen in its folder (the delete rule's witness asks), one write for the whole look.
     private func rememberSeen(_ place: BackendCloudBootFilesPlace, _ files: [BackendCloudBootFilesDisk.Walk.Entry], at: Int64) throws {
         guard !files.isEmpty else { return }
-        let db = try state()
+        let db = try state(), prefix = place.sourceId + "\n"
         try db.transaction {
             for entry in files {
                 try db.run("INSERT INTO boot_seen(place,at) VALUES (?,?) ON CONFLICT(place) DO UPDATE SET at=excluded.at",
-                           [.text(place.sourceId + "\n" + entry.relative), .int(at)])
+                           [.text(prefix + entry.relative), .int(at)])
             }
         }
     }
@@ -1066,8 +1092,18 @@ public actor BackendCloudBootFiles {
     /// one line for files whose place is not on this Mac.
     public func coverage() async throws -> [CloudCoverage] {
         var out: [CloudCoverage] = []
+        // Events already on their way count before a kept answer is used.
+        watch?.flush()
         for id in order {
             guard let place = places[id] else { continue }
+            func add(items: Int, bytes: Int64, gaps found: [String], exclusions: [String]) throws {
+                let gaps = try found + waitLines(id)
+                out.append(CloudCoverage(sourceId: Self.coverageId(id), inventoryRow: CloudBootFilesFormat.inventoryRow, complete: gaps.isEmpty,
+                                         items: items, bytes: bytes, blockedReasons: gaps, exclusions: exclusions))
+            }
+            if let held = keptCount(place) { try add(items: held.items, bytes: held.bytes, gaps: held.gaps, exclusions: held.exclusions); continue }
+            let moves = watch?.moves(id)
+            coverageWalks += 1
             var walk = look(place.root, place.kind, skipSetup: settingsManaged)
             var info = stat()
             if place.optional, lstat(place.root.path, &info) != 0, errno == ENOENT,
@@ -1076,9 +1112,8 @@ public actor BackendCloudBootFiles {
                 look(copy(id), place.kind).files.isEmpty {
                 walk = .init()
             }
-            let gaps = try Self.gapLines(walk) + waitLines(id)
-            out.append(CloudCoverage(sourceId: Self.coverageId(id), inventoryRow: CloudBootFilesFormat.inventoryRow, complete: gaps.isEmpty,
-                                     items: walk.files.count, bytes: walk.bytes, blockedReasons: gaps, exclusions: Self.exclusionLines(walk)))
+            keepCount(place, walk, moves: moves)
+            try add(items: walk.files.count, bytes: walk.bytes, gaps: Self.gapLines(walk), exclusions: Self.exclusionLines(walk))
         }
         if let waiting = try notOnThisMac() { out.append(waiting) }
         return out

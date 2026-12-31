@@ -797,6 +797,23 @@ public actor BackendPROJRegistry {
 }
 
 
+/// The lock files of the project list. Closing alone gives such a lock back only when no copy of the descriptor is left,
+/// and a program the app starts holds a copy until it runs: 31 Dec, measured, 6 of 100 saves that followed at once were
+/// refused as "busy" while programs were starting. So the lock is given back first, then the file is closed.
+enum BackendArrivalB8LockFile {
+  static func open(_ url: URL) throws -> Int32 {
+    let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { throw BackendArrivalB8Failure.ownerUnavailable }
+    var info = stat()
+    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+      Darwin.close(fd); throw BackendArrivalB8Failure.ownerUnavailable
+    }
+    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { Darwin.close(fd); throw BackendArrivalB8Failure.busy }
+    return fd
+  }
+  static func close(_ fd: Int32) { _ = flock(fd, LOCK_UN); Darwin.close(fd) }
+}
+
 /// The registry owns both the durable reservation and its kernel liveness lease. A claim is
 /// recovered only after its process releases that lease; no thread lock spans staged work.
 private final class BackendArrivalB8RootValidity: @unchecked Sendable {
@@ -821,16 +838,6 @@ private final class BackendArrivalB8RootValidity: @unchecked Sendable {
   private var directory: URL { file.deletingLastPathComponent() }
   private var claimFile: URL { directory.appendingPathComponent(file.lastPathComponent + ".arrival-reservation.json") }
   private func leaseFile(_ id: String) -> URL { directory.appendingPathComponent(file.lastPathComponent + ".arrival-" + id + ".lease") }
-  private func openLock(_ url: URL) throws -> Int32 {
-    let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
-    guard fd >= 0 else { throw BackendArrivalB8Failure.ownerUnavailable }
-    var info = stat()
-    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-      Darwin.close(fd); throw BackendArrivalB8Failure.ownerUnavailable
-    }
-    guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { Darwin.close(fd); throw BackendArrivalB8Failure.busy }
-    return fd
-  }
   private func readClaim() throws -> Claim? {
     guard let bytes = try BackendAccountFiles.boundedRead(claimFile, maximum: BackendPROJRegistry.maximumFileBytes) else { return nil }
     let claim = try JSONDecoder().decode(Claim.self, from: bytes)
@@ -854,8 +861,8 @@ private final class BackendArrivalB8RootValidity: @unchecked Sendable {
     guard let claim = try readClaim() else { return }
     // Missing liveness metadata is damage, not evidence that its owner exited.
     guard FileManager.default.fileExists(atPath: leaseFile(claim.id).path) else { throw BackendArrivalB8Failure.changed }
-    let fd = try openLock(leaseFile(claim.id))
-    defer { Darwin.close(fd) }
+    let fd = try BackendArrivalB8LockFile.open(leaseFile(claim.id))
+    defer { BackendArrivalB8LockFile.close(fd) }
     try clear(claim)
   }
   private func exclusive<T>(_ operation: () throws -> T) throws -> T {
@@ -865,8 +872,8 @@ private final class BackendArrivalB8RootValidity: @unchecked Sendable {
     defer { lock.unlock() }
       if depth > 0 { return try operation() }
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      let fd = try openLock(directory.appendingPathComponent(file.lastPathComponent + ".arrival-writer.lock"))
-      defer { Darwin.close(fd) }
+      let fd = try BackendArrivalB8LockFile.open(directory.appendingPathComponent(file.lastPathComponent + ".arrival-writer.lock"))
+      defer { BackendArrivalB8LockFile.close(fd) }
       depth += 1
       defer { depth -= 1 }
       return try operation()
@@ -999,14 +1006,14 @@ private final class BackendArrivalB8RootValidity: @unchecked Sendable {
         guard let scope, let marks else { throw BackendArrivalB8Failure.ownerUnavailable }
         let claim = Claim(id: UUID().uuidString.lowercased(), subject: scope.subject,
           projects: projects, revision: revision, policy: marks.revision)
-        let fd = try openLock(leaseFile(claim.id))
+        let fd = try BackendArrivalB8LockFile.open(leaseFile(claim.id))
         do {
           let bytes = try CloudWire.canonical(claim)
           try BackendAccountFiles.writeAtomic(bytes, to: claimFile)
           try BackendCloudBrainMemoryHash.synchronize(claimFile)
           guard try Data(contentsOf: claimFile) == bytes else { throw CloudFailure.checksumMismatch }
           return (claim, fd)
-        } catch { Darwin.close(fd); throw error }
+        } catch { BackendArrivalB8LockFile.close(fd); throw error }
       }
     }
   }
@@ -1824,7 +1831,7 @@ extension BackendPROJRegistry {
       lock.withLock {
         guard let fd = descriptor else { return }
         owner.release(claim)
-        Darwin.close(fd)
+        BackendArrivalB8LockFile.close(fd)
         descriptor = nil
       }
     }

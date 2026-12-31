@@ -14,6 +14,10 @@ final class BackendCloudBootFilesWatch: @unchecked Sendable {
     private let lock = NSLock()
     private var watched: [String: Watched] = [:]
     private var changed: [String: Changed] = [:]
+    /// How many changes of each sort a place has had. Unlike `changed`, no look takes them away: two equal answers mean that
+    /// nothing was reported between them.
+    struct Moves: Equatable { var now = 0, atWork = 0 }
+    private var moves: [String: Moves] = [:]
 
     /// Watches exactly these places. One that is new, or moved, counts as changed.
     func watch(_ places: [BackendCloudBootFilesPlace]) {
@@ -25,7 +29,7 @@ final class BackendCloudBootFilesWatch: @unchecked Sendable {
             guard let real = realpath(place.root.path, nil) else { continue }
             let base = String(cString: real); free(real)
             let watcher = DeckMemoryWatcher(root: base) { [weak self] paths, lost in self?.note(id, base: base, paths: paths, lost: lost) }
-            lock.withLock { watched[id] = Watched(place: place, base: base, watcher: watcher); changed[id] = .now }
+            lock.withLock { watched[id] = Watched(place: place, base: base, watcher: watcher); changed[id] = .now; moves[id, default: .init()].now += 1 }
         }
     }
     func note(_ id: String, base: String, paths: [String], lost: Bool) {
@@ -36,7 +40,10 @@ final class BackendCloudBootFilesWatch: @unchecked Sendable {
             if one.rawValue > (found?.rawValue ?? 0) { found = one }
         }
         guard let found else { return }
-        lock.withLock { if found.rawValue > (changed[id]?.rawValue ?? 0) { changed[id] = found } }
+        lock.withLock {
+            if found.rawValue > (changed[id]?.rawValue ?? 0) { changed[id] = found }
+            if found == .now { moves[id, default: .init()].now += 1 } else { moves[id, default: .init()].atWork += 1 }
+        }
     }
     /// nil: nothing that travels. Compared without capitals: a name in other capitals is a change of the listed one.
     static func counts(_ path: String, base: String, kind: CloudBootFilesPlaceKind) -> Changed? {
@@ -53,6 +60,8 @@ final class BackendCloudBootFilesWatch: @unchecked Sendable {
     /// Events already on their way are taken in first.
     func flush() { for one in lock.withLock({ Array(watched.values) }) { one.watcher?.flush() } }
     func isWatched(_ id: String) -> Bool { lock.withLock { watched[id]?.watcher != nil } }
+    /// nil: no events come for this place, so nothing can be said about it.
+    func moves(_ id: String) -> Moves? { lock.withLock { watched[id]?.watcher == nil ? nil : moves[id] } }
     func state(_ id: String) -> Changed? { lock.withLock { changed[id] } }
     /// Taken BEFORE the look, so a change made during it counts again.
     func take(_ id: String) -> Changed? { lock.withLock { changed.removeValue(forKey: id) } }
@@ -91,6 +100,26 @@ extension BackendCloudBootFiles {
         case .atWork: return gone >= Self.calmGap
         case nil: return !last.rest && gone >= Self.calmGap
         }
+    }
+    /// Idle load (31 Dec): the sync core asks "what do you hold" after every arrival and every look at the code, and each time
+    /// all AI folders were walked whole for the same few numbers. What the last walk of a place counted is the answer until
+    /// something in it changed; an AI's own work counts anew after ten minutes and everything after an hour, as in `placeDue`.
+    struct Counted {
+        let place: BackendCloudBootFilesPlace, skipSetup: Bool, moves: BackendCloudBootFilesWatch.Moves, at: Int64
+        let items: Int, bytes: Int64, gaps: [String], exclusions: [String]
+    }
+    /// `moves`: read BEFORE the walk, so a change made during it counts. A walk that could not read everything is not kept.
+    func keepCount(_ place: BackendCloudBootFilesPlace, _ walk: BackendCloudBootFilesDisk.Walk, moves: BackendCloudBootFilesWatch.Moves?) {
+        guard let moves, walk.reliable else { counted[place.sourceId] = nil; return }
+        counted[place.sourceId] = .init(place: place, skipSetup: settingsManaged, moves: moves, at: now(), items: walk.files.count, bytes: walk.bytes,
+                                        gaps: Self.gapLines(walk), exclusions: Self.exclusionLines(walk))
+    }
+    func keptCount(_ place: BackendCloudBootFilesPlace) -> Counted? {
+        guard let held = counted[place.sourceId], held.place == place, held.skipSetup == settingsManaged,
+              let moves = watch?.moves(place.sourceId), moves.now == held.moves.now else { return nil }
+        let gone = abs(now() - held.at)
+        guard gone < Self.netGap, moves.atWork == held.moves.atWork || gone < Self.calmGap, rootAvailable(place) else { return nil }
+        return held
     }
     /// Nobody came to the app: has a place waited for its hourly look? Compares times only, no file and no event is read.
     public func netIsDue() -> Bool {

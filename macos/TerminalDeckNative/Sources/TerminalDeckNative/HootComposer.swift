@@ -459,7 +459,7 @@ struct HootComposer: View {
                             Section(group) {
                                 ForEach(candidates.filter { mentionGroup($0) == group }, id: \.marker) { mention in
                                     NativeSessionButton { insert(mention) } label: {
-                                        Label(mention.name + (mention.project.isEmpty ? "" : " · " + mention.project), systemImage: mention.symbol)
+                                        Label(mention.name + (mention.project.isEmpty || mention.project == mention.name ? "" : " · " + mention.project), systemImage: mention.symbol)
                                     }
                                 }
                             }

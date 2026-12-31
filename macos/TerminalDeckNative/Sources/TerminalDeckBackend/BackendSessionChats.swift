@@ -337,6 +337,8 @@ public actor BackendSessionChats {
     /// (about 95 at a first start or after a helper restart against the helper's 16 connections).
     private var retireQueue: [String] = []
     private var retireDraining = false
+    /// The one chat per account that stays listed because its account was refused (31 Dec): account -> chat.
+    private var refusedShown: [String: String] = [:]
     private let diary: @Sendable (BackendTeamChatRecord, NativeRPCValue) async throws -> Void
     private let usageReport: @Sendable (String) async throws -> NativeRPCValue
     private let processStarted: @Sendable (String, Int32) async throws -> Void
@@ -1482,7 +1484,21 @@ public actor BackendSessionChats {
     private func retireOnce(_ id: String) {
         guard let retire = retireFinished, !retiredJobs.contains(id), conversation(id)?.isFinished == true,
               manager.list().contains(where: { $0.id == id }) else { return }
-        retiredJobs.insert(id); retireQueue.append(id)
+        // A chat whose account was refused ends within a second: leaving the list then took the reason with it. The
+        // newest one per account stays until the person closes it.
+        if let job = conversation(id), job.failed, AccountRefusal.line(job.result ?? "") != nil {
+            let account = job.session.profileId ?? job.session.provider
+            guard let shown = refusedShown[account], shown != id else { refusedShown[account] = id; return }
+            let older = (conversation(shown)?.session.createdAt ?? 0) <= job.session.createdAt ? shown : id
+            if older == shown { refusedShown[account] = id }
+            queueRetirement(older, retire)
+            return
+        }
+        queueRetirement(id, retire)
+    }
+    private func queueRetirement(_ id: String, _ retire: @escaping @Sendable (String) async throws -> Void) {
+        guard retiredJobs.insert(id).inserted else { return }
+        retireQueue.append(id)
         guard !retireDraining else { return }
         retireDraining = true
         // Separately: closing goes back through this engine (removeSession) and the helper.

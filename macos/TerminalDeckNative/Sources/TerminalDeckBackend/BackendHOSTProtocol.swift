@@ -31,6 +31,8 @@ public enum BackendHOSTProtocol {
         /// chats too). Nil: an older host, which starts every new session in Bypass (R73); the page then offers no
         /// pick. Optional, like the fields above: an old app ignores it, an old host never sends it.
         public var chosenStartPermission: Int? = nil
+        /// 1 = exec supplies the private Claude terminal-helper value. Older hosts omit it.
+        public var claudeTerminalHelper: Int? = nil
     }
 
     /// The app resolves policy first, including its own inherited environment
@@ -67,7 +69,7 @@ public enum BackendHOSTProtocol {
             environment = try BackendSessionEnvironment.forSession(id: id, inherited: inheritedEnvironment, spawn: spawn)
             if let openShim {
                 environment["PATH"] = BackendMacAppHandoffOpenShim.prepend(path: environment["PATH"] ?? "", shim: openShim.directory)
-                BackendMacAppLoginShellScript.apply(to: &environment, shim: openShim.directory)
+                BackendMacAppLoginShellScript.apply(to: &environment, shim: openShim.directory, tab: spawn.provider == "shell" ? spawn.command : nil)
                 environment["BROWSER"] = openShim.browser
             }
             cwd = spawn.hostCwd ?? input.cwd

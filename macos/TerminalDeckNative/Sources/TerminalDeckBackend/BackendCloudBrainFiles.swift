@@ -72,6 +72,18 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     private var opened: BackendCloudBrainFilesDatabase?
     /// The one rule: parents for the next recorded version of a path ("<source>\n<path>"), used once.
     private var nextParents: [String: [String]] = [:]
+    /// Files `reconcile` found with their recorded bytes and only another time (every file just placed has none recorded yet).
+    /// 31 Dec (row 25): noted together; each was a disk-confirmed save of its own. A stop before it: they are read once more.
+    private var sameBytes: [(source: String, path: String, bytes: Int64, mtime: Double)]?
+    private func noteSameBytes(_ db: BackendCloudBrainFilesDatabase) throws {
+        guard let rows = sameBytes, !rows.isEmpty else { return }
+        sameBytes = []
+        try db.transaction {
+            for row in rows {
+                try db.run("UPDATE files SET bytes=?,mtime=? WHERE source_id=? AND path=?", [.int(row.bytes), .real(row.mtime), .text(row.source), .text(row.path)])
+            }
+        }
+    }
     var domain: String { CloudBrainFilesFormat.domain(row) }
 
     public init(inventoryRow: String, deviceId: String, stateRoot: URL, sources: [BackendCloudBrainFilesSource], pendingCategories: [String] = [],
@@ -137,6 +149,9 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         guard limit > 0 else { throw CloudFailure.invalidRequest }
         let db = try database(), named = paths.map(Set.init)
         var journaled = 0, archived = 0, remaining = false, blocked: [String] = []
+        sameBytes = []
+        // A look that one file stops notes what it found the same until then; not noted, they are only read once more.
+        defer { try? noteSameBytes(db); sameBytes = nil }
         for source in sources where sourceId == nil || source.sourceId == sourceId {
             // d24 perf: named paths are looked at by themselves (one arriving file walked the whole copy, 60,000 files), and a
             // whole look reads what is recorded once and asks the disk only for size and time; before, every file cost a
@@ -150,6 +165,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
                 guard captureAdmission(source.sourceId, relative) else { continue }
                 if let known = recorded[relative], known.stands(at: folder + relative) { continue }
                 if try capture(source, relative: relative, db: db) { journaled += 1 }
+                if (sameBytes?.count ?? 0) >= 200 { try noteSameBytes(db) }
             }
             // Removal is inferred only from a complete, reliable walk; an unreadable or missing folder never archives anything.
             guard !remaining, walk.reliable else { continue }
@@ -174,6 +190,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
                 archived += 1
             }
         }
+        try noteSameBytes(db)
         if journaled + archived > 0 { hub.post() }
         return .init(journaled: journaled, archived: archived, remaining: remaining, blocked: blocked)
     }
@@ -246,6 +263,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         if let previous, previous.int(6) == 0, previous.int(1) == size, previous.double(2) == mtime { return false }
         let hash = try BackendCloudBrainMemoryHash.file(url)
         if let previous, previous.int(6) == 0, previous.text(0) == hash {
+            if sameBytes != nil { sameBytes?.append((source.sourceId, relative, size, mtime)); return false }
             try db.run("UPDATE files SET bytes=?,mtime=? WHERE source_id=? AND path=?", [.int(size),.real(mtime),.text(source.sourceId),.text(relative)])
             return false
         }

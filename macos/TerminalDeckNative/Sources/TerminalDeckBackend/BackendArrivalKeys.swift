@@ -183,6 +183,15 @@ public enum BackendArrivalKeys {
       || (parts.contains(".gemini") && ["oauth_creds.json", "google_accounts.json"].contains(parts.last ?? ""))
   }
 
+  /// Whether a file of this name in this place counts as a key file.
+  static func namesKeyFile(_ path: PortablePath) -> Bool {
+    location(naming: path) != nil
+  }
+  /// The same with how it is read (SSH settings go line by line).
+  static func location(naming path: PortablePath) -> Location? {
+    let lowered = path.segments.map { $0.lowercased() }
+    return classified(path, lowered: lowered, keyFolder: lowered.dropLast().contains(where: { isKeyFolder(lowered: $0) }))
+  }
   /// `lowered`: the path's parts lowercased.
   private static func classified(_ path: PortablePath, lowered: [String], keyFolder: Bool) -> Location? {
     let name = lowered.last ?? ""
@@ -192,6 +201,8 @@ public enum BackendArrivalKeys {
       if name == "known_hosts" || name.hasPrefix("known_hosts.") { return Location(file: path, category: .knownHost, format: .knownHosts) }
     }
     if suffix == "keychain-db" { return Location(file: path, format: .managedKeychain) }
+    // GnuPG's own locks are no keys (two names of one file; they were left out as such until 31 Dec).
+    if name.hasPrefix(".#lk") || (lowered.contains(".gnupg") && suffix == "lock") { return nil }
     if keyFolder || extensions.contains(suffix) || credentialNames.contains(name)
       || name.hasPrefix(".env") || name.hasSuffix(".token") || name.hasPrefix("id_ed25519") || name.hasPrefix("id_rsa")
       || Array(lowered.suffix(2)) == [".aws", "credentials"]
@@ -581,6 +592,15 @@ public enum BackendArrivalKeys {
   /// Descriptor-relative filesystem helpers. The caller holds its existing writer lease. No
   /// rename ever overwrites a different key; those bytes remain in the encrypted version keeper.
   public enum Disk {
+    /// 31 Dec: a backup program (Google Drive's) keeps a second name on his files while it saves them, and such a key file
+    /// was not read, so it was missing in the Cloud. `manyNames`: a file of this very user may have more names. Where the
+    /// app writes, it writes a new file under the one name and the other name keeps the old bytes.
+    static func readable(_ info: stat, manyNames: Bool) -> Bool { info.st_nlink == 1 || (manyNames && info.st_uid == geteuid()) }
+    /// Not written while it was read. A second name that came or went moves only the change time.
+    static func unmoved(_ before: stat, _ after: stat, manyNames: Bool) -> Bool {
+      (before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec && before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec)
+        || (manyNames && before.st_nlink != after.st_nlink)
+    }
     /// Released sync splits key files into ordinary protected records. Descriptor-relative IO
     /// keeps links out; the range size is a wire boundary, not a total file-size limit.
     public static func chunks(_ path: String, size: Int = 16 * 1024) throws -> [Data] {
@@ -590,7 +610,7 @@ public enum BackendArrivalKeys {
       guard fd >= 0 else { throw Failure.io }; defer { close(fd) }
       var before = stat()
       guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
-        before.st_nlink == 1, before.st_size >= 0 else { throw Failure.unsafePath }
+        readable(before, manyNames: true), before.st_size >= 0 else { throw Failure.unsafePath }
       var result: [Data] = [], remaining = before.st_size
       repeat {
         var data = Data(count: min(size, Int(remaining))), offset = 0
@@ -604,7 +624,7 @@ public enum BackendArrivalKeys {
       var after = stat()
       guard fstat(fd, &after) == 0, before.st_ino == after.st_ino, before.st_size == after.st_size,
         before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
-        before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec
+        unmoved(before, after, manyNames: true)
       else { throw Failure.changed }
       return result
     }
@@ -833,12 +853,17 @@ public enum BackendArrivalKeys {
       let (parent, name) = try Self.parent(path); defer { close(parent) }
       return try readAt(parent, name)
     }
-    private static func readAt(_ parent: Int32, _ name: String, secureMode: Bool = false) throws -> Data {
+    /// The same for a file that is only read, never the place of an arriving one (`readable`).
+    static func readShared(_ path: String) throws -> Data {
+      let (parent, name) = try Self.parent(path); defer { close(parent) }
+      return try readAt(parent, name, manyNames: true)
+    }
+    private static func readAt(_ parent: Int32, _ name: String, secureMode: Bool = false, manyNames: Bool = false) throws -> Data {
       let fd = openat(parent, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
       guard fd >= 0 else { throw Failure.io }; defer { close(fd) }
       var before = stat()
       guard fstat(fd, &before) == 0, before.st_mode & S_IFMT == S_IFREG,
-        before.st_nlink == 1, before.st_size >= 0, before.st_size <= smallFileBytes else { throw Failure.unsafePath }
+        readable(before, manyNames: manyNames), before.st_size >= 0, before.st_size <= smallFileBytes else { throw Failure.unsafePath }
       var bytes = Data(count: Int(before.st_size)), offset = 0
       while offset < bytes.count {
         let count = bytes.withUnsafeMutableBytes { buffer in
@@ -850,7 +875,7 @@ public enum BackendArrivalKeys {
       var after = stat()
       guard fstat(fd, &after) == 0, before.st_size == after.st_size,
         before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
-        before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw Failure.changed }
+        unmoved(before, after, manyNames: manyNames) else { throw Failure.changed }
       if secureMode { guard fchmod(fd, 0o600) == 0, fsync(fd) == 0 else { throw Failure.io } }
       return bytes
     }

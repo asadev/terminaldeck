@@ -879,7 +879,10 @@ final class ArrivalG2Tests {
     }
     var lease: BackendArrivalW8Delete.Lease { .init(account: account, attachment: deleteAttachment) }
     init() throws {
-      temp = Bundle(for: ArrivalG2Tests.self).bundleURL.deletingLastPathComponent().appendingPathComponent("arrival-g2-" + UUID().uuidString).resolvingSymlinksInPath()
+      // In the tests' own folder of the home folder, where his real data lies too. Beside the test bundle it followed the
+      // build area (since 26 Dec behind the link /tmp), and SQLite's "no links" open refuses a path with a link in it.
+      temp = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Terminal Deck/.terminaldeck-tests/cloud-test-20261112", isDirectory: true)
+        .resolvingSymlinksInPath().appendingPathComponent("arrival-g2-" + UUID().uuidString)
       folder = temp.appendingPathComponent("owned", isDirectory: true)
       file = folder.appendingPathComponent("note.txt")
       versions = temp.appendingPathComponent("versions", isDirectory: true)

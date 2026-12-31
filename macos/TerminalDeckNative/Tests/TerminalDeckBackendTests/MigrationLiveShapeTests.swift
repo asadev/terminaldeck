@@ -217,8 +217,12 @@ struct MigrationLiveShapeTests {
     let id = try #require(incoming.first).recordId
     #expect(try await receiver.capture(recordIds: [id]).count == 1)
     #expect(await receiver.walks == 0, "targeted read-back never discovers the whole Mac")
-    do { _ = try await receiver.capture(); Issue.record("The unrelated missing SSH key must still make a full inventory incomplete") }
-    catch CloudFailure.unavailable {}
+    // 26 Dec: a settings line whose key is not on this Mac holds nothing back. The full inventory goes through, and the
+    // settings travel with that line still in them (before, one such line kept every key file of this Mac out of the Cloud).
+    let texts = try await receiver.capture().compactMap { $0.payload.raw["data"].string }
+      .compactMap { Data(base64Encoded: $0) }.map { String(decoding: $0, as: UTF8.self) }
+    let settings = try #require(texts.first { $0.contains("Host fixture") })
+    #expect(settings.contains("missing.key"))
   }
   @Test func locallyCapturedSuccessorAlsoFinishesHistoryButAnUnrecordedEditDoesNot() async throws {
     let f = try CloudBootFilesFixture(); defer { f.close() }

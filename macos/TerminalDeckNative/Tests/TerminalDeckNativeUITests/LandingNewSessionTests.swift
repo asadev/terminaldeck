@@ -88,6 +88,30 @@ final class LandingNewSessionTests: XCTestCase {
 
     // MARK: Nothing is made until he sends
 
+    func testFoldedAccountSelectionFollowsTheSameLoginWithoutStartingAnything() {
+        let engine = Engine(), page = model(engine, defaults: scratch())
+        page.apply(Self.lists(), detected: Self.detected, added: .null, pickLead: false)
+        page.chooseAccount("older-sign-in-folder")
+        let lists = Self.lists().setting("accountAliases", .object([.init("older-sign-in-folder", .string("c-work"))]))
+        page.apply(lists, detected: Self.detected, added: .null, pickLead: false)
+        XCTAssertEqual(page.effectiveAccount, "c-work")
+        XCTAssertEqual(page.accounts.filter { $0.id == "c-work" }.count, 1)
+        XCTAssertTrue(engine.made.isEmpty)
+    }
+
+    func testShellMenuRowIsATopLevelChoiceAndItsActionWorks() {
+        var picked: String?, pickedAccount: String? = "an-ai-account", closed = false
+        let group = NewSessionAccountGroup(provider: "shell", name: "Shell", accounts: [])
+        let menu = NewSessionAccountMenu(groups: [group], chosenProvider: "claude", chosenAccount: "an-ai-account",
+            pick: { picked = $0; pickedAccount = $1 }, close: { closed = true })
+        let shell = menu.providerRow(group)
+        XCTAssertTrue(shell.topLevel, "no account-row checkmark gutter before its provider icon")
+        shell.action()
+        XCTAssertEqual(picked, "shell")
+        XCTAssertNil(pickedAccount)
+        XCTAssertTrue(closed)
+    }
+
     func testShowingChangingAndLeavingThePageMakesNothing() async {
         let engine = Engine(), defaults = scratch()
         let page = model(engine, defaults: defaults)

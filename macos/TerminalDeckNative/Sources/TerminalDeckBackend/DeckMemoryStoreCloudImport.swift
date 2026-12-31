@@ -96,14 +96,13 @@ extension DeckMemoryStore {
                     if try db.first("SELECT 1 FROM cloud_memory_versions WHERE store_id=? AND resource_key=? AND revision=?", [.text(p.storeId),.text(p.key),.text(p.version)]) != nil {
                         results.append(.init(entityId: op.entityId, status: .alreadyPresent)); continue
                     }
-                    let assembled = try cloudAssemble(p)
                     let status: CloudApplyStatus
                     if p.key.hasPrefix("file/") {
-                        status = try cloudProjectFile(p, from: assembled)
+                        status = try cloudProjectFile(p, from: cloudAssemble(p))
                         try cloudReconcileLabels(storeId: p.storeId, path: String(p.key.dropFirst(5)))
                         files += 1
                     } else {
-                        status = try cloudProjectRow(p, from: assembled); records += 1
+                        status = try cloudPlaceRow(p, body: cloudPartsBytes(p)); records += 1
                     }
                     bytes += Int64(p.bytes)!
                     // Finding 26: retained here, counted as waiting until the project list confirms its project.
@@ -283,6 +282,8 @@ extension DeckMemoryStore {
         }
         var projectedHash: String?
         if p.key.hasPrefix("file/"), let projection, !projection.isEmpty { projectedHash = try cloudHashFile(DeckMemoryCloudSchema.safePath(projection, root: root)) }
+        // A version kept before may get its place now: `cloudArchiveSharedWith` looks at all of them again.
+        if p.key.hasPrefix("file/"), projection?.hasPrefix("archive/projects/") == true { cloudArchiveRefused = [:] }
         try db.run("INSERT INTO cloud_memory_versions(store_id,resource_key,revision,content_hash,inventory,body,projection,projected_hash,parents) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(store_id,resource_key,revision) DO UPDATE SET projection=COALESCE(excluded.projection,cloud_memory_versions.projection),projected_hash=COALESCE(excluded.projected_hash,cloud_memory_versions.projected_hash)", [.text(p.storeId),.text(p.key),.text(p.version),.text(p.resourceHash),.text(p.inventoryRow),.blob(bytes),.optional(projection),.optional(projectedHash),.blob(try CloudWire.canonical(p.parents))])
         return status
     }
@@ -305,12 +306,11 @@ extension DeckMemoryStore {
             guard let body = r.data(4) else { throw CloudFailure.invalidRequest }
             let p = CloudBrainMemoryPart(storeId: storeId, inventoryRow: r.text(3), key: r.text(1), version: r.text(2), resourceHash: r.text(6), bytes: String(body.count), index: 0, count: 1,
                                          parents: try JSONDecoder().decode([String].self, from: r.data(5) ?? Data()), data: "")
-            let assembled = try cloudIncomingFolder().appendingPathComponent(storeId + "/" + r.text(6))
-            _ = try cloudProjectRow(p, from: assembled)
+            _ = try cloudPlaceRow(p, body: cloudRecordBody(p, held: body))
         }
     }
-    func cloudProjectRow(_ p: CloudBrainMemoryPart, from assembled: URL) throws -> CloudApplyStatus {
-        let body = try Data(contentsOf: assembled), (t, original) = try DeckMemoryCloudSchema.decodeRow(body)
+    func cloudProjectRow(_ p: CloudBrainMemoryPart, body: Data) throws -> CloudApplyStatus {
+        let (t, original) = try DeckMemoryCloudSchema.decodeRow(body)
         let expectedKey = try DeckMemoryCloudSchema.key(t, original)
         guard expectedKey == p.key else {
             // Parked memory (14 Nov, the MacBook's two parked "files" rows): the one-rule settling on another device took

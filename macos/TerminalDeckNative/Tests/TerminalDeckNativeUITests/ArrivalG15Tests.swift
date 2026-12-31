@@ -692,7 +692,8 @@ private struct G15Scratch: Sendable {
   var offers: URL { root.appendingPathComponent("offers") }
   var codeFile: URL { root.appendingPathComponent("code-ledger.json") }
   init() throws {
-    root = URL(fileURLWithPath: ArrivalNativeSystemPath.path(FileManager.default.temporaryDirectory.path))
+    // The owner takes a folder only under its standard name, and macOS calls "/var/..." the standard name of "/private/var/...".
+    root = FileManager.default.temporaryDirectory.standardizedFileURL
       .appendingPathComponent("arrival-g15-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: root.appendingPathComponent("destination"), withIntermediateDirectories: true)
   }

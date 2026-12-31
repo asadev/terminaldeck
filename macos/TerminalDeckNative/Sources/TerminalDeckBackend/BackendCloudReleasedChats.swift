@@ -71,6 +71,7 @@ public actor BackendCloudReleasedChats {
   private var owed = true
   /// False while a folder has no watcher: then every round is a full pass, as before.
   private var watching = false
+  private var unwatchedSaid = false
   private var fullPassAt: ContinuousClock.Instant?
   private(set) var fullPasses = 0
   var clock: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
@@ -314,6 +315,12 @@ public actor BackendCloudReleasedChats {
       }) { watchers.append(watcher) } else { all = false }
     }
     watching = all
+    // 31 Dec (row 23): without file events every round is a full pass. Said once, and once when it is over.
+    if all == unwatchedSaid {
+      unwatchedSaid = !all
+      CloudSyncDiagnostics.shared.info(all ? "chats: every folder of chats is watched again"
+        : "chats: macOS gives no file events for a folder of chats; every round looks at all of them until it does")
+    }
   }
 
   public func refresh() async throws {
@@ -344,7 +351,11 @@ public actor BackendCloudReleasedChats {
     if let now = relations?.look, now != look { look = now; owed = true }
     if await fullPassNeeded() {
       owed = true
-      do { try await refresh() } catch { await received() }
+      do { try await refresh() } catch {
+        // 31 Dec (row 23): this fault left no line; what arrived is placed all the same.
+        if !(error is CancellationError) { _ = CloudSyncDiagnostics.shared.report("Cloud native chat history, a full pass", error) }
+        await received()
+      }
       return
     }
     // What waits for a listing, a project folder or another file is tried again each round, and so is a held handover.

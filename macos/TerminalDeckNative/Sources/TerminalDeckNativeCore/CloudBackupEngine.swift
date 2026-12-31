@@ -189,8 +189,9 @@ public actor CloudBackupEngine {
       previous = Catalogue(rootPath: root.directory.path)
       if try state.infoIfPresent(catalogueName) != nil {
         let fd = try state.file(catalogueName); defer { close(fd) }
-        let data = try CloudBackupDirectory.readChunk(fd, maximum: 64 * 1024 * 1024 + 1)
-        guard data.count <= 64 * 1024 * 1024 else { throw CloudBackupError.limitExceeded }
+        // 31 Dec: up to 40,000 files a copy (`BackendCloudCodeBackup.mostItems` and a third more), about 1.6 KB each.
+        let data = try CloudBackupDirectory.readChunk(fd, maximum: 128 * 1024 * 1024 + 1)
+        guard data.count <= 128 * 1024 * 1024 else { throw CloudBackupError.limitExceeded }
         previous = try JSONDecoder().decode(Catalogue.self, from: data)
         let oldSelection = try previous.selectionDigest ?? CloudBackupDigest.of([String]())
         guard oldSelection == selectionDigest, previous.rootPath == root.directory.path else { throw CloudBackupError.destinationChanged }

@@ -42,6 +42,19 @@ final class NativeCloudPageCounts {
     @ObservationIgnored private(set) var artifactsLines: [String] = []
     @ObservationIgnored private var titlesReadAt: Date?
     @ObservationIgnored private var reading = false
+    @ObservationIgnored private var releaseAfterReading = false
+
+    /// Settings keeps the small numbers. The file manager's full title/facts/version lists
+    /// have no reason to stay alive after it is left.
+    func releaseDetails() {
+        if reading { releaseAfterReading = true }
+        titles = [:]; noteFacts = [:]; keptCopies = []; deletedHere = []
+        memoryBin = []; memoryKept = [:]; memoryKeptCount = nil
+        memoryMissingLine = nil; memoryAnswer = nil
+        folderAnswer = nil; folderBin = []; folderReplaced = []; folderLines = []
+        artifactsAnswer = nil; artifactsBin = []; artifactsLines = []
+        titlesReadAt = nil
+    }
 
     /// Pictures and checks: fixed numbers that no refresh replaces (nil ends it). Nothing of this Mac is read meanwhile.
     @ObservationIgnored private var fixed = false
@@ -51,7 +64,10 @@ final class NativeCloudPageCounts {
         // L2g refreshes arrivalStore on account events; NativeArrivalView refreshes on page open.
         guard !reading, !fixed else { return }
         reading = true
-        defer { reading = false }
+        defer {
+            reading = false
+            if releaseAfterReading { releaseAfterReading = false; releaseDetails() }
+        }
         var made = BackendCloudPageCounts()
         // Titles change rarely: read at most every 30 seconds; the counts every time.
         let withTitles = titlesReadAt.map { Date().timeIntervalSince($0) >= 30 } ?? true
@@ -67,6 +83,7 @@ final class NativeCloudPageCounts {
             memoryKeptCount = read.memoryKeptCount
             if withTitles { titles = read.titles; keptCopies = read.keptCopies; titlesReadAt = Date() }
         }
+        guard !Task.isCancelled else { return }
         // Page-names 2 (MacBook: "1 project and 1 agent" while his account holds 4 projects and 78 agents): the projects
         // and agents of his account, from the record store that carries them: here, and still arriving. The project
         // list on screen started as the one built-in project and the Agents list only fills once that page is read,
@@ -89,6 +106,7 @@ final class NativeCloudPageCounts {
             if let settings = counts.settings { made.here[.appSettings] = settings }
         }
         // Lane L3 slice 1: the files in his Cloud folder that travel, and their size, from the folder's owner.
+        guard !Task.isCancelled else { return }
         if let folder = NativeCloudFolder.current {
             folderAnswer = try? await folder.waitingAnswer()
             folderBin = includeBin ? ((try? await folder.bin()) ?? []) : []
@@ -108,6 +126,7 @@ final class NativeCloudPageCounts {
             made.cloudFolderBytes = counted.bytes
         }
         // Lane L3 slice 2: artifacts that travel, their size, question, Bin and lines, from their owner.
+        guard !Task.isCancelled else { return }
         if let artifacts = NativeCloudArtifacts.shared.owner {
             artifactsAnswer = try? await artifacts.owner.waitingAnswer()
             let projects = Dictionary(NativePROJLabels.shared.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
@@ -121,6 +140,7 @@ final class NativeCloudPageCounts {
             artifactsAnswer = nil; artifactsBin = []; artifactsLines = []
         }
         made.waitingForFolder = BackendCloudPageCounts.instructionFilesWaitingForFolder(snapshot)
+        guard !Task.isCancelled else { return }
         // Status-line lane: space used per kind, from the same snapshot, with the account's room left.
         made.space = BackendCloudSpace.make(snapshot, bytesLeft: NativeCloudAccount.shared.storageLeft)
         if counts != made { counts = made }

@@ -19,7 +19,11 @@ struct TerminalDeckScenes: Scene {
         // Slim header, like the Electron app: title on the toolbar's own line.
         .windowToolbarStyle(.unifiedCompact)
         .commands {
-            SidebarCommands() // View ▸ Show/Hide Sidebar (⌃⌘S), the system's own
+            CommandGroup(replacing: .sidebar) {
+                Button(NativeSidePanelSwitch.shared.menuTitle) { NativeSidePanelSwitch.shared.toggle() }
+                    .keyboardShortcut("s", modifiers: [.control, .command])
+                    .disabled(NativeSidePanelSwitch.shared.hidden == nil)
+            }
             AppCommands(model: model) // lane I: the Electron app's menu commands (AppCommands.swift)
             // One window, one engine: File ▸ New Window becomes New Session.
             CommandGroup(replacing: .newItem) {

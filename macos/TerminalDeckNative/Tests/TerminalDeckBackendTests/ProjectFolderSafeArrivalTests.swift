@@ -163,9 +163,42 @@ struct ProjectFolderSafeArrivalTests {
         #expect(t.data("b", "notes/plan.md") == Data("new live successor".utf8))
     }
 
-    @Test func thirtyTwoThousandHistoryPackagesPlaceThirtyOneThousandFilesAcrossFourProjectsOnce() async throws {
+    /// 31 Dec (sweep row 25): a new Mac's first read made about 7 disk-confirmed saves of its records per file at the finish.
+    /// Now 4: before the file in the private copy, after it, the end of its history, and its place in the folder.
+    @Test func aFirstReadMakesAtMostFourSavesPerFile() async throws {
         let f = try CloudFolderFixture(); defer { f.close() }
-        let fileCount = 31_548, packageCount = 32_000
+        let t = ProjectFoldersTravelTests.Two(f: f), count = 60
+        for n in 0..<count { try t.write("a", "notes/file-\(n).txt", Data("file \(n)".utf8)) }
+        let a = try await t.owner("a", device: f.deviceA), b = try await t.owner("b", device: f.deviceB)
+        try await f.settle(a)
+        let operations = try await CloudFolderFixture.journal(a)
+        #expect(operations.count == count)
+        await b.setProjectBacklogWaits { _ in true }
+        for (n, operation) in operations.enumerated() {
+            let prepared = try await b.validateIncoming([operation], files: [])
+            _ = try await b.applyPrepared(prepared, origin: .init(deviceId: f.deviceA, sequence: .init(UInt64(n + 1))))
+        }
+        #expect(t.data("b", "notes/file-7.txt") == nil)
+        try await b.countSavesForFixture()
+        await b.setProjectBacklogWaits { _ in false }
+        try await b.look()
+        for n in 0..<count { #expect(t.data("b", "notes/file-\(n).txt") == Data("file \(n)".utf8)) }
+        let saves = try await b.savesForFixture()
+        #expect(saves > 0)
+        #expect(saves <= 4 * count + 30, "\(saves) saves for \(count) files")
+        let pending = try await b.pendingProjectHistoryForFixture()
+        #expect(pending.history == 0)
+        #expect(pending.arrivals == 0)
+    }
+
+    /// The shape of his Mac on 22 Dec (31,548 files, 32,000 packages, 512 newer files of his, 452 old deletes) at a tenth of
+    /// its size. In full size it took 502 to 2,130 s against 600: how busy the disk was. The disk-confirmed saves are what
+    /// made it slow, so they are counted now, never timed. TD_CLOUD_FULL_SIZE=1 runs the full size, with the same counts.
+    @Test func historyPackagesPlaceEachFileAcrossFourProjectsOnceWithFewSaves() async throws {
+        let f = try CloudFolderFixture(); defer { f.close() }
+        let full = ProcessInfo.processInfo.environment["TD_CLOUD_FULL_SIZE"] == "1"
+        let fileCount = full ? 31_548 : 3_154, deletes = full ? 226 : 23, newerCount = full ? 512 : 51
+        let packageCount = fileCount + 2 * deletes, own = deletes + newerCount
         let keys = (0..<4).map { CloudProjectFoldersRules.key(projectId: "project-\($0)") }
         let roots = Dictionary(uniqueKeysWithValues: keys.enumerated().map { ($0.element, f.base.appendingPathComponent("new-mac/project-\($0.offset)")) })
         for root in roots.values { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
@@ -175,11 +208,11 @@ struct ProjectFolderSafeArrivalTests {
         func bytes(_ n: Int) -> Data { Data(("file \(n): " + String(repeating: "fixture ", count: 64)).utf8) }
         var versions: [Int: String] = [:]
         // Matching old bytes are preserved even when an old delete follows them. Other local files are newer.
-        for n in 0..<738 {
+        for n in 0..<own {
             let url = destination(n)
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try (n < 226 ? bytes(n) : Data("newer local \(n)".utf8)).write(to: url)
-            let at = n < 226 ? oldAt - 60_000 : f.clock.ms
+            try (n < deletes ? bytes(n) : Data("newer local \(n)".utf8)).write(to: url)
+            let at = n < deletes ? oldAt - 60_000 : f.clock.ms
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(at) / 1000)], ofItemAtPath: url.path)
         }
         let receiver = try BackendCloudFolder(deviceId: f.deviceB, folder: f.base.appendingPathComponent("unused"),
@@ -190,10 +223,13 @@ struct ProjectFolderSafeArrivalTests {
             guard let sequence else { return true }
             return (UInt64(sequence.rawValue) ?? 0) < UInt64(packageCount)
         }
+        try await receiver.countSavesForFixture()
         let began = Date()
+        var savesBeforeTheLast = 0
         for n in 0..<packageCount {
+            if n == packageCount - 1 { savesBeforeTheLast = try await receiver.savesForFixture() }
             let archive = n >= fileCount
-            let index = archive ? (n - fileCount < 226 ? n - fileCount : fileCount + n - fileCount) : n
+            let index = archive ? (n - fileCount < deletes ? n - fileCount : n) : n
             let relative = path(index), key = "file/projects/" + relative, version = UUID().uuidString.lowercased()
             let body = bytes(index), hash = BackendCloudBrainMemoryHash.bytes(body)
             let parents = archive ? [versions[index] ?? UUID().uuidString.lowercased()] : []
@@ -205,7 +241,7 @@ struct ProjectFolderSafeArrivalTests {
                 payload = try JSONDecoder().decode(CloudValue.self, from: CloudWire.canonical(CloudBrainMemoryPart(
                     storeId: storeID, inventoryRow: "I26", key: key, version: version, resourceHash: hash,
                     bytes: String(body.count), index: 0, count: 1, parents: [], data: body.base64EncodedString())))
-                if n < 226 { versions[n] = version }
+                if n < deletes { versions[n] = version }
             }
             let suffix = archive ? "\narchive" : "\n0", id = BackendCloudBrainMemoryHash.operationId(version + suffix)
             let operation = CloudOperation(v: 1, opId: id, originDevice: f.deviceA, domain: "project-folders",
@@ -221,24 +257,41 @@ struct ProjectFolderSafeArrivalTests {
             }
             if (n + 1) % 8_000 == 0 { print("folder-history clock: \(n + 1) packages, \(Date().timeIntervalSince(began)) seconds") }
         }
-        let elapsed = Date().timeIntervalSince(began)
+        let elapsed = Date().timeIntervalSince(began), saves = try await receiver.savesForFixture()
         for n in 0..<fileCount {
-            let expected = (226..<738).contains(n) ? Data("newer local \(n)".utf8) : bytes(n)
+            let expected = (deletes..<own).contains(n) ? Data("newer local \(n)".utf8) : bytes(n)
             #expect(try Data(contentsOf: destination(n)) == expected)
         }
-        #expect(try await receiver.counts().files == fileCount - 226, "The 226 Cloud-deleted files stay local; the others are tracked")
+        #expect(try await receiver.counts().files == fileCount - deletes, "The \(deletes) Cloud-deleted files stay local; the others are tracked")
         let pending = try await receiver.pendingProjectHistoryForFixture()
         #expect(pending.history == 0)
         #expect(pending.arrivals == 0)
-        #expect(elapsed < 600, "Real local placement should take minutes, not a day")
-        print("APP-FOLDERS LIVE SHAPE: 31548 files, 4 projects, 32000 history packages, 512 newer local files, 452 old deletes; \(elapsed) seconds (\(elapsed / 60) minutes); no network")
+        // A package that waits: its piece, its version, the engine's receipt, the owner's receipt, its place in the order.
+        #expect(savesBeforeTheLast > packageCount)
+        #expect(savesBeforeTheLast <= 5 * packageCount + 40, "\(savesBeforeTheLast) saves while \(packageCount) packages arrived")
+        // The finish: 4 per file placed (`aFirstReadMakesAtMostFourSavesPerFile`); his own newer files and the old deletes are
+        // few and may take up to 20 each. One more save for every file is over the limit.
+        let finish = saves - savesBeforeTheLast
+        #expect(finish > fileCount - own)
+        #expect(finish <= 4 * (fileCount - own) + 20 * (newerCount + 2 * deletes) + 40, "\(finish) saves at the finish for \(fileCount) files")
+        print("APP-FOLDERS LIVE SHAPE: \(fileCount) files, 4 projects, \(packageCount) history packages, \(newerCount) newer local files, \(2 * deletes) old deletes; \(savesBeforeTheLast) saves while they arrived, \(finish) at the finish; \(elapsed) seconds; no network")
     }
 }
 
 private extension BackendCloudFolder {
+    func countSavesForFixture() async throws {
+        try state().savesForTests = 0
+        try await core().countSavesForFixture()
+    }
+    func savesForFixture() async throws -> Int { try await (state().savesForTests ?? 0) + core().savesForFixture() }
     func pendingProjectHistoryForFixture() throws -> (history: Int64, arrivals: Int64) {
         let db = try state()
         return (try db.first("SELECT COUNT(*) FROM folder_history")?.int(0) ?? 0,
                 try db.first("SELECT COUNT(*) FROM folder_arrived")?.int(0) ?? 0)
     }
+}
+
+private extension BackendCloudBrainFiles {
+    func countSavesForFixture() throws { try database().savesForTests = 0 }
+    func savesForFixture() throws -> Int { try database().savesForTests ?? 0 }
 }

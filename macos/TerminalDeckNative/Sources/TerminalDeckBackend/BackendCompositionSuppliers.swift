@@ -13,6 +13,7 @@ public struct BackendCompositionSuppliers: Sendable {
     public init(authority: BackendCompositionAuthority, providers: BackendNativeProviders,
                 registry: NativeChannelRegistry, downloads: URL, ui: BackendCompositionSuppliersUI) throws {
         guard downloads.isFileURL, downloads.path.hasPrefix("/"), downloads.path != "/" else { throw NativeRPCError.invalidArguments("Uploads need the user's actual Downloads directory") }
+        BackendSessionShownNames.shared.bind(manager: authority.prepared.manager, state: authority.state)
         self.authority = authority; self.providers = providers; self.registry = registry; self.downloads = downloads; self.ui = ui
     }
 
@@ -137,7 +138,7 @@ public struct BackendCompositionSuppliers: Sendable {
         var result = NativeRPCValue.object([.init("id", .string(session.id)), .init("cwd", .string(session.cwd)),
             .init("projectId", .string(session.resolvedProjectID)),
             .init("projectIdInferred", .bool(session.projectId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)),
-            .init("title", .string(session.title)), .init("provider", .string(session.provider)),
+            .init("title", .string(BackendSessionShownNames.shared.title(session))), .init("provider", .string(session.provider)),
             .init("exitCode", session.exitCode.map { .number(Double($0)) } ?? .null),
             .init("createdAt", .number(session.createdAt)), .init("resumed", .bool(session.resumed))])
         for (key, value) in [("agentSessionId", session.agentSessionId), ("profileId", session.profileId),
@@ -156,5 +157,51 @@ public struct BackendCompositionSuppliers: Sendable {
         let text = id as NSString, family = text.substring(with: match.range(at: 1)).capitalized
         let version = text.substring(with: match.range(at: 2)).replacingOccurrences(of: "-", with: ".")
         return family + " " + version + (clean.lowercased().hasSuffix("[1m]") ? " · 1M" : "")
+    }
+}
+
+/// The app-side name supplier for sending boundaries that cannot await the remote endpoint.
+/// It reads the SAME committed launch titles as cloudListed, through the Store's existing synchronous
+/// projection. No second ledger, name cache, disk read, peer field or stored-name rewrite.
+public final class BackendSessionShownNames: @unchecked Sendable {
+    public static let shared = BackendSessionShownNames()
+    private let lock = NSLock()
+    private weak var manager: BackendPTYManager?
+    private weak var state: BackendCompositionState?
+
+    public init() {}
+    public func bind(manager: BackendPTYManager, state: BackendCompositionState) {
+        lock.withLock { self.manager = manager; self.state = state }
+    }
+    public func title(_ meta: BackendSessionMeta) -> String {
+        let state = lock.withLock { self.state }
+        // The saved tab key survives an app/host reconnect; a launch's title is written only by rename.
+        let given = meta.tabKey.flatMap { tab in
+            state?.state()["openSessions"].elements?.first { $0["tabKey"].string == tab }?["title"].string
+        }
+        return BackendRemoteHost.shownSessionTitle(meta, given: given)
+    }
+    public func names() -> [String: String] {
+        let (manager, state) = lock.withLock { (self.manager, self.state) }
+        let saved = state?.state()["openSessions"].elements ?? []
+        var names: [String: String] = [:]
+        for meta in manager?.list() ?? [] {
+            let name = title(meta)
+            names[meta.id] = name
+            if let conversation = meta.agentSessionId, names[conversation] == nil { names[conversation] = name }
+            if let tab = meta.tabKey, let launch = saved.first(where: { $0["tabKey"].string == tab }) {
+                for conversation in launch[NativeOpenSessionLedger.knownConversationsKey].elements?.compactMap(\.string) ?? [] where names[conversation] == nil {
+                    names[conversation] = name
+                }
+            }
+        }
+        // A remembered explicit archive name is already authoritative; do not interpret its shape again.
+        for launch in saved {
+            guard let name = launch["title"].string, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let conversations = [launch["agentSessionId"].string].compactMap { $0 }
+                + (launch[NativeOpenSessionLedger.knownConversationsKey].elements?.compactMap(\.string) ?? [])
+            for conversation in conversations where names[conversation] == nil { names[conversation] = name }
+        }
+        return names
     }
 }

@@ -78,7 +78,10 @@ final class NativeOSBridge: NSObject, UNUserNotificationCenterDelegate {
     /// Reached lazily, and only in a real app: `UNUserNotificationCenter.current()` raises in a process without an app
     /// bundle (a test runner). The real app can never take the nil path: it always has a bundle identifier
     /// (CFBundleIdentifier in its Info.plist), which macOS requires before it delivers any notification anyway.
-    private var center: UNUserNotificationCenter? { Bundle.main.bundleIdentifier == nil ? nil : .current() }
+    static var hasApplicationBundle: Bool {
+        Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
+    }
+    private var center: UNUserNotificationCenter? { Self.hasApplicationBundle ? .current() : nil }
 
     /// Once, at launch: the notification delegate, the theme watch and the power source.
     static func connect() { shared.start() }

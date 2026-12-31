@@ -60,11 +60,32 @@ final class CloudBrowserTests: XCTestCase {
         check(records.first?.payload.raw["value"].string == "exact-fixture")
         check(await owner.values == [wide, exact, other]) // nothing is removed from his browser
         let chosen = CloudBrowserCookie.onePerIdentity([exact, wide, other], now: 100)
-        check(chosen.kept == [exact, other]); check(chosen.differing == 1)
+        check(chosen.kept == [exact, other]); check(chosen.beside == [exact.identity: wide]); check(chosen.differing == 0)
+        // Two of the very same kind cannot be told apart: one of them is left out, and that is said.
+        check(CloudBrowserCookie.onePerIdentity([exact, cookie("second-fixture"), wide], now: 100).differing == 1)
         check(CloudBrowserCookie.onePerIdentity([cookie("same"), cookie("same", hostOnly: false)], now: 100).differing == 0)
         // The one that can travel wins over an expired exact one.
         let expired = cookie("old", expiry: 10)
         check(CloudBrowserCookie.onePerIdentity([expired, wide], now: 100).kept == [wide])
+        check(CloudBrowserCookie.onePerIdentity([expired, wide], now: 100).beside.isEmpty)
+    }
+    /// 31 Dec: the subdomains' cookie travels beside the exact host's one, and an older version leaves that item alone.
+    func testTheSubdomainsCookieTravelsBesideTheExactOne() throws {
+        let wide = cookie("wide-fixture", expiry: 5_000_000_000, hostOnly: false), exact = cookie("exact-fixture")
+        check(wide.identity == exact.identity) // unchanged: older Macs prove it
+        check(wide.besideIdentity != wide.identity && wide.besideIdentity == exact.besideIdentity)
+        let bytes = try wide.material(beside: true)
+        let back = try CloudBrowserCookie.received(bytes, id: wide.besideIdentity)
+        check(back.cookie == wide && back.beside)
+        let plain = try CloudBrowserCookie.received(exact.material(beside: false), id: exact.identity)
+        check(plain.cookie == exact && !plain.beside)
+        do { _ = try CloudBrowserCookie.received(bytes, id: wide.identity); check(false) } catch { check(true) }
+        do { _ = try CloudBrowserCookie.received(exact.material(beside: true), id: exact.besideIdentity); check(false) } catch { check(true) }
+        // What 0.23.8 and before do with the item: decode, validate, prove the id, and place nothing that has ended.
+        let old = try JSONDecoder().decode(CloudBrowserCookie.self, from: bytes)
+        try old.validate()
+        check(old.identity == wide.besideIdentity && old.partitionKey == nil && old.profileId == wide.profileId)
+        check(old.expires == 1 && old.value.isEmpty)
     }
     func testDifferingLocalCookieGetsEncryptedConflictExport() async throws {
         let server = CloudSecretsFixtureServer(), client = try await CloudSecretsFixtureClient(server: server)

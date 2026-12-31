@@ -321,7 +321,8 @@ public actor BackendDeckCoreSecurityAccessKeys {
         let previous = state, wasUnread = unread
         var next = records; next[index] = try edit(next[index])
         if next[index] == records[index] { return Self.view(next[index]) }
-        if Self.portableChoices(next[index]) != Self.portableChoices(records[index]) {
+        // A new signing secret is a change too: it travels (31 Dec), and the newer one wins.
+        if Self.portableChoices(next[index]) != Self.portableChoices(records[index]) || next[index]["notify"]["secret"] != records[index]["notify"]["secret"] {
             next[index] = next[index].setting("settingsUpdatedAt", .number(now()))
         }
         do { try save(replacing: previous.setting("keys", .array(next))) } catch {
@@ -460,7 +461,8 @@ public actor BackendDeckCoreSecurityAccessKeys {
     }
 
     /// The keys as they travel, sealed like his passwords: names, choices and credential digests, so a key made on one
-    /// Mac works on the others. Webhook signing secrets and this Mac's link stay with this owner.
+    /// Mac works on the others. 31 Dec: with it goes the secret that signs its notifications: the service that hears them knows
+    /// one secret, so those of his other Macs were refused there. This Mac's link stays with this owner.
     public func cloudSettingsBytes(home: String) throws -> Data {
         ready(); guard !unread else { throw CloudFailure.unavailable }
         // fix9 C33/C66: two keys with one name (the app allows it) send the one changed last; neither stops the others.
@@ -495,7 +497,9 @@ public actor BackendDeckCoreSecurityAccessKeys {
         // and takes the rest, as it does with any row it cannot read.
         let held = newest.sorted { $0.key < $1.key }.compactMap { name, key -> NativeRPCValue? in
             let hashes = Self.credentials(key).sorted()
-            return hashes.isEmpty ? nil : .object([.init("name", .string(name)), .init("hashes", .array(hashes.map(NativeRPCValue.string)))])
+            guard !hashes.isEmpty else { return nil }
+            let entry = NativeRPCValue.object([.init("name", .string(name)), .init("hashes", .array(hashes.map(NativeRPCValue.string)))])
+            return key["notify"]["secret"].string.map { entry.setting("signing", .string($0)) } ?? entry
         }
         let revoked = Self.revokedList(state["cloudRevokedCredentials"].elements ?? [])
         let carried = held.isEmpty && revoked.elements?.isEmpty != false ? []
@@ -526,10 +530,11 @@ public actor BackendDeckCoreSecurityAccessKeys {
         }
         if setAside > 0 { CloudSyncDiagnostics.shared.info("AI-app keys: \(setAside) arriving key setting(s) could not be used here and were left out; the others apply") }
         var next = records, changed = false, kept = setAside > 0
-        var offers: [String: [String]] = [:]
+        var offers: [String: [String]] = [:], signing: [String: String] = [:]
         for entry in carried.flatMap({ $0["credentials"].elements ?? [] }) {
             guard let name = try? Self.cleanName(entry["name"]) else { continue }
             offers[name, default: []] += (entry["hashes"].elements ?? []).compactMap(\.string).filter(Self.isHash).prefix(Self.maximumCredentials)
+            if let secret = entry["signing"].string, secret.hasPrefix("whsec_"), secret.utf8.count <= 128 { signing[name] = secret }
         }
         // A credential revoked on any Mac is dead here first of all, whatever else this list says.
         var revoked = Self.revokedList((state["cloudRevokedCredentials"].elements ?? []) + carried.flatMap { $0["revoked"].elements ?? [] })
@@ -628,7 +633,7 @@ public actor BackendDeckCoreSecurityAccessKeys {
             }
             for field in ["name", "level", "askFirst", "compact", "tasks", "agentDoor", "folders", "crmOnly"] { key = key.setting(field, row[field]) }
             var notify = row["notify"]
-            if let secret = key["notify"]["secret"].string { notify = notify.setting("secret", .string(secret)) }
+            if let secret = signing[name] ?? key["notify"]["secret"].string { notify = notify.setting("secret", .string(secret)) }
             else if notify["mode"].string == "webhook" {
                 notify = notify.setting("secret", .string(try Self.newWebhookSecret()))
             }

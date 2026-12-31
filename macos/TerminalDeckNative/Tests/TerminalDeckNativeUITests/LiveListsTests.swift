@@ -17,7 +17,7 @@ final class LiveListsTests: XCTestCase {
 
     /// #42: the @ list and "N sessions available" are read again when sessions start, end or change.
     func testMentionListFollowsSessionsAndAgents() throws {
-        for event in ["session:created", "session:exit", "session:removed", "session:renamed", "tasks:changed"] {
+        for event in ["session:created", "session:exit", "session:removed", "session:renamed", "tasks:changed", "project-registry:changed"] {
             XCTAssertTrue(NativeHootChatModel.mentionEvents.contains(event), event)
         }
         let load = try slice(try source("TerminalDeckNative/NativeHootChat.swift"),

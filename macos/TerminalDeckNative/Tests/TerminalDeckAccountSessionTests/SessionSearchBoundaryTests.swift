@@ -48,13 +48,32 @@ final class SessionSearchBoundaryTests: XCTestCase, @unchecked Sendable {
     }
     func testMalformedAndUnsafeQueriesReturnErrorsWithoutReadingTranscripts() async throws {
         let f = try await fixture()
-        for (query, regex, code) in [("x", false, "query-too-short"), ("-private", false, "query-too-short"),
+        for (query, regex, code) in [("", false, "query-too-short"), ("-private", false, "query-too-short"),
                                     ("[a", true, "invalid-regex"), ("(a+)+", true, "unsafe-regex"), ("(?=ab)ab", true, "unsafe-regex")] {
             var request = BackendSessionSearchRequest(cwd: f.project.path, query: query); request.regex = regex
             let result = try await f.search.search(request, context: f.context)
             XCTAssertEqual(result["ok"].bool, false); XCTAssertEqual(result["error"].string, code, query)
         }
     }
+    func testTheFirstLetterSearchesSessions() async throws {
+        let f = try await fixture()
+        let result = try await f.search.search(.init(cwd: f.project.path, query: "d"), context: f.context)
+        XCTAssertEqual(result["ok"].bool, true)
+        XCTAssertEqual(result["hits"].elements?.count, 3)
+    }
+
+    func testUnrelatedUnescapedRecordsDoNotNeedJSONDecoding() throws {
+        let terms = [try NSRegularExpression(pattern: "deploy", options: [.caseInsensitive])]
+        let unrelated = #"{"type":"assistant","message":{"content":""# + String(repeating: "unrelated data ", count: 10_000) + #""}}"#
+        XCTAssertFalse(BackendSessionSearchService.needsDecoding(unrelated, required: terms))
+        XCTAssertTrue(BackendSessionSearchService.needsDecoding(#"{"message":{"content":"DEPLOY cache"}}"#, required: terms))
+        // The decoder must still see escaped Unicode and phrases assembled from tool names/inputs.
+        XCTAssertTrue(BackendSessionSearchService.needsDecoding(#"{"message":{"content":"\u0064eploy cache"}}"#, required: terms))
+        XCTAssertTrue(BackendSessionSearchService.needsDecoding(#"{"type":"tool_use","name":"Read","input":{}}"#,
+            required: [try NSRegularExpression(pattern: #"Read \{\}"#)]))
+        XCTAssertTrue(BackendSessionSearchService.needsDecoding(unrelated, required: []), "Regex searches take the full decoder")
+    }
+
     func testPhraseExclusionAndMetadataFilteringReturnOnlyTheMatchingUserText() async throws {
         let f = try await fixture()
         let result = try await f.search.search(.init(cwd: f.project.path, query: "\"green cache\" -private"), context: f.context)

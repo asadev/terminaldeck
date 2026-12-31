@@ -12,45 +12,33 @@ struct BrowserStoreLoadingTests {
         #expect(StoreLogoView.image("missing-logo") == nil)
     }
 
-    @Test func departmentLoadsExtensionsAndToolsAndCountsBoth() async {
+    @Test func departmentLoadsOnlyBrowserTools() async {
         let model = NativeBrowserStoreModel()
         var channels: [String] = []
-        model.invoke = { channel, args in
+        model.invoke = { channel, _ in
             channels.append(channel)
-            if channel == "browser-store:list" {
-                return .parse(#"{"view":{"tools":[{"id":"read-page","name":"Read page"}]}}"#)
-            }
-            #expect(channel == "browser-extension:list")
-            #expect(args.first as? String == "")
-            return .parse(#"{"view":{"profileId":"scratch","profileName":"Scratch","extensions":[{"id":"blocker","name":"Blocker","category":"blocking","state":"installed"}]},"profiles":[{"id":"scratch","name":"Scratch"}]}"#)
+            #expect(channel == "browser-store:list")
+            return .parse(#"{"view":{"tools":[{"id":"read-page","name":"Read page"}]}}"#)
         }
         await model.load()
-        #expect(channels == ["browser-store:list", "browser-extension:list"])
+        #expect(channels == ["browser-store:list"])
         #expect(model.loaded && !model.extensionsLoading)
-        #expect(model.showing == "scratch")
-        #expect(model.facetRows.map(\.id) == ["blocker", "read-page"])
+        #expect(model.extProblem.isEmpty && model.ext.extensions.isEmpty)
+        #expect(model.facetRows.map(\.id) == ["read-page"])
         var filter = StoreFilter()
-        filter.query = "Blocker"
-        #expect(model.facetRows.filter { StoreRules.matches($0, filter) }.map(\.id) == ["blocker"])
+        filter.query = "Read page"
+        #expect(model.facetRows.filter { StoreRules.matches($0, filter) }.map(\.id) == ["read-page"])
     }
 
-    @Test func extensionFailureKeepsToolsVisibleAndCanRetry() async {
-        enum Failure: Error { case offline }
+    @Test func retiredExtensionFailureCannotBecomeAStoreError() async {
+        enum Failure: Error { case retired }
         let model = NativeBrowserStoreModel()
-        var offline = true
         model.invoke = { channel, _ in
-            if channel == "browser-store:list" {
-                return .parse(#"{"view":{"tools":[{"id":"read-page"}]}}"#)
-            }
-            if offline { throw Failure.offline }
-            return .parse(#"{"view":{"profileId":"scratch","extensions":[{"id":"blocker"}]}}"#)
+            if channel.hasPrefix("browser-extension:") { throw Failure.retired }
+            return .parse(#"{"view":{"tools":[{"id":"read-page"}]}}"#)
         }
         await model.load()
-        #expect(model.loaded && !model.extProblem.isEmpty)
+        #expect(model.loaded && model.extProblem.isEmpty && model.toolsProblem.isEmpty)
         #expect(model.tools.tools.map(\.id) == ["read-page"])
-        offline = false
-        await model.loadExtensions()
-        #expect(model.extProblem.isEmpty && model.showing == "scratch")
-        #expect(model.ext.extensions.map(\.id) == ["blocker"])
     }
 }

@@ -260,6 +260,32 @@ public enum CloudProjectFoldersRules {
         linkOriginal(path).map { $0.key + "/" + $0.relative } ?? path
     }
 
+    /// Whether a file of this project folder is one this owner sends, by its path in the folder. Says nothing about checkouts
+    /// in it and files git tracks, which never travel: the code copy knows those itself (`CloudCodeBackupPackage.Leaving`).
+    public static func carried(in root: URL) -> @Sendable (String) -> Bool {
+        let chosen = FileManager.default.contents(atPath: root.appendingPathComponent(listFile).path).flatMap { String(data: $0, encoding: .utf8) }
+            .map { Set($0.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") }) }
+        let start = key(projectId: "") + "/", folders = Folders()
+        return { path in
+            if let chosen, !chosen.contains(String(path.prefix { $0 != "/" })) { return false }
+            return folders.entered(on: path, rule: { refusal(start + $0) == nil }) && refusal(start + path) == nil
+        }
+    }
+    /// The look at the disk (`CloudFolderWalk`) asks the rule for every folder too and never enters one it refuses, such as
+    /// `clip.download/`. The same rule is asked here for every folder on the way to a file, once per folder.
+    private final class Folders: @unchecked Sendable {
+        private let lock = NSLock()
+        private var known: [String: Bool] = [:]
+        func entered(on path: String, rule: (String) -> Bool) -> Bool {
+            guard let cut = path.lastIndex(of: "/") else { return true }
+            let folder = String(path[..<cut])
+            if let held = lock.withLock({ known[folder] }) { return held }
+            let answer = entered(on: folder, rule: rule) && rule(folder)
+            lock.withLock { known[folder] = answer }
+            return answer
+        }
+    }
+
     /// nil when the file at `relative` (`<key>/<folder>/<path>`) travels. Asked on the sending Mac and on arrival.
     public static func refusal(_ relative: String) -> CloudFolderSkip? {
         if let original = linkOriginal(relative) { return refusal(original.key + "/" + original.relative) }

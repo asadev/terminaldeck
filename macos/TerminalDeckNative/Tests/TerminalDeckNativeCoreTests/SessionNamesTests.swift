@@ -14,6 +14,12 @@ struct SessionNamesTests {
                      selectedId: id)
     }
 
+    @Test func coldStartWithoutRememberedRenameShowsATypedLegacyShapeTitleFirst() {
+        // There is deliberately no remembered explicit rename after this cold start.
+        #expect(SessionNames.shown(given: nil, own: "Harbor Lead → Claude Code · Repair counts", rail: "", folder: "/work/harbor")
+            == "Repair counts · Harbor Lead → Claude Code")
+    }
+
     @Test func aNamedSessionsRowAndTabShowTheName() {
         let named = SessionNames.applied([id: "API work"], to: rail)
         let row = named.item(id: id)

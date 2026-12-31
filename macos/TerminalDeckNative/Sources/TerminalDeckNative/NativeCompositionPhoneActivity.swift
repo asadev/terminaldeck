@@ -14,7 +14,7 @@ extension NativeCompositionProduction {
             guard let manager else { return [] }
             return manager.list().compactMap { meta in
                 guard meta.exitCode == nil, let pid = manager.pidOf(meta.id), pid > 1 else { return nil }
-                return .init(pid: pid, label: NativePhoneActivityNames.label(folder: meta.cwd, title: meta.title))
+                return .init(pid: pid, label: NativePhoneActivityNames.label(meta))
             }
         })
         systemActivity = reader
@@ -59,6 +59,10 @@ extension NativeCompositionProduction {
 }
 
 enum NativePhoneActivityNames {
+    static func label(_ meta: BackendSessionMeta) -> String {
+        label(folder: meta.cwd, title: BackendSessionShownNames.shared.title(meta))
+    }
+
     /// "Deck Dev · build": the project folder's name, then the session's own title when it says something more.
     static func label(folder: String, title: String) -> String {
         let project = URL(fileURLWithPath: folder).lastPathComponent

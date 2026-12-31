@@ -412,12 +412,12 @@ public struct BackendDeckToolsMachinesDevices: Sendable {
             guard let entry = all.first(where: { $0["id"].string == id }) ?? (id.hasPrefix("avd:") ? all.first(where: { !($0["id"].string ?? "").hasPrefix("avd:") && BackendAppDeviceIDs.matches($0, id) }) : nil) else { throw S.refused("There is no device \(id) on this computer right now — it may have been deleted, unplugged, or started under a new id. Call devices.list for the current ids.") }
             let name = entry["name"].string ?? "", state = entry["state"].string ?? ""
             if ["unauthorized", "offline"].contains(state) { throw S.refused("\(name) is \(R.stateWords(state)). \((entry["note"].string ?? "").isEmpty ? "It cannot be opened until that changes." : entry["note"].string!)") }
-            var useID = entry["id"].string ?? id, started = false
-            if state == "shutdown" { guard entry["canBoot"].bool == true else { throw S.refused("\(name) is off and cannot be started from here.") }; guard let boot = try await BackendDeckDeviceStart.boot(id, name: name, waits: startWait, service: service, context: context) else { return BackendDeckDeviceStart.stillStarting(id, name: name) }; guard boot["ok"].bool == true else { throw NativeRPCError(code: "device-fault", message: boot["message"].string ?? "The device did not start.") }; useID = try boot["id"].requireString("started device id"); started = true }
+            var useID = entry["id"].string ?? id, started = false, later: String?
+            if state == "shutdown" { guard entry["canBoot"].bool == true else { throw S.refused("\(name) is off and cannot be started from here.") }; guard let boot = try await BackendDeckDeviceStart.boot(id, name: name, waits: startWait, service: service, context: context) else { return BackendDeckDeviceStart.stillStarting(id, name: name) }; guard boot["ok"].bool == true else { throw NativeRPCError(code: "device-fault", message: boot["message"].string ?? "The device did not start.") }; useID = try boot["id"].requireString("started device id"); started = true; later = BackendDeckDeviceStart.note(boot) }
             let details = try await service.open(useID)
             var value = S.object(["id": .string(useID), "started": .bool(started), "device": details]), summary = S.emptySummary(1).setting("id", .string(useID)).setting("started", .bool(started))
-            if started { value = value.setting("note", .string(BackendDeckDeviceStart.screenLater)) }
-            if useID != id { value = value.setting("note", .string("\(name) is running now as \(useID). Use that id for every call from here on; \(id) named it only while it was off." + (started ? " " + BackendDeckDeviceStart.screenLater : ""))); summary = summary.setting("was", .string(id)) }
+            if let later { value = value.setting("note", .string(later)) }
+            if useID != id { value = value.setting("note", .string("\(name) is running now as \(useID). Use that id for every call from here on; \(id) named it only while it was off." + (later.map { " " + $0 } ?? ""))); summary = summary.setting("was", .string(id)) }
             return .init(S.empty(value, count: 1, reason: ""), summary)
         }
         if tool == "devices.shutdown" {

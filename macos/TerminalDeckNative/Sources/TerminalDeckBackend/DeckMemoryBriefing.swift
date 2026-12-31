@@ -50,7 +50,10 @@ public enum DeckMemoryBriefing {
         }
         // A session reads its own project only; Hoot and AI apps with a key read every project.
         var only: String?
-        if !caller.seesAll {
+        if caller.projects != nil {
+          // A key limited to some folders reads the projects in them, one briefing at a time.
+          only = try keyProject(project, caller)
+        } else if !caller.seesAll {
           guard let own = caller.stamp.project else {
             throw K.refused("This session belongs to no project, so there is no project briefing for it. Read your seat with memory_card_read and memory_board_read.")
           }
@@ -78,6 +81,18 @@ public enum DeckMemoryBriefing {
       }
       catch { return BackendDeckToolsMachinesFactory.failureReply(error) }
     }]
+  }
+
+  /// The one project a folder-limited key asked for, by its name or its id. With a single project it needs no name.
+  static func keyProject(_ wanted: String?, _ caller: DeckMemoryTools.Caller) throws -> String {
+    let mine = caller.projects ?? []
+    guard let wanted else {
+      if mine.count == 1, let one = mine.first { return one }
+      throw BackendDeckToolsArgs.bad("Pass project. This key's projects: " + mine.sorted().joined(separator: ", ") + ".")
+    }
+    let named = BackendAgentDoorTools.projectsNamed(wanted, in: PROJProjects.defaults).map { DeckMemoryOwner.folderName($0.id) }
+    guard let id = (mine.contains(wanted) ? [wanted] : named.filter(mine.contains)).first else { throw DeckMemoryTools.outside(caller) }
+    return id
   }
 
   static func reply(_ answer: Answer) -> BackendMCPToolReply {

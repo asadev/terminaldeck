@@ -57,6 +57,13 @@ final class CloudSyncLeaveOutTests: XCTestCase, @unchecked Sendable {
     _ = try await engine.flush()
     XCTAssertEqual(try store.queuedCount(), 0, "the .pem went up")
     XCTAssertEqual(try count(store, "SELECT count(*) FROM outbox WHERE state='left-out'"), 3, "the left-out ones never went")
+    // 31 Dec (row 27): they keep no copy of their files here; one that waits to go up keeps its content.
+    _ = try await engine.enqueue([try op(pem + "/part/1", domain: "project")])
+    try store.stubSettledRecords(); try store.stubSettledRecords()
+    let kept = "SELECT count(*) FROM records r JOIN outbox o ON o.opId=r.opId WHERE json_type(CAST(r.bytes AS TEXT),'$.payload')='object' AND o.state="
+    XCTAssertEqual(try count(store, kept + "'left-out'"), 0)
+    XCTAssertEqual(try count(store, kept + "'queued'"), 1)
+    XCTAssertEqual(try count(store, "SELECT count(*) FROM records"), recordsBefore + 1, "the rows stay")
   }
 
   func testTheAppsOwnBinAndCacheCopiesLeaveTheQueueAndNothingIsDeleted() async throws {

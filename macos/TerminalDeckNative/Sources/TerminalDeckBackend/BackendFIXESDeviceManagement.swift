@@ -93,6 +93,10 @@ public struct BackendFIXESDeviceManagement: Sendable {
         }
         return tool.path
     }
+    /// Also one that is on and has no screen (it can be shut down).
+    private static func isOn(_ row: NativeRPCValue) -> Bool {
+        ["ready", "booting"].contains(row["state"].string ?? "") || row["canShutDown"].bool == true
+    }
     public func perform(_ action: Action, id: String, name: String? = nil, confirmed: Bool = false,
                         rows: [NativeRPCValue]) async throws -> NativeRPCValue {
         let row = try listed(id, in: rows)
@@ -100,12 +104,12 @@ public struct BackendFIXESDeviceManagement: Sendable {
         if action == .restart || action == .coldStart {
             let ios = id.hasPrefix("ios:")
             // iOS has no snapshot to skip: its cold start is a fresh boot (shut down first when it is on).
-            if action == .restart, !["ready", "booting"].contains(row["state"].string ?? "") { throw refused("That simulator is off. Choose Start.") }
+            if action == .restart, !Self.isOn(row) { throw refused("That simulator is off. Choose Start.") }
             if ios { _ = try iosUDID(id) }
             let bootID: String
             if ios { bootID = id } else { bootID = "avd:" + (try await avdName(id)) }
             if !ios { _ = try await folder(id, rows: rows) }
-            let didStop = ["ready", "booting"].contains(row["state"].string ?? "")
+            let didStop = Self.isOn(row)
             if didStop {
                 let stopped = await platform.shutDown(id)
                 guard stopped["ok"].bool == true else { throw refused(stopped["message"].string ?? "The device must be shut down first.") }
@@ -138,7 +142,7 @@ public struct BackendFIXESDeviceManagement: Sendable {
         }
         let deviceFolder: URL?
         if ios { deviceFolder = nil } else { deviceFolder = try await folder(id, rows: rows) }
-        if (action != .rename || !ios), ["ready", "booting"].contains(row["state"].string ?? "") {
+        if (action != .rename || !ios), Self.isOn(row) {
             let stopped = await platform.shutDown(id)
             guard stopped["ok"].bool == true else { throw refused(stopped["message"].string ?? "The device must be shut down first.") }
         }

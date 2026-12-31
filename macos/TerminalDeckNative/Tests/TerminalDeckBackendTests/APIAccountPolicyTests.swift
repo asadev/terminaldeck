@@ -46,19 +46,22 @@ final class APIAccountPolicyTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         try record.save()
         XCTAssertEqual(try BackendAPIAccountRecord.read(profile), record)
-        let encoded = try JSONEncoder().encode(record)
+        // One key order for both: a plain encoder writes the same record in another order from one time to the next.
+        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+        let encoded = try encoder.encode(record)
         XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("fixture-private-credential"))
         let reference = BackendAPIAccountEnvironment.reference(record)
         XCTAssertEqual(reference[BackendAPIAccountRecord.referenceVariable], record.reference)
         XCTAssertNil(reference["ANTHROPIC_API_KEY"])
         let expanded = try BackendAPIAccountEnvironment.expand(reference, command: "/owned/claude", readKey: { _ in "fixture-private-credential" })
         XCTAssertEqual(expanded.values["ANTHROPIC_API_KEY"], "fixture-private-credential")
-        XCTAssertEqual(expanded.values["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"], "1") // review sessions-security #2
+        XCTAssertNil(expanded.values[BackendAPIAccountEnvironment.subprocessScrub])
+        XCTAssertEqual(expanded.values["CLAUDE_CODE_ENTRYPOINT"], "local-agent")
         XCTAssertNil(record.shellNote)
         XCTAssertNil(expanded.values[BackendAPIAccountRecord.referenceVariable])
-        XCTAssertEqual(try JSONEncoder().encode(record), encoded)
+        XCTAssertEqual(try encoder.encode(record), encoded)
     }
-    func testGeminiAPIAccountStatesItsShellLimitAndGatewayTokenAlsoScrubs() throws {
+    func testGeminiStatesItsShellLimitAndGatewayUsesCredentialOnlyScrubbing() throws {
         let (root, _, gemini) = try fixture(.gemini)
         defer { try? FileManager.default.removeItem(at: root) }
         XCTAssertEqual(gemini.shellNote, BackendAPIAccountRecord.geminiShellNote)
@@ -66,7 +69,29 @@ final class APIAccountPolicyTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tokenRoot) }
         try token.save()
         let expanded = try BackendAPIAccountEnvironment.expand(BackendAPIAccountEnvironment.reference(token), command: "/owned/claude", readKey: { _ in "fixture-key" })
-        XCTAssertEqual(expanded.values["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"], "1")
+        XCTAssertNil(expanded.values[BackendAPIAccountEnvironment.subprocessScrub])
+        XCTAssertEqual(expanded.values["CLAUDE_CODE_ENTRYPOINT"], "local-agent")
+        XCTAssertEqual(expanded.values["CLAUDE_CODE_MCP_ALLOWLIST_ENV"], "0")
+    }
+    func testSelectedAnthropicAccountsDiscardAmbientForcedModeAndKeepChildProtection() throws {
+        for kind in [BackendAPIAccountRecord.Kind.anthropic, .anthropicToken] {
+            let (root, _, record) = try fixture(kind)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try record.save()
+            var inherited = BackendAPIAccountEnvironment.reference(record)
+            inherited[BackendAPIAccountEnvironment.subprocessScrub] = "1"
+            inherited["CLAUDE_CODE_ENTRYPOINT"] = "sdk-cli"
+            inherited["CLAUDE_CODE_MCP_ALLOWLIST_ENV"] = "1"
+            let result = try BackendAPIAccountEnvironment.expand(inherited, command: "/owned/claude", readKey: { _ in "synthetic-credential" })
+            XCTAssertNil(result.values[BackendAPIAccountEnvironment.subprocessScrub])
+            XCTAssertEqual(result.values["CLAUDE_CODE_ENTRYPOINT"], "local-agent")
+            XCTAssertEqual(result.values["CLAUDE_CODE_MCP_ALLOWLIST_ENV"], "0")
+            XCTAssertEqual(result.values[kind == .anthropic ? "ANTHROPIC_API_KEY" : "ANTHROPIC_AUTH_TOKEN"], "synthetic-credential")
+            XCTAssertNil(BackendAPIAccountEnvironment.clean(inherited)[BackendAPIAccountEnvironment.subprocessScrub])
+        }
+        let ordinary = try BackendAPIAccountEnvironment.expand([BackendAPIAccountEnvironment.subprocessScrub: "1"], command: "/owned/claude")
+        XCTAssertNil(ordinary.values[BackendAPIAccountEnvironment.subprocessScrub])
+        XCTAssertNil(ordinary.values["CLAUDE_CODE_ENTRYPOINT"])
     }
     func testOtherLaunchesStripAPIKeysButKeepExistingOAuthVaultBindings() throws {
         let env = ["ANTHROPIC_API_KEY": "dummy-api", "OPENAI_API_KEY": "dummy-openai", "CLAUDE_CODE_OAUTH_TOKEN": "dummy-oauth",

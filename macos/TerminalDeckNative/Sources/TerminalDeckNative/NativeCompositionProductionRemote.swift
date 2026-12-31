@@ -12,6 +12,10 @@ private typealias NativeHOSTRemoteProfileReader = BackendAccountProfileStore
 #endif
 
 extension NativeCompositionProduction {
+    nonisolated static func browserSessionRows(_ sessions: [BackendSessionMeta]) -> [BackendRemoteServeBrowserSession] {
+        sessions.map { .init(id: $0.id, title: BackendSessionShownNames.shared.title($0), ended: $0.exitCode != nil) }
+    }
+
     func installRemoteMachinesAndServers() async throws {
         let sessions = try wired(self.sessions, "sessions"), clients = try wired(self.clients, "clients"),
             usage = try wired(self.usage, "usage"), authority = try wired(self.authority, "authority")
@@ -179,7 +183,7 @@ extension NativeCompositionProduction {
         #endif
         let browser = try NativeCompositionRoot.shared.remoteBrowserFeature(machineID: "", isMine: { id in
             guard await trust.isApproved(id) else { return false }; return await trust.kindOf(id) == .mine
-        }, sessions: { [sessions, joins] _ in sessions.manager.list().filter { !joins.hidden.contains($0.id) }.map { .init(id: $0.id, title: $0.title, ended: $0.exitCode != nil) } },
+        }, sessions: { [sessions, joins] _ in Self.browserSessionRows(sessions.manager.list().filter { !joins.hidden.contains($0.id) }) },
             write: { [sessions] id, text, _ in try await sessions.lifecycle.write(sessionID: id, data: text) },
             startPage: { [root] _ in   // SETTINGS-TRUTH row 64: the one start page key (browser.startUrl)
                 let start = await root.settings.value("browser.startUrl").string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

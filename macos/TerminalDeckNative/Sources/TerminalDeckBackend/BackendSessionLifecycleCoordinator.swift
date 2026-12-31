@@ -233,7 +233,7 @@ public actor BackendSessionLifecycleCoordinator {
                 // An Esc may end the turn sooner than the watch now sleeps: it looks again from now.
                 emitStatus(sessionID, turn.status, source: "input"); stopWatchingTurn(sessionID); watchTurn(sessionID)
             }
-        } else if data.contains("\n") || data.contains("\r") { emitStatus(sessionID, .working, source: "input") }
+        } else if data.contains("\n") || data.contains("\r") { emitStatus(sessionID, .working, source: "input"); watchEnter(sessionID) }
         try await ledger.activity(sessionID)
     }
     func setTypingOwner(_ owner: (@Sendable (String, String) async throws -> Void)?) { typingOwner = owner }
@@ -303,8 +303,11 @@ public actor BackendSessionLifecycleCoordinator {
     }
     public func status(sessionID: String) -> BackendSessionStatus {
         if let session = manager.list().first(where: { $0.id == sessionID }), session.exitCode != nil { return .exited }
-        return hookStatus[sessionID]?.status ?? statuses[sessionID] ?? .idle
+        return hookStatus[sessionID]?.status ?? screenStatus(sessionID) ?? .idle
     }
+    /// What its screen says. No event tells it for a session its helper kept until something moves there: until then what the
+    /// helper said of it (31 Dec: after an app start such a session stood as idle here, also one that waits on a question).
+    private func screenStatus(_ id: String) -> BackendSessionStatus? { statuses[id] ?? manager.knownStatus(id) }
     public func noteHookStatus(sessionID: String, status: BackendSessionStatus, receivedAt: Date) {
         guard manager.list().contains(where: { $0.id == sessionID && $0.exitCode == nil }) else { return }
         let now = turnClock()
@@ -337,11 +340,31 @@ public actor BackendSessionLifecycleCoordinator {
     private func turnStep(_ id: String) -> Double? {
         guard var turn = hookStatus[id] else { turnWatches[id] = nil; return nil }
         let now = turnClock()
-        if let next = turn.settle(now: now, timing: turnTiming, screenAsks: statuses[id] == .input) {
+        if let next = turn.settle(now: now, timing: turnTiming, screenAsks: screenStatus(id) == .input) {
             hookStatus[id] = turn; emitStatus(id, next, source: "turn")
         }
         guard let wait = turn.due(now: now, timing: turnTiming) else { turnWatches[id] = nil; return nil }
         return wait
+    }
+    /// Enter in a plain shell shows Working at once. Its screen reads the same before and after a short command, and then no
+    /// event says that it is over: once the shell has been still for a second, its screen counts again (31 Dec).
+    private var enters: [String: Task<Void, Never>] = [:]
+    private static let enterQuiet = 1_000.0
+    private func watchEnter(_ id: String) {
+        guard manager.list().contains(where: { $0.id == id && $0.provider == "shell" && $0.chat != true }) else { return }
+        enters[id]?.cancel()
+        let entered = Date().timeIntervalSince1970 * 1_000
+        enters[id] = Task { [weak self] in
+            while !Task.isCancelled, let wait = await self?.enterStep(id, entered: entered) { try? await Task.sleep(for: .milliseconds(Int(wait) + 5)) }
+        }
+    }
+    private func enterStep(_ id: String, entered: Double) -> Double? {
+        guard !Task.isCancelled else { return nil }
+        guard hookStatus[id] == nil, acceptedStatuses[id] == .working, let screen = screenStatus(id) else { enters[id] = nil; return nil }
+        let left = max(manager.lastOutput(id) ?? 0, entered) + Self.enterQuiet - Date().timeIntervalSince1970 * 1_000
+        if left > 0 { return left }
+        enters[id] = nil; emitStatus(id, screen, source: "screen")
+        return nil
     }
     private func stopWatchingTurn(_ id: String) { turnWatches.removeValue(forKey: id)?.cancel() }
     /// Test seam: shorter waits.
@@ -356,12 +379,12 @@ public actor BackendSessionLifecycleCoordinator {
     }
     public func acceptedAlertBaseline() -> [BackendAGSAlertSession] {
         manager.list().filter { $0.exitCode == nil }.map {
-            BackendAGSAlertSession(id: $0.id, status: acceptedStatuses[$0.id])
+            BackendAGSAlertSession(id: $0.id, status: acceptedStatuses[$0.id] ?? screenStatus($0.id))
         }
     }
     public func acceptedAlertStatus(sessionID: String) -> BackendSessionStatus? {
         guard manager.list().contains(where: { $0.id == sessionID && $0.exitCode == nil }) else { return nil }
-        return acceptedStatuses[sessionID]
+        return acceptedStatuses[sessionID] ?? screenStatus(sessionID)
     }
     /// `output: false` skips every output chunk; such an observer still hears, as a status,
     /// the one change output can make (a working hook yielding to the screen).

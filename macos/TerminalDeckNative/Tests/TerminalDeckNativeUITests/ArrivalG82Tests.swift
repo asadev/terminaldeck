@@ -868,12 +868,27 @@ final class ArrivalG82Tests: XCTestCase {
   //   (`nameSpaceIfDue`, cleared packs leave the lists), and after the join: the question reaches no position, an outdated
   //   measurement is dropped, a pack whose position was cleared is confirmed by its receipt.
   // - CloudSyncGiveBack: lane/s31-copies (`emptyInsidePages`, a read of its own; nothing else changed).
+  // Renewed 31 Dec (T10): two sums had not been renewed although the files changed in finished, reviewed work, so this test
+  // was red for nothing.
+  // - CloudSyncEngine: cd3675e0d, 122f060d7, 3baa51f2c, 4a0fff2dd, 4f5eca7ab, ee580b081 (26 to 30 Dec: a sent pack is
+  //   decoded once, quieter looks, the two lists of project files in portions, the word "off"), and 31 Dec `saySwitchedOnAgain` (T9): one
+  //   small question when project folders are on again. What is sent, fetched and applied is unchanged by it.
+  // - BackendCloudBootFilesApply: 107d871dc (30 Dec): a place with a file that stays out of step rests too.
+  // The other three files and the two setup functions are byte-identical to before.
+  // Renewed once more 31 Dec, wave 2 of the same lane:
+  // - CloudSyncEngine (row 26): the two space lists are compared with the Cloud's at every turn, a passing refusal is asked again soon.
+  // - BackendCloudBootFilesApply (row 29): a refused record says why; a fault of another file no longer refuses it.
+  // - BackendCloudBrainFilesImport (row 38): `readiness()` no longer counts old versions that lost a pack.
+  // Renewed 31 Dec for the join of fourteen lanes the Reviewer read (Mac 0.23.9):
+  // - CloudSyncEngine: lane idle (ca14aa471: confirmed records are counted once, then only the new ones) and lane space
+  //   (6b108970a, row 32: the looks at key files ask for the Cloud's receipts in pages). What is sent and applied is the same.
+  // - BackendCloudBrainFilesImport: lane space (e9c368692, row 25: saves of one placed file that belong together are one save).
   private static let preserved: [(String, String)] = [
-    ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncEngine.swift", "83cf6bc6b2243c2806a8b7a946c68a30841416401697fa514da19a2cc25b85b5"),
+    ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncEngine.swift", "5381e4bf3229de748acf8285f9427ae715185a661c3137ccf80cd0751bb3aa32"),
     ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncGiveBack.swift", "a9c5cedd7b1a6a43c500f635ac23e88d2dbd960e9bcf1daf2d8f62eb4daa052f"),
     ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSetupSteps.swift", "2c7068c4d37123caa00a259de01f43bcf62f4428cf89b28fc89f9f9d4873745a"),
-    ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBootFilesApply.swift", "b55df6a490dbb97e7ae862750def1454defde36cb74c19e8df083701abeb9141"),
-    ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBrainFilesImport.swift", "9b8db262563555307e941505ae912a9312fb69394303a67cc85d948c8b2b232c")
+    ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBootFilesApply.swift", "8535c96a73349352aaf301d3db81ad4522ba76e2491ee87aa6328e56025589dd"),
+    ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBrainFilesImport.swift", "5eee3435ea0649537c3226cb6ec2213367f63dadbbf4420e670380c058a2bd12")
   ]
   private static let setupBodies: [(String, String)] = [
     ("enableOnce", "61936a3fe96cca17766710aa027b0e497275aa432ffb4c4a6ea3cc697c398468"),

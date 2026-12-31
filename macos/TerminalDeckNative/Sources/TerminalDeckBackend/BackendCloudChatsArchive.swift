@@ -194,7 +194,7 @@ public enum BackendCloudChatsArchive {
     }
     /// The source the uploader copies an earlier chat from (no tool-results side files: only the history itself).
     public static func source(_ found: Found) -> BackendCloudChats.Source {
-        let url = URL(fileURLWithPath: found.path)
+        let url = URL(fileURLWithPath: found.path, isDirectory: false)
         let provider = HootChatProvider(rawValue: found.provider) ?? .claude
         if found.format == .appChat { return .init(readable: .appChat, snap: url, provider: provider) }
         return .init(raw: url, readable: found.format, provider: provider)

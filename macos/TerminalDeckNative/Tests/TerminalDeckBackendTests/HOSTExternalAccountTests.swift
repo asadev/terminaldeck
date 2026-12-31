@@ -27,8 +27,16 @@ final class HOSTExternalAccountTests: XCTestCase, @unchecked Sendable {
         let child = Process(); child.executableURL = URL(fileURLWithPath: "/bin/sleep"); child.arguments = ["60"]
         child.standardInput = FileHandle.nullDevice; child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
         try child.run()
-        addTeardownBlock { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        addTeardownBlock { try await Self.end(child) }
         return child
+    }
+    /// Ends the child and waits for it, at most 10 seconds. `waitUntilExit` turns the run loop of the thread it is called
+    /// on; an async test runs on a thread without one, and there it could wait for ever.
+    private static func end(_ child: Process) async throws {
+        if child.isRunning { child.terminate() }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while child.isRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(child.isRunning, "The test's own child did not end within 10 seconds of being asked to.")
     }
     private func payload(_ owner: BackendHOSTAccountService, root: URL, deferred: Bool, child: Process, chat: Bool = false) async throws -> Data {
         var input = BackendCreateSessionInput(cwd: root.path, provider: "claude"); if deferred { input.origin = .copilot }
@@ -57,7 +65,7 @@ final class HOSTExternalAccountTests: XCTestCase, @unchecked Sendable {
         let live = await owner.counts(); XCTAssertEqual(live.live, 1)
         do { try await owner.stop(afterProcessDrain: true); XCTFail("The app's live child must retain its original account resource.") } catch {}
         XCTAssertTrue(process.isRunning)
-        process.terminate(); process.waitUntilExit()
+        try await Self.end(process)
         let drained = try await owner.externalSessionsDrained(); XCTAssertTrue(drained)
         let ended = await owner.counts(); XCTAssertEqual(ended.live, 0)
         try await owner.stop(afterProcessDrain: true)
@@ -69,7 +77,7 @@ final class HOSTExternalAccountTests: XCTestCase, @unchecked Sendable {
         _ = try await owner.invoke("account.external.bind", payload: data, manager: manager, appPID: getpid())
         XCTAssertTrue(manager.list().isEmpty)
         let live = await owner.counts(); XCTAssertEqual(live.live, 1)
-        process.terminate(); process.waitUntilExit()
+        try await Self.end(process)
         let drained = try await owner.externalSessionsDrained(); XCTAssertTrue(drained)
         let ended = await owner.counts(); XCTAssertEqual(ended.live, 0)
     }
@@ -90,7 +98,7 @@ final class HOSTExternalAccountTests: XCTestCase, @unchecked Sendable {
         let deferred = try await payload(owner, root: root, deferred: true, child: process)
         do { _ = try await owner.invoke("account.external.bind", payload: deferred, manager: manager, appPID: process.processIdentifier); XCTFail("The supplied parent must be the actual authenticated app ancestor.") } catch {}
         XCTAssertTrue(process.isRunning); let counts = await owner.counts(); XCTAssertEqual(counts.live, 0)
-        process.terminate(); process.waitUntilExit(); try await owner.stop(afterProcessDrain: true)
+        try await Self.end(process); try await owner.stop(afterProcessDrain: true)
     }
 }
 private struct HOSTExternalFixtureCipher: BackendAccountVaultCipher {

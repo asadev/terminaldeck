@@ -9,7 +9,15 @@ public struct BackendAccountVaultRecovery: Sendable {
     public let configuration: BackendAccountConfiguration
     public init(configuration: BackendAccountConfiguration) { self.configuration = configuration }
     private var file: URL { configuration.dataDirectory.appendingPathComponent("account-vault/account-vault.bin") }
-    private var keychain: BackendAccountStorageKeychain { .init(appName: configuration.appName, executables: trustedExecutables) }
+    /// 31 Dec: who is trusted is read only where it is needed. Checking the signature of a 77 MB copy takes 0.4 s, and every
+    /// plain look at a key paid for it.
+    private var keychain: BackendAccountStorageKeychain { .init(appName: configuration.appName, programs: { trustedExecutables }) }
+    private static let line = DispatchQueue(label: "dev.terminaldeck.native.login-store", qos: .userInitiated)
+    /// Runs `work` away from the window, one after the other: whether macOS may ask is one setting for the whole app, so a
+    /// look at the store must not switch it off while the person is being asked.
+    public func aside<T: Sendable>(_ work: @escaping @Sendable (Self) throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { done in Self.line.async { done.resume(with: Result { try work(self) }) } }
+    }
     var trustedExecutables: [String] {
         var paths: [String?] = [Bundle.main.executableURL?.path, configuration.helperExecutable.path]
         if let executable = Bundle.main.executableURL {
@@ -181,7 +189,7 @@ public enum BackendAccountVaultMigration {
 
 private struct BackendAccountStorageKeychain {
     let appName: String
-    let executables: [String]
+    let programs: @Sendable () -> [String]
     private var service: String { appName + " Safe Storage" }
     private func query(_ account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
@@ -213,7 +221,7 @@ private struct BackendAccountStorageKeychain {
         return data
     }
     private func trusted() throws -> [SecTrustedApplication] {
-        try executables.map { path in
+        try programs().map { path in
             var app: SecTrustedApplication?; let status = SecTrustedApplicationCreateFromPath(path, &app)
             guard status == errSecSuccess, let app else { throw failure(status) }; return app
         }
@@ -243,7 +251,7 @@ private struct BackendAccountStorageKeychain {
         guard let item = try? item(account) else { return false }
         var access: SecAccess?; guard SecKeychainItemCopyAccess(item, &access) == errSecSuccess, let access else { return false }
         var acls: CFArray?; guard SecAccessCopyACLList(access, &acls) == errSecSuccess, let acls = acls as? [SecACL] else { return false }
-        let helpers = executables.filter { URL(fileURLWithPath: $0).lastPathComponent.contains("Helper") }
+        let helpers = programs().filter { URL(fileURLWithPath: $0).lastPathComponent.contains("Helper") }
         guard !helpers.isEmpty else { return false }
         return acls.contains { acl in
             guard let tags = SecACLCopyAuthorizations(acl) as? [String], tags.contains(kSecACLAuthorizationDecrypt as String) else { return false }

@@ -52,6 +52,7 @@ public actor BackendCloudPortableSettingsStore: CloudSecretsLogicalStore, CloudS
         stateRoot.appendingPathComponent(keys.shared(Data(sourceId.utf8)) + ".bin")
     }
     public func use(keys: CloudSecretsStoreKeys?) {
+        if !failed, BackendCloudSecretsLean.sameStoreKeys(self.keys, keys, source: sourceId) { return }
         self.keys = keys; held = Held(); failed = false; generation = UUID()
         guard let keys else { return }
         do {

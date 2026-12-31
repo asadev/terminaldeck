@@ -78,9 +78,10 @@ struct CloudLastPageTests {
         failed.attachLastPage(.at(file))
         await failed.showLast()
         await failed.refresh()
+        #expect(failed.showingLast && failed.model?.items.isEmpty == false)
         failed.stop()
         await failed.lastPageSaving?.value
-        #expect(failed.showingLast && failed.model?.items.isEmpty == false)
+        #expect(failed.model == nil, "leaving releases the list; its saved copy is kept")
         #expect(try Data(contentsOf: file) == kept)
         // The identity goes: nothing of it stays on the page. Another one has its own file, so it starts with none.
         failed.attachLastPage(nil)

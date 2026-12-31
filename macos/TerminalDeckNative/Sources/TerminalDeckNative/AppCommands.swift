@@ -90,6 +90,12 @@ enum AppCommandRunner {
         case .page(let id) where id == "pane.split":
             // View ▸ Split the Window (⌘D): the split switch's own command, so a browser on show splits too (28 Oct).
             if !model.runPaneCommand(id) { NSSound.beep() }
+        case .page(let id) where id == "view.terminal" || id == "view.swarm":
+            // 31 Dec: the hidden page took these two and the window stayed as it was; the native window runs them.
+            Task {
+                let answer = try? await NativeCompositionDeckToolsUI.perform(kind: "run", target: id)
+                if answer?["ok"].bool != true { NSSound.beep() }
+            }
         case .page:
             guard model.canRun, let script = command.script else { NSSound.beep(); return }
             let log = model.engine.log
@@ -109,6 +115,12 @@ enum AppCommandRunner {
         case .openURL(let address):
             if let url = URL(string: address) { NSWorkspace.shared.open(url) }
         }
+    }
+
+    /// The zoom a person can see: nil while the web view it would change is the page hidden under a native screen.
+    static func shownZoom(model: AppModel) -> Double? {
+        guard let webView = frontWebView(model: model), webView !== model.web.webView || model.webPageOnScreen else { return nil }
+        return Double(webView.pageZoom)
     }
 
     /// The web view in the window in front: the one with the keyboard, else the first

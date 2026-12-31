@@ -21,6 +21,15 @@ final class CloudCornerFix11Tests: XCTestCase {
         XCTAssertFalse(NativeCloudStatusShortLive.shows(.init(kind: .sending, text: BackendCloudStatusLineWords.sending(6_883), canSyncNow: true)))
     }
 
+    func testOpenPanelUsesTheSameLiveNoticeAndDestination() throws {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let sidebar = try String(contentsOf: package.appendingPathComponent("Sources/TerminalDeckNative/SidebarView.swift"), encoding: .utf8)
+        let notice = try XCTUnwrap(sidebar.range(of: "NativeCloudStatusShortLive(open: { choose(Sidebar21Pages.cloudID) })"))
+        let scroll = try XCTUnwrap(sidebar.range(of: "            ScrollView {", range: notice.upperBound..<sidebar.endIndex))
+        XCTAssertLessThan(notice.lowerBound, scroll.lowerBound)
+        XCTAssertFalse(sidebar.contains("SidebarCloudStatusLine(line:"), "No long Cloud status sentence returns to the panel")
+    }
+
     /// C06: with a word beside the mark, the button keeps room at both ends of it.
     func testTheCornerWordHasRoomAtBothEnds() {
         let needs = BackendCloudStatusLine(kind: .needsYou, text: BackendCloudStatusLineWords.needsYou([BackendCloudStatusLineWords.device]),

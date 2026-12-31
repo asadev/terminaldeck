@@ -179,9 +179,10 @@ public enum DeckMemorySessionFiles {
                 rows = ((try? db.rows("SELECT \(DeckMemoryStore.boardColumns) FROM board WHERE archived IS NULL" + filter + " ORDER BY updated DESC, id LIMIT ?",
                                      (scope?.args ?? []) + [.int(Int64(DeckMemoryBrief.boardRowsInOpening))])) ?? []).map { DeckMemoryStore.boardRow($0, now: Date()) }
             }
-            // 13 Dec (G2): the person's own corrections and rules, the same ones the store hands over.
+            // 13 Dec (G2): the person's own corrections and rules, the same ones the store hands over. 31 Dec: `source` and
+            // `supersedes` too, or a note the helper wrote shows the helper's title and retelling as the person's own words.
             if wantsNotes {
-                let found = (try? db.rows("SELECT id, path, title, type, valid_from, date FROM notes WHERE owner = ? AND archived IS NULL AND missing = 0"
+                let found = (try? db.rows("SELECT id, path, title, type, valid_from, date, source, supersedes FROM notes WHERE owner = ? AND archived IS NULL AND missing = 0"
                     + " AND author = 'person' AND type IN ('correction', 'preference') ORDER BY COALESCE(valid_from, date) DESC, id DESC LIMIT ?",
                     [.text(owner.key), .int(Int64(DeckMemoryBrief.personNotesInOpening))])) ?? []
                 for row in found {
@@ -190,7 +191,7 @@ public enum DeckMemorySessionFiles {
                     let date = row.date(5) ?? Date()
                     said.append(.init(id: row.text(0), title: row.text(2), body: parts.title == nil ? file.body.trimmingCharacters(in: .whitespacesAndNewlines) : parts.rest,
                                       type: .init(rawValue: row.text(3)), labels: .init(owner: owner, date: date, type: row.text(3)), path: row.text(1),
-                                      updatedAt: date, validFrom: row.date(4) ?? date, author: .person))
+                                      supersedes: row.string(7), source: row.text(6), updatedAt: date, validFrom: row.date(4) ?? date, author: .person))
                 }
             }
         }

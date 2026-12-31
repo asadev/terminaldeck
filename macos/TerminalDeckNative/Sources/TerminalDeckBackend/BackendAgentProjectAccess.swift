@@ -25,6 +25,14 @@ public enum BackendAgentProjectAccess {
         }
         return Array(Set(roots.map(canonical))).sorted()
     }
+    /// The projects that lie whole inside these folders (the folders an access key is limited to). A project with a
+    /// folder outside them is not one of them: its memory speaks about that folder too. The same rule as inbox_read.
+    public static func projects(inside folders: [String], of projects: [PROJProject] = PROJProjects.defaults) -> [PROJProject] {
+        projects.filter { project in
+            project.id != PROJProjects.independentID && !project.folders.isEmpty
+                && project.folders.allSatisfy { root in folders.contains { within(root, $0) } }
+        }
+    }
     public static func within(_ path: String, _ root: String) -> Bool {
         let path = canonical(path), root = canonical(root)
         return path == root || path.hasPrefix(root == "/" ? "/" : root + "/")

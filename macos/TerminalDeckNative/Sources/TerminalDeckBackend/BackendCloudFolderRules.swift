@@ -146,7 +146,14 @@ public enum CloudFolderRules {
 /// was left out by reason. `reliable` false = something could not be read: no removal is ever inferred from such a
 /// look. `present` false = the folder itself is not there (a disk not connected, a restore): nothing is inferred.
 struct CloudFolderWalk: Sendable {
-    struct Entry: Sendable, Equatable { let bytes: Int64; let modified: Int64 }
+    struct Entry: Sendable, Equatable {
+        let bytes: Int64; let modified: Int64
+        /// 31 Dec: the disk's own change time (0: not known). No program can set it back, so it moves also when an edit keeps
+        /// the size and the file time. It moves for other reasons too (rights, a second name of a backup program), so it is
+        /// no part of "the same file": it only says which file is worth reading once more.
+        var changed: Int64 = 0
+        static func == (a: Entry, b: Entry) -> Bool { a.bytes == b.bytes && a.modified == b.modified }
+    }
     var files: [String: Entry] = [:]
     var skipped: [CloudFolderSkip: Int] = [:]
     /// Review 14 Nov (point 8): the files kept back by name, said on the page (never-send list; separate accent marks).
@@ -172,7 +179,7 @@ struct CloudFolderWalk: Sendable {
         var info = stat()
         guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { walk.present = false; walk.reliable = false; return walk }
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
         final class Problems: @unchecked Sendable { var count = 0 }
         let problems = Problems()
         guard let e = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in problems.count += 1; return true }) else {
@@ -243,7 +250,8 @@ struct CloudFolderWalk: Sendable {
             let size = Int64(values.fileSize ?? 0)
             if size > kind.maximumFileBytes { walk.skipped[.tooLarge, default: 0] += 1; walk.excludedPaths.insert(relative); continue }
             let modified = Int64(((values.contentModificationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970 * 1000).rounded(.down))
-            walk.files[relative] = Entry(bytes: size, modified: modified)
+            let changed = values.attributeModificationDate.map { Int64(($0.timeIntervalSince1970 * 1000).rounded(.down)) } ?? 0
+            walk.files[relative] = Entry(bytes: size, modified: modified, changed: changed)
             walk.bytes += size
             if walk.files.count > kind.maximumFiles { walk.reliable = false; break }
         }
@@ -372,7 +380,7 @@ enum CloudFolderDisk {
         }
         if !cloned { try bytes.write(to: temporary, options: .withoutOverwriting) }
         defer { unlink(temporary.path) }
-        try BackendCloudBrainMemoryHash.synchronize(temporary)
+        try BackendCloudBrainMemoryHash.synchronizeBytes(temporary)
         switch read(root, relative) {
         case .absent:
             guard expecting == nil else { throw CloudFailure.versionChanged }

@@ -28,6 +28,8 @@ final class NativeCloudChats {
 
     /// Other machines' sessions of his account (never this Mac's own), newest use first.
     private(set) var listRevision = 0
+    private(set) var pageNames: [String: String] = [:]
+    private(set) var pageChanges: [String: Int64] = [:]
     private(set) var fetchedOthers: [BackendCloudSessionsRead.Row] = []
     /// Ownership may change before the local launcher answers. The original row stays until launch succeeds.
     var others: [BackendCloudSessionsRead.Row] {
@@ -239,6 +241,7 @@ final class NativeCloudChats {
         uploader = nil; deleteOwner = nil; send = nil; hootID = nil; salt = nil; listed = []; scannedAt = 0
         mover = nil; moves = [:]; moveNotes = [:]; seenMeta = [:]
         fetchedOthers = []; open = []; earlier = [:]; machines = [:]; liveRefs = [:]; othersAt = 0; earlierAt = 0
+        pageNames = [:]; pageChanges = [:]
         arrivalGeneration = UUID()
         arrivalOpenRead = false; arrivalEarlierRead = false
         arrivalServiceOpenRows = []; arrivalServiceEarlierRows = []; releasedHistory = nil
@@ -254,17 +257,20 @@ final class NativeCloudChats {
             && snapshot.phase != .paused && Self.sessionsAndChatsInSync()
     }
 
+    /// The supplier already resolved rename provenance. The collector must not interpret that string again.
+    static func collectedNames(_ sessions: [BackendCloudChatsListedSession]) -> [String: String] {
+        Dictionary(sessions.map { item -> (String, String) in
+            let meta = item.meta
+            return (meta.id, NativeSessionNames.shared.names[meta.id] ?? meta.title)
+        }, uniquingKeysWith: { first, _ in first })
+    }
+
     func round(_ uploader: BackendCloudChatsUploader) async {
         guard self.uploader === uploader, ready, let list, let locator else { return }
         if await uploader.missing { return }
         let sessions = await list()
         let projects = SIDEBARProjectStore.shared.projects.isEmpty ? PROJProjects.defaults : SIDEBARProjectStore.shared.projects
-        // The side panel's own title for each session (a name he gave, else its title), as the phones get it.
-        let names = Dictionary(sessions.map { item -> (String, String) in
-            let meta = item.meta
-            return (meta.id, SIDEBARSessionLine.title(given: NativeSessionNames.shared.names[meta.id], own: SIDEBARProjectStore.shared.sessionTitles[meta.id],
-                                                       rail: meta.title, folder: meta.cwd))
-        }, uniquingKeysWith: { first, _ in first })
+        let names = Self.collectedNames(sessions)
         let hootID = self.hootID
         // Finding the files reads directories only; off the main thread at low priority.
         let made: [BackendCloudChats.Listed] = await Task.detached(priority: .utility) {
@@ -278,8 +284,17 @@ final class NativeCloudChats {
                 rows.append(.init(row: .init(sessionId: hootID, name: "Hoot", lastUsedAt: Int64(changed.timeIntervalSince1970 * 1000),
                                              ai: source.provider?.rawValue, kind: "hoot", status: "idle"), source: source))
             }
-            return rows
+            return rows.map(BackendCloudChats.dated)
         }.value
+        guard self.uploader === uploader else { return }
+        var pageNames = await knownNames?() ?? [:]
+        guard self.uploader === uploader, ready else { return }
+        for session in sessions {
+            pageNames[BackendCloudChats.cloudID(session.meta)] = names[session.meta.id]
+        }
+        let changes = Dictionary(made.map { ($0.row.sessionId, $0.row.lastUsedAt) }, uniquingKeysWith: { _, last in last })
+        if self.pageNames != pageNames || pageChanges != changes { listRevision += 1 }
+        self.pageNames = pageNames; pageChanges = changes
         guard self.uploader === uploader, ready else { return }
         listed = made
         for item in sessions { seenMeta[BackendCloudChats.cloudID(item.meta)] = item.meta }

@@ -95,6 +95,9 @@ public struct CloudSecretsHandOverBook: Codable, Equatable, Sendable {
     /// here), or whose key he confirmed with the matching code. A key change seals a copy only to a wrapping key found
     /// here, so a service that swaps a device's wrapping key never receives the new key. At most 256 entries.
     public var verifiedWrapKeys: [String: String]?
+    /// 31 Dec: "deviceId@epoch" for every device he answered with "Don't allow" on this Mac, per key generation. Such a
+    /// device is never answered by itself; his Allow takes it off again. Older books have none.
+    public var refused: [String]?
     public init(answered: [String] = [], askOnNewDevice: Bool = false, policyAt: Int64 = 0, spareOffered: [Int]? = nil,
                 spareAdded: [Int]? = nil, spareCancelledAt: Int64? = nil, spareOrphaned: Int? = nil,
                 phonesOff: Bool? = nil, phonesOffAt: Int64? = nil) {
@@ -104,6 +107,14 @@ public struct CloudSecretsHandOverBook: Codable, Equatable, Sendable {
     }
     public static func key(_ deviceId: String, _ epoch: Int) -> String { deviceId.lowercased() + "@" + String(epoch) }
     public func hasAnswered(_ deviceId: String, epoch: Int) -> Bool { answered.contains(Self.key(deviceId, epoch)) }
+    public func hasRefused(_ deviceId: String, epoch: Int) -> Bool { refused?.contains(Self.key(deviceId, epoch)) == true }
+    /// His click: "Don't allow" keeps the refusal, "Allow" clears it.
+    public mutating func noteClick(allow: Bool, _ deviceId: String, epoch: Int) {
+        let mark = Self.key(deviceId, epoch)
+        var kept = (refused ?? []).filter { $0 != mark }
+        if !allow { kept.append(mark) }
+        refused = kept.isEmpty ? nil : Array(kept.suffix(256))
+    }
     public static func wrapKeyMark(_ device: CloudDeviceRegistration) throws -> String {
         CloudSecretsCrypto.hash(try CloudSecretsCanonical.encode(device.signPublicJwk)) + "|"
             + CloudSecretsCrypto.hash(try CloudSecretsCanonical.encode(device.wrapPublicJwk))

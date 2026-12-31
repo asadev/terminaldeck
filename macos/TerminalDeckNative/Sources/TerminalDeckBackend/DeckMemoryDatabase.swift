@@ -258,6 +258,7 @@ final class DeckMemoryDatabase {
     }
     func first(_ sql: String, _ args: [DeckMemorySQL] = []) throws -> DeckMemoryRow? { try rows(sql, args).first }
     private var depth = 0
+    var inTransaction: Bool { depth > 0 }
     /// All or nothing. Nested calls join the outer one.
     func transaction<T>(_ body: () throws -> T) throws -> T {
         if depth > 0 { return try body() }

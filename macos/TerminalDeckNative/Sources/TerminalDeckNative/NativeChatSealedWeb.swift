@@ -71,7 +71,7 @@ struct NativeChatSealedWeb: View {
                 .clipped()
             }
             if showCode {
-                ScrollView([.horizontal, .vertical]) {
+                NativeChatSideScroll {
                     Text(source).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(8)
                 }

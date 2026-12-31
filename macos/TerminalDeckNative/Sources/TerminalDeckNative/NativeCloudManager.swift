@@ -59,6 +59,7 @@ struct NativeCloudPlace: Equatable {
 struct NativeCloudRevealed: Equatable {
     let itemId: String
     let value: String?
+    var line: String? = nil
 }
 
 /// One crumb of the top bar.
@@ -161,6 +162,7 @@ extension NativeCloudContentsModel {
     }
     /// Double click (or Return): a folder opens; an item opens in the reading pane.
     func activate(_ key: String) {
+        if let item = model?.items.first(where: { $0.id == key }), pendingWhat(for: item) != nil { return }
         if let folder = BackendCloudManagerTree.path(ofFolderId: key) { openFolder(folder); return }
         setPicked([key]); anchor = key
         if let item = model?.items.first(where: { $0.id == key }) { choose(item) }
@@ -219,8 +221,9 @@ extension NativeCloudContentsModel {
 
     // MARK: Actions for the selection
 
-    var canOpenSelection: Bool { soleFolder != nil || soleItem != nil }
+    var canOpenSelection: Bool { soleFolder != nil || soleItem.map { pendingWhat(for: $0) == nil } == true }
     func openSelection() {
+        guard canOpenSelection else { return }
         if let folder = soleFolder { openFolder(folder) } else if let item = soleItem { choose(item) }
     }
     /// Space: the reading pane opens on the selected item, or closes.
@@ -251,29 +254,35 @@ extension NativeCloudContentsModel {
     /// The rows with a mark, by mark ("Bring back" for Not on this Mac, "Put in Cloud again" for Only on this Mac).
     func marked(_ rows: [BackendCloudContents.Item], _ mark: CloudLocalMark) -> [BackendCloudContents.Item] {
         // The last known page names no record to bring back: the action comes with the real read.
-        showingLast ? [] : rows.filter { $0.localMark == mark }
+        showingLast ? [] : rows.filter { $0.localMark == mark && pendingWhat(for: $0) == nil }
     }
     /// A saved password's value, only on his own press of Show, only for the open item.
     func reveal(_ item: BackendCloudContents.Item) {
         guard item.kind == .passwords, let handle = handles[item.id] else { return }
         NativeCloudSheetGuard.shared.pagePress(model: account) {
             let id = item.id
+            let turn = UUID(); self.revealTurn = turn
+            let noun = handle.sourceId == BackendCloudLooseKeyFiles.looseSourceId ? "key file" : "saved password"
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let value = await self.secretReveal(handle)
-                guard self.selected == id else { return }
-                self.revealed = NativeCloudRevealed(itemId: id, value: value)
+                let shown: NativeCloudRevealed
+                do { shown = NativeCloudRevealed(itemId: id, value: try await self.secretReveal(handle)) }
+                catch CloudFailure.secretsLocked { shown = .init(itemId: id, value: nil, line: "Unlock saved passwords to show this " + noun + ".") }
+                catch BackendCloudLooseKeyFiles.RevealFailure.notText { shown = .init(itemId: id, value: nil, line: "This key file is not text.") }
+                catch { shown = .init(itemId: id, value: nil, line: "This " + noun + " could not be read. Try again.") }
+                guard self.selected == id, self.revealTurn == turn, self.signedIn else { return }
+                self.revealed = shown
             }
         }
     }
-    func hideRevealed() { revealed = nil }
+    func hideRevealed() { revealTurn = UUID(); revealed = nil }
 }
 
 // MARK: - The page
 
 struct NativeCloudContentsBrowser: View {
     @Bindable var model: NativeCloudContentsModel
-    let contents: BackendCloudContents
+    let contents: NativeViewSnapshot<BackendCloudContents>
     /// 232 pt (18 Nov; was 215): "Sessions and chats" beside a three-digit count was cut ("Sessions and ch…").
     static let sidebarWidth: CGFloat = 232
     /// The reading pane (design section 9: 340 pt, closable).
@@ -333,7 +342,7 @@ struct NativeCloudOpenKey: Hashable {
 
 struct NativeCloudPlaces: View {
     let model: NativeCloudContentsModel
-    let contents: BackendCloudContents
+    let contents: NativeViewSnapshot<BackendCloudContents>
     /// The design's order. Every place is always there (an empty one says so when opened); "Other" only while it holds
     /// something.
     static let order: [BackendCloudContents.Kind] = [.memory, .projects, .agents, .instructionFiles, .tasks, .settings, .artifacts,
@@ -342,9 +351,9 @@ struct NativeCloudPlaces: View {
         VStack(alignment: .leading, spacing: 2) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Self.order + (BackendCloudManagerTree.count(contents, kind: .other) > 0 ? [BackendCloudContents.Kind.other] : [])) { kind in
+                    ForEach(Self.order + (BackendCloudManagerTree.count(contents.value, kind: .other) > 0 ? [BackendCloudContents.Kind.other] : [])) { kind in
                         // The number is the rows the place lists, from the same listing (never a separate count).
-                        place(kind.pageTitle, symbol: kind.symbol, count: BackendCloudManagerTree.count(contents, kind: kind),
+                        place(kind.pageTitle, symbol: kind.symbol, count: BackendCloudManagerTree.count(contents.value, kind: kind),
                               chosen: !model.showingBin && !model.showingCode && model.kind == kind) { model.chooseShelf(kind: kind) }
                     }
                     // Mac tidy (Owner, 15 Nov): code backup, where he looks for backups. Its number counts projects.
@@ -396,7 +405,7 @@ struct NativeCloudPlaces: View {
 
 struct NativeCloudTopBar: View {
     @Bindable var model: NativeCloudContentsModel
-    let contents: BackendCloudContents
+    let contents: NativeViewSnapshot<BackendCloudContents>
     static let height: CGFloat = 52
     var body: some View {
         HStack(spacing: DeckTokens.Spacing.s12) {
@@ -538,7 +547,7 @@ struct NativeCloudDeleteButtons: View {
 
 struct NativeCloudManagerList: View {
     @Bindable var model: NativeCloudContentsModel
-    let contents: BackendCloudContents
+    let contents: NativeViewSnapshot<BackendCloudContents>
     @FocusState private var focused: Bool
     var body: some View {
         let listing = model.listing
@@ -652,7 +661,10 @@ struct NativeCloudRowClicks: ViewModifier {
                 else { model.click(key, command: flags.contains(.command), shift: flags.contains(.shift)) }
                 focus()
             }
-            .contextMenu { NativeCloudRowMenu(model: model, key: key, opens: opens) }
+            .contextMenu {
+                NativeCloudRowMenu(model: model, key: key, opens: opens)
+                    .disabled(model.menuRows(for: key).contains { model.pendingWhat(for: $0) != nil })
+            }
             .accessibilityAddTraits(model.isPicked(key) ? .isSelected : [])
             .accessibilityAction(named: Text(opens ? BackendCloudManagerWords.open : "Select")) {
                 if opens { model.activate(key) } else { model.click(key) }
@@ -853,6 +865,7 @@ struct NativeCloudContentsRow: View {
                 Image(systemName: Self.symbol(item)).foregroundStyle(DeckTokens.textSecondary).frame(width: DeckTokens.Metrics.iconColumn)
                     .accessibilityHidden(true)
                 Text(item.name).lineLimit(1).truncationMode(.tail)
+                if pending { Text(BackendCloudFilesWords.removing).foregroundStyle(DeckTokens.textSecondary).fixedSize() }
                 if let value = item.value {
                     Text(value).foregroundStyle(DeckTokens.textSecondary).lineLimit(1).layoutPriority(-1)
                 } else if searching, !item.folder.isEmpty {
@@ -879,7 +892,7 @@ struct NativeCloudContentsRow: View {
 /// Memory) Clean up of earlier versions.
 struct NativeCloudStatusBar: View {
     let model: NativeCloudContentsModel
-    let contents: BackendCloudContents
+    let contents: NativeViewSnapshot<BackendCloudContents>
     var body: some View {
         HStack(spacing: DeckTokens.Spacing.s12) {
             if !model.showingBin, !model.showingCode {
@@ -888,7 +901,9 @@ struct NativeCloudStatusBar: View {
                 Text(picked > 0 ? "\(picked) of \(BackendCloudManagerWords.items(shown)) selected" : BackendCloudManagerWords.items(shown))
                     .foregroundStyle(DeckTokens.textSecondary)
             }
-            if let line = model.deleteReadProblem ?? model.actionLine ?? (model.showingLast ? "Updating…" : nil) {
+            let reading = model.showingLast || model.readingDetails
+            let outcome = model.deleteReadProblem ?? model.actionLine
+            if let line = outcome.map({ $0 + (reading ? " Updating…" : "") }) ?? (reading ? "Updating…" : nil) {
                 Text(line).foregroundStyle(DeckTokens.textSecondary).lineLimit(1)
             }
             Spacer(minLength: DeckTokens.Spacing.s8)
@@ -949,23 +964,32 @@ struct NativeCloudContentsDetail: View {
             }
             .padding(.horizontal, DeckTokens.Spacing.s8)
             .padding(.top, DeckTokens.Spacing.s4)
-            ScrollView {
-                VStack(alignment: .leading, spacing: DeckTokens.Spacing.s16) {
-                    header
-                    if item.kind == .settings, let value = item.value {
-                        Text(value).font(DeckTokens.Typography.section).textSelection(.enabled)
-                    }
-                    if item.kind == .passwords { secret }
-                    content
+            if item.kind == .sessions {
+                if item.id.hasPrefix("sessions|") {
+                    NativeCloudSavedConversation(item: item).id(item.id)
+                } else {
+                    NativeCloudSavedArchive(item: item, opened: model.opened)
                     versions
-                    // CM-4: "Copy name" left the pane (it stays in the right-click menu).
-                    if model.localFile(item) != nil {
-                        Button("Show in Finder") { model.showInFinder(item) }.controlSize(.small)
-                    }
                 }
-                .padding(.horizontal, DeckTokens.Spacing.s16)
-                .padding(.bottom, DeckTokens.Spacing.s16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DeckTokens.Spacing.s16) {
+                        header
+                        if item.kind == .settings, let value = item.value {
+                            Text(value).font(DeckTokens.Typography.section).textSelection(.enabled)
+                        }
+                        if item.kind == .passwords { secret }
+                        content
+                        versions
+                        // CM-4: "Copy name" left the pane (it stays in the right-click menu).
+                        if model.localFile(item) != nil {
+                            Button("Show in Finder") { model.showInFinder(item) }.controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, DeckTokens.Spacing.s16)
+                    .padding(.bottom, DeckTokens.Spacing.s16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .accessibilityIdentifier("cloud.reader")
@@ -1009,7 +1033,9 @@ struct NativeCloudContentsDetail: View {
                         .padding(DeckTokens.Spacing.s12)
                         .background(DeckTokens.card, in: RoundedRectangle(cornerRadius: DeckTokens.Metrics.rowRadius))
                 } else {
-                    Text(BackendCloudManagerWords.noValue).font(DeckTokens.Typography.callout).foregroundStyle(DeckTokens.textSecondary)
+                    Text(shown.line ?? (model.handles[item.id]?.sourceId == BackendCloudLooseKeyFiles.looseSourceId
+                        ? "This key file is not on this Mac." : BackendCloudManagerWords.noValue))
+                        .font(DeckTokens.Typography.callout).foregroundStyle(DeckTokens.textSecondary)
                 }
                 Button(BackendCloudManagerWords.hide) { model.hideRevealed() }.controlSize(.small)
             }

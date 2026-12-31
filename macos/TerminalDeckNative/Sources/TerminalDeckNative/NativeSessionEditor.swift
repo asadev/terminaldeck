@@ -341,6 +341,23 @@ class NativeSessionTextView: NSTextView, NativeSessionInputProtected {
 }
 
 private final class NativeSessionTextFieldCell: NSTextFieldCell {
+    // A borderless AppKit cell otherwise draws at the top of SwiftUI's 22 pt minimum.
+    // Use one rectangle for the placeholder, text and live editor, so focus does not move the baseline.
+    override func drawingRect(forBounds bounds: NSRect) -> NSRect {
+        let rect = super.drawingRect(forBounds: bounds)
+        guard usesSingleLineMode, !isBordered else { return rect }
+        let height = min(rect.height, cellSize.height)
+        return NSRect(x: rect.minX, y: rect.midY - height / 2, width: rect.width, height: height)
+    }
+
+    override func edit(withFrame rect: NSRect, in view: NSView, editor: NSText, delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: drawingRect(forBounds: rect), in: view, editor: editor, delegate: delegate, event: event)
+    }
+
+    override func select(withFrame rect: NSRect, in view: NSView, editor: NSText, delegate: Any?, start: Int, length: Int) {
+        super.select(withFrame: drawingRect(forBounds: rect), in: view, editor: editor, delegate: delegate, start: start, length: length)
+    }
+
     let guardedEditor = NativeSessionTextView()
 
     override func fieldEditor(for controlView: NSView) -> NSTextView? {
@@ -811,6 +828,9 @@ private struct NativeSessionTextFieldContent: NSViewRepresentable {
         field.alignment = sessionNativeAlignment(alignment, direction: layoutDirection)
         if let editor = field.currentEditor() { editor.font = field.font; editor.alignment = field.alignment }
         field.isBordered = rounded
+        // Plain fields sit inside the caller's rounded search/address surface. An AppKit
+        // focus ring here is a second, rectangular field inside that surface.
+        field.focusRingType = rounded ? .exterior : .none
         field.bezelStyle = .roundedBezel
         field.drawsBackground = rounded
         if axis == .vertical { field.maximumNumberOfLines = maximumLines ?? 0 }

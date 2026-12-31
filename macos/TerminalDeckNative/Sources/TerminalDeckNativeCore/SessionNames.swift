@@ -9,6 +9,47 @@ import Foundation
 /// place that reads the page's rail or strip (rows, the session bar, pop-out windows, panes), before the page
 /// repaints it, and whether or not it ever does.
 public enum SessionNames {
+    private final class GivenNames: @unchecked Sendable {
+        let lock = NSLock()
+        var values: [String: String] = [:]
+    }
+    private static let givenNames = GivenNames()
+
+    /// The native rename overlay also covers AI-started chats that have no remembered launch in the ledger.
+    /// This is process-local display state, never a new saved name or a field sent to peers.
+    public static func rememberGiven(_ id: String, title: String?) {
+        givenNames.lock.withLock { givenNames.values[id] = title }
+    }
+    public static func given(_ id: String) -> String? {
+        givenNames.lock.withLock { givenNames.values[id] }
+    }
+
+    /// One display/send projection. A recorded explicit rename is authoritative, even when it looks generated.
+    /// Stored metadata and the wire schema stay unchanged.
+    // Accepted cold start: an unremembered typed legacy-shaped name is shown title first, just like a generated name.
+    public static func shown(given: String?, own: String?, rail: String, folder: String?, retained: String? = nil) -> String {
+        if let given, !given.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return given }
+        for candidate in [retained.flatMap { isPlaceholder($0) ? nil : $0 }, own] {
+            let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !text.isEmpty { return jobTitle(text) }
+        }
+        let rail = rail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rail.isEmpty && !isPlaceholder(rail) { return jobTitle(rail) }
+        let name = folder.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+        return name.isEmpty ? "Untitled session" : name
+    }
+
+    /// Legacy team-job names lead with routing words; new names already lead with their title.
+    public static func jobTitle(_ title: String) -> String {
+        guard let arrow = title.range(of: " → "), let separator = title.range(of: " · ", range: arrow.upperBound..<title.endIndex),
+              separator.upperBound < title.endIndex else { return title }
+        return String(title[separator.upperBound...]) + " · " + String(title[..<separator.lowerBound])
+    }
+
+    private static func isPlaceholder(_ title: String) -> Bool {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).range(of: #"^Session [0-9]+$"#, options: .regularExpression) != nil
+    }
+
     /// The rail with each named session's row (in a project or a group) showing its name.
     public static func applied(_ names: [String: String], to state: SidebarState) -> SidebarState {
         guard !names.isEmpty else { return state }

@@ -84,6 +84,8 @@ let package = Package(
             dependencies: ["TerminalDeckBackend"],
             linkerSettings: [.linkedFramework("JavaScriptCore")]
         ),
+        // Fixture-only entry point: refuses unless a stand-in security program is supplied.
+        .executableTarget(name: "F4AccountShimHelper", dependencies: ["TerminalDeckBackend"]),
         .executableTarget(
             name: "TerminalDeckNative",
             dependencies: [
@@ -119,7 +121,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TerminalDeckBackendTests",
-            dependencies: ["TerminalDeckBackend", "TerminalDeckNativeCore", "TerminalDeckPeer"],
+            dependencies: ["TerminalDeckBackend", "TerminalDeckNativeCore", "TerminalDeckPeer", "F4AccountShimHelper"],
             swiftSettings: hostReleaseSettings
         ),
         .testTarget(

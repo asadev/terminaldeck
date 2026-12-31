@@ -13,7 +13,10 @@ private struct AGSProofProvider: BackendProviderLaunchResolver {
 }
 private struct AGSProofAccounts: BackendAccountLaunchResolver {
     let readiness: BackendLaunchReadiness = .ready
-    func resolve(_ input: BackendCreateSessionInput, provider: BackendProviderSpec, loginPath: String, context: BackendLaunchContext) async throws -> BackendAccountLaunch { .init(profile: nil, environment: [:], path: loginPath) }
+    let home: URL
+    func resolve(_ input: BackendCreateSessionInput, provider: BackendProviderSpec, loginPath: String, context: BackendLaunchContext) async throws -> BackendAccountLaunch {
+        .init(profile: nil, environment: ["HOME": home.path, "CLAUDE_CONFIG_DIR": home.appendingPathComponent(".claude").path], path: loginPath)
+    }
     func continuingConversationID(_ input: BackendCreateSessionInput, account: BackendAccountLaunch, live: [BackendSessionMeta]) async throws -> String? { nil }
     func bind(_ account: BackendAccountLaunch, session: BackendSessionMeta) async throws {}
     func abandon(_ account: BackendAccountLaunch) async {}
@@ -54,6 +57,13 @@ final class AGSActualLaunchProofTests: XCTestCase, @unchecked Sendable {
         guard let binary = ProcessInfo.processInfo.environment["AGS_STUB_CLI"] else { throw XCTSkip("Run with the AGS scratch stub binary") }
         try await BackendFoundationTestsAccountsWithFixture { fixture in
             let directory = fixture.configuration.dataDirectory
+            // First-run setup now has its own renderer setting. Prepare that legitimate baseline,
+            // then prove AGS still keeps every launch-only setting out of the account file.
+            let home = fixture.configuration.homeDirectory
+            let claude = home.appendingPathComponent(".claude")
+            _ = BackendClaudeFirstRun.ensureOnboarded(configDirectory: claude.path, home: home.path, selectedFolder: home.path)
+            let accountSettings = claude.appendingPathComponent("settings.json")
+            let before = try Data(contentsOf: accountSettings)
             let capture = directory.appendingPathComponent("capture.json")
             let marker = directory.appendingPathComponent("hook-ran")
             let persistence = try BackendTaskPersistence(directory: directory, ownership: .exclusive)
@@ -70,7 +80,7 @@ final class AGSActualLaunchProofTests: XCTestCase, @unchecked Sendable {
             let tools = try BackendSessionToolLeases(endpoint: AGSProofEndpoint(), userData: directory)
             let project = try BackendProjectToolComposition(source: AGSProofProject(), userData: directory, inheritedEnvironment: [:])
             let manager = BackendPTYManager(inheritedEnvironment: ["HOME": fixture.configuration.homeDirectory.path]) { _ in }
-            let deps = try BackendSessionLaunchDependencies(providers: provider, accounts: AGSProofAccounts(), confinement: AGSProofConfinement(),
+            let deps = try BackendSessionLaunchDependencies(providers: provider, accounts: AGSProofAccounts(home: fixture.configuration.homeDirectory), confinement: AGSProofConfinement(),
                 instructions: BackendNativeInstructions(storageRoot: directory), ledger: AGSProofLedger())
             let launcher = BackendSessionLauncher(manager: manager, dependencies: deps)
             let coordinated = try BackendCoordinatedSessionLaunch(launcher: launcher, providers: provider, sessionTools: tools, projectTools: project,
@@ -93,7 +103,7 @@ final class AGSActualLaunchProofTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(args[index + 1], "high")
                 XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
                 XCTAssertTrue(args.contains("--settings"))
-                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.configuration.homeDirectory.appendingPathComponent(".claude/settings.json").path))
+                XCTAssertEqual(try Data(contentsOf: accountSettings), before, "AGS must not persist its effort, hooks or environment into the prepared account settings")
                 print("AGS scratch launch: saved proof-agent effort=high; private SessionStart hook created marker; global settings unchanged")
             } catch { manager.kill(session.session.id); _ = await coordinated.stop(); throw error }
             manager.kill(session.session.id); _ = await coordinated.stop()

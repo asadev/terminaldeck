@@ -59,7 +59,8 @@ public struct BackendCompositionDeckToolsScope: Sendable {
         case .session: kind = .session
         case .remote: kind = .remote
         }
-        return .init(kind: kind, sessionID: core.caller.sessionID, machineID: core.caller.machineID, keyName: core.caller.keyName, keyID: core.caller.keyID, fullControlKey: core.caller.standsInForHoot)
+        return .init(kind: kind, sessionID: core.caller.sessionID, machineID: core.caller.machineID, keyName: core.caller.keyName, keyID: core.caller.keyID, fullControlKey: core.caller.standsInForHoot,
+                     folders: core.caller.folders)
     }
 
     /// A grant check that refuses is "not this caller's"; cancellation is not.
@@ -98,7 +99,7 @@ public struct BackendCompositionDeckToolsScope: Sendable {
         let statusSince = live?["at"].number ?? meta.createdAt
         let attentionSince: Double? = meta.exitCode != nil && live == nil ? nil : statusSince
         let windows = try await browserSlots(meta.id, "")
-        return BackendSessionDirectory.row(meta).merging(BackendDeckToolsSupport.object([("id", .string(meta.id)), ("cwd", .string(meta.cwd)), ("title", .string(meta.title)),
+        return BackendSessionDirectory.row(meta).merging(BackendDeckToolsSupport.object([("id", .string(meta.id)), ("cwd", .string(meta.cwd)),
             ("provider", .string(meta.provider)), ("status", .string(status)), ("statusSince", .number(statusSince))]))
             .merging(BackendDeckCoreAttention.view(status: status, statusSince: attentionSince, exitCode: meta.exitCode, now: core.now()))
             .merging(BackendDeckToolsSupport.object([

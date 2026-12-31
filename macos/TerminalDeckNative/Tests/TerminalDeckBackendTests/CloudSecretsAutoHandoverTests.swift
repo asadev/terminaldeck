@@ -3,6 +3,19 @@ import Testing
 @testable import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
 
+/// The signature that reaches the service a moment after the notice: it is there once the status is read afresh.
+private actor LateSignature {
+    private var held: (id: String, signature: String)?
+    private(set) var fresh = 0
+    func hold(_ id: String, _ signature: String) { held = (id, signature) }
+    func arrives(_ server: CloudSecretsFixtureServer) async {
+        fresh += 1
+        guard let held else { return }
+        self.held = nil
+        await server.setSignature(held.id, held.signature)
+    }
+}
+
 private actor ArrivalLegacyPolicyProbe {
     var observed = false
     func note(_ value: Bool) { observed = value }
@@ -43,7 +56,8 @@ struct CloudSecretsAutoHandoverTests {
         let outbox: AutoOutbox
     }
     private func device(_ server: CloudSecretsFixtureServer, automatic: Bool = true, deadAfter: Int64 = 0,
-                        startAgain: Bool = false, logins: [String: String] = [:]) async throws -> Device {
+                        startAgain: Bool = false, logins: [String: String] = [:],
+                        freshStatus: @escaping @Sendable () async -> Void = {}) async throws -> Device {
         let client = try await CloudSecretsFixtureClient(server: server)
         let box = AutoTrustBox(on: automatic)
         let auto = CloudSecretsAutoTrust(on: { box.isOn() }, pinned: { box.pinned($0) },
@@ -53,7 +67,7 @@ struct CloudSecretsAutoHandoverTests {
         let graph = try BackendCloudSecretsGraph(recovery: client.coordinator, content: client.content, policy: client.policy,
             local: client.local, deviceId: client.device.deviceId, outbox: outbox, stores: [store],
             retainConflict: { _ in }, known: nil, restoreLocalStores: {}, turnsOnBySelf: true, startAgainAvailable: startAgain,
-            deadAfter: deadAfter, automatic: auto,
+            deadAfter: deadAfter, automatic: auto, freshStatus: freshStatus,
             // The short look-again (5 s) returns at once; the 10-minute re-ask never comes during a test.
             pause: { ms in if ms > 5_000 { try? await Task.sleep(nanoseconds: 3_600_000_000_000) } })
         return Device(client: client, graph: graph, trust: box, logins: store, outbox: outbox)
@@ -128,6 +142,28 @@ struct CloudSecretsAutoHandoverTests {
         // Point 8: the name from A's own trusted list, not the service's label ("Fixture Mac").
         let opened = await a.graph.page().openedOn
         #expect(opened.count == 1 && opened[0].hasPrefix("Saved passwords opened on MacBook Air, "))
+    }
+
+    // 31 Dec, from his Mac's log: the notice of a request came before its signature; the kept status answer never showed
+    // the signature, so the request waited for a click. The next look asks afresh and answers by itself.
+    @Test func aRequestSeenBeforeItWasSignedIsAnsweredAtTheNextLook() async throws {
+        let server = CloudSecretsFixtureServer(), late = LateSignature()
+        let a = try await device(server, freshStatus: { await late.arrives(server) }), b = try await device(server)
+        await a.graph.catchUp()
+        pair(a, b)
+        await b.graph.catchUp()
+        let (id, signature) = try #require(await server.requestSignatures.first)
+        await server.setSignature(id, nil)
+        await late.hold(id, signature)
+        await a.graph.event(notice("approval"))
+        #expect(await late.fresh == 1)
+        #expect(await server.usedApprovals.count == 1)
+        await b.graph.event(notice("vault"))
+        #expect(await b.client.local.value?.root == a.client.local.value?.root)
+        #expect(await nothingShown(a))
+        // Nothing left unsigned: no further fresh read.
+        await a.graph.event(notice("approval"))
+        #expect(await late.fresh == 1)
     }
 
     @Test func staysQuietWhileNoOtherDeviceIsOnlineAndOpensWhenOneComes() async throws {

@@ -351,6 +351,8 @@ final class NativeTerminalSession {
             guard let self, let chunk = args.first as? [String: Any], let id = chunk["shellId"] as? String, !id.isEmpty else { return }
             let data = self.frames.arrived(shellId: id, data: chunk["data"] as? String ?? "")
             if !data.isEmpty {
+                // Claude Code runs in it: its finished screen for a new size.
+                if let mark = BackendTerminalRedraw.readMark(data) { self.newSize(mark); return }
                 self.terminal.feed(text: data)
                 self.scheduleControlsRead()
             }
@@ -831,7 +833,8 @@ final class NativeTerminalSession {
     private func frameSettled() {
         guard let frame = waitingFrame else { return }
         let grid = terminal.gridSize(for: frame.size)
-        guard case .local(let id) = target, info?.provider == "claude", !isChat, end == nil, !removed, !movingHere, !frozen, !takingBack,
+        // Claude Code in a plain terminal too: its text box is what this terminal shows. Any other answer comes at once.
+        guard case .local(let id) = target, info?.provider == "claude" || info?.provider == "shell" && BackendTerminalRedraw.isInTextBox(terminal.getTerminal()) == true, !isChat, end == nil, !removed, !movingHere, !frozen, !takingBack,
               owner?.here != false, terminal.window != nil, !terminal.getTerminal().isCurrentBufferAlternate else { placeFrame(); return }
         awaitedSize = grid
         lastSentSize = grid

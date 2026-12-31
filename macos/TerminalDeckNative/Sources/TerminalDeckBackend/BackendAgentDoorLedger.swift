@@ -36,7 +36,7 @@ final class BackendAgentDoorLedger {
             path = ":memory:"
         }
         var opened: OpaquePointer?
-        guard sqlite3_open_v2(path, &opened, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK,
+        guard sqlite3_open_v2(ArrivalNativeSystemPath.database(path), &opened, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK,
               let opened else {
             if let opened { sqlite3_close(opened) }
             throw Self.unavailable

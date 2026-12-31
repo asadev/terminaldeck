@@ -138,9 +138,11 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
         /Users/imatch/Library/Android/sdk/emulator/crashpad_handler --no-rate-limit --monitor-pid=53571 --annotation=prod=AndroidEmulator
         /Users/imatch/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd IMATCH_Pixel8 -no-boot-anim -no-window
         /Users/imatch/Library/Android/sdk/emulator/emulator @Work_Phone -no-window
+        /Volumes/My Drive/sdk/emulator/emulator -avd Spaced_Folder -no-window
         grep -avd Not_An_Emulator
+        /usr/local/bin/claude --append-system-prompt never run /sdk/emulator/emulator -avd Only_Named_In_A_Brief yourself
         """
-        XCTAssertEqual(BackendAppDeviceRunningEmulators.avds(processList: ps), ["ASAD_Pixel8", "IMATCH_Pixel8", "Work_Phone"])
+        XCTAssertEqual(BackendAppDeviceRunningEmulators.avds(processList: ps), ["ASAD_Pixel8", "IMATCH_Pixel8", "Work_Phone", "Spaced_Folder"])
         XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "IMATCH_Pixel8\r\nOK\r\n"), "IMATCH_Pixel8")
         XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "KO: authentication required\n"), "")
         XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "OK\n"), ""); XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "Android Console: type help\n"), "")
@@ -159,6 +161,19 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(byID["avd:ASAD_Pixel8"]?["state"].string, "booting"); XCTAssertEqual(byID["avd:ASAD_Pixel8"]?["canBoot"].bool, false)
         XCTAssertEqual(byID["avd:Pixel_8_API_36"]?["state"].string, "shutdown"); XCTAssertEqual(byID["avd:Pixel_8_API_36"]?["canBoot"].bool, true)
         let answered = await inventory.engineAnswered; XCTAssertTrue(answered)
+    }
+    func testEmulatorsAreLookedAtASecondTimeOnlyWhenOneIsListed() async {
+        final class Count: @unchecked Sendable { let lock = NSLock(); var asked = 0; func add() { lock.withLock { asked += 1 } } }
+        let count = Count(), emulator = row([("id", .string("android:emulator-5554")), ("platform", .string("android")), ("kind", .string("emulator")), ("state", .string("ready")), ("available", .bool(true)), ("name", .string("Pixel"))])
+        for (rows, asked) in [([NativeRPCValue](), 0), ([emulator], 2)] {
+            count.lock.withLock { count.asked = 0 }
+            let inventory = BackendAppDeviceInventory(sources: .init(engineDevices: { rows }, diskSimulators: { [] }, avds: { ["Pixel"] }, avdName: { _ in "Pixel" },
+                runningAVDs: { rows.isEmpty ? [] : ["Pixel"] }, liveEmulatorIDs: { count.add(); return ["android:emulator-5554"] }, liveAVDs: { count.add(); return ["Pixel"] }),
+                waitMilliseconds: 1_000, clock: BackendAppSessionTestPortClock())
+            let list = await inventory.list()
+            XCTAssertEqual(list.map { $0["id"].string }, [rows.isEmpty ? "avd:Pixel" : "android:emulator-5554"])
+            XCTAssertEqual(count.lock.withLock { count.asked }, asked)
+        }
     }
     func testEngineFailingFirstStillAdoptsWhatAdbSees() async {
         let inventory = BackendAppDeviceInventory(sources: .init(engineDevices: { nil }, diskSimulators: { [] },

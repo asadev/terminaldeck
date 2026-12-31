@@ -36,6 +36,12 @@ enum CloudSyncServiceClock {
   }
 }
 
+extension CloudSyncStore {
+  /// The time his Macs agree on: the service's as this Mac knows it, else (before the first answer) this Mac's own clock.
+  /// "The newer change wins" is judged between Macs whose own clocks can differ. Reads memory only, never waits.
+  public func agreedNow() -> Int64 { CloudSyncServiceClock.serviceTime(self) ?? CloudSyncBytes.now() }
+}
+
 /// The offset last committed to one `sync.sqlite`, shared by every store of this process that has the file open (the
 /// sync's own and the device door's). Read under its own lock, held for one assignment only, so the time never waits
 /// behind the store (s64, 27 Dec: the memory tools and the delete rule waited minutes for it).

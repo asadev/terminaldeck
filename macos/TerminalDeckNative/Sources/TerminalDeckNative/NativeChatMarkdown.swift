@@ -249,7 +249,7 @@ private struct NativeChatCode: View {
             }
             // 6 Nov: the code's own line height and the card's one bottom margin inside the scroll area (scrolled code
             // keeps it), so no empty band grows under the last line (it was 18 pt a line plus 8 pt).
-            ScrollView([.horizontal, .vertical]) {
+            NativeChatSideScroll {
                 Text(NativeChatFindText.highlight(NativeChatSyntax.color(text), query: findQuery))
                     .font(.system(size: Self.fontSize, design: .monospaced))
                     .fixedSize(horizontal: true, vertical: true)

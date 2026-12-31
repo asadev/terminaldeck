@@ -41,7 +41,8 @@ public struct BackendCloudReleasedChatRelations: Sendable {
     for (session, held) in state.sessions {
       for stream in held.streams.values {
         guard let path = stream.source else { continue }
-        let file = URL(fileURLWithPath: path)
+        // Idle load (31 Dec): said to be a file, or the disk is asked about every one of them (thousands per cut).
+        let file = URL(fileURLWithPath: path, isDirectory: false)
         add(file, recursive: false, session: session)
         if file.pathExtension == "jsonl" { add(file.deletingPathExtension(), recursive: true, session: session) }
       }

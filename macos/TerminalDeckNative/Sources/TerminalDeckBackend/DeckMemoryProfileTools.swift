@@ -72,7 +72,8 @@ public enum DeckMemoryProfileTools {
                     guard DeckMemory.isReady else { throw K.unavailable("Memory") }
                     let caller = try await M.caller(access, context)
                     // The Memory area belongs to the person: Hoot (at the keyboard's side) and keyed AI apps only.
-                    guard caller.seesAll else { throw K.refused("A session works its own seat with the memory_* tools; these are the Memory area's own controls.") }
+                    guard caller.seesAll || caller.projects != nil else { throw K.refused("A session works its own seat with the memory_* tools; these are the Memory area's own controls.") }
+                    try await check(spec.id, args: args, caller: caller, memory: DeckMemory.store)
                     return .value(try await run(spec.id, args: args, caller: caller, access: access, context: context))
                 } catch is CancellationError { throw CancellationError() }
                 catch let error as DeckMemoryError {
@@ -88,10 +89,23 @@ public enum DeckMemoryProfileTools {
         try await access.authorize(context, id, safe, tier, sentence, mustAnswer)
         if context.cancellation.isCancelled { throw CancellationError() }
     }
-    private static func owner(_ args: NativeRPCValue) throws -> DeckMemoryOwner {
-        guard let named = try K.optStr(args, "seat", trimmed: true) else { return .hoot }
-        guard let owner = DeckMemoryOwner(named) else { throw BackendDeckToolsArgs.bad("seat must look like hoot, lead:<project> or role:<project>/<role>") }
-        return owner
+    /// A key limited to some folders works the seats of the projects in them. What belongs to every project at once
+    /// (templates, switches, the memory folder) and what carries no project it can be checked by is not in its reach.
+    static func check(_ id: String, args: NativeRPCValue, caller: DeckMemoryTools.Caller, memory: any DeckMemoryStoring) async throws {
+        guard caller.projects != nil else { return }
+        switch id {
+        case "memory.notes.list", "memory.card.save", "memory.topics.list", "memory.topic.set_open", "memory.questions":
+            _ = try M.seat(args, caller, reading: false)
+        case "memory.note.edit", "memory.note.restore":
+            guard let note = try await memory.note(id: try K.str(args, "id", trimmed: true)), caller.holds(note.labels.owner) else { throw M.outside(caller) }
+        case "memory.handoffs":
+            _ = try M.seat(args, caller, reading: false)
+            if let one = try K.optStr(args, "id", trimmed: true) {
+                guard let found = try await memory.handoff(id: one), caller.holds(found.owner) else { throw M.outside(caller) }
+            }
+        default:
+            throw K.refused("This key is limited to some folders, and \(id) works on the memory of every project.")
+        }
     }
     private static func categoryArg(_ args: NativeRPCValue) throws -> DeckMemoryCategory {
         let raw = try K.str(args, "category", trimmed: true)
@@ -121,7 +135,7 @@ public enum DeckMemoryProfileTools {
         let keyed = caller.kind == .key
         switch id {
         case "memory.notes.list":
-            let seat = try owner(args), archived = try BackendDeckToolsArgs.optBool(args, "archived", false)
+            let seat = try M.seat(args, caller, reading: false), archived = try BackendDeckToolsArgs.optBool(args, "archived", false)
             let limit = try BackendDeckToolsArgs.optInt(args, "limit", 100, 1, 500)
             let type = try K.optStr(args, "type", trimmed: true).map { DeckMemoryNoteType(rawValue: $0) }
             try await gate(access, context, id, .read, "List the notes of \(seat.key)", mustAnswer: false, K.object([("seat", .string(seat.key))]))
@@ -148,7 +162,7 @@ public enum DeckMemoryProfileTools {
             try await access.record(context, id, safe, K.object([("restored", .bool(true))]))
             return M.wire(restored)
         case "memory.card.save":
-            let seat = try owner(args), text = try K.str(args, "text")
+            let seat = try M.seat(args, caller, reading: false), text = try K.str(args, "text")
             let safe = K.object([("seat", .string(seat.key)), ("characters", K.n(text.count))])
             try await gate(access, context, id, .alter, "Replace the own card text of \(seat.key)", mustAnswer: keyed, safe)
             let card = try await memory.saveCard(seat, text: text)
@@ -182,13 +196,13 @@ public enum DeckMemoryProfileTools {
             try await access.record(context, id, safe, K.object([("saved", .bool(true))]))
             return wire(saved)
         case "memory.topics.list":
-            let seat = try owner(args), closed = try BackendDeckToolsArgs.optBool(args, "closed", false)
+            let seat = try M.seat(args, caller, reading: false), closed = try BackendDeckToolsArgs.optBool(args, "closed", false)
             try await gate(access, context, id, .read, "List the topics of \(seat.key)", mustAnswer: false, K.object([("seat", .string(seat.key))]))
             let topics = try await memory.topics(seat, includeClosed: closed).sorted { $0.open && !$1.open }
             try await access.record(context, id, K.object([("seat", .string(seat.key))]), K.object([("topics", K.n(topics.count))]))
             return K.object([("seat", .string(seat.key)), ("topics", .array(topics.map(wire)))])
         case "memory.topic.set_open":
-            let seat = try owner(args), topicID = try K.str(args, "id", trimmed: true)
+            let seat = try M.seat(args, caller, reading: false), topicID = try K.str(args, "id", trimmed: true)
             guard let open = args["open"].bool else { throw BackendDeckToolsArgs.bad("open must be true or false") }
             let safe = K.object([("seat", .string(seat.key)), ("id", .string(topicID)), ("open", .bool(open))])
             try await gate(access, context, id, .act, (open ? "Reopen" : "Close") + " the topic \(topicID) of \(seat.key)", mustAnswer: keyed, safe)
@@ -203,7 +217,7 @@ public enum DeckMemoryProfileTools {
             try await access.record(context, id, safe, K.object([("removed", .bool(true))]))
             return K.object([("removed", .string(row.title))])
         case "memory.questions":
-            let named = try K.optStr(args, "seat", trimmed: true) == nil ? nil : try owner(args)
+            let named = try K.optStr(args, "seat", trimmed: true) == nil && caller.projects == nil ? nil : try M.seat(args, caller, reading: false)
             let openOnly = try BackendDeckToolsArgs.optBool(args, "openOnly", true)
             try await gate(access, context, id, .read, "Read the tidy-up's questions", mustAnswer: false, K.object([("seat", M.opt(named?.key))]))
             let found = try await memory.questions(owner: named, openOnly: openOnly)
@@ -267,7 +281,7 @@ public enum DeckMemoryProfileTools {
                 guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &folder), folder.boolValue else {
                     throw BackendDeckToolsArgs.bad("path must be an existing folder")
                 }
-                let seat = try owner(args)
+                let seat = try M.seat(args, caller, reading: false)
                 let safe = K.object([("action", .string(action)), ("from", .string(path)), ("seat", .string(seat.key))])
                 try await gate(access, context, id, .alter, "Import the memory folder \(path) into \(seat.key)", mustAnswer: keyed, safe)
                 let report = try await memory.importFolder(URL(fileURLWithPath: path, isDirectory: true), into: seat, label: nil)
@@ -275,7 +289,7 @@ public enum DeckMemoryProfileTools {
                 return K.object([("seat", .string(seat.key)), ("imported", K.n(report.imported)), ("folder", .string(report.folder))])
             }
         case "memory.handoffs":
-            let seat = try owner(args)
+            let seat = try M.seat(args, caller, reading: false)
             try await gate(access, context, id, .read, "Read the handoffs of \(seat.key)", mustAnswer: false, K.object([("seat", .string(seat.key))]))
             if let one = try K.optStr(args, "id", trimmed: true) {
                 guard let found = try await memory.handoff(id: one) else { throw BackendDeckToolsArgs.bad("there is no handoff with the id \(one)") }

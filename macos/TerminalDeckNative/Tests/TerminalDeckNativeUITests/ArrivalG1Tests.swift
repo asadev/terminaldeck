@@ -656,7 +656,9 @@ final class ArrivalG1Tests: XCTestCase, @unchecked Sendable {
     let project = try await f.project(); XCTAssertEqual(project.folders, [target.path])
     XCTAssertFalse(FileManager.default.fileExists(atPath: f.folder.path))
   }
-  func testVerifiedCopyImportAdoptsTheChangedFilesystemResource() async throws {
+  /// 27 Nov 2026 (JOIN-7): a copy is another folder to the disk, and taking it over for the original's repository was left
+  /// out of the app on purpose; nothing in the app asks for such a copy. It is refused, and the original's receipt stays as it was.
+  func testVerifiedCopyImportIsRefusedAndAdoptsNothing() async throws {
     let f = try await Fixture.make(); defer { try? f.remove() }
     let root = try await f.rootId(), destination = f.root.appendingPathComponent("copied")
     let bytes = Data("original code across a copy".utf8)
@@ -680,17 +682,18 @@ final class ArrivalG1Tests: XCTestCase, @unchecked Sendable {
     let plan = try await paths.planMapping(projectId: "project", rootId: root, destination: destination.path)
     try FileManager.default.copyItem(at: f.folder, to: destination)
     try FileManager.default.removeItem(at: f.folder)
-    _ = try await paths.commitMapping(planDigest: plan.digest,
-      receipt: .init(verified: true, counts: .init(domains: 1, records: 1, files: 2, bytes: Int64(bytes.count), blocked: 0), reasons: []))
+    do {
+      _ = try await paths.commitMapping(planDigest: plan.digest,
+        receipt: .init(verified: true, counts: .init(domains: 1, records: 1, files: 2, bytes: Int64(bytes.count), blocked: 0), reasons: []))
+      XCTFail("A copy was taken over")
+    } catch { XCTAssertEqual(error as? BackendArrivalB8Failure, .ownerUnavailable) }
     let resource = try BackendArrivalB2CodeOwners.directoryIdentity(destination)
     XCTAssertNotEqual(resource, before.aliases[0].node)
-    let adopted = try ledger.arrivalAdmit(.init(kind: .worktree, path: path, node: resource))
-    XCTAssertEqual(adopted.repositoryId, before.repositoryId)
+    XCTAssertEqual(try ledger.arrivalAliases(), [before])
     let raw = try NativeRPCValue.parseJSON(Data(contentsOf: f.file))
     guard let receipt = raw["arrivalMoves"].fields?.first else { return XCTFail("Registry move receipt missing") }
-    try f.registry.arrivalVerifyMoveReceipt(receipt.key, repositoryId: before.repositoryId, resourceIdentity: resource)
-    XCTAssertEqual(receipt.value["adopted"].bool, true)
-    let project = try await f.project(); XCTAssertEqual(project.folders, [destination.path])
+    XCTAssertNotEqual(receipt.value["adopted"].bool, true)
+    XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("file.txt")), bytes)
   }
   func testUnverifiedCopyCannotAuthorAMoveAssociation() async throws {
     let f = try await Fixture.make(); defer { try? f.remove() }

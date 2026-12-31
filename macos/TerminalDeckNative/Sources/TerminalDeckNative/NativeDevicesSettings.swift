@@ -80,35 +80,25 @@ struct NativeDevicesSettings: View {
         case .notReachable: return "Not reachable right now"
         }
     }
-    /// One state per row, in full: "This Mac", "Waiting for you", "Active now" (seen in the last five minutes, or
-    /// connected now) or "Last seen <day, time>". A device's own page says it this way.
-    static func state(_ row: Row, waiting: Bool = false, now: Date = Date()) -> String {
+    /// One state per row, the phones' and the web's words (31 Dec: the same on every device): "This Mac", "Waiting for
+    /// you", "On" (seen in the last five minutes, or connected now), "Off · last seen 2 hours ago", from a day on
+    /// "Off · last seen 14 Nov 2026", or "Off" when it was never seen. The list and a device's own page say the same.
+    static func state(_ row: Row, waiting: Bool = false, now: Date = Date(), calendar: Calendar = .current) -> String {
         if row.isThisMac { return "This Mac" }
         if waiting { return waitingState }
-        if row.connectedNow { return "Active now" }
-        guard let seen = row.lastSeenMs else { return "Not seen yet" }
-        if Int64(now.timeIntervalSince1970 * 1000) - seen < activeWindowMs { return "Active now" }
-        return BackendCloudPageWords.lastSeen(seen, now: now)
+        if row.connectedNow { return "On" }
+        guard let seen = row.lastSeenMs, seen > 0 else { return "Off" }
+        let age = Int64(now.timeIntervalSince1970 * 1000) - seen
+        if age < activeWindowMs { return "On" }
+        return "Off · last seen " + (age < 86_400_000 ? CrmMirror.relativeAgo(Double(age)) : day(seen, calendar: calendar))
     }
     static func state(_ device: DevicesPage.AccountDevice, now: Date = Date()) -> String {
         state(row(device), now: now)
     }
-    /// The list's short form (18 Nov, DESIGN-settings 2): a day, never a clock time: "Last seen today", "Last seen
-    /// yesterday", "Last seen 14 Nov" (the year only when it is not this year).
-    static func shortState(_ row: Row, waiting: Bool = false, now: Date = Date(), calendar: Calendar = .current) -> String {
-        if row.isThisMac { return "This Mac" }
-        if waiting { return waitingState }
-        if row.connectedNow { return "Active now" }
-        guard let seen = row.lastSeenMs else { return "Not seen yet" }
-        if Int64(now.timeIntervalSince1970 * 1000) - seen < activeWindowMs { return "Active now" }
-        return "Last seen " + day(seen, now: now, calendar: calendar)
-    }
-    static func day(_ milliseconds: Int64, now: Date = Date(), calendar: Calendar = .current) -> String {
-        let date = Date(timeIntervalSince1970: Double(milliseconds) / 1000)
-        if calendar.isDate(date, inSameDayAs: now) { return "today" }
-        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) { return "yesterday" }
-        let style = Date.FormatStyle(timeZone: calendar.timeZone).day().month(.abbreviated)
-        return date.formatted(calendar.isDate(date, equalTo: now, toGranularity: .year) ? style : style.year())
+    /// "14 Nov 2026", as the phones write it.
+    static func day(_ milliseconds: Int64, calendar: Calendar = .current) -> String {
+        let style = Date.FormatStyle(locale: Locale(identifier: "en_GB"), calendar: calendar, timeZone: calendar.timeZone)
+        return Date(timeIntervalSince1970: Double(milliseconds) / 1000).formatted(style.day().month(.abbreviated).year())
     }
     static func symbol(_ kind: DevicesPage.Kind) -> String {
         switch kind {
@@ -225,12 +215,12 @@ struct NativeDevicesSettings: View {
     }
     /// The name already says the kind ("iPhone 13 Pro Max" needs no "iPhone" under it).
     static func nameSays(_ kind: String, _ name: String) -> Bool { name.localizedCaseInsensitiveContains(kind) }
-    /// The row's second line: "This Mac", "Active now", "Last seen 14 Nov"; the kind in front only when the name does not
-    /// say it ("Android phone · Last seen 14 Nov" for "ASAD Pixel8").
+    /// The row's second line: "This Mac", "On", "Off · last seen 2 hours ago"; the kind in front only when the name does not
+    /// say it ("Android phone · Off · last seen 14 Nov 2026" for "ASAD Pixel8").
     static func secondLine(_ row: Row, waiting: Bool = false, now: Date = Date(), calendar: Calendar = .current) -> String {
         if row.isThisMac { return "This Mac" }
         if !waiting, let line = signedOutLine(row) { return line }
-        let state = shortState(row, waiting: waiting, now: now, calendar: calendar)
+        let state = Self.state(row, waiting: waiting, now: now, calendar: calendar)
         if waiting { return state }
         let kind = kindWord(row)
         return nameSays(kind, row.name) ? state : kind + " · " + state
@@ -423,7 +413,7 @@ final class NativeDeviceRowEdits {
 }
 
 /// One device as a row (18 Nov, DESIGN-settings 2): the 28 pt picture of its REAL kind, its name, one short line
-/// ("This Mac", "Active now", "Last seen 14 Nov") and ONE quiet "…" where the row is managed in place: Rename, Sign out
+/// ("This Mac", "On", "Off · last seen 2 hours ago") and ONE quiet "…" where the row is managed in place: Rename, Sign out
 /// (this Mac: Rename only). A click on the row itself opens the device's page, as before.
 struct NativeDeviceRow: View {
     let row: NativeDevicesSettings.Row

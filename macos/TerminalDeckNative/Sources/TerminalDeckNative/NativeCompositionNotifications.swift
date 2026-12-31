@@ -52,9 +52,11 @@ final class NativeCompositionBanner: BackendOSBanner {
     }
     func show() throws { Task { try? await deliver() } }
     func close() {
-        let center = UNUserNotificationCenter.current()
-        center.removeDeliveredNotifications(withIdentifiers: [identifier])
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        if NativeOSBridge.hasApplicationBundle {
+            let center = UNUserNotificationCenter.current()
+            center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            center.removePendingNotificationRequests(withIdentifiers: [identifier])
+        }
         owner?.release(identifier); fireClosed()
     }
     func clicked(_ callback: @escaping @MainActor () -> Void) { onClick = callback }
@@ -62,7 +64,7 @@ final class NativeCompositionBanner: BackendOSBanner {
     fileprivate func fireClicked() { onClick?(); onClick = nil; fireClosed() }
     fileprivate func fireClosed() { guard !closedOnce else { return }; closedOnce = true; onClose?() }
     fileprivate func deliver() async throws {
-        guard Bundle.main.bundleIdentifier != nil else {
+        guard NativeOSBridge.hasApplicationBundle else {
             throw NativeRPCError(code: "unavailable", message: "Notifications need an app bundle.")
         }
         let center = UNUserNotificationCenter.current()

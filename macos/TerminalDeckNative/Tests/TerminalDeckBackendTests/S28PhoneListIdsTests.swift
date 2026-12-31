@@ -25,7 +25,7 @@ struct S28PhoneListIdsTests {
             let inner = Nested.Inner(id: "p-\(n)", name: "Profile \(n)", avatar: "blue", createdAt: Double(n))
             var metadata: [String: String] = [:]
             for key in 0..<6 { metadata["field-\(key)"] = "value-\(n)-\(key)" }
-            return try BackendCloudSecretsRecords.record("browser-tabs", "nested-\(n)", .browserCookies,
+            return try BackendCloudSecretsRecords.record("signing", "nested-\(n)", .browserCookies,
                 Nested(kind: "cookie", profile: inner, id: "c-\(n)", hash: "h-\(n)", bytes: n, at: at, metadata: metadata, list: [inner, inner]))
         }
     }
@@ -57,6 +57,15 @@ struct S28PhoneListIdsTests {
         let logins = try Self.logins(0..<3), alone = try Self.made(logins).values.map(\.pieceId)
         let own = try (0..<50).map { try BackendCloudSecretsRecords.record(BackendCloudBrowserData.source, "cookie-\($0)", .browserCookies, ["data": "part \($0)"]) }
         #expect(try Self.made(own + logins).values.map(\.pieceId) == alone)
+    }
+
+    /// 31 Dec, T7, SV3 and SV3b: every kind that travels in parts no phone can read is not on its list.
+    @Test(arguments: ["ai-app-settings", "browser-tabs", "deployment-history", "routine-report-history",
+                      "agent-settings", "agent-launch-settings", "custom-cli-agents", "dashboard-layouts"]) func settingsThatTravelInPiecesAreNotOnTheList(source: String) throws {
+        let logins = try Self.logins(0..<3), alone = try Self.made(logins).values.map(\.pieceId)
+        let part = BackendCloudPortableSettingsStore.Part(version: .init(hash: "h", id: "fixture", at: 1), hash: "h", bytes: 2, index: 0, count: 1, body: Data("{}".utf8))
+        let own = try BackendCloudSecretsRecords.record(source, "piece", .app, part)
+        #expect(try Self.made([own] + logins).values.map(\.pieceId) == alone)
     }
 
     /// Two of his items with the same content show one line: always the same one of the two, whichever is read first.

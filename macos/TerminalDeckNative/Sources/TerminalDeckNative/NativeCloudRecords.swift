@@ -81,8 +81,8 @@ final class NativeCloudRecords {
     private var loading: Task<Void, Never>?
     private let late = NativeCloudLateOwner()
     init() {}
-    private func builtRecords() async -> BackendCloudLeanRecords? {
-        if records == nil { await late.wait() }
+    private func builtRecords(for caller: BackendMCPCancellation) async -> BackendCloudLeanRecords? {
+        if records == nil { await late.wait(cancellation: caller) }
         return records
     }
 
@@ -193,9 +193,9 @@ final class NativeCloudRecords {
         guard records != nil || expected, await visible(), let definition = BackendCloudLeanTools.contribution.tools.first else { return [] }
         let spec = try BackendMCPTool(id: definition.id, wireName: definition.id.replacingOccurrences(of: ".", with: "_"),
                                       description: definition.description, inputSchema: definition.inputSchema.raw, tier: .read)
-        return [(spec, { _, arguments in
+        return [(spec, { context, arguments in
             guard await visible() else { throw CloudFailure.gateClosed }
-            guard let tools = await self.builtRecords()?.tools else { throw NativeCloudLateOwner.notYet }
+            guard let tools = await self.builtRecords(for: context.cancellation)?.tools else { throw NativeCloudLateOwner.notYet }
             let answer = try await tools.invoke(definition.id, arguments: CloudValue(arguments))
             return .value(answer.raw)
         })]

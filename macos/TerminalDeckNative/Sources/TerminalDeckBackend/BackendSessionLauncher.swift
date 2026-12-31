@@ -487,6 +487,12 @@ public actor BackendSessionLauncher {
             }
             if fresh, let chosenStart { launchArguments = BackendTAGLaunchArguments.explicitStart(launchArguments, provider: provider.id, mode: chosenStart) }
             else if fresh { launchArguments = BackendTAGLaunchArguments.bypassing(launchArguments, provider: provider.id) }
+            var claudeTerminalHelper = false
+            if provider.id == "claude", input.chat != true {
+                let terminal = try BackendClaudeFirstRun.terminalArguments(launchArguments, environment: account.environment,
+                    automatic: chosenStart == "auto", execSupportsHelper: manager.supportsClaudeTerminalHelper)
+                launchArguments = terminal.arguments; claudeTerminalHelper = terminal.usesHelper
+            }
             let launch = try await dependencies.confinement.resolve(command: provider.command,
                 args: launchArguments,
                 input: input, account: account, context: context)
@@ -502,10 +508,12 @@ public actor BackendSessionLauncher {
             for (name, value) in launch.environment { environment[name] = value }
             if let memory = DeckMemorySessionCenter.shared { for (name, value) in memory.launchEnvironment(environment, provider: provider.id) { environment[name] = value } }
             environment[BackendAPIAccountRecord.referenceVariable] = account.environment[BackendAPIAccountRecord.referenceVariable]
+            environment[BackendAPIAccountEnvironment.claudeTerminalHelper] = claudeTerminalHelper ? "1" : "0"
             // Also here, not only at exec: a session helper from an older install starts this spec as it is.
             environment.merge(BackendAPIAccountEnvironment.pinnedCLI) { _, pinned in pinned }
-            // L8 (11 Oct): never on Claude Code's first-run screen (BackendClaudeFirstRun; only its one flag, logged).
-            if provider.id == "claude", let line = BackendClaudeFirstRun.ensureOnboarded(configDirectory: environment["CLAUDE_CONFIG_DIR"], home: NSHomeDirectory()) {
+            // Only this session's exact folder, and consent only for an explicit Auto pick. No saved mode changes.
+            if provider.id == "claude", let line = BackendClaudeFirstRun.ensureOnboarded(configDirectory: environment["CLAUDE_CONFIG_DIR"],
+                home: NSHomeDirectory(), selectedFolder: input.cwd, automatic: chosenStart == "auto") {
                 NSLog("[claude first run] %@", line); DeckMemorySessionCenter.shared?.say(line)
             }
             if provider.id == "codex", selection.resumed, let conversationID, account.profile != nil, context.deviceBoundary == nil,
@@ -543,6 +551,7 @@ public actor BackendSessionLauncher {
                 await held.enter()
                 return try moved.get()
             }
+            if let tabKey, let keep = BackendAGSLaunchScope.keepChoice { try await keep(tabKey) }
             if let pending = BackendArrivalLaunchScope.pending { try await pending.recheck(input) }
             let arrivalReservation = try BackendArrivalB1FileAuthority.Locks().reserve(
                 [URL(fileURLWithPath: input.cwd, isDirectory: true)], arrival: false)

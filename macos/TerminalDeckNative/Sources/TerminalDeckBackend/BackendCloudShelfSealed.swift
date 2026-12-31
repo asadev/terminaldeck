@@ -140,8 +140,16 @@ public enum BackendCloudShelfSealed {
     /// them was refused, and the next one without them let go of the 1,267 pieces just sent. That went round all night.
     /// 30 Dec: the browser's own data (cookies, history) is kept in the same kind of pieces, about 1,570 of them. A phone
     /// showed each as "Saved password" with nothing to read in it, and every changed cookie read them all again. His saved
-    /// browser logins ("browser-passwords") and open tabs stay on the list.
-    static func listed(sourceId: String) -> Bool { ![BackendCloudLooseKeyFiles.looseSourceId, "instruction-secrets", BackendCloudBrowserData.source].contains(sourceId) }
+    /// browser logins ("browser-passwords") stay on the list. 31 Dec: the connected AI apps and the open tabs travel as
+    /// such pieces too ("App password" with nothing to read in it), so they are off it as well; every computer has them.
+    /// 31 Dec, SV3: so do the record of releases and the routine reports. Every step an AI wrote into the record of releases
+    /// gave all its pieces new bytes, and the whole list of 862 lines went up again at the next look, every ten minutes.
+    /// SV3b: and every other kind whose record is such a `Part`: the agents' settings and launch settings, his own AI
+    /// programs and the dashboards. A new kind that travels in parts belongs here too.
+    private static let unreadableOnAPhone: Set<String> = [BackendCloudLooseKeyFiles.looseSourceId, "instruction-secrets", BackendCloudBrowserData.source,
+        "ai-app-settings", "browser-tabs", "deployment-history", "routine-report-history",
+        "agent-settings", "agent-launch-settings", "custom-cli-agents", "dashboard-layouts"]
+    static func listed(sourceId: String) -> Bool { !unreadableOnAPhone.contains(sourceId) }
 
     /// One saved password in the words the phone shows: name, what it is for, where, and its fields.
     struct Line { let name: String; let purpose: String; let place: String?; let fields: [CloudSecretsShelfSeal.Field] }

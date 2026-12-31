@@ -1169,6 +1169,7 @@ public actor CloudSecretsService: CloudSecretsPort {
     public func setupSilently() async throws { try await recovery.setupSilently(); try await synchronizeUnlocked() }
     /// Automatic hand-over: answers one request when every check holds (see the coordinator); nil when skipped.
     public func answerAutomatically(id: String) async throws -> String? { try await recovery.answerAutomatically(id: id) }
+    public func takeLeftUnsigned() async -> Bool { await recovery.takeLeftUnsigned() }
     /// Review blocker 1: open this Mac's own copy after an interrupted set-up, then synchronise.
     public func reopenOwnCopy() async throws -> Bool {
         guard try await recovery.reopenOwnCopy() else { return false }
@@ -1350,11 +1351,11 @@ public actor CloudSecretsService: CloudSecretsPort {
     public func signOutState() async -> CloudSecretsSignOutState { await recovery.signOutState() }
     /// Write "already uploaded" only for records the cloud has read back.
     private func settle(_ adapter: CloudSecretsLogicalAdapter) async {
-        var confirmed: Set<String> = []
-        for id in await adapter.pendingOperationIds() {
-            let receipt = try? await outbox.cloudReceipt(operationId: id)
-            if receipt != nil { confirmed.insert(id) }
-        }
+        let pending = await adapter.pendingOperationIds()
+        guard !pending.isEmpty else { return }
+        let confirmed: Set<String>
+        do { confirmed = try await outbox.cloudReceived(operationIds: pending) }
+        catch { return }   // none is counted as uploaded; the next look asks again
         if !confirmed.isEmpty { await adapter.confirmed(operationIds: confirmed) }
     }
     /// Store change callbacks feed this one outbox; never a second sender or scheduler.

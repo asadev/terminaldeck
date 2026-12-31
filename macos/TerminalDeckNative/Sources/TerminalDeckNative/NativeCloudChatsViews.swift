@@ -65,6 +65,8 @@ final class NativeCloudChatReader {
     private(set) var events: [HootChatEvent] = []
     private(set) var first = 0
     private(set) var loaded = false
+    private(set) var problem: String?
+    @ObservationIgnored private var turn = UUID()
     @ObservationIgnored private var gen = 0
     @ObservationIgnored private var loadingOlder = false
     @ObservationIgnored var fetch: @MainActor (_ ref: String, _ before: Int?, _ after: Int?) async -> BackendCloudSessionsRead.ChatPage? = { ref, before, after in
@@ -78,12 +80,26 @@ final class NativeCloudChatReader {
     }
 
     func open(_ ref: String) async {
-        guard let page = await fetch(ref, nil, nil) else { loaded = true; return }
+        let mine = UUID(); turn = mine
+        events = []; first = 0; loaded = false; problem = nil
+        guard let page = await fetch(ref, nil, nil) else {
+            guard turn == mine, !Task.isCancelled else { return }
+            problem = "This conversation could not be read. Open it again to try again."
+            loaded = true
+            return
+        }
+        guard turn == mine, !Task.isCancelled else { return }
         apply(newest: page)
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(15))
-            guard !Task.isCancelled, let next = await fetch(ref, nil, first + events.count) else { continue }
-            if next.gen != gen { apply(newest: await fetch(ref, nil, nil) ?? next); continue }
+            guard !Task.isCancelled, turn == mine, let next = await fetch(ref, nil, first + events.count) else { continue }
+            guard !Task.isCancelled, turn == mine else { return }
+            if next.gen != gen {
+                let newest = await fetch(ref, nil, nil) ?? next
+                guard turn == mine, !Task.isCancelled else { return }
+                apply(newest: newest)
+                continue
+            }
             let known = Set(events.map(\.id))
             events += next.events.filter { !known.contains($0.id) }
         }
@@ -95,9 +111,56 @@ final class NativeCloudChatReader {
         guard hasOlder, !loadingOlder else { return }
         loadingOlder = true
         defer { loadingOlder = false }
-        guard let page = await fetch(ref, first, nil), page.gen == gen else { return }
+        let mine = turn
+        guard let page = await fetch(ref, first, nil), page.gen == gen, turn == mine, !Task.isCancelled else { return }
         first = page.first
         events = page.events + events
+    }
+}
+
+/// The Cloud file manager opens the existing paged message reader. It never draws file facts,
+/// raw event records, paths or sizes in place of the saved conversation.
+struct NativeCloudSavedConversation: View {
+    let item: BackendCloudContents.Item
+    @State private var reader = NativeCloudChatReader()
+    private var ref: String { String(item.id.dropFirst("sessions|".count)) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: DeckTokens.Spacing.s12) {
+            Text(BackendCloudChatsContents.displayName(item.name)).font(DeckTokens.Typography.section)
+                .padding(.horizontal, DeckTokens.Spacing.s16)
+            if let machine = NativeCloudChats.shared.row(ref: ref) {
+                Text(NativeCloudChats.runsOn(machine.machineName ?? "another device",
+                    on: machine.machineOn != false, closed: machine.closedAt != nil))
+                    .font(DeckTokens.Typography.callout).foregroundStyle(DeckTokens.textSecondary)
+                    .padding(.horizontal, DeckTokens.Spacing.s16)
+            }
+            NativeCloudChatMessages(reader: reader, ref: ref)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task(id: ref) { await reader.open(ref) }
+    }
+}
+
+/// A saved original has no service session ref. Its messages still use the same conversation views.
+struct NativeCloudSavedArchive: View {
+    let item: BackendCloudContents.Item
+    let opened: NativeCloudOpened?
+    var body: some View {
+        VStack(alignment: .leading, spacing: DeckTokens.Spacing.s12) {
+            Text(BackendCloudChatsContents.displayName(item.name)).font(DeckTokens.Typography.section)
+            if let opened, opened.itemId == item.id {
+                if let line = opened.line { Text(line).foregroundStyle(DeckTokens.textSecondary) }
+                let readable = (opened.conversation ?? []).filter(NativeCloudChatReader.shown)
+                let messages = SavedConversationDisplay.visibleIndices(readable.map { $0.record.value["text"].string ?? "" }).map { readable[$0] }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        ForEach(messages) { event in NativeCloudChatMessage(event: event) }
+                    }
+                }
+            } else { Text("Reading conversation…").foregroundStyle(DeckTokens.textSecondary) }
+        }
+        .padding(.horizontal, DeckTokens.Spacing.s16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -298,7 +361,13 @@ struct NativeCloudChatMessages: View {
     var body: some View {
         let readable = reader.events.filter(NativeCloudChatReader.shown)
         let shown = SavedConversationDisplay.visibleIndices(readable.map { $0.record.value["text"].string ?? "" }).map { readable[$0] }
-        if terminal || (reader.loaded && shown.isEmpty) {
+        if let problem = reader.problem {
+            Text(problem).font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !reader.loaded {
+            Text("Reading conversation…").font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if terminal || (reader.loaded && shown.isEmpty) {
             Text(terminal ? "A terminal, nothing to read." : "Nothing to read yet.")
                 .font(.callout).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -9,6 +9,46 @@ import TerminalDeckNativeCore
 /// A stand-in service plays the Servers note's "Contract for the Mac".
 @Suite("Cloud chats: the Mac's sessions and their chats go up as they grow")
 struct CloudChatsTests {
+    @Test func aSavedRawOriginalDrawsMessagesInsteadOfItsStorageRecords() throws {
+        let raw = Data((Self.user(1) + Self.toolTraffic(1) + Self.assistant(1)).utf8)
+        let events = BackendCloudChatsReadable.savedEvents(raw, conversation: "fixture-original")
+        #expect(events.map { $0.record.value["text"].string } == ["question 1", "answer 1"])
+        #expect(events.map(\.record.kind) == [.user, .message])
+        let snapshot = NativeRPCValue.object([
+            .init("conversationId", .string("fixture-original")),
+            .init("events", .array(events.map(\.wireValue)))])
+        let reopened = BackendCloudChatsReadable.savedEvents(try snapshot.encodedJSON(), conversation: "fixture-original")
+        #expect(reopened.map { $0.record.value["text"].string } == ["question 1", "answer 1"])
+    }
+    @Test func cloudPageUsesTheSessionNameAndConversationWriteDate() throws {
+        let row = BackendCloudSessionsRead.Row(ref: "saved-ref", name: "Read /Users/example/work/file",
+            lastUsedAt: 10, project: nil, ai: "codex", machineName: "Sample Mac", machineOn: false, sessionId: "tab-one")
+        let item = try #require(BackendCloudChatsContents.items([row], names: ["tab-one": "Release plan"], changes: ["tab-one": 90]).first)
+        #expect(item.name == "Release plan")
+        #expect(item.changedAt == 90 && item.canOpen)
+        var raw = item
+        raw.name = "Read /Users/example/file"
+        #expect(BackendCloudChatsContents.displayName(raw.name) == "Chat")
+        #expect(BackendCloudManagerWords.size(item).isEmpty)
+        #expect(BackendCloudChatsContents.items([row]).first?.name == "Chat")
+        var json = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(row)) as? [String: Any])
+        json["readable"] = false
+        let unreadable = try JSONDecoder().decode(BackendCloudSessionsRead.Row.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(BackendCloudChatsContents.items([unreadable]).isEmpty, "an offline device is listed only with a readable conversation")
+    }
+
+    @Test func changedMeansTheConversationWriteRatherThanTabSelection() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("chat.jsonl")
+        try Data("fixture message".utf8).write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: file.path)
+        let row = BackendCloudChats.Row(sessionId: "tab-one", name: "Release plan", lastUsedAt: 200_000)
+        let dated = BackendCloudChats.dated(.init(row: row, source: .init(raw: file)))
+        #expect(dated.row.lastUsedAt == 100_000)
+        #expect(BackendCloudChats.dated(.init(row: row, source: .none)).row.lastUsedAt == 200_000)
+    }
     /// The contract's service, kept small: one machine, its list, each stream's bytes, tail parts and pieces.
     final class FakeService: @unchecked Sendable {
         struct Held { var gen = 1; var bytes = Data(); var pieced = 0; var pieces: [Int] = []; var tail: [Int] = [] }
@@ -173,6 +213,26 @@ struct CloudChatsTests {
         #expect(await uploader.round([Self.listed(history)]) == .idle)
         #expect(await uploader.round([Self.listed(history)]) == .idle)
         #expect(service.calls.count == count)
+    }
+
+    /// Idle load (31 Dec): a round with nothing new writes nothing; what changed is written, and a lost file comes back.
+    @Test("What is kept is written only when it changed")
+    func keptOnlyWhenChanged() async throws {
+        let service = FakeService(), dir = Self.folder(), history = dir.appendingPathComponent("c1.jsonl")
+        let kept = dir.appendingPathComponent("state/state.json")
+        func number() throws -> UInt64 { try #require((try FileManager.default.attributesOfItem(atPath: kept.path)[.systemFileNumber] as? NSNumber)?.uint64Value) }
+        try Self.user(1).write(to: history, atomically: true, encoding: .utf8)
+        let uploader = BackendCloudChatsUploader(send: service.send, directory: dir.appendingPathComponent("state"))
+        _ = await uploader.round([Self.listed(history)]); _ = await uploader.round([Self.listed(history)])
+        let first = try number()
+        _ = await uploader.round([Self.listed(history)]); _ = await uploader.catchUpStep([Self.listed(history)])
+        #expect(try number() == first)
+        try Self.append(Self.user(2), to: history)
+        _ = await uploader.round([Self.listed(history)])
+        #expect(try JSONDecoder().decode(BackendCloudChatsUploader.State.self, from: Data(contentsOf: kept)) == (await uploader.state))
+        try FileManager.default.removeItem(at: kept)
+        _ = await uploader.round([Self.listed(history)])
+        #expect(FileManager.default.fileExists(atPath: kept.path))
     }
 
     @Test("A crash after the service took a tick resumes from what it holds; a lost answer sends the same tick again")

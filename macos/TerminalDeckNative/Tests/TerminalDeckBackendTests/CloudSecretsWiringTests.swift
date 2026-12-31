@@ -7,6 +7,24 @@ import TerminalDeckNativeCore
 @Suite("Cloud saved passwords — lane A's wiring")
 @MainActor
 struct CloudSecretsWiringTests {
+    @Test func keyFileShowUsesTheProtectedGraphAndStopsAfterSeal() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cloud-show-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home"), folder = home.appendingPathComponent("keys")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("fixture key text".utf8).write(to: folder.appendingPathComponent("fixture.pem"))
+        let files = BackendCloudLooseKeyFiles(stateRoot: root.appendingPathComponent("state"), paths: {
+            try .init(anchors: [.init(identity: PortablePath(anchor: .home), localPath: home.path)])
+        }, roots: { [folder.path] }, requireWriter: {})
+        let w = try await made(stores: [files])
+        await w.graph.perform(.setup)
+        let records = try await files.capture()
+        let record = try #require(records.first { $0.payload.raw["path"]["segments"].elements?.last?.string == "fixture.pem" })
+        #expect(await w.graph.revealValue(sourceId: "key-files", recordId: record.recordId) == "fixture key text")
+        await w.graph.seal()
+        do { _ = try await w.graph.revealKeyFile(recordId: record.recordId); Issue.record("a sealed graph cannot show a key file") }
+        catch CloudFailure.secretsLocked { }
+    }
     private struct Wired {
         let graph: BackendCloudSecretsGraph
         let client: CloudSecretsFixtureClient
@@ -19,7 +37,8 @@ struct CloudSecretsWiringTests {
     /// page's question and refuses the unlock's check the way `recoverAfterVerifiedCloudUnlock()` does.
     private func made(stores: [any CloudSecretsLogicalStore] = [WiringStore(sourceId: "api", domain: .apiKey)],
                       standing: WiringStanding = WiringStanding(), log: CloudSecretsLog = .none,
-                      turnsOnBySelf: Bool = false) async throws -> Wired {
+                      turnsOnBySelf: Bool = false,
+                      pause: @escaping @Sendable (Int64) async -> Void = { try? await Task.sleep(for: .milliseconds($0)) }) async throws -> Wired {
         let server = CloudSecretsFixtureServer(), client = try await CloudSecretsFixtureClient(server: server)
         let outbox = WiringOutbox(), changes = WiringCounter(), restores = WiringCounter()
         let graph = try BackendCloudSecretsGraph(recovery: client.coordinator, content: client.content, policy: client.policy,
@@ -33,7 +52,7 @@ struct CloudSecretsWiringTests {
                 case .cannotCheck(let owners): throw BackendCloudRecoveryCannotCheck(owners: owners)
                 case .notConverted(let owners): throw BackendCloudRecoveryNotConverted(owners: owners)
                 }
-            }, localStanding: { standing.get() }, changed: { changes.add() }, turnsOnBySelf: turnsOnBySelf, log: log)
+            }, localStanding: { standing.get() }, changed: { changes.add() }, turnsOnBySelf: turnsOnBySelf, log: log, pause: pause)
         return Wired(graph: graph, client: client, outbox: outbox, changes: changes, restores: restores)
     }
     /// An account whose ports seal the graph, as the app's assembly does.
@@ -424,6 +443,73 @@ struct CloudSecretsWiringTests {
         #expect(await w.graph.page().gapKinds.isEmpty)
         #expect(lines.all().allSatisfy(CloudSecretsLog.safe))
     }
+    /// 31 Dec (row 27): the kind's store has the key not in hand for a moment: no failed save, no line, nothing on the page.
+    @Test func aKeyThatIsAwayForAMomentIsNoFailedSave_fin31() async throws {
+        let mode = WiringWaitMode(), lines = WiringSeen()
+        let w = try await made(stores: [WiringWaitingStore(sourceId: "api", domain: .apiKey, mode: mode)], log: CloudSecretsLog { lines.add($0) }, pause: { _ in })
+        await w.graph.perform(.setup)
+        mode.set(.lockedOnce)
+        await w.graph.syncNow()
+        #expect(mode.get() == .saves, "it was asked while the key was away")
+        #expect(await w.graph.page().gapKinds.isEmpty)
+        #expect(!lines.all().contains { $0.contains("saving API keys did not finish") })
+    }
+    /// 31 Dec (row 30): a save that met a passing hindrance is done again by itself, and the log says that it works again.
+    @Test(.timeLimit(.minutes(1))) func passingSavesKeepTheirPlaceBeyondFourTries() async throws {
+        let mode = WiringWaitMode(), attempts = WiringCounter()
+        let recovered = AsyncStream<Void>.makeStream()
+        let w = try await made(stores: [WiringWaitingStore(sourceId: "api", domain: .apiKey, mode: mode)],
+            log: CloudSecretsLog { line in if line.contains("saving API keys works again") { recovered.continuation.yield() } },
+            pause: { milliseconds in
+                if milliseconds >= 30_000 {
+                    attempts.add()
+                    if attempts.count() >= 5 { mode.set(.saves) }
+                }
+            })
+        await w.graph.perform(.setup)
+        mode.set(.fails)
+        await w.graph.syncNow()
+        for await _ in recovered.stream { break }
+        #expect(attempts.count() >= 5)
+        #expect(await w.graph.page().gapKinds.isEmpty)
+        await w.graph.seal()
+        recovered.continuation.finish()
+    }
+
+    @Test(.timeLimit(.minutes(1))) func aPassingFailureRetriesEvenWhenItsPreviousFailureWasNotPassing() async throws {
+        let mode = WiringWaitMode()
+        let recovered = AsyncStream<Void>.makeStream()
+        let w = try await made(stores: [WiringWaitingStore(sourceId: "api", domain: .apiKey, mode: mode)],
+            log: CloudSecretsLog { line in if line.contains("saving API keys works again") { recovered.continuation.yield() } },
+            pause: { milliseconds in if milliseconds >= 30_000 { mode.set(.saves) } })
+        await w.graph.perform(.setup)
+        mode.set(.permanent)
+        await w.graph.syncNow()
+        #expect(!(await w.graph.page().gapKinds.isEmpty))
+        mode.set(.fails)
+        await w.graph.syncNow()
+        for await _ in recovered.stream { break }
+        #expect(await w.graph.page().gapKinds.isEmpty)
+        await w.graph.seal()
+        recovered.continuation.finish()
+    }
+
+    @Test func aPassingFailureIsDoneAgainByItselfAndSaysSo_fin31() async throws {
+        let mode = WiringWaitMode(), lines = WiringSeen()
+        let w = try await made(stores: [WiringWaitingStore(sourceId: "api", domain: .apiKey, mode: mode)], log: CloudSecretsLog { lines.add($0) },
+            pause: { ms in
+                if ms == 30_000 { mode.set(.saves) } else if ms > 5_000 { try? await Task.sleep(for: .seconds(3600)) }
+            })
+        await w.graph.perform(.setup)
+        mode.set(.fails)
+        await w.graph.syncNow()
+        for _ in 0..<200 where !lines.all().contains(where: { $0.contains("saving API keys works again") }) { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(lines.all().filter { $0.contains("saving API keys did not finish") }.count == 1)
+        #expect(lines.all().filter { $0.contains("saving API keys works again") }.count == 1)
+        #expect(await w.graph.page().gapKinds.isEmpty)
+        #expect(lines.all().allSatisfy(CloudSecretsLog.safe))
+        await w.graph.seal()
+    }
     @Test func oneUnreadableKindDoesNotBlameOrBlockTheOtherEightAndRetriesOnlyTheMissingRegistration() async throws {
         let failing = WiringFlag(), lines = WiringSeen()
         failing.set(true)
@@ -620,7 +706,9 @@ private struct WiringWaitingStore: CloudSecretsLogicalStore {
     let mode: WiringWaitMode
     func capture() async throws -> [CloudSecretRecord] {
         switch mode.get() {
+        case .permanent: throw CloudFailure.invalidRequest
         case .fails: throw CloudFailure.unavailable
+        case .lockedOnce: mode.set(.saves); throw CloudFailure.secretsLocked
         case .filesWaiting: throw BackendCloudFilesWaiting()
         case .ownerNotReady: throw BackendCloudOwnerNotReady()
         case .saves: return []
@@ -632,7 +720,7 @@ private struct WiringWaitingStore: CloudSecretsLogicalStore {
 }
 
 private final class WiringWaitMode: @unchecked Sendable {
-    enum Mode: Sendable { case fails, filesWaiting, ownerNotReady, saves }
+    enum Mode: Sendable { case fails, permanent, lockedOnce, filesWaiting, ownerNotReady, saves }
     private let lock = NSLock()
     private var value: Mode = .saves
     func set(_ next: Mode) { lock.withLock { value = next } }

@@ -142,6 +142,13 @@ struct ChatSessionsVisibleTests {
         #expect(try BackendDeckCoreCatalogueBuiltins.requireSession(surface: surface, context: context(caller), id: "commander", message: true)["id"].string == "commander")
         #expect(throws: NativeRPCError.self) { try BackendDeckCoreCatalogueBuiltins.requireSession(surface: surface, context: context(caller), id: "commander") }
         #expect(!BackendSessionDirectory.permits(rows[2], rows: rows, caller: caller, message: true))
+        // 31 Dec: the answer says that a session is left out, and never which one.
+        #expect(listed.value["notListed"].number == 1)
+        #expect(listed.value["notListedNote"].string?.hasPrefix("1 more open session on this Mac is not in this list") == true)
+        #expect(!listed.value.compact.contains("/private"))
+        #expect(BackendSessionDirectory.leftOut(Array(rows.prefix(2)), folder: nil, caller: caller) == nil)
+        #expect(BackendSessionDirectory.leftOut(rows, folder: "/deck", caller: caller) == nil, "a list of one folder is that folder's")
+        #expect(BackendSessionDirectory.leftOut(rows, folder: nil, caller: .local) == nil)
         let task = BackendDeckCoreSecurityCaller(kind: .session, tiers: [.read, .act], sessionID: "decker", projectRoot: "/deck", taskProject: "/deck")
         #expect(!BackendSessionDirectory.permits(rows[1], rows: rows, caller: task, message: true))
     }

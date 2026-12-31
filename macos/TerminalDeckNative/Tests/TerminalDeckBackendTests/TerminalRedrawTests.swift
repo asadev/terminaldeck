@@ -849,6 +849,138 @@ final class TerminalRedrawTests: XCTestCase {
         XCTAssertFalse(seen.all.contains { $0.hasPrefix("\u{1b}[?2026h\u{1b}[H") }, "no drawing for a size in between was shown")
     }
 
+    // MARK: Claude Code in a plain terminal (31 Dec)
+
+    /// As above, with a text box; it asks for the focus while it runs, and ends at a "q".
+    private static let byHand = #"""
+    $| = 1;
+    sub draw { my ($r, $c) = split / /, `stty size`; chomp $c; my @l;
+        for my $n (1..40) { my $t = "answer $n " . ("word$n " x 20); push @l, substr($t, 0, $c - 1, "") while length $t; }
+        push @l, "\xe2\x94\x80" x $c, "\xe2\x9d\xaf ", "\xe2\x94\x80" x $c, "  status";
+        my $k = $r - 1; my $n = @l < $k ? @l : $k; @l = @l[@l - $n .. $#l];
+        print "\e[?2026h" . ($_[0] ? "\e[H" . ("\e[2K\e[1B" x $r) . "\e[H" : "") . join("\r\n", @l) . "\r\n\e[2C\e[3A\e[?2026l"; }
+    system("stty -echo"); print "\e[?1004h"; $SIG{WINCH} = sub { draw(1) }; draw(0);
+    while (1) { my $n = sysread(STDIN, my $b, 1); next unless defined $n; last if !$n || $b eq "q"; }
+    print "\e[3B\e[?1004l\r\n";
+    """#
+
+    func testClaudeCodeStartedByHandInAPlainTerminalIsCleanToo() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("redraw-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let script = folder.appendingPathComponent("draws.pl")
+        try Self.byHand.write(to: script, atomically: true, encoding: .utf8)
+        let seen = Seen()
+        let manager = BackendPTYManager(inheritedEnvironment: [:], onEvent: { if case .data(_, let text) = $0 { seen.add(text) } })
+        manager.enableCleanRedraws()
+        addTeardownBlock { manager.beginShutdown(); _ = await manager.drain(timeoutMilliseconds: 2_000) }
+        let id = try manager.create(.init(cwd: folder.path, provider: "shell"), spawn: .init(provider: "shell", command: "/bin/sh",
+            args: ["-c", "echo ready; read go; /usr/bin/perl '\(script.path)'; while read line; do echo \"shell $line\"; done"], path: "/usr/bin:/bin")).id
+        let pid = try XCTUnwrap(manager.pidOf(id))
+        func sized(_ cols: Int, _ rows: Int) async throws -> (cols: Int, rows: Int, screen: Bool, rest: String)? {
+            try manager.resize(id, cols: cols, rows: rows)
+            _ = await manager.cleanScreen(id)
+            try await TerminalHandoffTests.wait { BackendPTYManager.terminalSize(ofProgram: pid) == .init(cols: cols, rows: rows) }
+            return seen.all.compactMap(BackendTerminalRedraw.readMark).last
+        }
+        func assertOnce(_ screen: String, _ cols: Int, _ rows: Int, line: UInt = #line) {
+            let probe = BackendTerminalProbe(cols: cols, rows: rows); probe.feed(screen)
+            let text = Self.text(probe)
+            XCTAssertEqual((1...40).filter { n in Self.count("answer \(n) ", in: text) != 1 }, [], "\(cols)x\(rows)\n" + text.joined(separator: "\n"), line: line)
+        }
+        try await TerminalHandoffTests.wait { (manager.scrollbackText(id) ?? "").contains("ready") }
+        // The shell itself: its size alone, as ever.
+        for (cols, rows) in [(80, 24), (90, 24)] {
+            let mark = try await sized(cols, rows)
+            XCTAssertNotEqual(mark?.screen, true)
+        }
+        try manager.write(id, data: "go\n")
+        try await TerminalHandoffTests.wait { (manager.scrollbackText(id) ?? "").contains("answer 40") }
+        for (cols, rows) in [(60, 30), (90, 30), (60, 30), (90, 30)] {
+            let found = try await sized(cols, rows), mark = try XCTUnwrap(found)
+            XCTAssertEqual(mark.cols, cols); XCTAssertEqual(mark.rows, rows); XCTAssertTrue(mark.screen)
+            assertOnce(mark.rest, cols, rows); assertOnce(manager.remount(id), cols, rows)
+        }
+        // It ended: the shell is asked for no drawing, and what it left stays clean.
+        try manager.write(id, data: "q\n")
+        try await Task.sleep(for: .milliseconds(300))
+        let begun = ContinuousClock.now
+        _ = try await sized(70, 30)
+        XCTAssertLessThan(ContinuousClock.now - begun, .seconds(1), "nobody waits for a drawing")
+        assertOnce(manager.remount(id), 70, 30)
+        try manager.write(id, data: "here\n")
+        try await TerminalHandoffTests.wait { manager.remount(id).contains("shell here") }
+    }
+
+    /// A terminal of the Servers page: Claude Code on that server.
+    private final class ServerShell: BackendServersShell, @unchecked Sendable {
+        private let lock = NSLock()
+        private var listener: (@Sendable (String) -> Void)?, given: [String] = []
+        var sizes: [String] { lock.withLock { given } }
+        func onData(_ listener: @escaping @Sendable (String) -> Void) -> BackendServersUnsubscribe { lock.withLock { self.listener = listener }; return {} }
+        func onClose(_ listener: @escaping @Sendable () -> Void) -> BackendServersUnsubscribe { {} }
+        func write(_ data: String) {}
+        func close() {}
+        var draws = false
+        func resize(_ size: BackendServersTerminalSize) {
+            lock.withLock { given.append("\(size.cols)x\(size.rows)") }
+            if draws { say(Self.drawing(size.cols, size.rows, again: true)) }
+        }
+        func say(_ text: String) { lock.withLock { listener }?(text) }
+        static func drawing(_ cols: Int, _ rows: Int, again: Bool) -> String {
+            let line = String(repeating: "\u{2500}", count: cols)
+            var all: [String] = []
+            for number in 1...40 {
+                var rest = Substring("answer \(number) " + String(repeating: "word\(number) ", count: 20))
+                while !rest.isEmpty { all.append(String(rest.prefix(cols - 1))); rest = rest.dropFirst(cols - 1) }
+            }
+            all += [line, "\u{276f} ", line, "  status"]
+            return "\u{1b}[?2026h" + (again ? "\u{1b}[H" + String(repeating: "\u{1b}[2K\u{1b}[1B", count: rows) + "\u{1b}[H" : "")
+                + all.suffix(rows - 1).joined(separator: "\r\n") + "\r\n\u{1b}[2C\u{1b}[3A\u{1b}[?2026l"
+        }
+    }
+    func testClaudeCodeInATerminalOnAServerIsCleanToo() async throws {
+        let shell = ServerShell(), screen = BackendServersShadowScreen(cols: 90, rows: 30), events = BackendServersShellEvents(), redraws = BackendServersShellRedraws()
+        redraws.add("a", shell: shell, screen: screen, events: events)
+        _ = shell.onData { redraws.received("a", $0, screen: screen) }
+        let seen = Seen(), reading = Task { for await event in events.stream { if case .data(let text) = event { seen.add(text) } } }
+        defer { reading.cancel() }
+        // Its shell: the size at once, and nothing else.
+        shell.say("ready $ ")
+        redraws.resize("a", .init(cols: 80, rows: 30), shell: shell, screen: screen)
+        XCTAssertEqual(shell.sizes, ["80x30"])
+        shell.say("\u{1b}[?1004h" + ServerShell.drawing(80, 30, again: false)); shell.draws = true
+        for cols in [60, 90, 60] {
+            redraws.resize("a", .init(cols: cols, rows: 30), shell: shell, screen: screen)
+            try await TerminalHandoffTests.wait { seen.all.compactMap(BackendTerminalRedraw.readMark).last.map { $0.cols == cols && $0.screen } == true }
+            let mark = try XCTUnwrap(seen.all.compactMap(BackendTerminalRedraw.readMark).last)
+            let probe = BackendTerminalProbe(cols: cols, rows: 30); probe.feed(mark.rest)
+            let text = Self.text(probe)
+            XCTAssertEqual((1...40).filter { n in Self.count("answer \(n) ", in: text) != 1 }, [], "\(cols)\n" + text.joined(separator: "\n"))
+        }
+        XCTAssertEqual(Array(shell.sizes.dropFirst()), ["60x1000", "60x30", "90x1000", "90x30", "60x1000", "60x30"])
+    }
+
+    /// What tells it, as Claude Code 2.1.355 was recorded on 31 Dec: the focus is asked for and the cursor is in the text box.
+    /// Behind its end, or when its ssh connection broke, the cursor is in the shell's line under the box.
+    func testOnlyTheTextBoxWithTheCursorInItIsClaudeCode() {
+        let line = String(repeating: "\u{2500}", count: 60), page = ["\u{23fa} All steps are done.", "", line, "\u{276f} ", line, "  bypass permissions on"].joined(separator: "\r\n")
+        func isClaude(_ text: String, knew: Bool = false) -> Bool {
+            let sheet = BackendTerminalRedraw.Sheet(cols: 60, rows: 20)
+            var modes = BackendTerminalModes()
+            sheet.terminal.feed(text: text); modes.scan(Array(text.utf8))
+            return BackendTerminalRedraws.isClaude(sheet.terminal, modes, knew: knew)
+        }
+        let focus = "\u{1b}[?1004h", back = "\r\n\u{1b}[2C\u{1b}[3A"
+        XCTAssertTrue(isClaude(focus + page + back))
+        XCTAssertFalse(isClaude(page + back), "a page with such a box, shown by something else")
+        XCTAssertFalse(isClaude(focus + page + back + "\u{1b}[3B\u{1b}[?1004l\r\nbash-3.2$ ", knew: true))
+        XCTAssertFalse(isClaude(focus + page + back + "\u{1b}[3B\r\nConnection closed.\r\nbash-3.2$ ", knew: true))
+        XCTAssertFalse(isClaude(focus + "fish> "))
+        XCTAssertTrue(isClaude(focus + "Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No", knew: true), "its question instead of the box")
+        XCTAssertFalse(isClaude(focus + "Do you want to proceed?\r\n \u{276f} 1. Yes\r\n   2. No"))
+    }
+
     private final class Seen: @unchecked Sendable {
         private let lock = NSLock(); private var texts: [String] = []
         func add(_ text: String) { lock.withLock { texts.append(text) } }

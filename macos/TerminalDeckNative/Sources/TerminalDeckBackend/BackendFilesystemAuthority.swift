@@ -56,11 +56,12 @@ public struct BackendFilesystemAuthority: Sendable {
         return url
     }
 
-    /// True when this caller is an access key and one of these spellings of the same file names a secret file. Every reader
+    /// True when this caller is an access key and one of these spellings of the same file names a secret file, or
+    /// the file is nothing but a secret under a plain name (the caller may read it by then). Every reader
     /// that hands out a file's content asks, with the path as it was written and the real one.
     public func closedToKey(_ paths: [String], context: NativeRPCContext) async throws -> Bool {
         guard let closed = try await scope(context).keyClosed else { return false }
-        return paths.contains(where: closed.closes)
+        return paths.contains(where: closed.closes) || paths.contains(where: BackendKeyClosedFiles.holdsOnlyASecret)
     }
     public func refuseClosedToKey(_ paths: [String], context: NativeRPCContext) async throws {
         guard try await closedToKey(paths, context: context) else { return }

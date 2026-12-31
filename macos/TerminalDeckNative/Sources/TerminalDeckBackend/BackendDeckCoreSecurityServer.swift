@@ -88,7 +88,7 @@ public actor BackendDeckCoreSecurityServer {
     /// Answers of calls that took longer than their caller could wait.
     public nonisolated let lateAnswers = BackendDeckCoreLateAnswers()
     /// The app's own version, as its About window shows it.
-    static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    static let appVersion = BackendAppVersion.current
     private var epoch = 0
     private struct RequestKey: Hashable { let caller: String; let requestID: String }
     /// Several apps may share one key and each numbers its own requests 1, 2, 3: one number can be open more than once.
@@ -348,12 +348,15 @@ public actor BackendDeckCoreSecurityServer {
             }
             return .json(.object([.init("jsonrpc", .string("2.0")), .init("id", id), .init("result", wire)]))
         }
-        // 27 Dec: during the app's start a list or a call waits for the whole tool set. Through the relay only as long as
+        // 27 Dec: during the app's start a list waits for the whole tool set. 31 Dec: a call only for its own tool. Through the relay only as long as
         // its caller still listens; that time counts like the time the relay held it.
         var held = headers[BackendMCPRoad.heldHeader]
         if let toolSet, !toolSet.isOpen, method == "tools/list" || method == "tools/call" {
             let arrived = ContinuousClock.now
-            await toolSet.wait(atMost: grant.via == "internet" ? BackendMCPRoad.seconds(held: held) - BackendMCPRoad.margin : nil, cancellation: scope)
+            let most = grant.via == "internet" ? BackendMCPRoad.seconds(held: held) - BackendMCPRoad.margin : nil
+            if method == "tools/call", let name = message["params"]["name"].string {
+                await toolSet.waitForCall(to: name, arguments: message["params"]["arguments"], in: control, atMost: most, cancellation: scope)
+            } else { await toolSet.wait(atMost: most, cancellation: scope) }
             let waited = arrived.duration(to: .now).components
             held = String((held.flatMap(Double.init) ?? 0) + Double(waited.seconds) * 1000 + Double(waited.attoseconds) / 1e15)
         }

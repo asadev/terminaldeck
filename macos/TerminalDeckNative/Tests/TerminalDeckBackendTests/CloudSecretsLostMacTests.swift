@@ -170,6 +170,53 @@ struct CloudSecretsLostMacTests {
         #expect(try await mini.client.coordinator.keyChange() == .rotated)
     }
 
+    // A read fault must never be treated as an empty record during a key change.
+    @Test func aKeyChangeNeverReplacesSettingsWhoseRecordCannotBeRead() async throws {
+        let server = CloudSecretsFixtureServer()
+        await server.useFriendlyNames([:])
+        let mini = try await mac(server)
+        let other = try await device(server, .macos, name: "Fixture computer")
+        let lost = try await device(server, .macos, name: "Fixture lost computer")
+        try await handOver(mini, other)
+        try await handOver(mini, lost)
+        _ = try await mini.client.coordinator.setAskOnNewDevice(true)
+        _ = try await mini.client.coordinator.setPhonesOff(true)
+        let kept = try #require(await mini.client.local.book)
+        let notes = SealedNotes()
+        await mini.client.coordinator.use(log: CloudSecretsLog { notes.add($0) })
+        await server.signOutKeyHolder(lost.registration.deviceId, name: "Fixture lost computer")
+        // Planning reads the record; the next read (before marking the copies) fails. Writes would still succeed.
+        await mini.client.local.failBookRead(after: 1)
+        await #expect(throws: (any Error).self) { try await mini.client.coordinator.keyChange() }
+        #expect(await server.rotations == 0)
+        #expect(await mini.client.local.book == kept)
+        #expect(await mini.client.coordinator.askOnNewDevice())
+        #expect(await mini.client.coordinator.phonesOff())
+        #expect(notes.lines.count == 1)
+        #expect(notes.lines.first?.contains("kept it unchanged") == true)
+        #expect(notes.lines.allSatisfy { CloudSecretsLog.safe($0) })
+        await mini.client.local.failBookRead(after: nil)
+        #expect(try await mini.client.coordinator.keyChange() == .rotated)
+        let after = try #require(await mini.client.local.book)
+        #expect(after.askOnNewDevice == kept.askOnNewDevice && after.policyAt == kept.policyAt)
+        #expect(after.phonesOff == kept.phonesOff && after.phonesOffAt == kept.phonesOffAt)
+    }
+
+    @Test func unknownSettingsUseTheStricterReadingWithoutOverwritingTheRecord() async throws {
+        let server = CloudSecretsFixtureServer()
+        let mini = try await mac(server)
+        let kept = await mini.client.local.book
+        #expect(await mini.client.coordinator.askOnNewDevice() == false)
+        #expect(await mini.client.coordinator.phonesOff() == false)
+        await mini.client.local.failBookRead(after: 0)
+        #expect(await mini.client.coordinator.askOnNewDevice())
+        #expect(await mini.client.coordinator.phonesOff())
+        #expect(await mini.client.local.book == kept)
+        await mini.client.local.failBookRead(after: nil)
+        #expect(await mini.client.coordinator.askOnNewDevice() == false)
+        #expect(await mini.client.coordinator.phonesOff() == false)
+    }
+
     // 5b. The Cloud takes the key change and the read-back after it fails, on the only Mac he has left: the new key is
     //     only in the copy this Mac sealed for itself. The next look opens that copy; the old key stays archived.
     @Test func aKeyChangeThatStoppedAfterTheCloudTookItIsFinishedFromItsOwnCopy() async throws {

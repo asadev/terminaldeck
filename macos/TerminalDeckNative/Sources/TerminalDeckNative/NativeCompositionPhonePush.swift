@@ -103,8 +103,8 @@ final class NativePhonePushWatcher {
         }
         guard let meta else { return nil }
         let provider = meta.provider.isEmpty ? "Agent" : meta.provider.prefix(1).uppercased() + meta.provider.dropFirst()
-        let title = meta.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = BackendSessionShownNames.shared.title(meta)
         return .init(kind: asking ? .needsYou : .finished, session: meta.id, agent: agent ?? provider,
-                     title: title.isEmpty ? URL(fileURLWithPath: meta.cwd).lastPathComponent : title, folder: meta.cwd, preview: preview)
+                     title: title, folder: meta.cwd, preview: preview)
     }
 }

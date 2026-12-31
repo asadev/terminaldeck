@@ -323,7 +323,8 @@ extension BackendDeckToolsMachinesDevices {
         let boot = try await service.boot(id)
         guard boot["ok"].bool == true else { throw NativeRPCError(code: "device-fault", message: "\(made["name"].string ?? "The simulator") was made (\(id)) but did not start. " + (boot["message"].string ?? "")) }
         let details = try await service.open(id)
-        let value = S.object(["id": .string(id), "started": .bool(true), "created": made, "device": details, "note": .string(BackendDeckDeviceStart.screenLater)])
+        var value = S.object(["id": .string(id), "started": .bool(true), "created": made, "device": details])
+        if let note = BackendDeckDeviceStart.note(boot) { value = value.setting("note", .string(note)) }
         return .init(S.empty(value, count: 1, reason: ""), S.emptySummary(1).setting("id", .string(id)).setting("created", made["name"]))
     }
 }

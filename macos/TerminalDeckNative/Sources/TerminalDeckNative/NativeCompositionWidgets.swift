@@ -14,6 +14,10 @@ struct NativeWidgetInputs {
     let tasks: [BackendTaskRecord]?
     let activity: NativeRPCValue
     var usage: [String: BackendUsageReport?] = [:]
+
+    static func waitingSession(_ session: BackendSessionMeta, seat: String?) -> DeckWidgetSnapshot.Session {
+        .init(id: session.id, name: String(BackendSessionShownNames.shared.title(session).prefix(80)), agent: session.provider, seat: seat)
+    }
 }
 
 extension NativeCompositionProduction {
@@ -72,8 +76,7 @@ extension NativeCompositionProduction {
         var waiting: [DeckWidgetSnapshot.Session] = []
         for session in visible {
             guard inputs.statuses[session.id] == .input else { continue }
-            waiting.append(.init(id: session.id, name: String(session.title.prefix(80)), agent: session.provider,
-                                 seat: NativePhonePictureFaces.sessions([session.id])[session.id]?.name))
+            waiting.append(NativeWidgetInputs.waitingSession(session, seat: NativePhonePictureFaces.sessions([session.id])[session.id]?.name))
         }
         let selected = AppModel.shared.sidebarSelection
         let usageSession = visible.first(where: { $0.id == selected })?.id ?? visible.first?.id

@@ -115,7 +115,10 @@ final class S26N3StartWaitTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let manager = BackendPTYManager(inheritedEnvironment: [:]) { _ in }
         let clock = BackendDeckCoreTestPortSessionsManualClock(), ledger = S26N3Ledger()
-        let accounts = S26N3Accounts(environment: codexHome.map { ["CODEX_HOME": $0] } ?? [:], clock: clock)
+        let home = root.appendingPathComponent("home")
+        var environment = ["HOME": home.path, "CLAUDE_CONFIG_DIR": home.appendingPathComponent(".claude").path]
+        environment["CODEX_HOME"] = codexHome
+        let accounts = S26N3Accounts(environment: environment, clock: clock)
         let launcher = BackendSessionLauncher(manager: manager, dependencies: try .init(providers: S26N3Providers(), accounts: accounts,
             confinement: S26N3Confinement(), instructions: S26N3Instructions(), ledger: ledger))
         let owner = S26N3ChatOwner(manager: manager, held: held)

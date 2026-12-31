@@ -688,7 +688,10 @@ final class NativeLandingModel {
         // His remembered model stays chosen even when the list does not carry it (an alias such as "opus", or a list
         // read from another source): it is what he last started with, and the CLI takes it.
         if let effort, let ai = currentAI, !ai.efforts.contains(effort) { self.effort = nil }
-        if let account, !accounts.contains(where: { $0.id == account }) { self.account = nil }
+        if let account {
+            let shown = value["accountAliases"][account].string ?? account
+            self.account = accounts.contains(where: { $0.id == shown }) ? shown : nil
+        }
         loaded = true
     }
 

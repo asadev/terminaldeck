@@ -92,8 +92,9 @@ public enum BackendCloudSecretsRecords {
     public static func decode<T: Codable>(_ type: T.Type, _ record: CloudSecretRecord, source: String, domain: CloudSecretsDomain) throws -> T {
         guard record.sourceId == source, record.domain == domain.rawValue, !record.recordId.isEmpty else { throw CloudFailure.invalidRequest }
         opened?()
-        let result = try CloudWire.decode(type, from: CloudSecretsCanonical.encode(record.payload), maximumBytes: CloudWire.maximumPlainChunkBytes)
-        guard try CloudSecretsCanonical.encode(result) == CloudSecretsCanonical.encode(record.payload) else { throw CloudFailure.invalidRequest }
+        let payload = try record.whole().payload
+        let result = try CloudWire.decode(type, from: CloudSecretsCanonical.encode(payload), maximumBytes: CloudWire.maximumPlainChunkBytes)
+        guard try CloudSecretsCanonical.encode(result) == CloudSecretsCanonical.encode(payload) else { throw CloudFailure.invalidRequest }
         return result
     }
 }

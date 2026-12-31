@@ -127,6 +127,7 @@ final class NativeSessionNames {
     }
 
     private func set(_ id: String, _ name: String?) {
+        SessionNames.rememberGiven(id, title: name)
         guard names[id] != name else { return }
         names[id] = name
         changed()

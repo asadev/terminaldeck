@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import os
 import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
 
@@ -64,6 +65,25 @@ final class Accounts18VaultMigrationTests: XCTestCase {
         let trusted = BackendAccountVaultRecovery(configuration: config).trustedExecutables
         XCTAssertTrue(trusted.contains("/usr/bin/true"))
         XCTAssertFalse(trusted.contains { $0.contains("planted") })
+    }
+    /// 31 Dec: checking the signature of the session helper's copy held the window for 0.4 s.
+    @MainActor func testTheStoreIsReadAwayFromTheWindowAndOneAfterTheOther() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("accounts18-" + UUID().uuidString)
+        let config = try BackendAccountConfiguration(dataDirectory: root, homeDirectory: root, appName: "Accounts18 Fixture",
+            appID: "terminaldeck", helperExecutable: URL(fileURLWithPath: "/usr/bin/true"), inheritedEnvironment: [:])
+        let recovery = BackendAccountVaultRecovery(configuration: config), order = OSAllocatedUnfairLock(initialState: [String]())
+        async let first: Bool = recovery.aside { _ in
+            order.withLock { $0.append("in") }; usleep(50_000); order.withLock { $0.append("out") }
+            return Thread.isMainThread
+        }
+        async let second: Bool = recovery.aside { _ in
+            order.withLock { $0.append("in") }; order.withLock { $0.append("out") }
+            return Thread.isMainThread
+        }
+        let main = try await [first, second]
+        XCTAssertEqual(main, [false, false])
+        XCTAssertEqual(order.withLock { $0 }, ["in", "out", "in", "out"])
+        do { try await recovery.aside { _ -> Void in throw BackendAccountFailure("said") }; XCTFail("an error is handed on") } catch {}
     }
     func testFreshDevCopyUsesOnlyItsOwnKeyFileAndReopens() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("accounts18-" + UUID().uuidString)
