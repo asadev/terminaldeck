@@ -359,10 +359,26 @@ public static partial class TerminalRedraw
     }
 
     var begin = new HashSet<int> { to }; for (var row = rows.From; row < rows.To; row++) begin.Add(old.Starts[row]);
-    here = (from, 0);
+    here = (from, 0); var heads = old.HeadsLike(fresh); bool Head(int row) => heads.Exists(head => head.Has(row));
     foreach (var place in shared) { Between(here, place.Old.From, place.Fresh.From); here = (place.Old.To, place.Fresh.To); }
     return (found, cut);
 
+    // These rows, and all of a paragraph or a tool that has a row of its own among them (of a tool its title): what it has in common
+    // with another one is its text too. A title that the drawing only cut is the drawing's. Only the program's own messages: other
+    // text can be a whole page with one changed row: of it only what is in `between`.
+    IEnumerable<int> Entire(HashSet<int> stay, List<int>? between = null)
+    {
+      var all = new List<int>(stay);
+      foreach (var block in blocks)
+      {
+        if (!stay.Any(row => block.Rows.Has(row) && !Head(row) && old.Starts[row] < block.Title.To && (old.Of(row).Count >= Known.Least || old.Part(old.Of(row)).ContainsAnyInRange('0', '9')))) continue;
+        if (block.IsTool && drawnBlocks.Exists(other => other.IsTool && Letters.IsCut(old.Part(block.Title), fresh.Part(other.Title)))) continue;
+        var whole = old.All[old.Starts[block.Rows.From]] is 0x23fa or 0x25cf;
+        for (var row = block.Rows.From; row < block.Rows.To; row++)
+          if ((whole || between?.Contains(row) == true) && !stay.Contains(row) && !Head(row) && !old.Empty(row) && !old.IsStatus(row)) all.Add(row);
+      }
+      return all;
+    }
     // Old letters a to c stand where the drawing has b to d.
     void Between((int Old, int Fresh) start, int c, int freshEnd)
     {
@@ -370,7 +386,13 @@ public static partial class TerminalRedraw
       // From both sides as far as they are the same.
       while (a < c && b < d && old.All[a] == fresh.All[b]) { a++; b++; }
       while (c > a && d > b && old.All[c - 1] == fresh.All[d - 1]) { c--; d--; }
-      if (a >= c) return;
+      if (a >= c)
+      {
+        // The drawing has more in the middle of a word ("file3", "file13"): that is another word, and the row of this one is not there.
+        if (b < d && a > 0 && old.RowsOf(new(a - 1, a), rows) is [var row, ..] && old.Starts[row] < a && a < old.End(row) && (!old.Begins(a) || d < fresh.All.Length && !fresh.Begins(d)) &&
+            !old.IsStatus(row) && !old.IsMore(row) && !old.IsSummary(row) && !old.Barred[row]) found.AddRange(Entire([row]));
+        return;
+      }
       // All of the drawing is used: what the old text has more begins at a row, not in the middle of one that only begins
       // like the row after the gap.
       if (b == d && !(begin.Contains(a) && begin.Contains(c)))
@@ -385,16 +407,19 @@ public static partial class TerminalRedraw
       var more = drawn.Count == 0 ? (Old: 0, Fresh: 0) : (taken ?? Taken.Empty).Count(new(old.Starts[top], old.End(bottom)), new(fresh.Starts[drawn[0]], fresh.End(drawn[^1])));
       var replaced = lines + more.Old <= 3 && drawn.Count(row => !fresh.IsStatus(row)) + more.Fresh >= lines + more.Old;
       var cutHere = drawn.Where(at => !fresh.Head.Has(at)).Select(fresh.Cut).OfType<int[]>().ToList();
-      var left = new HashSet<int>();
+      // The first rows as they were at another width, where the drawing has its own.
+      var hasHead = drawn.Exists(fresh.Head.Has); var left = new HashSet<int>();
       foreach (var row in between)
       {
-        if (old.IsStatus(row) || old.IsMore(row)) continue;
+        if (old.IsStatus(row) || old.IsMore(row) || hasHead && Head(row)) continue;
         if (old.Cut(row) is { } part && drawn.Any(at => fresh.Part(fresh.Of(at)).StartsWith(part) && (fresh.Cut(at) is not { } shorter || shorter.Length > part.Length))) continue;
         // What is behind the edge is not in the drawing, however much of its last word is ("item-10)", "item-1…").
         if (old.Cut(row) is null && cutHere.Exists(part => old.Part(old.Of(row)).StartsWith(part))) { left.Add(row); continue; }
         var own = old.Words(row); var has = own.Count(word => words.Has(old, word));
-        // One short line in place of another: its newer wording ("Calling a tool 3 times", "Called ... 5 times").
-        if (has < own.Count && !(replaced && old.Of(row).Count <= 60 && has * 2 >= own.Count)) left.Add(row);
+        // One short line of the program's own in place of another: its newer wording ("Calling a tool 3 times… (ctrl+o to expand)",
+        // "Called ... 5 times"), or a counter's. A message is never one: "Looked at step-1" is not an older "Looked at step-10".
+        var isProgram = old.IsSummary(row) || old.Of(row).Count < Known.Least && !blocks.Exists(block => block.Rows.Has(row) && old.IsMessage(block.Rows.From));
+        if (has < own.Count && !(replaced && isProgram && old.Of(row).Count <= 60 && has * 2 >= own.Count)) left.Add(row);
       }
       if (left.Count == 0) return;
       var before = found.Count; Stretch();
@@ -422,15 +447,7 @@ public static partial class TerminalRedraw
       void Stretch()
       {
         // Another copy of what the drawing has elsewhere.
-        if (text.NotCopied(old, between.FindAll(row => !old.IsStatus(row))) is { } copied)
-        {
-          // A paragraph or a tool's title with a row of its own is no copy: what it has in common with another one is its text too.
-          var stay = copied.Where(left.Contains).ToHashSet(); var heads = old.HeadsLike(fresh);
-          bool Head(int row) => heads.Exists(head => head.Has(row));
-          var told = blocks.FindAll(block => stay.Any(row => block.Rows.Has(row) && !Head(row) && old.Starts[row] < block.Title.To &&
-            (old.Of(row).Count >= Known.Least || old.Part(old.Of(row)).ContainsAnyInRange('0', '9'))));
-          found.AddRange(between.Where(row => stay.Contains(row) || !Head(row) && told.Exists(block => block.Rows.Has(row)))); return;
-        }
+        if (text.NotCopied(old, between.FindAll(row => !old.IsStatus(row))) is { } copied) { found.AddRange(Entire(copied.Where(left.Contains).ToHashSet(), between)); return; }
         // A tool's output goes or stays with the tool's row: how much of it is shown is another matter at every width.
         foreach (var block in blocks)
         {
@@ -442,7 +459,7 @@ public static partial class TerminalRedraw
         if (left.Count == 0) return;
         // A stretch of its own stays whole, with its blank rows and edges, but for whole rows at its ends that the drawing
         // has right here; else only what the drawing has not.
-        found.AddRange(left); if (left.Count * 2 < lines) return;
+        found.AddRange(Entire(left)); if (left.Count * 2 < lines) return;
         bool Here(int row) => !left.Contains(row) && old.Of(row) is { Count: >= Known.Least } own && start.Fresh + own.Count <= freshEnd && fresh.Part(new(start.Fresh, freshEnd)).IndexOf(old.Part(own)) >= 0;
         var first = between.FindIndex(row => !Here(row)) is >= 0 and var one ? between[one] : top;
         var last = (between.FindLastIndex(row => !Here(row)) is >= 0 and var other ? between[other] : bottom) + 1;
@@ -543,6 +560,8 @@ public static partial class TerminalRedraw
       All = [.. all]; begins = [.. first];
     }
     public int Count => Starts.Length;
+    // This letter begins a word.
+    public bool Begins(int letter) => begins[letter];
     public int Start(int row) => row < Starts.Length ? Starts[row] : All.Length;
     public int End(int row) => Start(row + 1);
     public Span Of(int row) => new(Starts[row], End(row));
@@ -723,6 +742,9 @@ public static partial class TerminalRedraw
       box = Begins(written + 1);
       return box < Count && Prompt(box) ? box : Count;
     }
+    // A line that sums up what tools did: it is not finished ("…") or can be opened.
+    public bool IsSummary(int row) => Part(Of(row)).Contains(0x2026) || Part(Of(row)).IndexOf(Hint) >= 0;
+    private static readonly int[] Hint = "(ctrl+o".Select(c => (int)c).ToArray();
     // The line that says how much of a long output is not shown.
     public bool IsMore(int row) => Part(Of(row)).StartsWith([0x2026, '+']);
     // A line that tells how far the program is, true for a moment only: "✻ Working… (12s)", its tip, "Running…".

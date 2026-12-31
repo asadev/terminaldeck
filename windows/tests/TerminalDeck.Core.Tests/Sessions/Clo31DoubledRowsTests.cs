@@ -111,15 +111,20 @@ public sealed class Clo31DoubledRowsTests
       AssertCount(0, "…⏺", text, "no cut one is left");
     }
   }
-  // A row exactly as wide as two panes, and another one that begins with all of it: both are found at one place of the old text.
-  [Fact] public void ARowAsWideAsTwoPanesBesideALongerOneWithTheSameWordsIsNoFault()
+  // A row that fills a narrow pane exactly two or three times, and another one that begins with all of it: both are found at the same
+  // place of the old text.
+  [Fact] public void ARowOfExactlyTwoOrThreePanesAndOneThatBeginsWithItIsNoFault()
   {
-    var words = "Wrote the long report about shop-alpha and all that was found in it, twice"[..72]; Said[] talk = [new Edge(words), Told("one-0"), new Edge(words + " and then more"), Told("two-0")];
-    foreach (var rows in new[] { 9, 24, 40 })
+    foreach (var (cols, panes) in new[] { (29, 2), (29, 3), (37, 2), (37, 3) })
     {
-      var text = Text(Size(Size(Size(Screen(talk, 200), 200, 40, talk), 37, rows, talk), 200, 40, talk));
-      Assert.True(Count(words, text) >= 2, $"{rows} rows"); AssertCount(1, words + " and then more", text, $"{rows} rows");
-      AssertCount(1, "Sentence one-0)", text, $"{rows} rows"); AssertCount(1, "Sentence two-0)", text, $"{rows} rows");
+      var whole = ("Wrote the long report about the lamps by the path and the rain that came down on them all night " + new string('x', 40))[..(cols * panes - 2)];
+      Said brief = new Edge(whole), wide = new Edge(whole + " and more of it"), told = Told("one-0");
+      foreach (var talk in new Said[][] { [brief, told, wide], [wide, told, brief], [brief, wide, brief, told, wide] }) foreach (var rows in new[] { 9, 24, 40 })
+      {
+        var kept = Screen(talk, 160); foreach (var next in new[] { cols, 160, cols, cols + 8, 160 }) kept = Size(kept, next, rows, talk);
+        var text = Text(kept); var where = $"{cols} times {panes}, {rows} rows";
+        Assert.True(Count(whole, text) >= talk.Count(s => s != told), where); Assert.True(Count("and more of it", text) >= talk.Count(s => s == wide), where); AssertCount(1, "Sentence one-0)", text, where);
+      }
     }
   }
   // "item-10)" is not "item-1…": the number is behind the edge, and the conversation is shorter when the pane is wide again.
@@ -138,6 +143,39 @@ public sealed class Clo31DoubledRowsTests
       var text = Text(Size(Size(Add(Screen(old, from), More(fresh, from)), to, 24, fresh), 120, 40, fresh));
       foreach (var n in new[] { 10, 11, 12, 13, 14, 15, 20, 21, 22 })
         AssertCount(1, $"Sentence number-{n}) says what was found in this step and what is done about it, long enough to be cut.", text, $"{from} to {to}");
+    }
+  }
+
+  // Names that share most of their letters, and the number too: the older ones, that the drawing does not have, stay.
+  [Fact] public void StepsWithSimilarNamesAreNotTakenForEachOther()
+  {
+    (string[] Old, string[] New)[] names = [
+      ([.. Enumerable.Range(0, 4).Select(n => $"before-partial-{n})")], [.. Enumerable.Range(0, 3).Select(n => $"after-partial-{n})")]),
+      (["step-1)", "step-2)"], ["step-10)", "step-21)", "step-12)"]), (["step-10)", "step-11)"], ["step-1)", "step-0)"]),
+      (["Sources/file2.swift)", "Sources/file3.swift)"], ["Sources/file12.swift)", "Sources/file13.swift)"]), (["Sources/file12.swift)"], ["Sources/file2.swift)", "Sources/file1.swift)"]),
+      (["3 of 10)", "4 of 10)"], ["13 of 10)", "14 of 10)"]), (["13 of 10)"], ["3 of 10)", "1 of 10)"])];
+    (Func<string, Said> Make, Func<string, string> Words)[] kinds = [
+      (n => new Tool($"S=/private/tmp/work/a-folder/scratchpad; python3 -I \"$S/step.py\" {n}", "(No output)"), n => "step.py\" " + n),
+      (n => new Say("Looked at " + n), n => "⏺ Looked at " + n),
+      (n => new Say($"Sentence {n} says what was found in this step and what is done about it, long enough to be cut."), n => $"⏺ Sentence {n} says what was found in this step and what is done about it, long enough to be cut.")];
+    var wrong = new List<string>();
+    foreach (var (old, fresh) in names) foreach (var (make, words) in kinds) foreach (var (from, to) in new[] { (160, 120), (120, 120), (120, 37), (37, 120), (48, 64) }) foreach (var noted in new[] { true, false })
+    {
+      Said[] later = [Note, .. fresh.Select(make)]; var kept = Screen(old.Select(make), from); if (noted) kept = Add(kept, More(later, from));
+      var text = Text(Size(Size(kept, to, 40, later), 160, 24, later));
+      foreach (var one in old.Concat(fresh)) if (Count(words(one), text) is var times and not 1) wrong.Add($"{words(one)}: {times} times, {from} to {to}, noted {noted}");
+    }
+    Assert.True(wrong.Count == 0, wrong.Count + "\n" + string.Join("\n", wrong.Take(40)));
+  }
+  // His own status line under the text box can read like the session's first row.
+  [Fact] public void AStatusLineThatReadsLikeTheFirstRowIsNoFault()
+  {
+    Said[] talk = [Told("one-0"), Told("one-1")]; var size = new TerminalSize(100, 40);
+    static string Own(string text) => text.Replace("⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt", "Claude Code v2.1.355", StringComparison.Ordinal);
+    foreach (var later in new Said[][] { talk, [Note, talk[1]] })
+    {
+      var text = TerminalRedraw.Compose(TerminalRedraw.Before.Read([new(Own(Screen(talk, 120).Text), new(120, 40))])!, size, 1000, Own(Drawing(talk, 100, 1000)), true, Own(Drawing(later, 100, 40)), "", out _, out _);
+      var shown = Text(new(Assert.IsType<string>(text), size)); for (var n = 0; n < 2; n++) AssertCount(1, $"Sentence one-{n})", shown, "");
     }
   }
 

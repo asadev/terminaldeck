@@ -449,8 +449,9 @@ public static partial class TerminalRedraw
     var below = new Letters(real); var name = Enumerable.Range(below.Head.From, below.Head.Count).FirstOrDefault(r => !below.Empty(r), -1);
     if (name < 0 || !(below.Frame is not null || below.Part(below.Of(name)).StartsWith(ClaudeCode))) return false;
     var above = new Letters(drawn); var end = drawn.Count; while (end > 0 && above.Blank(end - 1)) end--;
-    var begin = Enumerable.Range(0, end).LastOrDefault(r => above.Part(above.Of(r)).SequenceEqual(below.Part(below.Of(name))), -1);
-    return begin >= 0 ? end - begin > rows || HasOwn(above, new(begin, Math.Max(begin, above.Box)), below) : Full(above);
+    // Not under the text box: his own status line there can read like the first row.
+    var begin = Enumerable.Range(0, Math.Min(end, above.Box)).LastOrDefault(r => above.Part(above.Of(r)).SequenceEqual(below.Part(below.Of(name))), -1);
+    return begin >= 0 ? end - begin > rows || HasOwn(above, new(begin, above.Box), below) : Full(above);
   }
   private static void RemoveDrawingHead(Before earlier, IReadOnlyList<TerminalSheet.Row> drawing)
   {
@@ -722,7 +723,7 @@ public static partial class TerminalRedraw
   {
     var head = below.Head; for (var row = head.From; row < head.To; row++) if (below.Part(below.Of(row)).StartsWith(ClaudeCode)) return true; // all of its conversation
     var told = Enumerable.Range(0, below.Box).Where(row => !below.Empty(row) && !below.IsStatus(row)).ToArray(); var box = above.Box;
-    bool There(int row) => start + row < above.Count && above.Part(above.Of(start + row)).SequenceEqual(below.Part(below.Of(row)));
+    bool There(int row) => start + row >= 0 && start + row < above.Count && above.Part(above.Of(start + row)).SequenceEqual(below.Part(below.Of(row)));
     if (told.Length == 0) return true;
     if (!There(told[0])) return false;
     // The end of one paragraph can read like that of another: a row or two in common above new ones say little.
@@ -732,7 +733,7 @@ public static partial class TerminalRedraw
       // A short row in place of another one is a counter.
       if (There(row) || below.Of(row).Count < 12) continue;
       // The row he sees being written has become longer.
-      if (start + row < box && !above.Empty(start + row) && !above.IsStatus(start + row) && !below.Part(below.Of(row)).StartsWith(above.Part(above.Of(start + row)))) return false;
+      if (start + row >= 0 && start + row < box && !above.Empty(start + row) && !above.IsStatus(start + row) && !below.Part(below.Of(row)).StartsWith(above.Part(above.Of(start + row)))) return false;
       // The same words again, elsewhere.
       if (!below.IsMore(row) && Enumerable.Range(0, box).Any(at => above.Part(above.Of(at)).SequenceEqual(below.Part(below.Of(row))))) return false;
     }
