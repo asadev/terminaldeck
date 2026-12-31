@@ -16,14 +16,14 @@ public sealed class ClaudeSessionTests
   private static string Setting(string name) => Environment.GetEnvironmentVariable(name) ?? throw new InvalidOperationException("Set " + name + " to run the real Claude check.");
 
   [Trait("Group", "RealPc")] [Fact]
-  public async Task A_new_account_shows_Claudes_own_sign_in_screen_and_typing_reaches_it()
+  public async Task A_new_account_opens_at_Claudes_box_without_a_first_question_and_typing_reaches_it()
   {
     await using var claude = await Running.StartAsync(null, null);
-    var first = await claude.UntilAsync(text => text.Contains("login method", StringComparison.OrdinalIgnoreCase));
+    // Nobody is signed in there: Claude says so itself, under its own box. Nothing is chosen, so no browser opens.
+    var first = await claude.UntilAsync(text => text.Contains("Not logged in", StringComparison.OrdinalIgnoreCase) && text.Contains("auto mode", StringComparison.OrdinalIgnoreCase));
     claude.Keep("first-screen");
     foreach (var question in new[] { "Choose the text style", "fullscreen renderer", "trust this folder", "trust the files" }) Assert.DoesNotContain(question, first, StringComparison.OrdinalIgnoreCase);
-    await claude.TypeAsync("\u001b[B"); // One step down in Claude's own list; nothing is chosen, so nothing opens.
-    await claude.UntilAsync(text => text != first); claude.Keep("after-arrow-down");
+    await claude.TypeAsync("typed by the check"); await claude.UntilAsync(text => text.Contains("typed by the check", StringComparison.Ordinal)); claude.Keep("typed");
     await claude.EndAsync();
   }
 
@@ -36,7 +36,7 @@ public sealed class ClaudeSessionTests
     if (url is null && key is null) throw new InvalidOperationException("Set TD_CLAUDE_BASE_URL (a stand-in) or TD_CLAUDE_KEY.");
     await using var claude = await Running.StartAsync((key ?? "made-up-key-for-the-stand-in", key is null ? url : null), message);
     // The stand-in answers "Ready."; the real service is asked for a word of its own.
-    await claude.UntilAsync(text => text.Contains(message[..11], StringComparison.Ordinal) && text.Contains('●')); claude.Keep("first-answer");
+    await claude.UntilAsync(text => text.Contains(message[..9], StringComparison.Ordinal) && text.Contains('●')); claude.Keep("first-answer");
     await claude.TypeAsync("Second message typed here"); await claude.UntilAsync(text => text.Contains("Second message typed here", StringComparison.Ordinal));
     var before = claude.Text.Count(c => c == '●');
     await Task.Delay(300); await claude.TypeAsync("\r");
@@ -98,7 +98,7 @@ public sealed class ClaudeSessionTests
       await terminal.QuitAsync(stop.Token); await reading.WaitAsync(TimeSpan.FromSeconds(20));
       Assert.Equal(0, terminal.ActiveProcessCount);
     }
-    public void Keep(string name) { if (Environment.GetEnvironmentVariable("TD_EVIDENCE_DIR") is { } folder) File.AppendAllText(Path.Combine(folder, "claude-" + name + ".txt"), Text + "\n=====\n"); }
+    public void Keep(string name) { if (Environment.GetEnvironmentVariable("TD_EVIDENCE_DIR") is { } folder) File.AppendAllText(Path.Combine(folder, "claude-" + name + ".txt"), Text + "\n=====\n", Encoding.UTF8); }
     public async ValueTask DisposeAsync()
     {
       await terminal.DisposeAsync(); stop.Dispose();
