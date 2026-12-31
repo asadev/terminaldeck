@@ -9,17 +9,14 @@
     <Platforms>x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
   </PropertyGroup>
+  <!-- Both programs carry the Windows App SDK's own generated version class; each uses its own copy. -->
+  <PropertyGroup><NoWarn>$(NoWarn);CS0436</NoWarn></PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../src/TerminalDeck.App/Diagnostics/*.cs" Link="Diagnostics/%(Filename)%(Extension)" />
+    <!-- Not "App.xaml": the app brings its own page of that name. -->
+    <Page Remove="ProofApp.xaml" />
+    <ApplicationDefinition Include="ProofApp.xaml" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
-    <ProjectReference Include="../../src/TerminalDeck.Core/TerminalDeck.Core.csproj" />
-    <Compile Include="../../src/TerminalDeck.App/Views/Tasks/**/*.cs" Link="Views/Tasks/%(RecursiveDir)%(Filename)%(Extension)" />
-    <Compile Include="../../src/TerminalDeck.App/ViewModels/Tasks/**/*.cs" Link="ViewModels/Tasks/%(RecursiveDir)%(Filename)%(Extension)" />
-    <Compile Include="../../src/TerminalDeck.App/Views/Projects/ProjectAgentUi.cs" Link="Views/ProjectAgentUi.cs" />
-    <Page Include="../../src/TerminalDeck.App/Styles/DeckResources.xaml" Link="Styles/DeckResources.xaml" />
-    <Compile Include="../../src/TerminalDeck.App/Views/BrandIcon.cs" Link="Shared/BrandIcon.cs" />
-    <Compile Include="../../src/TerminalDeck.App/Views/Chat/ChatAppearance.cs" Link="Shared/ChatAppearance.cs" />
-    <Content Include="../../src/TerminalDeck.App/Assets/icons/hoot.svg" Link="Assets/icons/hoot.svg" CopyToOutputDirectory="PreserveNewest" />
-    <Compile Include="../../src/TerminalDeck.App/Views/Windows/WorkspaceIcons.cs" Link="Shared/WorkspaceIcons.cs" />
+    <!-- The real app, not a list of its files: a page may use any other part of the app and this still compiles. -->
+    <ProjectReference Include="../../src/TerminalDeck.App/TerminalDeck.App.csproj" />
   </ItemGroup>
 </Project>

@@ -98,7 +98,7 @@ public sealed class CloudKindsJoinTests : IDisposable
     Add(a, NewTask("local:t1", "Ship the Windows sync", "deck", Folder(a, "deck"), "Looks good to me."));
     Add(a, NewTask("local:t2", "Write the notes", ProjectIdentity.IndependentId, ""));
     // A task of a connected task system: never sent.
-    Add(a, NewTask("iloop:x9", "Connected system task", ProjectIdentity.IndependentId, "", connected: new ConnectedTaskLink("iloop", "x9")));
+    Add(a, NewTask("ileaf:x9", "Connected system task", ProjectIdentity.IndependentId, "", connected: new ConnectedTaskLink("ileaf", "x9")));
     a.General.Save(a.General.Read() with { CopyOnSelect = true, KeepAwake = true });
     a.Appearance.Set(fontSize: 15);
     var b = Make(MacB);
@@ -230,7 +230,7 @@ public sealed class CloudKindsJoinTests : IDisposable
     Assert.True(CloudRecordJson.Bool(CloudRecordJson.Get(records["task:local:a1"], "decisionRequired")));
 
     // A connected system's task and a task whose project is not here wait; nothing is written.
-    var connected = CloudRecordJson.Set(Value(null, null), "keyId", CloudJson.From("iloop"));
+    var connected = CloudRecordJson.Set(Value(null, null), "keyId", CloudJson.From("ileaf"));
     Assert.Equal(CloudTasksOwner.ConnectedSystem, owner.CloudPlan("task:local:a1", connected).Waiting);
     var elsewhere = CloudRecordJson.Set(CloudRecordJson.Set(CloudRecordJson.Set(CloudRecordJson.Set(Value(null, null), "id", CloudJson.From("local:a2")),
       "externalTaskId", CloudJson.From("a2")), "title", CloudJson.From("Waits")), "projectRef", CloudRecordJson.Object([("projectId", CloudJson.From("not-here"))]));

@@ -9,7 +9,8 @@ internal static class CloudSyncTestRounds
   internal static async Task<CloudSyncState> SettledRoundAsync(this CloudSyncEngine engine, CancellationToken ct = default)
   {
     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    deadline.CancelAfter(TimeSpan.FromSeconds(30));
+    // Only the point where a hang is given up: 200 files beside fifty other tests took 32 s on a busy PC.
+    deadline.CancelAfter(TimeSpan.FromMinutes(3));
     var token = deadline.Token;
     try
     {
@@ -36,7 +37,7 @@ internal static class CloudSyncTestRounds
     }
     catch (OperationCanceledException) when (!ct.IsCancellationRequested)
     {
-      throw new TimeoutException("Cloud convergence did not settle within 30 seconds.");
+      throw new TimeoutException("Cloud convergence did not settle within three minutes.");
     }
   }
 }

@@ -742,7 +742,7 @@ public sealed class CodeBackupActionsTests : IDisposable
     Assert.Equal("me/my-site", CodeBackupActions.Match("My Site", repos, "me"));
     Assert.Equal("org/tools", CodeBackupActions.Match("Tools", repos, "me"));
     Assert.Null(CodeBackupActions.Match("Nope", repos, "me"));
-    Assert.Equal("deck-dev-mac-new", CodeBackupNames.Repository("Deck Dev / Mac (new)!"));
+    Assert.Equal("deck-lab-mac-new", CodeBackupNames.Repository("Deck Lab / Mac (new)!"));
     Assert.Equal("project", CodeBackupNames.Repository("🙂"));
     Assert.Equal("lane--code-page", CodeBackupPlan.Part("lane/code page"));
   }

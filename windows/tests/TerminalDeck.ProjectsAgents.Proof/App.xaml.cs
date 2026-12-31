@@ -29,7 +29,7 @@ public partial class App : Application
   protected override void OnLaunched(LaunchActivatedEventArgs args)
   {
     var root = AppDataRoot.FromArguments(Environment.GetCommandLineArgs().Skip(1).ToArray());
-    if (!root.DirectoryPath.StartsWith(@"C:\TD\projects-agents-proof\", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Use a new projects-agents proof root.");
+    if (!root.DirectoryPath.StartsWith(@"C:\TD-test\", StringComparison.OrdinalIgnoreCase) && !root.DirectoryPath.StartsWith(@"C:\TD\projects-agents-proof\", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Use a new projects-agents proof root.");
     Directory.CreateDirectory(root.DirectoryPath);
     window = new Window { Title = "Projects and agents · isolated preview" };
     var host = new Grid { RequestedTheme = ElementTheme.Light, Style = ProjectAgentUi.PageStyle() };

@@ -221,7 +221,7 @@ public sealed class CloudScreensTests
     Assert.Equal("12 bytes", YourCloudRules.Size(12));
     Assert.Equal("2 KB", YourCloudRules.Size(2048));
     Assert.Equal("1.5 MB", YourCloudRules.Size(1_572_864).Replace(',', '.'));
-    Assert.Equal(["Memory", "Deck Dev", "Lead"], YourCloudRules.Crumbs("Memory", ["Deck Dev", "Lead"]));
+    Assert.Equal(["Memory", "Deck Lab", "Lead"], YourCloudRules.Crumbs("Memory", ["Deck Lab", "Lead"]));
   }
   // ---- 19 Nov free plan: the side panel lists his other computers' running sessions from live links ----
 

@@ -107,7 +107,7 @@ public static class WindowsModelDiscovery
     finally
     {
       // Never end the helper the instant it answers: Claude Code may be renewing the
-      // sign-in, and a cut renewal blanks the login (saba-pc, 1 Nov). It is let go
+      // sign-in, and a cut renewal blanks the login (test-pc, 1 Nov). It is let go
       // gently in the background and killed only if it hangs with no renewal running.
       AiHelperStop.Release(process, provider, launch.Environment);
     }

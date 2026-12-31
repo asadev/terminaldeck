@@ -15,6 +15,7 @@
     <Compile Include="../../TerminalDeck.App/ViewModels/ShellViewModel.cs" Link="ShellViewModel.cs" />
     <Compile Include="../../TerminalDeck.App/Views/Windows/SidebarCloudRows.cs" Link="SidebarCloudRows.cs" />
     <Compile Include="../../../tests/TerminalDeck.Core.Tests/Remote/LinkHarness.cs" Link="Link/LinkHarness.cs" />
+    <Compile Include="../../../tests/TerminalDeck.Core.Tests/Sessions/Clo31MadeUpProgram.cs" Link="Clo31MadeUpProgram.cs" />
     <Compile Include="../../../tests/TerminalDeck.Core.Tests/TestFolder.cs" Link="TestFolder.cs" />
     <Compile Include="../../../tests/TerminalDeck.Core.Tests/TestPython.cs" Link="TestPython.cs" />
   </ItemGroup>

@@ -77,6 +77,21 @@ public sealed class W31LiAccountStateTests
     await chats.RecoverAsync(); Assert.NotNull(f.Accounts.Get(f.Account.Id).Refusal);
   }
 
+  [Theory]
+  [InlineData("Stop", "Here is the plan.", true)] [InlineData("AfterAgent", "Done.", true)]
+  [InlineData("StopFailure", "Done.", false)] [InlineData("PostToolUse", "Done.", false)]
+  [InlineData("Stop", null, false)] [InlineData("Stop", "  ", false)] [InlineData("Stop", "[no response text]", false)]
+  [InlineData("Stop", "API Error: Overloaded", false)] [InlineData("Stop", "Credit balance is too low", false)]
+  public async Task A_terminals_finished_answer_clears_the_line_of_its_own_account_only(string eventName, string? answer, bool clears)
+  {
+    await using var f = new ChatFixture();
+    var service = new AccountService(new JsonStateStore<AccountState>(f.Root, "synthetic-accounts"), [new FakeAccountProvider("claude")]);
+    var paid = await service.CreateAsync("claude", "Paid", AccountAuthentication.ApiKey); var other = await service.CreateAsync("claude", "Other", AccountAuthentication.ApiKey); var at = DateTimeOffset.UtcNow;
+    foreach (var row in new[] { paid, other }) await service.NoteChatOutcomeAsync(row.Id, AccountRefusals.Credit, false, at);
+    await service.NoteChatOutcomeAsync(paid.Id, null, AccountRefusals.Answered(eventName, answer), at.AddSeconds(5));
+    Assert.Equal(clears, service.Get(paid.Id).Refusal is null); Assert.NotNull(service.Get(other.Id).Refusal);
+  }
+
   [Fact]
   public async Task Checking_the_same_saved_api_key_cannot_clear_a_chat_refusal()
   {

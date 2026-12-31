@@ -230,7 +230,7 @@ public sealed class ConPtyProcess : ITerminalProcess
   public async ValueTask QuitAsync(CancellationToken cancellationToken = default)
   {
     // Ending Claude between its sign-in renewal's server call and save blanks the
-    // login (saba-pc, 1 Nov): let a renewal already under way finish first.
+    // login (test-pc, 1 Nov): let a renewal already under way finish first.
     if (console != IntPtr.Zero && !exit.IsCompleted)
       await TerminalDeck.Core.Accounts.SignInRenewal.WaitAsync(renewalFolder, TerminalDeck.Core.Accounts.SignInRenewal.Patience, cancellationToken: cancellationToken);
     await consoleGate.WaitAsync(cancellationToken);

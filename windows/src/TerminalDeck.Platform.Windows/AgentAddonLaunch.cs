@@ -68,7 +68,9 @@ public static class AgentAddonLaunch
       var folder = Path.Combine(root.DirectoryPath, "mcp", "agent-launch"); WindowsPrivateDirectory.Ensure(folder);
       var file = Path.Combine(folder, sessionId + ".json");
       File.WriteAllText(file, JsonSerializer.Serialize(new { mcpServers = new Dictionary<string, object> { ["deck-tools"] = new { command = executable, args } } }));
-      return ["--mcp-config", file];
+      // Claude's --mcp-config takes every word that follows it: written apart, it took the person's first message for a
+      // second file and ended at once ("MCP config file not found"). With "=" it takes this one file only.
+      return ["--mcp-config=" + file];
     }
     if (provider == "codex") return ["-c", "mcp_servers.deck-tools.command=" + JsonSerializer.Serialize(executable), "-c", "mcp_servers.deck-tools.args=" + JsonSerializer.Serialize(args)];
     if (provider == "gemini")

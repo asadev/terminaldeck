@@ -253,7 +253,7 @@ public sealed partial class WindowsScreenHost : IScreenHost
   }
 
   // Why this app's own session cannot be read now, or null when it can: a disconnected session (Windows stops
-  // drawing it; seen on saba-pc 1 Nov, OpenInputDesktop and BitBlt both "access denied"), or the lock/sign-in screen.
+  // drawing it; seen on test-pc 1 Nov, OpenInputDesktop and BitBlt both "access denied"), or the lock/sign-in screen.
   // An active Remote Desktop session counts as a desktop like the console.
   public string? Blocked() => Check().Sentence;
   // The row's short status line (the phone's subtitle).

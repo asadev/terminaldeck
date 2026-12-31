@@ -372,7 +372,10 @@ public static class CloudShelf
 /// over the `/v1` path), through their own door: never the feed's back-off. Only these routes can be named.
 public sealed class CloudShelfClient(CloudSyncEndpoint endpoint, ICloudSyncAuth auth, ICloudSyncHttp http, Func<long>? serviceNow = null)
 {
-  public const int MaximumBytes = 1_600_000;
+  public const int MaximumBytes = 4_194_304; // of an answer
+  public const string SealedList = "/shelf/sealed/index";
+  /// The service's own bounds, as on the Mac: the sealed list of saved passwords goes up in ONE call of a few MB.
+  public static int BodyLimit(string path) => path.Split('?', 2)[0] switch { "/shelf/files" => 1_500_000, SealedList => 6 * 1024 * 1024, _ => 1024 * 1024 };
   public static readonly IReadOnlyList<string> Routes = ["/shelf", "/shelf/list", "/shelf/texts", "/shelf/files", "/shelf/setting",
     "/shelf/sealed/missing", "/shelf/sealed/pieces", "/shelf/sealed/index", "/shelf/sealed/clear"];
   private readonly Func<long> now = serviceNow ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -386,7 +389,7 @@ public sealed class CloudShelfClient(CloudSyncEndpoint endpoint, ICloudSyncAuth 
 
   public async Task<CloudChatsAnswer> SendAsync(string method, string path, byte[] body, CancellationToken ct = default)
   {
-    if (method is not ("GET" or "POST") || !IsShelfPath(path) || method == "GET" && body.Length > 0 || body.Length > MaximumBytes) throw new CloudFailure("invalid_request");
+    if (method is not ("GET" or "POST") || !IsShelfPath(path) || method == "GET" && body.Length > 0 || body.Length > BodyLimit(path)) throw new CloudFailure("invalid_request");
     var credentials = await auth.CredentialsAsync(ct);
     var requestId = Guid.NewGuid().ToString("D");
     var proof = auth.Proof(method, "/v1" + path, body, now(), requestId);

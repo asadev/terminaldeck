@@ -31,5 +31,12 @@ public static class AccountRefusals
     if (error is not null) return Reason(error) is { } reason ? new(reason, at) : current;
     return answered ? null : current;
   }
+  // An AI in a terminal finished a turn (its own Stop report): with an answer in it, its account works. A turn the provider
+  // refused ends as another report (StopFailure), or as an error text where the AI has no such report.
+  public static bool Answered(string eventName, string? answer)
+  {
+    var said = answer?.Trim();
+    return eventName is "Stop" or "AfterAgent" && !string.IsNullOrEmpty(said) && said != "[no response text]" && !said.StartsWith("API Error", StringComparison.Ordinal) && Reason(said) is null;
+  }
   public static bool Ready(bool signedIn, AccountRefusal? refusal) => signedIn && refusal is null;
 }

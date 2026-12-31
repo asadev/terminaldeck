@@ -32,6 +32,9 @@ public sealed partial class AppRuntime
           var ids = terminals.Select(s => s.Definition.Id).Concat(chats.Select(c => c.Definition.Id)).Distinct().ToArray();
           if (ids.Length != 1) return;
           HookSessionEvents[ids[0]] = observation; Changed?.Invoke();
+          // A chat clears its account's refused line itself; an AI in a terminal does it here.
+          if (observation.Answered && terminals.Length == 1 && terminals[0].Definition is { Purpose: null, ServerId: null, AccountId: { } payer })
+            _ = NoteTerminalAnswerAsync(payer, observation.At);
           // The AI says this terminal is in another conversation now (/clear, /resume):
           // the keeper saves it, so a restart resumes that one.
           if (terminals.Length == 1 && terminals[0].Definition.Id == observation.SessionId && terminals[0].Definition.Purpose is null &&
@@ -60,6 +63,17 @@ public sealed partial class AppRuntime
       }
       return providerHookHost;
     }
+  }
+  private async Task NoteTerminalAnswerAsync(string accountId, DateTimeOffset at)
+  {
+    try
+    {
+      if (Accounts.Get(accountId).Refusal is null) return;
+      await Accounts.NoteChatOutcomeAsync(accountId, null, answered: true, at);
+      Changed?.Invoke();
+    }
+    catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or ArgumentException or UnauthorizedAccessException)
+    { System.Diagnostics.Trace.WriteLine("The account's refused line could not be cleared (" + ex.GetType().Name + ")."); }
   }
   private async Task FollowTerminalConversationAsync(string id, string conversation)
   {

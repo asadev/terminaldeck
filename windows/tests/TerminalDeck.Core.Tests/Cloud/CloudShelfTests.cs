@@ -397,6 +397,32 @@ public sealed class CloudShelfTests
     Assert.Equal(before, fake.Calls.Count(c => c.Path == "/shelf/sealed/index"));
   }
 
+  /// 31 Dec: a Cloud that gives no answer for the list was asked again at every look, all of it read each time, for hours. The waits
+  /// get longer up to the normal rhythm; the list goes up when the Cloud answers.
+  [Fact]
+  public async Task SealedRound_ACloudThatGivesNoAnswerIsAskedLessAndLessOften()
+  {
+    var fake = new FakeShelf(); var notes = new List<string>(); long now = 1_000_000; var reads = 0; var key = "k-1";
+    var round = new CloudShelfSealedRound(new CloudShelfSealedPutter(new CloudShelfPutter(fake.Send, null), null), new Material(() =>
+    {
+      reads++;
+      return new CloudShelfSealedMaterial.Ready(Sealer(), [Record("api", "b", "api-key", "{\"name\":\"Main\",\"provider\":\"x\",\"kind\":\"key\",\"baseURL\":\"https://api.example\",\"key\":\"" + key + "\"}")], new Dictionary<string, string>(), new Dictionary<string, string>());
+    }), notes.Add, () => now);
+    await round.RunAsync("1", "Office PC", atLaunch: true, "s"); Assert.Contains("saved passwords: put 1", notes[^1]);
+    key = "k-2"; fake.Answer = (path, _) => path.StartsWith("/shelf/sealed/", StringComparison.Ordinal) ? throw new IOException("no answer") : null;
+    await round.RunAsync("1", "Office PC", false, "moved"); reads = 0; var started = now; var tries = new List<long>();
+    for (var look = 0; look < 120; look++) // One hour of looks, one every 30 s, as the app does.
+    {
+      now += 30_000; var before = fake.Calls.Count;
+      if (round.RetryDue() || round.Settling) await round.RunAsync("1", "Office PC", false, "moved");
+      if (fake.Calls.Count > before) tries.Add((now - started) / 1000);
+    }
+    Assert.InRange(tries.Count, 6, 12); Assert.InRange(reads, 6, 12);
+    fake.Answer = null; now += CloudShelfSealedRound.RebuildMs; Assert.True(round.RetryDue());
+    await round.RunAsync("1", "Office PC", false, "moved");
+    Assert.False(round.Settling); Assert.Contains("saved passwords: put 1", notes[^1]);
+  }
+
   [Fact]
   public async Task SealedRound_LockedSaysSo_KeptOffClearsOnce()
   {
@@ -413,6 +439,30 @@ public sealed class CloudShelfTests
     Assert.Equal(2, fake.Calls.Count(c => c.Path == "/shelf/sealed/clear"));
     await round.RunAsync("1", null, true, "c");
     Assert.Equal(2, fake.Calls.Count(c => c.Path == "/shelf/sealed/clear"));
+  }
+
+  /// 31 Dec: the list of saved passwords is one call of about 2.2 MB. It may be that big, gets the time that size needs, and
+  /// one that is too big says so (sizes only); every other call keeps its limits.
+  [Fact]
+  public async Task SealedList_GetsTheRoomAndTheTimeItsSizeNeeds_AndNeverStaysBackInSilence()
+  {
+    const string list = "/v1/shelf/sealed/index";
+    Assert.Equal(TimeSpan.FromSeconds(271), HttpClientCloudSyncHttp.ControlDeadline(list, 2_219_112));
+    Assert.Equal(TimeSpan.FromSeconds(540), HttpClientCloudSyncHttp.ControlDeadline(list, 6 * 1024 * 1024));
+    Assert.Equal(TimeSpan.FromSeconds(60), HttpClientCloudSyncHttp.ControlDeadline(list, 400_000));
+    Assert.Equal(TimeSpan.FromSeconds(60), HttpClientCloudSyncHttp.ControlDeadline("/v1/shelf/sealed/pieces", 2_219_112));
+    Assert.Equal(6 * 1024 * 1024, CloudShelfClient.BodyLimit("/shelf/sealed/index")); Assert.Equal(1_500_000, CloudShelfClient.BodyLimit("/shelf/files"));
+    Assert.Equal(1024 * 1024, CloudShelfClient.BodyLimit("/shelf/sealed/pieces")); Assert.Equal(1024 * 1024, CloudShelfClient.BodyLimit("/shelf?kind=memory"));
+    foreach (var (letters, goes) in new[] { (2_000_000, true), (7_000_000, false) })
+    {
+      var fake = new FakeShelf(); var notes = new List<string>();
+      var putter = new CloudShelfSealedPutter(new CloudShelfPutter(fake.Send, null), null);
+      var made = CloudShelfSealed.Seal(CloudShelfSeal.Kind.SavedPasswords, [], Sealer(), Guid.NewGuid().ToString("D"), 5, "PC");
+      made.CarriedIds = [new string('a', letters)];
+      var (outcome, _, _) = await putter.PutAsync(made, 1, "1", true, 5);
+      Assert.Equal(goes, fake.Calls.Any(c => c.Path == "/shelf/sealed/index")); Assert.Equal(goes, outcome == CloudShelfSealedPutter.Outcome.Put);
+      if (!goes) Assert.StartsWith("too large to send: 68", putter.LastRefusal);
+    }
   }
 
   [Fact]

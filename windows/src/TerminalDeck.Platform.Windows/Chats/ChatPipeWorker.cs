@@ -84,7 +84,11 @@ public sealed class ChatPipeWorker(AppDataRoot root, ChatWorkerPlan plan, ReadOn
     {
       using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
       { JsonSerializer.Serialize(file, journal); file.Flush(true); }
-      File.Move(temporary, JournalPath, true);
+      // Windows refuses to replace a file while somebody reads it: the app looks into this one, and so does a virus scanner. That
+      // is over in a moment, and without this the chat ended there.
+      for (var tries = 0; ; tries++)
+        try { File.Move(temporary, JournalPath, true); break; }
+        catch (Exception ex) when (tries < 100 && ex is (UnauthorizedAccessException or IOException)) { Thread.Sleep(20); }
     }
     finally { if (File.Exists(temporary)) File.Delete(temporary); }
   }

@@ -51,6 +51,21 @@ public sealed class ChatAcceptedSetupTests
     Assert.False(File.Exists(f.Writes));
   }
 
+  // Windows refuses to replace a file that somebody reads at that moment: the chat waits for it instead of ending.
+  [Fact]
+  public async Task AReaderOfTheSavedChatDoesNotEndIt()
+  {
+    await using var f = new Fixture(delay: 1);
+    await f.StartAsync();
+    var sending = f.SendAndReadAsync(); var reads = 0;
+    while (!sending.IsCompleted)
+    {
+      try { using var reading = f.OpenJournal(); reads++; await Task.Delay(100); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+      await Task.Delay(70);
+    }
+    Assert.Equal(ChatMessageState.Sent, (await sending).Delivery?.State); Assert.True(reads > 0);
+  }
+
   // Exercise the actual worker handler and redirected CLI on this Mac. Only
   // bootstrap (Windows DPAPI/ACLs and installed provider discovery) is bypassed.
   private sealed class Fixture : IAsyncDisposable
@@ -114,10 +129,11 @@ public sealed class ChatAcceptedSetupTests
         await serving; return reply;
       }
     }
+    // As the app reads it (WindowsChatProcessKeeper).
+    public FileStream OpenJournal() => new(ChatWorkerPaths.FileFor(root, chat.CreationKey, ".journal.json"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
     public ChatWorkerJournal Journal()
     {
-      // Match the production reader: a snapshot read must not block the worker's atomic replacement on Windows.
-      using var stream = new FileStream(ChatWorkerPaths.FileFor(root, chat.CreationKey, ".journal.json"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+      using var stream = OpenJournal();
       return JsonSerializer.Deserialize<ChatWorkerJournal>(stream)!;
     }
     public async ValueTask DisposeAsync()

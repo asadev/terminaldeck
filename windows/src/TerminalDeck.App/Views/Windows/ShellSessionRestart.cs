@@ -8,6 +8,11 @@ public sealed partial class ShellWindow
   private async Task StartAgainHereAsync(SessionDraft draft)
   {
     var previous = Runtime.Sessions.FirstOrDefault(row => row.Definition.Id == draft.Id) ?? throw new InvalidOperationException("This session is no longer available.");
+    if (previous.State == SessionState.Held)
+    {
+      if ((await Runtime.ReopenHeldSessionAsync(draft.Id)).State == SessionState.Held) throw new InvalidOperationException("This session's process is not answering yet. Its saved conversation is kept; try again.");
+      SyncSessions(); return;
+    }
     if (previous.State != SessionState.Exited) throw new InvalidOperationException("This session has not ended.");
     if (previous.Definition.AccountId is { } accountId)
     {

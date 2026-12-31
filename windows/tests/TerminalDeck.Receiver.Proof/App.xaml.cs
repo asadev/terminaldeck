@@ -24,7 +24,7 @@ public partial class App : Application
   protected override async void OnLaunched(LaunchActivatedEventArgs args)
   {
     var root = AppDataRoot.FromArguments(Environment.GetCommandLineArgs().Skip(1).ToArray());
-    if (!root.DirectoryPath.StartsWith(@"C:\TD\", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Use an isolated folder under C:\\TD.");
+    if (!root.DirectoryPath.StartsWith(@"C:\TD-test\", StringComparison.OrdinalIgnoreCase) && !root.DirectoryPath.StartsWith(@"C:\TD\", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Use an isolated folder under C:\\TD.");
     var output = Path.GetDirectoryName(root.DirectoryPath)!; Directory.CreateDirectory(root.DirectoryPath);
     var checks = new List<object>(); var passed = 0; var failed = 0;
     void Check(string name, bool ok) { checks.Add(new { name, ok }); if (ok) passed++; else failed++; }

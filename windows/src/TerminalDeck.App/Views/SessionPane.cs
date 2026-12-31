@@ -244,7 +244,7 @@ public sealed partial class SessionPane : Grid
         replayReady = false; Heard(attachment.Snapshot.Session.ReplaySize);
         Post(new { type = "replay", data = attachment.Snapshot.Replay, cols = attachment.Snapshot.Session.ReplaySize?.Columns, rows = attachment.Snapshot.Session.ReplaySize?.Rows });
         ready.TrySetResult();
-        ShowSessionNotice(""); ShowEnded(attachment.Snapshot.Session.State == TerminalDeck.Core.Sessions.SessionState.Exited);
+        ShowSessionNotice(""); ShowEnded(attachment.Snapshot.Session.State == TerminalDeck.Core.Sessions.SessionState.Exited || NotReopened);
         await foreach (var change in attachment.Events(stop.Token))
         {
           if (change.Kind is "geometry" or "reset") Heard(change.ReplaySize);

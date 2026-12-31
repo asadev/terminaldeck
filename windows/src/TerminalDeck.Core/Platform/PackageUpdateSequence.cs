@@ -4,7 +4,7 @@ namespace TerminalDeck.Core.Platform;
 // first (a failed handover stops the update). Then every Claude sign-in renewal
 // still under way is let finish saving, because Windows' forced package shutdown
 // ends every process of the app at once, helper Claudes included; cutting a
-// renewal blanks that login (saba-pc, 1 Nov). Only then is the package replaced.
+// renewal blanks that login (test-pc, 1 Nov). Only then is the package replaced.
 // A failure brings the sessions back; so does returning, because Windows ends
 // this process when it really replaces the package.
 public static class PackageUpdateSequence

@@ -32,7 +32,7 @@ public sealed record CloudContentsRow(string Id, CloudContentsKind Kind, string 
   public string OnText => CloudContentsWords.On(State);
 }
 
-/// One folder inside a kind ("Deck Dev", "Lead"), with how many things it holds below it.
+/// One folder inside a kind ("Deck Lab", "Lead"), with how many things it holds below it.
 public sealed record CloudContentsFolderRow(CloudContentsKind Kind, IReadOnlyList<string> Path, string Name, int Items);
 
 /// What one folder of a kind lists: folders first, then items.
@@ -46,7 +46,7 @@ public sealed record CloudContentsSnapshot(IReadOnlyList<CloudContentsPlace> Pla
 }
 
 /// One line of the Bin: one removal (a group, across kinds when one press removed several). `Id` routes; `What` is the
-/// name or "12 notes in Deck Dev"; `Device` is the device's NAME.
+/// name or "12 notes in Deck Lab"; `Device` is the device's NAME.
 public sealed record CloudBinLine(string Id, IReadOnlyList<CloudContentsKind> Kinds, string What, long At, string Device, bool ByAi, int Count,
   CloudBinEra Era = CloudBinEra.Current)
 {

@@ -14,7 +14,7 @@ public sealed class ProviderCliTests
   [InlineData("gemini")]
   public async Task InstalledCliLaunchesInRealConPtyWithoutSignIn(string provider)
   {
-    var root = AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\w3-cli-data", Guid.NewGuid().ToString("N")));
+    var root = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w3-cli-data", Guid.NewGuid().ToString("N")));
     WindowsPrivateDirectory.Ensure(root.DirectoryPath);
     var planner = new WindowsProviderLaunchPlanner(root, @"C:\TD\tools\ai");
     var account = Guid.NewGuid().ToString("N");
@@ -37,7 +37,7 @@ public sealed class ProviderCliTests
   [Trait("Group", "RealPc")] [Fact]
   public void MergedAccountUsesItsOpaqueHomeIdentityAndRefusesExternalPaths()
   {
-    var root = AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\w3-cli-data", Guid.NewGuid().ToString("N")));
+    var root = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w3-cli-data", Guid.NewGuid().ToString("N")));
     WindowsPrivateDirectory.Ensure(root.DirectoryPath);
     var homeId = Guid.NewGuid().ToString("N"); var accountId = Guid.NewGuid().ToString("N");
     var definition = new SessionDefinition(Guid.NewGuid().ToString(), "codex", root.DirectoryPath, "Merged account", accountId, homeId);
@@ -49,8 +49,8 @@ public sealed class ProviderCliTests
   [Trait("Group", "RealPc")] [Fact]
   public void ProviderHomesStayUnderEachRootAndInheritedKeysAreRemoved()
   {
-    var one = AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\w3-cli-data", Guid.NewGuid().ToString("N")));
-    var two = AppDataRoot.Explicit(Path.Combine(@"C:\TD\out\w3-cli-data", Guid.NewGuid().ToString("N")));
+    var one = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w3-cli-data", Guid.NewGuid().ToString("N")));
+    var two = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "w3-cli-data", Guid.NewGuid().ToString("N")));
     WindowsPrivateDirectory.Ensure(one.DirectoryPath); WindowsPrivateDirectory.Ensure(two.DirectoryPath);
     foreach (var provider in new[] { "claude", "codex", "gemini" })
     {

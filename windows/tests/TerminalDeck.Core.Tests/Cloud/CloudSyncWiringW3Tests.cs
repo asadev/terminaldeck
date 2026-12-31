@@ -214,6 +214,8 @@ public sealed class CloudSyncWiringW3Tests
     await adapter.FirstApplied.Task.WaitAsync(TimeSpan.FromSeconds(30));
     var applied = Assert.Single(adapter.Applied);
     Assert.Equal(("from-b", DeviceB, true), (applied.Text, applied.Origin.DeviceId, applied.Origin.Late));
+    // The held row goes a moment after the change is applied, in the same round on another thread.
+    for (var i = 0; i < 3_000 && w.Bridge.Engine!.Ledger.Held.Any(); i++) await Task.Delay(10);
     Assert.Empty(w.Bridge.Engine!.Ledger.Held);
     w.Bridge.Dispose();
   }

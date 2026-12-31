@@ -154,7 +154,7 @@ public sealed class ChatCliConnection(ChatRecord chat, IChatHistory media, Proce
     if (line.Length > 0) yield return line.ToString();
   }
   // Stopping Claude between its sign-in renewal's server call and save blanks the
-  // login (saba-pc, 1 Nov). Stop and update keep their meaning; they only wait for
+  // login (test-pc, 1 Nov). Stop and update keep their meaning; they only wait for
   // a renewal already under way (Claude's own lock, at most SignInRenewal.Patience).
   private Task LetSignInRenewalFinishAsync() =>
     TerminalDeck.Core.Accounts.SignInRenewal.WaitAsync(TerminalDeck.Core.Accounts.SignInRenewal.ConfigFolder(chat.Definition.Provider, launch.Environment), TerminalDeck.Core.Accounts.SignInRenewal.Patience);

@@ -3,7 +3,7 @@ using System.Text;
 
 namespace TerminalDeck.Core.Storage;
 
-// Constructing a root performs no IO. Developer launches must name a scratch root.
+// Constructing a root changes nothing on disk. Developer launches must name a scratch root.
 public sealed class AppDataRoot
 {
   public string DirectoryPath { get; }
@@ -57,8 +57,8 @@ public sealed class AppDataRoot
     }
     if (StableChannel.IsStable(AppContext.BaseDirectory))
       return StableChannel.Resolve(value, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), packageLocalCache);
-    if (value is not null) return Explicit(value);
+    if (value is not null) return Explicit(RealFolder.Of(value));
     if (development) throw new ArgumentException("This development run needs --user-data-dir with a separate scratch folder.");
-    return InstalledDataRoot.Resolve(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Environment.MachineName);
+    return Explicit(RealFolder.Of(InstalledDataRoot.Resolve(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Environment.MachineName).DirectoryPath));
   }
 }

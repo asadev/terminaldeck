@@ -32,6 +32,7 @@ public sealed partial class CloudPage : UserControl
   private TextBlock? detailsLine;
   private TextBlock? detailsChevron;
   private bool detailsOpen;
+  private readonly Action<CloudSyncEvent> noticed;
   /// "Manage files ›": opens the Your Cloud page in the main window (null in hosts without one).
   private readonly Action? manageFiles;
   private readonly Action? reviewDevices;
@@ -44,13 +45,14 @@ public sealed partial class CloudPage : UserControl
     InitializeComponent();
     Content = null; Content = SettingsPanel.Scroll(Body);
     changed = _ => DispatcherQueue.TryEnqueueHandled(Render);
+    noticed = e => { if (e.Type is "hello" or "vault" or "approval" or "devices") DispatcherQueue.TryEnqueueHandled(LookForWaitingDevices); };
     syncChanged = _ => DispatcherQueue.TryEnqueueHandled(UpdateSync);
     Loaded += (_, _) =>
     {
-      account.Changed += changed; if (sync is not null) sync.StatusChanged += syncChanged; Render();
+      account.Changed += changed; if (sync is not null) { sync.StatusChanged += syncChanged; sync.AccountEvent += noticed; } Render(); LookForWaitingDevices();
       if (account.Snapshot.Phase is CloudPhase.SignedIn or CloudPhase.Paused) _ = AccountPages.RefreshQuietlyAsync(account);
     };
-    Unloaded += (_, _) => { account.Changed -= changed; if (sync is not null) sync.StatusChanged -= syncChanged; };
+    Unloaded += (_, _) => { account.Changed -= changed; if (sync is not null) { sync.StatusChanged -= syncChanged; sync.AccountEvent -= noticed; } };
     ActualThemeChanged += (_, _) => UpdateSync();
     Render();
   }
@@ -127,6 +129,7 @@ public sealed partial class CloudPage : UserControl
         };
         Body.Children.Add(SettingsPanel.GroupRows((FrameworkElement[])[SettingsPanel.SettingRow("Ask me for each new device", CloudPageText.TrustModeNote(mode), choice)]));
       }
+      if (PasswordRows() is { Count: > 0 } passwords) { Body.Children.Add(SettingsPanel.GroupTitle("Saved passwords")); Body.Children.Add(SettingsPanel.GroupRows(passwords)); }
       UpdateSync();
       // The one way in to Your Cloud (DESIGN-WINDOWS-CLOUD.md 1): the page's last row.
       if (manageFiles is not null)
@@ -210,6 +213,7 @@ public sealed partial class CloudPage : UserControl
     working = true; pressProblem = null; Render();
     try { await press(); }
     catch (CloudTrustRefusal refusal) { pressProblem = refusal.Words; }
+    catch (CloudAllowUnknown) { pressProblem = CloudAllowUnknown.Words; }
     catch (Exception ex) when (ex is not OutOfMemoryException) { pressProblem = "Could not finish that change. Nothing was changed."; }
     finally { working = false; Render(); }
   }

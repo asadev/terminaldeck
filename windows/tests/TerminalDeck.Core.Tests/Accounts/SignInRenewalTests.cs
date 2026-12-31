@@ -3,7 +3,7 @@ using TerminalDeck.Core.Accounts;
 
 namespace TerminalDeck.Core.Tests.Accounts;
 
-// saba-pc, 1 Nov: both Claude logins were blanked by Claude Code after the app ended
+// test-pc, 1 Nov: both Claude logins were blanked by Claude Code after the app ended
 // helper Claudes mid-renewal. These pin the guard that prevents it.
 public sealed class SignInRenewalTests : IDisposable
 {

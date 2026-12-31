@@ -293,6 +293,9 @@ public sealed class WhatsAppAgents : IWhatsAppAgentsControlling
     }
   }
 
+  /// A pass is running (it takes later wishes with it). For tests: a merged wish returns before that pass has ended.
+  internal bool Reconciling { get { lock (gate) return reconciling; } }
+
   private async Task PassAsync()
   {
     var me = presence.ThisComputer();

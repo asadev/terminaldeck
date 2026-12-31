@@ -92,9 +92,9 @@ namespace TerminalDeck.App.Verification
         // These are the same scratch-only metadata fixtures used by the
         // projects/agents parity proof, with no provider run or sign-in.
         Stage("before-fixture-folders");
-        var deckFolder = Path.Combine(Path.GetDirectoryName(root.DirectoryPath)!, "projects", "Deck Dev"); Directory.CreateDirectory(deckFolder);
+        var deckFolder = Path.Combine(Path.GetDirectoryName(root.DirectoryPath)!, "projects", "Deck Lab"); Directory.CreateDirectory(deckFolder);
         var crmFolder = Path.Combine(Path.GetDirectoryName(root.DirectoryPath)!, "projects", "CRM"); Directory.CreateDirectory(crmFolder); Stage("after-fixture-folders");
-        Stage("before-project-deck-create"); var deck = window.Runtime.Projects.Create("Deck Dev", deckFolder); Stage("after-project-deck-create");
+        Stage("before-project-deck-create"); var deck = window.Runtime.Projects.Create("Deck Lab", deckFolder); Stage("after-project-deck-create");
         Stage("before-project-crm-create"); var crm = window.Runtime.Projects.Create("CRM", crmFolder); Stage("after-project-crm-create");
         Stage("before-default-account-read"); var account = window.Runtime.Accounts.List("codex").Single(); Stage("after-default-account-read");
         Stage("before-agent-lead-save");
@@ -114,7 +114,7 @@ namespace TerminalDeck.App.Verification
         Stage("before-task-handoff-create");
         window.Runtime.Tasks.Create(new("Prepare the review handoff", "Keep source evidence separate from rendered evidence.", crm.Id, crmFolder), TaskActor.Owner); Stage("after-task-handoff-create");
         Stage("before-terminal-draft-create"); var terminal = window.Model.AddDraft("codex", deckFolder, SessionPresentation.Terminal); Stage("after-terminal-draft-create");
-        Stage("before-terminal-appearance"); terminal.SetAppearance("Deck Dev", null, "Decker"); Stage("after-terminal-appearance");
+        Stage("before-terminal-appearance"); terminal.SetAppearance("Deck Lab", null, "Decker"); Stage("after-terminal-appearance");
         Stage("before-chat-create"); var chat = await window.Runtime.Chats.CreateAsync("codex", deckFolder, account.Id);
         Stage("after-chat-create");
         Stage("before-session-sync"); window.W10SyncSessions(); Stage("after-session-sync");

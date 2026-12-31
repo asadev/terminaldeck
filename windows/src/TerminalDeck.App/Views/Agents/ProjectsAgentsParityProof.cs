@@ -42,11 +42,11 @@ internal static class ProjectsAgentsParityProof
       var runtime = window.Runtime;
       if (runtime.Projects.List().Count != 1 || runtime.Agents.List().Count != 0 || runtime.Accounts.List().Count != 0)
         throw new InvalidOperationException("Use a fresh scratch root for these fixture writes.");
-      var deckFolder = Path.Combine(runtime.Root.DirectoryPath, "Deck Dev"); Directory.CreateDirectory(deckFolder);
+      var deckFolder = Path.Combine(runtime.Root.DirectoryPath, "Deck Lab"); Directory.CreateDirectory(deckFolder);
       var crmFolder = Path.Combine(runtime.Root.DirectoryPath, "CRM"); Directory.CreateDirectory(crmFolder);
-      var matchFolder = Path.Combine(runtime.Root.DirectoryPath, "iMatch"); Directory.CreateDirectory(matchFolder);
-      var deck = runtime.Projects.Create("Deck Dev", deckFolder);
-      var crm = runtime.Projects.Create("CRM", crmFolder); runtime.Projects.Create("iMatch", matchFolder);
+      var matchFolder = Path.Combine(runtime.Root.DirectoryPath, "iMaple"); Directory.CreateDirectory(matchFolder);
+      var deck = runtime.Projects.Create("Deck Lab", deckFolder);
+      var crm = runtime.Projects.Create("CRM", crmFolder); runtime.Projects.Create("iMaple", matchFolder);
       await runtime.Accounts.CreateAsync("codex", "Personal"); await runtime.Accounts.CreateAsync("claude", "Work");
       var description = "Leads the project, plans the next release, and keeps the team focused on the work that matters. " +
         "Checks every change against the agreed scope and asks for evidence before calling it ready. " +

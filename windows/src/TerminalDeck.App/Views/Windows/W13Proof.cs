@@ -48,7 +48,7 @@ public sealed partial class ShellWindow
       Check("Optional pages unpinned by default", SidebarState.Catalogue.Where(p => p.Id is not ("Agents" or "Tasks" or "Projects")).All(p => !sidebar.Pinned(p.Id)));
       sidebar.Pin("Projects", true);
       var folder = Path.Combine(Path.GetDirectoryName(dataRoot.DirectoryPath)!, "review-project"); Directory.CreateDirectory(folder);
-      var project = Runtime.Projects.Create("Deck Dev", folder);
+      var project = Runtime.Projects.Create("Deck Lab", folder);
       Runtime.Agents.Save(new("w13-decker", "Decker", "codex", "Synthetic local review metadata", ProjectId: project.Id, Seat: "project-lead"));
       Runtime.Agents.Save(new("w13-alex", "Alex", "claude", "Synthetic local review metadata", ProjectId: project.Id));
       string? firstTask = null;

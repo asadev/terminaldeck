@@ -3,7 +3,7 @@ using TerminalDeck.Core.Chats;
 namespace TerminalDeck.Core.Tests.Chats;
 
 // Stopping a chat (Stop, update handover, reconnect) ends its Claude process; it
-// must not land between Claude's sign-in renewal call and its save (saba-pc, 1 Nov).
+// must not land between Claude's sign-in renewal call and its save (test-pc, 1 Nov).
 [Collection("Windows chat")]
 public sealed class ChatStopRenewalTests
 {

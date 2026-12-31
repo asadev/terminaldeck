@@ -15,11 +15,11 @@ public static class AccountHomes
       // directory or login-file existence must never select a different account.
       var directory = stableInstall && StableChannel.IsLegacyRoot(root, userProfile) &&
         string.Equals(root.DirectoryPath, StableChannel.Root(userProfile).DirectoryPath, StringComparison.OrdinalIgnoreCase)
-        ? InstalledDataRoot.NamespacePath(root.DirectoryPath, userProfile) : root.DirectoryPath;
+        ? RealFolder.Of(InstalledDataRoot.NamespacePath(root.DirectoryPath, userProfile)) : root.DirectoryPath;
       return Path.Combine(directory, "accounts", homeId, provider);
     }
     if (!stableInstall || !string.Equals(root.DirectoryPath, StableChannel.Root(userProfile).DirectoryPath, StringComparison.OrdinalIgnoreCase))
       throw new InvalidOperationException("This test copy uses its own sign-ins. Choose a test account.");
-    return provider == "gemini" ? userProfile : Path.Combine(userProfile, "." + provider);
+    return provider == "gemini" ? userProfile : RealFolder.Of(Path.Combine(userProfile, "." + provider));
   }
 }

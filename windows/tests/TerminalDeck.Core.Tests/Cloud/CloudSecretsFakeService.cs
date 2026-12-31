@@ -37,6 +37,11 @@ internal sealed class CloudSecretsFakeService
   public CloudSecretsRotationDue? Due;
   public CloudSecretsPhonesPolicy? PhonesPolicy;
   public CloudSecretsAskPolicy? AskPolicy { get; set; }
+  public bool ConfirmMineTaken { get; set; } = true;
+  /// The service answers an approval, and its answer is lost on the way.
+  public bool LoseAnswers { get; set; }
+  /// The service refuses an approval's answer.
+  public bool RefuseAnswers { get; set; }
   /// Rotate: refuse the whole call for any copy (an older service) instead of naming it in refusedCopies.
   public bool AllOrNothingCopies { get; set; }
   /// Rotate: copies the service cannot take, by target id (its code).
@@ -47,6 +52,30 @@ internal sealed class CloudSecretsFakeService
 
   public void Add(CloudDeviceRegistration registration) => Devices[registration.DeviceId] = new Device { Registration = registration };
   private static void Check(bool ok, string code = "invalid_request", int status = 400) { if (!ok) throw new CloudFailure(code, status); }
+  // The service's own rule (common.ts, fields): every field it asks for, and no other one.
+  private static void Fields(CloudJson? value, string required, string optional = "")
+  {
+    var o = value as CloudJson.Object; Check(o is not null); string[] needed = required.Split(' '), allowed = [.. needed, .. optional.Split(' ')];
+    Check(needed.All(key => o![key] is not null) && o!.Members.All(m => allowed.Contains(m.Key)));
+  }
+  private const string DeviceEnvelopeFields = "v epoch targetDeviceId ephemeralPublicJwk salt nonce ciphertext tag authorDeviceId signature", RecoveryEnvelopeFields = "v version epoch suite nonce ciphertext tag publicSigningJwk";
+  // What each call may carry (secrets.ts, and user.ts for confirm-mine), read from the live service's source on 31 December.
+  private static void CheckFields(string path, CloudJson.Object b)
+  {
+    switch (path)
+    {
+      case "/devices/confirm-mine": Fields(b, "deviceId"); break;
+      case "/secrets/initialize": Fields(b, "requestId expectedVersion recoveryEnvelope deviceEnvelope canaryHash confirmation"); Fields(b["recoveryEnvelope"], RecoveryEnvelopeFields); Fields(b["deviceEnvelope"], DeviceEnvelopeFields); break;
+      case "/secrets/approval/request": Fields(b, "requestId targetDeviceId targetKeyHash"); break;
+      case "/secrets/approval/sign": Fields(b, "requestId approvalId signature"); break;
+      case "/secrets/approval/answer": Fields(b, "requestId approvalId allow expectedVersion proof", "deviceEnvelope canaryHash"); Fields(b["proof"], "signerDeviceId signature"); if (b["deviceEnvelope"] is { } e) Fields(e, DeviceEnvelopeFields); break;
+      case "/secrets/possession": Fields(b, "requestId expectedVersion canary signature"); break;
+      case "/secrets/recovery/challenge": Fields(b, "requestId targetKeyHash"); break;
+      case "/secrets/policy/phones": Fields(b, "requestId phonesPolicy"); Fields(b["phonesPolicy"], "phonesOff at by signature"); break;
+      case "/secrets/rotate": Fields(b, "requestId expectedVersion newDeviceEnvelope canaryHash newRecoveryEnvelope copies"); Fields(b["newRecoveryEnvelope"], RecoveryEnvelopeFields); Fields(b["newDeviceEnvelope"], DeviceEnvelopeFields);
+        foreach (var copy in ((CloudJson.Array)b["copies"]!).Items) Fields(copy, "targetDeviceId envelope canaryHash"); break;
+    }
+  }
   private string V => Version.ToString(CultureInfo.InvariantCulture);
   private static bool Computer(Device d) => d.Registration.Platform is "macos" or "windows";
   private static bool Viewer(Device d) => d.Registration.Platform is "ios" or "android" or "web";
@@ -69,8 +98,10 @@ internal sealed class CloudSecretsFakeService
     Calls.Add(method + " " + path);
     var caller = Active(deviceId);
     var o = body as CloudJson.Object ?? CloudJson.Obj();
-    if (method == "POST") Check(o["requestId"]?.AsString == id);
-    return Task.FromResult(Handle(caller, method, path, o));
+    if (method == "POST") { CheckFields(path, o); Check(o["requestId"]?.AsString == id || path == "/devices/confirm-mine" && id is not null); }
+    var answer = Handle(caller, method, path, o);
+    if (path == "/secrets/approval/answer" && LoseAnswers) throw new CloudFailure("unavailable", 0, true);
+    return Task.FromResult(answer);
   };
   public Func<CancellationToken, Task<IReadOnlyList<CloudDevice>>> List() => _ => Task.FromResult<IReadOnlyList<CloudDevice>>(Devices.Values.Select(d =>
     new CloudDevice(d.Registration.DeviceId, d.Registration.Label, d.Registration.Platform, d.Registration.AppVersion, d.Status, d.Approved, Now,
@@ -134,9 +165,12 @@ internal sealed class CloudSecretsFakeService
         Check(Verify(c.Registration.SignPublicJwk, b["signature"]!.AsString!, message), "bad_device_proof", 401);
         a.TargetSignature = b["signature"]!.AsString;
         return CloudJson.Obj(("approvalId", CloudJson.From(a.Value.ApprovalId)));
+      case "POST /devices/confirm-mine":
+        Check(ConfirmMineTaken, "unavailable", 503); Check(b["deviceId"]?.AsString is { } mineId && mineId != me && Devices.ContainsKey(mineId));
+        return CloudJson.Obj(("ok", CloudJson.From(true)));
       case "POST /secrets/approval/answer":
         var ans = Approvals.FirstOrDefault(x => x.Value.ApprovalId == b["approvalId"]?.AsString) ?? throw new CloudFailure("not_found", 404);
-        Check(b["expectedVersion"]?.AsString == V, "version_changed", 409);
+        Check(!RefuseAnswers && b["expectedVersion"]?.AsString == V, "version_changed", 409);
         var target = Active(ans.Value.TargetDeviceId);
         Check(IsApproved(c) && target != c, "not_approved", 403);
         Check(!(Viewer(target) && PhonesPolicy?.PhonesOff == true), "phones_off", 409);

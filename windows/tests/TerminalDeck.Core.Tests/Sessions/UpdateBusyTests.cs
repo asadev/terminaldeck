@@ -17,13 +17,13 @@ public sealed class UpdateReadinessTests
   private static readonly Dictionary<string, ProviderHookEvent> NoHooks = [];
   private static readonly TimeSpan Away = TimeSpan.FromMinutes(11);
   private static SessionActivity Terminal(long? outputAge = null, long? run = null, long? inputAge = null, bool? busy = null) =>
-    new("s1", "claude", "Claude Code (iPresent)", outputAge, run, inputAge, busy);
+    new("s1", "claude", "Claude Code (iPrairie)", outputAge, run, inputAge, busy);
 
   [Fact]
   public void AnAiStreamingInATerminalHoldsTheRestart()
   {
     // Claude repaints ~10x a second through a whole turn, tools included.
-    Assert.Equal("Claude Code (iPresent) is working", UpdateReadiness.WaitReason([Terminal(outputAge: 800, run: 12_000)], NoHooks, false, Away, Now));
+    Assert.Equal("Claude Code (iPrairie) is working", UpdateReadiness.WaitReason([Terminal(outputAge: 800, run: 12_000)], NoHooks, false, Away, Now));
     // Claude's own status file says busy (thinking, a request in flight).
     Assert.NotNull(UpdateReadiness.WaitReason([Terminal(outputAge: 50_000, run: 0, busy: true)], NoHooks, false, Away, Now));
   }
@@ -42,7 +42,7 @@ public sealed class UpdateReadinessTests
   {
     Assert.Equal("someone is using this PC", UpdateReadiness.WaitReason([], NoHooks, false, TimeSpan.FromMinutes(3), Now));
     // Typing from a phone reaches the keeper, not this PC's keyboard.
-    Assert.Equal("someone is typing in Claude Code (iPresent)", UpdateReadiness.WaitReason([Terminal(inputAge: 120_000)], NoHooks, false, Away, Now));
+    Assert.Equal("someone is typing in Claude Code (iPrairie)", UpdateReadiness.WaitReason([Terminal(inputAge: 120_000)], NoHooks, false, Away, Now));
     Assert.Null(UpdateReadiness.WaitReason([Terminal(inputAge: 11 * 60_000)], NoHooks, false, Away, Now));
     Assert.Equal("a chat is answering", UpdateReadiness.WaitReason([], NoHooks, true, Away, Now));
     Assert.Null(UpdateReadiness.WaitReason([], NoHooks, false, null, Now));
@@ -98,7 +98,7 @@ public sealed class TerminalConversationTests
     public ValueTask QuitAsync(string lease, CancellationToken ct) { Calls.Add("quit:" + lease); return ValueTask.CompletedTask; }
   }
   private static SessionDefinition Definition(string provider, string? conversation = null, string? brief = null) =>
-    new(Guid.NewGuid().ToString(), provider, "C:\\Users\\admin\\iPresent", "Claude Code (iPresent)", Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), conversation, InitialPrompt: brief);
+    new(Guid.NewGuid().ToString(), provider, "C:\\Users\\admin\\iPrairie", "Claude Code (iPrairie)", Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), conversation, InitialPrompt: brief);
 
   [Fact]
   public async Task ANewClaudeTerminalIsGivenItsOwnConversationAndARetryStillMatches()
@@ -195,7 +195,7 @@ public sealed class TerminalConversationTests
     // What 0.20.3.1's keeper saved: an AI terminal reset for the update, with no conversation.
     SessionRecord HandedOver(string cwd) => new(new(Guid.NewGuid().ToString(), "claude", cwd, "Claude Code", Guid.NewGuid().ToString("N"), "00000000000000000000000000000001"),
       Guid.NewGuid().ToString("N"), SessionState.Starting, CreatedAt: 1, ReplayPrefix: "[Terminal Deck was updated. This terminal restarted in " + cwd + ".]", Replay: "x");
-    var alone = HandedOver("C:\\Users\\admin\\iPresent"); var pairA = HandedOver("C:\\site"); var pairB = HandedOver("C:\\site");
+    var alone = HandedOver("C:\\Users\\admin\\iPrairie"); var pairA = HandedOver("C:\\site"); var pairB = HandedOver("C:\\site");
     var store = new MemoryState<SessionLedger> { Value = new(1, 1, [alone, pairA, pairB]) };
     var files = new Files(); var processes = new Processes(); var newest = Guid.NewGuid().ToString();
     files.NewestFor[alone.Definition.Id] = newest; files.Saved.Add(newest); files.NewestFor[pairA.Definition.Id] = Guid.NewGuid().ToString(); files.Saved.Add(files.NewestFor[pairA.Definition.Id]);
@@ -250,7 +250,7 @@ public sealed class ClaudeProcessFileTests : IDisposable
   public ClaudeProcessFileTests()
   {
     Directory.CreateDirectory(root.DirectoryPath);
-    cwd = Path.Combine(root.DirectoryPath, "work", "iPresent"); Directory.CreateDirectory(cwd);
+    cwd = Path.Combine(root.DirectoryPath, "work", "iPrairie"); Directory.CreateDirectory(cwd);
     definition = new(Guid.NewGuid().ToString(), "claude", cwd, "Claude Code", Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString());
   }
   public void Dispose() { try { Directory.Delete(root.DirectoryPath, true); } catch (IOException) { } }
@@ -270,8 +270,8 @@ public sealed class ClaudeProcessFileTests : IDisposable
   [Fact]
   public void ClaudeNamesProjectFoldersLikeClaudeCodeDoes()
   {
-    Assert.Equal("C--Users-admin-iPresent", ConversationFiles.ClaudeProjectFolder("C:\\Users\\admin\\iPresent"));
-    Assert.Equal("-Users-imatch-Deck-Dev", ConversationFiles.ClaudeProjectFolder("/Users/imatch/Deck Dev"));
+    Assert.Equal("C--Users-admin-iPrairie", ConversationFiles.ClaudeProjectFolder("C:\\Users\\admin\\iPrairie"));
+    Assert.Equal("-Users-imaple-Deck-Lab", ConversationFiles.ClaudeProjectFolder("/Users/imaple/Deck Lab"));
   }
 
   [Fact]

@@ -17,7 +17,7 @@ public partial class App : Application
   protected override void OnLaunched(LaunchActivatedEventArgs args)
   {
     var root = AppDataRoot.FromArguments(Environment.GetCommandLineArgs().Skip(1).ToArray());
-    if (!root.DirectoryPath.StartsWith(@"C:\TD\out\", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Use a scratch proof root under C:\\TD\\out.");
+    if (!root.DirectoryPath.StartsWith(@"C:\TD-test\", StringComparison.OrdinalIgnoreCase) && !root.DirectoryPath.StartsWith(@"C:\TD\out\", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Use a scratch proof root under C:\\TD\\out.");
     var proof = Path.Combine(root.DirectoryPath, "proof"); Directory.CreateDirectory(proof);
     window = new Window { Title = "Servers · sample data · isolated preview" };
     var frame = new Grid { RequestedTheme = ElementTheme.Light };

@@ -65,6 +65,9 @@ public sealed class CloudSyncBridge : IDisposable
   /// The service's clock in ms (CloudFeedClient.KnownServiceNow: the learned offset, or the moment the service accepted
   /// this PC's own signed time, counted forward on the steady clock), null while not known.
   public long? ServiceNow { get { lock (gate) return running?.Client.KnownServiceNow(); } }
+  /// This account's saved-passwords hand-over while it runs: the Cloud page shows waiting devices from it, and only a
+  /// person's press there answers one.
+  public CloudSecretsHandover? Secrets { get { lock (gate) return running?.Secrets?.Handover; } }
   /// Every event of the account's socket, after the sync's own nudge (reach by sign-in takes `devices`, `gate`, `hello`).
   public event Action<CloudSyncEvent>? AccountEvent;
 

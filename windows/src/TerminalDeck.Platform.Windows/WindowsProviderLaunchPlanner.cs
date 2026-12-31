@@ -101,7 +101,12 @@ public sealed class WindowsProviderLaunchPlanner(AppDataRoot root, string toolsD
         : AgentAddonLaunch.Restrict(definition.Provider, home);
       arguments.AddRange(restrictions);
     }
-    if (definition.InitialPrompt is not null && (!resume || definition.ResumeWithPrompt && !session.ResumePromptDelivered)) arguments.Add(definition.InitialPrompt);
+    if (definition.InitialPrompt is not null && (!resume || definition.ResumeWithPrompt && !session.ResumePromptDelivered))
+    {
+      // A first message such as "- fix the list" is a message, not an option.
+      if (definition.Provider is "claude" or "codex" && definition.InitialPrompt.StartsWith('-')) arguments.Add("--");
+      arguments.Add(definition.InitialPrompt);
+    }
     return Resolve(definition.Provider, arguments, environment, definition.Cwd);
   }
   public ProcessLaunch Resolve(string provider, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string> environment, string cwd)

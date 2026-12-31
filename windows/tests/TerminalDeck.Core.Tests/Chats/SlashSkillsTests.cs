@@ -14,34 +14,34 @@ public sealed class SlashSkillsTests : IDisposable
   private readonly string scratch = Directory.CreateTempSubdirectory("td-slash-").FullName;
   public void Dispose() { try { Directory.Delete(scratch, true); } catch (IOException) { } }
 
-  private static Project ILoop => new("iloop", "iLoop", ["C:/Users/admin/Claude-iloop", "C:/Users/admin/Projects/imzacrm"]);
+  private static Project ILeaf => new("ileaf", "iLeaf", ["C:/Users/admin/Claude-ileaf", "C:/Users/admin/Projects/shopcrm"]);
 
   [Fact]
   public void ProjectSessionsStartInTheHomeFolderAndOpenTheOtherFolders()
   {
-    var home = ProjectStartFolders.Choose(ILoop, "C:/Users/admin/Claude-iloop");
-    Assert.Equal("C:/Users/admin/Claude-iloop", home.Folder); Assert.Null(home.AskedFolder);
-    Assert.Equal(["C:/Users/admin/Projects/imzacrm"], home.ExtraFolders);
-    var code = ProjectStartFolders.Choose(ILoop, "C:/Users/admin/Projects/imzacrm/src");
-    Assert.Equal("C:/Users/admin/Claude-iloop", code.Folder); Assert.Equal("C:/Users/admin/Projects/imzacrm/src", code.AskedFolder);
-    Assert.Equal(["C:/Users/admin/Projects/imzacrm"], code.ExtraFolders);
+    var home = ProjectStartFolders.Choose(ILeaf, "C:/Users/admin/Claude-ileaf");
+    Assert.Equal("C:/Users/admin/Claude-ileaf", home.Folder); Assert.Null(home.AskedFolder);
+    Assert.Equal(["C:/Users/admin/Projects/shopcrm"], home.ExtraFolders);
+    var code = ProjectStartFolders.Choose(ILeaf, "C:/Users/admin/Projects/shopcrm/src");
+    Assert.Equal("C:/Users/admin/Claude-ileaf", code.Folder); Assert.Equal("C:/Users/admin/Projects/shopcrm/src", code.AskedFolder);
+    Assert.Equal(["C:/Users/admin/Projects/shopcrm"], code.ExtraFolders);
     // A task's own workspace stays isolated and gets the home folder as extra access.
-    var workspace = ProjectStartFolders.Choose(ILoop, "C:/Users/admin/Projects/imzacrm/.terminaldeck-workspaces/abc");
-    Assert.Equal("C:/Users/admin/Projects/imzacrm/.terminaldeck-workspaces/abc", workspace.Folder);
-    Assert.Equal(["C:/Users/admin/Claude-iloop"], workspace.ExtraFolders);
+    var workspace = ProjectStartFolders.Choose(ILeaf, "C:/Users/admin/Projects/shopcrm/.terminaldeck-workspaces/abc");
+    Assert.Equal("C:/Users/admin/Projects/shopcrm/.terminaldeck-workspaces/abc", workspace.Folder);
+    Assert.Equal(["C:/Users/admin/Claude-ileaf"], workspace.ExtraFolders);
     var independent = ProjectStartFolders.Choose(ProjectIdentity.Independent, "C:/Elsewhere");
     Assert.Equal("C:/Elsewhere", independent.Folder); Assert.Empty(independent.ExtraFolders);
-    Assert.Equal(["C:/Users/admin/Projects/imzacrm"], ProjectStartFolders.ExtraFolders([ProjectIdentity.Independent, ILoop], "C:\\Users\\admin\\Claude-iloop"));
-    Assert.Empty(ProjectStartFolders.ExtraFolders([ILoop], "C:/Users/admin/Downloads"));
+    Assert.Equal(["C:/Users/admin/Projects/shopcrm"], ProjectStartFolders.ExtraFolders([ProjectIdentity.Independent, ILeaf], "C:\\Users\\admin\\Claude-ileaf"));
+    Assert.Empty(ProjectStartFolders.ExtraFolders([ILeaf], "C:/Users/admin/Downloads"));
   }
 
   [Fact]
   public void ExtraFoldersReadTheSavedProjectsWithoutTheProjectService()
   {
     var root = AppDataRoot.Explicit(Path.Combine(scratch, "data"));
-    Assert.Empty(ProjectStartFolders.ExtraFolders(root, "C:/Users/admin/Claude-iloop"));
-    new JsonStateStore<ProjectState>(root, "projects").Save(new(1, [ProjectIdentity.Independent, ILoop], null, []));
-    Assert.Equal(["C:/Users/admin/Projects/imzacrm"], ProjectStartFolders.ExtraFolders(root, "C:/Users/admin/Claude-iloop"));
+    Assert.Empty(ProjectStartFolders.ExtraFolders(root, "C:/Users/admin/Claude-ileaf"));
+    new JsonStateStore<ProjectState>(root, "projects").Save(new(1, [ProjectIdentity.Independent, ILeaf], null, []));
+    Assert.Equal(["C:/Users/admin/Projects/shopcrm"], ProjectStartFolders.ExtraFolders(root, "C:/Users/admin/Claude-ileaf"));
   }
 
   private sealed class Instructions : IAgentInstructions
@@ -61,27 +61,27 @@ public sealed class SlashSkillsTests : IDisposable
   public async Task AgentStartsInTheHomeFolderEvenWhenAskedForTheCodeFolder(string mode)
   {
     var projects = new ProjectService(new MemoryStore<ProjectState>(), new TaskFolders());
-    projects.Save(new("iloop", "iLoop", ["C:/Users/admin/Claude-iloop", "C:/Users/admin/Projects/imzacrm"]));
+    projects.Save(new("ileaf", "iLeaf", ["C:/Users/admin/Claude-ileaf", "C:/Users/admin/Projects/shopcrm"]));
     var accounts = new AccountService(new MemoryStore<AccountState>(), [new ClaudeProvider()]);
     var account = await accounts.CreateAsync("claude", "Sample"); await accounts.RefreshAsync(account.Id); await accounts.SetDefaultAsync("claude", account.Id);
     var plans = new List<AgentLaunchPlan>();
     var agents = new AgentService(new MemoryStore<AgentState>(), projects, new Instructions(), accounts,
       new DelegateAgentSessionGateway((plan, _) => { plans.Add(plan); return ValueTask.FromResult(new AgentSessionStarted(plan.SessionId, plan.Mode)); }));
-    agents.Save(new("iloop-lead", "Captain", "claude", ProjectId: "iloop", Seat: "lead", AccountId: account.Id));
-    await agents.StartAsync(new("iloop-lead", Mode: mode));
-    await agents.StartAsync(new("iloop-lead", Folder: "C:/Users/admin/Projects/imzacrm", Mode: mode, Job: "Fix the login page."));
-    await agents.StartAsync(new(null, ProjectId: "iloop", Folder: "C:/Users/admin/Projects/imzacrm", Provider: "claude", AccountId: account.Id, Mode: mode));
-    Assert.All(plans, p => Assert.Equal("C:/Users/admin/Claude-iloop", p.Folder));
+    agents.Save(new("ileaf-lead", "Captain", "claude", ProjectId: "ileaf", Seat: "lead", AccountId: account.Id));
+    await agents.StartAsync(new("ileaf-lead", Mode: mode));
+    await agents.StartAsync(new("ileaf-lead", Folder: "C:/Users/admin/Projects/shopcrm", Mode: mode, Job: "Fix the login page."));
+    await agents.StartAsync(new(null, ProjectId: "ileaf", Folder: "C:/Users/admin/Projects/shopcrm", Provider: "claude", AccountId: account.Id, Mode: mode));
+    Assert.All(plans, p => Assert.Equal("C:/Users/admin/Claude-ileaf", p.Folder));
     Assert.DoesNotContain("Work folder", plans[0].Instructions); Assert.NotEmpty(plans[0].Instructions);
-    Assert.Contains("Work folder for this job: C:/Users/admin/Projects/imzacrm", plans[1].Instructions);
+    Assert.Contains("Work folder for this job: C:/Users/admin/Projects/shopcrm", plans[1].Instructions);
     Assert.Equal("", plans[2].Instructions); // a plain (no agent, no job) start gains no first message
   }
 
   [Fact]
   public void SlashMenuListsTeamSkillsCommandsAndTheAisOwnList()
   {
-    var project = Directory.CreateDirectory(Path.Combine(scratch, "Claude-iloop")).FullName;
-    var code = Directory.CreateDirectory(Path.Combine(scratch, "imzacrm")).FullName;
+    var project = Directory.CreateDirectory(Path.Combine(scratch, "Claude-ileaf")).FullName;
+    var code = Directory.CreateDirectory(Path.Combine(scratch, "shopcrm")).FullName;
     var user = Directory.CreateDirectory(Path.Combine(scratch, "dot-claude")).FullName;
     Write(Path.Combine(project, ".claude", "skills", "wrap", "SKILL.md"), "---\nname: wrap\ndescription: Save the session and hand over\n---\n# Wrap\n");
     Write(Path.Combine(project, ".claude", "skills", "catchup", "SKILL.md"), "---\ndescription: >\n  Load recent context\n  and carry-over\n---\n");

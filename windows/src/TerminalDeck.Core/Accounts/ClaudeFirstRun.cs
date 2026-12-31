@@ -23,13 +23,20 @@ public static class ClaudeFirstRun
       return next;
     });
     if (config is not (null or "created" or "updated")) return config;
-    // The person's explicit Automatic choice is consent to Claude's own auto
-    // dialog too. This flag never changes Ask, Plan or any permission mode.
-    if (automatic)
+    // A new account otherwise stops at Claude's own offer "Try the new fullscreen renderer?". As on the Mac, its classic
+    // renderer is chosen only when nothing is saved yet. The person's explicit Automatic choice is consent to Claude's own
+    // auto dialog too; that flag never changes Ask, Plan or any permission mode.
+    var settings = UpdateFile(home, "settings.json", bytes =>
     {
-      var settings = UpdateFile(home, "settings.json", bytes => Set(bytes, ["skipAutoPermissionPrompt"], "true"u8.ToArray()));
-      if (settings is not null) return settings;
-    }
+      var next = bytes;
+      using (var document = JsonDocument.Parse(next))
+        if (document.RootElement.ValueKind == JsonValueKind.Object && !document.RootElement.TryGetProperty("tui", out _))
+          next = Set(next, ["tui"], "\"default\""u8.ToArray());
+      return automatic ? Set(next, ["skipAutoPermissionPrompt"], "true"u8.ToArray()) : next;
+    });
+    if (settings is null or "created" or "updated") return config ?? settings;
+    if (automatic) return settings;
+    System.Diagnostics.Trace.WriteLine("Claude first run: Claude may still offer its other renderer (" + settings + ").");
     return config;
   }
 
