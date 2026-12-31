@@ -9,6 +9,8 @@
     -Configuration Release     (default Debug)
     -Platform ARM64            (default x64; used for the WinUI app and its proofs)
     -CloudOnly                 build Core + Core.Tests and run only the Cloud tests (fast check)
+    -HelpersOnly               build the proof programs and run the server tests on Windows (the everyday checks do this, so a
+                               fault there never shows first in a release)
     -RealPc                    run ONLY the tests that need a real PC (installed Claude Code, Codex and Gemini CLIs);
                                they fail the run here. One command for a developer PC:
                                  pwsh -File windows\scripts\windows\build-and-test.ps1 -RealPc
@@ -25,11 +27,11 @@
     Unix     checks the Linux server helper script with /bin/sh; runs on Mac and Linux. Listed by name here.
 
   Proof programs (tests\*Proof*, *.Proof.csproj) are hand-run screenshot programs, not tests and not shipped. They are
-  built and each result is listed, but a proof that does not build does not fail the run.
+  built and each result is listed; one that does not build fails the run, as every other project does.
 
   Needs: the .NET SDK named in global.json (10.0.4xx); for the WinUI projects Visual Studio 2022+ or the Build Tools
   with the "Windows application development" workload; Python 3 on PATH (the chat tests' fake CLIs are Python).
-  Test scratch data goes under C:\TD\out\windows-check\<time> (some Windows tests only accept a root there).
+  Test scratch data goes under C:\TD-test\windows-check\<time> (the server tests refuse a root anywhere else).
   Results land in windows\.artifacts\windows-check\ (one .trx per test project and summary.txt).
 #>
 [CmdletBinding()]
@@ -39,6 +41,7 @@ param(
   [switch] $CloudOnly,
   [switch] $RealPc,
   [switch] $InstalledPackageOnly,
+  [switch] $HelpersOnly,
   [string] $LinkNative = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -77,6 +80,11 @@ Note "SDK $have (global.json $wanted)"
   $all = git ls-files '*.csproj' | ForEach-Object { $_ -replace '/', '\' }
   if ($CloudOnly) { $all = @('src\TerminalDeck.Core\TerminalDeck.Core.csproj', 'tests\TerminalDeck.Core.Tests\TerminalDeck.Core.Tests.csproj') }
   if ($InstalledPackageOnly) { $all = @() }
+  if ($HelpersOnly) {
+    $all = @('src\TerminalDeck.Keeper\TerminalDeck.Keeper.csproj', 'tests\TerminalDeck.Chat.WorkerHost\TerminalDeck.Chat.WorkerHost.csproj',
+      'tests\TerminalDeck.Servers.Askpass\TerminalDeck.Servers.Askpass.csproj', 'tests\TerminalDeck.Servers.Windows.Tests\TerminalDeck.Servers.Windows.Tests.csproj') +
+      @($all | Where-Object { $_ -match 'Proof\.csproj$' })
+  }
   $failedBuilds = @(); $failedTests = @(); $proofs = @()
 
   foreach ($project in $all) {
@@ -86,8 +94,8 @@ Note "SDK $have (global.json $wanted)"
     & dotnet @cmd
     $isProof = $project -match 'Proof\.csproj$'
     if ($LASTEXITCODE -ne 0) {
-      if ($isProof) { $proofs += "BUILD FAIL  $project"; Note "PROOF FAIL  $project (hand-run proof program; listed below, does not fail the run)" }
-      else { $failedBuilds += $project; Note "BUILD FAIL  $project" }
+      if ($isProof) { $proofs += "BUILD FAIL  $project" }
+      $failedBuilds += $project; Note "BUILD FAIL  $project"
     }
     else { if ($isProof) { $proofs += "BUILD OK    $project" }; Note "BUILD OK    $project" }
   }
@@ -95,7 +103,7 @@ Note "SDK $have (global.json $wanted)"
   # 3. What the Windows tests need on this machine: the keeper and chat worker just built, scratch roots, the
   #    direct-link engine next to the tests.
   if (-not $CloudOnly) {
-    $scratch = Join-Path 'C:\TD\out\windows-check' (Get-Date -Format 'yyyyMMdd-HHmmss')
+    $scratch = Join-Path 'C:\TD-test\windows-check' (Get-Date -Format 'yyyyMMdd-HHmmss')
     New-Item -ItemType Directory -Force -Path $scratch | Out-Null
     # The app's own build of a program (bin\<platform>\<configuration>) is preferred: only that keeper build carries the
     # tools-bridge and askpass helpers next to it, as the package does.
@@ -124,6 +132,7 @@ Note "SDK $have (global.json $wanted)"
     }
     Note "Scratch $scratch; keeper $env:TD_KEEPER_EXE; chat worker $env:TD_CHAT_WORKER_HOST"
 
+    if (-not $HelpersOnly) {
     if (-not $LinkNative) {
       $LinkNative = Join-Path $root '.artifacts\link-native'
       if (-not ((Test-Path (Join-Path $LinkNative 'tdlink.dll')) -and (Test-Path (Join-Path $LinkNative 'libwebrtc.dll')))) {
@@ -137,6 +146,7 @@ Note "SDK $have (global.json $wanted)"
       Where-Object { $_.FullName -match "\\bin\\($Platform\\)?$Configuration\\" })
     foreach ($dll in $linkTests) { Copy-Item (Join-Path $LinkNative 'tdlink.dll'), (Join-Path $LinkNative 'libwebrtc.dll') -Destination $dll.DirectoryName -Force }
     Note "Direct-link engine from $LinkNative copied next to $($linkTests.Count) test build(s)"
+    }
     }
   }
 
@@ -157,7 +167,7 @@ Note "SDK $have (global.json $wanted)"
     if ($LASTEXITCODE -ne 0) { $failedTests += $project; Note "TEST FAIL   $project" }
     elseif ($ran.Count -eq 0) { Note "TEST NONE   $project (no test in this group)" }
     else { Note "TEST OK     $project ($($ran.Count) tests)" }
-    if ($CloudOnly) { continue }
+    if ($CloudOnly -or $HelpersOnly) { continue }
     # The named groups are run too (never silently left out): their names and results are listed below.
     foreach ($group in @('RealPc', 'Unix')) {
       if ($RealPc -and $group -eq 'RealPc') { $named[$group] += $ran; continue }
@@ -170,7 +180,7 @@ Note "SDK $have (global.json $wanted)"
   # The caller check is unchanged. A second, test-only package gives the six integration tests a real
   # installed caller. Its ephemeral trust is permitted ONLY on GitHub's disposable Windows runner.
   # No certificate, package registration or test executable is left behind, including on failure.
-  if (-not $CloudOnly -and -not $RealPc) {
+  if (-not $CloudOnly -and -not $RealPc -and -not $HelpersOnly) {
     $installedTrx = Join-Path $out 'InstalledPackage.trx'
     Remove-Item -LiteralPath $installedTrx -ErrorAction SilentlyContinue
     if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_TEMP) {
@@ -329,8 +339,9 @@ Note "SDK $have (global.json $wanted)"
 
   # 5. The golden vectors on their own line: the Windows code must make the Mac's exact bytes.
   # (Only where the Cloud code is present: the golden-vector tests arrive with it.)
-  $hasVectors = -not $InstalledPackageOnly -and @(Get-ChildItem 'tests\TerminalDeck.Core.Tests' -Recurse -Filter 'CloudGoldenVectorTests.cs' -ErrorAction SilentlyContinue).Count -gt 0
-  if (-not $hasVectors) { Note 'VECTORS SKIP (no Cloud golden-vector tests in this source)' }
+  $hasVectors = -not $InstalledPackageOnly -and -not $HelpersOnly -and @(Get-ChildItem 'tests\TerminalDeck.Core.Tests' -Recurse -Filter 'CloudGoldenVectorTests.cs' -ErrorAction SilentlyContinue).Count -gt 0
+  if ($HelpersOnly) { }
+  elseif (-not $hasVectors) { Note 'VECTORS SKIP (no Cloud golden-vector tests in this source)' }
   elseif ($failedBuilds -notcontains 'tests\TerminalDeck.Core.Tests\TerminalDeck.Core.Tests.csproj') {
     & dotnet test 'tests\TerminalDeck.Core.Tests\TerminalDeck.Core.Tests.csproj' -c $Configuration --no-build -nologo `
       --filter 'FullyQualifiedName~CloudGoldenVectorTests|FullyQualifiedName~CloudMemoryW3Tests' --logger 'trx;LogFileName=golden.trx' --results-directory $out
@@ -340,10 +351,10 @@ Note "SDK $have (global.json $wanted)"
   # 6. The named groups and the proof programs, by name and count.
   if ($proofs.Count -gt 0) {
     Note ''
-    Note ("{0} proof programs (hand-run screenshot programs, not shipped, not gating):" -f $proofs.Count)
+    Note ("{0} proof programs (hand-run screenshot programs, not shipped):" -f $proofs.Count)
     foreach ($row in $proofs) { Note "  $row" }
   }
-  if (-not $CloudOnly) {
+  if (-not $CloudOnly -and -not $HelpersOnly) {
     $why = @{
       RealPc = 'need a real PC with Claude Code, Codex and Gemini installed (run them there: build-and-test.ps1 -RealPc)'
       InstalledPackage = 'need the signed installed test caller (Release requires all six on the disposable GitHub runner)'

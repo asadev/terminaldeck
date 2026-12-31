@@ -130,7 +130,7 @@ jobs:
         if: needs.changes.outputs.ui != 'true'
         shell: pwsh
         run: |
-          dotnet test windows/tests/TerminalDeck.Core.Tests/TerminalDeck.Core.Tests.csproj -c Release -nologo -v minimal --filter 'FullyQualifiedName~UpdatePackagePathTests|FullyQualifiedName~RichChatDocumentTests|FullyQualifiedName~InstalledPackageRootTests|FullyQualifiedName~LegacyPackageAccountHomesTests|FullyQualifiedName~KnownConversationHandoverTests|FullyQualifiedName~StableChannelTests|FullyQualifiedName~NewSessionPermissionTests|FullyQualifiedName~SessionStartPermissionMcpTests|FullyQualifiedName~TerminalControlsTests'
+          dotnet test windows/tests/TerminalDeck.Core.Tests/TerminalDeck.Core.Tests.csproj -c Release -nologo -v minimal --filter 'FullyQualifiedName~UpdatePackagePathTests|FullyQualifiedName~RichChatDocumentTests|FullyQualifiedName~InstalledPackageRootTests|FullyQualifiedName~LegacyPackageAccountHomesTests|FullyQualifiedName~KnownConversationHandoverTests|FullyQualifiedName~StableChannelTests|FullyQualifiedName~DataFolderBehindLinkTests|FullyQualifiedName~W31LjClaudeFirstRunTests|FullyQualifiedName~NewSessionPermissionTests|FullyQualifiedName~SessionStartPermissionMcpTests|FullyQualifiedName~TerminalControlsTests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet test windows/src/TerminalDeck.App/Views/Windows/Tests/TerminalDeck.Shell.Tests.csproj -c Release -nologo -v minimal
 
@@ -156,6 +156,11 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
+      # The hand-run proof programs and the server tests used to be built and run by the full release gate only, so
+      # they first showed red in a release (31 Dec, run 52981412078). Same script, same scratch folders as that gate.
+      - name: Proof programs compile and the server tests pass
+        shell: pwsh
+        run: ./windows/scripts/windows/build-and-test.ps1 -Configuration Release -Platform x64 -HelpersOnly
       - name: Six installed-package tests for a core change
         if: needs.changes.outputs.ui != 'true'
         shell: pwsh

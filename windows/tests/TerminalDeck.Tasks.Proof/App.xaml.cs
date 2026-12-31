@@ -24,7 +24,7 @@ public partial class App : Application
   protected override void OnLaunched(LaunchActivatedEventArgs args)
   {
     var root = AppDataRoot.FromArguments(Environment.GetCommandLineArgs().Skip(1).ToArray());
-    if (!root.DirectoryPath.StartsWith(@"C:\TD\tasks-proof\", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Choose an isolated task proof root.");
+    if (!root.DirectoryPath.StartsWith(@"C:\TD-test\", StringComparison.OrdinalIgnoreCase) && !root.DirectoryPath.StartsWith(@"C:\TD\tasks-proof\", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Choose an isolated task proof root.");
     Directory.CreateDirectory(root.DirectoryPath);
     var host = new Grid { RequestedTheme = ElementTheme.Light, Style = TerminalDeck.App.Views.Projects.ProjectAgentUi.PageStyle() };
     host.RowDefinitions.Add(new() { Height = GridLength.Auto }); host.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });

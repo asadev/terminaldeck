@@ -1,12 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows10.0.19041.0</TargetFramework><UseWinUI>true</UseWinUI><WindowsPackageType>None</WindowsPackageType><Platforms>x64</Platforms><RuntimeIdentifiers>win-x64</RuntimeIdentifiers></PropertyGroup>
+  <!-- Both programs carry the Windows App SDK's own generated version class; each uses its own copy. -->
+  <PropertyGroup><NoWarn>$(NoWarn);CS0436</NoWarn></PropertyGroup>
   <ItemGroup>
-    <Compile Include="../../src/TerminalDeck.App/Diagnostics/*.cs" Link="Diagnostics/%(Filename)%(Extension)" />
+    <!-- Not "App.xaml": the app brings its own page of that name. -->
+    <Page Remove="ProofApp.xaml" />
+    <ApplicationDefinition Include="ProofApp.xaml" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
-    <ProjectReference Include="../../src/TerminalDeck.Platform.Windows/TerminalDeck.Platform.Windows.csproj" />
-    <Compile Include="../../src/TerminalDeck.App/Views/Hoot/*.cs" Link="Hoot/%(Filename)%(Extension)" />
+    <!-- The real app, not a list of its files: a page may use any other part of the app and this still compiles. -->
+    <ProjectReference Include="../../src/TerminalDeck.App/TerminalDeck.App.csproj" />
     <Compile Include="../Hoot/HootFixture.cs" Link="HootFixture.cs" />
-    <Compile Include="../../src/TerminalDeck.App/Views/Chat/ChatAppearance.cs" Link="Shared/ChatAppearance.cs" />
-    <Content Include="../../src/TerminalDeck.App/Assets/icons/hoot.svg" Link="Assets/icons/hoot.svg" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

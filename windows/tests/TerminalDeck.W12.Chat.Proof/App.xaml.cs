@@ -24,7 +24,7 @@ public partial class App : Application
   protected override async void OnLaunched(LaunchActivatedEventArgs args)
   {
     var root = AppDataRoot.FromArguments(Environment.GetCommandLineArgs().Skip(1).ToArray());
-    if (!root.DirectoryPath.StartsWith("C:\\TD\\out\\w12-sessions-chats\\proof\\", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Only a fresh owned scratch proof root is allowed.");
+    if (!root.DirectoryPath.StartsWith(@"C:\TD-test\", StringComparison.OrdinalIgnoreCase) && !root.DirectoryPath.StartsWith("C:\\TD\\out\\w12-sessions-chats\\proof\\", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Only a fresh owned scratch proof root is allowed.");
     Directory.CreateDirectory(root.DirectoryPath);
     if (File.Exists(Path.Combine(root.DirectoryPath, "started"))) throw new InvalidOperationException("Do not reuse proof data.");
     File.WriteAllText(Path.Combine(root.DirectoryPath, "started"), DateTimeOffset.UtcNow.ToString("O"));
