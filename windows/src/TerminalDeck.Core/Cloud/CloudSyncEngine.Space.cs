@@ -99,7 +99,8 @@ public sealed partial class CloudSyncEngine
         var history = spaceHistory;
         try
         {
-          var complete = await history.WaitAsync(OwnerSlice, ct);
+          await WaitForOwnerAsync(history, ct);
+          var complete = await history;
           spaceHistory = null; spaceHistoryPending = !complete;
           if (!complete) return;
         }

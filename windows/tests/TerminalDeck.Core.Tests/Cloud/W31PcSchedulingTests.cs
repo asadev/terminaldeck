@@ -102,14 +102,15 @@ public sealed class W31PcSchedulingTests
     CloudTestTrust Trust, CloudSyncEngine Engine);
 
   private static Peer Make(CloudFakeService service, Http http, string id, IEnumerable<ICloudSyncAdapter> owners,
-    CloudTestDevice? device = null, CloudMemorySlot? state = null, CloudMemorySlot? ledger = null)
+    CloudTestDevice? device = null, CloudMemorySlot? state = null, CloudMemorySlot? ledger = null, bool elapsedOwnerClock = false)
   {
     device ??= new CloudTestDevice(id, service); state ??= new(); ledger ??= new();
     var store = new CloudSyncStore(state, ledger, CloudFakeService.Subject);
     var client = new CloudFeedClient(new CloudSyncEndpoint(CloudFakeService.Base, test: true), CloudFakeService.Subject,
       device, http, store, () => service.Now, new CloudSyncBackoff(store, () => service.Now, _ => 0));
     var trust = new CloudTestTrust(); trust.Trusted[id] = device.Jwk;
-    var engine = new CloudSyncEngine(CloudFakeService.Subject, id, client, store, trust, device.Sign, owners, now: () => service.Now);
+    var engine = new CloudSyncEngine(CloudFakeService.Subject, id, client, store, trust, device.Sign, owners,
+      now: elapsedOwnerClock ? () => Environment.TickCount64 : () => service.Now);
     return new(device, client, store, state, ledger, trust, engine);
   }
 
@@ -124,6 +125,37 @@ public sealed class W31PcSchedulingTests
   }
 
   [Fact]
+  public async Task Owner_budget_uses_the_supplied_clock_and_completion_still_wakes_the_next_round()
+  {
+    var service = new CloudFakeService(); var http = new Http(service);
+    var entered = Signal<bool>(); var release = Signal<CloudCapture>(); var ready = Signal<bool>();
+    var owner = new Owner(B, Slow);
+    owner.Capture = (call, ct) =>
+    {
+      if (call != 1) return Task.FromResult(CloudCapture.None);
+      entered.TrySetResult(true); return release.Task.WaitAsync(ct);
+    };
+    var peer = Make(service, http, B, [owner]);
+    peer.Engine.WorkReady += () => ready.TrySetResult(true);
+    var round = peer.Engine.SyncAsync(default);
+    try
+    {
+      await entered.Task.WaitAsync(Deadline);
+      await Task.Delay(CloudSyncEngine.OwnerSlice + CloudSyncEngine.OwnerSlice);
+      Assert.False(round.IsCompleted); // Real time alone cannot expire a frozen fixture budget.
+      service.Now += (long)CloudSyncEngine.OwnerSlice.TotalMilliseconds;
+      await round.WaitAsync(Deadline);
+      Assert.True(peer.Engine.HasScheduledWork); Assert.False(ready.Task.IsCompleted);
+      release.SetResult(new([Op(B, Slow, "clock-controlled")], () => Interlocked.Increment(ref owner.Commits)));
+      await ready.Task.WaitAsync(Deadline);
+      await peer.Engine.SettledRoundAsync();
+      Assert.Equal(1, owner.Commits); Assert.Equal(1, service.Segments);
+      Assert.Equal(0, peer.Store.QueuedCount); Assert.False(peer.Engine.HasScheduledWork);
+    }
+    finally { release.TrySetResult(CloudCapture.None); peer.Engine.Forget(); }
+  }
+
+  [Fact]
   public async Task ATimedOutCaptureLetsOtherOwnersSendAndReceiveThenCollectsTheSameTaskWithOneWake()
   {
     var service = new CloudFakeService(); var http = new Http(service);
@@ -132,7 +164,7 @@ public sealed class W31PcSchedulingTests
     var release = Signal<CloudCapture>(); var ready = Signal<bool>();
     var slow = new Owner(B, Slow); var fast = new Owner(B, Fast); fast.Add("outgoing");
     slow.Capture = (call, ct) => call == 1 ? release.Task.WaitAsync(ct) : Task.FromResult(CloudCapture.None);
-    var receiver = Make(service, http, B, [slow, fast]); receiver.Trust.Trusted[A] = sender.Device.Jwk;
+    var receiver = Make(service, http, B, [slow, fast], elapsedOwnerClock: true); receiver.Trust.Trusted[A] = sender.Device.Jwk;
     var notices = 0;
     receiver.Engine.WorkReady += () => { Interlocked.Increment(ref notices); ready.TrySetResult(true); };
     try
@@ -205,7 +237,7 @@ public sealed class W31PcSchedulingTests
     var release = Signal<bool>(); var ready = Signal<bool>();
     var slow = new Owner(B, Slow); var fast = new Owner(B, Fast); fast.Add("local-outgoing");
     slow.BeforeApply = (operation, ct) => operation.EntityId == "first" ? release.Task.WaitAsync(ct) : Task.CompletedTask;
-    var receiver = Make(service, http, B, [slow, fast]); receiver.Trust.Trusted[A] = sender.Device.Jwk;
+    var receiver = Make(service, http, B, [slow, fast], elapsedOwnerClock: true); receiver.Trust.Trusted[A] = sender.Device.Jwk;
     receiver.Engine.WorkReady += () => ready.TrySetResult(true);
     try
     {
@@ -330,7 +362,7 @@ public sealed class W31PcSchedulingTests
       ct.Register(() => canceled.TrySetResult(true)); entered.TrySetResult(ct);
       return release.Task; // Deliberately ignores cancellation; engine must still refuse its late commit.
     };
-    var peer = Make(service, http, B, [owner]);
+    var peer = Make(service, http, B, [owner], elapsedOwnerClock: true);
     var finished = Signal<bool>(); peer.Engine.WorkReady += () => finished.TrySetResult(true);
     using var stopping = new CancellationTokenSource();
     try
@@ -358,7 +390,7 @@ public sealed class W31PcSchedulingTests
     var releaseCapture = Signal<CloudCapture>(); var completedJobs = Signal<bool>(); var notices = 0;
     var owner = new Owner(B, Slow);
     owner.Capture = (call, _) => call == 1 ? releaseCapture.Task : Task.FromResult(CloudCapture.None);
-    var receiver = Make(service, http, B, [owner]); receiver.Trust.Trusted[A] = sender.Device.Jwk;
+    var receiver = Make(service, http, B, [owner], elapsedOwnerClock: true); receiver.Trust.Trusted[A] = sender.Device.Jwk;
     receiver.Engine.WorkReady += () => { if (Interlocked.Increment(ref notices) >= 2) completedJobs.TrySetResult(true); };
     try
     {
