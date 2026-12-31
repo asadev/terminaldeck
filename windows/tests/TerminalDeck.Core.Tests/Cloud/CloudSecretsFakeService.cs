@@ -37,6 +37,7 @@ internal sealed class CloudSecretsFakeService
   public CloudSecretsRotationDue? Due;
   public CloudSecretsPhonesPolicy? PhonesPolicy;
   public CloudSecretsAskPolicy? AskPolicy { get; set; }
+  public bool ConfirmMineTaken { get; set; } = true;
   /// Rotate: refuse the whole call for any copy (an older service) instead of naming it in refusedCopies.
   public bool AllOrNothingCopies { get; set; }
   /// Rotate: copies the service cannot take, by target id (its code).
@@ -134,6 +135,9 @@ internal sealed class CloudSecretsFakeService
         Check(Verify(c.Registration.SignPublicJwk, b["signature"]!.AsString!, message), "bad_device_proof", 401);
         a.TargetSignature = b["signature"]!.AsString;
         return CloudJson.Obj(("approvalId", CloudJson.From(a.Value.ApprovalId)));
+      case "POST /devices/confirm-mine":
+        Check(ConfirmMineTaken, "unavailable", 503); Check(b["deviceId"]?.AsString is { } mineId && mineId != me && Devices.ContainsKey(mineId));
+        return CloudJson.Obj(("ok", CloudJson.From(true)));
       case "POST /secrets/approval/answer":
         var ans = Approvals.FirstOrDefault(x => x.Value.ApprovalId == b["approvalId"]?.AsString) ?? throw new CloudFailure("not_found", 404);
         Check(b["expectedVersion"]?.AsString == V, "version_changed", 409);

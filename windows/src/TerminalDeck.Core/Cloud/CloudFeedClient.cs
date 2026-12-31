@@ -360,7 +360,7 @@ public sealed partial class CloudFeedClient
   /// body and goes out under that id (the service checks they match).
   public Task<CloudJson> SecretsCallAsync(string method, string pathAndQuery, CloudJson? body, string? requestId, CancellationToken ct)
   {
-    if (!pathAndQuery.StartsWith("/secrets/", StringComparison.Ordinal) && pathAndQuery != "/devices") throw new CloudFailure("invalid_request");
+    if (!pathAndQuery.StartsWith("/secrets/", StringComparison.Ordinal) && pathAndQuery is not ("/devices" or "/devices/confirm-mine")) throw new CloudFailure("invalid_request");
     if (method == "POST" && requestId is null) throw new CloudFailure("invalid_request");
     return CallAsync(method, pathAndQuery, body, requestId, false, ct);
   }
