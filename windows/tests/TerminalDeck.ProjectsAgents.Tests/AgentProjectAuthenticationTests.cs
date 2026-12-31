@@ -1,5 +1,6 @@
 using TerminalDeck.Core.Accounts;
 using TerminalDeck.Core.Agents;
+using TerminalDeck.Core.Projects;
 
 namespace TerminalDeck.ProjectsAgents.Tests;
 
@@ -24,7 +25,7 @@ public sealed class AgentProjectAuthenticationTests
     Assert.Equal(AgentRunState.Running, run.State);
     Assert.Equal(account.Id, plan.AccountId);
     Assert.Equal(account.HomeId, plan.AccountHome);
-    Assert.Equal(f.Home, plan.Folder);
+    Assert.Equal(ProjectPaths.Normalize(f.Home), plan.Folder);
     Assert.False(f.Accounts.Get(account.Id).SignedIn);
   }
 

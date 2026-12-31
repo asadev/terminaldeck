@@ -216,7 +216,18 @@ public sealed partial class CloudMemoryAdapter : ICloudSyncAdapter, ICloudDelete
       if (path.Split('/').Any(p => p.StartsWith('.'))) return; // The full walker also excludes hidden names.
       FileChanged(path);
     }
-    private void Changed(object sender, FileSystemEventArgs args) => Observe(args.FullPath);
+    private void Changed(object sender, FileSystemEventArgs args)
+    {
+      // Windows also reports an ordinary folder's last-write change for a
+      // child's atomic replacement. The child events already identify that
+      // write. New, renamed, removed and reparse folders still invalidate.
+      if (args.ChangeType == WatcherChangeTypes.Changed && Directory.Exists(args.FullPath))
+      {
+        try { if (!File.GetAttributes(args.FullPath).HasFlag(FileAttributes.ReparsePoint)) return; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { Invalidate(); return; }
+      }
+      Observe(args.FullPath);
+    }
     private void Renamed(object sender, RenamedEventArgs args) { Observe(args.OldFullPath); Observe(args.FullPath); }
     private void Error(object sender, ErrorEventArgs args) => LostEvents();
     public string StoreId => inner.StoreId;

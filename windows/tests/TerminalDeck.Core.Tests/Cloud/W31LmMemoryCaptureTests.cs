@@ -173,6 +173,16 @@ public sealed class W31LmMemoryCaptureTests(ITestOutputHelper output)
       File.WriteAllText(Path.Combine(disk.FilesFolder, "notes", "topic-40.md"), "outside edit");
       await WaitForWatch(tracked, before); await SettleWatch(tracked);
       Assert.Single(await Capture(adapter)); Assert.Equal(0, counted.Walks); Assert.Equal(1, counted.Inspections);
+      // Directory creation and rename remain unknown changes, even though a
+      // folder timestamp notification during an ordinary save is redundant.
+      counted.Reset(); before = tracked.ChangeMark;
+      Directory.CreateDirectory(Path.Combine(disk.FilesFolder, "new-folder"));
+      await WaitForWatch(tracked, before); await SettleWatch(tracked);
+      Assert.Empty(await Capture(adapter)); Assert.Equal(1, counted.Walks);
+      counted.Reset(); before = tracked.ChangeMark;
+      Directory.Move(Path.Combine(disk.FilesFolder, "new-folder"), Path.Combine(disk.FilesFolder, "renamed-folder"));
+      await WaitForWatch(tracked, before); await SettleWatch(tracked);
+      Assert.Empty(await Capture(adapter)); Assert.Equal(1, counted.Walks);
       // A directory disappearing cannot be mistaken for an absent temporary file.
       counted.Reset(); before = tracked.ChangeMark;
       Directory.Delete(Path.Combine(disk.FilesFolder, "notes"), recursive: true);
