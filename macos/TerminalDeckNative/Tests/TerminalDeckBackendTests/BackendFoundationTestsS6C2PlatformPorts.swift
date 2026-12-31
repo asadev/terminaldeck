@@ -30,7 +30,7 @@ final class BackendFoundationTestsS6C2PlatformPorts: XCTestCase {
     rapportd    713 apple   13u  IPv4 0xf2f295526132df51      0t0  TCP *:53397 (LISTEN)
     rapportd    713 apple   14u  IPv6  0x17db11441368b6b      0t0  TCP *:53397 (LISTEN)
     Macky       738 apple   29u  IPv4 0xb610e039e25a1641      0t0  TCP 192.168.101.223:60293 (LISTEN)
-    Macky       738 apple   33u  IPv4 0x98d34c40d068135d      0t0  TCP 100.86.107.119:60296 (LISTEN)
+    Macky       738 apple   33u  IPv4 0x98d34c40d068135d      0t0  TCP 100.100.100.11:60296 (LISTEN)
     ControlCe   745 apple   11u  IPv4 0xbde47004fa22dcfb      0t0  TCP *:5000 (LISTEN)
     Python    15193 apple    3u  IPv4 0x824d8e1ea27154f5      0t0  TCP 127.0.0.1:8931 (LISTEN)
     node      92487 apple   16u  IPv6 0x7f3d3a1318a297ed      0t0  TCP [::1]:5199 (LISTEN)
@@ -47,7 +47,7 @@ final class BackendFoundationTestsS6C2PlatformPorts: XCTestCase {
         XCTAssertEqual(D.address("[::1]:5199")?.port, 5199)
         XCTAssertEqual(D.address("[::1]:5199")?.ipv6, true)
         XCTAssertNil(D.address("NAME")); XCTAssertNil(D.address("127.0.0.1:0")); XCTAssertNil(D.address("127.0.0.1:70000"))
-        XCTAssertNil(D.address("192.168.101.223:60293")); XCTAssertNil(D.address("100.86.107.119:60296"))
+        XCTAssertNil(D.address("192.168.101.223:60293")); XCTAssertNil(D.address("100.100.100.11:60296"))
     }
     // :104 :119 :123 which loopback a row is on
     func testS6C2WildcardFamilyAndUnrecognisedDefaultToV4() {

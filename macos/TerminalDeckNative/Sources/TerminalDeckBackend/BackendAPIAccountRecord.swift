@@ -92,7 +92,7 @@ public struct BackendAPIAccountRecord: Codable, Sendable, Equatable {
     }
     private static func validateHome(_ folder: URL) throws {
         guard folder.path.hasPrefix("/"), folder.deletingLastPathComponent().lastPathComponent == "account-logins",
-              folder.resolvingSymlinksInPath().path == folder.path else { throw BackendAccountFailure("API credentials require this app's own account folder.") }
+              ArrivalNativeSystemPath.plain(folder.path, below: folder.deletingLastPathComponent().deletingLastPathComponent().path) else { throw BackendAccountFailure("API credentials require this app's own account folder.") }
     }
     public static func read(_ profile: BackendAccountProfile) throws -> Self? {
         guard !profile.system else { return nil }

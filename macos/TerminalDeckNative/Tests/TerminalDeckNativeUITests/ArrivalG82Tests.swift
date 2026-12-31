@@ -883,8 +883,12 @@ final class ArrivalG82Tests: XCTestCase {
   // - CloudSyncEngine: lane idle (ca14aa471: confirmed records are counted once, then only the new ones) and lane space
   //   (6b108970a, row 32: the looks at key files ask for the Cloud's receipts in pages). What is sent and applied is the same.
   // - BackendCloudBrainFilesImport: lane space (e9c368692, row 25: saves of one placed file that belong together are one save).
+  // Renewed 31 Dec for the join of Mac 0.23.10 (each change read by the Reviewer):
+  // - CloudSyncEngine: dffc33d66, 10d6d3a9a and a6e32d8dd (in 0.23.9: saved-password packs no key opens no longer keep a Mac
+  //   waiting), 45874fba1 (a database rewrite starts only when its temporary files fit) and 50f84a5d5 (the Code row's short
+  //   line). What is sent, fetched and applied is the same.
   private static let preserved: [(String, String)] = [
-    ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncEngine.swift", "5381e4bf3229de748acf8285f9427ae715185a661c3137ccf80cd0751bb3aa32"),
+    ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncEngine.swift", "3a477df65e052567644f3f7600b7f022310ddd9656fc3d8374cacd10d4213bda"),
     ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSyncGiveBack.swift", "a9c5cedd7b1a6a43c500f635ac23e88d2dbd960e9bcf1daf2d8f62eb4daa052f"),
     ("macos/TerminalDeckNative/Sources/TerminalDeckNativeCore/CloudSetupSteps.swift", "2c7068c4d37123caa00a259de01f43bcf62f4428cf89b28fc89f9f9d4873745a"),
     ("macos/TerminalDeckNative/Sources/TerminalDeckBackend/BackendCloudBootFilesApply.swift", "8535c96a73349352aaf301d3db81ad4522ba76e2491ee87aa6328e56025589dd"),

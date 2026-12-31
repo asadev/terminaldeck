@@ -280,7 +280,7 @@ describe('listArtifacts', () => {
     // The case that made this module look broken, reproduced. Measured on this
     // machine: /Users/apple/Projects/terminaldeck has 16 transcripts of its own
     // holding zero file writes, while 193 real Write/Edit calls into that same
-    // folder sit under -Users-apple-ClaudeAsad, because the agent was launched
+    // folder sit under -Users-apple-ClaudeHome, because the agent was launched
     // from a parent workspace and reached in.
     const { configDir, project } = await makeProject()
     const orchestrator = join(project, '..', 'workspace')

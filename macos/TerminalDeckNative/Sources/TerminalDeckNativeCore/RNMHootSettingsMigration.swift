@@ -1,6 +1,6 @@
 import Foundation
 
-/// A pure plan for the two Hoot-owned keys in settings.json's `values` object.
+/// A plan for the two Hoot-owned keys in settings.json's `values` object.
 /// The existing settings actor commits `patch` atomically before any reader uses
 /// `values`. Removing the legacy key in that same write makes fallback one-time.
 public enum RNMHootSettingsMigration {
@@ -66,9 +66,20 @@ public enum RNMHootSettingsMigration {
         let old = URL(fileURLWithPath: legacy, isDirectory: true).standardizedFileURL.path
         let newForComparison = URL(fileURLWithPath: current, isDirectory: true).standardizedFileURL.path
         let selected = URL(fileURLWithPath: text).standardizedFileURL.path
-        guard old != "/", newForComparison != "/", old != newForComparison,
-              selected == old || selected.hasPrefix(old + "/") else { return nil }
-        let relative = selected == old ? "" : String(selected.dropFirst(old.count + 1))
+        func below(_ path: String, _ root: String) -> String? {
+            path == root ? "" : path.hasPrefix(root + "/") ? String(path.dropFirst(root.count + 1)) : nil
+        }
+        guard old != "/", newForComparison != "/", old != newForComparison, below(selected, newForComparison) == nil,
+              let relative = below(selected, old) ?? linked(text) else { return nil }
+        /// 31 Dec: the same app-owned folder, saved while the data folder still had the name that is now a link to it.
+        func linked(_ text: String) -> String? {
+            guard ArrivalNativeSystemPath.plain(text, below: (old as NSString).deletingLastPathComponent),
+                  let found = ArrivalNativeSystemPath.real(text) else { return nil }
+            for root in [old, newForComparison] {
+                if let real = ArrivalNativeSystemPath.real(root), let relative = below(found, real) { return relative }
+            }
+            return nil
+        }
         let translated = relative.isEmpty ? current
             : current + (current.hasSuffix("/") ? "" : "/") + relative
         return .string(translated)

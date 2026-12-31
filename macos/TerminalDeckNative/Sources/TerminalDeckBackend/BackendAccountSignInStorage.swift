@@ -1,4 +1,5 @@
 import Foundation
+import TerminalDeckNativeCore
 
 /// Accounts added while an earlier helper is still running use the AI's own
 /// login store in this app-owned folder. That helper knows configDir, but only
@@ -20,8 +21,10 @@ public enum BackendAccountSignInStorage {
     }
     public static func ownsFolder(_ profile: BackendAccountProfile, configuration: BackendAccountConfiguration) -> Bool {
         let root = root(configuration).standardizedFileURL, folder = URL(fileURLWithPath: profile.configDir).standardizedFileURL
-        return !profile.system && folder.deletingLastPathComponent().path == root.path
-            && root.resolvingSymlinksInPath().path == root.path && folder.resolvingSymlinksInPath().path == folder.path
-            && BackendAccountFiles.descendant(folder.path, root: root.path)
+        // The data folder may be reached through a link, and a saved account may still name it that way (its AI's login is
+        // stored under that spelling, so it is never rewritten). Below the data folder nothing may be a link.
+        guard !profile.system, let real = ArrivalNativeSystemPath.real(root.path),
+              ArrivalNativeSystemPath.real(folder.deletingLastPathComponent().path) == real else { return false }
+        return ArrivalNativeSystemPath.plain(folder.path, below: configuration.dataDirectory.path)
     }
 }

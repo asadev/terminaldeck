@@ -390,11 +390,11 @@ struct ArtifactsPlaceTests {
 
     @Test func onlyFoldersAreReadAndNoProjectIsNeverAnError() {
         // Side-panel headings that are not folders (runs with no project) are never asked about.
-        #expect(ArtifactRules.scanRoots(open: ["/work/imatch", "other", "hoot-started", "app:deck", "~/notes", ""],
-                                        registered: ["/work/crm", "/work/imatch"]) == ["/work/crm", "/work/imatch"])
+        #expect(ArtifactRules.scanRoots(open: ["/work/imaple", "other", "hoot-started", "app:deck", "~/notes", ""],
+                                        registered: ["/work/crm", "/work/imaple"]) == ["/work/crm", "/work/imaple"])
         // A folder that belongs to no project is left out quietly; a real project's folder being refused still says so.
         #expect(ArtifactRules.isQuietRefusal(error: "invalid-project", projectID: PROJProjects.independentID))
-        #expect(!ArtifactRules.isQuietRefusal(error: "invalid-project", projectID: "imatch"))
+        #expect(!ArtifactRules.isQuietRefusal(error: "invalid-project", projectID: "imaple"))
         #expect(!ArtifactRules.isQuietRefusal(error: "failed", projectID: PROJProjects.independentID))
         #expect(!ArtifactRules.isQuietRefusal(error: nil, projectID: PROJProjects.independentID))
     }

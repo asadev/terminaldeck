@@ -212,7 +212,7 @@ const MANY = projectsNamed(
   'science-locus',
   'mookhayo',
   'engineerings-pk',
-  'asadiqbal-ai',
+  'owner-ai',
   'luxury-fleet',
   'vfs-sentinel',
   'odysseus',
@@ -342,22 +342,22 @@ describe('loginLine', () => {
 })
 
 describe('loginHint', () => {
-  const report = { state: 'signed-in', account: 'app.imatch.ae@gmail.com', plan: 'max' } as const
+  const report = { state: 'signed-in', account: 'first.login@example.com', plan: 'max' } as const
 
   it('does not repeat the address the pop-up beside it is already showing', () => {
     // Before the pop-up named the account it said "Default", so this line was
     // the only place the address appeared. Both saying it puts the same
     // twenty-three characters twice on one row.
-    expect(loginHint(report, 'app.imatch.ae@gmail.com')).toBe('Signed in · max')
-    expect(loginHint({ ...report, plan: null }, 'app.imatch.ae@gmail.com')).toBe('Signed in')
+    expect(loginHint(report, 'first.login@example.com')).toBe('Signed in · max')
+    expect(loginHint({ ...report, plan: null }, 'first.login@example.com')).toBe('Signed in')
   })
 
   it('keeps the whole line whenever the pop-up is not showing the address', () => {
     // The pop-up falls back to which install a login is — for an agent that
     // names no address, for a row nobody selected, for an empty list. The
     // address has to be on screen once, and this is the once.
-    expect(loginHint(report, 'Your own Claude Code install')).toBe('app.imatch.ae@gmail.com · max')
-    expect(loginHint(report, null)).toBe('app.imatch.ae@gmail.com · max')
+    expect(loginHint(report, 'Your own Claude Code install')).toBe('first.login@example.com · max')
+    expect(loginHint(report, null)).toBe('first.login@example.com · max')
     expect(loginHint({ state: 'signed-in', account: null, plan: 'using ChatGPT' }, 'Your own Codex CLI install')).toBe(
       'using ChatGPT',
     )
@@ -381,13 +381,13 @@ describe('loginOptionLabel', () => {
     lastUsedAt: null,
   }
   const codex: ProfileView = { ...system, id: 'system:codex', name: 'Default (Codex CLI)', provider: 'codex' }
-  const report = { state: 'signed-in', account: 'app.imatch.ae@gmail.com', plan: 'max' } as const
+  const report = { state: 'signed-in', account: 'first.login@example.com', plan: 'max' } as const
 
   it('gives the selected login the address the probe came back with', () => {
     // The defect this pins: the pop-up read "Default" directly under a row
-    // reading "app.imatch.ae@gmail.com · max" — the generated key beside the
+    // reading "first.login@example.com · max" — the generated key beside the
     // answer it is supposed to be an answer to.
-    expect(loginOptionLabel(system, 'system', report)).toBe('app.imatch.ae@gmail.com')
+    expect(loginOptionLabel(system, 'system', report)).toBe('first.login@example.com')
   })
 
   it('does not put that address on any other login', () => {

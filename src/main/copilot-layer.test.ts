@@ -212,8 +212,8 @@ describe('the generated contract', () => {
     expect(own).toContain(join(userData, 'copilot'))
     expect(own).toContain('That folder is this app’s own')
 
-    const theirs = copilotContract(input({ root: '/Users/someone/ClaudeAsad', chosenFolder: true }))
-    expect(theirs).toContain('/Users/someone/ClaudeAsad')
+    const theirs = copilotContract(input({ root: '/Users/someone/ClaudeHome', chosenFolder: true }))
+    expect(theirs).toContain('/Users/someone/ClaudeHome')
     expect(theirs).toContain('**That folder is the person’s, not this app’s.**')
     expect(theirs).toContain('Nothing of this app’s has been written into that folder')
   })

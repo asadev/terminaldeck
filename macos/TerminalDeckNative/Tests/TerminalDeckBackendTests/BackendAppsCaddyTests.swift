@@ -109,9 +109,9 @@ struct BackendAppsCaddyTests {
         let fake = BackendAppsCaddyFake()
         let production = BackendAppsCaddy(runtime: await fake.runtime(addresses: ["10.0.0.1", "203.0.113.9"]))
         #expect(try await production.defaultDomain(serverID: "server-one", appID: "site") == "site.203.0.113.9.sslip.io")
-        let test = BackendAppsCaddy(runtime: await fake.runtime(addresses: ["178.105.239.176"], prefix: "td-test", existingServer: "srv0"))
-        #expect(try await test.defaultDomain(serverID: "server-one", appID: "site") == "td-test-site.178-105-239-176.sslip.io")
-        #expect(try await test.defaultDomain(serverID: "server-one", appID: "td-test-site") == "td-test-site.178-105-239-176.sslip.io")
+        let test = BackendAppsCaddy(runtime: await fake.runtime(addresses: ["198.51.100.175"], prefix: "td-test", existingServer: "srv0"))
+        #expect(try await test.defaultDomain(serverID: "server-one", appID: "site") == "td-test-site.198-51-100-175.sslip.io")
+        #expect(try await test.defaultDomain(serverID: "server-one", appID: "td-test-site") == "td-test-site.198-51-100-175.sslip.io")
         let ipv6Only = BackendAppsCaddy(runtime: await fake.runtime(addresses: ["2001:db8::9"]))
         await #expect(throws: NativeRPCError.self) { _ = try await ipv6Only.defaultDomain(serverID: "server-one", appID: "site") }
     }
@@ -146,10 +146,10 @@ struct BackendAppsCaddyTests {
     }
 
     @Test func liveNamespaceAddsAndRemovesOnlyOwnedRoutesKeepingExistingDemoRoute() async throws {
-        let demo = BackendAppsCaddyFake.route("app-review-demo", host: "178-105-239-176.sslip.io", dial: "127.0.0.1:8080")
+        let demo = BackendAppsCaddyFake.route("app-review-demo", host: "198-51-100-175.sslip.io", dial: "127.0.0.1:8080")
         let fake = BackendAppsCaddyFake(routes: [demo], serverKey: "srv0")
         let service = BackendAppsCaddy(runtime: await fake.runtime(prefix: "td-test", existingServer: "srv0"))
-        try await service.swap(serverID: "server-one", appID: "site", domains: ["td-test-site.178-105-239-176.sslip.io"], upstream: "172.18.0.4", port: 8080)
+        try await service.swap(serverID: "server-one", appID: "site", domains: ["td-test-site.198-51-100-175.sslip.io"], upstream: "172.18.0.4", port: 8080)
         try await service.remove(serverID: "server-one", appID: "site")
         let state = await fake.snapshot()
         #expect(state.routes == [demo])

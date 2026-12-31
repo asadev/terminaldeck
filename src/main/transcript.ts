@@ -915,7 +915,7 @@ export class SessionAggregator {
    * others, so `TranscriptWatcher.summary()` added the same tokens once per copy.
    *
    * Measured on this machine, 2026-08-18, over the forty transcripts of
-   * `~/.claude/projects/-Users-apple-ClaudeAsad`: 11,110 distinct requests are
+   * `~/.claude/projects/-Users-apple-ClaudeHome`: 11,110 distinct requests are
    * recorded 11,598 times — 488 of them appear in more than one file — which
    * reported 5,331,624,956 tokens where 5,121,344,002 were spent. A 4.1%
    * over-count, 210 million tokens, on the figure Asad asked about: *"3.2

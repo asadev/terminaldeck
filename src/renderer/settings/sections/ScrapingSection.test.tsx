@@ -313,9 +313,9 @@ describe('what this computer is called on the switch', () => {
      * matters — the one where there is an answer.
      */
     const html = renderToStaticMarkup(
-      <ScopeSwitch scope="this-machine" here="DESKTOP-DDGMNCV" onScope={() => {}} />,
+      <ScopeSwitch scope="this-machine" here="DESKTOP-EXAMPLE" onScope={() => {}} />,
     )
-    expect(html).toContain('aria-pressed="true">DESKTOP-DDGMNCV</button>')
+    expect(html).toContain('aria-pressed="true">DESKTOP-EXAMPLE</button>')
     expect(html).not.toContain('This machine')
   })
 

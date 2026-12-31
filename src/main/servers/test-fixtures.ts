@@ -108,13 +108,13 @@ export function looseContainerCard(): ServerCard {
 /** A site the reverse proxy named. */
 export function siteCard(): ServerCard {
   return {
-    id: 'site:178-105-239-176.sslip.io',
+    id: 'site:198-51-100-175.sslip.io',
     kind: 'site',
-    name: '178-105-239-176.sslip.io',
+    name: '198-51-100-175.sslip.io',
     detail: 'Served by caddy',
     running: null,
     managedBy: null,
-    url: 'https://178-105-239-176.sslip.io',
+    url: 'https://198-51-100-175.sslip.io',
     engine: null,
     repoDir: null,
   }

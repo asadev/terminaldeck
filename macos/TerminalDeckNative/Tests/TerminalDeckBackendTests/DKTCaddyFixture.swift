@@ -5,7 +5,7 @@ import Foundation
 /// Semantics: https://caddyserver.com/docs/api . Module validation covers only
 /// the HTTP structures Apps uses; this fixture is not a Caddy provisioning test.
 final class DKTFakeCaddy: @unchecked Sendable {
-    static let protectedDemoRouteID = "178-105-239-176.sslip.io"
+    static let protectedDemoRouteID = "198-51-100-175.sslip.io"
 
     /// Synthetic sentinel only. Its address is never contacted by this fixture.
     static func protectedDemo(strictAdminHost: Bool = false) throws -> DKTFakeCaddy {

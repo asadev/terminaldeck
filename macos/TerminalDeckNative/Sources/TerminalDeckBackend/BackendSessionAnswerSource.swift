@@ -20,18 +20,19 @@ public struct BackendSessionAnswerSource: Sendable {
     public static func native(cost: BackendCostService, context: NativeRPCContext,
                               locate: BackendDeckCoreAgentRecords.Locate?, mergeAgentTurn: Bool = true) -> Self {
         .init(transcripts: { cwd in
-            try await cost.files(project: cwd, context: context).map { file in
+            // The session's own folder, not only an open project (`sessionTranscripts`): never wider than the caller's grant.
+            try await cost.sessionTranscripts(folder: cwd, context: context).files.map { file in
                 BackendDeckToolsSupport.object([("path", .string(file.path)), ("sessionId", .string(file.sessionID)),
                     ("createdAt", .number(file.createdAt)), ("modifiedAt", .number(file.modifiedAt)), ("bytes", .number(Double(file.bytes)))])
             }
         }, transcriptBytes: { path in
-            let scope = try await cost.scope(project: nil, context: context)
+            let scope = try await BackendCompositionAuthorityTranscripts.recordScope(path, granted: cost.scope(project: nil, context: context))
             _ = try NativeTranscriptPaths.assertTranscript(path, scope: scope)
             let attributes = try FileManager.default.attributesOfItem(atPath: path)
             guard let size = attributes[.size] as? NSNumber else { throw BackendDeckToolsSupport.unavailable("The transcript byte count") }
             return size.intValue
         }, transcriptMessages: { path, fromByte in
-            let scope = try await cost.scope(project: nil, context: context)
+            let scope = try await BackendCompositionAuthorityTranscripts.recordScope(path, granted: cost.scope(project: nil, context: context))
             _ = try NativeTranscriptPaths.assertTranscript(path, scope: scope)
             return try await messages(path: path, fromByte: fromByte, roots: NativeTranscriptPaths.approvedRoots(scope), mergeAgentTurn: mergeAgentTurn)
         }, agentRecord: { session in

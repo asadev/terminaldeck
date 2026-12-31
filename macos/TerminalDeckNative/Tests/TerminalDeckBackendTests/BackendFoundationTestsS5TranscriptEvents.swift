@@ -13,7 +13,7 @@ struct BackendFoundationTestsS5TranscriptEvents {
     private func assistant(_ id: String, input: Int = 0, output: Int = 0, write1h: Int = 0, read: Int = 0,
                            speed: String = "standard", sidechain: Bool = false) throws -> String {
         try BackendFoundationTestsSessionsFixtures.json(["parentUuid": "parent", "isSidechain": sidechain, "type": "assistant",
-            "uuid": id + "-fixture", "requestId": "req_" + id, "timestamp": "2026-08-11T11:33:22.579Z", "cwd": "/Users/apple/ClaudeAsad", "sessionId": "sess-1",
+            "uuid": id + "-fixture", "requestId": "req_" + id, "timestamp": "2026-08-11T11:33:22.579Z", "cwd": "/Users/apple/ClaudeHome", "sessionId": "sess-1",
             "message": ["id": id, "model": "claude-opus-5", "role": "assistant", "type": "message", "content": [["type": "text", "text": "hi"]],
                 "usage": ["input_tokens": input, "output_tokens": output, "cache_creation_input_tokens": write1h, "cache_read_input_tokens": read,
                     "cache_creation": ["ephemeral_1h_input_tokens": write1h, "ephemeral_5m_input_tokens": 0], "service_tier": "standard", "speed": speed]]])
@@ -29,7 +29,7 @@ struct BackendFoundationTestsS5TranscriptEvents {
         #expect(result.requests[0].model == "claude-opus-5")
         #expect(result.requests[0].usage.cacheWrite1h == 21_857)
         #expect(result.sessionID == "sess-1")
-        #expect(result.cwd == "/Users/apple/ClaudeAsad")
+        #expect(result.cwd == "/Users/apple/ClaudeHome")
         #expect(result.startedAt == 1_786_448_002_579)
     }
     // TS transcript.test.ts:604

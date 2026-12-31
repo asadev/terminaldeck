@@ -31,7 +31,8 @@ final class CloudSyncGiveBack0234Tests: XCTestCase, @unchecked Sendable {
       payloadHash: CloudSyncBytes.hash(try CloudSyncCanonical.encode(payload)))
   }
   func makeStore(_ root: URL) throws -> CloudSyncStore { try .init(root: root, subject: .init(issuer: "https://identity.test", sub: subject)) }
-  func engine(root: URL, server: CloudSyncFixtureServer, freeDisk: Int64 = 100 << 30, more: Set<String> = [],
+  func engine(root: URL, server: CloudSyncFixtureServer, freeDisk: Int64 = 100 << 30,
+              reallyFreeDisk: (@Sendable (URL) -> Int64?)? = nil, more: Set<String> = [],
               fault: @escaping CloudSyncFault = { _ in }) async throws -> (CloudSyncEngine, CloudSyncStore) {
     let store = try makeStore(root)
     try store.set("baseline", "feed")
@@ -41,7 +42,7 @@ final class CloudSyncGiveBack0234Tests: XCTestCase, @unchecked Sendable {
       budget: CloudSyncBudget(store: store), subject: subject, deviceId: device, epoch: 1, brainDomains: Set(["memory", "notes", pieces]).union(more),
       signer: { _ in CloudSyncBytes.base64(Data(repeating: 7, count: 64)) }, verifySignature: { descriptor, _ in
         guard descriptor.signature == CloudSyncBytes.base64(Data(repeating: 7, count: 64)) else { throw CloudFailure.checksumMismatch }
-      }, staging: CloudSyncStaging(freeBytes: { _ in freeDisk }), fault: fault)
+      }, staging: CloudSyncStaging(freeBytes: { _ in freeDisk }, reallyFreeBytes: reallyFreeDisk ?? { _ in freeDisk }), fault: fault)
     try await engine.register(adapter: adapter)
     return (engine, store)
   }

@@ -452,7 +452,8 @@ public enum BackendCloudOverviewBuilder {
         let complete = nothingHere || (!coverage.isEmpty && coverage.allSatisfy { $0.complete })
         let reasons = unique(coverage.flatMap { $0.blockedReasons })
         // Left out on purpose (reported by the sync core and by the memory store): said, never counted as missing.
-        let leftOut: [String] = coverage.flatMap { $0.exclusions }
+        // The code copy shares its inventory row with the artifacts; what it says about itself stands on the page's Code row.
+        let leftOut: [String] = coverage.filter { $0.sourceId != "code-backup" }.flatMap { $0.exclusions }
         let named: [String] = coverage.compactMap { BackendCloudBrainMemoryExclusions.note($0.inventoryRow) }
         // Page-names lane: key names, file names and paths never reach the page; settings kept here are one count.
         var notes = BackendCloudPageWords.plainNotes(unique(extraNotes + leftOut + named))

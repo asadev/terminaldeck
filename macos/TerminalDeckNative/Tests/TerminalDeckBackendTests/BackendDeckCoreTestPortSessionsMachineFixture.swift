@@ -78,7 +78,7 @@ enum BackendDeckCoreTestPortSessionsMachineFixtureSupport {
     }
     static var remoteDevices: V { .array([
         S.o([("id", .string("d-phone")),("name",.string("iPhone")),("addedAt",.number(1)),("lastSeenAt",.number(2)),("approved",.bool(true)),("revoked",.bool(false)),("status",.string("approved")),("fingerprint",.string("F1"))]),
-        S.o([("id", .string("d-guest")),("name",.string("Saba’s laptop")),("addedAt",.number(1)),("lastSeenAt",.null),("approved",.bool(false)),("revoked",.bool(false)),("status",.string("pending")),("fingerprint",.string("F2"))])]) }
+        S.o([("id", .string("d-guest")),("name",.string("Guest’s laptop")),("addedAt",.number(1)),("lastSeenAt",.null),("approved",.bool(false)),("revoked",.bool(false)),("status",.string("pending")),("fingerprint",.string("F2"))])]) }
     static var remoteAnswers: [String: V] { [
         "remote:status": S.o([("running",.bool(true)),("url",.null),("address",.null),("port",.number(0)),("reason",.null),("directReason",.string("Tailscale is not signed in")),
             ("relay",S.o([("url",.string("wss://relay")),("hostId",.string("h")),("publicKey",.string("pk")),("fingerprint",.string("HOST-F")),("connected",.bool(true)),("channels",.number(1)),("reason",.null),("retryAt",.null)])),

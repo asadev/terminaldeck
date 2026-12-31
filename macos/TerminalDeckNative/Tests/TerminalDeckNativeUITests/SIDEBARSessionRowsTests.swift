@@ -60,7 +60,7 @@ final class SIDEBARSessionRowsTests: XCTestCase {
         // A deliberate name stays exactly as the person entered it.
         XCTAssertEqual(SIDEBARSessionLine.title(given: "Session 2", own: nil, rail: "", folder: nil), "Session 2")
         // Nothing named: the folder's name, as on the phone.
-        XCTAssertEqual(SIDEBARSessionLine.title(given: " ", own: "", rail: "", folder: "/work/Deck Dev"), "Deck Dev")
+        XCTAssertEqual(SIDEBARSessionLine.title(given: " ", own: "", rail: "", folder: "/work/Deck Lab"), "Deck Lab")
     }
 
     func testTheLineUnderItSaysAgentThenAI() {
@@ -141,7 +141,7 @@ final class SIDEBARSessionRowsTests: XCTestCase {
         defer { store.fixture = saved.0; store.live = saved.1; store.liveLoaded = saved.2; chats.explicitOwners = saved.3 }
         // An agent works in two of them: its picture must NOT appear on their rows.
         store.fixture = TasksState(agents: [
-            AgentProfile(id: "decker", name: "Decker", provider: "claude", icon: "sf:chart.bar.fill@green", projectID: "deckdev"),
+            AgentProfile(id: "decker", name: "Decker", provider: "claude", icon: "sf:chart.bar.fill@green", projectID: "decklab"),
         ])
         store.live = []; store.liveLoaded = true
         let ids = ["a1111111-1111-4111-8111-111111111111", "a2222222-2222-4222-8222-222222222222",
@@ -152,7 +152,7 @@ final class SIDEBARSessionRowsTests: XCTestCase {
         let rows = [
             SidebarItem(id: ids[0], title: "Fix login", kind: .session, status: "working"),
             SidebarItem(id: ids[1], title: "Invoice totals", kind: .session, status: "idle"),
-            SidebarItem(id: ids[2], title: "Deck Dev", kind: .session, status: "working"),
+            SidebarItem(id: ids[2], title: "Deck Lab", kind: .session, status: "working"),
             SidebarItem(id: ids[3], title: "zsh", kind: .session, status: "idle"),
             SidebarItem(id: ids[4], title: "Backups on Mac mini", kind: .session, status: "idle"),
             SidebarItem(id: ids[5], title: "iPhone build", kind: .session, status: "working"),
@@ -163,12 +163,12 @@ final class SIDEBARSessionRowsTests: XCTestCase {
         let projectsDefaults = UserDefaults(suiteName: projectsName)!
         defer { projectsDefaults.removePersistentDomain(forName: projectsName) }
         let projects = SIDEBARProjectStore(defaults: projectsDefaults)
-        projects.projects = [.init(id: "deckdev", name: "Deck Dev", folders: ["/work/Deck Dev"]),
+        projects.projects = [.init(id: "decklab", name: "Deck Lab", folders: ["/work/Deck Lab"]),
                              .init(id: "crm", name: "ClaudeCRM", folders: ["/work/ClaudeCRM"])]
         projects.liveIDs = Set(ids)
         projects.started = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, Double(100 - $0)) })
-        projects.sessionProjects = [ids[0]: (nil, "/work/ClaudeCRM"), ids[1]: (nil, "/work/ClaudeCRM"), ids[2]: (nil, "/work/Deck Dev"),
-                                    ids[3]: (nil, "/work/Deck Dev"), ids[5]: (nil, "/work/Deck Dev"), ids[6]: (nil, "/work/ClaudeCRM"),
+        projects.sessionProjects = [ids[0]: (nil, "/work/ClaudeCRM"), ids[1]: (nil, "/work/ClaudeCRM"), ids[2]: (nil, "/work/Deck Lab"),
+                                    ids[3]: (nil, "/work/Deck Lab"), ids[5]: (nil, "/work/Deck Lab"), ids[6]: (nil, "/work/ClaudeCRM"),
                                     ids[7]: (nil, "/work/ClaudeCRM")]
         projects.sessionTitles = Dictionary(uniqueKeysWithValues: zip(ids, rows.map(\.title)))
         projects.sessionProviders = [ids[0]: "claude", ids[1]: "codex", ids[2]: "claude", ids[3]: "shell", ids[4]: "claude",
@@ -209,9 +209,9 @@ final class SIDEBARSessionRowsTests: XCTestCase {
         let saved = (store.fixture, store.live, store.liveLoaded, chats.explicitOwners)
         defer { store.fixture = saved.0; store.live = saved.1; store.liveLoaded = saved.2; chats.explicitOwners = saved.3 }
         store.fixture = TasksState(agents: [
-            AgentProfile(id: "decker", name: "Decker", provider: "claude", icon: "sf:chart.bar.fill@green", projectID: "deckdev"),
+            AgentProfile(id: "decker", name: "Decker", provider: "claude", icon: "sf:chart.bar.fill@green", projectID: "decklab"),
             AgentProfile(id: "alex", name: "Alex", provider: "claude", icon: "sf:tablecells@red", projectID: "crm"),
-            AgentProfile(id: "commander", name: "Commander", provider: "claude", icon: "sf:crown@orange", projectID: "imatch"),
+            AgentProfile(id: "commander", name: "Commander", provider: "claude", icon: "sf:crown@orange", projectID: "imaple"),
         ])
         store.live = []; store.liveLoaded = true
         let ids = ["11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222",
@@ -221,7 +221,7 @@ final class SIDEBARSessionRowsTests: XCTestCase {
         let rows = [
             SidebarItem(id: ids[0], title: "Session 1", kind: .session, status: "working"),
             SidebarItem(id: ids[1], title: "Session 2", kind: .session, status: "idle"),
-            SidebarItem(id: ids[2], title: "iMatch Backend", kind: .session, status: "input"),
+            SidebarItem(id: ids[2], title: "iMaple Backend", kind: .session, status: "input"),
             SidebarItem(id: ids[3], title: "Session 3", kind: .session, status: "idle"),
             SidebarItem(id: ids[4], title: "Independent agent", kind: .session, status: "idle"),
         ]
@@ -229,14 +229,14 @@ final class SIDEBARSessionRowsTests: XCTestCase {
         let projectsDefaults = UserDefaults(suiteName: projectsName)!
         defer { projectsDefaults.removePersistentDomain(forName: projectsName) }
         let projects = SIDEBARProjectStore(defaults: projectsDefaults)
-        projects.projects = [.init(id: "deckdev", name: "Deck Dev", folders: ["/work/Deck Dev"]),
+        projects.projects = [.init(id: "decklab", name: "Deck Lab", folders: ["/work/Deck Lab"]),
                              .init(id: "crm", name: "ClaudeCRM", folders: ["/work/ClaudeCRM"]),
-                             .init(id: "imatch", name: "iMatch", folders: ["/work/iMatch"])]
+                             .init(id: "imaple", name: "iMaple", folders: ["/work/iMaple"])]
         projects.liveIDs = Set(ids)
         projects.started = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, Double(100 - $0)) })
-        projects.sessionProjects = [ids[0]: (nil, "/work/Deck Dev"), ids[1]: (nil, "/work/ClaudeCRM"), ids[2]: (nil, "/work/iMatch"),
+        projects.sessionProjects = [ids[0]: (nil, "/work/Deck Lab"), ids[1]: (nil, "/work/ClaudeCRM"), ids[2]: (nil, "/work/iMaple"),
                                     ids[3]: (nil, "/work/ClaudeCRM"), ids[4]: (nil, "/scratch/notes")]
-        projects.sessionTitles = [ids[0]: "Deck Dev", ids[1]: "ClaudeCRM", ids[2]: "iMatch Backend", ids[3]: "ClaudeCRM"]
+        projects.sessionTitles = [ids[0]: "Deck Lab", ids[1]: "ClaudeCRM", ids[2]: "iMaple Backend", ids[3]: "ClaudeCRM"]
         projects.sessionProviders = [ids[0]: "claude", ids[1]: "codex", ids[2]: "claude", ids[3]: "powershell", ids[4]: "codex"]
         projects.sessionChats = [ids[0], ids[1], ids[2], ids[4]]
         let state = SidebarState(groups: [.init(id: "sessions", title: nil, items: rows)], projects: [], selectedId: ids[0])

@@ -12,7 +12,7 @@ import { askWhetherItForwards, createSshTunnelHost, forwardOn } from './forward'
  * Opt-in, because a test that needs a machine on the public internet has no
  * business failing a build on a train:
  *
- *     TERMINALDECK_LIVE_SSH=178.105.248.86 \
+ *     TERMINALDECK_LIVE_SSH=198.51.100.174 \
  *     TERMINALDECK_LIVE_SSH_USER=root \
  *     TERMINALDECK_LIVE_SSH_KEY=~/.ssh/hetzner_personal \
  *     TERMINALDECK_LIVE_SSH_PORT=8000 \

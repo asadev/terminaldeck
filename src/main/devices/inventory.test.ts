@@ -260,7 +260,7 @@ describe('the device list when the engine is slow', () => {
     // What happened at a load average near 1,000: Android only, three times running.
     let rows: unknown[] = [IOS_A, EMULATOR_ROW]
     const inventory = new DeviceInventory(
-      sources({ engineDevices: async () => rows, disk: DISK, avdNameOf: async () => 'IMATCH_Pixel8' }),
+      sources({ engineDevices: async () => rows, disk: DISK, avdNameOf: async () => 'IMAPLE_Pixel8' }),
       50,
     )
     await inventory.list()
@@ -272,7 +272,7 @@ describe('the device list when the engine is slow', () => {
     // What the engine said it can do is kept from its last answer.
     expect(a?.buttons).toEqual(IOS_ROW.capabilities.input.buttons)
     expect(b).toMatchObject({ state: 'shutdown', canBoot: true, available: false, checking: true })
-    expect(list.find((d) => d.id === 'android:emulator-5554')).toMatchObject({ name: 'IMATCH Pixel8' })
+    expect(list.find((d) => d.id === 'android:emulator-5554')).toMatchObject({ name: 'IMAPLE Pixel8' })
   })
 
   it('answers from disk in time when the engine is late, and keeps what was running a moment ago', async () => {
@@ -281,8 +281,8 @@ describe('the device list when the engine is slow', () => {
     const src = sources({
       engineDevices: () => (slow ? new Promise<unknown[]>((resolve) => { release = resolve }) : Promise.resolve([IOS_A, EMULATOR_ROW])),
       disk: DISK,
-      avds: async () => ['IMATCH_Pixel8', 'ASAD_Pixel8'],
-      avdNameOf: async () => 'IMATCH_Pixel8',
+      avds: async () => ['IMAPLE_Pixel8', 'ASAD_Pixel8'],
+      avdNameOf: async () => 'IMAPLE_Pixel8',
     })
     const inventory = new DeviceInventory(src, 30)
     await inventory.list()

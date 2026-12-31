@@ -26,7 +26,7 @@ import Testing
     }
 
     @Test func theNumberEqualsTheOpenRowsWithConnectedSystemTasks() throws {
-        let state = TasksState(connections: [TasksNumberFixtures.crm("k1", name: "iLoop")],
+        let state = TasksState(connections: [TasksNumberFixtures.crm("k1", name: "iLeaf")],
                                tasks: TasksNumberFixtures.own + TasksNumberFixtures.connected)
         let rows = try openRows(state)
         #expect(Set(rows) == Set(TaskList.openInWidestView(state.tasks).map(\.id)))
@@ -34,7 +34,7 @@ import Testing
         // A connected system's task is on the widest view, with its one mark of where it comes from.
         #expect(rows.contains("c1") && rows.contains("c7"))
         let c1 = try #require(state.tasks.first { $0.id == "c1" })
-        #expect(TaskList.source(c1, connections: state.connections) == "From iLoop")
+        #expect(TaskList.source(c1, connections: state.connections) == "From iLeaf")
     }
 }
 
@@ -62,7 +62,7 @@ enum TasksNumberFixtures {
         TaskRow(id: "c4", keyId: "k1", crmStatus: "To-Do", archivedAt: 1),
         TaskRow(id: "c5", keyId: "k1", crmStatus: "Done", archivedAt: 1),
         TaskRow(id: "c6", keyId: "k2", crmStatus: "Stuck", archivedAt: 1),
-        TaskRow(id: "c7", keyId: "k9", crmStatus: "To-Do", copyFrom: "From iLoop, on Mac mini"),
+        TaskRow(id: "c7", keyId: "k9", crmStatus: "To-Do", copyFrom: "From iLeaf, on Mac mini"),
         TaskRow(id: "c8", keyId: "k1", crmStatus: "To-Do", deletedAt: 1),
     ]
 }

@@ -11,7 +11,7 @@ extension NativeCompositionProduction {
         let dev = bundle == "dev.terminaldeck.app.dev" && env["TD_ACCOUNTS18_PROOF"] == "1" && root.dataRoot.lastPathComponent == "accounts18-dev-proof"
         let data = root.dataRoot.standardizedFileURL.resolvingSymlinksInPath(), home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
         guard scratch || dev, env[NativeLaunchSwitches.dataFolder] == data.path, data.path.hasPrefix(home.path + "/"),
-              data.path != home.appendingPathComponent("Library/Application Support/terminaldeck").path,
+              data.path != BackendCompositionSuppliers.primaryDataDirectory(home: home).resolvingSymlinksInPath().path,
               let authority, let sessions else { return }
         let owner = "native-composition:accounts18-proof", state = NativeAccounts18ProofState(), chats = sessionChats
         let tool = try BackendMCPTool(id: "oldhost.accounts.probe", wireName: "oldhost_accounts_probe", description: "Isolated accounts18 fixture only.",

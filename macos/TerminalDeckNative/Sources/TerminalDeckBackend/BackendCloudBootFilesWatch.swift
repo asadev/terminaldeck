@@ -28,7 +28,7 @@ final class BackendCloudBootFilesWatch: @unchecked Sendable {
             // The path as the disk names it: events carry real paths.
             guard let real = realpath(place.root.path, nil) else { continue }
             let base = String(cString: real); free(real)
-            let watcher = DeckMemoryWatcher(root: base) { [weak self] paths, lost in self?.note(id, base: base, paths: paths, lost: lost) }
+            let watcher = DeckMemoryWatcher(root: base, leaving: Self.busy(place.kind)) { [weak self] paths, lost in self?.note(id, base: base, paths: paths, lost: lost) }
             lock.withLock { watched[id] = Watched(place: place, base: base, watcher: watcher); changed[id] = .now; moves[id, default: .init()].now += 1 }
         }
     }
@@ -45,15 +45,37 @@ final class BackendCloudBootFilesWatch: @unchecked Sendable {
             if found == .now { moves[id, default: .init()].now += 1 } else { moves[id, default: .init()].atWork += 1 }
         }
     }
+    /// What travels of each kind of place, in small letters: the files, the folders, and the first name of each (31 Dec: most
+    /// events are of something else, a transcript an AI writes to all day, and end at the first name).
+    private static let listed: [CloudBootFilesPlaceKind: (files: [String], folders: [String], tops: Set<String>)] = Dictionary(uniqueKeysWithValues: CloudBootFilesPlaceKind.allCases.map { kind in
+        let files = (CloudBootFilesRules.files(kind) + CloudBootFilesRules.setupFiles(kind)).map { $0.lowercased() }, folders = CloudBootFilesRules.folders(kind).map { $0.lowercased() }
+        return (kind, (files, folders, Set((files + folders).map { String($0.prefix { $0 != "/" }) })))
+    })
+    /// What an AI or a build writes all day directly in such a place, none of it listed: macOS is asked to report nothing of it.
+    static func busy(_ kind: CloudBootFilesPlaceKind) -> [String] {
+        switch kind {
+        case .project: return CloudProjectFoldersRules.busyFolders
+        case .claude: return ["projects", "todos", "debug", "shell-snapshots", "session-env", "statsig", "telemetry", "cache"]
+        case .codex: return ["sessions", "archived_sessions", "log", "tmp", ".tmp", "cache", "shell_snapshots", "sqlite"]
+        case .gemini: return ["tmp", "history", "cache"]
+        case .agents: return []
+        }
+    }
     /// nil: nothing that travels. Compared without capitals: a name in other capitals is a change of the listed one.
     static func counts(_ path: String, base: String, kind: CloudBootFilesPlaceKind) -> Changed? {
         guard path != base else { return .now }
-        guard path.hasPrefix(base + "/") else { return nil }
-        let relative = String(path.dropFirst(base.count + 1)), lower = relative.lowercased()
-        let files = CloudBootFilesRules.files(kind) + CloudBootFilesRules.setupFiles(kind), folders = CloudBootFilesRules.folders(kind)
+        let relative: String
+        if path.utf8.starts(with: base.utf8), path.utf8.dropFirst(base.utf8.count).first == UInt8(ascii: "/") {
+            relative = String(Substring(path.utf8.dropFirst(base.utf8.count + 1)))
+        } else {
+            guard path.hasPrefix(base + "/") else { return nil }
+            relative = String(path.dropFirst(base.count + 1))
+        }
+        guard let listed = Self.listed[kind], listed.tops.contains(relative.prefix { $0 != "/" }.lowercased()) else { return nil }
+        let lower = relative.lowercased()
         // A listed file or folder, something in a listed folder, or a folder above one (it was moved or removed whole).
-        let hit = files.contains { $0.lowercased() == lower || $0.lowercased().hasPrefix(lower + "/") }
-            || folders.contains { let one = $0.lowercased(); return one == lower || lower.hasPrefix(one + "/") || one.hasPrefix(lower + "/") }
+        let hit = listed.files.contains { $0 == lower || $0.hasPrefix(lower + "/") }
+            || listed.folders.contains { one in one == lower || lower.hasPrefix(one + "/") || one.hasPrefix(lower + "/") }
         guard hit else { return nil }
         return CloudBootFilesRules.privateWork(kind: kind, relative: relative) ? .atWork : .now
     }

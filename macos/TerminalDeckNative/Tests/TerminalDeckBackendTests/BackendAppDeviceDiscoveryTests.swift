@@ -5,7 +5,7 @@ import TerminalDeckNativeCore
 
 // Device discovery (Devices seat, 13 Oct): devices_list from a session answered "this computer has no iOS
 // Simulator, no Android emulator…" while 22 simulators and two headless emulators (emulator-5554
-// IMATCH_Pixel8, emulator-5556 ASAD_Pixel8) were running. These pin the SDK lookup, adopting running
+// IMAPLE_Pixel8, emulator-5556 ASAD_Pixel8) were running. These pin the SDK lookup, adopting running
 // emulators without ever starting a second copy, and an empty reason that says what is really missing.
 
 private final class DiscoveryFiles: @unchecked Sendable {
@@ -73,7 +73,7 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
     typealias SDK = BackendAppDeviceAndroidSDK
     private let home = "/Users/someone"
     private func row(_ fields: [(String, NativeRPCValue)]) -> NativeRPCValue { BackendAppDeviceParsing.object(fields) }
-    private var imatch: NativeRPCValue { BackendAppDeviceRunningEmulators.adoptedRow(serial: "emulator-5554", avd: "IMATCH_Pixel8") }
+    private var imaple: NativeRPCValue { BackendAppDeviceRunningEmulators.adoptedRow(serial: "emulator-5554", avd: "IMAPLE_Pixel8") }
     private var asad: NativeRPCValue { BackendAppDeviceRunningEmulators.adoptedRow(serial: "emulator-5556", avd: "ASAD_Pixel8") }
     private let udid = "AE0835B7-3AC6-467D-AB49-EF48CE064D22"
     private var simulator: NativeRPCValue { row([("id", .string("ios:" + udid)), ("platform", .string("ios")), ("kind", .string("simulator")), ("state", .string("shutdown")), ("available", .bool(false)), ("name", .string("iPhone 17 Pro")), ("canBoot", .bool(true))]) }
@@ -123,9 +123,9 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
         let ids = BackendAppDeviceIDs.self
         XCTAssertEqual(ids.normalize("emulator-5554"), "android:emulator-5554"); XCTAssertEqual(ids.normalize(" Android:emulator-5556 "), "android:emulator-5556")
         XCTAssertEqual(ids.normalize(udid.lowercased()), "ios:" + udid); XCTAssertEqual(ids.normalize("ios:" + udid.lowercased()), "ios:" + udid)
-        XCTAssertEqual(ids.normalize("avd:IMATCH_Pixel8"), "avd:IMATCH_Pixel8"); XCTAssertEqual(ids.normalize("iPhone 17 Pro"), "iPhone 17 Pro")
-        for typed in ["emulator-5554", "android:emulator-5554", "IMATCH_Pixel8", "imatch pixel8", "avd:IMATCH_Pixel8"] { XCTAssertTrue(ids.matches(imatch, typed), typed) }
-        for typed in ["emulator-5556", "ASAD_Pixel8", "", "Pixel"] { XCTAssertFalse(ids.matches(imatch, typed), typed) }
+        XCTAssertEqual(ids.normalize("avd:IMAPLE_Pixel8"), "avd:IMAPLE_Pixel8"); XCTAssertEqual(ids.normalize("iPhone 17 Pro"), "iPhone 17 Pro")
+        for typed in ["emulator-5554", "android:emulator-5554", "IMAPLE_Pixel8", "imaple pixel8", "avd:IMAPLE_Pixel8"] { XCTAssertTrue(ids.matches(imaple, typed), typed) }
+        for typed in ["emulator-5556", "ASAD_Pixel8", "", "Pixel"] { XCTAssertFalse(ids.matches(imaple, typed), typed) }
         // The tool rules take the same spellings before their own id check.
         XCTAssertEqual(try BackendDeckToolsMachinesDeviceRules.id(.object([.init("deviceId", .string("emulator-5554"))])), "android:emulator-5554")
     }
@@ -134,16 +134,16 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
 
     func testRunningHeadlessEmulatorsAreReadFromTheProcessList() {
         let ps = """
-        /Users/imatch/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd ASAD_Pixel8 -no-boot-anim -no-window -no-snapshot-load
-        /Users/imatch/Library/Android/sdk/emulator/crashpad_handler --no-rate-limit --monitor-pid=53571 --annotation=prod=AndroidEmulator
-        /Users/imatch/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd IMATCH_Pixel8 -no-boot-anim -no-window
-        /Users/imatch/Library/Android/sdk/emulator/emulator @Work_Phone -no-window
+        /Users/imaple/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd ASAD_Pixel8 -no-boot-anim -no-window -no-snapshot-load
+        /Users/imaple/Library/Android/sdk/emulator/crashpad_handler --no-rate-limit --monitor-pid=53571 --annotation=prod=AndroidEmulator
+        /Users/imaple/Library/Android/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd IMAPLE_Pixel8 -no-boot-anim -no-window
+        /Users/imaple/Library/Android/sdk/emulator/emulator @Work_Phone -no-window
         /Volumes/My Drive/sdk/emulator/emulator -avd Spaced_Folder -no-window
         grep -avd Not_An_Emulator
         /usr/local/bin/claude --append-system-prompt never run /sdk/emulator/emulator -avd Only_Named_In_A_Brief yourself
         """
-        XCTAssertEqual(BackendAppDeviceRunningEmulators.avds(processList: ps), ["ASAD_Pixel8", "IMATCH_Pixel8", "Work_Phone", "Spaced_Folder"])
-        XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "IMATCH_Pixel8\r\nOK\r\n"), "IMATCH_Pixel8")
+        XCTAssertEqual(BackendAppDeviceRunningEmulators.avds(processList: ps), ["ASAD_Pixel8", "IMAPLE_Pixel8", "Work_Phone", "Spaced_Folder"])
+        XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "IMAPLE_Pixel8\r\nOK\r\n"), "IMAPLE_Pixel8")
         XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "KO: authentication required\n"), "")
         XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "OK\n"), ""); XCTAssertEqual(BackendAppDeviceRunningEmulators.avdName(output: "Android Console: type help\n"), "")
         let table = BackendAppDeviceRunningEmulators.serials(adbDevices: "* daemon started\nList of devices attached\nemulator-5554\tdevice\nR58M123\tunauthorized\n\n")
@@ -152,11 +152,11 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
     func testInventoryNamesRunningEmulatorsByAvdAndNeverOffersThemAsOff() async {
         let engine = row([("id", .string("android:emulator-5554")), ("platform", .string("android")), ("kind", .string("emulator")), ("state", .string("ready")), ("available", .bool(true)), ("name", .string("sdk_gphone64_arm64"))])
         let inventory = BackendAppDeviceInventory(sources: .init(engineDevices: { [engine] }, diskSimulators: { [] },
-            avds: { ["ASAD_Pixel8", "IMATCH_Pixel8", "Pixel_8_API_36"] }, avdName: { $0 == "emulator-5554" ? "IMATCH_Pixel8" : "" },
-            runningAVDs: { ["IMATCH_Pixel8", "ASAD_Pixel8"] }), waitMilliseconds: 1_000, clock: BackendAppSessionTestPortClock())
+            avds: { ["ASAD_Pixel8", "IMAPLE_Pixel8", "Pixel_8_API_36"] }, avdName: { $0 == "emulator-5554" ? "IMAPLE_Pixel8" : "" },
+            runningAVDs: { ["IMAPLE_Pixel8", "ASAD_Pixel8"] }), waitMilliseconds: 1_000, clock: BackendAppSessionTestPortClock())
         let list = await inventory.list(), byID = Dictionary(uniqueKeysWithValues: list.map { ($0["id"].string ?? "", $0) })
-        XCTAssertEqual(byID["android:emulator-5554"]?["name"].string, "IMATCH Pixel8"); XCTAssertEqual(byID["android:emulator-5554"]?["avd"].string, "IMATCH_Pixel8")
-        XCTAssertNil(byID["avd:IMATCH_Pixel8"], "a running emulator offered as off invites a second copy")
+        XCTAssertEqual(byID["android:emulator-5554"]?["name"].string, "IMAPLE Pixel8"); XCTAssertEqual(byID["android:emulator-5554"]?["avd"].string, "IMAPLE_Pixel8")
+        XCTAssertNil(byID["avd:IMAPLE_Pixel8"], "a running emulator offered as off invites a second copy")
         // Running (ps) but not yet seen by the engine: starting, and it cannot be started again.
         XCTAssertEqual(byID["avd:ASAD_Pixel8"]?["state"].string, "booting"); XCTAssertEqual(byID["avd:ASAD_Pixel8"]?["canBoot"].bool, false)
         XCTAssertEqual(byID["avd:Pixel_8_API_36"]?["state"].string, "shutdown"); XCTAssertEqual(byID["avd:Pixel_8_API_36"]?["canBoot"].bool, true)
@@ -177,8 +177,8 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
     }
     func testEngineFailingFirstStillAdoptsWhatAdbSees() async {
         let inventory = BackendAppDeviceInventory(sources: .init(engineDevices: { nil }, diskSimulators: { [] },
-            avds: { ["ASAD_Pixel8", "IMATCH_Pixel8"] }, avdName: { _ in "" }, runningAVDs: { ["IMATCH_Pixel8", "ASAD_Pixel8"] },
-            adbEmulators: { [(serial: "emulator-5554", avd: "IMATCH_Pixel8"), (serial: "emulator-5556", avd: "ASAD_Pixel8")] }), waitMilliseconds: 1_000, clock: BackendAppSessionTestPortClock())
+            avds: { ["ASAD_Pixel8", "IMAPLE_Pixel8"] }, avdName: { _ in "" }, runningAVDs: { ["IMAPLE_Pixel8", "ASAD_Pixel8"] },
+            adbEmulators: { [(serial: "emulator-5554", avd: "IMAPLE_Pixel8"), (serial: "emulator-5556", avd: "ASAD_Pixel8")] }), waitMilliseconds: 1_000, clock: BackendAppSessionTestPortClock())
         let list = await inventory.list()
         XCTAssertEqual(list.compactMap { $0["id"].string }, ["android:emulator-5556", "android:emulator-5554"])
         XCTAssertTrue(list.allSatisfy { $0["state"].string == "ready" && $0["available"].bool == true && $0["checking"].bool == true })
@@ -195,13 +195,13 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
         let executor = DiscoveryExecutor { command, args in
             if command == "/bin/ps" { return .init(stdout: "/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd Busy_AVD -no-window\n", exitCode: 0) }
             if args == ["devices"] { return .init(stdout: "List of devices attached\nemulator-5554\tdevice\nemulator-5556\tdevice\n", exitCode: 0) }
-            if args == ["-s", "emulator-5554", "emu", "avd", "name"] { return .init(stdout: "IMATCH_Pixel8\nOK\n", exitCode: 0) }
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"] { return .init(stdout: "IMAPLE_Pixel8\nOK\n", exitCode: 0) }
             if args == ["-s", "emulator-5556", "emu", "avd", "name"] { return .init(stderr: "could not connect", exitCode: 1) }
             if args == ["-s", "emulator-5556", "shell", "getprop", "ro.boot.qemu.avd_name"] { return .init(stdout: "ASAD_Pixel8\n", exitCode: 0) }
             return .init(exitCode: 1)
         }
         let platform = BackendAppDevicePlatform(environment: ["ANDROID_HOME": root.appendingPathComponent("sdk").path], home: root.appendingPathComponent("home").path, executor: executor)
-        let first = await platform.boot("avd:IMATCH_Pixel8"), second = await platform.boot("avd:ASAD_Pixel8"), busy = await platform.boot("avd:Busy_AVD")
+        let first = await platform.boot("avd:IMAPLE_Pixel8"), second = await platform.boot("avd:ASAD_Pixel8"), busy = await platform.boot("avd:Busy_AVD")
         XCTAssertEqual(first["ok"].bool, true); XCTAssertEqual(first["id"].string, "android:emulator-5554"); XCTAssertEqual(first["adopted"].bool, true)
         XCTAssertEqual(second["id"].string, "android:emulator-5556", "the console needs a token; getprop answers without it")
         XCTAssertEqual(busy["ok"].bool, false); XCTAssertTrue(busy["message"].string?.contains("already running") == true)
@@ -240,9 +240,9 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(empty.value["emptyReason"].string, said); XCTAssertEqual(empty.value["empty"], .bool(true))
         let unknown = try await BackendDeckToolsMachinesDevices(service: DiscoveryDevices(rows: [], why: nil)).run("devices.list", .object([]), context)
         XCTAssertFalse(unknown.value["emptyReason"].string?.contains("this computer has no") == true, "never claim the computer has none when nothing checked it")
-        let full = try await BackendDeckToolsMachinesDevices(service: DiscoveryDevices(rows: [imatch, asad, simulator], why: said)).run("devices.list", .object([]), context)
+        let full = try await BackendDeckToolsMachinesDevices(service: DiscoveryDevices(rows: [imaple, asad, simulator], why: said)).run("devices.list", .object([]), context)
         XCTAssertEqual(full.value["emptyReason"].string, ""); XCTAssertEqual(full.value["devices"].elements?.compactMap { $0["id"].string }, ["android:emulator-5554", "android:emulator-5556", "ios:" + udid])
-        XCTAssertEqual(full.value["devices"].elements?.first?["avd"].string, "IMATCH_Pixel8")
+        XCTAssertEqual(full.value["devices"].elements?.first?["avd"].string, "IMAPLE_Pixel8")
     }
 
     // MARK: Live, read only: this Mac's real devices, listed exactly as a session's devices_list lists them
@@ -274,14 +274,14 @@ final class BackendAppDeviceDiscoveryTests: XCTestCase, @unchecked Sendable {
     private func openApp(_ args: [(String, NativeRPCValue)]) async throws -> (reply: BackendMCPToolReply, asked: [String]) {
         let attachments = BackendUIGSessionSimulatorAttachments(resolveLocalSession: { .init(sessionID: $0, incarnation: "first") })
         let environment = DiscoveryDecliningEnvironment(BackendDeckToolsMachinesPortContext(.session, session: "s1"))
-        let tool = try XCTUnwrap(BackendANDROIDPhoneOpenApp(service: DiscoveryDevices(rows: [simulator, asad, imatch, offAVD], why: nil), attachments: attachments).definitions(environment: environment).first)
+        let tool = try XCTUnwrap(BackendANDROIDPhoneOpenApp(service: DiscoveryDevices(rows: [simulator, asad, imaple, offAVD], why: nil), attachments: attachments).definitions(environment: environment).first)
         let reply = try await tool.handler(BackendDeckToolsMachinesPortNativeContext(), .object(args.map { .init($0.0, $0.1) }))
         return (reply, await environment.sentences)
     }
     func testOpenAppAdoptsTheRunningEmulatorByAnySpelling() async throws {
-        for typed in ["emulator-5554", "android:emulator-5554", "IMATCH_Pixel8", "avd:IMATCH_Pixel8"] {
-            let (_, asked) = try await openApp([("platform", .string("android")), ("deviceId", .string(typed)), ("app", .string("ae.imatch.app"))])
-            XCTAssertEqual(asked, ["Show IMATCH Pixel8 in this session’s phone panel and open ae.imatch.app"], typed)
+        for typed in ["emulator-5554", "android:emulator-5554", "IMAPLE_Pixel8", "avd:IMAPLE_Pixel8"] {
+            let (_, asked) = try await openApp([("platform", .string("android")), ("deviceId", .string(typed)), ("app", .string("ae.imaple.app"))])
+            XCTAssertEqual(asked, ["Show IMAPLE Pixel8 in this session’s phone panel and open ae.imaple.app"], typed)
         }
     }
     func testOpenAppNamesAMissingOrWrongPlatformDeviceTruthfully() async throws {

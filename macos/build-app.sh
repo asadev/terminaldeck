@@ -138,7 +138,7 @@ TD_NODE_PLACEHOLDER
     [ -f "$WEB_SRC/pwa/dist/index.html" ] || { echo "error: TD_WEB_FALLBACK_PWA=1 but pwa/dist is not built" >&2; exit 1; }
     rm -rf "$APP/Contents/Resources/web/pwa"; ditto "$WEB_SRC/pwa/dist" "$APP/Contents/Resources/web/pwa"
   else
-    WEB_CLIENT_BUNDLE="${TD_WEB_BUNDLE:-$HOME/Deck Dev/code/td-web/dist}"
+    WEB_CLIENT_BUNDLE="${TD_WEB_BUNDLE:-$HERE/../../td-web/dist}"
     [ -f "$WEB_CLIENT_BUNDLE/index.html" ] && [ -f "$WEB_CLIENT_BUNDLE/build.json" ] || { echo "error: no built web client at $WEB_CLIENT_BUNDLE (build td-web, or set TD_WEB_BUNDLE)" >&2; exit 1; }
     /usr/bin/grep -q '"client": *"terminaldeck-web"' "$WEB_CLIENT_BUNDLE/build.json" || { echo "error: $WEB_CLIENT_BUNDLE is not the td-web client (build.json)" >&2; exit 1; }
     rm -rf "$APP/Contents/Resources/web/pwa"; ditto "$WEB_CLIENT_BUNDLE" "$APP/Contents/Resources/web/pwa"

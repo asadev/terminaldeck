@@ -41,7 +41,7 @@ function machine(over: Partial<MachineWithLink> = {}): MachineWithLink {
   return {
     machine: {
       id: 'm1',
-      name: 'DESKTOP-DDGMNCV',
+      name: 'DESKTOP-EXAMPLE',
       hostId: 'h',
       fingerprint: 'f',
       platform: 'win32',
@@ -57,7 +57,7 @@ describe('reportableMachines', () => {
   it('offers a connected machine, and names the session it will read through', () => {
     const [target] = reportableMachines([machine()])
     expect(target?.machineId).toBe('m1')
-    expect(target?.name).toBe('DESKTOP-DDGMNCV')
+    expect(target?.name).toBe('DESKTOP-EXAMPLE')
     expect(target?.sessionId).toBe('s1')
     // The folder travels too: it is what the far end resolved the list for, and
     // two of the three MCP scopes are keyed on it.
@@ -106,7 +106,7 @@ describe('reportableMachines', () => {
       link: link({ id: 'm2', sessions: [session({ id: 's2' })] }),
     })
     expect(reportableMachines([machine(), second]).map((entry) => entry.name)).toEqual([
-      'DESKTOP-DDGMNCV',
+      'DESKTOP-EXAMPLE',
       'Office PC',
     ])
   })
@@ -123,7 +123,7 @@ describe('reportableMachines', () => {
 describe('the pick a machine leaving takes with it', () => {
   const target = {
     machineId: 'm1',
-    name: 'DESKTOP-DDGMNCV',
+    name: 'DESKTOP-EXAMPLE',
     sessionId: 's1',
     sessionTitle: 'AAAA',
     cwd: '/home/kiwi/AAAA',

@@ -63,7 +63,7 @@ enum NativePhoneActivityNames {
         label(folder: meta.cwd, title: BackendSessionShownNames.shared.title(meta))
     }
 
-    /// "Deck Dev · build": the project folder's name, then the session's own title when it says something more.
+    /// "Deck Lab · build": the project folder's name, then the session's own title when it says something more.
     static func label(folder: String, title: String) -> String {
         let project = URL(fileURLWithPath: folder).lastPathComponent
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)

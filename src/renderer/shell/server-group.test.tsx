@@ -149,14 +149,14 @@ describe('the server mark is on the heading and on nothing else', () => {
       machines: [
         {
           machineId: 'm-1',
-          name: 'DESKTOP-DDGMNCV',
+          name: 'DESKTOP-EXAMPLE',
           sessions: [
             {
               id: machineTabId('m-1', 'r1'),
               kind: 'session',
               label: 'Fix the parser',
               status: 'working',
-              machine: { id: 'm-1', name: 'DESKTOP-DDGMNCV' },
+              machine: { id: 'm-1', name: 'DESKTOP-EXAMPLE' },
               closable: true,
             },
           ],

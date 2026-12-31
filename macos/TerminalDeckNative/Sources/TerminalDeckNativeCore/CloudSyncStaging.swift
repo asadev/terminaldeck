@@ -13,20 +13,52 @@ public struct CloudSyncStaging: Sendable {
   public var pauseInterval: Duration
   /// Free bytes on the volume holding `url` (nil when unknown, which never pauses).
   public var freeBytes: @Sendable (URL) -> Int64?
+  /// Maintenance rewrites alone also need space that is free now, without macOS purging anything.
+  public var reallyFreeBytes: @Sendable (URL) -> Int64?
   /// How long after a batch's prepare its files may still start uploading; later files get a fresh batch, so no
   /// ticket (five minutes) expires before finalize.
   public var uploadWindow: Duration
   public init(maximumStagedBytes: Int64 = 256 * 1024 * 1024, minimumFreeBytes: Int64 = 5 * 1024 * 1024 * 1024,
               pauseInterval: Duration = .seconds(60), freeBytes: @escaping @Sendable (URL) -> Int64? = CloudSyncStaging.volumeFreeBytes,
-              uploadWindow: Duration = .seconds(180)) {
+              uploadWindow: Duration = .seconds(180),
+              reallyFreeBytes: @escaping @Sendable (URL) -> Int64? = CloudSyncStaging.volumeReallyFreeBytes) {
     self.maximumStagedBytes = maximumStagedBytes
     self.minimumFreeBytes = minimumFreeBytes
     self.pauseInterval = pauseInterval
     self.freeBytes = freeBytes
+    self.reallyFreeBytes = reallyFreeBytes
     self.uploadWindow = uploadWindow
   }
   public static func volumeFreeBytes(_ url: URL) -> Int64? {
     (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+  }
+  public static func volumeReallyFreeBytes(_ url: URL) -> Int64? {
+    guard let bytes = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity else { return nil }
+    return Int64(bytes)
+  }
+  /// SQLite's conservative WAL rewrite allowance: twice the original database, plus the existing WAL.
+  /// Unknown capacity refuses maintenance; it does not change the other staging callers' unknown-capacity rule.
+  func rewriteFits(originalBytes: Int64, walBytes: Int64, at database: URL) -> Bool {
+    let (twice, overflow) = originalBytes.multipliedReportingOverflow(by: 2)
+    let (needed, walOverflow) = twice.addingReportingOverflow(walBytes)
+    guard originalBytes >= 0, walBytes >= 0, !overflow, !walOverflow,
+          let disk = reallyFreeBytes(database) else { return false }
+    return disk >= needed
+  }
+  func rewriteFits(database: URL, pageBytes: Int64) -> Bool {
+    do {
+      guard let original = try FileManager.default.attributesOfItem(atPath: database.path)[.size] as? NSNumber else { return false }
+      let walBytes: Int64
+      do {
+        guard let wal = try FileManager.default.attributesOfItem(atPath: database.path + "-wal")[.size] as? NSNumber else { return false }
+        walBytes = wal.int64Value
+      } catch let error as NSError where error.domain == NSCocoaErrorDomain
+          && (error.code == NSFileReadNoSuchFileError || error.code == NSFileNoSuchFileError) {
+        walBytes = 0
+      }
+      // Page count can include pages still in the WAL; never budget less than either size.
+      return rewriteFits(originalBytes: max(original.int64Value, pageBytes), walBytes: walBytes, at: database)
+    } catch { return false } // Unknown file size uses the same disk-refused path as unknown capacity.
   }
 }
 

@@ -17,7 +17,7 @@ const context = (caller: Caller = LOCAL): ToolContext =>
 
 const DEVICES = [
   { id: 'd-phone', name: 'iPhone', addedAt: 1, lastSeenAt: 2, approved: true, revoked: false, status: 'approved', fingerprint: 'F1' },
-  { id: 'd-guest', name: 'Saba’s laptop', addedAt: 1, lastSeenAt: null, approved: false, revoked: false, status: 'pending', fingerprint: 'F2' },
+  { id: 'd-guest', name: 'Guest’s laptop', addedAt: 1, lastSeenAt: null, approved: false, revoked: false, status: 'pending', fingerprint: 'F2' },
 ]
 
 beforeEach(() => {
@@ -90,7 +90,7 @@ describe('remote.manage', () => {
       { do: 'approve', deviceId: 'd-guest', kind: 'guest', folders: ['/work/site'], loginShare: 'selected', logins: ['acct-1'] },
       context(),
     )
-    expect(sentence).toContain('“Saba’s laptop”')
+    expect(sentence).toContain('“Guest’s laptop”')
     expect(sentence).toContain('/work/site')
     expect(sentence).toContain('acct-1')
   })

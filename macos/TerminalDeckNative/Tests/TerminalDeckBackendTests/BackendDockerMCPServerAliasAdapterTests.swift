@@ -16,7 +16,7 @@ private actor BackendDockerMCPServerAliasChannels: BackendDeckToolsMachinesChann
             guard arguments == [.string("/synthetic/home/.ssh/id_ed25519")] else { throw CancellationError() }
             return .object([.init("ok", .bool(true)), .init("key", .string("synthetic-approved-key"))])
         case "servers:add": added = arguments.first; return .object([.init("ok", .bool(true)), .init("id", .string("one")), .init("savedSignIn", .bool(false))])
-        case "servers:list": return .array([.object([.init("id", .string("one")), .init("name", .string("iMatch"))])])
+        case "servers:list": return .array([.object([.init("id", .string("one")), .init("name", .string("iMaple"))])])
         default: throw CancellationError()
         }
     }
@@ -31,18 +31,18 @@ private actor BackendDockerMCPServerAliasShells: BackendDeckToolsMachinesServerS
 @Suite("SSH alias enters the existing approved add and server scope paths")
 struct BackendDockerMCPServerAliasAdapterTests {
     private func context(key: Bool = false) -> BackendDeckToolsMachinesContext {
-        .init(kind: key ? .key : .local, attended: true, keyID: key ? "ClaudeiMatch" : nil,
+        .init(kind: key ? .key : .local, attended: true, keyID: key ? "ClaudeiMaple" : nil,
               rpc: .init(caller: .internalEngine, ownerID: "synthetic"), startedByCopilot: { _ in false }, noteStarted: { _ in })
     }
     private func adapter(channels: BackendDockerMCPServerAliasChannels, shells: BackendDockerMCPServerAliasShells = .init()) -> BackendDeckToolsMachinesServers {
         .init(channels: channels, shells: shells, dataRoot: URL(fileURLWithPath: "/synthetic/data"), home: URL(fileURLWithPath: "/synthetic/home"),
-              sshConfig: .init(evaluate: { _ in .init(code: 0, stdout: "hostname 100.86.183.128\nuser admin\nport 22\nidentityfile ~/.ssh/id_ed25519\n") }), serverAccessEnabled: true)
+              sshConfig: .init(evaluate: { _ in .init(code: 0, stdout: "hostname 100.100.100.15\nuser admin\nport 22\nidentityfile ~/.ssh/id_ed25519\n") }), serverAccessEnabled: true)
     }
     @Test func aliasAddsWithTheOwnSSHSettingsAndNeverReadsOrCopiesAKey() async throws {
         let channels = BackendDockerMCPServerAliasChannels(), adapter = adapter(channels: channels)
-        let output = try await adapter.run("servers.manage", .object([.init("do", .string("add")), .init("sshAlias", .string("imza-server"))]), context())
+        let output = try await adapter.run("servers.manage", .object([.init("do", .string("add")), .init("sshAlias", .string("shop-server"))]), context())
         let draft = try #require(await channels.added)
-        #expect(draft["method"].string == "ssh-config" && draft["sshAlias"].string == "imza-server")
+        #expect(draft["method"].string == "ssh-config" && draft["sshAlias"].string == "shop-server")
         #expect(draft["lookOnly"].bool == true, "an alias add defaults to Look only")
         #expect(draft["key"] == .missing && draft["address"] == .missing && draft["password"] == .missing)
         let keyReads = await channels.keyReads, calls = await channels.calls
@@ -54,7 +54,7 @@ struct BackendDockerMCPServerAliasAdapterTests {
         let tool = try BackendMCPTool(id: "servers.manage", wireName: "servers_manage", description: "Fixture", inputSchema: .object([]), tier: .alter)
         for extra in ["keyPath", "address", "password"] {
             await #expect(throws: (any Error).self) {
-                _ = try await adapter.policy(tool, .object([.init("do", .string("add")), .init("sshAlias", .string("imza-server")), .init(extra, .string("x"))]), context())
+                _ = try await adapter.policy(tool, .object([.init("do", .string("add")), .init("sshAlias", .string("shop-server")), .init(extra, .string("x"))]), context())
             }
         }
         #expect(await channels.added == nil)
@@ -66,7 +66,7 @@ struct BackendDockerMCPServerAliasAdapterTests {
     @Test func addingAServerRequiresOwnerAnswerEvenForAFullStandingKey() async throws {
         let channels = BackendDockerMCPServerAliasChannels(), adapter = adapter(channels: channels)
         let tool = try BackendMCPTool(id: "servers.manage", wireName: "servers_manage", description: "Fixture", inputSchema: .object([]), tier: .alter)
-        let policy = try await adapter.policy(tool, .object([.init("do", .string("add")), .init("sshAlias", .string("imza-server"))]), context(key: true))
+        let policy = try await adapter.policy(tool, .object([.init("do", .string("add")), .init("sshAlias", .string("shop-server"))]), context(key: true))
         #expect(policy.ownerMustAnswer)
         #expect(await channels.added == nil)
     }

@@ -11,7 +11,7 @@ public enum BackendAccountCopyBackup {
         }
         let source = URL(fileURLWithPath: profile.configDir).standardizedFileURL
         let allowedRoots = [configuration.profilesRoot, BackendAccountSignInStorage.root(configuration)]
-        guard allowedRoots.contains(where: { source.deletingLastPathComponent().path == $0.standardizedFileURL.path }) else {
+        guard allowedRoots.contains(where: { source.deletingLastPathComponent().resolvingSymlinksInPath().path == $0.standardizedFileURL.resolvingSymlinksInPath().path }) else {
             throw BackendAccountFailure("This account folder is shared or nested. Keep the copy and choose a separate account folder first.")
         }
         let fm = FileManager.default

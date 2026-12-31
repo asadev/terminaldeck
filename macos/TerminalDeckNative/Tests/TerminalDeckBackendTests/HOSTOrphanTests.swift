@@ -19,6 +19,27 @@ final class HOSTOrphanTests: XCTestCase, @unchecked Sendable {
         try inventory.record(sessionID: session, hostPID: 9_000, pid: 4_001)
         return (directory, inventory, fake, session)
     }
+    /// 31 Dec: a chat did not start ("could not read the audit process identity (kernel status 268435459)"), because
+    /// its process started its program between the two kernel questions.
+    func testAProcessThatStartsItsProgramWhileItIsReadIsReadAgain() throws {
+        for (script, lives) in [("exec /bin/sleep 20", true), ("exit 0", false)] {
+            var attributes: posix_spawnattr_t?
+            posix_spawnattr_init(&attributes); defer { posix_spawnattr_destroy(&attributes) }
+            posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_START_SUSPENDED))
+            var words = ["/bin/sh", "-c", script].map { strdup($0) } + [nil]
+            defer { words.forEach { free($0) } }
+            var pid: pid_t = 0
+            XCTAssertEqual(posix_spawn(&pid, "/bin/sh", nil, &attributes, &words, environ), 0)
+            defer { kill(pid, SIGTERM); var status: Int32 = 0; waitpid(pid, &status, 0) }
+            let found = try BackendHOSTOrphanDarwin.inspect(pid, named: { kill(pid, SIGCONT); usleep(500_000) })
+            // One that ended is told as gone, or as ended.
+            guard lives else { XCTAssertTrue(found?.zombie ?? true); continue }
+            let identity = try XCTUnwrap(found)
+            XCTAssertEqual(identity.pid, pid)
+            XCTAssertFalse(identity.zombie)
+            XCTAssertEqual(identity.auditWords.count, 8)
+        }
+    }
     func testJournalContainsOnlyOwnedIdentitiesAndIsPrivate() throws {
         let (directory, inventory, _, session) = try fixture()
         let file = directory.appendingPathComponent("journal/inventory.json")

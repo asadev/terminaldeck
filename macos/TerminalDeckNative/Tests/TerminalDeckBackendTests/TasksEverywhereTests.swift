@@ -276,11 +276,11 @@ struct TasksEverywhereTests {
         _ = try await CloudLeanFixture.start(b.adapters, on: b.mac)
         let entity = BackendCloudKindsTasks.linkKind.entity("key-1")
         await b.taskOwner.cloudReceiving(entity: entity, device: CloudLeanFixture.deviceA, at: 1)
-        let cloud = NativeRPCValue.object([.init("keyId", .string("key-1")), .init("name", .string("iLoop")), .init("enabled", .bool(true))])
+        let cloud = NativeRPCValue.object([.init("keyId", .string("key-1")), .init("name", .string("iLeaf")), .init("enabled", .bool(true))])
         let plan = try await b.taskOwner.cloudPlan(entity: entity, cloud: cloud)
         try await b.taskOwner.cloudWrite(entity: entity, value: try #require(plan.store), expecting: nil)
         let lines = BackendCloudKindsTasks.elsewhere.lines
-        #expect(lines.contains { $0.hasPrefix("iLoop sends its tasks to Mac mini") })
+        #expect(lines.contains { $0.hasPrefix("iLeaf sends its tasks to Mac mini") })
         #expect(!lines.joined().contains("key-1") && !lines.joined().contains(CloudLeanFixture.deviceA), "Names, never ids")
         try await b.taskOwner.cloudRemove(entity: entity, expecting: plan.store, removal: .null, device: CloudLeanFixture.deviceA, at: 2)
         #expect(BackendCloudKindsTasks.elsewhere.lines.isEmpty)
@@ -297,15 +297,15 @@ struct TasksEverywhereTests {
         let clock = CloudLeanFixture.Clock()
         let a = try await Self.side(CloudLeanFixture.deviceA, clock), b = try await Self.side(CloudLeanFixture.deviceB, clock)
         defer { CloudKindsTests.cleanup(a, b) }
-        let id = "iloop-key:crm-7"
-        _ = try await a.tasks.put(CloudKindsTests.task("crm-7", title: "From iLoop", local: false, key: "iloop-key").setting("stopped", .bool(false)), now: true)
+        let id = "ileaf-key:crm-7"
+        _ = try await a.tasks.put(CloudKindsTests.task("crm-7", title: "From iLeaf", local: false, key: "ileaf-key").setting("stopped", .bool(false)), now: true)
         _ = try await a.tasks.put(CloudKindsTests.task("mine", title: "Mine").setting("sessionId", .null), now: true)
         let startedA = try await CloudLeanFixture.start(a.adapters, on: a.mac)
         let startedB = try await CloudLeanFixture.start(b.adapters, on: b.mac)
         try await CloudKindsTests.settle(a, startedA.activation, b, startedB.activation, first: (startedA.sent, startedB.sent))
 
         let copy = try #require(try await b.tasks.byID(id)?.value)
-        #expect(copy["title"].string == "From iLoop" && copy["local"].bool == false)
+        #expect(copy["title"].string == "From iLeaf" && copy["local"].bool == false)
         #expect(copy[BackendTaskStore.copyField]["mac"].string == "Mac mini", "Its card says where it lives")
         #expect(try await Self.badge(b.tasks) == Self.badge(a.tasks), "The same number beside Tasks on both Macs")
         // Starts nothing: inert, and nothing here can change it into work.
@@ -318,8 +318,8 @@ struct TasksEverywhereTests {
         let clock = CloudLeanFixture.Clock()
         let a = try await Self.side(CloudLeanFixture.deviceA, clock), b = try await Self.side(CloudLeanFixture.deviceB, clock)
         defer { CloudKindsTests.cleanup(a, b) }
-        let id = "iloop-key:crm-8"
-        _ = try await a.tasks.put(CloudKindsTests.task("crm-8", title: "Call back", local: false, key: "iloop-key").setting("sessionId", .null), now: true)
+        let id = "ileaf-key:crm-8"
+        _ = try await a.tasks.put(CloudKindsTests.task("crm-8", title: "Call back", local: false, key: "ileaf-key").setting("sessionId", .null), now: true)
         let startedA = try await CloudLeanFixture.start(a.adapters, on: a.mac)
         let startedB = try await CloudLeanFixture.start(b.adapters, on: b.mac)
         try await CloudKindsTests.settle(a, startedA.activation, b, startedB.activation, first: (startedA.sent, startedB.sent))

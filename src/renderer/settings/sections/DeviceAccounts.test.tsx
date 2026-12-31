@@ -19,7 +19,7 @@ import type { Machine, MachineLinkState, RemoteSession } from '../../machines/ty
 
 const machine: Machine = {
   id: 'm1',
-  name: 'DESKTOP-DDGMNCV',
+  name: 'DESKTOP-EXAMPLE',
   hostId: 'h1',
   fingerprint: 'ff',
   platform: 'win32',
@@ -58,7 +58,7 @@ describe('a device that cannot be asked', () => {
     // An empty box under a machine's name reads as "this machine has no
     // accounts", which is a claim about somebody's PC made without asking it.
     const html = render({ machine, link: link({ state: 'offline' }) })
-    expect(html).toContain('DESKTOP-DDGMNCV is not connected')
+    expect(html).toContain('DESKTOP-EXAMPLE is not connected')
     expect(html).not.toContain('settings-profiles')
   })
 
@@ -76,8 +76,8 @@ describe('a device that cannot be asked', () => {
     // The read is an effect, which `renderToStaticMarkup` never runs — so this
     // is exactly the first paint in a real window, and it is the same paint
     // either way.
-    expect(render({ machine, link: link() })).toContain('Asking DESKTOP-DDGMNCV…')
-    expect(render({ machine, link: link({ sessions: [session()] }) })).toContain('Asking DESKTOP-DDGMNCV…')
+    expect(render({ machine, link: link() })).toContain('Asking DESKTOP-EXAMPLE…')
+    expect(render({ machine, link: link({ sessions: [session()] }) })).toContain('Asking DESKTOP-EXAMPLE…')
   })
 
   it('no longer says a machine’s logins can only be read through a session', () => {
@@ -106,9 +106,9 @@ describe('a login on the far machine', () => {
     system: true,
     signIn: {
       state: 'signed-in',
-      account: 'sherzod.davlatov@gmail.com',
+      account: 'robin.sampler@example.com',
       plan: 'max',
-      detail: 'Signed in as sherzod.davlatov@gmail.com on the max plan.',
+      detail: 'Signed in as robin.sampler@example.com on the max plan.',
       command: '',
     },
   }
@@ -123,7 +123,7 @@ describe('a login on the far machine', () => {
 
   it('is named by the login it is signed in as, never by the profile key', () => {
     const html = row()
-    expect(html).toContain('sherzod.davlatov@gmail.com')
+    expect(html).toContain('robin.sampler@example.com')
     //   > *"It is saying default, so never default. Whatever is actual account
     //   > should be visible here, never default."*
     expect(html).not.toContain('Default')
@@ -196,9 +196,9 @@ describe('login, logout, access — all three now', () => {
       system: true,
       signIn: {
         state: 'signed-in',
-        account: 'sherzod.davlatov@gmail.com',
+        account: 'robin.sampler@example.com',
         plan: 'max',
-        detail: 'Signed in as sherzod.davlatov@gmail.com on the max plan.',
+        detail: 'Signed in as robin.sampler@example.com on the max plan.',
         command: '',
       },
     }

@@ -26,7 +26,7 @@ import Testing
         TaskRow(id: "c4", keyId: "k1", crmStatus: "To-Do", archivedAt: 1),
         TaskRow(id: "c5", keyId: "k1", crmStatus: "Done", archivedAt: 1),
         TaskRow(id: "c6", keyId: "k2", crmStatus: "Stuck", archivedAt: 1),
-        TaskRow(id: "c7", keyId: "k9", crmStatus: "To-Do", copyFrom: "From iLoop, on Mac mini"),
+        TaskRow(id: "c7", keyId: "k9", crmStatus: "To-Do", copyFrom: "From iLeaf, on Mac mini"),
         TaskRow(id: "c8", keyId: "k1", crmStatus: "To-Do", deletedAt: 1),
     ]
 
@@ -44,11 +44,11 @@ import Testing
     }
 
     @Test func aConnectedTaskCarriesOneQuietMarkOfWhereItComesFrom() {
-        let connections = [Self.crm("k1", name: "iLoop"), Self.crm("k2", name: nil)]
+        let connections = [Self.crm("k1", name: "iLeaf"), Self.crm("k2", name: nil)]
         #expect(TaskList.source(Self.own[0], connections: connections) == nil)
-        #expect(TaskList.source(Self.connected[0], connections: connections) == "From iLoop")
+        #expect(TaskList.source(Self.connected[0], connections: connections) == "From iLeaf")
         #expect(TaskList.source(Self.connected[2], connections: connections) == "From your CRM")
-        #expect(TaskList.source(Self.connected[6], connections: connections) == "From iLoop, on Mac mini")
+        #expect(TaskList.source(Self.connected[6], connections: connections) == "From iLeaf, on Mac mini")
         #expect(TaskList.editableInList(Self.own[0]) && !TaskList.editableInList(Self.connected[0]))
     }
 }

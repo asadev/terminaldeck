@@ -2,7 +2,7 @@ import Foundation
 import SwiftTerm
 
 // 27 Oct (Asad: "This kind of problem is very common in both applications, mobile and Mac, when we are using a
-// terminal session"; his iLoop Claude Code session on the phone: lines on top of each other, red rows smeared,
+// terminal session"; another project's Claude Code session on the phone: lines on top of each other, red rows smeared,
 // words cut at the left edge, "Called deck-control 5 times" painted into the middle of other lines).
 //
 // Two causes, both "a terminal drawing bytes that were written for a different terminal":

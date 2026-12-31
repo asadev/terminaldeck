@@ -334,14 +334,56 @@ public final class PeerLink: NSObject, @unchecked Sendable {
     }
 
     private func announceIfOpen() {
-        let path = lock.withLock { () -> String? in
+        let first = lock.withLock { () -> Bool in
             guard !announced, !finished, channels.count == PeerLane.allCases.count,
-                  channels.values.allSatisfy({ $0.readyState.rawValue == 1 }) else { return nil }
+                  channels.values.allSatisfy({ $0.readyState.rawValue == 1 }) else { return false }
             announced = true
-            self.path = Self.pathName(local: pair.local, remote: pair.remote)
-            return self.path
+            return true
         }
-        if let path { events.open(path) }
+        if first { announce(tries: Self.addressTries) }
+    }
+
+    /// 1 Jan 2027 (found by Windows): the other side can reach this one before its own address has come over the relay. The
+    /// library then keeps the address it learned to itself, and a link on the same network was named "internet", which ends
+    /// one that may only stay local. The library knows the address as soon as the relay brings it: it is asked again until
+    /// then, half a second at most. An address that never comes stays "internet".
+    static let addressTries = 25
+    private func announce(tries: Int) {
+        let now = lock.withLock { () -> (path: String?, connection: LKRTCPeerConnection?) in
+            guard !finished else { return (nil, nil) }
+            // Only where the answer matters: from an address of this side's own network (not through TURN).
+            if tries > 0, Self.hidesAddress(pair.remote), Self.address(pair.local).map(Self.isPrivate) == true, Self.candidateType(pair.local) != "relay",
+               let connection { return (nil, connection) }
+            path = Self.pathName(local: pair.local, remote: pair.remote)
+            return (path, nil)
+        }
+        if let path = now.path { events.open(path); return }
+        now.connection?.statistics { [weak self] report in
+            guard let self else { return }
+            let shown = Self.selectedRemote(report.statistics.mapValues { ($0.type, $0.values) })
+            self.lock.withLock { if let shown, Self.hidesAddress(self.pair.remote) { self.pair.remote = shown } }
+            // Shown now: named at once; else a moment later.
+            DispatchQueue.global().asyncAfter(deadline: .now() + (shown == nil ? 0.02 : 0)) { [weak self] in self?.announce(tries: tries - 1) }
+        }
+    }
+
+    /// The other side's address was only learned from its checks so far: the library gives a name in its place, no address.
+    static func hidesAddress(_ remote: String) -> Bool {
+        guard candidateType(remote) == "prflx" else { return false }
+        guard let address = address(remote) else { return true }
+        var v4 = in_addr(), v6 = in6_addr()
+        return inet_pton(AF_INET, address, &v4) != 1 && inet_pton(AF_INET6, address, &v6) != 1
+    }
+
+    /// The other side of the selected pair as a candidate line, from the library's figures; nil while its address is hidden.
+    static func selectedRemote(_ figures: [String: (type: String, values: [String: NSObject])]) -> String? {
+        guard let transport = figures.values.first(where: { $0.type == "transport" && $0.values["selectedCandidatePairId"] != nil }),
+              let pair = (transport.values["selectedCandidatePairId"] as? String).flatMap({ figures[$0] }),
+              let remote = (pair.values["remoteCandidateId"] as? String).flatMap({ figures[$0] }),
+              let type = remote.values["candidateType"] as? String,
+              let address = (remote.values["address"] ?? remote.values["ip"]) as? String, !address.isEmpty else { return nil }
+        let line = "candidate:0 1 udp \((remote.values["priority"] as? NSNumber)?.uint32Value ?? 0) \(address) \((remote.values["port"] as? NSNumber)?.intValue ?? 0) typ \(type)"
+        return hidesAddress(line) ? nil : line
     }
 
     // MARK: SDP helpers
@@ -448,7 +490,8 @@ extension PeerLink: LKRTCPeerConnectionDelegate {
         lock.withLock {
             pair = (local.sdp, remote.sdp)
             tcp = overTCP
-            if announced { path = Self.pathName(local: local.sdp, remote: remote.sdp) }
+            // Not from an address the library still hides: that says nothing about the path.
+            if announced, !Self.hidesAddress(remote.sdp) { path = Self.pathName(local: local.sdp, remote: remote.sdp) }
         }
     }
 }

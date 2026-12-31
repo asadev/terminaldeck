@@ -10,7 +10,7 @@ import TerminalDeckNativeCore
 struct CrashRelaunchTests {
     @Test func onlyTheInstalledAppWatches() {
         #expect(CrashRelaunchPolicy.watches(bundlePath: "/Applications/Terminal Deck.app", standalone: true, testSwitches: false))
-        #expect(!CrashRelaunchPolicy.watches(bundlePath: "/Users/x/Deck Dev/code/dev/Terminal Deck Dev.app", standalone: true, testSwitches: false))
+        #expect(!CrashRelaunchPolicy.watches(bundlePath: "/Users/x/Deck Lab/code/dev/Terminal Deck Dev.app", standalone: true, testSwitches: false))
         #expect(!CrashRelaunchPolicy.watches(bundlePath: "/Applications/Terminal Deck.app", standalone: false, testSwitches: false))
         #expect(!CrashRelaunchPolicy.watches(bundlePath: "/Applications/Terminal Deck.app", standalone: true, testSwitches: true))
     }

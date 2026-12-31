@@ -40,10 +40,12 @@ public enum CloudReleasedProgress {
     public let complete: Bool
     public let bytesKnown: Bool
     public let reason: String?
+    /// Said beside the number and never a reason to wait: what of the counted items is not whole ("1 folder saved without its history").
+    public let note: String?
 
     public init(kind: Kind, here: Int64, coming: Int64 = 0, waiting: Int64 = 0,
                 bytesHere: Int64 = 0, bytesComing: Int64 = 0, bytesWaiting: Int64 = 0,
-                complete: Bool = false, bytesKnown: Bool = false, reason: String? = nil) throws {
+                complete: Bool = false, bytesKnown: Bool = false, reason: String? = nil, note: String? = nil) throws {
       func sum(_ values: [Int64]) throws -> ArrivalCounter {
         var total: Int64 = 0
         for value in values {
@@ -62,6 +64,7 @@ public enum CloudReleasedProgress {
       self.complete = complete
       self.bytesKnown = bytesKnown
       self.reason = reason
+      self.note = note
     }
   }
 
@@ -84,6 +87,7 @@ public enum CloudReleasedProgress {
       }
       if state == .coming && pending == 0 { words += " · still coming" }
       if let reason = measurement.reason { words += " · " + CloudArrivalProgress.reasonTitle(reason) }
+      if let note = measurement.note { words += " · " + note }
       return words
     }
     public var wireValue: NativeRPCValue {

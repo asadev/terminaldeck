@@ -139,7 +139,7 @@ enum NativeAuditRender {
             view = AnyView(NativeUIGSessionSimulatorSplit(docks: [dock(0, DeviceEntry(id: "ios:A", name: "iPhone 17 Pro", runtime: "iOS 27.0", canBoot: true)),
                                                                   dock(1, DeviceEntry(id: "android:P", platform: "android", kind: "emulator", state: "shutdown", available: false, name: "Pixel 9", runtime: "Android 16", canBoot: true))],
                                                           sessionId: nil) {
-                AnyView(VStack(alignment: .leading) { Text("Session 1  acme-api").font(.headline); Text("imatch@mini acme-api % ").font(.system(.body, design: .monospaced)); Spacer() }
+                AnyView(VStack(alignment: .leading) { Text("Session 1  acme-api").font(.headline); Text("imaple@mini acme-api % ").font(.system(.body, design: .monospaced)); Spacer() }
                     .padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Color(nsColor: .textBackgroundColor)))
             })
         case "agents":

@@ -2521,7 +2521,7 @@ describe('pairing, against the real trust store', () => {
     const authenticator = authenticatorFor(auth, desk)
     const { token } = desk.create()
 
-    const paired = await authenticator.authenticate(token, phone, '100.86.107.7')
+    const paired = await authenticator.authenticate(token, phone, '100.100.100.14')
     expect(paired.ok).toBe(false)
     // The credential still has to travel or the phone can never come back —
     // and it is useless until the device is approved.
@@ -2529,13 +2529,13 @@ describe('pairing, against the real trust store', () => {
     expect(paired.ok === false && paired.message).toMatch(/[Aa]pprove/)
 
     const credential = paired.ok === false ? (paired.credential as string) : ''
-    const early = await authenticator.authenticate(credential, phone, '100.86.107.7')
+    const early = await authenticator.authenticate(credential, phone, '100.100.100.14')
     expect(early.ok).toBe(false)
 
     const device = auth.listDevices()[0]
     expect(auth.approveDevice(device.id)).toBe(true)
 
-    const admitted = await authenticator.authenticate(credential, phone, '100.86.107.7')
+    const admitted = await authenticator.authenticate(credential, phone, '100.100.100.14')
     expect(admitted).toMatchObject({ ok: true, deviceId: device.id })
   })
 
@@ -2581,7 +2581,7 @@ describe('pairing, against the real trust store', () => {
     const { token } = desk.create()
     desk.cancel()
 
-    const refused = await authenticator.authenticate(token, phone, '100.86.107.7')
+    const refused = await authenticator.authenticate(token, phone, '100.100.100.14')
     expect(refused.ok).toBe(false)
     expect(refused.ok === false && refused.credential).toBeUndefined()
     // Cancel means cancelled, not "hidden": no device row was created either.
@@ -2594,7 +2594,7 @@ describe('pairing, against the real trust store', () => {
     const first = desk.create()
     desk.create()
 
-    expect((await authenticator.authenticate(first.token, phone, '100.86.107.7')).ok).toBe(false)
+    expect((await authenticator.authenticate(first.token, phone, '100.100.100.14')).ok).toBe(false)
     expect(auth.listDevices()).toEqual([])
   })
 
@@ -2631,7 +2631,7 @@ describe('pairing, against the real trust store', () => {
     }
 
     // The real code, from a source that has never failed at anything. Dead.
-    const after = await authenticator.authenticate(token, phone, '100.86.107.200')
+    const after = await authenticator.authenticate(token, phone, '100.100.100.12')
     expect(after.ok).toBe(false)
     expect(after.ok === false && after.credential).toBeUndefined()
     expect(auth.listDevices()).toEqual([])
@@ -2647,10 +2647,10 @@ describe('pairing, against the real trust store', () => {
 
     for (let attempt = 0; attempt < MAX_FAILED_ATTEMPTS - 1; attempt++) {
       const guess = String((Number(token) + attempt + 1) % 1_000_000).padStart(CODE_LENGTH, '0')
-      expect((await authenticator.authenticate(guess, phone, '100.86.107.7')).ok).toBe(false)
+      expect((await authenticator.authenticate(guess, phone, '100.100.100.14')).ok).toBe(false)
     }
 
-    const paired = await authenticator.authenticate(token, phone, '100.86.107.7')
+    const paired = await authenticator.authenticate(token, phone, '100.100.100.14')
     expect(paired.ok === false && paired.credential).toMatch(/\./)
   })
 
@@ -2699,14 +2699,14 @@ describe('pairing, against the real trust store', () => {
     const { auth, desk } = realAuth()
     const authenticator = authenticatorFor(auth, desk)
     const { token } = desk.create()
-    const paired = await authenticator.authenticate(token, phone, '100.86.107.7')
+    const paired = await authenticator.authenticate(token, phone, '100.100.100.14')
     const credential = paired.ok === false ? (paired.credential as string) : ''
     const device = auth.listDevices()[0]
     auth.approveDevice(device.id)
-    expect((await authenticator.authenticate(credential, phone, '100.86.107.7')).ok).toBe(true)
+    expect((await authenticator.authenticate(credential, phone, '100.100.100.14')).ok).toBe(true)
 
     auth.revokeDevice(device.id)
-    const after = await authenticator.authenticate(credential, phone, '100.86.107.7')
+    const after = await authenticator.authenticate(credential, phone, '100.100.100.14')
     expect(after.ok).toBe(false)
     // "revoked" and "never heard of you" have to read the same from outside, or
     // the refusal is an oracle for which device ids are real.
@@ -2964,12 +2964,12 @@ describe('the server as a whole', () => {
 function ready(): TailnetReady {
   return {
     ready: true,
-    address: '100.86.107.119',
-    address6: 'fd7a:115c:a1e0::fd39:6b77',
-    dnsName: 'asads-macbook-pro-1.taild11505.ts.net',
+    address: '100.100.100.11',
+    address6: 'fd7a:115c:a1e0::6464:640b',
+    dnsName: 'asads-macbook-pro-1.tailsample1.ts.net',
     hostName: 'asads-macbook-pro-1',
     tailnetName: 'example@gmail.com',
-    magicDnsSuffix: 'taild11505.ts.net',
+    magicDnsSuffix: 'tailsample1.ts.net',
     magicDns: true,
     certsAvailable: true,
     binary: '/opt/homebrew/bin/tailscale',

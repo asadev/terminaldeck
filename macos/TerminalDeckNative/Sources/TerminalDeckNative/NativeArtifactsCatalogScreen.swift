@@ -14,7 +14,7 @@ struct NativeArtifactsCatalogScreen: View {
         self.fixture = fixture
     }
     /// Every registered project's folders, plus any folder open in the side panel. Reading only the
-    /// open ones left a project with no session in this copy (iMatch, CRM) showing nothing (Asad 11 Oct).
+    /// open ones left a project with no session in this copy (another project, CRM) showing nothing (Asad 11 Oct).
     private var roots: [String] {
         guard !fixture else { return [] }
         let open = AppModel.shared.sidebar?.projects.map(\.id) ?? []

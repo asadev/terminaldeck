@@ -21,7 +21,7 @@
  * does, or start the agent somewhere this app never looked. Asad reported the
  * consequence twice, the second time pointing at a local session:
  *
- *   > "here it is showing actually the wrong account — app.imatch.ae is not the
+ *   > "here it is showing actually the wrong account — first.login is not the
  *   > correct account which is connected to this session … this is your terminal
  *   > account which is becoming visible here"
  *

@@ -1168,7 +1168,7 @@ describe('letting a machine act on browser windows here', () => {
 
   it('reads his machines.json — a row with no drivesWindows key — as allowed, at the seam the dispatcher asks', async () => {
     /*
-     * DESKTOP-DDGMNCV in his real file predates the field, and for one release
+     * DESKTOP-EXAMPLE in his real file predates the field, and for one release
      * that read as closed: every forwarded cross-machine window verb refused,
      * on the machine he tests against. `index.ts` wires the serve half's
      * `allowed` to exactly this seam — `machinesIpc.drivesWindows` — so what

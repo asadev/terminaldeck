@@ -4,7 +4,7 @@ import TerminalDeckNativeCore
 
 @Suite("Foundation: transcript paths, stores and renderer read boundary")
 struct BackendFoundationTestsTranscriptsPaths {
-    let project = "/Users/apple/ClaudeAsad", copilot = "/fake/user-data/copilot", other = "/fake/someone-else"
+    let project = "/Users/apple/ClaudeHome", copilot = "/fake/user-data/copilot", other = "/fake/someone-else"
     private func scope(_ scratch: BackendFoundationTestsSessionsScratch, devices: [String: [String]] = [:], scoped: Bool = false) throws -> NativeTranscriptScope {
         for (device, projects) in devices {
             try FileManager.default.createDirectory(at: scratch.root.appendingPathComponent("homes/" + device + "/tmp"), withIntermediateDirectories: true)
@@ -32,7 +32,7 @@ struct BackendFoundationTestsTranscriptsPaths {
     }
     // TS transcript.test.ts:94
     @Test func separatorsEncodedAsHyphens() {
-        #expect(NativeTranscriptPaths.encodeProjectPath("/Users/apple/ClaudeAsad") == "-Users-apple-ClaudeAsad")
+        #expect(NativeTranscriptPaths.encodeProjectPath("/Users/apple/ClaudeHome") == "-Users-apple-ClaudeHome")
         #expect(NativeTranscriptPaths.encodeProjectPath("/Users/apple/Projects/terminaldeck") == "-Users-apple-Projects-terminaldeck")
     }
     // TS transcript.test.ts:99
@@ -40,15 +40,15 @@ struct BackendFoundationTestsTranscriptsPaths {
     // TS transcript.test.ts:105
     @Test func allNonAlphanumericsRewritten() { #expect(NativeTranscriptPaths.encodeProjectPath("/Users/apple/Library/Mobile Documents/com~apple~CloudDocs/OpenClaw/workspace") == "-Users-apple-Library-Mobile-Documents-com-apple-CloudDocs-OpenClaw-workspace") }
     // TS transcript.test.ts:131
-    @Test func trailingSeparatorNormalized() { #expect(NativeTranscriptPaths.encodeProjectPath("/Users/apple/ClaudeAsad/") == NativeTranscriptPaths.encodeProjectPath("/Users/apple/ClaudeAsad")) }
+    @Test func trailingSeparatorNormalized() { #expect(NativeTranscriptPaths.encodeProjectPath("/Users/apple/ClaudeHome/") == NativeTranscriptPaths.encodeProjectPath("/Users/apple/ClaudeHome")) }
     // TS transcript.test.ts:137
     @Test func lossyPathEncodingCannotBeDecoded() { #expect(NativeTranscriptPaths.encodeProjectPath("/a/b") == NativeTranscriptPaths.encodeProjectPath("/a.b")) }
     // TS transcript.test.ts:159
-    @Test func transcriptDirectoryUnderConfigProjects() throws { #expect(try NativeTranscriptPaths.projectDirectories(project, scope: .init(configDirectory: "/tmp/cfg")) == ["/tmp/cfg/projects/-Users-apple-ClaudeAsad"]) }
+    @Test func transcriptDirectoryUnderConfigProjects() throws { #expect(try NativeTranscriptPaths.projectDirectories(project, scope: .init(configDirectory: "/tmp/cfg")) == ["/tmp/cfg/projects/-Users-apple-ClaudeHome"]) }
     // TS transcript.test.ts:165
     @Test func deliberateConfigOverrideHonored() throws {
         let scope = NativeTranscriptScope.environment(["HOME": "/fixture/home", "CLAUDE_CONFIG_DIR": "/tmp/work-profile"])
-        #expect(scope.configDirectory == "/tmp/work-profile"); #expect(try NativeTranscriptPaths.projectDirectories(project, scope: scope) == ["/tmp/work-profile/projects/-Users-apple-ClaudeAsad"])
+        #expect(scope.configDirectory == "/tmp/work-profile"); #expect(try NativeTranscriptPaths.projectDirectories(project, scope: scope) == ["/tmp/work-profile/projects/-Users-apple-ClaudeHome"])
     }
     // TS transcript.test.ts:171
     @Test func blankConfigOverrideIgnored() { #expect(NativeTranscriptScope.environment(["HOME": "/fixture/home", "CLAUDE_CONFIG_DIR": "   "]).configDirectory.hasSuffix(".claude")) }
@@ -56,7 +56,7 @@ struct BackendFoundationTestsTranscriptsPaths {
     @Test func profileOnlyWhenNoDevices() throws {
         let scope = NativeTranscriptScope(configDirectory: "/tmp/cfg")
         #expect(try NativeTranscriptPaths.configDirectories(scope) == ["/tmp/cfg"])
-        #expect(try NativeTranscriptPaths.projectDirectories(project, scope: scope) == ["/tmp/cfg/projects/-Users-apple-ClaudeAsad"])
+        #expect(try NativeTranscriptPaths.projectDirectories(project, scope: scope) == ["/tmp/cfg/projects/-Users-apple-ClaudeHome"])
     }
     // TS transcript.test.ts:227
     @Test func eachDeviceAddsStoreAfterProfile() throws {
@@ -84,7 +84,7 @@ struct BackendFoundationTestsTranscriptsPaths {
     // TS transcript.test.ts:271
     @Test func sameProjectEncodingInEveryStore() throws {
         let s = try BackendFoundationTestsSessionsScratch(), scoped = try scope(s, devices: ["dev-a": [project]]), dirs = try NativeTranscriptPaths.projectDirectories(project, scope: scoped)
-        #expect(dirs.allSatisfy { $0.hasSuffix("-Users-apple-ClaudeAsad") }); #expect(dirs.count == 2)
+        #expect(dirs.allSatisfy { $0.hasSuffix("-Users-apple-ClaudeHome") }); #expect(dirs.count == 2)
     }
     // TS transcript.test.ts:295
     @Test func scopedHomeOnlyAnswersForOwnFolder() throws {

@@ -391,8 +391,8 @@ public enum BackendCloudContentsWords {
         guard let text = plain(folder), BackendCloudPageWords.isPlain(text), BackendCloudContentsBuilder.safePiece(text) else { return nil }
         return text
     }
-    /// CLOUD-FILES-4 (owner: rows "Imatch", "Deck dev", "Claudecrm"): a job's desk is a topic the app titles
-    /// "Desk snapshot: Deck Dev (hand 1)". Said as what it is, "Desk · Deck Dev"; "(hand 1)" (which helper's desk) is
+    /// CLOUD-FILES-4 (owner: rows "Imaple", "Deck lab", "Claudecrm"): a job's desk is a topic the app titles
+    /// "Desk snapshot: Deck Lab (hand 1)". Said as what it is, "Desk · Deck Lab"; "(hand 1)" (which helper's desk) is
     /// left out of every title.
     public static func topicTitle(_ title: String) -> String {
         var said = title.replacingOccurrences(of: "\\s*\\(hand [0-9]+\\)$", with: "", options: .regularExpression)
@@ -543,9 +543,12 @@ public enum BackendCloudContentsWords {
     /// long run is a key unless it is made of words. A long number ("Invoice 000012345678"), a long name written as one
     /// word ("QuarterlyFinancialReport2026") and four short words in capitals are names.
     public static func looksLikeCode(_ text: String) -> Bool {
-        let range = NSRange(text.startIndex..., in: text)
-        return codePatterns.contains { $0.firstMatch(in: text, range: range) != nil } || hasKeyRun(text)
+        codeAnswers.answer(text) {
+            let range = NSRange(text.startIndex..., in: text)
+            return codePatterns.contains { $0.firstMatch(in: text, range: range) != nil } || hasKeyRun(text)
+        }
     }
+    private static let codeAnswers = BackendCloudWordAnswers()
     /// One long run is a name only when it is whole words with a capital each (MeetingNotesWithTheTeam), a short number at
     /// either end at most. All capitals, all small letters or digits in between can be a key (a two-step secret has few
     /// digits) (26 Dec, the same as the web and the service).

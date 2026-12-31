@@ -4,7 +4,7 @@ import Testing
 /// The main Tasks list (13 Oct): project sections with groups inside, child tasks under their parent.
 @Suite struct TasksAllListTests {
     let projects = [PROJProject(id: "td", name: "Terminal Deck", folders: ["/scratch/td"]),
-                    PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/imatch"])]
+                    PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/imaple"])]
 
     private func row(_ id: String, _ status: String, project: String = "/scratch/td", parent: String? = nil,
                      created: Double = 0) -> TaskRow {
@@ -13,10 +13,10 @@ import Testing
 
     @Test func allProjectsMakesOneSectionPerProjectWithStatusGroupsInside() {
         let tasks = [row("a", "To-Do"), row("b", "In Progress"), row("c", "Done"),
-                     row("d", "To-Do", project: "/scratch/imatch")]
+                     row("d", "To-Do", project: "/scratch/imaple")]
         let sections = TasksAllList.sections(tasks, allProjects: true, projects: projects, by: .status,
                                              today: "2026-10-13", showClosed: false, assigneeName: { $0 })
-        #expect(sections.map(\.label) == ["Terminal Deck", "iMatch"])
+        #expect(sections.map(\.label) == ["Terminal Deck", "iMaple"])
         #expect(sections.map(\.count) == [3, 1])
         let td = sections[0]
         #expect(td.groups.map(\.label) == ["To-Do", "In Progress", "Done"])
@@ -25,11 +25,11 @@ import Testing
         #expect(Set(sections.flatMap(\.groups).map(\.key)).count == 4)
         #expect(td.groups[0].defaults?.status == "To-Do")
         #expect(td.groups[0].defaults?.projectID == "td")
-        #expect(sections[1].groups[0].defaults?.project == "/scratch/imatch")
+        #expect(sections[1].groups[0].defaults?.project == "/scratch/imaple")
     }
 
     @Test func oneProjectOrGroupingByProjectKeepsTheListItHadBefore() {
-        let tasks = [row("a", "To-Do"), row("d", "Stuck", project: "/scratch/imatch")]
+        let tasks = [row("a", "To-Do"), row("d", "Stuck", project: "/scratch/imaple")]
         let one = TasksAllList.sections(tasks, allProjects: false, projects: projects, by: .status,
                                         today: "2026-10-13", showClosed: false, assigneeName: { $0 })
         #expect(one.count == 1 && one[0].label == nil)

@@ -11,7 +11,7 @@ struct SessionBugs28OctBackendTests {
     // MARK: Bug A — the saved conversation follows /clear
 
     @Test func aClearMovesTheSavedConversation() {
-        // ClaudeiMatch, 27 Oct 16:27:41: the desk refresh's /clear moved the CLI from 367082ac… to c278af7e….
+        // Another project, 27 Oct 16:27:41: the desk refresh's /clear moved the CLI from 367082ac… to c278af7e….
         #expect(DeckMemorySessionCenter.followedConversation(named: "c278af7e-7b5f-4c5f-ba6c-a062a185bb54",
             current: "367082ac-bf9b-4634-aa9a-dc3f5c7d3c99") == "c278af7e-7b5f-4c5f-ba6c-a062a185bb54")
     }
@@ -25,7 +25,7 @@ struct SessionBugs28OctBackendTests {
     }
 
     @Test func beforeARestartOnlyAConversationWithItsTranscriptIsTaken() {
-        let path = "/Users/x/.claude/projects/-Users-x-ClaudeiMatch/c278af7e.jsonl"
+        let path = "/Users/x/.claude/projects/-Users-x-ClaudeiMaple/c278af7e.jsonl"
         #expect(DeckMemorySessionCenter.reconciledConversation(named: "c278af7e", transcriptPath: path, current: "367082ac",
             exists: { $0 == path }) == "c278af7e")
         #expect(DeckMemorySessionCenter.reconciledConversation(named: "c278af7e", transcriptPath: path, current: "367082ac",

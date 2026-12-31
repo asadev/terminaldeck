@@ -39,7 +39,7 @@ import {
 
 /**
  * The SID Windows itself derived for {@link TOOLS_CAPABILITY}, on
- * `DESKTOP-DDGMNCV`, Windows 11 Pro 26200, through
+ * `DESKTOP-EXAMPLE`, Windows 11 Pro 26200, through
  * `DeriveCapabilitySidsFromName` by P/Invoke.
  *
  * Written down rather than recomputed, which is the whole point: a test that

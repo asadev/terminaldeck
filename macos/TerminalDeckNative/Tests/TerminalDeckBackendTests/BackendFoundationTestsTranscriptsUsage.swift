@@ -43,7 +43,7 @@ struct BackendFoundationTestsTranscriptsUsageAggregator {
     private func assistant(_ id: String, model: String = "claude-opus-5", input: Int = 0, output: Int = 0,
                            write1h: Int = 0, read: Int = 0, uuid: String? = nil,
                            timestamp: String = "2026-08-11T11:33:22.579Z", sidechain: Bool = false, speed: String = "standard") throws -> String {
-        try BackendFoundationTestsSessionsFixtures.json(["parentUuid": "parent", "isSidechain": sidechain, "type": "assistant", "uuid": uuid ?? id + "-fixture", "requestId": "req_" + id, "timestamp": timestamp, "cwd": "/Users/apple/ClaudeAsad", "sessionId": "sess-1", "message": ["id": id, "model": model, "role": "assistant", "type": "message", "content": [["type": "text", "text": "hi"]], "usage": ["input_tokens": input, "output_tokens": output, "cache_creation_input_tokens": write1h, "cache_read_input_tokens": read, "cache_creation": ["ephemeral_1h_input_tokens": write1h, "ephemeral_5m_input_tokens": 0], "service_tier": "standard", "speed": speed]]])
+        try BackendFoundationTestsSessionsFixtures.json(["parentUuid": "parent", "isSidechain": sidechain, "type": "assistant", "uuid": uuid ?? id + "-fixture", "requestId": "req_" + id, "timestamp": timestamp, "cwd": "/Users/apple/ClaudeHome", "sessionId": "sess-1", "message": ["id": id, "model": model, "role": "assistant", "type": "message", "content": [["type": "text", "text": "hi"]], "usage": ["input_tokens": input, "output_tokens": output, "cache_creation_input_tokens": write1h, "cache_read_input_tokens": read, "cache_creation": ["ephemeral_1h_input_tokens": write1h, "ephemeral_5m_input_tokens": 0], "service_tier": "standard", "speed": speed]]])
     }
     private func aggregate(_ lines: [String], filenameID: String = "sess-1") throws -> BackendCostTranscript {
         var result = BackendCostTranscript(path: "/fixture/" + filenameID + ".jsonl", sessionID: filenameID, cwd: "")
@@ -129,7 +129,7 @@ struct BackendFoundationTestsTranscriptsUsageAggregator {
     // TS transcript.test.ts:891
     @Test func sessionIdentityAndActivitySpanRecorded() throws {
         let result = try aggregate([assistant("m1", timestamp: "2026-08-11T10:00:00.000Z"), assistant("m2", timestamp: "2026-08-11T11:00:00.000Z")]).summary
-        #expect(result["sessionId"].string == "sess-1"); #expect(result["cwd"].string == "/Users/apple/ClaudeAsad")
+        #expect(result["sessionId"].string == "sess-1"); #expect(result["cwd"].string == "/Users/apple/ClaudeHome")
         #expect(result["startedAt"].number == 1786442400000); #expect(result["lastActivityAt"].number == 1786446000000)
     }
     // TS transcript.test.ts:904

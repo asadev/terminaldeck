@@ -24,7 +24,7 @@ struct Restart1112RestoreTests {
             let account = try await world.fixture.create("Saved login")
             await world.fixture.profiles.setDefaultLoginResolver { _, _, _ in account }
             let system = try #require(try await world.fixture.profiles.find("system"))
-            let folders = [try world.folder("imatch"), try world.folder("ipresent"), try world.folder("deck"), try world.folder("crm")]
+            let folders = [try world.folder("imaple"), try world.folder("iprairie"), try world.folder("deck"), try world.folder("crm")]
             var saved: [BackendSessionSaved] = []
             for (index, folder) in folders.enumerated() {
                 let id = "conversation-\(index)"

@@ -52,9 +52,18 @@ public enum AccountRefusal {
         }
         return answered ? completedAt.map { .init(refusal: nil, at: $0) } : nil
     }
+
+    /// An AI in a terminal finished a turn (its own Stop report): with an answer in it, its account works. A turn the
+    /// provider refused ends as another report (StopFailure), or as an error text where the AI has no such report.
+    public static func answered(event: String, payload: NativeRPCValue, at: Double) -> Verdict? {
+        guard event == "Stop" || event == "AfterAgent" else { return nil }
+        let said = (payload["last_assistant_message"].string ?? payload["prompt_response"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !said.isEmpty, said != "[no response text]", !said.hasPrefix("API Error"), line(said) == nil else { return nil }
+        return .init(refusal: nil, at: at)
+    }
 }
 
-/// Which accounts are refused now: set by a chat's refusal, gone with that account's next good answer.
+/// Which accounts are refused now: set by a chat's refusal, gone with that account's next good answer, in a chat or a terminal.
 public struct AccountRefusalLedger: Equatable, Sendable {
     public struct Refusal: Equatable, Sendable {
         public let line: String

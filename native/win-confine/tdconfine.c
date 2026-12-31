@@ -607,7 +607,7 @@ static DWORD editUserObject(HANDLE object, PSID sid, DWORD rights, DWORD inherit
  * actually ships. Creating a *window station* needs an administrator:
  * `CreateWindowStationW` answered `ERROR_ACCESS_DENIED` for a genuinely
  * non-elevated token — medium integrity, Administrators deny-only — running in
- * the interactive session on `DESKTOP-DDGMNCV`, while the same call from an
+ * the interactive session on `DESKTOP-EXAMPLE`, while the same call from an
  * elevated shell on the same machine succeeded. Terminal Deck is a desktop app
  * that nobody elevates, so the station half of the previous design was never
  * reachable in production; it was measured from an elevated shell and the
@@ -1045,7 +1045,7 @@ int wmain(int argc, wchar_t **argv) {
    *
    * Two things a confined session needs are on directories the person running
    * Terminal Deck cannot rewrite the permissions of, and measured on
-   * `DESKTOP-DDGMNCV` with a real non-elevated token (`AccessCheck` for
+   * `DESKTOP-EXAMPLE` with a real non-elevated token (`AccessCheck` for
    * `WRITE_DAC`, Administrators deny-only, medium integrity):
    *
    *     C:\                     NO        C:\Users\<user>        YES

@@ -51,7 +51,7 @@ final class RECEIVERSourceTests: XCTestCase {
         var edited = original
         edited.name = "Server events"
         edited.projectScope = .project
-        edited.projectID = "imatch"
+        edited.projectID = "imaple"
         edited.type = "Server alert"
         edited.origin = .relay
         edited.preset = "github"
@@ -61,7 +61,7 @@ final class RECEIVERSourceTests: XCTestCase {
         edited.mapping.ignore = [.init("kind", .equals, "server.healthy")]
         let saved = try await service.saveSource(edited)
         XCTAssertEqual(saved.source.name, "Server events")
-        XCTAssertEqual(saved.source.projectID, "imatch")
+        XCTAssertEqual(saved.source.projectID, "imaple")
         XCTAssertEqual(saved.source.effectiveProjectScope, .project)
         XCTAssertEqual(saved.source.type, "Server alert")
         XCTAssertEqual(saved.source.mapping.ignore, edited.mapping.ignore)
@@ -107,11 +107,11 @@ final class RECEIVERSourceTests: XCTestCase {
         for (index, label) in labels.enumerated() {
             let created = try await BackendRCVRegistration.channel("sourceCreate", .object([
                 .init("preset", .string("webhook")), .init("name", .string("Fixture \(index)")),
-                .init("type", .string(label)), .init("projectId", .string("imatch")), .init("projectScope", .string("project"))
+                .init("type", .string(label)), .init("projectId", .string("imaple")), .init("projectScope", .string("project"))
             ]), service: service)
             let view = try RCVWire.decode(RCVSourceView.self, created["source"])
             XCTAssertEqual(view.source.type, label)
-            XCTAssertEqual(view.source.projectID, "imatch")
+            XCTAssertEqual(view.source.projectID, "imaple")
             XCTAssertEqual(view.source.effectiveProjectScope, .project)
             XCTAssertEqual(view.source.preset, "webhook", "Generic type is separate from the sender preset.")
             var edited = view.source

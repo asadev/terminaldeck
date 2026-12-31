@@ -191,19 +191,38 @@ extension CloudSyncStore {
 
         // Everything else, each kind for itself. This Mac's own copy that was left out of the queue (14 Dec, M2: an AI app's
         // own bin or cache file, `CloudSyncStore.leaveOut`) was never sent: it is not in the Cloud, so it is not listed.
-        for domain in try rows("SELECT DISTINCT domain FROM record_entities").map({ $0[0] }) {
+        //
+        // 31 Dec (the open page's load): the newest records of a kind are read through an index of their own. Without it every
+        // read sorted all records of the kind (1.1 million pieces of project folders, to show totals of 1,000) and looked up
+        // each one in the queue: 8 s of processor, at every change while the page was open. What a record that has its place in
+        // the Cloud says never changes, so it is taken out of the record once, not at every read.
+        try execute("CREATE INDEX IF NOT EXISTS record_entities_newest ON record_entities(domain)")
+        var settled = contentsMemo.settled(), kept: [String: CloudSyncContentsMemo.Settled] = [:]
+        for domain in try rows("""
+          WITH RECURSIVE kinds(domain) AS (SELECT min(domain) FROM record_entities
+            UNION ALL SELECT (SELECT min(e.domain) FROM record_entities e WHERE e.domain>kinds.domain) FROM kinds WHERE kinds.domain IS NOT NULL)
+          SELECT domain FROM kinds WHERE domain IS NOT NULL
+          """).map({ $0[0] }) {
             let window = Self.contentsWindow(text(domain), limit: limit)
             let ids = try rows("""
-              SELECT e.opId FROM record_entities e WHERE e.domain=?
+              SELECT e.opId FROM record_entities e INDEXED BY record_entities_newest WHERE e.domain=?
                 AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.opId=e.opId AND o.state IN ('queued','left-out'))
               ORDER BY e.rowid DESC LIMIT \(window)
               """, [domain]).map { $0[0] }
-            for (opId, line, seq, committedAt) in try contentsLines(ids) {
+            let names = ids.map(text)
+            for (opId, line, seq, committedAt) in try contentsLines(zip(ids, names).filter { settled[$0.1] == nil }.map(\.0)) {
+                settled[opId] = .init(line: line, seq: seq, committedAt: committedAt)
+            }
+            for opId in names {
+                guard let found = settled[opId] else { continue }
+                let line = found.line, seq = found.seq, committedAt = found.committedAt
+                if seq != nil { kept[opId] = found }
                 if let reason = parkedHere[opId] { parkedSeen.insert(opId); add(line, .waitingHere, reason: reason, seq: seq, committedAt: committedAt) }
                 else if let reason = parkedSend[opId] { add(line, .notSent, reason: reason, seq: seq, committedAt: committedAt) }
                 else { add(line, .inCloud, seq: seq, committedAt: committedAt) }
             }
         }
+        contentsMemo.keep(settled: kept)
         // A record parked for an identity conflict never entered `records`: it is shown from its parked copy.
         for (opId, reason) in parkedHere where !parkedSeen.contains(opId) {
             guard let row = try rows("SELECT bytes FROM parked_ops WHERE opId=?", [Data(opId.utf8)]).first,
@@ -243,6 +262,7 @@ extension CloudSyncStore {
     /// the content itself never comes here. A page it cannot read (a record that is not valid JSON fails the whole
     /// statement) is decoded record by record, and only the record that cannot be read is left out, as before.
     private func contentsLines(_ opIds: [Data]) throws -> [(opId: String, line: CloudSyncContentsLine, seq: String?, committedAt: Int64?)] {
+        contentsMemo.opened(opIds.count)
         var made: [(opId: String, line: CloudSyncContentsLine, seq: String?, committedAt: Int64?)] = []
         made.reserveCapacity(opIds.count)
         let decoder = JSONDecoder()
@@ -316,6 +336,23 @@ final class CloudSyncContentsMemo: @unchecked Sendable {
     private var last: (token: [Data], contents: CloudSyncContents)?
     private var lines: [String: CloudSyncContentsLine] = [:]
     private var damageSaid = false
+    /// What a record that has its place in the Cloud says, by its id: read from the record once.
+    struct Settled: Sendable { let line: CloudSyncContentsLine, seq: String?, committedAt: Int64? }
+    private var known: [String: Settled] = [:]
+    private var reads = 0
+    /// How long after the last read these are kept: the open page asks again within seconds; the phones' list, every ten minutes
+    /// at most, reads them anew rather than holding them in memory all day.
+    static let settledFor: TimeInterval = 60
+    func settled() -> [String: Settled] { lock.withLock { known } }
+    func keep(settled: [String: Settled]) {
+        let turn = lock.withLock { known = settled; reads += 1; return reads }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.settledFor) { [weak self] in self?.release(turn) }
+    }
+    private func release(_ turn: Int) { lock.withLock { if reads == turn { known = [:] } } }
+    /// Tests: how many records were opened, and an answer as after a pause.
+    private(set) var opened = 0
+    func opened(_ count: Int) { lock.withLock { opened += count } }
+    func forgetSettled() { lock.withLock { known = [:] } }
     /// True once per run: a record that cannot be read is said in the log one time.
     func firstDamage() -> Bool { lock.withLock { defer { damageSaid = true }; return !damageSaid } }
     func answer(_ token: [Data]) -> CloudSyncContents? { lock.withLock { last?.token == token ? last?.contents : nil } }

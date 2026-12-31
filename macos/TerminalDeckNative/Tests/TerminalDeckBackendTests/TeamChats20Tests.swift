@@ -318,12 +318,12 @@ struct TeamChats20Tests {
     }
 
     @Test func anAdoptedLeadKeepsItsSavedIdentityAndAnExplicitWorkerKeepsItsOwn() {
-        let projects = [PROJProject(id: "imatch", name: "iMatch", folders: ["/work/imatch"], lead: "agent:commander", leadName: "Commander")]
-        let owner = DeckMemorySessionOwner(kind: .lead, id: "imatch", name: "Commander", project: "imatch")
-        let caller = BackendDeckCoreSecurityCaller(kind: .session, tiers: [.read, .act], sessionID: "lead-session", projectRoot: "/work/imatch")
+        let projects = [PROJProject(id: "imaple", name: "iMaple", folders: ["/work/imaple"], lead: "agent:commander", leadName: "Commander")]
+        let owner = DeckMemorySessionOwner(kind: .lead, id: "imaple", name: "Commander", project: "imaple")
+        let caller = BackendDeckCoreSecurityCaller(kind: .session, tiers: [.read, .act], sessionID: "lead-session", projectRoot: "/work/imaple")
         let adopted = BackendTeamChatSender.resolve(caller: caller, input: nil, session: nil, owner: owner, projects: projects)
         #expect(adopted == .init(id: "commander", name: "Commander"))
-        var input = BackendCreateSessionInput(cwd: "/work/imatch", provider: "claude")
+        var input = BackendCreateSessionInput(cwd: "/work/imaple", provider: "claude")
         input.agentProfileID = "sessions"
         input.teamJob = .init(fromID: "commander", fromName: "Commander", agentID: "sessions", agentName: "Sessions", title: "Fix chat")
         #expect(BackendTeamChatSender.resolve(caller: caller, input: input, session: nil, owner: owner, projects: projects) == .init(id: "sessions", name: "Sessions"))

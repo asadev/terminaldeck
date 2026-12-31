@@ -433,6 +433,16 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
         scope.homeScopes.append(BackendCopilotSessionRuntime.homeScope(userData: root.dataRoot.path))
         return scope
     }
+    /// The scope that reads one session's record (`recordScope`): the caller's grant, a session in a subfolder included.
+    public func transcriptScope(record path: String) async throws -> NativeTranscriptScope {
+        try await BackendCompositionAuthorityTranscripts.recordScope(path, granted: transcriptScope())
+    }
+    /// An open project, or the folder of a session this app holds: the tools ask for a session only after the caller may
+    /// see it. Inside the caller's granted folders either way.
+    static func readsTranscripts(in folder: String, projects: [String], sessionFolders: [String], granted: [String]?) -> Bool {
+        (projects.contains(folder) || sessionFolders.contains(folder)) &&
+            (granted == nil || granted!.contains { BackendCompositionAuthority.within(folder, $0) })
+    }
     public func transcriptScope(project: String? = nil) async throws -> NativeTranscriptScope {
         let caller = try await grant()
         var scope = try await accountTranscriptScope()
@@ -451,7 +461,8 @@ public final class BackendCompositionProductionBindings: BackendDeckCoreEventsMC
         }
         if let project {
             let known = state.listProjects().compactMap { $0["path"].string } + [state.copilotRoot()]
-            guard known.contains(project), scope.projectFolders == nil || scope.projectFolders!.contains(where: { BackendCompositionAuthority.within(project, $0) }) else {
+            let held = (try? authority().prepared.manager.list().map(\.cwd)) ?? []
+            guard Self.readsTranscripts(in: project, projects: known, sessionFolders: held, granted: scope.projectFolders) else {
                 throw NativeRPCError(code: "access-denied", message: "The transcript folder is outside this core caller's grant.")
             }
             scope.projectFolders = [project]

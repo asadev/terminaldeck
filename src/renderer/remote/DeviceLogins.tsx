@@ -31,7 +31,7 @@ import './DeviceSessions.css'
  * `DeviceFolders` lists guests alone, because one of the owner's own machines
  * reaches every folder by construction and a folder row for it would change
  * nothing. This one lists **both kinds**, like `DeviceSessions`, and it has to:
- * both machines in his rail — DESKTOP-DDGMNCV and the Office PC — are paired as
+ * both machines in his rail — DESKTOP-EXAMPLE and the Office PC — are paired as
  * his own, so a panel that listed guests alone is a panel he would never see.
  *
  * That is not a contradiction of the approval card's *"My device — full access.

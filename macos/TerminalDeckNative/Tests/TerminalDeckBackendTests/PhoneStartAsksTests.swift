@@ -284,7 +284,7 @@ struct PhoneStartAsksTests {
         let link = try await Self.link(claims: ["panels"]) { host, _ in
             try await host.register(.init(capability: "panels", messageTypes: ["panel.read", "panel.act"], policy: .grantedDevice) { message, _ in
                 var fields: [NativeRPCValue.Field] = [.init("panel", message["panel"]), .init("path", .string("")),
-                    .init("rows", .array([.object([.init("id", .string("session:s1")), .init("title", .string("Deck Dev session")),
+                    .init("rows", .array([.object([.init("id", .string("session:s1")), .init("title", .string("Deck Lab session")),
                                                     .init("value", .string(await state.value))])]))]
                 if let scope = message["scope"].string { fields.append(.init("view", .string(scope))) }
                 if let rid = message["rid"].string { fields.append(.init("rid", .string(rid))) }

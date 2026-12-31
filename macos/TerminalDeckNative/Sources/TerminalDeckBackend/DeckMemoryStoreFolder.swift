@@ -11,7 +11,10 @@ final class DeckMemoryWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.terminaldeck.deck-memory-events", qos: .utility)
     private var reference: FSEventStreamRef?
     private let box: Box
-    init?(root: String, event: @escaping @Sendable ([String], Bool) -> Void) {
+    /// `leaving`: folders directly in `root` of which macOS reports nothing at all (at most eight, its own limit).
+    /// Idle load (31 Dec): a build or a checkout in a project folder sent thousands of paths a second here, only to be
+    /// thrown away one by one: with nothing else going on that was half of what the app did.
+    init?(root: String, leaving: [String] = [], event: @escaping @Sendable ([String], Bool) -> Void) {
         box = Box(event)
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(box).toOpaque(), retain: { pointer in
             guard let pointer else { return nil }; _ = Unmanaged<Box>.fromOpaque(pointer).retain(); return pointer
@@ -27,6 +30,7 @@ final class DeckMemoryWatcher: @unchecked Sendable {
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.3,
             FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot)) else { return nil }
         reference = stream
+        if !leaving.isEmpty { FSEventStreamSetExclusionPaths(stream, leaving.prefix(8).map { root + "/" + $0 } as CFArray) }
         FSEventStreamSetDispatchQueue(stream, queue)
         guard FSEventStreamStart(stream) else { stop(); return nil }
     }

@@ -36,30 +36,45 @@ extension BackendTerminalRedraw {
         var takenOld: [Int] = [], takenNew: [Int] = []
         // Rows with the same words from before those: the drawing's own are all accounted for, so it does not have these.
         var older = Set<Int>()
-        for (row, count) in Dictionary(grouping: cut, by: { $0 }).mapValues(\.count) {
-            // Not in the text box: what he is typing there can be the same words.
-            let all = old.places(of: row).filter { $0.upperBound <= old.box }, here = all.suffix(count), there = fresh.places(of: row).filter { $0.upperBound <= fresh.box }, whole = min(here.count, there.count)
+        let counts = Dictionary(grouping: cut, by: { $0 }).mapValues(\.count)
+        // Not in the text box: what he is typing there can be the same words.
+        func places(_ row: [UInt32], _ all: Rows) -> [Range<Int>] { all.places(of: row).filter { $0.upperBound <= all.box } }
+        let beside = counts.reduce(into: [[UInt32]: [Range<Int>]]()) { $0[$1.key] = places($1.key, old).suffix($1.value) }
+        // In the order they were cut, or the outcome could be another one each time.
+        for row in cut.reduce(into: [[UInt32]](), { if !$0.contains($1) { $0.append($1) } }) {
+            let all = places(row, old), here = all.suffix(counts[row] ?? 0), there = places(row, fresh), whole = min(here.count, there.count)
             // The drawing has it whole now: one of the other, and both are left out where the texts are laid beside each other,
             // or one like it from before would be taken for the drawn one. With the blank row under it.
             func withBlank(_ rows: Range<Int>, _ all: Rows) -> Range<Int> { rows.lowerBound..<(rows.upperBound < all.count && all.blank[rows.upperBound] ? rows.upperBound + 1 : rows.upperBound) }
-            for rows in here.suffix(whole) { gone.formUnion(withBlank(rows, old)); takenOld += rows.filter { !old.isEmpty($0) } }
+            func take(_ rows: Range<Int>) { gone.formUnion(withBlank(rows, old)); takenOld += rows.filter { !old.isEmpty($0) } }
+            func takeDrawn(_ rows: Range<Int>) { drawn.formUnion(withBlank(rows, fresh)); takenNew += rows.filter { !fresh.isEmpty($0) } }
+            if whole > 0, let known = inOrder(row, beside, old, fresh) {
+                // It is known which row of the old text each one of the drawing is, and whose the whole ones beside the cut ones are.
+                let went = here.filter { known.whole[$0.lowerBound].map(known.drawn.values.contains) == true }
+                for rows in went { take(rows) }
+                for rows in there { if let at = known.drawn[rows.lowerBound], old.cut(at) != nil { take(at..<(at + 1)); takeDrawn(rows) } }
+                for rows in all where !went.contains(rows) && !known.drawn.values.contains(rows.lowerBound) { older.formUnion(withBlank(rows, old)) }
+                left += Array(repeating: row, count: here.count - went.count)
+                continue
+            }
+            for rows in here.suffix(whole) { take(rows) }
             // And what the narrow drawing had of it. When one like it was printed at that width too, the old text has only the cut
             // form of that one: it goes as well, but only when every cut form is a row that the drawing has whole.
             let parts = (0..<old.count).filter { !gone.contains($0) && old.cut($0).map(row.starts) == true }
             let isAllDrawn = parts.count <= (0..<fresh.box).count { at in !drawn.contains(at) && fresh.cut(at) == nil && parts.contains { fresh.text(at).starts(with: old.cut($0) ?? []) } }
             let found = whole > 0 && isAllDrawn ? max(whole, min(parts.count, there.count)) : whole
-            for at in parts.suffix(found) { gone.formUnion(withBlank(at..<(at + 1), old)); takenOld.append(at) }
-            for rows in there.suffix(found) { drawn.formUnion(withBlank(rows, fresh)); takenNew += rows.filter { !fresh.isEmpty($0) } }
+            for at in parts.suffix(found) { take(at..<(at + 1)) }
+            for rows in there.suffix(found) { takeDrawn(rows) }
             // Not the session's own first rows: they are in every drawing.
             if whole > 0, found == there.count, !there[0].overlaps(fresh.head) { for rows in all.dropLast(whole) { older.formUnion(withBlank(rows, old)) } }
             if whole == 0 { left += Array(repeating: row, count: here.count) } // else what is left of them is from before
         }
         let rows = (0..<old.count).filter { !gone.contains($0) }, some = gone.isEmpty ? old : old.only(rows)
         let known = drawn.isEmpty ? nil : fresh.only((0..<fresh.count).filter { !drawn.contains($0) })
-        func places(_ taken: [Int], _ gone: Set<Int>, _ all: Rows) -> [Int] {
+        func standing(_ taken: [Int], _ gone: Set<Int>, _ all: Rows) -> [Int] {
             taken.map { row in all.starts[row] - gone.reduce(0) { $1 < row ? $0 + all.end($1) - all.starts[$1] : $0 } }
         }
-        var out = staying(some, above: fresh, known: known, taken: .init(old: places(takenOld, gone, old), fresh: places(takenNew, drawn, fresh)),
+        var out = staying(some, above: fresh, known: known, taken: .init(old: standing(takenOld, gone, old), fresh: standing(takenNew, drawn, fresh)),
                           older: Set(rows.indices.filter { older.contains(rows[$0]) }))
         out.rows = out.rows.flatMap { range in range.reduce(into: [Range<Int>]()) { all, at in
             if let last = all.last, last.upperBound == rows[at] { all[all.count - 1] = last.lowerBound..<(rows[at] + 1) } else { all.append(rows[at]..<(rows[at] + 1)) }
@@ -67,6 +82,23 @@ extension BackendTerminalRedraw {
         out.part = out.part.map { .init(row: rows[$0.row], letters: $0.letters) }
         for row in left where out.cut.count(where: { $0 == row }) < left.count(where: { $0 == row }) { out.cut.append(row) }
         return out
+    }
+    /// Rows that read alike as far as a narrow drawing had them ("… report abou…") are told apart by their order, which is the same
+    /// in the old text and in the drawing; the drawing has the last ones. `row`: one of those, whole; `whole`: the whole rows that
+    /// stay beside their cut forms. Those stand in the order of their cut forms.
+    /// `drawn`: for the drawing's row the one of the old text. `whole`: for a whole row its cut form. Nil when the order does not fit.
+    private static func inOrder(_ row: [UInt32], _ whole: [[UInt32]: [Range<Int>]], _ old: Rows, _ fresh: Rows) -> (drawn: [Int: Int], whole: [Int: Int])? {
+        let forms = (0..<old.box).filter { old.cut($0).map(row.starts) == true }, words = Set(forms.map { old.cut($0) ?? [] })
+        guard !forms.isEmpty else { return nil }
+        func isAlike(_ row: ArraySlice<UInt32>) -> Bool { words.contains { row.starts(with: $0) } }
+        let kept = whole.flatMap { isAlike($0.key[...]) ? $0.value : [] }.sorted { $0.lowerBound < $1.lowerBound }
+        // Two of them can begin at one place: a row that fills the pane exactly, and one that begins with all of it.
+        guard kept.count <= forms.count, Set(kept.map(\.lowerBound)).count == kept.count else { return nil }
+        let beside = Set(kept.flatMap { $0 }), mine = (0..<old.box).filter { !beside.contains($0) && isAlike(old.text($0)) }, theirs = (0..<fresh.box).filter { isAlike(fresh.text($0)) }
+        let pairs = Array(zip(theirs, mine.dropFirst(max(0, mine.count - theirs.count))))
+        func said(_ all: Rows, _ row: Int) -> ArraySlice<UInt32> { all.cut(row) ?? all.text(row) }
+        guard pairs.allSatisfy({ there, here in said(fresh, there).starts(with: said(old, here)) || said(old, here).starts(with: said(fresh, there)) }) else { return nil }
+        return (Dictionary(pairs) { first, _ in first }, Dictionary(zip(kept.map(\.lowerBound), forms)) { first, _ in first })
     }
     /// Rows that were taken out of both texts before they are laid beside each other: the places in `letters` they stood at.
     struct Taken {
@@ -101,6 +133,13 @@ extension BackendTerminalRedraw {
             }
         }
         for row in older { stays[row] = true }
+        let moved = movedBelow(old, known ?? fresh)
+        for row in moved.rows { stays[row] = false }
+        for row in moved.cut where stays[row] && !out.cut.contains(where: { $0.elementsEqual(old.text(row)) }) { out.cut.append(Array(old.text(row))) }
+        // The session's own first rows are in every drawing, cut or broken for its width. When none of those on the old screen was
+        // found again, the last ones are the drawing's: else they stood in the middle of the text once more for each shortening.
+        let heads = old.heads(like: fresh)
+        if let last = heads.last, heads.allSatisfy({ $0.contains { stays[$0] } }) { for row in last { stays[row] = false } }
         // Only the row right above the drawing: with another one between them its end would be missing there. The blank rows
         // under it are in the drawing.
         if let part = place.part, stays[part.row], !((part.row + 1)..<old.count).contains(where: { stays[$0] && !old.blank[$0] }) {
@@ -109,6 +148,45 @@ extension BackendTerminalRedraw {
         }
         out.rows = ranges(stays, in: old)
         return out
+    }
+    /// When Claude Code makes its conversation shorter it keeps its last messages, and draws them behind the note that says so; on the
+    /// old screen they stand before that note. The drawing shows the session's own first rows and the note ("✻ …") right
+    /// below them, so its conversation begins there now, and what follows in the very order it stood before the note is not said again.
+    private static func movedBelow(_ old: Rows, _ fresh: Rows) -> (rows: [Int], cut: [Int]) {
+        let head = fresh.head
+        guard let name = head.first(where: { !fresh.isEmpty($0) }), fresh.text(name).starts(with: "ClaudeCodev".unicodeScalars.map(\.value)) else { return ([], []) }
+        let drawn = fresh.blocks(head.upperBound..<fresh.box), here = old.blocks(0..<old.box)
+        // "… +23 lines (ctrl+o to expand)" can go on in the next row.
+        func words(_ rows: Rows, _ block: Rows.Block) -> [ArraySlice<UInt32>] {
+            let end = block.rows.first(where: rows.isMore) ?? block.rows.upperBound
+            return (block.rows.lowerBound..<end).filter { !rows.isEmpty($0) && !rows.isStatus($0) }.map(rows.text)
+        }
+        func isSame(_ a: Int, _ b: Int) -> Bool {
+            let one = words(old, here[a]), other = words(fresh, drawn[b])
+            guard !one.isEmpty, !other.isEmpty else { return false }
+            return one.count == 1 && other.count == 1 ? Rows.isCut(one[0], other[0]) : one.joined().elementsEqual(other.joined())
+        }
+        guard drawn.count > 1, fresh.letters[drawn[0].letters.lowerBound] == 0x273b, let note = here.indices.last(where: { isSame($0, 0) }), note > 0 else { return ([], []) }
+        for count in stride(from: min(note, drawn.count - 1), through: 1, by: -1) where (1...count).reversed().allSatisfy({ isSame(note - count - 1 + $0, $0) }) {
+            // Whole here and cut there: it stays, like every such row.
+            let cut = (1...count).filter { drawn[$0].rows.count == 1 && fresh.cut(drawn[$0].rows.lowerBound) != nil && old.cut(here[note - count - 1 + $0].rows.lowerBound) == nil }.map { here[note - count - 1 + $0].rows }
+            return ((here[note - count].rows.lowerBound..<here[note].rows.upperBound).filter { row in !cut.contains { $0.contains(row) } }, cut.map(\.lowerBound))
+        }
+        return ([], [])
+    }
+    /// The rows of a viewer that has been open for long which the session's saved screen has not. From where that screen begins it has
+    /// all of the text, each row once: there only a paragraph with words that stand nowhere in it is the viewer's own. The whole rows
+    /// that a narrow pane had beside their cut forms, and the session's first rows as they were cut, are copies.
+    static func older(_ old: Rows, than screen: Rows) -> [Range<Int>] {
+        let place = place(of: screen, in: old), staying = staying(old, above: screen)
+        guard place.found else { return staying.rows }
+        let known = Known(screen), heads = Set((0..<screen.box).filter { screen.text($0).starts(with: "ClaudeCodev".unicodeScalars.map(\.value)) }.flatMap { row in
+            old.heads(like: screen, at: row..<((row..<min(row + 4, screen.box)).first { screen.blank[$0] || row != $0 && screen.isMessage($0) } ?? min(row + 4, screen.box))).flatMap { $0 }
+        })
+        var stays = [Bool](repeating: false, count: old.count)
+        for range in staying.rows { for row in range { stays[row] = true } }
+        for block in old.blocks(place.keep..<old.count) where !block.rows.contains(where: { stays[$0] && !heads.contains($0) && known.has(old, $0) == false }) { for row in block.rows { stays[row] = false } }
+        return ranges(stays, in: old)
     }
     /// What came after an older screen: the rows of `new` that this screen has not, and of those the ones that the drawing
     /// has not either, which stay.
@@ -121,6 +199,11 @@ extension BackendTerminalRedraw {
     }
     /// The rows of `new` that `before` has not.
     static func news(_ new: Rows, to before: Rows) -> [Range<Int>] { ranges(areNew(new, to: before), in: new) }
+    /// Some of these rows is text that the other one has not: no line about how far the program is, nor what it was cut to.
+    static func hasOwn(_ rows: Rows, _ part: Range<Int>, than other: Rows) -> Bool {
+        let known = Known(other)
+        return part.contains { !rows.isStatus($0) && !rows.isMore($0) && rows.cut($0) == nil && known.has(rows, $0) == false }
+    }
     private static func areNew(_ new: Rows, to before: Rows) -> [Bool] {
         var out = [Bool](repeating: false, count: new.count)
         for row in missing(new, 0..<new.count, Known(before)).rows { out[row] = true }
@@ -206,9 +289,11 @@ extension BackendTerminalRedraw {
             }
             return (true, other)
         }
-        /// A long word can be broken in two in a narrow table: half of its pieces are enough.
+        /// A long word can be broken in two in a narrow table: half of its pieces are enough. Not for one with a
+        /// number: "before-partial-0" and "after-partial-0" share most of theirs. In doubt its row stands twice rather than being lost.
         func has(_ rows: Rows, _ word: Range<Int>) -> Bool {
             if whole.contains(hash(rows.letters, word)) { return true }
+            guard !rows.letters[word].contains(where: { (0x30...0x39).contains($0) }) else { return false }
             let own = windows(rows.letters, word, Self.piece)
             return !own.isEmpty && own.count(where: pieces.contains) * 2 >= own.count
         }
@@ -339,13 +424,33 @@ extension BackendTerminalRedraw {
         let begin = Set(rows.map { old.starts[$0] } + [to])
         var out: [Int] = [], cut: [Int] = []
         here = (from, 0)
+        lazy var heads = Set(old.heads(like: fresh).flatMap { $0 })
+        /// These rows, and all of a paragraph or a tool that has a row of its own among them (of a tool its title): what it has in common
+        /// with another one is its text too. A title that the drawing only cut is the drawing's. Only the program's own messages: other text can be
+        /// a whole page with one changed row: of it only what is in `between`.
+        func entire(_ stay: Set<Int>, _ between: [Int] = []) -> [Int] {
+            stay + blocks.filter { block in
+                block.rows.contains { row in
+                    stay.contains(row) && !heads.contains(row) && old.starts[row] < block.title.upperBound
+                        && (old.text(row).count >= Known.span || old.text(row).contains { (0x30...0x39).contains($0) })
+                } && !(block.isTool && drawnBlocks.contains { $0.isTool && Rows.isCut(old.letters[block.title], fresh.letters[$0.title]) })
+            }.flatMap { block in
+                let sign = old.letters[old.starts[block.rows.lowerBound]], whole = sign == 0x23fa || sign == 0x25cf
+                return block.rows.filter { (whole || between.contains($0)) && !stay.contains($0) && !heads.contains($0) && !old.isEmpty($0) && !old.isStatus($0) }
+            }
+        }
         for next in shared {
             defer { here = (next.old.upperBound, next.fresh.upperBound) }
             // From both sides as far as they are the same.
             var a = here.old, b = here.fresh, c = next.old.lowerBound, d = next.fresh.lowerBound
             while a < c, b < d, old.letters[a] == fresh.letters[b] { a += 1; b += 1 }
             while c > a, d > b, old.letters[c - 1] == fresh.letters[d - 1] { c -= 1; d -= 1 }
-            guard a < c else { continue }
+            guard a < c else {
+                // The drawing has more in the middle of a word ("file3", "file13"): that is another word, and the row of this one is not there.
+                if b < d, let row = old.rows(max(a, 1) - 1..<max(a, 1), in: rows).first, old.starts[row] < a, a < old.end(row), !old.begins[a] || d < fresh.letters.count && !fresh.begins[d],
+                   !old.isStatus(row), !old.isMore(row), !old.isSummary(row), !old.barred[row] { out += entire([row]) }
+                continue
+            }
             // All of the drawing is used: what the old text has more begins at a row, not in the middle of one that only
             // begins like the row after the gap.
             if b == d, !begin.contains(a) || !begin.contains(c) {
@@ -403,14 +508,19 @@ extension BackendTerminalRedraw {
             // A row that is cut at the edge is no newer wording of the whole one: its end would be lost. (The session's own first
             // rows are in every drawing.)
             let cutHere = drawn.filter { !freshHead.contains($0) }.compactMap(fresh.cut)
+            // The first rows as they were at another width, where the drawing has its own.
+            let hasHead = drawn.contains(where: freshHead.contains)
             var left = Set(between.filter { row in
-                if old.isStatus(row) || old.isMore(row) { return false }
+                if old.isStatus(row) || old.isMore(row) || hasHead && heads.contains(row) { return false }
                 // It was cut at the edge itself, and the drawing has more of it.
                 if let part = old.cut(row), drawn.contains(where: { fresh.text($0).starts(with: part) && fresh.cut($0).map { $0.count > part.count } != false }) { return false }
+                // What is behind the edge is not in the drawing, however much of its last word is ("item-10)", "item-1…").
+                if old.cut(row) == nil, cutHere.contains(where: { old.text(row).starts(with: $0) }) { return true }
                 let own = old.words(row), has = own.count { words.has(old, $0) }
-                // One short line in place of another: its newer wording ("Calling a tool 3 times", "Called ... 5 times").
-                return has < own.count && (!(replaced && old.end(row) - old.starts[row] <= 60 && has * 2 >= own.count)
-                    || old.cut(row) == nil && cutHere.contains { old.text(row).starts(with: $0) })
+                // One short line of the program's own in place of another: its newer wording ("Calling a tool 3 times… (ctrl+o to expand)",
+                // "Called ... 5 times"), or a counter's. A message is never one: "Looked at step-1" is not an older "Looked at step-10".
+                let isProgram = old.isSummary(row) || old.end(row) - old.starts[row] < Known.span && !blocks.contains { $0.rows.contains(row) && old.isMessage($0.rows.lowerBound) }
+                return has < own.count && !(replaced && isProgram && old.end(row) - old.starts[row] <= 60 && has * 2 >= own.count)
             })
             guard !left.isEmpty else { continue }
             // A table that is a list there: of what stays here, the rows that the drawing shows in that form go.
@@ -438,7 +548,10 @@ extension BackendTerminalRedraw {
                 } }
             }
             // Another copy of what the drawing has elsewhere.
-            if let own = text.notCopied(old, between.filter { !old.isStatus($0) }) { out += own.filter(left.contains); continue }
+            if let own = text.notCopied(old, between.filter { !old.isStatus($0) }) {
+                out += entire(Set(own.filter(left.contains)), between)
+                continue
+            }
             // A tool's output goes or stays with the tool's row: how much of it is shown is another matter at every width.
             for block in blocks where block.isTool && block.rows.lowerBound <= bottom && block.rows.upperBound > top && block.rows.contains(where: left.contains) {
                 let isDrawn = drawnBlocks.contains { $0.isTool && $0.letters.upperBound > b && $0.letters.lowerBound < d && Rows.isCut(old.letters[block.title], fresh.letters[$0.title]) }
@@ -447,7 +560,7 @@ extension BackendTerminalRedraw {
             guard !left.isEmpty else { continue }
             // A stretch of its own stays whole, with its blank rows and edges, but for whole rows at its ends that the drawing
             // has right here; else only what the drawing has not.
-            guard left.count * 2 >= lines else { out += left; continue }
+            guard left.count * 2 >= lines else { out += entire(left); continue }
             func isHere(_ row: Int) -> Bool {
                 let own = old.letters[old.starts[row]..<old.end(row)]
                 return !left.contains(row) && own.count >= Known.span && here.fresh + own.count <= next.fresh.lowerBound
@@ -456,7 +569,7 @@ extension BackendTerminalRedraw {
             var first = between.first { !isHere($0) } ?? top, last = (between.last { !isHere($0) } ?? bottom) + 1
             while first > rows.lowerBound, old.isEmpty(first - 1) { first -= 1 }
             while last < rows.upperBound, old.isEmpty(last) { last += 1 }
-            out += first..<last; out += left
+            out += first..<last; out += entire(left)
         }
         return (out, cut)
     }
@@ -615,6 +728,30 @@ extension BackendTerminalRedraw.Rows {
         if let frame, frame.upperBound <= box { return frame }
         return first..<((first..<Swift.min(first + 4, box)).first { blank[$0] || isMessage($0) } ?? Swift.min(first + 4, box))
     }
+    /// The places where this text has the same first rows as that drawing, each as wide as it was then: a row can be cut at the edge
+    /// ("with medium …") or in its middle ("/…/shop"), broken in two, or two of them be one. Another version, model or folder is not the same.
+    func heads(like fresh: Self, at place: Range<Int>? = nil) -> [Range<Int>] {
+        let head = (place ?? fresh.head).filter { !fresh.isEmpty($0) }
+        guard let name = head.first, fresh.text(name).starts(with: "ClaudeCodev".unicodeScalars.map(\.value)) else { return [] }
+        return (0..<box).compactMap { row in
+            guard !isEmpty(row), Self.isCut(text(row), fresh.text(name)) else { return nil }
+            let end = ((row + 1)..<Swift.min(row + 8, box)).first { blank[$0] || isMessage($0) } ?? Swift.min(row + 4, box)
+            let all = letters[starts[row]..<self.end(end - 1)]
+            func isHere(_ part: ArraySlice<UInt32>) -> Bool {
+                part.isEmpty || part.count <= all.count && (all.startIndex...(all.endIndex - part.count)).contains { all[$0] == part.first && all[$0..<($0 + part.count)].elementsEqual(part) }
+            }
+            return head.dropFirst().allSatisfy { there in
+                let own = fresh.text(there)
+                if own.split(separator: 0x2026).allSatisfy(isHere) { return true }
+                return (row..<end).contains { at in
+                    let parts = text(at).split(separator: 0x2026)
+                    return parts.reduce(0) { $0 + $1.count } >= 8 && text(at).contains(0x2026) && parts.allSatisfy { part in
+                        own.indices.contains { own[$0] == part.first && own[$0...].starts(with: part) }
+                    }
+                }
+            } ? row..<end : nil
+        }
+    }
     /// Where the program's text box begins: the second last line across the screen, near the end of what is written. Without
     /// one: all rows. Text can hold two such lines too, and a table has them at its end, so the "❯" he types behind must
     /// follow: a box taken for text can stand twice, text taken for a box is lost.
@@ -635,6 +772,11 @@ extension BackendTerminalRedraw.Rows {
     private func isTyping(_ row: Int) -> Bool {
         guard !isEmpty(row) else { return false }
         return letters[starts[row]] == 0x276f || letters[starts[row]] == 0x3e && barred[row] && !(row > 1 && barred[row - 2])
+    }
+    /// A line that sums up what tools did: it is not finished ("…") or can be opened.
+    func isSummary(_ row: Int) -> Bool {
+        let hint = "(ctrl+o".unicodeScalars.map(\.value), own = text(row)
+        return own.contains(0x2026) || own.indices.contains { own[$0] == hint[0] && own[$0...].starts(with: hint) }
     }
     /// The line that says how much of a long output is not shown.
     func isMore(_ row: Int) -> Bool { letters[starts[row]..<end(row)].starts(with: [0x2026, 0x2b]) }

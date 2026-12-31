@@ -17,9 +17,9 @@ public struct BackendCompositionSuppliers: Sendable {
         self.authority = authority; self.providers = providers; self.registry = registry; self.downloads = downloads; self.ui = ui
     }
 
-    /// The installed app's own data folder (~/Library/Application Support/terminaldeck).
+    /// The installed app's own data folder (~/Library/Application Support/terminaldeck), by its real place when a link leads to it.
     public static func primaryDataDirectory(home: URL) -> URL {
-        home.appendingPathComponent("Library/Application Support/terminaldeck", isDirectory: true).standardizedFileURL
+        ArrivalNativeSystemPath.dataFolder(home.appendingPathComponent("Library/Application Support/terminaldeck", isDirectory: true)).standardizedFileURL
     }
     public static func configuration(dataRoot: URL, home: URL, environment: [String: String], helper: URL) throws -> BackendAccountConfiguration {
         // The dev copy runs as "Terminal Deck Dev": every keychain item, folder and label derived from the app name is

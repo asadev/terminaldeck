@@ -14,7 +14,7 @@ import { BRAND } from './brand'
 /**
  * What choosing a folder actually means, said before somebody chooses.
  *
- * A chosen folder may hold credentials — `~/ClaudeAsad/credentials/` does, and
+ * A chosen folder may hold credentials — `~/ClaudeHome/credentials/` does, and
  * that workspace's own instructions say so. This is **not a new exposure**: any
  * session started in that directory reads the same files, and the copilot is an
  * ordinary session running as the person. But it is a thing to be *chosen*

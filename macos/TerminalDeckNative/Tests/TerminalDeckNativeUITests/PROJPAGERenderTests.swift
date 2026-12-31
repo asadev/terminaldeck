@@ -22,8 +22,8 @@ final class PROJPAGERenderTests: XCTestCase {
         let projects = Self.projects
         let model = Self.newSession(projects: projects)
         XCTAssertTrue(model.isRenderFixture)
-        XCTAssertEqual(model.projectIdentityID, "fixture-imatch")
-        XCTAssertEqual(model.projectName, "iMatch")
+        XCTAssertEqual(model.projectIdentityID, "fixture-imaple")
+        XCTAssertEqual(model.projectName, "iMaple")
         model.chooseProject(projects[2])
         XCTAssertEqual(model.projectIdentityID, "independent")
         XCTAssertNil(model.selectedPath)
@@ -41,12 +41,12 @@ final class PROJPAGERenderTests: XCTestCase {
         XCTAssertEqual(scope.currentName, "All projects")
         XCTAssertEqual(scope.effective, .all)
         XCTAssertEqual(scope.scoped(state).tasks.map(\.id), state.tasks.map(\.id))
-        scope.choose("fixture-imatch")
-        XCTAssertEqual(scope.scoped(state).tasks.map(\.id), ["imatch-task"])
+        scope.choose("fixture-imaple")
+        XCTAssertEqual(scope.scoped(state).tasks.map(\.id), ["imaple-task"])
         scope.choose("independent")
         XCTAssertEqual(scope.scoped(state).tasks.map(\.id), ["independent-task"])
         XCTAssertNil(scope.current)
-        scope.choose("fixture-imatch")
+        scope.choose("fixture-imaple")
         scope.reveal("crm-task", in: state)
         XCTAssertEqual(scope.selectedProjectID, "fixture-crm", "Reminder changes the previous project filter")
         XCTAssertEqual(scope.scoped(state).tasks.map(\.id), ["crm-task"])
@@ -555,12 +555,12 @@ final class PROJPAGERenderTests: XCTestCase {
     }
 
     @MainActor private static var projects: [PROJProject] { [
-        .init(id: "fixture-imatch", name: "iMatch", folders: ["/scratch/PROJPAGE/ClaudeiMatch"], colour: "blue"),
+        .init(id: "fixture-imaple", name: "iMaple", folders: ["/scratch/PROJPAGE/ClaudeiMaple"], colour: "blue"),
         .init(id: "fixture-crm", name: "CRM", folders: ["/scratch/PROJPAGE/ClaudeCRM"], colour: "purple"),
         .init(id: "independent", name: "Independent", colour: "graphite")
     ] }
     @MainActor private static var taskState: TasksState { .init(tasks: [
-        .init(id: "imatch-task", project: projects[0].folders[0], projectID: "fixture-imatch"),
+        .init(id: "imaple-task", project: projects[0].folders[0], projectID: "fixture-imaple"),
         .init(id: "crm-task", project: projects[0].folders[0], projectID: "fixture-crm"),
         .init(id: "independent-task", project: projects[0].folders[0], projectID: "independent")
     ]) }
@@ -597,7 +597,7 @@ final class PROJPAGERenderTests: XCTestCase {
                 "untracked": (0..<302).map { ["path": "NewFile\($0).swift", "kind": "added"] },
                 "lastCommit": ["subject": "Location tree: Bayut parents"]],
             "usage": ["periods": ["today": usage, "week": usage]],
-            "servers": [["id": "fixture-server", "projectId": id, "name": "iMatch production"]],
+            "servers": [["id": "fixture-server", "projectId": id, "name": "iMaple production"]],
             "receiver": ["sources": [["id": "fixture-source", "projectId": id, "name": "WhatsApp gateway"]]],
             "artifacts": ["artifacts": (0..<7).map { index -> [String: Any] in ["id": "fixture-artifact-\(index)", "firstAt": Self.fixtureNow.timeIntervalSince1970 * 1000 - Double(index < 5 ? 600000 : 172800000)] }]
         ]
@@ -644,7 +644,7 @@ final class PROJPAGERenderTests: XCTestCase {
     
     @MainActor private static func page<C: View>(project: PROJProject, selected: PROJPAGETab,
         @ViewBuilder content: @escaping () -> C) -> some View {
-        PROJPAGEPage(title: project.name, subtitle: "~/ClaudeiMatch · main · 19 changed", project: project, scrolling: selected == .overview || selected == .readiness) {
+        PROJPAGEPage(title: project.name, subtitle: "~/ClaudeiMaple · main · 19 changed", project: project, scrolling: selected == .overview || selected == .readiness) {
             PROJPAGESwitch(selection: .constant(selected), items: PROJPAGETab.allCases)
         } actions: {
             Button {} label: { Image(systemName: "gearshape").frame(width: 28, height: 28) }

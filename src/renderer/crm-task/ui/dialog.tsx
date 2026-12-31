@@ -54,7 +54,7 @@ import { useScrollLock } from "../lib/use-scroll-lock";
  * "Delete team X?" confirm, raised from inside the Teams & accounts
  * dialog on /operations/employees. At the old z-50 the confirm rendered
  * BEHIND the parent modal — the user saw nothing happen on click, which
- * Haji reported 2026-05-21 as "active/deactivate toggle not working,
+ * A colleague reported 2026-05-21 as "active/deactivate toggle not working,
  * 3-dots no option". Any new high-stack overlay added in the app MUST
  * stay below z-[100] and above z-[70] to keep confirm flows working
  * from inside any child-modal host.

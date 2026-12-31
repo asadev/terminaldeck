@@ -11,7 +11,7 @@ import TerminalDeckBackend
 @Suite("PROJ guide", .serialized)
 @MainActor
 struct PROJGuideTests {
-    private static let imatch = PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"], colour: "blue")
+    private static let imaple = PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"], colour: "blue")
     private static let crm = PROJProject(id: "crm", name: "CRM", folders: ["/scratch/CRM"], colour: "purple")
 
     private func withRegistry<T>(_ projects: [PROJProject], _ body: () async throws -> T) async rethrows -> T {
@@ -22,7 +22,7 @@ struct PROJGuideTests {
     }
 
     @Test func anOpenFolderIsNotMadeAProject() async throws {
-        try await withRegistry([Self.imatch, PROJProjects.independent]) {
+        try await withRegistry([Self.imaple, PROJProjects.independent]) {
             let before = SIDEBARProjectStore.shared.projects
             let plain = SHELLRoutes.project(forPath: "/scratch/Notes")
             #expect(plain.name == "Notes")
@@ -33,28 +33,28 @@ struct PROJGuideTests {
             try await Task.sleep(for: .milliseconds(150))
             #expect(SIDEBARProjectStore.shared.projects == before)
             // A folder inside a registered project is that project.
-            #expect(SHELLRoutes.isProject(path: "/scratch/iMatch/api"))
-            #expect(SHELLRoutes.project(forPath: "/scratch/iMatch/api").id == "imatch")
+            #expect(SHELLRoutes.isProject(path: "/scratch/iMaple/api"))
+            #expect(SHELLRoutes.project(forPath: "/scratch/iMaple/api").id == "imaple")
             // A plain folder still opens its own page (with "Set up as a project…"); its settings action is an action.
             #expect(SHELLRoutes.owns("project:/scratch/Notes"))
             #expect(SHELLRoutes.isAction("project:/scratch/Notes:settings"))
         }
     }
 
-    /// Asad, 11 Oct: Terminal Deck (~/Deck Dev, a space in the path) was missing from Projects.
+    /// Asad, 11 Oct: Terminal Deck (our work folder, a space in the path) was missing from Projects.
     @Test func aProjectFolderWithASpaceIsAProjectWithItsName() async throws {
-        let deck = PROJProject(id: "terminal-deck", name: "Terminal Deck", folders: ["/scratch/Deck Dev"])
-        await withRegistry([Self.imatch, deck, PROJProjects.independent]) {
-            #expect(SHELLRoutes.isProject(path: "/scratch/Deck Dev"))
-            #expect(SHELLRoutes.project(forPath: "/scratch/Deck Dev").name == "Terminal Deck")
-            #expect(SHELLRoutes.project(forPath: "/scratch/Deck Dev/code").id == "terminal-deck")
-            #expect(SHELLRoutes.owns("project:/scratch/Deck Dev"))
-            #expect(AppModel.nativeOnly("project:/scratch/Deck Dev"))
+        let deck = PROJProject(id: "terminal-deck", name: "Terminal Deck", folders: ["/scratch/Deck Lab"])
+        await withRegistry([Self.imaple, deck, PROJProjects.independent]) {
+            #expect(SHELLRoutes.isProject(path: "/scratch/Deck Lab"))
+            #expect(SHELLRoutes.project(forPath: "/scratch/Deck Lab").name == "Terminal Deck")
+            #expect(SHELLRoutes.project(forPath: "/scratch/Deck Lab/code").id == "terminal-deck")
+            #expect(SHELLRoutes.owns("project:/scratch/Deck Lab"))
+            #expect(AppModel.nativeOnly("project:/scratch/Deck Lab"))
         }
     }
 
     @Test func theGuideNeedsOnlyANameAndAHomeFolder() async throws {
-        await withRegistry([Self.imatch, Self.crm, PROJProjects.independent]) {
+        await withRegistry([Self.imaple, Self.crm, PROJProjects.independent]) {
             let model = PROJGuideModel(folder: "/scratch/Notes", fixture: true)
             #expect(model.creating)
             #expect(model.name == "Notes")
@@ -86,7 +86,7 @@ struct PROJGuideTests {
     }
 
     @Test func thePlanCountsTheLeadTheTeamAndTheScoreItWillHave() async throws {
-        await withRegistry([Self.imatch, PROJProjects.independent]) {
+        await withRegistry([Self.imaple, PROJProjects.independent]) {
             let model = PROJGuideModel(folder: "/scratch/Notes", fixture: true)
             #expect(model.expectedScore.percent == 0)
             model.about = "Notes for the team"
@@ -116,9 +116,9 @@ struct PROJGuideTests {
 
     @Test func theSetupCardShowsOnlyWhatIsMissing() {
         let model = PROJSetupStatusModel(settings: .object([.init("values", .object([.init("about", .string("Dating app"))]))]), card: "")
-        let project = PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"], logo: "imatch.png", lead: "agent:boss")
-        let agents = [AgentProfile(id: "boss", name: "Boss", skills: ["review"], projectID: "imatch"),
-                      AgentProfile(id: "ios", name: "iOS", projectID: "imatch")]
+        let project = PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"], logo: "imaple.png", lead: "agent:boss")
+        let agents = [AgentProfile(id: "boss", name: "Boss", skills: ["review"], projectID: "imaple"),
+                      AgentProfile(id: "ios", name: "iOS", projectID: "imaple")]
         let score = model.score(project, agents: agents)
         #expect(score?.missing == [.card])
         #expect(score?.percent == 83)
@@ -133,7 +133,7 @@ struct PROJGuideTests {
         let out = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["PROJ_GUIDE_RENDER_OUT"]))
         #expect(out.lastPathComponent.hasSuffix(".noindex"))
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-        try await withRegistry([Self.imatch, Self.crm, PROJProjects.independent]) {
+        try await withRegistry([Self.imaple, Self.crm, PROJProjects.independent]) {
             var views: [(String, CGSize, AnyView)] = []
             for step in PROJGuideStep.allCases {
                 let model = PROJGuideModel(step: step, folder: "/scratch/Notes", fixture: true)
@@ -153,24 +153,24 @@ struct PROJGuideTests {
                 model.skipped = step == .review ? [.connections] : []
                 views.append(("guide-\(step.number)-\(step.rawValue)", CGSize(width: 780, height: 640), AnyView(PROJGuideView(model: model).frame(width: 780, height: 640))))
             }
-            let project = PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"], lead: "agent:boss")
+            let project = PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"], lead: "agent:boss")
             let score = PROJSetup.score(.init(about: "Dating app", lead: "agent:boss", teamAgents: 2))
             views.append(("setup-card", CGSize(width: 900, height: 260), AnyView(PROJSetupCard(project: project, score: score).padding(24).frame(width: 900, height: 260).background(DeckTokens.page))))
             views.append(("plain-folder-card", CGSize(width: 900, height: 120), AnyView(PROJPlainFolderCard(folder: "/scratch/Notes").padding(24).frame(width: 900, height: 120).background(DeckTokens.page))))
-            // Terminal Deck is registered but missing from the page's folder list; Commander runs in iMatch
+            // Terminal Deck is registered but missing from the page's folder list; Commander runs in iMaple
             // (its logo before the name), "Notes shell" in a plain folder (no logo).
-            let commander = SidebarItem(id: "s-imatch", title: "Commander", kind: .session, status: "working")
+            let commander = SidebarItem(id: "s-imaple", title: "Commander", kind: .session, status: "working")
             let plainSession = SidebarItem(id: "s-notes", title: "Notes shell", kind: .session, status: "idle")
             let deckSession = SidebarItem(id: "s-deck", title: "Decker", kind: .session, status: "working")
             let state = SidebarState(groups: [.init(id: "running", title: nil, items: [deckSession])], projects: [
-                .init(id: "/scratch/iMatch", title: "iMatch", expanded: false, sessions: [commander]),
+                .init(id: "/scratch/iMaple", title: "iMaple", expanded: false, sessions: [commander]),
                 .init(id: "/scratch/CRM", title: "CRM", expanded: false, sessions: []),
                 .init(id: "/scratch/Notes", title: "Notes", expanded: false, sessions: [plainSession])
             ], selectedId: nil)
-            let deck = PROJProject(id: "terminal-deck", name: "Terminal Deck", folders: ["/scratch/Deck Dev"])
-            let store = SIDEBARProjectStore(); store.projects = [Self.imatch, Self.crm, deck, PROJProjects.independent]
-            store.liveIDs = ["s-imatch", "s-notes", "s-deck"]
-            store.sessionProjects = ["s-deck": ("terminal-deck", "/scratch/Deck Dev")]
+            let deck = PROJProject(id: "terminal-deck", name: "Terminal Deck", folders: ["/scratch/Deck Lab"])
+            let store = SIDEBARProjectStore(); store.projects = [Self.imaple, Self.crm, deck, PROJProjects.independent]
+            store.liveIDs = ["s-imaple", "s-notes", "s-deck"]
+            store.sessionProjects = ["s-deck": ("terminal-deck", "/scratch/Deck Lab")]
             views.append(("side-panel", CGSize(width: 264, height: 860), AnyView(SIDEBARPanel(state: state, selected: nil, store: store,
                 choose: { _ in }, openProject: {}, newSession: { _ in }, closeProject: { _ in }, openWindow: { _ in }, rename: { _ in },
                 close: { _ in }, stop: { _ in }) { EmptyView() } hostFailure: { EmptyView() }.frame(width: 264, height: 860))))

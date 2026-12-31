@@ -9,7 +9,7 @@ import { decodeHex, directorySuffixes, readShimCall, slotForService, splitWords 
  * the lock check. Each is fed through exactly as the shim would receive it.
  */
 
-const USER = 'imatch'
+const USER = 'imaple'
 const hex = (text: string): string => Buffer.from(text, 'utf8').toString('hex')
 
 describe('which keychain services are an agent login', () => {

@@ -29,6 +29,25 @@ public enum CloudProjectFoldersRules {
     public static let neverFolders: Set<String> = CloudFolderRules.rebuildableFolders.union(
         ["code", ".git", "build", "build-cache", "installers", "dist", ".next", ".turbo", ".cache", "dotnet", "dotnet-nuget", ".nuget",
          ".swiftpm", ".wrangler", "xcuserdata"])
+    /// The ones that change all the time, directly in a project: macOS is asked to report nothing of them.
+    public static let busyFolders = ["code", ".git", "node_modules", ".build", "build", "dist", "build-cache", "DerivedData"]
+    /// Whether one of these changed paths may travel. `root`: the project's folder as the disk names it; only what lies below it
+    /// is judged, so a project that itself lies in a folder named `code`, `build` or `dist` is like any other. No path at all, or
+    /// one that is not below `root`: something changed, nobody knows what.
+    static func travels(anyOf paths: [String], below root: String) -> Bool {
+        if paths.isEmpty { return true }
+        // Changes come folder by folder: the folder's answer is asked once.
+        var folder: Substring?, never = false
+        let start = root.utf8.count
+        for path in paths {
+            guard path.utf8.count > start, path.utf8.starts(with: root.utf8), path.utf8.dropFirst(start).first == UInt8(ascii: "/") else { return true }
+            let inside = Substring(path.utf8.dropFirst(start))
+            let cut = inside.utf8.lastIndex(of: UInt8(ascii: "/")) ?? inside.startIndex, above = inside[..<cut]
+            if above != folder { folder = above; never = above.utf8.split(separator: UInt8(ascii: "/")).contains { neverFolders.contains(String(Substring($0)).lowercased()) } }
+            if !never, !neverFolders.contains(inside[cut...].drop { $0 == "/" }.lowercased()) { return true }
+        }
+        return false
+    }
     /// The system's own scratch files and half-written downloads.
     public static let junkNames: Set<String> = [".ds_store", ".localized", "icon\r", "thumbs.db", "desktop.ini", ".spotlight-v100", ".trashes", ".fseventsd"]
     public static let junkPrefixes = ["._", ".~lock", "~$", ".td-cloud-", ".terminaldeck-stage-"]

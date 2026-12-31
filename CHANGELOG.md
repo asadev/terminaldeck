@@ -10,6 +10,16 @@ A release with nothing under Unreleased is refused rather than shipped blank.
 
 ## [Unreleased]
 
+## [0.23.10] — 2026-12-31
+
+- Terminal: after a new size no line stands twice or goes missing, also when the conversation was shortened.
+- The app does less work while nothing happens, and an open Cloud page reads only what changed.
+- The app starts when its data folder or the home folder lies behind a folder link.
+- A new chat starts also when its program begins at that very moment, and a session can wait for its own chat in a subfolder.
+- An account that works again loses its orange line by terminal use too.
+- Android screens: taps land right after a turn or another device under the same number.
+- Cloud: saved passwords and large chat pieces get time for their size; a folder saved without its history says so.
+
 ## [0.23.9] — 2026-12-31
 
 - Local Mac install of the second joined batch; public version remains 0.23.8.

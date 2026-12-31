@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { isBytes, pathForSession, readHandover, runsHere, type TransferBridge } from './session-transfer'
 
 const HERE = { machineId: '' }
-const THERE = { machineId: 'pc-1', machineName: 'DESKTOP-DDGMNCV' }
+const THERE = { machineId: 'pc-1', machineName: 'DESKTOP-EXAMPLE' }
 /** A terminal on a server, which carries no machine id at all. */
 const SERVER = { machineId: '', machineName: 'Office PC', serverId: 'srv-1' }
 

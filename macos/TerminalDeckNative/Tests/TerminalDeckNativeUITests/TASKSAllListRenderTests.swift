@@ -77,7 +77,7 @@ struct TASKSAllListRenderTests {
 @MainActor
 struct TASKSRenderFixture {
     let projects = [PROJProject(id: "td", name: "Terminal Deck", folders: ["/scratch/Terminal Deck"]),
-                    PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"])]
+                    PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"])]
     let now: Double
     let state: TasksState
 
@@ -85,7 +85,7 @@ struct TASKSRenderFixture {
         var parts = DateComponents()
         parts.year = 2026; parts.month = 10; parts.day = 13; parts.hour = 10
         now = (Calendar.current.date(from: parts) ?? Date()).timeIntervalSince1970 * 1000
-        let td = "/scratch/Terminal Deck", im = "/scratch/iMatch"
+        let td = "/scratch/Terminal Deck", im = "/scratch/iMaple"
         func task(_ id: String, _ title: String, _ status: String, project: String = td, assignee: String = "me",
                   priority: String? = nil, due: String? = nil, tags: [String] = [], details: String = "",
                   process: ProcessState = .queued, parent: String? = nil, created: Double = 0) -> TaskRow {
@@ -116,7 +116,7 @@ struct TASKSRenderFixture {
             task("td-store", "Re-sign the Store list and refresh the website", "To-Do", assignee: "none"),
             task("td-signin", "Asad's five sign-in tests", "Stuck", priority: "Critical", due: "2026-10-10", tags: ["accounts"]),
             task("td-rename", "Session rename goes through the native engine", "Done", priority: "Medium", tags: ["sessions"]),
-            task("im-lead", "Commander as the iMatch lead", "In Progress", project: im, assignee: "commander",
+            task("im-lead", "Commander as the iMaple lead", "In Progress", project: im, assignee: "commander",
                  priority: "Medium", due: "2026-10-14", process: .queued),
             task("im-emulators", "Keep emulator-5554 signed in for the 2.0.0 build", "To-Do", project: im, assignee: "none",
                  priority: "Low"),

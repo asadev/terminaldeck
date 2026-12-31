@@ -1,7 +1,7 @@
 import XCTest
 import TerminalDeckNativeCore
 
-/// 9 Nov (Asad, iMatch chat: "Working · 1 running" for two days): which background tasks no live process accounts for.
+/// 9 Nov (Asad, another project's chat: "Working · 1 running" for two days): which background tasks no live process accounts for.
 final class ChatTaskProcessTests: XCTestCase {
     private func event(_ record: HootChatRecord, sequence: Int, at: Double) -> HootChatEvent {
         .init(conversationID: "c", turnID: "t", sequence: sequence, provider: .claude, record: record, at: at)

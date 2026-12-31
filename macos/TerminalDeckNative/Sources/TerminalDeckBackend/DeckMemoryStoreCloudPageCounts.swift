@@ -80,10 +80,10 @@ extension DeckMemoryStore {
             read.keptCopies = cloudKeptCopies()
             for sql in ["SELECT path, title FROM main.notes WHERE missing = 0 AND title IS NOT NULL AND title <> '' LIMIT \(titleLimit)",
                         "SELECT path, title FROM main.handoffs WHERE title IS NOT NULL AND title <> '' LIMIT \(titleLimit)",
-                        // CLOUD-FILES-4: topics too ("Imatch", "Deck dev" were topics named from their file names).
+                        // CLOUD-FILES-4: topics too ("Imaple", "Deck lab" were topics named from their file names).
                         // CLOUD-FILES-6: a job's desk (a topic with a job whose title is the job's name, or the app's
                         // "Desk snapshot: …") is titled the same way for every desk: "Desk snapshot: <job>".
-                        // CLOUD-FILES-7: compared without regard to letter case (job "Deck Dev", title "Deck dev"); the
+                        // CLOUD-FILES-7: compared without regard to letter case (job "Deck Lab", title "Deck lab"); the
                         // JOB's own spelling is what is shown.
                         """
                         SELECT path, CASE WHEN job IS NOT NULL AND job <> '' AND (title = job COLLATE NOCASE OR title LIKE 'Desk snapshot:%')

@@ -29,8 +29,8 @@ import {
  *
  * The character rewrite is the same rule everywhere. `resolve`, which runs
  * first, is not: a macOS fixture is only *drive-relative* on Windows, so
- * `/Users/apple/ClaudeAsad` resolves to `C:\Users\apple\ClaudeAsad` there and
- * encodes to `C--Users-apple-ClaudeAsad` (observed on Windows 11). That is the
+ * `/Users/apple/ClaudeHome` resolves to `C:\Users\apple\ClaudeHome` there and
+ * encodes to `C--Users-apple-ClaudeHome` (observed on Windows 11). That is the
  * right answer for that machine and the wrong fixture for it, and there is no
  * way to pin both platforms in one run the way `platform/host.ts` allows —
  * `resolve` reads the host rather than an argument.
@@ -92,7 +92,7 @@ describe('encodeProjectPath', () => {
   // Every case below was checked against a real directory in
   // ~/.claude/projects and the `cwd` recorded inside that transcript.
   it.skipIf(ON_WINDOWS)('replaces separators with hyphens', () => {
-    expect(encodeProjectPath('/Users/apple/ClaudeAsad')).toBe('-Users-apple-ClaudeAsad')
+    expect(encodeProjectPath('/Users/apple/ClaudeHome')).toBe('-Users-apple-ClaudeHome')
     expect(encodeProjectPath('/Users/apple/Projects/terminaldeck')).toBe('-Users-apple-Projects-terminaldeck')
   })
 
@@ -129,8 +129,8 @@ describe('encodeProjectPath', () => {
   })
 
   it('normalises a trailing slash away', () => {
-    expect(encodeProjectPath('/Users/apple/ClaudeAsad/')).toBe(
-      encodeProjectPath('/Users/apple/ClaudeAsad'),
+    expect(encodeProjectPath('/Users/apple/ClaudeHome/')).toBe(
+      encodeProjectPath('/Users/apple/ClaudeHome'),
     )
   })
 
@@ -153,8 +153,8 @@ describe('transcriptDir', () => {
    * suite happens to be running from — `C:` on the machine this was ported on,
    * `D:` on a GitHub Windows runner, which checks out to `D:\a`.
    */
-  const CWD = ON_WINDOWS ? 'I:\\Claude Temp' : '/Users/apple/ClaudeAsad'
-  const ENCODED = ON_WINDOWS ? 'I--Claude-Temp' : '-Users-apple-ClaudeAsad'
+  const CWD = ON_WINDOWS ? 'I:\\Claude Temp' : '/Users/apple/ClaudeHome'
+  const ENCODED = ON_WINDOWS ? 'I--Claude-Temp' : '-Users-apple-ClaudeHome'
 
   it('lives under <config>/projects', () => {
     // `join` on both sides, because the answer carries the host's separator and
@@ -213,7 +213,7 @@ describe('the stores a project can have', () => {
     return root
   }
 
-  const PROJECT = ON_WINDOWS ? 'I:\\Claude Temp' : '/Users/apple/ClaudeAsad'
+  const PROJECT = ON_WINDOWS ? 'I:\\Claude Temp' : '/Users/apple/ClaudeHome'
 
   it('is just the profile store when no device has ever run one', () => {
     // The ordinary machine, and every unit test: nothing installed, so nothing
@@ -563,7 +563,7 @@ function assistantLine(options: {
     uuid: options.uuid ?? `${options.messageId}-${Math.random()}`,
     requestId: `req_${options.messageId}`,
     timestamp: options.timestamp ?? '2026-08-11T11:33:22.579Z',
-    cwd: '/Users/apple/ClaudeAsad',
+    cwd: '/Users/apple/ClaudeHome',
     sessionId: 'sess-1',
     message: {
       id: options.messageId,
@@ -597,7 +597,7 @@ describe('parseEventLine', () => {
     expect(event?.model).toBe('claude-opus-5')
     expect(event?.usage?.cacheWrite1h).toBe(21_857)
     expect(event?.sessionId).toBe('sess-1')
-    expect(event?.cwd).toBe('/Users/apple/ClaudeAsad')
+    expect(event?.cwd).toBe('/Users/apple/ClaudeHome')
     expect(event?.timestamp).toBe(Date.parse('2026-08-11T11:33:22.579Z'))
   })
 
@@ -896,7 +896,7 @@ describe('SessionAggregator', () => {
     ])
     const summary = aggregator.summary()
     expect(summary.sessionId).toBe('sess-1')
-    expect(summary.cwd).toBe('/Users/apple/ClaudeAsad')
+    expect(summary.cwd).toBe('/Users/apple/ClaudeHome')
     expect(summary.startedAt).toBe(Date.parse('2026-08-11T10:00:00.000Z'))
     expect(summary.lastActivityAt).toBe(Date.parse('2026-08-11T11:00:00.000Z'))
   })

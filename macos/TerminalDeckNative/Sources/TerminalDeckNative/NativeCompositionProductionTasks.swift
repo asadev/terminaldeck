@@ -221,7 +221,7 @@ extension NativeCompositionProduction {
             // T19: the app has begun to close (set before anything is stopped, on every way of quitting).
             await MainActor.run { AppModel.shared.isTerminating }
         })
-        // A brief names the project ("iMatch"), from the live project list.
+        // A brief names the project ("iMaple"), from the live project list.
         await engine.setProjectNames { [root, authority] task in
             guard let projects = try? await Self.registeredProjects(registry: root.registry, context: authority.localContext()) else { return nil }
             let id = PROJProjects.resolve(projectID: task.value["projectId"].string, folder: task.project, projects: projects)

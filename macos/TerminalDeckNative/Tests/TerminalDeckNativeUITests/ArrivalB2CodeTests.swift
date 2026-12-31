@@ -427,7 +427,7 @@ final class ArrivalB2CodeTests: XCTestCase {
   private struct DirectoryBox {
     let url: URL
     init() throws {
-      url = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("arrival-b2-" + UUID().uuidString)
+      url = ArrivalScratch.folder().appendingPathComponent("arrival-b2-" + UUID().uuidString)
       try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
     }
     func remove() { try? FileManager.default.removeItem(at: url) }

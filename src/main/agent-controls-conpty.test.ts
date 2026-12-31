@@ -15,7 +15,7 @@ import { readAgentFromScreen, readComposer, refuseToType } from './agent-control
  * guess would have agreed with whatever the guess was.
  *
  * So these screens are not composed here. They were captured on
- * `DESKTOP-DDGMNCV` (Windows 11 Pro 10.0.26200) from `claude 2.1.233`, spawned
+ * `DESKTOP-EXAMPLE` (Windows 11 Pro 10.0.26200) from `claude 2.1.233`, spawned
  * the way `providers.ts` spawns it on Windows — `%COMSPEC% /c <cli>` — through
  * `node-pty`'s ConPTY backend, and read out of the same `@xterm/headless`
  * terminal at the same size that `session-activity.ts` gives a session, with the

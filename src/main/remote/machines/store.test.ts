@@ -258,7 +258,7 @@ describe('the rest of the list', () => {
 
   it('reads a row written before the field existed as allowed — his own machines.json', () => {
     /*
-     * DESKTOP-DDGMNCV in his real file has no `drivesWindows` key, because the
+     * DESKTOP-EXAMPLE in his real file has no `drivesWindows` key, because the
      * release that paired it predates the field. Reading absent as closed is
      * how every forwarded cross-machine window verb came back refused on the
      * machine he tests against. Absent is the default, and the default is on.

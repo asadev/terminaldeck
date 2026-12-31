@@ -7,6 +7,7 @@ public actor BackendHOSTChats {
     private let manager: BackendPTYManager
     private let directory: URL
     private let modelCatalogue: @Sendable () async -> NativeRPCValue
+    private let metadataChanged: @Sendable (BackendSessionMeta) -> Void
     private var engine: BackendSessionChats?
     private var opening: Task<BackendSessionChats, Error>?
     private var observers: [UUID: BackendHOSTChatFeed] = [:]
@@ -16,16 +17,19 @@ public actor BackendHOSTChats {
     private func processStarted(_ id: String, _ pid: Int32) async throws { try await processBinding?(id, pid) }
     private var launches: [String: Data] = [:]
     public init(manager: BackendPTYManager, directory: URL,
-                modelCatalogue: @escaping @Sendable () async -> NativeRPCValue = { await BackendHootModelSource.liveCatalogue() }) {
+                modelCatalogue: @escaping @Sendable () async -> NativeRPCValue = { await BackendHootModelSource.liveCatalogue() },
+                metadataChanged: @escaping @Sendable (BackendSessionMeta) -> Void = { _ in }) {
         self.manager = manager; self.directory = directory; self.modelCatalogue = modelCatalogue
+        self.metadataChanged = metadataChanged
     }
     private func owner() async throws -> BackendSessionChats {
         if let engine { return engine }
         if let opening { return try await opening.value }
-        let task = Task { [manager, directory, modelCatalogue] in
+        let task = Task { [manager, directory, modelCatalogue, metadataChanged] in
             let chats = BackendSessionChats(manager: manager, directory: directory,
                 publish: { [weak self] id, snapshot in await self?.changed(id, snapshot) },
-                processStarted: { [weak self] id, pid in try await self?.processStarted(id, pid) }, hostProcessEvents: true, modelCatalogue: modelCatalogue)
+                processStarted: { [weak self] id, pid in try await self?.processStarted(id, pid) },
+                providerReady: metadataChanged, hostProcessEvents: true, modelCatalogue: modelCatalogue)
             try await chats.restoreJobHistory()
             return chats
         }

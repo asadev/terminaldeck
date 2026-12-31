@@ -161,7 +161,7 @@ export interface SavedSession {
  * a folder, an agent and an account and nothing else, so what would come back is
  * a plain Claude Code session in `<userData>/copilot` — no layer, no
  * `deck-control` tools, no fence — hidden from the sidebar, because the window
- * filters that folder out, and *billing*. On `DESKTOP-DDGMNCV` there were two of
+ * filters that folder out, and *billing*. On `DESKTOP-EXAMPLE` there were two of
  * them in `state.json`, because the copilot had been restarted, so every launch
  * would have started two invisible agents alongside the real one.
  *

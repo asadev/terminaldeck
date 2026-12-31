@@ -110,7 +110,7 @@ private enum DKTLiveReadOnlyChecks {
             if await check("trusted HTTPS for the supplied test app", channel: "apps:domains:check", session: session, trace: trace, body: {
                 // Pin the request to the approved demo IP. Wrong DNS cannot contact another server.
                 let command = "timeout 15 curl --noproxy '*' --proto '=https' --max-time 12 --silent --show-error --output /dev/null --write-out '%{http_code}' --resolve "
-                    + DKTLiveProbe.shellQuote(host + ":443:178.105.239.176") + " " + DKTLiveProbe.shellQuote(address.absoluteString)
+                    + DKTLiveProbe.shellQuote(host + ":443:198.51.100.175") + " " + DKTLiveProbe.shellQuote(address.absoluteString)
                 let result = try DKTLiveProbe.run(arguments: ["-c", DKTLiveProbe.shellQuote(command)], configuration: configuration)
                 let code = Int(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
                 try require(result.status == 0 && (200..<400).contains(code), "The pinned test-app request did not return trusted HTTPS with a successful status.")
@@ -183,8 +183,8 @@ private struct DKTLiveProbeConfiguration: Hashable, Sendable {
         if rawAddress.isEmpty { address = nil }
         else {
             guard target == DKTLiveTarget.demo.rawValue, let value = URL(string: rawAddress), value.scheme == "https", let host = value.host,
-                  host.hasSuffix(".178-105-239-176.sslip.io"),
-                  DKTLiveSafetyHarness.validTestName(String(host.dropLast(".178-105-239-176.sslip.io".count))),
+                  host.hasSuffix(".198-51-100-175.sslip.io"),
+                  DKTLiveSafetyHarness.validTestName(String(host.dropLast(".198-51-100-175.sslip.io".count))),
                   value.port == nil || value.port == 443,
                   value.user == nil, value.password == nil, value.query == nil, value.fragment == nil else {
                 throw DKTLiveProbeFailure("Only an HTTPS td-test-* address on the approved demo box may be checked. Store addresses and other hosts are refused.")
@@ -193,7 +193,7 @@ private struct DKTLiveProbeConfiguration: Hashable, Sendable {
         }
         let rawIP = environment["DKT_LIVE_SERVER_EXPECTED_IP"] ?? ""
         if !rawIP.isEmpty {
-            guard address != nil, target == DKTLiveTarget.demo.rawValue, rawIP == "178.105.239.176" else {
+            guard address != nil, target == DKTLiveTarget.demo.rawValue, rawIP == "198.51.100.175" else {
                 throw DKTLiveProbeFailure("An expected IP is only valid with a test-app HTTPS address and must equal the approved demo IP.")
             }
         }

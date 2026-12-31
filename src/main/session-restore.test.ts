@@ -373,7 +373,7 @@ describe('conversationOnDisk', () => {
   /*
    * "Pick up where you left off" worked on the Mac and not on Windows.
    *
-   * Reproduced on his own PC rather than reasoned about. `DESKTOP-DDGMNCV` runs
+   * Reproduced on his own PC rather than reasoned about. `DESKTOP-EXAMPLE` runs
    * every session inside WSL, so `state.json` there holds
    * `{"cwd":"/home/asad/ClaudeKiwi",…}`, and the app log for that launch reads:
    *
@@ -446,7 +446,7 @@ describe('folderExists', () => {
  * Sessions this app started for itself, which are not tabs and must not be
  * restored as if they were.
  *
- * On `DESKTOP-DDGMNCV` on 2026-08-17 there were two entries for
+ * On `DESKTOP-EXAMPLE` on 2026-08-17 there were two entries for
  * `…\terminaldeck\copilot` in `openSessions`, because the copilot had been
  * restarted once and it goes through the same `startSession` as every tab.
  * Restoring them would not restore the copilot: a `SavedSession` is a folder, an

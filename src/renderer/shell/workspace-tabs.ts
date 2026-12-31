@@ -769,7 +769,7 @@ export function tabIdentities(
  * hyphen — which a ULID does not contain — so the qualifier printed for five
  * sessions on one paired machine was the whole twenty-six-character machine id,
  * five times, identically. It is on his own screen in the recording: three rows
- * under DESKTOP-DDGMNCV reading `machine XPUSZ55CRJPKSVQ`, which identifies the
+ * under DESKTOP-EXAMPLE reading `machine XPUSZ55CRJPKSVQ`, which identifies the
  * computer he is already looking at the heading of and separates nothing.
  *
  * What does separate them is the far machine's own session id, which is what

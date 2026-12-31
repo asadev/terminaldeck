@@ -16,7 +16,7 @@ import { store } from './store'
  * The copilot is a singleton `ensureCopilot` starts, in this app's own storage,
  * with an instruction layer and a `--mcp-config` composed at start time — and it
  * goes through the same `startSession` as every tab, so it was being remembered
- * like one. On `DESKTOP-DDGMNCV` on 2026-08-17 there were **two** of them in
+ * like one. On `DESKTOP-EXAMPLE` on 2026-08-17 there were **two** of them in
  * `state.json`, because it had been restarted once. A `SavedSession` carries a
  * folder, an agent and an account and nothing else, so what a launch would
  * restore is two plain Claude Code sessions in `<userData>/copilot`: no layer,

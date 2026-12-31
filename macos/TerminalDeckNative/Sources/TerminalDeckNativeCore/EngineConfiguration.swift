@@ -40,6 +40,8 @@ public struct EngineConfiguration: Equatable, Sendable {
         if let custom = environment[dataEnvironmentKey]?.trimmingCharacters(in: .whitespaces), custom.hasPrefix("/") {
             dataRoot = URL(fileURLWithPath: custom, isDirectory: true).standardizedFileURL
         }
+        // 31 Dec: kept behind a folder link (the folder itself or the home around it), it is used by its real place everywhere.
+        dataRoot = ArrivalNativeSystemPath.dataFolder(dataRoot)
         guard let resources else {
             return EngineConfiguration(source: .unavailable(.bundledEngine("This copy was built without its pages. Open the Terminal Deck app instead.")), dataRoot: dataRoot)
         }

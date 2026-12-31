@@ -306,13 +306,37 @@ public enum BackendCloudPageWords {
     /// The page guard (owner, 13 Nov): no UUID, run of 8+ hex characters, dotted key name, file name with an ending,
     /// path or internal sync word.
     public static func isPlain(_ text: String) -> Bool {
-        let banned = [
+        answers.answer(text) {
+            let range = NSRange(text.startIndex..., in: text)
+            return !banned.contains { $0.firstMatch(in: text, range: range) != nil }
+        }
+    }
+    private static let answers = BackendCloudWordAnswers()
+    /// Compiled once (31 Dec): all five were compiled again for every line and every row, at rest too.
+    nonisolated(unsafe) private static let banned: [NSRegularExpression] = [
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}",
             "\\b[0-9a-fA-F]{8,}\\b",
             "\\b[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_.-]*[a-z0-9]\\b",
             "/[A-Za-z0-9._-]+/",
             "\\b(pack|packs|record|records|seq|outbox|baseline|snapshot|cursor|opId|inventory)\\b",
-        ]
-        return !banned.contains { text.range(of: $0, options: .regularExpression) != nil }
+        ].compactMap { try? NSRegularExpression(pattern: $0) }
+}
+
+/// The open Cloud page (31 Dec): three quarters of a rebuild went into the same questions about the same names, for every row at
+/// every change ("does this read as words?"). The answer depends on the text alone, so each text is judged once.
+final class BackendCloudWordAnswers: @unchecked Sendable {
+    /// More names than the largest list shows; then it starts over.
+    static let most = 60_000
+    private let lock = NSLock()
+    private var known: [String: Bool] = [:]
+    private(set) var judged = 0
+    func answer(_ text: String, _ judge: () -> Bool) -> Bool {
+        if let held = lock.withLock({ known[text] }) { return held }
+        let made = judge()
+        lock.withLock {
+            if known.count >= Self.most { known = [:] }
+            known[text] = made; judged += 1
+        }
+        return made
     }
 }

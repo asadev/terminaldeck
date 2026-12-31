@@ -57,7 +57,7 @@ import TerminalDeckBackend
                 .object([.init("ok", .bool(false)), .init("message", .string("Scratch render"))])
             }
         }
-        let taskPayload = try NativeRPCValue.parseJSON(Data(#"{"agents":[],"connections":[],"tasks":[{"id":"sidebar-render-task","title":"Review the side panel","project":"/scratch/iMatch","local":true,"crmStatus":"In Progress","process":"running","updatedAt":1791590400000}],"goals":[],"trash":[]}"#.utf8))
+        let taskPayload = try NativeRPCValue.parseJSON(Data(#"{"agents":[],"connections":[],"tasks":[{"id":"sidebar-render-task","title":"Review the side panel","project":"/scratch/iMaple","local":true,"crmStatus":"In Progress","process":"running","updatedAt":1791590400000}],"goals":[],"trash":[]}"#.utf8))
         try await root.registry.register("tasks:state", ownerID: "sidebar-fixture") { _, _ in taskPayload }
         try await root.registry.register("connected-tasks:state", ownerID: "sidebar-fixture") { _, _ in .object([.init("systems", .array([]))]) }
         try await EngineBridge.shared.configure(native: root)
@@ -71,12 +71,12 @@ import TerminalDeckBackend
         let crm = SidebarItem(id: "sidebar-crm", title: "CRM session", kind: .session, status: "input")
         let idle = SidebarItem(id: "sidebar-idle", title: "Session 1", kind: .session, status: "idle")
         let state = SidebarState(groups: [.init(id: "main", title: nil, items: [.init(id: "servers", title: "Servers", kind: .panel, unread: true)])], projects: [
-            .init(id: "/scratch/iMatch", title: "iMatch", expanded: false, sessions: [commander, idle]),
+            .init(id: "/scratch/iMaple", title: "iMaple", expanded: false, sessions: [commander, idle]),
             .init(id: "/scratch/CRM", title: "CRM", expanded: false, sessions: [crm]),
             .init(id: "/scratch/Daftar", title: "Daftar", expanded: false, sessions: [])
-        ], selectedId: "project:/scratch/iMatch")
+        ], selectedId: "project:/scratch/iMaple")
         let store = SIDEBARProjectStore()
-        store.projects = [.init(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"], colour: "blue"),
+        store.projects = [.init(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"], colour: "blue"),
                           .init(id: "crm", name: "CRM", folders: ["/scratch/CRM"], colour: "purple"),
                           .init(id: "daftar", name: "Daftar", folders: ["/scratch/Daftar"], colour: "green")]
         store.liveIDs = [commander.id, crm.id, idle.id]
@@ -156,7 +156,7 @@ import TerminalDeckNativeCore
 @MainActor
 func sidebarTaskRenderFixtures() -> [String: AnyView] {
     let task = TaskRow(id: "sidebar-render-task", externalTaskId: "DEMO-107",
-        title: "Review the side panel", agent: "Commander", project: "/scratch/iMatch",
+        title: "Review the side panel", agent: "Commander", project: "/scratch/iMaple",
         crmStatus: "In Progress", process: .running, updatedAt: 1_791_590_400_000,
         local: true, priority: "High", startDate: "2026-10-10", dueDate: "2026-10-12")
     // Init schedules reads through tasks:local-detail. Caller intercepts all reads
@@ -213,7 +213,7 @@ func SIDEBARSourceRenderFixtures(appModel: AppModel) throws -> [String: AnyView]
     })
     receiver.loading = false
     receiver.projects = [
-        PROJProject(id: "imatch", name: "iMatch", colour: "blue"),
+        PROJProject(id: "imaple", name: "iMaple", colour: "blue"),
         PROJProject(id: "crm", name: "CRM", colour: "purple"),
         PROJProject(id: "independent", name: "Independent", colour: "graphite")
     ]
@@ -228,8 +228,8 @@ func SIDEBARSourceRenderFixtures(appModel: AppModel) throws -> [String: AnyView]
     }
     receiver.overview = RCVOverview(sources: [
         source("fixture-webhook", "CRM messages", "webhook", project: "crm", count: 12),
-        source("fixture-github", "iMatch GitHub", "github", project: "imatch", count: 8),
-        source("fixture-alerts", "Monitoring", "webhook", project: "imatch", enabled: false),
+        source("fixture-github", "iMaple GitHub", "github", project: "imaple", count: 8),
+        source("fixture-alerts", "Monitoring", "webhook", project: "imaple", enabled: false),
         source("terminaldeck.tasks", "Tasks", "terminaldeck", project: "independent", builtIn: true, count: 9),
         source("terminaldeck.sessions", "Sessions", "terminaldeck", project: "independent", builtIn: true, count: 6),
         source("terminaldeck.servers", "Servers", "terminaldeck", project: "independent", builtIn: true, count: 2)

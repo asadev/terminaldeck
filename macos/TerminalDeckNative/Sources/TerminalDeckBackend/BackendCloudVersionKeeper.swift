@@ -385,7 +385,7 @@ public struct CloudVersionReplacedLine: Sendable, Equatable {
         return format.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
     }
 
-    /// "Mac mini's newer CLAUDE.md (iMatch) is in use; this Mac's version is kept until 14 Dec · Show"
+    /// "Mac mini's newer CLAUDE.md (iMaple) is in use; this Mac's version is kept until 14 Dec · Show"
     public func text(timeZone: TimeZone = .current) -> String {
         let place = project.map { " (" + $0 + ")" } ?? ""
         return device + "'s newer " + name + place + " is in use; this Mac's version is kept until " + Self.day(keptUntil, timeZone: timeZone) + " · Show"

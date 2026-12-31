@@ -28,12 +28,12 @@ struct CloudPageNames3UITests {
     /// service's entry (only "Trusted" was shown for it).
     var rows: [CloudDeviceTrustRow] {
         [CloudDeviceTrustRow(deviceId: Self.book, name: "asads-macbook-pro-21.local", standing: .thisMac, code: "AAAA BBBB CCCC DDDD", keyId: "k1", signKey: Self.key),
-         CloudDeviceTrustRow(deviceId: "trust-row-of-the-mini", name: "imatch-mac-mini.local", standing: .trusted, code: "EEEE FFFF GGGG HHHH",
+         CloudDeviceTrustRow(deviceId: "trust-row-of-the-mini", name: "imaple-mac-mini.local", standing: .trusted, code: "EEEE FFFF GGGG HHHH",
                              keyId: "k2", signKey: Self.key, knownSince: now - 40_000_000)]
     }
     var devices: [CloudDevice] {
         // The service's hourly check-in is old; its reported read time is 2 minutes ago.
-        [device(Self.mini, "imatch-mac-mini.local", seen: now - 3_600_000, pulledAt: now - 120_000),
+        [device(Self.mini, "imaple-mac-mini.local", seen: now - 3_600_000, pulledAt: now - 120_000),
          device(Self.book, "asads-macbook-pro-21.local", seen: now - 60_000, pulledAt: nil)]
     }
 

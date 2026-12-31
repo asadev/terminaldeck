@@ -31,7 +31,7 @@ public enum DeckMemoryOwner: Hashable, Sendable, Codable, CustomStringConvertibl
     /// An agent seat: a role inside a project, or (project nil) a role outside any project.
     case role(project: String?, role: String)
 
-    /// Same as `.role`. Reads better at a call site: `.seat(project: "imatch", role: "ios")`.
+    /// Same as `.role`. Reads better at a call site: `.seat(project: "imaple", role: "ios")`.
     public static func seat(project: String?, role: String) -> DeckMemoryOwner { .role(project: project, role: role) }
     /// Before spec 3a an agent had its own folder. It is now the seat named after it, outside any project.
     @available(*, deprecated, message: "Memory belongs to the seat: use .role(project:role:)")

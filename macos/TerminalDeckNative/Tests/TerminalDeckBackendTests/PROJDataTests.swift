@@ -20,12 +20,12 @@ final class PROJDataTests: PROJMadeUpTestCase {
         let folder = try scratch(); defer { try? FileManager.default.removeItem(at: folder) }
         let store = BackendAppSettingsStore(userData: folder, writable: true)
         _ = try await store.patch(.object([.init("appearance", .string("light"))]))
-        _ = try await store.patchProject("imatch", values: .object([.init("answerStyle", .string("short"))]))
+        _ = try await store.patchProject("imaple", values: .object([.init("answerStyle", .string("short"))]))
         _ = try await store.patchProject("crm", values: .object([.init("answerStyle", .string("detailed"))]))
         let reopened = BackendAppSettingsStore(userData: folder, writable: true)
-        let imatch = await reopened.projectSettings("imatch"), crm = await reopened.projectSettings("crm"), global = await reopened.get()
-        XCTAssertEqual(imatch["projectId"].string, "imatch")
-        XCTAssertEqual(imatch["values"]["answerStyle"].string, "short")
+        let imaple = await reopened.projectSettings("imaple"), crm = await reopened.projectSettings("crm"), global = await reopened.get()
+        XCTAssertEqual(imaple["projectId"].string, "imaple")
+        XCTAssertEqual(imaple["values"]["answerStyle"].string, "short")
         XCTAssertEqual(crm["values"]["answerStyle"].string, "detailed")
         XCTAssertEqual(global["values"]["appearance"].string, "light")
         XCTAssertTrue(global["values"]["answerStyle"].isNullish)
@@ -43,9 +43,9 @@ final class PROJDataTests: PROJMadeUpTestCase {
         XCTAssertTrue(unchanged["values"]["answerStyle"].isNullish)
     }
     func testLegacyRoutineInfersFolderAndExplicitIndependentSurvivesSave() throws {
-        let text = "# Check\nwhen: manual\nin: /work/imatch\n---\nHave a look.\n"
+        let text = "# Check\nwhen: manual\nin: /work/imaple\n---\nHave a look.\n"
         let inferred = try XCTUnwrap(BackendRoutinesFormat.parseRoutine("check", text: text).routine)
-        XCTAssertEqual(inferred.projectID, "imatch")
+        XCTAssertEqual(inferred.projectID, "imaple")
         let independent = try XCTUnwrap(BackendRoutinesFormat.parseRoutine("check", text: text.replacingOccurrences(of: "when: manual", with: "when: manual\nproject-id: independent")).routine)
         let reopened = try XCTUnwrap(BackendRoutinesFormat.parseRoutine("check", text: BackendRoutinesFormat.serializeRoutine(independent)).routine)
         XCTAssertEqual(reopened.projectID, "independent")
@@ -67,12 +67,12 @@ final class PROJDataTests: PROJMadeUpTestCase {
         XCTAssertEqual(legacy.projectID, "independent")
     }
     func testLegacyArtifactRowsInheritListFolderButExplicitIndependentIsKept() throws {
-        let value = NativeRPCValue.object([.init("root", .string("/work/imatch")),
+        let value = NativeRPCValue.object([.init("root", .string("/work/imaple")),
             .init("artifacts", .array([.object([.init("relPath", .string("report.md"))]),
                 .object([.init("relPath", .string("independent.md")), .init("projectId", .string("independent"))])]))])
         let result = try JSONDecoder().decode(ArtifactList.self, from: value.encodedJSON())
-        XCTAssertEqual(result.projectID, "imatch")
-        XCTAssertEqual(result.artifacts[0].projectID, "imatch")
+        XCTAssertEqual(result.projectID, "imaple")
+        XCTAssertEqual(result.artifacts[0].projectID, "imaple")
         XCTAssertEqual(result.artifacts[1].projectID, "independent")
     }
     func testProjectSettingsMCPRefusalDoesNotWrite() async throws {
@@ -99,7 +99,7 @@ final class PROJDataTests: PROJMadeUpTestCase {
         try await BackendPROJSettings.register(server: server, registry: registry, settings: settings, ownerID: "proj-test", authorize: { _, _, _, _ in })
         let registrations = await server.registrations()
         let read = try XCTUnwrap(registrations.first { $0.0.id == "project_settings.get" })
-        let caller = BackendMCPCallContext(sessionID: "fixture", machineID: "", projectRoot: "/work/imatch", attended: true,
+        let caller = BackendMCPCallContext(sessionID: "fixture", machineID: "", projectRoot: "/work/imaple", attended: true,
             allowedTools: ["*"], allowedTiers: [.read], cancellation: BackendMCPCancellation())
         do { _ = try await read.1(caller, .object([.init("projectId", .string("crm"))])); XCTFail("Cross-project settings were returned") }
         catch { XCTAssertEqual((error as? NativeRPCError)?.code, "access-denied") }
@@ -130,13 +130,13 @@ final class PROJDataTests: PROJMadeUpTestCase {
         let made = try await local.create(.object([.init("title", .string("Finished fixture")), .init("status", .string("Done")),
             .init("project", .string("/work/crm")), .init("projectId", .string("independent"))]))
         XCTAssertEqual(made.value["projectId"].string, "independent")
-        let changed = try await local.update(made.id, input: .object([.init("project", .string("/work/imatch"))]))
+        let changed = try await local.update(made.id, input: .object([.init("project", .string("/work/imaple"))]))
         XCTAssertEqual(changed.value["projectId"].string, "independent")
         _ = try await local.update(made.id, input: .object([.init("projectId", .string("research"))]))
         let reopened = BackendTaskStore(persistence: persistence); try await reopened.start()
         let saved = try await reopened.byID(made.id)
         XCTAssertEqual(saved?.value["projectId"].string, "research")
-        XCTAssertEqual(saved?.project, "/work/imatch")
+        XCTAssertEqual(saved?.project, "/work/imaple")
         try await config.stop()
     }
     func testLocalTaskInvalidProjectDoesNotWriteAndMissingProjectStaysInferable() async throws {

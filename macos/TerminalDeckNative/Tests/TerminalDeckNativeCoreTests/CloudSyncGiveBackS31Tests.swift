@@ -9,9 +9,10 @@ final class CloudSyncGiveBackS31Tests: XCTestCase, @unchecked Sendable {
   override func tearDown() { base.tearDown(); super.tearDown() }
 
   /// Sent pieces as a real send leaves them (a stub alone in its page), and as many bytes of others still waiting.
-  private func filled(sent: Int, waiting: Int, freeDisk: Int64 = 100 << 30) async throws -> (CloudSyncEngine, CloudSyncStore, URL) {
+  private func filled(sent: Int, waiting: Int, freeDisk: Int64 = 100 << 30,
+                      reallyFreeDisk: (@Sendable (URL) -> Int64?)? = nil) async throws -> (CloudSyncEngine, CloudSyncStore, URL) {
     let root = try base.scratch(), server = try CloudSyncFixtureServer(root: try base.scratch(), device: base.device)
-    let (engine, store) = try await base.engine(root: root, server: server, freeDisk: freeDisk)
+    let (engine, store) = try await base.engine(root: root, server: server, freeDisk: freeDisk, reallyFreeDisk: reallyFreeDisk)
     // Eight at a time, as packs go: the space their content took whole is used again by the next ones; what stays is the
     // page each stub sits in.
     for _ in 0..<(sent / 8) {

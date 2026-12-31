@@ -314,13 +314,37 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     let request = try await self.request(method: method, path: path, body: body, requestId: requestId)
     guard request.value(forHTTPHeaderField: "X-TD-Device") == registration.deviceId else { throw CloudFailure.invalidRequest }
     do {
-      let (data, response) = try await session.data(for: request)
+      let (data, response) = try await answer(to: request, limit: Self.sizedTimeLimit(path, bytes: body.count))
       guard !stopped, let http = response as? HTTPURLResponse else { throw CloudFailure.unavailable }
       guard data.count <= 4_194_304 else { throw CloudFailure.invalidRequest }
       return (http.statusCode, data)
     } catch where Self.isCancellation(error) { throw CancellationError() }
     catch let failure as CloudFailure { throw failure }
     catch { throw CloudFailure.unavailable }
+  }
+  /// 31 Dec: the list of saved passwords is one call of about 2.2 MB. With the 60 s of any request it needed 37 KB/s for
+  /// itself; on a full line it was cut and sent again whole, over and over. It gets time for its size at the floor speed
+  /// of a file upload, and ends before its round is taken for stuck (`BackendCloudShelf.roundStuckMs`, 10 minutes).
+  /// The three calls that carry his chats have the same fault: one call holds up to 4 MiB of a history (up to 8 MiB of
+  /// body), and a piece that came later than a minute was refused and sent again whole.
+  /// nil: the ordinary limits.
+  static func sizedTimeLimit(_ path: String, bytes: Int) -> TimeInterval? {
+    guard ["/shelf/sealed/index", "/chats/tick", "/chats/piece", "/chats/snap"].contains(path) else { return nil }
+    let sized = (Double(bytes) / uploadFloorBytesPerSecond).rounded(.up)
+    return sized > 60 ? min(sized, 540) : nil
+  }
+  /// One request under its own limit, on a session of its own (the shared session's whole-request limit is fixed); nil: as
+  /// every other request.
+  private func answer(to request: URLRequest, limit: TimeInterval?) async throws -> (Data, URLResponse) {
+    guard let limit else { return try await session.data(for: request) }
+    var request = request
+    request.timeoutInterval = limit
+    let configuration: URLSessionConfiguration = session.configuration
+    configuration.timeoutIntervalForResource = limit
+    let sending = URLSession(configuration: configuration, delegate: session.delegate, delegateQueue: nil)
+    uploadSessions.append(sending)
+    defer { uploadSessions.removeAll { $0 === sending }; sending.finishTasksAndInvalidate() }
+    return try await sending.data(for: request)
   }
   /// The service's own bounds. d24 (24 Dec): the sealed list of saved passwords goes up in one call (up to 16 index pieces of
   /// about 350 KB); held to 1 MiB here, a list of about 1,900 entries never left this Mac.
@@ -346,7 +370,7 @@ public actor CloudSyncTransport: CloudTransportPort, CloudSyncObjectIO, CloudSyn
     let request = try await self.request(method: method, path: path, body: body, requestId: requestId)
     guard request.value(forHTTPHeaderField: "X-TD-Device") == registration.deviceId else { throw CloudFailure.invalidRequest }
     do {
-      let (data, response) = try await session.data(for: request)
+      let (data, response) = try await answer(to: request, limit: method == "POST" ? Self.sizedTimeLimit(path, bytes: body.count) : nil)
       guard !stopped, let http = response as? HTTPURLResponse else { throw CloudFailure.unavailable }
       guard data.count <= 8_388_608 else { throw CloudFailure.invalidRequest }
       return (http.statusCode, data)

@@ -356,7 +356,7 @@ describe('the Power pane', () => {
        * lost by putting this line inside the `unavailable` guard. Asad's own
        * Windows PC is a desktop: `powercfg /query SCHEME_CURRENT SUB_BUTTONS
        * LIDACTION` prints a scheme header and no setting block at all there —
-       * checked on DESKTOP-DDGMNCV over SSH — so the pane reports the machine
+       * checked on DESKTOP-EXAMPLE over SSH — so the pane reports the machine
        * as unsupported and offers no switch. The wake lock is this app's own
        * and needs no platform support, so that machine is precisely the one
        * that should still hear about it.

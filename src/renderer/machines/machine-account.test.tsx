@@ -51,9 +51,9 @@ const OWN_INSTALL: MachineAccount = {
 /** What the far machine's `claude auth status --json` actually printed. */
 const SIGNED_IN = {
   state: 'signed-in',
-  account: 'sherzod.davlatov@gmail.com',
+  account: 'robin.sampler@example.com',
   plan: 'max',
-  detail: 'Signed in as sherzod.davlatov@gmail.com on the max plan.',
+  detail: 'Signed in as robin.sampler@example.com on the max plan.',
   command: 'claude auth status --json',
 } as const
 
@@ -137,10 +137,10 @@ describe('the chip itself', () => {
   /**
    * The word he condemned by name, on the one control whose job is this fact.
    *
-   * f_0070, 2026-08-21: the chip over the session on DESKTOP-DDGMNCV read
-   * *"AAAA · on DESKTOP-DDGMNCV · ● ☀ Default ⌄"* while the Claude Code banner
-   * three lines below it in the same pane read *"Welcome back Sherzod
-   * Davlatov!"* and *"sherzod.davlatov@gmail.com's Organization"*. The chip and
+   * f_0070, 2026-08-21: the chip over the session on DESKTOP-EXAMPLE read
+   * *"AAAA · on DESKTOP-EXAMPLE · ● ☀ Default ⌄"* while the Claude Code banner
+   * three lines below it in the same pane read *"Welcome back Robin
+   * Sampler!"* and *"robin.sampler@example.com's Organization"*. The chip and
    * the terminal underneath it disagreed, and the chip was the one that was
    * wrong.
    *
@@ -150,8 +150,8 @@ describe('the chip itself', () => {
   it('names the address the far machine’s CLI printed, never the profile key', () => {
     const signedIn: MachineAccount = { ...OWN_INSTALL, signIn: { ...SIGNED_IN } }
     const view = html({ current: signedIn, accounts: [signedIn] })
-    expect(view).toContain('sherzod.davlatov@gmail.com')
-    expect(view).toContain('title="Account: sherzod.davlatov@gmail.com."')
+    expect(view).toContain('robin.sampler@example.com')
+    expect(view).toContain('title="Account: robin.sampler@example.com."')
     // Not on the chip and not in the menu it opens.
     expect(view).not.toContain('Default')
   })
@@ -209,7 +209,7 @@ describe('the chip itself', () => {
     // chip above them uses the state rung.
     expect(new Set(labels).size).toBe(3)
     // The address wins over all of it the moment the far machine reports one.
-    expect(profileLoginLabel(OWN_INSTALL, SIGNED_IN)).toBe('sherzod.davlatov@gmail.com')
+    expect(profileLoginLabel(OWN_INSTALL, SIGNED_IN)).toBe('robin.sampler@example.com')
   })
 
   it('explains nothing on the chip', () => {

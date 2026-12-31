@@ -169,7 +169,7 @@ function aProfileWithFourRefusals(): {
   expect(servers.setDrivesWindows(build.id, false)).toBe(false)
 
   const machines = new MachineStore(remoteDir)
-  const desktop = machines.remember(machine({ name: 'DESKTOP-DDGMNCV' }))
+  const desktop = machines.remember(machine({ name: 'DESKTOP-EXAMPLE' }))
   const studio = machines.remember(
     machine({ name: 'Studio', hostId: hostIdFor(Buffer.alloc(32, 8)) }),
   )
@@ -472,7 +472,7 @@ describe('taking a refusal back', () => {
     const ids = aProfileWithFourRefusals()
     const machines = new MachineStore(remoteDir)
     const again = machines.remember(
-      machine({ name: 'DESKTOP-DDGMNCV', hostId: ids.refusedMachines[0] }),
+      machine({ name: 'DESKTOP-EXAMPLE', hostId: ids.refusedMachines[0] }),
     )
     expect(again.drivesWindows).toBe(true)
     expect(machines.drivesWindows(ids.refusedMachines[0])).toBe(true)

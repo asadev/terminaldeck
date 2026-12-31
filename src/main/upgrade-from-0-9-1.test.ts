@@ -68,7 +68,7 @@ const MACHINES_0_9_1 = {
   machines: [
     {
       id: 'XPUSZ55CRJPKSVQ9F59FADVSDN',
-      name: 'DESKTOP-DDGMNCV',
+      name: 'DESKTOP-EXAMPLE',
       hostId: 'XPUSZ55CRJPKSVQ9F59FADVSDN',
       hostPublicKey: 'ERERERERERERERERERERERERERERERERERERERERERE=',
       relayUrl: 'wss://relay.terminaldeck.dev',
@@ -248,7 +248,7 @@ describe('a 0.9.1 machines.json opened by 0.10.0', () => {
     const [machine] = store.list()
 
     expect(machine.id).toBe('XPUSZ55CRJPKSVQ9F59FADVSDN')
-    expect(machine.name).toBe('DESKTOP-DDGMNCV')
+    expect(machine.name).toBe('DESKTOP-EXAMPLE')
     expect(machine.platform).toBe('win32')
     expect(machine.pairedAt).toBe(MACHINES_0_9_1.machines[0].pairedAt)
     expect(machine.drivesWindows).toBe(true)

@@ -134,7 +134,7 @@ struct ChatSessionsVisibleTests {
     }
 
     @Test func leadsListAndMessagePeersWithoutReadingOrControllingTheirProjects() async throws {
-        let rows = [row("decker", cwd: "/deck", lead: true), row("commander", cwd: "/imatch", lead: true), row("worker", cwd: "/private")]
+        let rows = [row("decker", cwd: "/deck", lead: true), row("commander", cwd: "/imaple", lead: true), row("worker", cwd: "/private")]
         let caller = BackendDeckCoreSecurityCaller(kind: .session, tiers: [.read, .act, .alter], sessionID: "decker")
         let surface = try surface(manager: .init(inheritedEnvironment: [:], onEvent: { _ in }), rows: rows)
         let listed = try await BackendDeckCoreCatalogueBuiltins.run(id: "sessions.list", arguments: .object([]), context: context(caller), surface: surface)
@@ -219,7 +219,7 @@ struct ChatSessionsVisibleTests {
             #expect(said["sessionId"].string == id)
             _ = try await chats.waitForTurn(id, timeout: .seconds(5))
             let peerRows = [row("decker", cwd: "/other-project", lead: true),
-                BackendSessionDirectory.row(meta, owner: .init(kind: .lead, id: "imatch", name: "Commander", project: "imatch"))]
+                BackendSessionDirectory.row(meta, owner: .init(kind: .lead, id: "imaple", name: "Commander", project: "imaple"))]
             let leadSurface = try self.surface(manager: manager, rows: peerRows, send: { target, text in
                 _ = try await BackendSessionDirectory.say(target, text: text, chats: chats, rows: peerRows)
             })

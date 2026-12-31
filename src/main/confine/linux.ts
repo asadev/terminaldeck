@@ -666,7 +666,7 @@ command -v setpriv >/dev/null 2>&1 || td_fail "setpriv is not installed"
 #
 # a sentence that names neither this app nor the namespace, so the session dies
 # instantly and the person is told nothing that could lead them here. That is
-# how it reached Asad, and saba, and it would reach anybody on Linux or WSL
+# how it reached Asad, and another person, and it would reach anybody on Linux or WSL
 # whose agent is configured for unattended work.
 #
 # "IS_SANDBOX" is the agent's own documented way of being told this, and this

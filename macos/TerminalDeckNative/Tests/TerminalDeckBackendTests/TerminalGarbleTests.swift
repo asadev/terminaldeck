@@ -4,7 +4,7 @@ import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
 
 /// 27 Oct (Asad: "This kind of problem is very common in both applications, mobile and Mac, when we are using a
-/// terminal session"). His iLoop Claude Code session on the phone: rows written over each other, red diff rows
+/// terminal session"). Another project's Claude Code session on the phone: rows written over each other, red diff rows
 /// smeared, words cut at the left edge, status lines painted into other lines.
 ///
 /// Every test replays a real Claude Code recording (`TerminalGarbleFixture`, full-screen view, a file edit,
@@ -207,11 +207,11 @@ final class TerminalGarbleTests: XCTestCase {
     /// The modes are read off the output as it passes, even when a sequence is split between two reads.
     func testModesAreReadAcrossReads() {
         var modes = BackendTerminalModes()
-        for piece in ["\u{1b}[?10", "06h\u{1b}[?2004h\u{1b}[?1000h\u{1b}[?1000l\u{1b}[?1003h\u{1b}]2;iLo", "op\u{07}\u{1b}[>1u\u{1b}[2 q\u{1b}[?25l\u{1b}[?1049h"] {
+        for piece in ["\u{1b}[?10", "06h\u{1b}[?2004h\u{1b}[?1000h\u{1b}[?1000l\u{1b}[?1003h\u{1b}]2;iLe", "af\u{07}\u{1b}[>1u\u{1b}[2 q\u{1b}[?25l\u{1b}[?1049h"] {
             modes.scan(Array(piece.utf8))
         }
         let restore = modes.restore()
-        for wanted in ["\u{1b}[?1006h", "\u{1b}[?2004h", "\u{1b}[?1003h", "\u{1b}[?25l", "\u{1b}[>1u", "\u{1b}[2 q", "\u{1b}]2;iLoop\u{07}"] {
+        for wanted in ["\u{1b}[?1006h", "\u{1b}[?2004h", "\u{1b}[?1003h", "\u{1b}[?25l", "\u{1b}[>1u", "\u{1b}[2 q", "\u{1b}]2;iLeaf\u{07}"] {
             XCTAssertTrue(restore.contains(wanted), "\(wanted.debugDescription) in \(restore.debugDescription)")
         }
         XCTAssertFalse(restore.contains("1049"), "switching screens is the remount's own business")

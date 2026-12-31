@@ -480,7 +480,7 @@ export function linuxPathFromUnc(path: string): { distro: string; path: string }
  * The full path to `wsl.exe`, because a **relative** program name handed to a
  * pty on Windows is a coin toss this app kept losing.
  *
- * ## The bug, measured on `DESKTOP-DDGMNCV` on 2026-08-17
+ * ## The bug, measured on `DESKTOP-EXAMPLE` on 2026-08-17
  *
  * Asad's app log had this, once per WSL tab, every launch:
  *

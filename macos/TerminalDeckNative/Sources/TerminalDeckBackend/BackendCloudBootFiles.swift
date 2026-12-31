@@ -110,6 +110,14 @@ public actor BackendCloudBootFiles {
     var frontLookAt: Int64?
     /// What the last walk of each place counted (`keptCount`), and for tests how often `coverage` had to walk one.
     var counted: [String: Counted] = [:]
+    /// The placed files as last counted for the progress line (`releasedPlacementMeasurement`).
+    var placedAnswer: PlacedAnswer?
+    var placedCounts: [String: PlacedCount] = [:]
+    var placedReads: [String: PlacedRead] = [:]
+    /// Tests: how many folders the counts of the placed files looked at.
+    private(set) var placedFoldersCounted = 0
+    func forgetFoldersCounted() { placedFoldersCounted = 0 }
+    func countedFolder() { placedFoldersCounted += 1 }
     private(set) var coverageWalks = 0
     /// Tests: how many places were looked at since the start.
     private(set) var placesLooked = 0

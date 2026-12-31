@@ -30,7 +30,7 @@ import {
  * is right, which is worth having and is not the same thing as being verified.
  *
  * `NETSTAT_OUTPUT` was in the same position until 2026-08-14, when the one row
- * that matters was captured from a real Windows machine (`desktop-ddgmncv`)
+ * that matters was captured from a real Windows machine (`desktop-example`)
  * running a real IPv6-only dev server:
  *
  *     TCP    [::1]:5199             [::]:0                 LISTENING       22200
@@ -44,7 +44,7 @@ const LSOF_OUTPUT = `COMMAND     PID  USER   FD   TYPE             DEVICE SIZE/O
 rapportd    713 apple   13u  IPv4 0xf2f295526132df51      0t0  TCP *:53397 (LISTEN)
 rapportd    713 apple   14u  IPv6  0x17db11441368b6b      0t0  TCP *:53397 (LISTEN)
 Macky       738 apple   29u  IPv4 0xb610e039e25a1641      0t0  TCP 192.168.101.223:60293 (LISTEN)
-Macky       738 apple   33u  IPv4 0x98d34c40d068135d      0t0  TCP 100.86.107.119:60296 (LISTEN)
+Macky       738 apple   33u  IPv4 0x98d34c40d068135d      0t0  TCP 100.100.100.11:60296 (LISTEN)
 ControlCe   745 apple   11u  IPv4 0xbde47004fa22dcfb      0t0  TCP *:5000 (LISTEN)
 Python    15193 apple    3u  IPv4 0x824d8e1ea27154f5      0t0  TCP 127.0.0.1:8931 (LISTEN)
 node      92487 apple   16u  IPv6 0x7f3d3a1318a297ed      0t0  TCP [::1]:5199 (LISTEN)
@@ -96,7 +96,7 @@ describe('splitting host from port', () => {
     }
     // A LAN or tailnet bind belongs to another machine's browser, not this one.
     expect(isLocallyReachable('192.168.101.223')).toBe(false)
-    expect(isLocallyReachable('100.86.107.119')).toBe(false)
+    expect(isLocallyReachable('100.100.100.11')).toBe(false)
   })
 })
 
@@ -107,7 +107,7 @@ describe('which loopback a row is on', () => {
   })
 
   it('reads the address when netstat calls a v6 row TCP, as a real Windows does', () => {
-    // Captured on desktop-ddgmncv: `TCP    [::1]:5199 ...`. A hint of `TCP`
+    // Captured on desktop-example: `TCP    [::1]:5199 ...`. A hint of `TCP`
     // must not be taken to mean IPv4, or every IPv6-only Windows dev server is
     // dialled at 127.0.0.1 and refused.
     expect(loopbackFamily('[::1]', 'TCP')).toBe(6)

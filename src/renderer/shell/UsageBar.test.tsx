@@ -128,7 +128,7 @@ function render(props: Partial<Parameters<typeof UsageBarView>[0]> = {}): string
     <UsageBarView
       report={report([claude(), WEEK])}
       provider="claude"
-      accountLabel="app.imatch.ae@gmail.com"
+      accountLabel="first.login@example.com"
       context={context()}
       now={NOW}
       {...props}
@@ -354,7 +354,7 @@ describe('the context figure, which is the whole of what is outside the dropdown
     expect(stale).not.toContain('ub-cx-strip')
     expect(text(stale)).not.toContain('154')
     // And the account label beside it is untouched — the usage model stays.
-    expect(stale).toContain('app.imatch.ae@gmail.com')
+    expect(stale).toContain('first.login@example.com')
   })
 
   it('gives a token count with no percentage rather than inventing a denominator', () => {
@@ -399,7 +399,7 @@ describe('the plan limits, behind one icon', () => {
     // Whose, then what — the agent and the login before the numbers, resolved
     // through the same function the account chip beside it uses.
     expect(html).toContain('Claude Code')
-    expect(html).toContain('app.imatch.ae@gmail.com')
+    expect(html).toContain('first.login@example.com')
     /*
      * Every window contributes, and it contributes facts rather than a
      * sentence. `the weekly window` was this app's own paraphrase, written to

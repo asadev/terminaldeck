@@ -809,7 +809,7 @@ final class BackendCodeBackupActionsTests: XCTestCase {
         XCTAssertEqual(BackendCodeBackupActions.match(name: "My Site", repositories: repos, login: "me"), "me/my-site")
         XCTAssertEqual(BackendCodeBackupActions.match(name: "Tools", repositories: repos, login: "me"), "org/tools")
         XCTAssertNil(BackendCodeBackupActions.match(name: "Nope", repositories: repos, login: "me"))
-        XCTAssertEqual(BackendCodeBackupNames.repository("Deck Dev / Mac (new)!"), "deck-dev-mac-new")
+        XCTAssertEqual(BackendCodeBackupNames.repository("Deck Lab / Mac (new)!"), "deck-lab-mac-new")
         XCTAssertEqual(BackendCodeBackupNames.repository("🙂"), "project")
         XCTAssertEqual(BackendCodeBackupPlan.part("lane/code page"), "lane--code-page")
     }

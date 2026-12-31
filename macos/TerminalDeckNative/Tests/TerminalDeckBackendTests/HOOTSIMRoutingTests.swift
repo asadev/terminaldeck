@@ -213,15 +213,15 @@ final class HOOTSIMRoutingTests: XCTestCase, @unchecked Sendable {
         do { _ = try await routing.propose(raw, caller: caller()); XCTFail("Raw image copied") } catch {}
     }
     func testCurrentRegistryAndProfilesOverrideCandidateNamesAndProjectClaims() throws {
-        let projects = [PROJProject(id: "crm", name: "CRM", folders: ["/scratch/crm"]), PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/imatch"])]
+        let projects = [PROJProject(id: "crm", name: "CRM", folders: ["/scratch/crm"]), PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/imaple"])]
         let agents: [V] = [.object([.init("id", .string("portal")), .init("name", .string("Actual portal owner")), .init("projectId", .string("crm")), .init("role", .string("Portal mechanic")), .init("instructions", .string("Owns Sources/Login.swift"))]),
-            .object([.init("id", .string("imatch-agent")), .init("name", .string("Other project")), .init("projectId", .string("imatch")), .init("role", .string("Portal mechanic"))])]
+            .object([.init("id", .string("imaple-agent")), .init("name", .string("Other project")), .init("projectId", .string("imaple")), .init("role", .string("Portal mechanic"))])]
         var request = self.request.setting("source", self.request["source"].setting("file", .string("Sources/Login.swift")))
             .setting("candidates", .array([.object([.init("kind", .string("agent")), .init("id", .string("portal")), .init("name", .string("Forged name"))])]))
         let proposed = try BackendHOOTSIMRoutingResolver.resolve(request, projects: projects, openFolders: projects.flatMap(\.folders), agents: agents, sessions: [])
         XCTAssertEqual(proposed["target"]["name"].string, "Actual portal owner")
         XCTAssertEqual(proposed["target"]["projectName"].string, "CRM")
-        request = request.setting("target", .object([.init("kind", .string("agent")), .init("id", .string("imatch-agent"))]))
+        request = request.setting("target", .object([.init("kind", .string("agent")), .init("id", .string("imaple-agent"))]))
         XCTAssertThrowsError(try BackendHOOTSIMRoutingResolver.resolve(request, projects: projects, openFolders: projects.flatMap(\.folders), agents: agents, sessions: []))
     }
     func testAmbiguousOwnersProduceTaskOnlyInsteadOfGuessing() throws {

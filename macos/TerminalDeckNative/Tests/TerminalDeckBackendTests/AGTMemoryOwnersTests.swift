@@ -6,7 +6,7 @@ import TerminalDeckNativeCore
 /// and the brief a new job starts from. Fixture data only; no store, no AI.
 final class AGTMemoryOwnersTests: XCTestCase {
     private let projects = [
-        PROJProject(id: "imatch", name: "iMatch", folders: ["/p/imatch"], lead: "session:abc", leadName: "Commander"),
+        PROJProject(id: "imaple", name: "iMaple", folders: ["/p/imaple"], lead: "session:abc", leadName: "Commander"),
         PROJProject(id: "crm", name: "CRM", folders: ["/p/crm"], lead: "agent:alex", leadName: "Alex"),
         PROJProject(id: PROJProjects.independentID, name: "Independent"),
     ]
@@ -18,7 +18,7 @@ final class AGTMemoryOwnersTests: XCTestCase {
         return value
     }
     private var agents: [NativeRPCValue] {
-        [row("alex", project: "crm"), row("crm-db", project: "crm"), row("sam-2", project: "imatch", seat: "ios-engineer", claude: "ios"),
+        [row("alex", project: "crm"), row("crm-db", project: "crm"), row("sam-2", project: "imaple", seat: "ios-engineer", claude: "ios"),
          row("writer", project: nil)]
     }
     private func resolve(profile: String? = nil, claude: String? = nil, project: String? = nil, folder: String? = nil,
@@ -28,16 +28,16 @@ final class AGTMemoryOwnersTests: XCTestCase {
     }
 
     func testAnAgentSessionSitsInItsRoleSeatWhoeverTheHireIs() {
-        let owner = resolve(profile: "sam-2", folder: "/p/imatch")
-        XCTAssertEqual(owner.kind, .agent); XCTAssertEqual(owner.id, "ios-engineer"); XCTAssertEqual(owner.project, "imatch")
+        let owner = resolve(profile: "sam-2", folder: "/p/imaple")
+        XCTAssertEqual(owner.kind, .agent); XCTAssertEqual(owner.id, "ios-engineer"); XCTAssertEqual(owner.project, "imaple")
         XCTAssertEqual(owner.name, "Sam-2"); XCTAssertTrue(owner.memoryOn)
-        XCTAssertEqual(BackendAGTMemoryOwners.memoryOwner(owner), .role(project: "imatch", role: "ios-engineer"))
-        XCTAssertEqual(BackendAGTMemoryOwners.memoryOwner(owner)?.folder, "projects/imatch/roles/ios-engineer")
+        XCTAssertEqual(BackendAGTMemoryOwners.memoryOwner(owner), .role(project: "imaple", role: "ios-engineer"))
+        XCTAssertEqual(BackendAGTMemoryOwners.memoryOwner(owner)?.folder, "projects/imaple/roles/ios-engineer")
         // Unset seat = the role named after it; outside any project.
         let writer = resolve(profile: "writer")
         XCTAssertEqual(BackendAGTMemoryOwners.memoryOwner(writer)?.folder, "roles/writer")
         // Started as a Claude Code agent by name, inside the project.
-        XCTAssertEqual(resolve(claude: "ios", folder: "/p/imatch/app").id, "ios-engineer")
+        XCTAssertEqual(resolve(claude: "ios", folder: "/p/imaple/app").id, "ios-engineer")
     }
 
     func testLeadsAgentOrSession() {
@@ -45,8 +45,8 @@ final class AGTMemoryOwnersTests: XCTestCase {
         XCTAssertEqual(alex.kind, .lead); XCTAssertEqual(alex.project, "crm")
         XCTAssertEqual(BackendAGTMemoryOwners.memoryOwner(alex), .lead("crm"))
         // A session lead is the chosen identity; a matching display name cannot borrow its memory.
-        XCTAssertEqual(resolve(folder: "/p/imatch", session: "abc", title: "whatever").kind, .lead)
-        let restarted = resolve(folder: "/p/imatch", session: "zzz", title: "Commander")
+        XCTAssertEqual(resolve(folder: "/p/imaple", session: "abc", title: "whatever").kind, .lead)
+        let restarted = resolve(folder: "/p/imaple", session: "zzz", title: "Commander")
         XCTAssertEqual(restarted.kind, .plain); XCTAssertNil(BackendAGTMemoryOwners.memoryOwner(restarted))
         // Same name in another project is not the lead.
         XCTAssertEqual(resolve(folder: "/p/crm", session: "zzz", title: "Commander").kind, .plain)
@@ -65,7 +65,7 @@ final class AGTMemoryOwnersTests: XCTestCase {
         XCTAssertEqual(opened(folder: "/p/crm", profile: "crm-db").kind, .agent)
         XCTAssertEqual(opened(folder: "/p/crm", claude: "someone-else").kind, .plain)
         // A session lead is the one session the person chose; other sessions there stay plain.
-        XCTAssertEqual(opened(folder: "/p/imatch", title: "ClaudeiMatch").kind, .plain)
+        XCTAssertEqual(opened(folder: "/p/imaple", title: "ClaudeiMaple").kind, .plain)
         XCTAssertEqual(opened(folder: "/elsewhere").kind, .plain)
         // Without the flag (Hoot's, a routine's or a task's session) nothing changes.
         XCTAssertEqual(resolve(folder: "/p/crm/web", session: "s9", title: "ClaudeCRM").kind, .plain)
@@ -100,20 +100,20 @@ final class AGTMemoryOwnersTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let file = PROJMadeUp.seed(folder.appendingPathComponent("projects.registry.json"))
         let registry = BackendPROJRegistry(fileURL: file)
-        _ = try await registry.setLead(projectID: "imatch", lead: "session:abc", leadName: "Commander")
+        _ = try await registry.setLead(projectID: "imaple", lead: "session:abc", leadName: "Commander")
         _ = try await registry.setLead(projectID: "crm", lead: "agent:alex", leadName: "Alex")
         // The same lead cannot hold two projects: it moves.
-        _ = try await registry.setLead(projectID: "imatch", lead: "agent:alex", leadName: "Alex")
+        _ = try await registry.setLead(projectID: "imaple", lead: "agent:alex", leadName: "Alex")
         let listed = try await registry.projects()
-        XCTAssertEqual(listed.first { $0.id == "imatch" }?.lead, "agent:alex")
+        XCTAssertEqual(listed.first { $0.id == "imaple" }?.lead, "agent:alex")
         XCTAssertEqual(listed.first { $0.id == "crm" }?.lead, "")
         // It is saved, and it survives a reload.
         let reloaded = try await BackendPROJRegistry(fileURL: file).projects()
-        XCTAssertEqual(reloaded.first { $0.id == "imatch" }?.leadName, "Alex")
+        XCTAssertEqual(reloaded.first { $0.id == "imaple" }?.leadName, "Alex")
         // Clearing, and the refusals.
-        _ = try await registry.setLead(projectID: "imatch", lead: nil, leadName: nil)
+        _ = try await registry.setLead(projectID: "imaple", lead: nil, leadName: nil)
         let cleared = try await registry.projects()
-        XCTAssertEqual(cleared.first { $0.id == "imatch" }?.lead, "")
+        XCTAssertEqual(cleared.first { $0.id == "imaple" }?.lead, "")
         for (project, lead) in [(PROJProjects.independentID, "agent:x"), ("nope", "agent:x"), ("crm", "boss")] {
             do { _ = try await registry.setLead(projectID: project, lead: lead, leadName: nil); XCTFail("accepted \(project) \(lead)") } catch {}
         }
@@ -133,7 +133,7 @@ final class AGTMemoryOwnersTests: XCTestCase {
 
     func testHandsAreNumberedPerSeatAndASeatDropsBackWhenTheyClose() async {
         let hands = BackendAGTHands()
-        let seat = DeckMemoryOwner.role(project: "imatch", role: "db-fixer"), other = DeckMemoryOwner.role(project: "imatch", role: "ios-engineer")
+        let seat = DeckMemoryOwner.role(project: "imaple", role: "db-fixer"), other = DeckMemoryOwner.role(project: "imaple", role: "ios-engineer")
         let first = await hands.join(sessionID: "s1", seat: seat, job: "Fix the March import", taskID: nil)
         let second = await hands.join(sessionID: "s2", seat: seat, job: "Rebuild the index\nnow", taskID: nil)
         let third = await hands.join(sessionID: "s3", seat: seat, job: nil, taskID: nil)
@@ -153,7 +153,7 @@ final class AGTMemoryOwnersTests: XCTestCase {
         XCTAssertEqual(refill.number, 2)
         // A session that moves to another seat leaves the first one.
         _ = await hands.join(sessionID: "s5", seat: other, job: nil, taskID: nil)
-        let counts = [await hands.count(seat: seat), await hands.count(seat: other), await hands.count(project: "imatch")]
+        let counts = [await hands.count(seat: seat), await hands.count(seat: other), await hands.count(project: "imaple")]
         XCTAssertEqual(counts, [2, 2, 4])
         for id in ["s1", "s3", "s4", "s5"] { await hands.leave(sessionID: id) }
         let empty = await hands.all()
@@ -177,14 +177,14 @@ final class AGTMemoryOwnersTests: XCTestCase {
         // The project cap.
         let project = await hands.refusal(adding: .role(project: "crm", role: "portal"), perSeat: 3, perProject: 3, seatTitle: "Portal")
         XCTAssertEqual(project, "This project already has 3 agent hands at work, its limit (3). Change it in Templates if you want more.")
-        let fine = await hands.refusal(adding: .role(project: "imatch", role: "ios"), perSeat: 3, perProject: 3, seatTitle: "iOS")
+        let fine = await hands.refusal(adding: .role(project: "imaple", role: "ios"), perSeat: 3, perProject: 3, seatTitle: "iOS")
         XCTAssertNil(fine)
     }
 
     func testAHelperSeatSitsUnderItsParentAndFoldsBackWhenItsLastHandCloses() async {
-        let parent = DeckMemoryOwner.role(project: "imatch", role: "db-fixer")
+        let parent = DeckMemoryOwner.role(project: "imaple", role: "db-fixer")
         let first = BackendAGTHelperSeats.next(under: parent, existing: [])
-        XCTAssertEqual(first, .role(project: "imatch", role: "db-fixer--helper-1"))
+        XCTAssertEqual(first, .role(project: "imaple", role: "db-fixer--helper-1"))
         let second = BackendAGTHelperSeats.next(under: parent, existing: [first!, .role(project: "crm", role: "db-fixer--helper-2")])
         XCTAssertEqual(second?.roleID, "db-fixer--helper-2")
         XCTAssertEqual(BackendAGTHelperSeats.parent(of: first!), parent)
@@ -211,13 +211,13 @@ final class AGTMemoryOwnersTests: XCTestCase {
     }
 
     func testTheJobBriefPointsAtTheSeatAndCarriesTheReportForm() {
-        let labels = DeckMemoryLabels(owner: .role(project: "imatch", role: "ios-engineer"), project: "imatch", date: Date(timeIntervalSince1970: 1_791_000_000), type: "decision")
+        let labels = DeckMemoryLabels(owner: .role(project: "imaple", role: "ios-engineer"), project: "imaple", date: Date(timeIntervalSince1970: 1_791_000_000), type: "decision")
         let hit = DeckMemorySearchHit(kind: .note, ref: "n1", title: "Use the new upload path", snippet: "TestFlight uploads go through\nthe signed script.",
-                                      labels: labels, path: "projects/imatch/roles/ios-engineer/notes/n1.md", score: 1, matchedBy: .words)
-        let text = BackendAGTJobStart.brief(category: .agent, hits: [hit], memoryRoot: "/m", ownerFolder: "projects/imatch/roles/ios-engineer")
+                                      labels: labels, path: "projects/imaple/roles/ios-engineer/notes/n1.md", score: 1, matchedBy: .words)
+        let text = BackendAGTJobStart.brief(category: .agent, hits: [hit], memoryRoot: "/m", ownerFolder: "projects/imaple/roles/ios-engineer")
         XCTAssertTrue(text.contains("## From your memory"))
         XCTAssertTrue(text.contains("decision · Use the new upload path: TestFlight uploads go through the signed script."))
-        XCTAssertTrue(text.contains("(/m/projects/imatch/roles/ios-engineer/notes/n1.md)"))
+        XCTAssertTrue(text.contains("(/m/projects/imaple/roles/ios-engineer/notes/n1.md)"))
         XCTAssertTrue(text.contains("it belongs to the role"))
         XCTAssertTrue(text.contains(BackendAGTJobStart.reportForm))
         XCTAssertFalse(text.contains("You lead this project"))
@@ -257,13 +257,13 @@ final class AGTMemoryOwnersTests: XCTestCase {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("L4-deleted-lead-" + UUID().uuidString + ".noindex")
         defer { try? FileManager.default.removeItem(at: folder); PROJProjects.publishRegistered([PROJProjects.independent]) }
         let registry = BackendPROJRegistry(fileURL: PROJMadeUp.seed(folder.appendingPathComponent("projects.registry.json")))
-        _ = try await registry.setLead(projectID: "imatch", lead: "agent:mt-builder", leadName: "MT Builder")
+        _ = try await registry.setLead(projectID: "imaple", lead: "agent:mt-builder", leadName: "MT Builder")
         _ = try await registry.setLead(projectID: "crm", lead: "session:abc", leadName: "Commander")
         let changed = try await registry.clearLeads { $0 == "mt-builder" }
-        XCTAssertEqual(changed, ["imatch"])
+        XCTAssertEqual(changed, ["imaple"])
         let projects = try await registry.projects()
-        XCTAssertEqual(projects.first { $0.id == "imatch" }?.lead, "")
-        XCTAssertEqual(projects.first { $0.id == "imatch" }?.leadName, "")
+        XCTAssertEqual(projects.first { $0.id == "imaple" }?.lead, "")
+        XCTAssertEqual(projects.first { $0.id == "imaple" }?.leadName, "")
         XCTAssertEqual(projects.first { $0.id == "crm" }?.lead, "session:abc", "a session lead is never touched")
         let again = try await registry.clearLeads { $0 == "mt-builder" }
         XCTAssertTrue(again.isEmpty, "nothing to do the second time")

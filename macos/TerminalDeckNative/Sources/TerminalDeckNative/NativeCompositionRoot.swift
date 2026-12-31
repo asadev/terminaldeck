@@ -59,6 +59,10 @@ final class NativeCompositionRoot {
     init(runtime: Runtime = Runtime()) { self.runtime = runtime }
 
     static func pinned(_ configuration: EngineConfiguration) -> EngineConfiguration {
+        // Already the app's own folder, possibly under another name where its link leads: never a new one beside that.
+        let own = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(BackendS3FillUserData.brandID, isDirectory: true)
+        if configuration.engineDataDirectory.path == ArrivalNativeSystemPath.dataFolder(own).path { return configuration }
         var arguments = CommandLine.arguments
         if ProcessInfo.processInfo.environment[EngineConfiguration.dataEnvironmentKey]?.hasPrefix("/") == true {
             arguments.append("--user-data-dir=" + configuration.engineDataDirectory.path)

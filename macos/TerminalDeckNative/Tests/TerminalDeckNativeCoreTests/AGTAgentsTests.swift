@@ -62,9 +62,9 @@ struct AGTAgentsTests {
     }
 
     @Test func commanderLikeHierarchyBuildsTreesAndIndependents() {
-        var profiles = [profile("commander", "Commander", project: "/w/imatch", boss: AGTDirectory.hootID)]
+        var profiles = [profile("commander", "Commander", project: "/w/imaple", boss: AGTDirectory.hootID)]
         for index in 1...23 {
-            let project = ["/w/imatch", "/w/crm", "/w/site"][index % 3]
+            let project = ["/w/imaple", "/w/crm", "/w/site"][index % 3]
             let boss: String? = index <= 6 ? "commander" : index <= 18 ? "lead-\(index % 6 + 1)" : nil
             profiles.append(profile(index <= 6 ? "lead-\(index)" : "agent-\(index)", index <= 6 ? "Lead \(index)" : "Agent \(index)", project: project, boss: boss))
         }

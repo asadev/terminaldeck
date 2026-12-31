@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import XCTest
 @testable import TerminalDeckNativeCore
 
@@ -439,6 +440,28 @@ extension CloudSyncTests {
     do { _ = try await transport.shelf(method: "POST", path: "/shelf/sealed/index", body: Data(count: 6 * 1024 * 1024 + 1)); XCTFail("over the service's bound") }
     catch { XCTAssertEqual(error as? CloudFailure, .invalidRequest) }
   }
+  /// 31 Dec: the list and the chats' calls get time for their size, a small one and every other shelf call the ordinary limits.
+  func testTheSealedListGetsTimeForItsSize() async throws {
+    XCTAssertEqual(CloudSyncTransport.sizedTimeLimit("/shelf/sealed/index", bytes: 2_219_112), 271)
+    XCTAssertEqual(CloudSyncTransport.sizedTimeLimit("/shelf/sealed/index", bytes: 6 * 1024 * 1024), 540)
+    XCTAssertNil(CloudSyncTransport.sizedTimeLimit("/shelf/sealed/index", bytes: 400_000))
+    XCTAssertNil(CloudSyncTransport.sizedTimeLimit("/shelf/sealed/pieces", bytes: 900_000))
+    for path in ["/chats/tick", "/chats/piece", "/chats/snap"] { XCTAssertEqual(CloudSyncTransport.sizedTimeLimit(path, bytes: 4_000_000), 489, path) }
+    XCTAssertNil(CloudSyncTransport.sizedTimeLimit("/chats/head", bytes: 4_000_000))
+    let store = try CloudSyncStore(root: scratch(), subject: .init(issuer: "https://identity.test", sub: "11111111-1111-4111-8111-111111111111"))
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [D24ShelfHTTP.self]
+    let endpoint = try CloudSyncEndpoint(base: URL(string: "https://shelf.test/v1")!, environment: .test, objectHosts: ["shelf.test"])
+    let transport = try CloudSyncTransport(fixtureEndpoint: endpoint, auth: CloudSyncFixtureAuth(), signer: { _ in "" },
+      store: store, budget: CloudSyncBudget(store: store), fixtureSession: URLSession(configuration: config))
+    D24ShelfHTTP.limits.withLock { $0 = [] }
+    _ = try await transport.shelf(method: "POST", path: "/shelf/sealed/index", body: Data(count: 2_219_112))
+    _ = try await transport.shelf(method: "POST", path: "/shelf/sealed/index", body: Data(count: 1_000))
+    // His chats: a large piece the same, the usual small tick the ordinary limit.
+    _ = try await transport.chats(method: "POST", path: "/chats/piece", body: Data(count: 4_000_000))
+    _ = try await transport.chats(method: "POST", path: "/chats/tick", body: Data(count: 2_000))
+    XCTAssertEqual(D24ShelfHTTP.limits.withLock { $0 }, [271, 60, 489, 60])
+  }
   /// The Code backup goes up last, so its files must not fill the staging bound: two parts are taken, the third waits without
   /// a word on the page, and a chat page's file and an arriving file still fit. With nothing staged any size is taken.
   /// Small files; the bound holds four of them and the backup leaves one and a half free (his Mac: 256 MB and 64 MB).
@@ -490,9 +513,11 @@ extension CloudSyncTests {
 
 /// Answers every request 200 with an empty object.
 private final class D24ShelfHTTP: URLProtocol, @unchecked Sendable {
+  static let limits = Mutex<[TimeInterval]>([])
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
   override func startLoading() {
+    Self.limits.withLock { $0.append(request.timeoutInterval) }
     guard let url = request.url, let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil) else { return }
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data("{}".utf8))

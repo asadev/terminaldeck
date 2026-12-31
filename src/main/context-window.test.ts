@@ -201,7 +201,7 @@ describe('reading Claude Code’s transcript', () => {
      * folder an agent was working in at that moment.
      *
      * Reproduced from his own machine rather than imagined. In
-     * `~/.claude/projects/-Users-apple-ClaudeAsad`, the transcript this module
+     * `~/.claude/projects/-Users-apple-ClaudeHome`, the transcript this module
      * picked — `d4601913-…` — had an mtime ten minutes old and not one line
      * written after 12 August: Claude Code had rewritten the `last-prompt` and
      * `mode` records it keeps at the end of a transcript without a turn being
@@ -361,7 +361,7 @@ describe('the denominator', () => {
     /*
      * The refusal this module is built around. A percentage over an invented
      * denominator is a false statement; a token count with no percentage is a
-     * true one. The live session in `~/ClaudeAsad` reached 999,876 tokens on
+     * true one. The live session in `~/ClaudeHome` reached 999,876 tokens on
      * lines whose recorded model was bare — against a 200k default that draws as
      * 500%.
      */

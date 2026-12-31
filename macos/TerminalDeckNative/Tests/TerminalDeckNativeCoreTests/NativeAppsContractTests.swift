@@ -176,7 +176,7 @@ struct NativeAppsContractTests {
             #expect(rows.first?.isDefault == false)
         }
         let testRecord = app.setting("id", .string("td-test-customer-app"))
-            .setting("address", .string("https://td-test-customer-app.178-105-239-176.sslip.io"))
+            .setting("address", .string("https://td-test-customer-app.198-51-100-175.sslip.io"))
         #expect(try NativeAppsContract.detail(testRecord).addresses.first?.isDefault == true)
     }
 

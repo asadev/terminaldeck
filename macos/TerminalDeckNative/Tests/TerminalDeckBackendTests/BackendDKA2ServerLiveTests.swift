@@ -26,20 +26,19 @@ private actor BackendDKA2ReadOnlyTransport: BackendDockerTransport {
     }
 }
 
-/// DKA2 live proof against Asad's iMatch production server, READ ONLY, opt-in:
-/// TD_DKA2_IMATCH=imza-server and TD_DKA2_HELPER. Uses the app's own code: the
+/// DKA2 live proof against a production server, READ ONLY, opt-in:
+/// TD_DKA2_SERVER=<ssh alias> and TD_DKA2_HELPER. Uses the app's own code: the
 /// SSH-settings dialer, the server room (server page data), the Docker service
 /// and channels, and the shared Look only rule. Never execs, never writes files,
 /// never pulls or prunes, never reads env values or .env files. Output keeps
 /// names, states and counts only; log lines are counted, not printed.
-final class BackendDKA2IMatchLiveTests: XCTestCase {
-    func testIMatchReadOnly() async throws {
+final class BackendDKA2ServerLiveTests: XCTestCase {
+    func testServerReadOnly() async throws {
         let environment = ProcessInfo.processInfo.environment
-        guard let alias = environment["TD_DKA2_IMATCH"] else { throw XCTSkip("Live iMatch check is opt-in.") }
-        guard alias == "imza-server" else { XCTFail("This check is only for imza-server."); return }
+        guard let alias = environment["TD_DKA2_SERVER"] else { throw XCTSkip("Live server check is opt-in.") }
         let helper = URL(fileURLWithPath: try XCTUnwrap(environment["TD_DKA2_HELPER"], "TD_DKA2_HELPER"))
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let root = BackendServersS4RealTemp.directory().appendingPathComponent("dka2-imatch-" + UUID().uuidString.prefix(8))
+        let root = BackendServersS4RealTemp.directory().appendingPathComponent("dka2-server-" + UUID().uuidString.prefix(8))
         let scratch = URL(fileURLWithPath: "/private/tmp/dka2i-" + UUID().uuidString.prefix(6), isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: scratch) }
@@ -60,11 +59,11 @@ final class BackendDKA2IMatchLiveTests: XCTestCase {
         let room = BackendServersCoordinator(store: store, connections: connections,
             grants: .init(assistantName: "Hoot", knows: { (try? store.get($0)) != nil }), journal: BackendServersMemoryJournal(),
             storageDirectory: root, authorize: { _, _ in }, download: nil)
-        let window = BackendServersCaller(kind: .nativeUI, attended: true, context: .init(caller: .nativeApp, ownerID: "dka2-imatch"))
+        let window = BackendServersCaller(kind: .nativeUI, attended: true, context: .init(caller: .nativeApp, ownerID: "dka2-server"))
 
         // 1. Add from SSH settings, Look only (scratch store; Asad's own app data is untouched).
         let resolved = try await timed("resolveSSHSettings") { try await BackendDockerMCPServerSSHConfig().resolve(alias: alias, home: home) }
-        let row = try store.add(.init(name: "iMatch production", address: resolved.hostname, port: resolved.port, username: resolved.user),
+        let row = try store.add(.init(name: "Production", address: resolved.hostname, port: resolved.port, username: resolved.user),
                                 sshAlias: alias, lookOnly: true)
         let lease = try await timed("signIn") { try await connections.acquireLease(row.id) }
         defer { Task { await connections.release(lease); await connections.closeAll() } }
@@ -94,7 +93,7 @@ final class BackendDKA2IMatchLiveTests: XCTestCase {
             }, install: nil))
         let registry = NativeChannelRegistry()
         try await BackendDockerChannels.register(registry: registry, service: docker)
-        let rpc = NativeRPCContext(caller: .nativeApp, ownerID: "dka2-imatch")
+        let rpc = NativeRPCContext(caller: .nativeApp, ownerID: "dka2-server")
         func read(_ channel: String, _ extra: [NativeRPCValue.Field] = []) async throws -> NativeRPCValue {
             try await registry.invoke(channel, context: rpc, arguments: [.object([.init("target", .string(row.id))] + extra)])
         }
@@ -214,7 +213,7 @@ final class BackendDKA2IMatchLiveTests: XCTestCase {
             .init("pagesReadTheSameData", .object(projected)),
             .init("dockerReadRequests", .number(Double(dockerReads))), .init("changesThatReachedTheServer", .number(Double(blocked.count))),
             .init("seconds", .object(timings))])
-        print("DKA2-IMATCH " + String(decoding: try record.encodedJSON(), as: UTF8.self))
+        print("DKA2-SERVER " + String(decoding: try record.encodedJSON(), as: UTF8.self))
         if let out = environment["TD_DKA2_SNAPSHOT"] {
             // For the offscreen Docker page render: the live replies with labels,
             // env, commands and mounts removed. Kept outside the repository.
@@ -235,12 +234,11 @@ final class BackendDKA2IMatchLiveTests: XCTestCase {
 }
 
 /// The exact add path Commander used (servers:add with method ssh-config),
-/// then the server page read, against imza-server. READ ONLY, same opt-in.
-final class BackendDKA2IMatchAddPathTests: XCTestCase {
+/// then the server page read, against that server. READ ONLY, same opt-in.
+final class BackendDKA2ServerAddPathTests: XCTestCase {
     func testAddFromSSHSettingsThenLook() async throws {
         let environment = ProcessInfo.processInfo.environment
-        guard let alias = environment["TD_DKA2_IMATCH"] else { throw XCTSkip("Live iMatch check is opt-in.") }
-        guard alias == "imza-server" else { XCTFail("This check is only for imza-server."); return }
+        guard let alias = environment["TD_DKA2_SERVER"] else { throw XCTSkip("Live server check is opt-in.") }
         let helper = URL(fileURLWithPath: try XCTUnwrap(environment["TD_DKA2_HELPER"], "TD_DKA2_HELPER"))
         let home = FileManager.default.homeDirectoryForCurrentUser
         // A space in the scratch path, exactly like the app's "Application Support".
@@ -253,7 +251,7 @@ final class BackendDKA2IMatchAddPathTests: XCTestCase {
         defer { app.cleanup() }
         let started = Date()
         let added = try await app.call("servers:add", .object([.init("method", .string("ssh-config")), .init("sshAlias", .string(alias)),
-            .init("name", .string("iMatch production")), .init("lookOnly", .bool(true))]))
+            .init("name", .string("Production")), .init("lookOnly", .bool(true))]))
         print("DKA2-ADD " + String(decoding: try added.encodedJSON(), as: UTF8.self) + " \(Date().timeIntervalSince(started))s")
         XCTAssertEqual(added["ok"].bool, true, added["sentence"].string ?? "")
         let id = try XCTUnwrap(added["id"].string)

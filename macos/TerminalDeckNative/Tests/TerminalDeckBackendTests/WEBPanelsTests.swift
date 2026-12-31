@@ -122,7 +122,7 @@ struct WEBPanelsTests {
 
     @Test func projectsShowHomeFolderCountsAndASettingsSummary() async throws {
         let calls = WEBCalls()
-        let projects = [json(#"{"id":"p-web","path":"/p/web","title":"imatch-web","icon":"globe","lastOpenedAt":1761900000000,"leadName":"Inspector"}"#),
+        let projects = [json(#"{"id":"p-web","path":"/p/web","title":"imaple-web","icon":"globe","lastOpenedAt":1761900000000,"leadName":"Inspector"}"#),
                         json(#"{"path":"/p/site","name":"site"}"#)]
         let provider = BackendWEBPanels.projects(port: port(level: .look, calls: calls, projects: projects) { tool, args in
             switch tool {
@@ -135,7 +135,7 @@ struct WEBPanelsTests {
         })
         #expect(provider.act == nil && provider.scope == .machine)
         let list = try await provider.read(request(), rpc)
-        #expect(list["title"].string == "Projects" && titles(list) == ["imatch-web", "site"])
+        #expect(list["title"].string == "Projects" && titles(list) == ["imaple-web", "site"])
         let web = try #require(list["rows"].elements?.first)
         #expect(web["id"].string == "/p/web" && web["open"].string == "project:/p/web" && web["icon"].string == "globe" && web["status"].string == "ok")
         #expect(web["value"].string == "1 session")
@@ -145,9 +145,9 @@ struct WEBPanelsTests {
         // The list never reads a project's settings; its page does, scalar values only, secrets left out.
         #expect(!(await calls.tools()).contains("project_settings.get"))
         let page = try await provider.read(request("project:/p/web"), rpc)
-        #expect(page["title"].string == "imatch-web" && titles(page) == ["imatch-web"])
+        #expect(page["title"].string == "imaple-web" && titles(page) == ["imaple-web"])
         let explicit = try await provider.read(.init(path: "/p/web", scope: "project", query: nil), rpc)
-        #expect(titles(explicit) == ["imatch-web"] && explicit["path"].string == "/p/web")
+        #expect(titles(explicit) == ["imaple-web"] && explicit["path"].string == "/p/web")
         let row = try #require(page["rows"].elements?.first)
         #expect(row["open"] == .missing && row["detail"].string == "3 own settings · /p/web")
         #expect(facts(row).contains("Setting · defaultProvider=codex") && facts(row).contains("Setting · autoApprove=Off"))

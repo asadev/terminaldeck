@@ -1,9 +1,11 @@
 import Foundation
 import Observation
+import TerminalDeckBackend
 import TerminalDeckNativeCore
 
 /// The accounts whose provider turned the last chat away (31 Dec): Settings › Coding AIs read only the sign-in kept on
-/// this Mac, so an account with an ended plan stayed green. Fed by every chat's own answers, never by a check of its own.
+/// this Mac, so an account with an ended plan stayed green. Fed by every chat's own answers and by the turns an AI in a
+/// terminal reports as finished, never by a check of its own.
 @MainActor
 @Observable
 final class NativeAccountRefusals {
@@ -31,6 +33,15 @@ final class NativeAccountRefusals {
         guard next != ledger else { return }
         ledger = next
         if changed { save(account) }
+    }
+
+    /// A terminal's finished turn clears its account. Which account that is, is asked only while one is refused.
+    func note(_ event: BackendSessionHookEvent, account: @Sendable (String) async -> BackendAccountSessionReading) async {
+        guard !ledger.refused.isEmpty, let session = event.sessionID,
+              let verdict = AccountRefusal.answered(event: event.event, payload: event.payload, at: event.receivedAt.timeIntervalSince1970 * 1000) else { return }
+        let reading = await account(session)
+        guard reading.reason == nil, reading.provider == event.provider, let id = reading.profileId else { return }
+        note(chat: session, account: id, verdict)
     }
 
     func forget(_ account: String) {

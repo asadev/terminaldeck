@@ -355,7 +355,7 @@ describe.skipIf(!onMac)('with a home the person chose, outside <userData>', () =
    * The fence used to be measured only from `<userData>/copilot`, which is a
    * directory *inside* the tree the deny rules live in. That is the easy case,
    * and it is no longer the interesting one: a person can point the copilot at
-   * `~/ClaudeAsad` or any repository they like, so the process being fenced now
+   * `~/ClaudeHome` or any repository they like, so the process being fenced now
    * commonly runs with its working directory on the other side of the machine
    * from the records being protected.
    *

@@ -119,6 +119,61 @@ struct PhoneWalkMacFaultsTests {
         #expect(try cat(outside) != 0)
     }
 
+    /// 31 Dec: a session started a chat in a subfolder of its project, and sessions_wait, sessions_get and sessions_result
+    /// refused that same chat. They read it now; another project's chat and a caller limited to other folders stay refused.
+    @Test func aChatInASubfolderOfTheProjectCanBeWaitedForAndRead() async throws {
+        let place = FileManager.default.temporaryDirectory.appendingPathComponent("wait-sub-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)   // resolved only once it exists
+        let root = place.resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("project"), sub = project.appendingPathComponent("scratch/review")
+        let other = root.appendingPathComponent("other/scratch"), beside = root.appendingPathComponent("project-two")
+        let config = root.appendingPathComponent("login")
+        func record(_ folder: URL, _ id: String) throws -> String {
+            let directory = config.appendingPathComponent("projects").appendingPathComponent(NativeTranscriptPaths.encodeProjectPath(folder.path))
+            for path in [folder, directory] { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) }
+            let line = NativeRPCValue.object([.init("type", .string("user")), .init("cwd", .string(folder.path)), .init("sessionId", .string(id)),
+                .init("message", .object([.init("content", .string("hello"))]))]).compact
+            let file = directory.appendingPathComponent(id + ".jsonl")
+            try (line + "\n").write(to: file, atomically: true, encoding: .utf8)
+            return file.path
+        }
+        let own = try record(sub, "own"), foreign = try record(other, "foreign"), neighbour = try record(beside, "neighbour")
+        let state = NativeStateStore(initialState: NativeStateStore.defaults)
+        let files = BackendFilesystemService(authority: BackendFilesystemAuthority { _ in .init(readRoots: [root], writeRoots: [root]) })
+        let projects = try BackendProjectService(store: state, files: files, home: root.path, appDataRoot: root.appendingPathComponent("data"), liveSessions: { [] })
+        let context = NativeRPCContext(caller: .nativeApp, ownerID: "wait-sub")
+        func source(_ granted: [String]) -> BackendSessionAnswerSource {
+            .native(cost: BackendCostService(projects: projects, scopeProvider: { _, _ in .init(configDirectory: config.path, projectFolders: granted) },
+                                             push: { _, _, _ in }), context: context, locate: nil)
+        }
+        // The caller's grant is the project: its own chat in the subfolder is listed, measured and read.
+        let mine = source([project.path])
+        #expect(try await mine.transcripts(sub.path).map { $0["path"].string } == [own])
+        #expect(try await mine.transcriptBytes(own) > 0)
+        _ = try await mine.transcriptMessages(own, 0)
+        // Another project's chat, and one in a folder whose name only begins the same, stay closed.
+        for (folder, path) in [(other, foreign), (beside, neighbour)] {
+            await #expect(throws: (any Error).self) { _ = try await mine.transcripts(folder.path) }
+            await #expect(throws: (any Error).self) { _ = try await mine.transcriptBytes(path) }
+            await #expect(throws: (any Error).self) { _ = try await mine.transcriptMessages(path, 0) }
+        }
+        // A caller limited to other folders, or to none, does not reach this chat.
+        for granted in [[other.path], [String]()] {
+            let limited = source(granted)
+            await #expect(throws: (any Error).self) { _ = try await limited.transcripts(sub.path) }
+            await #expect(throws: (any Error).self) { _ = try await limited.transcriptBytes(own) }
+        }
+        // sessions_get and sessions_result: the folder of a held session counts like an open project, inside the grant only.
+        func reads(_ folder: URL, _ granted: [String]?) -> Bool {
+            BackendCompositionProductionBindings.readsTranscripts(in: folder.path, projects: [project.path], sessionFolders: [sub.path, other.path], granted: granted)
+        }
+        #expect(reads(project, [project.path]) && reads(sub, [project.path]) && reads(sub, nil))
+        #expect(!reads(other, [project.path]) && !reads(sub, [other.path]) && !reads(sub, []))
+        #expect(!reads(beside, nil), "neither an open project nor a session's folder")
+        await state.close()
+    }
+
     /// i) Usage on a chat in a folder that is not an open project (walk-scratch) was refused "That folder is not an
     /// open project". A session's own reading is scoped to that session's folder, never wider than the caller's grant.
     @Test func aSessionsUsageReadsItsOwnFolderWithoutAProject() async throws {

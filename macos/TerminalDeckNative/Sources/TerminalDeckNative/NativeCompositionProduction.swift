@@ -141,7 +141,7 @@ final class NativeCompositionProduction {
         try await installMemoryEvents()
         let surface = try BackendDeckCoreLiveSurface(manager: root.preparedSessions.manager, state: state,
             evidence: BackendDeckCoreNativeEvidence(scopeForProject: { [joins] in try await joins.transcriptScope(project: $0) },
-                scopeForPath: { [joins] _ in try await joins.transcriptScope() }), projectEvidence: joins,
+                scopeForPath: { [joins] in try await joins.transcriptScope(record: $0) }), projectEvidence: joins,
             ownership: root.state.ownership,
             // sessions.start (Hoot, sessions and AI apps): the new session opens as a quiet tab (#160).
             startSession: { [joins] input in

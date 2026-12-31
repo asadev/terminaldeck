@@ -98,7 +98,7 @@ const { serveOff, serveOn } = await import('./tailscale-serve')
 const WORKING = 'https://desktop.tailnet.ts.net:8443/\n'
 
 /**
- * Captured verbatim from `desktop-ddgmncv` — Windows 11 26200, Tailscale
+ * Captured verbatim from `desktop-example` — Windows 11 26200, Tailscale
  * 1.102.1, backend Running, elevated. This goes to **stdout**, immediately, and
  * the process then waits forever for someone to open the link. The indentation
  * and the blank line are Tailscale's, kept because the parser has to survive

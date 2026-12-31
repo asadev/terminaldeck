@@ -95,7 +95,7 @@ struct PROJReceiverOwnershipTests {
             ("/srv/shared/birch-docs", "birch"),               // a project's second folder
             ("/srv/work/atlas-old", "independent"),            // only looks alike: a whole folder name has to match
             ("/somewhere/else", "independent"),                // in no registered project
-            ("/work/imatch", "independent"),     // nothing is built in: a folder the app once knew by itself
+            ("/work/imaple", "independent"),     // nothing is built in: a folder the app once knew by itself
             ("/work/crm", "independent"),
         ]
         for (index, row) in cases.enumerated() {
@@ -120,7 +120,7 @@ struct PROJReceiverOwnershipTests {
             state.sources.append(RCVSource(id: sourceID, name: "Empty fixture", preset: "terminaldeck", origin: .terminalDeck,
                 auth: .init(scheme: .none), mapping: RCVPresets.terminalDeck.mapping, projectScope: .all))
         }
-        await service.post(internal: sourceID, .init(kind: "fixture", title: "By folder", fields: ["project": "/work/imatch"], id: "a"))
+        await service.post(internal: sourceID, .init(kind: "fixture", title: "By folder", fields: ["project": "/work/imaple"], id: "a"))
         await service.post(internal: sourceID, .init(kind: "fixture", title: "By name", fields: ["projectId": "atlas", "project": "/srv/work/atlas"], id: "b"))
         let events = try await store.read().events
         #expect(events.map(\.projectId) == ["independent", "atlas"])

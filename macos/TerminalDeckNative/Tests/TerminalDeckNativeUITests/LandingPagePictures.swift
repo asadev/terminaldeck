@@ -29,7 +29,7 @@ final class LandingPagePictures: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         if prefilled {
-            NativeLandingMemory.remember(NativeLastStart(folder: "/work/imatch", projectID: "imatch", projectName: "iMatch", provider: "claude",
+            NativeLandingMemory.remember(NativeLastStart(folder: "/work/imaple", projectID: "imaple", projectName: "iMaple", provider: "claude",
                 providerName: "Claude", account: "c-home", accountName: "Home", model: "opus", modelName: "Opus", effort: "high",
                 chat: true, agentID: nil, agentName: nil), defaults)
         }
@@ -78,7 +78,7 @@ final class LandingPagePictures: XCTestCase {
             } title: {
                 NativeSessionTitle(title: "Session 1", rename: { _ in })
             } place: {
-                NativeFolderChip(path: "/work/imatch")
+                NativeFolderChip(path: "/work/imaple")
                 ChipSeparator()
                 AccountChipLabel {
                     NativeCodingAIProviderMark(provider: provider, size: 13)

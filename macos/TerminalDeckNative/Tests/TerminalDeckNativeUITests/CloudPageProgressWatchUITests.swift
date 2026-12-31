@@ -23,6 +23,16 @@ struct CloudPageProgressWatchUITests {
         #expect(NativeCloudAccount.progressCheckDue(snapshot: snapshot(), pageOpen: true, sinceLast: 10 * second))
         #expect(!NativeCloudAccount.progressCheckDue(snapshot: snapshot(baseline: preparing), pageOpen: false, sinceLast: 60 * second))
         #expect(!NativeCloudAccount.progressCheckDue(snapshot: snapshot(phase: .signedOut), pageOpen: true, sinceLast: 60 * second))
+        // 31 Dec (idle load): records that wait without one going up are read calmly while only the line shows, never on the open page;
+        // a record this Mac cannot place yet, and nothing else, is not something that moves.
+        let coming = snapshot(head: 40, fetched: 21)
+        #expect(NativeCloudAccount.progressCheckDue(snapshot: coming, pageOpen: false, lineShown: true, sinceLast: 2 * second))
+        #expect(!NativeCloudAccount.progressCheckDue(snapshot: coming, pageOpen: false, lineShown: true, still: true, sinceLast: 2 * second))
+        #expect(NativeCloudAccount.progressCheckDue(snapshot: coming, pageOpen: false, lineShown: true, still: true, sinceLast: 10 * second))
+        #expect(NativeCloudAccount.progressCheckDue(snapshot: coming, pageOpen: true, still: true, sinceLast: 2 * second))
+        let held = CloudAccountSnapshot(phase: .signedIn, gate: Self.gate, blockedRecords: 1)
+        #expect(!NativeCloudAccount.progressCheckDue(snapshot: held, pageOpen: true, sinceLast: 2 * second))
+        #expect(NativeCloudAccount.progressCheckDue(snapshot: held, pageOpen: true, sinceLast: 10 * second))
         #expect(NativeCloudSettings.syncNowWaits(snapshot(baseline: preparing)))
         #expect(!NativeCloudSettings.syncNowWaits(snapshot()))
     }

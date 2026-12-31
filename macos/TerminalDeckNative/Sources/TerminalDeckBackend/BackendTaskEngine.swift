@@ -429,7 +429,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
     /// `stop` ends Hoot's turn on a task id: called when that task is stopped, deleted or given to someone else.
     /// `closing` answers whether the app has begun to close.
     public func setHootTaskTurns(_ turns: HootTaskTurns?, stop: (@Sendable (String) async -> Void)? = nil, closing: (@Sendable () async -> Bool)? = nil) { hootTurns = turns; hootStop = stop; hootClosing = closing }
-    /// The project's own name for a brief ("iMatch"); nil when the task belongs to no project.
+    /// The project's own name for a brief ("iMaple"); nil when the task belongs to no project.
     public func setProjectNames(_ lookup: (@Sendable (BackendTaskRecord) async -> String?)?) { projectName = lookup }
     public func setProjectNotes(_ lookup: (@Sendable (BackendTaskRecord) async -> String?)?) { projectNote = lookup }
     public func setPlaybookSeats(playbook: (@Sendable (BackendTaskRecord) async -> DeckMemoryPlaybookRow?)?,
@@ -1218,7 +1218,7 @@ public actor BackendTaskEngine: BackendTaskExecuting {
             BackendTaskBriefComposition.stack(agent) + BackendTaskBriefComposition.goals(chain) + BackendTaskBriefComposition.agentTask(title: title, body: body) +
             BackendTaskBriefComposition.context(task, all: try await store.all(), names: names) + BackendTaskBriefComposition.retry(task) + known
     }
-    /// "Project: iMatch (folder …)": the project's own name when the app knows it.
+    /// "Project: iMaple (folder …)": the project's own name when the app knows it.
     private func projectLine(_ task: BackendTaskRecord) async -> String {
         var name = await projectName?(task)
         if name == nil {

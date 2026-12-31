@@ -21,7 +21,8 @@ public enum BackendANDROIDSessionPhoneNote {
     yourself: they open windows outside Terminal Deck. \(browserLine)
     """
 
-    /// Codex has no deck-control tools here (only Claude sessions get them): keep phones headless.
+    /// A Codex session has the devices tools too (server name `deck_control`); this note only keeps the phones it starts
+    /// by command headless.
     public static var codexNote: String { codexPhoneNote + BackendBuiltInSkills.sessionLine() + CloudFolderFormat.sessionLine() }
     public static let codexPhoneNote = """
     You are running inside Terminal Deck (a Mac app) whose session has a phone panel that shows an iOS \

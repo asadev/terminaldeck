@@ -640,6 +640,18 @@ public actor BackendCloudShelfSealedRound {
     var leftOff: [Kind: Int] = [:]
     /// s65: the service has no room even for the list of what it holds: the next try waits, each time twice as long.
     var resting: [Kind: (until: Int64, times: Int)] = [:]
+    /// 31 Dec (idle load): a list that settled and got no answer from the Cloud. It counted as "still settles", so every 30 s all
+    /// saved passwords and key files were read and a call of 60 s was made again, for hours. The next try waits 30 s, then
+    /// each time twice as long, up to the normal rhythm; the sealed list is kept meanwhile and nothing is read for it.
+    var unanswered: [Kind: (until: Int64, times: Int)] = [:]
+    /// Never longer than the longest wait: a clock that was set back would hold the list for as long as it went back.
+    private func waitsForAnswer(_ kind: Kind, _ now: Int64) -> Bool { unanswered[kind].map { now < $0.until && $0.until - now <= Self.rebuildMs } ?? false }
+    private func noAnswer(_ kind: Kind) {
+        let times = (unanswered[kind]?.times ?? 0) + 1
+        let until = clock() + min(Self.rebuildMs, BackendCloudShelf.settleMs << Int64(min(times - 1, 6)))
+        unanswered[kind] = (until, times)
+        retryAt = min(retryAt ?? until, until)
+    }
     /// The normal rhythm: the sources are read again at least every 10 minutes (the app's shelf rebuild).
     public static let rebuildMs: Int64 = 600_000
 
@@ -655,11 +667,11 @@ public actor BackendCloudShelfSealedRound {
     }
 
     /// An owner a source waits for became ready: run the next round now.
-    public func soon() { retryAt = clock(); retried = false }
+    public func soon() { retryAt = clock(); retried = false; unanswered = [:] }
     /// A retry is due (the app's shelf runs a sealed round even when nothing else moved).
     public func retryDue() -> Bool { retryAt.map { clock() >= $0 } ?? false }
     /// Something waits to settle (the app's shelf keeps looking every tick).
-    public var settling: Bool { !seen.isEmpty }
+    public var settling: Bool { let now = clock(); return seen.keys.contains { !waitsForAnswer($0, now) } }
 
     static func title(_ kind: Kind) -> String { kind == .savedPasswords ? "saved passwords" : "secret files" }
 
@@ -668,13 +680,16 @@ public actor BackendCloudShelfSealedRound {
     public func run(throughSeq: String, from: String?, atLaunch: Bool, signal: [String]) async -> Bool {
         let now = clock()
         var daily = false
-        for kind in Kind.allCases where !rests(kind, now) { if await putter.due(kind, now: now) { daily = true } }
+        for kind in Kind.allCases where !rests(kind, now) && !waitsForAnswer(kind, now) { if await putter.due(kind, now: now) { daily = true } }
         let retry = retryAt.map { now >= $0 } ?? false
-        guard atLaunch || !seen.isEmpty || daily || retry || signal != lastSignal || now - lastBuild >= Self.rebuildMs else { return false }
+        if atLaunch { unanswered = [:] }
+        guard atLaunch || settling || daily || retry || signal != lastSignal || now - lastBuild >= Self.rebuildMs else { return false }
         lastSignal = signal; lastBuild = now
         if retry { retryAt = nil }
-        if !onItsWay.isEmpty, let done = await goOn(throughSeq: throughSeq) { return done }
-        let kinds = Set(Kind.allCases.filter { !rests($0, now) })
+        let silent = Set(Kind.allCases.filter { waitsForAnswer($0, now) })
+        guard silent.count < Kind.allCases.count else { return false }
+        if onItsWay.keys.contains(where: { !silent.contains($0) }), let done = await goOn(throughSeq: throughSeq) { return done }
+        let kinds = Set(Kind.allCases.filter { !rests($0, now) && !silent.contains($0) })
         // What each source held in the list on the service (its lines are known), and in the one that settles.
         var held: [String: String] = [:], settlingNow: [String: String] = [:]
         for kind in kinds {
@@ -701,7 +716,7 @@ public actor BackendCloudShelfSealedRound {
             say("not now: saved passwords are locked, not set up or not open on this Mac")
         case .keptOff:
             // Nothing of the old list counts once he lets his phones have it again: it goes up whole and at once.
-            seen = [:]; settledMarks = [:]; waiting = [:]; resting = [:]; leftOff = [:]; onItsWay = [:]; underWay = []; turnedAway = [:]
+            seen = [:]; settledMarks = [:]; waiting = [:]; resting = [:]; unanswered = [:]; leftOff = [:]; onItsWay = [:]; underWay = []; turnedAway = [:]
             await putter.forget()
             say("kept off your phones by your setting")
             retried = false
@@ -711,6 +726,7 @@ public actor BackendCloudShelfSealedRound {
             let items = BackendCloudShelfSealed.items(records, projectNames: names)
             var parts: [String] = [], trouble = !failed.isEmpty, more = false
             for kind in Kind.allCases {
+                if silent.contains(kind) { parts.append(Self.title(kind) + ": waits, the Cloud gave no answer"); continue }
                 guard kinds.contains(kind) else { seen[kind] = nil; waiting[kind] = nil; parts.append(Self.title(kind) + ": waits, the service has no room for it"); continue }
                 let marks = got.marks.filter { BackendCloudShelfSealed.kind(ofSource: $0.key) == kind }
                 let known = await putter.state.kinds[kind.rawValue]
@@ -756,7 +772,7 @@ public actor BackendCloudShelfSealedRound {
                 }
                 let off = nothingRead ? leftOff[kind] ?? 0 : made.leftOff
                 func settled(_ list: BackendCloudShelfSealed.Pieces, leaving: Int) {
-                    seen[kind] = nil; lastLines[kind] = list.bySource; settledMarks[kind] = marks; leftOff[kind] = leaving; resting[kind] = nil
+                    seen[kind] = nil; lastLines[kind] = list.bySource; settledMarks[kind] = marks; leftOff[kind] = leaving; resting[kind] = nil; unanswered[kind] = nil
                 }
                 if !carry.isEmpty { parts.append(Self.title(kind) + ": last entries carried for " + carry.keys.sorted().map(BackendCloudSecretsLeanCoverage.title).joined(separator: ", ")) }
                 if !expired.isEmpty { parts.append(Self.title(kind) + ": left out after 24 hours: " + expired.map(BackendCloudSecretsLeanCoverage.title).joined(separator: ", ")) }
@@ -778,7 +794,7 @@ public actor BackendCloudShelfSealedRound {
                         waiting[kind] = made
                         seen[kind] = (made.fingerprint, clock(), marks); parts.append(Self.title(kind) + ": changed, settling"); continue
                     }
-                    guard clock() - held.since >= BackendCloudShelf.settleMs else { waiting[kind] = made; parts.append(Self.title(kind) + ": changed, settling"); continue }
+                    guard abs(clock() - held.since) >= BackendCloudShelf.settleMs else { waiting[kind] = made; parts.append(Self.title(kind) + ": changed, settling"); continue }
                 }
                 // The round's own clock for "when put" too: `due` above reads it with the same clock (a put stamped by
                 // another clock read as a day old and was put again every round).
@@ -842,7 +858,7 @@ public actor BackendCloudShelfSealedRound {
                         seen[kind] = nil
                         parts.append(Self.title(kind) + ": refused, tried again in " + rest(kind) + " (" + (refusal ?? "") + ")"); continue
                     }
-                    trouble = true
+                    trouble = true; noAnswer(kind)
                     if seen[kind] != nil, settledMarks[kind] != nil { waiting[kind] = made }
                     parts.append(Self.title(kind) + ": refused, tried again shortly (" + (refusal ?? "waiting") + ")")
                 }
@@ -862,20 +878,20 @@ public actor BackendCloudShelfSealedRound {
     private func goOn(throughSeq: String) async -> Bool? {
         var parts: [String] = [], more = false, trouble = false, anew = false
         for kind in Kind.allCases {
-            guard let list = onItsWay.removeValue(forKey: kind) else { continue }
+            guard !waitsForAnswer(kind, clock()), let list = onItsWay.removeValue(forKey: kind) else { continue }
             let outcome = await putter.put(list.made, epoch: list.epoch, throughSeq: throughSeq, force: true, now: clock())
             let refusal = await putter.lastRefusal
             switch outcome {
             case .partly(let sent, let left):
-                onItsWay[kind] = list; more = true
+                onItsWay[kind] = list; more = true; unanswered[kind] = nil
                 parts.append(Self.title(kind) + ": " + String(sent) + " sent, " + String(left) + " left")
             case .put(let count, _):
-                underWay.remove(kind); seen[kind] = nil; resting[kind] = nil
+                underWay.remove(kind); seen[kind] = nil; resting[kind] = nil; unanswered[kind] = nil
                 lastLines[kind] = list.made.bySource; settledMarks[kind] = list.marks; leftOff[kind] = list.made.leftOff
                 parts.append(Self.title(kind) + ": put " + String(count) + (list.made.leftOff > 0 ? " (" + String(list.made.leftOff) + " do not fit)" : ""))
             case .later where refusal?.hasPrefix("status 4") != true || refusal?.hasPrefix("status 429") == true:
                 // No answer, or not yet: nothing is wrong with the list, it goes on from here.
-                onItsWay[kind] = list; trouble = true
+                onItsWay[kind] = list; trouble = true; noAnswer(kind)
                 parts.append(Self.title(kind) + ": refused, tried again shortly (" + (refusal ?? "waiting") + ")")
             case .later, .refused, .behind, .unchanged, .off, .missing:
                 anew = true

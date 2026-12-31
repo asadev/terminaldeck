@@ -304,7 +304,37 @@ struct CodeBackupLimitTests {
     #expect(try await Self.lines(owner).isEmpty)
     #expect(await queue.operations.count == 1)
     #expect(log.value.filter { $0.contains("code backup: big holds more than 3 files") }.count == 1)
+    #expect(try await Self.whole(owner)?.exclusions == [])
     await owner.stop()
+  }
+  private static func whole(_ owner: BackendCloudCodeBackup) async throws -> CloudSourceInventory? {
+    try await owner.sourceInventory().first { $0.sourceId == "code-backup" }
+  }
+  /// 31 Dec: a checkout whose history is not whole on this Mac goes as files only, and the page and the tools say so. The
+  /// copy itself is up: the line is no reason to wait. An app start later it is still said.
+  @Test func aFolderSavedWithoutItsHistoryIsSaid() async throws {
+    let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }
+    let project = base.appendingPathComponent("Project"), queue = SmallQueue()
+    for name in ["a.md", "b.md", "c.md"] { try Self.put(project, "notes/" + name, 10) }
+    try Self.put(project, "code/part/a.txt", 10)
+    try Self.put(project, "code/part/.git/objects/pack/pack-1.promisor", 0)
+    func owner() throws -> BackendCloudCodeBackup {
+      let content = try CloudSyncContent(subject: U.subject.sub, epoch: 1, keyProvider: { _ in U.rootKey })
+      let key = CloudProjectFoldersRules.key(projectId: "big")
+      return try BackendCloudCodeBackup(directory: base.appendingPathComponent("code-backup"), deviceId: "6f0f6f0e-3c0a-4b52-9d3b-2d24d24d24d2",
+        brain: content, secrets: BothKeys(), outbox: queue, fetch: { _, _ in throw CloudFailure.unavailable },
+        projects: { [.init(id: "big", name: "Big", folders: [project.path])] }, roots: { _ in [key: project] },
+        recover: { _, _, _, _, _ in }, limit: { nil }, freeRoom: { _ in nil }, mostItems: 3,
+        carried: { CloudProjectFoldersRules.carried(in: $0) })
+    }
+    let first = try owner()
+    try await first.start()
+    #expect(await queue.operations.count == 1)
+    #expect(try await Self.whole(first)?.exclusions == ["1 folder saved without its history"])
+    #expect(try await Self.whole(first)?.complete == true)
+    await first.stop()
+    let again = try owner()
+    #expect(try await Self.whole(again)?.exclusions == ["1 folder saved without its history"])
   }
   @Test func whatTheProjectFoldersCarryIsToldByTheirOwnRule() throws {
     let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }

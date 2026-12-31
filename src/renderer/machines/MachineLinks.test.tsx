@@ -296,7 +296,7 @@ describe('what the card may press', () => {
      * away, and the check for it cannot live in this file — the ＋ is on the
      * sidebar's machine heading. It is pinned in
      * `renderer/shell/machine-group.test.tsx`, by the accessible name *"New
-     * session on DESKTOP-DDGMNCV"*, and it was verified there **before** the
+     * session on DESKTOP-EXAMPLE"*, and it was verified there **before** the
      * button was taken off this card rather than after.
      *
      * This test is a signpost, not a second copy of that assertion: what it

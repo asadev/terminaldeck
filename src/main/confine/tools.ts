@@ -9,7 +9,7 @@
  * session needs are on directories the person running Terminal Deck **cannot
  * rewrite the permissions of**, which is not a guess — it is `AccessCheck`
  * asked for `WRITE_DAC` with a real non-elevated token (medium integrity,
- * Administrators deny-only) on `DESKTOP-DDGMNCV`:
+ * Administrators deny-only) on `DESKTOP-EXAMPLE`:
  *
  *     C:\                      NO       C:\Users\<user>      YES
  *     C:\Users                 NO       C:\Program Files     NO

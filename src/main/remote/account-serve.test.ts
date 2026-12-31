@@ -6,7 +6,7 @@
  * only when it was established, never resolved**. Asad reported the consequence
  * about a session on this very Mac —
  *
- *   > *"here it is showing actually the wrong account — app.imatch.ae is not the
+ *   > *"here it is showing actually the wrong account — first.login is not the
  *   > correct account which is connected to this session"*
  *
  * — and a chip a metre further away, over a session on his PC, is a harder place
@@ -39,9 +39,9 @@ function report(over: Partial<SignInReport> = {}): SignInReport {
     profileId: 'system',
     provider: 'claude',
     state: 'signed-in',
-    account: 'sherzod.davlatov@gmail.com',
+    account: 'robin.sampler@example.com',
     plan: 'max',
-    detail: 'Signed in as sherzod.davlatov@gmail.com on the max plan.',
+    detail: 'Signed in as robin.sampler@example.com on the max plan.',
     command: 'claude auth status --json',
     checkedAt: 1,
     ...over,
@@ -164,7 +164,7 @@ describe('what a paired machine is told about a session’s account', () => {
    * The list used to be names alone, and for the machine's own install that name
    * is the key `systemProfileId` generates — so the chip over a session on his
    * PC printed `Default` while the Claude Code banner three lines below it in
-   * the same pane printed `sherzod.davlatov@gmail.com`. The address exists on
+   * the same pane printed `robin.sampler@example.com`. The address exists on
    * that machine; no frame carried it.
    */
   it('sends who each login actually is, so no chip has to fall back to the key', async () => {
@@ -186,9 +186,9 @@ describe('what a paired machine is told about a session’s account', () => {
     for (const row of answer.accounts) {
       expect(row.signIn).toEqual({
         state: 'signed-in',
-        account: 'sherzod.davlatov@gmail.com',
+        account: 'robin.sampler@example.com',
         plan: 'max',
-        detail: 'Signed in as sherzod.davlatov@gmail.com on the max plan.',
+        detail: 'Signed in as robin.sampler@example.com on the max plan.',
       })
     }
     // And not the fifth field of the report. `command` is a command line for a
@@ -283,7 +283,7 @@ describe('what a paired machine is told about this machine’s logins', () => {
     // The same field the chip reads, from the same probe. Without it the row for
     // this machine's own install has nothing to print but `Default`, which is a
     // key `profiles.ts` mints on every install and names nobody.
-    expect(accounts.every((row) => row.signIn?.account === 'sherzod.davlatov@gmail.com')).toBe(true)
+    expect(accounts.every((row) => row.signIn?.account === 'robin.sampler@example.com')).toBe(true)
     // Never the command line: it names paths on *this* disk and could only be
     // offered to somebody who cannot run it.
     expect(JSON.stringify(accounts)).not.toContain('claude auth status')

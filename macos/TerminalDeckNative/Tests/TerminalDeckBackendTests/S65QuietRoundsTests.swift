@@ -120,6 +120,60 @@ struct S65QuietRoundsTests {
         #expect(await service.named.count == 2)
     }
 
+    /// 31 Dec (idle load, his Mac mini): the Cloud gave no answer for the list, and for hours it was asked again at every look
+    /// of 30 s, 60 s each time. The waits get longer up to the normal rhythm; the list goes up when the Cloud answers.
+    @Test func aCloudThatGivesNoAnswerIsAskedLessAndLessOften() async throws {
+        let service = S26N4Shelf(room: 100), silent = SealedClock(); silent.now = 0
+        let asked = SealedClock(); asked.now = 0
+        let r = try rig({ method, path, body in
+            asked.now += 1
+            if silent.now == 1 { throw URLError(.timedOut) }
+            return try await service.handle(method, path, body)
+        })
+        r.feed.set("api", [Self.key("api", 1, "a")])
+        _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: true, signal: ["1"])
+        #expect(await service.named.count == 1)
+        r.feed.set("api", [Self.key("api", 1, "changed")]); silent.now = 1
+        var before = asked.now, tries: [Int64] = []
+        let started = r.clock.now
+        for _ in 0..<120 {   // one hour of looks, one every 30 s, as the app does
+            r.clock.now += 30_000
+            let due = await r.round.retryDue(), settling = await r.round.settling
+            guard due || settling || tries.isEmpty else { continue }
+            _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: false, signal: ["1"])
+            if asked.now > before { tries.append((r.clock.now - started) / 1000); before = asked.now }
+        }
+        #expect(tries.count >= 6 && tries.count <= 12, "\(tries)")
+        let read = r.feed.reads
+        silent.now = 0
+        r.clock.now += 600_000
+        #expect(await r.round.retryDue())
+        _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: false, signal: ["1"])
+        #expect(await r.round.settling == false)
+        #expect(r.notes.lines.last?.contains("saved passwords: put 1") == true)
+        #expect(r.feed.reads <= read + 1)
+    }
+
+    /// The clock was set back a day while the list waited for an answer: it is tried again at the next look, not in a day.
+    @Test func aClockSetBackDoesNotHoldTheList() async throws {
+        let service = S26N4Shelf(room: 100), silent = SealedClock(); silent.now = 0
+        let r = try rig({ method, path, body in
+            if silent.now == 1 { throw URLError(.timedOut) }
+            return try await service.handle(method, path, body)
+        })
+        r.feed.set("api", [Self.key("api", 1, "a")])
+        _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: true, signal: ["1"])
+        r.feed.set("api", [Self.key("api", 1, "changed")]); silent.now = 1
+        for _ in 0..<3 { r.clock.now += 40_000; _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: false, signal: ["2"]) }
+        #expect(r.notes.lines.last?.contains("saved passwords: refused, tried again shortly") == true, "\(r.notes.lines)")
+        #expect(await r.round.settling == false, "it waits for the Cloud")
+        silent.now = 0
+        r.clock.now -= BackendCloudShelf.dayMs
+        #expect(await r.round.settling)
+        _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: false, signal: ["2"])
+        #expect(r.notes.lines.last?.contains("saved passwords: put 1") == true)
+    }
+
     /// The service's own sum (the service `decoded`, `commit`) over the pieces as they are stored there.
     @Test func aListNeverNamesMoreThanTheServiceTakes() throws {
         let big = String(repeating: "x", count: 200_000)

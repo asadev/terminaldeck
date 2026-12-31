@@ -313,7 +313,7 @@ final class AccountsSwitchRestartOfferTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(try Self.restartPlan(conversation: "follows").offeringRestart().notice?.hasSuffix("It carries on with the same conversation.") == true)
         XCTAssertTrue(try Self.restartPlan(conversation: "theirs", conversationID: nil).offeringRestart().notice?.contains("new conversation") == true)
         for carries in [true, false] {
-            let words = SwitchAccountRestartOffer.sentence(accountName: "sherzod.davlatov@gmail.com", carriesOn: carries).lowercased()
+            let words = SwitchAccountRestartOffer.sentence(accountName: "robin.sampler@example.com", carriesOn: carries).lowercased()
             for word in Self.technical { XCTAssertFalse(words.contains(word)) }
         }
         SwitchAccountRestartOffer.record(.init(sessionID: "s1", accountID: "work", carriesOn: true))
@@ -415,51 +415,51 @@ final class AccountsSwitchRestartOfferTests: XCTestCase, @unchecked Sendable {
     // MARK: - 13 Oct, Asad's recording: after a switch the chip showed the old account, and re-picking gave the red refusal
 
     func testChipShowsTheSwitchedToAccountAtOnceUntilItIsProven() throws {
-        let meta = S5SwitchFixture.meta("s3", profileId: "system", profileName: "imzapremium@gmail.com")
-        let sherzod = BackendAccountIdentity(id: "sherzod-davlatov-gmail-com", name: "sherzod.davlatov@gmail.com")
+        let meta = S5SwitchFixture.meta("s3", profileId: "system", profileName: "other.one@example.com")
+        let robin = BackendAccountIdentity(id: "robin-sampler-example-com", name: "robin.sampler@example.com")
         let spawn = BackendAccountSessionReading(provider: "claude", configDir: "/Users/x/.claude", profileId: "system",
-                                                 profileName: "imzapremium@gmail.com", source: "spawn", email: "imzapremium@gmail.com", reason: nil)
-        let shown = BackendSessionLifecycleRPC.account(spawn, meta: meta, pending: sherzod)
-        XCTAssertEqual(shown["profileId"].string, sherzod.id); XCTAssertEqual(shown["pending"].bool, true)
+                                                 profileName: "other.one@example.com", source: "spawn", email: "other.one@example.com", reason: nil)
+        let shown = BackendSessionLifecycleRPC.account(spawn, meta: meta, pending: robin)
+        XCTAssertEqual(shown["profileId"].string, robin.id); XCTAssertEqual(shown["pending"].bool, true)
         guard case .known(_, _, let profileId, let name, _) = SessionAccountView.decode(shown.foundation) else { return XCTFail("the chip reads it as known") }
-        XCTAssertEqual(profileId, sherzod.id); XCTAssertEqual(name, "sherzod.davlatov@gmail.com")
+        XCTAssertEqual(profileId, robin.id); XCTAssertEqual(name, "robin.sampler@example.com")
         // Once the record caught up (or with nothing pending) the reading is the session's own.
         XCTAssertEqual(BackendSessionLifecycleRPC.account(spawn, meta: meta, pending: nil)["profileId"].string, "system")
-        XCTAssertEqual(BackendSessionLifecycleRPC.current(meta: meta, pending: sherzod), sherzod)
+        XCTAssertEqual(BackendSessionLifecycleRPC.current(meta: meta, pending: robin), robin)
         XCTAssertEqual(BackendSessionLifecycleRPC.current(meta: meta, pending: nil)?.id, "system")
     }
     func testPickingTheAccountItIsOnSaysAlreadyNeverTheRefusalOrTheOffer() throws {
-        let meta = S5SwitchFixture.meta("s3", profileId: "system", profileName: "imzapremium@gmail.com")
-        let sherzod = BackendAccountIdentity(id: "sherzod-davlatov-gmail-com", name: "sherzod.davlatov@gmail.com")
-        let same = try XCTUnwrap(BackendSessionLifecycleRPC.already(meta: meta, pending: sherzod, accountID: sherzod.id))
-        XCTAssertTrue(same.already); XCTAssertEqual(same.refusal, "Already on sherzod.davlatov@gmail.com."); XCTAssertNil(same.notice)
+        let meta = S5SwitchFixture.meta("s3", profileId: "system", profileName: "other.one@example.com")
+        let robin = BackendAccountIdentity(id: "robin-sampler-example-com", name: "robin.sampler@example.com")
+        let same = try XCTUnwrap(BackendSessionLifecycleRPC.already(meta: meta, pending: robin, accountID: robin.id))
+        XCTAssertTrue(same.already); XCTAssertEqual(same.refusal, "Already on robin.sampler@example.com."); XCTAssertNil(same.notice)
         XCTAssertEqual(same.wireValue["already"].bool, true)
         try assertPlain(same.wireValue)
         // Switching back to the account it started on, while the new one is pending, is a real switch.
-        XCTAssertNil(BackendSessionLifecycleRPC.already(meta: meta, pending: sherzod, accountID: "system"))
+        XCTAssertNil(BackendSessionLifecycleRPC.already(meta: meta, pending: robin, accountID: "system"))
         XCTAssertNotNil(BackendSessionLifecycleRPC.already(meta: meta, pending: nil, accountID: "system"))
         XCTAssertNil(BackendSessionLifecycleRPC.already(meta: S5SwitchFixture.meta("gone", exited: true), pending: nil, accountID: "work"))
         // The app's own chip reads it as "already": a note, no dialog.
         let plan = try XCTUnwrap(AccountSwitchPlanView.read(same.wireValue.foundation))
         XCTAssertTrue(plan.already); XCTAssertFalse(plan.switchesWithoutAsking)
-        XCTAssertEqual(AccountSwitchWords.alreadyOn("sherzod.davlatov@gmail.com"), "Already on sherzod.davlatov@gmail.com")
+        XCTAssertEqual(AccountSwitchWords.alreadyOn("robin.sampler@example.com"), "Already on robin.sampler@example.com")
     }
 
     // MARK: - 13 Oct: another AI takes over the session, with the same conversation
 
     func testAnotherAIsAccountIsAHandOverPlanWithTheConversation() throws {
-        let live = S5SwitchFixture.meta("s1", provider: "claude", profileId: "system", profileName: "imzapremium@gmail.com")
-        let codex = S5SwitchFixture.profile("system-codex", name: "app.imatch.ae@gmail.com", provider: "codex", configDir: "/cfg/codex")
+        let live = S5SwitchFixture.meta("s1", provider: "claude", profileId: "system", profileName: "other.one@example.com")
+        let codex = S5SwitchFixture.profile("system-codex", name: "first.login@example.com", provider: "codex", configDir: "/cfg/codex")
         let plan = try XCTUnwrap(BackendSessionAIHandover.plan(sessionID: "s1", live: live, saved: try S5SwitchFixture.saved(), target: codex))
         XCTAssertEqual(plan.conversation, "handover"); XCTAssertEqual(plan.mode, .restart); XCTAssertNil(plan.refusal)
-        XCTAssertEqual(plan.notice, "Switch this session to app.imatch.ae@gmail.com on Codex? Codex takes over in this tab and carries on with the same conversation.")
+        XCTAssertEqual(plan.notice, "Switch this session to first.login@example.com on Codex? Codex takes over in this tab and carries on with the same conversation.")
         try assertPlain(plan.wireValue)
         XCTAssertNil(BackendSessionAIHandover.plan(sessionID: "s1", live: live, saved: try S5SwitchFixture.saved(), target: Self.work), "same AI: not a hand-over")
         XCTAssertNil(BackendSessionAIHandover.plan(sessionID: "s1", live: S5SwitchFixture.meta("s1", provider: "shell"), saved: try S5SwitchFixture.saved(), target: codex))
         // The app's chip reads it, and says it plainly.
         let view = try XCTUnwrap(AccountSwitchPlanView.read(plan.wireValue.foundation))
         XCTAssertTrue(view.handsOver); XCTAssertEqual(view.toProvider, "codex"); XCTAssertFalse(view.switchesWithoutAsking)
-        let asked = AccountSwitchWords.request(view, title: "Session 3", from: "imzapremium@gmail.com", to: "app.imatch.ae@gmail.com", busy: false, problem: nil, canDefer: true)
+        let asked = AccountSwitchWords.request(view, title: "Session 3", from: "other.one@example.com", to: "first.login@example.com", busy: false, problem: nil, canDefer: true)
         XCTAssertTrue(asked.offersSwitch); XCTAssertFalse(asked.canDefer); XCTAssertNil(asked.tag)
         XCTAssertNil(asked.note.range(of: "restart", options: .caseInsensitive))
         XCTAssertNotNil(AccountSwitchWords.warning(offer: view.notice != nil, status: "working"), "busy: the same one-line warning")
@@ -476,13 +476,13 @@ final class AccountsSwitchRestartOfferTests: XCTestCase, @unchecked Sendable {
                       DeckMemoryFlowPiece(role: .user, text: "Fix the login bug", at: nil, key: "1"),
                       DeckMemoryFlowPiece(role: .assistant, text: "Done: the token was stale.", at: nil, key: "2"),
                       DeckMemoryFlowPiece(role: .tool, text: "ls", at: nil, key: "3")]
-        let turns = BackendSessionAIHandover.turns(pieces, ai: "Claude Code", account: "imzapremium@gmail.com")
+        let turns = BackendSessionAIHandover.turns(pieces, ai: "Claude Code", account: "other.one@example.com")
         XCTAssertEqual(turns.map(\.speaker), ["The person", "Claude Code"], "the app's own hand-over line is not the person's words; tools are left out")
         // Switching back later carries everything, including what happened under the other AI.
         let later = turns + [BackendSessionAIHandover.Turn(speaker: "The person", text: "Now add a test", fromPerson: true, ai: "Codex (pro@x)"),
                              BackendSessionAIHandover.Turn(speaker: "Codex", text: "Added LoginTests.", fromPerson: false, ai: "Codex (pro@x)")]
         let record = BackendSessionAIHandover.render(later)
-        XCTAssertTrue(record.contains("## Claude Code (imzapremium@gmail.com)")); XCTAssertTrue(record.contains("## Codex (pro@x)"))
+        XCTAssertTrue(record.contains("## Claude Code (other.one@example.com)")); XCTAssertTrue(record.contains("## Codex (pro@x)"))
         XCTAssertTrue(record.contains("Codex: Added LoginTests."))
         let message = BackendSessionAIHandover.message(turns: later, from: "Codex", to: "Claude Code", recordPath: "/d/record-2.md")
         XCTAssertTrue(message.hasPrefix(BackendSessionAIHandover.open)); XCTAssertTrue(message.hasSuffix(BackendSessionAIHandover.close + "\n"))
@@ -506,24 +506,24 @@ final class AccountsSwitchRestartOfferTests: XCTestCase, @unchecked Sendable {
             .init("chat", .bool(true)), .init("model", .string("opus")), .init("title", .string("Release notes"))]))
     }
     func testChatSessionAccountSwitchRelaunchesItsTabAtOnce() throws {
-        let live = S5SwitchFixture.meta("c1", provider: "claude", profileId: "system", profileName: "imzapremium@gmail.com")
-        let sherzod = S5SwitchFixture.profile("sherzod", name: "sherzod.davlatov@gmail.com", provider: "claude", configDir: "/cfg/s")
+        let live = S5SwitchFixture.meta("c1", provider: "claude", profileId: "system", profileName: "other.one@example.com")
+        let robin = S5SwitchFixture.profile("robin", name: "robin.sampler@example.com", provider: "claude", configDir: "/cfg/s")
         let saved = try Self.chatSaved("claude", profileId: "system")
-        let plan = try XCTUnwrap(BackendSessionChatSwitch.plan(sessionID: "c1", live: live, saved: saved, target: sherzod))
+        let plan = try XCTUnwrap(BackendSessionChatSwitch.plan(sessionID: "c1", live: live, saved: saved, target: robin))
         XCTAssertTrue(plan.chat); XCTAssertEqual(plan.mode, .inPlace); XCTAssertNil(plan.refusal); XCTAssertNil(plan.notice)
         XCTAssertEqual(plan.wireValue["chat"].bool, true)
         // The chip switches it at once, like Hoot's own account change (nothing to read first).
         XCTAssertTrue(try XCTUnwrap(AccountSwitchPlanView.read(plan.wireValue.foundation)).switchesWithoutAsking)
-        let (input, remembered) = BackendSessionChatSwitch.relaunch(saved: saved, target: sherzod, from: "claude", replacing: "c1")
-        XCTAssertEqual(input.profileId, "sherzod"); XCTAssertEqual(input.provider, "claude"); XCTAssertEqual(input.replaces, "c1")
+        let (input, remembered) = BackendSessionChatSwitch.relaunch(saved: saved, target: robin, from: "claude", replacing: "c1")
+        XCTAssertEqual(input.profileId, "robin"); XCTAssertEqual(input.provider, "claude"); XCTAssertEqual(input.replaces, "c1")
         XCTAssertEqual(input.tabKey, "tab-1"); XCTAssertEqual(input.model, "opus", "the same AI keeps its settings")
-        XCTAssertEqual(remembered["chat"].bool, true); XCTAssertEqual(remembered["profileId"].string, "sherzod")
+        XCTAssertEqual(remembered["chat"].bool, true); XCTAssertEqual(remembered["profileId"].string, "robin")
         XCTAssertEqual(saved.title, "Release notes", "its name goes with it (named: on the relaunch)")
         // A terminal session is not routed here.
-        XCTAssertNil(BackendSessionChatSwitch.plan(sessionID: "c1", live: live, saved: try S5SwitchFixture.saved(), target: sherzod))
+        XCTAssertNil(BackendSessionChatSwitch.plan(sessionID: "c1", live: live, saved: try S5SwitchFixture.saved(), target: robin))
     }
     func testChatSessionClaudeToCodexToClaudeKeepsItsTabAndConversation() throws {
-        let claude = S5SwitchFixture.meta("c1", provider: "claude", profileId: "system", profileName: "imzapremium@gmail.com")
+        let claude = S5SwitchFixture.meta("c1", provider: "claude", profileId: "system", profileName: "other.one@example.com")
         let codex = S5SwitchFixture.profile("system:codex", name: "Default (Codex CLI)", provider: "codex", configDir: "/cfg/codex")
         let first = try Self.chatSaved("claude", profileId: "system")
         let toCodex = try XCTUnwrap(BackendSessionChatSwitch.plan(sessionID: "c1", live: claude, saved: first, target: codex))
@@ -534,7 +534,7 @@ final class AccountsSwitchRestartOfferTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(codexSaved["provider"].string, "codex"); XCTAssertEqual(codexSaved["chat"].bool, true)
         // And back to Claude: the same tab again, the record is Codex's now.
         let onCodex = S5SwitchFixture.meta("c2", provider: "codex", profileId: "system:codex", profileName: "Default (Codex CLI)")
-        let claudeAccount = S5SwitchFixture.profile("system", name: "imzapremium@gmail.com", provider: "claude", configDir: "/Users/x/.claude")
+        let claudeAccount = S5SwitchFixture.profile("system", name: "other.one@example.com", provider: "claude", configDir: "/Users/x/.claude")
         let second = try BackendSessionSaved(codexSaved)
         let back = try XCTUnwrap(BackendSessionChatSwitch.plan(sessionID: "c2", live: onCodex, saved: second, target: claudeAccount))
         XCTAssertTrue(back.chat)

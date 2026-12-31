@@ -9,7 +9,7 @@ final class BackendRemoteServeHostPortTailnetCertificateTests: XCTestCase {
         BackendRemoteServeTailnet.certificateResult(dns: F.dns, certPath: "/tmp/certs/" + F.dns + ".crt", keyPath: "/tmp/certs/" + F.dns + ".key", result: command)
     }
     func testSuccessReturnsTheExactRequestedCertificateAndKeyPaths() {
-        XCTAssertEqual(result(.init(stderr: F.warning)), .object([.init("ok", .bool(true)), .init("certPath", .string("/tmp/certs/deck-mac.taild0abcd.ts.net.crt")), .init("keyPath", .string("/tmp/certs/deck-mac.taild0abcd.ts.net.key"))]))
+        XCTAssertEqual(result(.init(stderr: F.warning)), .object([.init("ok", .bool(true)), .init("certPath", .string("/tmp/certs/deck-mac.tailexample.ts.net.crt")), .init("keyPath", .string("/tmp/certs/deck-mac.tailexample.ts.net.key"))]))
     }
     func testDisabledHTTPSUsesAdminToggleAndKeepsBothCLIWordingsReadable() {
         let modern = result(.init(stderr: F.warning + "500 Internal Server Error: your Tailscale account does not support getting TLS certs\n", code: 1))
@@ -22,8 +22,8 @@ final class BackendRemoteServeHostPortTailnetCertificateTests: XCTestCase {
         XCTAssertEqual(result(.init(stderr: "failed to connect to local Tailscale service; is Tailscale running?\n", code: 1))["reason"], .string("not-running"))
         XCTAssertEqual(result(.init(code: -1, spawnError: "ENOENT"))["reason"], .string("not-installed"))
         let timeout = result(.init(code: -1)); XCTAssertEqual(timeout["ok"], .bool(false)); XCTAssertTrue(timeout["message"].string!.contains("within two minutes"))
-        let unfamiliar = result(.init(stderr: "acme: rate limit exceeded for deck-mac.taild0abcd.ts.net\n", code: 1))
-        XCTAssertEqual(unfamiliar["ok"], .bool(false)); XCTAssertEqual(unfamiliar["reason"], .string("failed")); XCTAssertTrue(unfamiliar["detail"].string!.contains("rate limit exceeded")); XCTAssertTrue(unfamiliar["message"].string!.contains("tailscale cert deck-mac.taild0abcd.ts.net"))
+        let unfamiliar = result(.init(stderr: "acme: rate limit exceeded for deck-mac.tailexample.ts.net\n", code: 1))
+        XCTAssertEqual(unfamiliar["ok"], .bool(false)); XCTAssertEqual(unfamiliar["reason"], .string("failed")); XCTAssertTrue(unfamiliar["detail"].string!.contains("rate limit exceeded")); XCTAssertTrue(unfamiliar["message"].string!.contains("tailscale cert deck-mac.tailexample.ts.net"))
     }
     func testEveryCertificateFailureOffersAnActionableSentence() {
         let failures: [BackendRemoteServeCommandResult] = [.init(stderr: "does not support getting TLS certs", code: 1), .init(stderr: "failed to connect", code: 1), .init(code: -1), .init(stderr: "something else", code: 1), .init(code: -1, spawnError: "ENOENT")]

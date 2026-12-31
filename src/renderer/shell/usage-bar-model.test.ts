@@ -415,7 +415,7 @@ describe('reading a context payload', () => {
     model: 'claude-opus-5',
     modelLabel: 'Opus 5',
     source: {
-      path: '/Users/apple/.claude/projects/-Users-apple-ClaudeAsad/92b0e6db.jsonl',
+      path: '/Users/apple/.claude/projects/-Users-apple-ClaudeHome/92b0e6db.jsonl',
       sessionId: '92b0e6db-0f92-4cbb-bae9-0aa67f9a6868',
       chosen: 'inferred',
       rivals: 2,

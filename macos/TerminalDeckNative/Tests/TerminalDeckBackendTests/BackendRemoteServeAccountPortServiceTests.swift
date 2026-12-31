@@ -19,7 +19,7 @@ final class BackendRemoteServeAccountPortServiceTests: XCTestCase {
     }
     func testEveryAccountIsProbedAndSendsExactFourIdentityFields() async throws {
         let calls = ProbeCalls()
-        let address: @Sendable (String) -> String = { $0 == "system" ? "sherzod.davlatov@gmail.com" : "work@example.com" }
+        let address: @Sendable (String) -> String = { $0 == "system" ? "robin.sampler@example.com" : "work@example.com" }
         let service = BackendRemoteServeAccountService(profiles: { [BackendRemoteServeAccountPortFixture.profile("system", system: true), BackendRemoteServeAccountPortFixture.profile()] }, attribution: { _ in nil }, probe: { profile in
             await calls.record(profile.id)
             return .init(state: .signedIn, account: address(profile.id), plan: "max", detail: "Signed in as \(address(profile.id)) on the max plan.")
@@ -39,7 +39,7 @@ final class BackendRemoteServeAccountPortServiceTests: XCTestCase {
     }
     func testMachineLoginReadNeedsNoSessionAndKeepsSameIdentityProjection() async throws {
         let service = BackendRemoteServeAccountService(profiles: { [BackendRemoteServeAccountPortFixture.profile("system", system: true), BackendRemoteServeAccountPortFixture.profile()] }, attribution: { _ in nil }, probe: { profile in
-            .init(state: .signedIn, account: profile.system ? "sherzod.davlatov@gmail.com" : "work@example.com", plan: "max", detail: "Signed in.")
+            .init(state: .signedIn, account: profile.system ? "robin.sampler@example.com" : "work@example.com", plan: "max", detail: "Signed in.")
         }, login: FakeLogin())
         let feature = try XCTUnwrap(service.loginFeature()), frame = try BackendRemoteServeAccountPortFixture.message(#"{"t":"logins.read","rid":"l1"}"#)
         let answer = try await feature.handle(frame, BackendRemoteServeAccountPortFixture.context()).first
@@ -47,7 +47,7 @@ final class BackendRemoteServeAccountPortServiceTests: XCTestCase {
         let rows = answer?.value["accounts"].elements ?? []
         XCTAssertTrue(rows.contains { $0["name"].string == "work@example.com" }); XCTAssertTrue(rows.contains { $0["system"].bool == true })
         XCTAssertEqual(rows.first { $0["id"].string == "work" }?["color"], .string("--accent"))
-        XCTAssertTrue(rows.allSatisfy { $0["signIn"]["account"].string == ($0["system"].bool == true ? "sherzod.davlatov@gmail.com" : "work@example.com") })
+        XCTAssertTrue(rows.allSatisfy { $0["signIn"]["account"].string == ($0["system"].bool == true ? "robin.sampler@example.com" : "work@example.com") })
         XCTAssertTrue(rows.allSatisfy { $0["signIn"]["command"] == .missing })
     }
     func testSignInIsForwardedWithExactLocalSentenceAndSession() async throws {

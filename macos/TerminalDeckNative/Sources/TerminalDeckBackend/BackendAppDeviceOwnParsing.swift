@@ -1,3 +1,4 @@
+import CoreMedia
 import Foundation
 import TerminalDeckNativeCore
 
@@ -63,6 +64,14 @@ public enum BackendAppDeviceH264 {
         out += [1, UInt8(p.count >> 8), UInt8(p.count & 0xFF)]
         out += p
         return Data(out)
+    }
+
+    /// The picture's size in a decoder configuration, as the panel shows it.
+    public static func size(avcC: Data) -> CGSize? {
+        guard let config = AVCConfiguration(avcC: avcC),
+              let format = try? CMVideoFormatDescription(h264ParameterSets: config.parameterSets, nalUnitHeaderLength: config.nalLengthSize) else { return nil }
+        let size = format.presentationDimensions(usePixelAspectRatio: false, useCleanAperture: true)
+        return size.width > 0 && size.height > 0 ? size : nil
     }
 
     /// The panel's packet for one coded picture (ScreenPacket 0x11): timestamp, keyframe flag, length-prefixed units.
@@ -162,6 +171,21 @@ public enum BackendAppDeviceAndroidParsing {
             return parts.count == 2 && parts[0] > 0 && parts[1] > 0 ? (parts[0], parts[1]) : nil
         }
         return read("Override size") ?? read("Physical size")
+    }
+
+    /// Asks for the displays' sizes now (`screen` reads the answer).
+    public static let screenQuestion = "dumpsys window displays | grep -E 'mDisplayId=|cur='"
+
+    /// `dumpsys window displays`: the device's own display (0) as it is turned now, `cur=2400x1080`; an override size counts.
+    public static func screen(_ text: String) -> (width: Int, height: Int)? {
+        var own = true
+        for line in text.components(separatedBy: "\n") {
+            if let id = line.range(of: #"mDisplayId=\d+"#, options: .regularExpression) { own = line[id] == "mDisplayId=0" }
+            guard own, let match = line.range(of: #"\bcur=\d+x\d+"#, options: .regularExpression) else { continue }
+            let parts = line[match].dropFirst(4).split(separator: "x").compactMap { Int($0) }
+            if parts.count == 2, parts[0] > 0, parts[1] > 0 { return (parts[0], parts[1]) }
+        }
+        return nil
     }
 
     /// `wm density`: dots per inch (an override wins).

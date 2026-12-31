@@ -56,8 +56,8 @@ struct CloudBrainReleaseTests {
         let known = KnownProjects()
         _ = try await b.store.cloudUseLeanProjectRule(then: { incoming, _ in known.has(incoming) ? incoming : nil })
         // The Mac mini's shape at a tenth: four real projects and 138 rows of six test projects that exist nowhere.
-        let plan: [(String, Int)] = [("terminal-deck", 3_200), ("imatch", 800), ("ipresent", 450), ("crm", 236),
-                                     ("td-memory-test", 120), ("td-codex-probe", 4), ("users-imatch-td-memory-test", 3),
+        let plan: [(String, Int)] = [("terminal-deck", 3_200), ("imaple", 800), ("iprairie", 450), ("crm", 236),
+                                     ("td-memory-test", 120), ("td-codex-probe", 4), ("users-imaple-td-memory-test", 3),
                                      ("probe-a", 5), ("probe-b", 3), ("probe-c", 3)]
         var all: [(project: String, index: Int, hash: String)] = [], pending: [CloudOperation] = []
         for (project, count) in plan {
@@ -75,7 +75,7 @@ struct CloudBrainReleaseTests {
         #expect(try await b.store.cloudFixtureTakeRecordBody(bad.hash) != nil)
 
         // The four project records arrive. ONE release, with no page opened and no click, places everything.
-        for project in ["terminal-deck", "imatch", "ipresent", "crm"] { known.add(project) }
+        for project in ["terminal-deck", "imaple", "iprairie", "crm"] { known.add(project) }
         let visitsBefore = await b.store.cloudRevisits
         let result = try await b.store.cloudReleaseWaitingProjects()
         // Work per row stays flat (independent of how many rows wait): each row is visited a bounded number of times.
@@ -94,12 +94,12 @@ struct CloudBrainReleaseTests {
         #expect(try await b.store.value("card.limit", owner: .role(project: "crm", role: "r101")) == "value 101")
         #expect(try await b.store.value("card.limit", owner: .role(project: "crm", role: "r100")) == nil)
         #expect(try await b.store.value("card.limit", owner: .role(project: "terminal-deck", role: "r3199")) == "value 3199")
-        #expect(try await b.store.value("card.limit", owner: .role(project: "imatch", role: "r0")) == "value 0")
+        #expect(try await b.store.value("card.limit", owner: .role(project: "imaple", role: "r0")) == "value 0")
 
         // The line names numbers and project ids only; projects that exist nowhere are not something to do.
         #expect(result.line.hasPrefix("cloud memory: released 4685; still waiting 0"))
         #expect(result.line.contains("138 kept for 6 projects that no signed-in device has"), "\(result.line)")
-        #expect(!result.line.contains("users-imatch"), "Rows for projects that are nowhere are counted, not named")
+        #expect(!result.line.contains("users-imaple"), "Rows for projects that are nowhere are counted, not named")
         let readiness = try await b.store.cloudMemoryReadiness()
         #expect(!readiness.reasons.contains(DeckMemoryCloudLeanProjects.waitingLine(138)))
         #expect(readiness.counts.blocked == 1, "Only the set-aside row counts")
@@ -256,7 +256,7 @@ struct CloudBrainReleaseTests {
     }
 
     /// Top item: a project whose RECORD arrived (no folder here), with a display name that differs from its id
-    /// ("Deck Dev" for terminal-deck), is known to memory BEFORE the first release: its rows are placed by that release
+    /// ("Deck Lab" for terminal-deck), is known to memory BEFORE the first release: its rows are placed by that release
     /// and never called absent. Before, the resolver's set filled only at the first capture pass.
     @Test func anArrivedProjectRecordWithoutAFolderReleasesItsMemoryAtTheFirstPass() async throws {
         let b = try CloudBrainMemoryFixture()
@@ -264,12 +264,12 @@ struct CloudBrainReleaseTests {
         _ = try await b.store.cloudUseLeanProjectRule(then: { _, _ in nil })
         _ = try await b.apply(try (0..<5).map { try setting(project: "terminal-deck", index: $0).0 }, row: "I05")
         let registry = BackendPROJRegistry(fileURL: b.base.appendingPathComponent("projects.registry.json"), changed: { _ in })
-        try await registry.cloudLeanWrite(PROJProject(id: "terminal-deck", name: "Deck Dev"))
+        try await registry.cloudLeanWrite(PROJProject(id: "terminal-deck", name: "Deck Lab"))
         let owner = BackendCloudLeanProjects(registry: registry)
         #expect(owner.memoryResolver()("terminal-deck", Self.otherStore) == nil, "not read yet")
         await owner.confirmProjects()
         #expect(owner.memoryResolver()("terminal-deck", Self.otherStore) == "terminal-deck")
-        #expect(owner.memoryResolver()("Deck Dev", Self.otherStore) == nil, "matched by id, never by display name")
+        #expect(owner.memoryResolver()("Deck Lab", Self.otherStore) == nil, "matched by id, never by display name")
         _ = try await b.store.cloudUseLeanProjectRule(then: owner.memoryResolver())
         let pass = try await b.store.cloudReleaseWaitingProjects()
         #expect(try await b.store.cloudWaitingCount() == 0, "\(pass.line)")

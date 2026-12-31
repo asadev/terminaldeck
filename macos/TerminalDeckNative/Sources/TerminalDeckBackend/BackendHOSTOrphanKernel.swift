@@ -25,7 +25,8 @@ enum BackendHOSTOrphanDarwin {
         guard info.pbi_pid == UInt32(pid) else { throw BackendHOSTOrphanFailure.invalid("The kernel returned another process identity.") }
         return info
     }
-    static func inspect(_ pid: Int32) throws -> BackendHOSTOrphanIdentity? {
+    /// `named` runs between taking the name port and reading it (tests).
+    static func inspect(_ pid: Int32, attempts: Int = 5, named moment: () -> Void = {}) throws -> BackendHOSTOrphanIdentity? {
         guard let before = try bsd(pid) else { return nil }
         // HOSTLOST (9 Oct): a recorded PID now held by ANOTHER user's process is, by birth identity,
         // not the recorded process (whose uid was ours). Report it as what it is — a different
@@ -40,11 +41,15 @@ enum BackendHOSTOrphanDarwin {
         // whether it is the recorded process; without audit words it is never signalled.
         guard named == KERN_SUCCESS else { return identity(before, words: [], zombie: false) }
         defer { mach_port_deallocate(mach_task_self_, port) }
+        moment()
         var token = audit_token_t()
         var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &token) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(port, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count) }
         }
+        // A process that starts its program (exec) or ends just now leaves this port dead, and the read fails with
+        // MACH_SEND_INVALID_DEST. That stopped a new chat from starting (31 Dec). Asked again, the kernel says which.
+        if result != KERN_SUCCESS, attempts > 1 { return try inspect(pid, attempts: attempts - 1) }
         guard result == KERN_SUCCESS, count == 8 else { throw BackendHOSTOrphanFailure.kernel("read the audit process identity", result) }
         let words = withUnsafeBytes(of: &token) { Array($0.bindMemory(to: UInt32.self)) }
         guard let after = try bsd(pid) else { return nil }

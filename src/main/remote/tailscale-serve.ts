@@ -70,7 +70,7 @@ const SERVE_OFF_TIMEOUT_MS = 10_000
  * The reason `serve` sits there, and the reason the timeout above was a
  * misdiagnosis.
  *
- * Measured on `desktop-ddgmncv` — Windows 11 26200, Tailscale 1.102.1, backend
+ * Measured on `desktop-example` — Windows 11 26200, Tailscale 1.102.1, backend
  * Running, elevated — `serve --bg --https=8443 http://127.0.0.1:8443` is not
  * wedged and is not slow. It writes this, immediately, to **stdout**:
  *

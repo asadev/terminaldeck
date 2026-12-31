@@ -9,11 +9,11 @@ td_mac_signing_scope() {
     [[ "$keychain" == "$HOME/Library/Keychains/terminaldeck-signing.keychain-db" ]] || {
         echo 'Mac signing requires the explicit Terminal Deck keychain' >&2; return 1;
     }
-    [[ -r "$HOME/ClaudeAsad/credentials/.terminaldeck-signing-pw" ]] || {
+    [[ -r "$HOME/Terminal Deck/credentials/.terminaldeck-signing-pw" ]] || {
         echo 'Terminal Deck signing password file is missing' >&2; return 1;
     }
     case "$-" in *x*) restore_xtrace=1; set +x ;; esac
-    password="$(cat "$HOME/ClaudeAsad/credentials/.terminaldeck-signing-pw")"
+    password="$(cat "$HOME/Terminal Deck/credentials/.terminaldeck-signing-pw")"
     if ! security unlock-keychain -p "$password" "$keychain" >/dev/null 2>&1; then
         unset password
         (( restore_xtrace == 0 )) || set -x

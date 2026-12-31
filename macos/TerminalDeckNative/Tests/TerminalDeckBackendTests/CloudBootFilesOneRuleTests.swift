@@ -442,16 +442,16 @@ struct CloudBootFilesOneRuleTests {
 
     @Test func theLineCarriesANameAndADateAndNeverAnIdOrAPath() {
         let until = Int64(Date(timeIntervalSince1970: 1_797_206_400).timeIntervalSince1970 * 1000)   // 14 Dec 2026 00:00 UTC
-        let line = CloudVersionReplacedLine(device: "Mac mini", name: CloudVersionReplacedLine.fileName("CLAUDE.md"), project: "iMatch", keptUntil: until,
+        let line = CloudVersionReplacedLine(device: "Mac mini", name: CloudVersionReplacedLine.fileName("CLAUDE.md"), project: "iMaple", keptUntil: until,
                                             itemId: "project|p-123|CLAUDE.md|" + String(repeating: "a", count: 64))
         let utc = TimeZone(identifier: "UTC")!
-        #expect(line.text(timeZone: utc) == "Mac mini's newer CLAUDE.md (iMatch) is in use; this Mac's version is kept until 14 Dec · Show")
+        #expect(line.text(timeZone: utc) == "Mac mini's newer CLAUDE.md (iMaple) is in use; this Mac's version is kept until 14 Dec · Show")
         let bare = CloudVersionReplacedLine(device: "Studio Mac", name: CloudVersionReplacedLine.fileName(".claude/skills/review/SKILL.md"), project: nil,
                                             keptUntil: until, itemId: "x")
         #expect(bare.text(timeZone: utc) == "Studio Mac's newer review skill is in use; this Mac's version is kept until 14 Dec · Show")
         for text in [line.text(timeZone: utc), bare.text(timeZone: utc)] {
             #expect(!text.contains("/") && !text.contains("p-123") && !text.contains("aaaaaaaa") && !text.contains("|"))
         }
-        #expect(line.sentence(timeZone: utc) == "Mac mini's newer CLAUDE.md (iMatch) is in use; this Mac's version is kept until 14 Dec")
+        #expect(line.sentence(timeZone: utc) == "Mac mini's newer CLAUDE.md (iMaple) is in use; this Mac's version is kept until 14 Dec")
     }
 }

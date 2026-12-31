@@ -45,7 +45,7 @@ final class BuiltInSkillsTests: XCTestCase {
             let description = try XCTUnwrap(try BackendAppAgentInventory.frontMatter(text, key: "description"))
             XCTAssertFalse(description.contains("\\\""), "\(name): the description shows clean on the Skills page")
             // Nothing about one person, his paths, accounts or servers.
-            for personal in ["Asad", "imatch", "/Users/", "ClaudeAsad", "Deck Dev", "Hetzner", "Tailscale", "Spacefield", "AED"] {
+            for personal in ["Asad", "/Users/", "Hetzner", "Tailscale", "AED"] {
                 XCTAssertFalse(text.contains(personal), "\(name) mentions \(personal)")
             }
         }

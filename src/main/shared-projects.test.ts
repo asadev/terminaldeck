@@ -438,9 +438,9 @@ describe('his three accounts, as they are on disk', () => {
       mkdirSync(dir, { recursive: true })
       writeFileSync(join(dir, 'theirs.jsonl'), '{"type":"user"}\n')
     }
-    // `asadiqbalonline@gmail.com` — provider codex, whose history is not in
+    // `owner.account@example.com` — provider codex, whose history is not in
     // this shape at all.
-    const codex: Profile = { ...account('asadiqbalonline-gmail-com-2'), provider: 'codex' }
+    const codex: Profile = { ...account('owner-account-example-com-2'), provider: 'codex' }
     mkdirSync(codex.configDir, { recursive: true })
     // And his own install, which is the shared history rather than a link to it.
     const own: Profile = { ...account('system-claude'), configDir: join(home, '.claude'), system: true }
@@ -448,7 +448,7 @@ describe('his three accounts, as they are on disk', () => {
     const result = adoptSharedHistory([kiwi, codex, own])
 
     expect(result.joined).toEqual(['examplemail-gmail-com'])
-    expect(result.left).toEqual(['asadiqbalonline-gmail-com-2'])
+    expect(result.left).toEqual(['owner-account-example-com-2'])
     expect(result.already).toEqual(['system-claude'])
     expect(result.failed).toEqual([])
 

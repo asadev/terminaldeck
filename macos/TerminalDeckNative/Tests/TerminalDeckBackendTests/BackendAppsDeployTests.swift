@@ -346,7 +346,7 @@ final class BackendAppsDeployTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(try BackendAppsDeploySource(source).branch)
         XCTAssertThrowsError(try BackendAppsDeploySource(source.setting("branch", .object([.init("apiKey", .string("secret"))]))))
         XCTAssertThrowsError(try BackendAppsDeploySource(source.setting("repository", .string("../.."))))
-        XCTAssertFalse(BackendAppsDeploy.privateIPv4("178.105.239.176"))
+        XCTAssertFalse(BackendAppsDeploy.privateIPv4("198.51.100.175"))
         XCTAssertFalse(BackendAppsDeploy.privateIPv4("172.19.0.3; rm -rf /"))
     }
 }
@@ -397,7 +397,7 @@ private actor BackendAppsDeployFake {
         let o = BackendAppsValidation.object
         let old = o([("id", .string("terminaldeck-deploy-old")), ("imageTag", .string("terminaldeck/demo:terminaldeck-deploy-old")),
                      ("imageId", .string(Self.oldImage)), ("containerId", .string(Self.previousID)), ("upstream", .string("172.19.0.2")),
-                     ("port", .number(8080)), ("domains", .array([.string("demo.178-105-239-176.sslip.io")])),
+                     ("port", .number(8080)), ("domains", .array([.string("demo.198-51-100-175.sslip.io")])),
                      ("status", .string("running")), ("createdAt", .number(1))])
         record = o([("id", .string("demo")), ("name", .string("Demo")), ("kind", .string("app")), ("status", .string("running")),
                     ("activeDeploymentId", .string("terminaldeck-deploy-old")), ("deployments", .array([old])), ("autoDeploy", .bool(true)),
@@ -428,7 +428,7 @@ private actor BackendAppsDeployFake {
         let runtime = BackendAppsRuntime(execute: { _, command, stdin, _, _ in try await self.execute(command, stdin) },
                                         docker: { _, method, path, data in try await self.docker(method, path, data) },
                                         caddy: { _, method, path, data in try await self.caddy(method, path, data) },
-                                        githubCredential: { _ in credential }, serverAddresses: { _ in ["178.105.239.176"] }, recovery: recovery, now: { 123_000 })
+                                        githubCredential: { _ in credential }, serverAddresses: { _ in ["198.51.100.175"] }, recovery: recovery, now: { 123_000 })
         return .init(runtime: runtime, store: .init(runtime: runtime), caddy: .init(runtime: runtime))
     }
     func execute(_ command: String, _ data: Data?, captured: Bool = false) throws -> BackendServersRunResult {
@@ -574,7 +574,7 @@ private actor BackendAppsDeployFake {
     private func response(_ value: NativeRPCValue, status: Int = 200) throws -> BackendAppsHTTPResponse { .init(status: status, body: try value.encodedJSON()) }
     private static func route(ip: String) -> NativeRPCValue {
         let o = BackendAppsValidation.object
-        return o([("@id", .string("terminaldeck-demo")), ("match", .array([o([("host", .array([.string("demo.178-105-239-176.sslip.io")]))])])),
+        return o([("@id", .string("terminaldeck-demo")), ("match", .array([o([("host", .array([.string("demo.198-51-100-175.sslip.io")]))])])),
                   ("handle", .array([o([("handler", .string("reverse_proxy")), ("upstreams", .array([o([("dial", .string(ip + ":8080"))])]))])]))])
     }
 }

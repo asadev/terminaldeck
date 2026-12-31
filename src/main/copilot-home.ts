@@ -38,7 +38,7 @@
  * > folder — we need to keep it in the app."*
  *
  * Two failures. A chosen folder's own instructions would be overwritten or fought
- * with — `~/ClaudeAsad/CLAUDE.md` is four thousand characters of somebody's
+ * with — `~/ClaudeHome/CLAUDE.md` is four thousand characters of somebody's
  * assistant, and it is the reason they would choose that folder. And **any**
  * session started in that directory reads a `CLAUDE.md` there: an ordinary
  * terminal, one from the sidebar, one a routine started. Identity kept on disk is

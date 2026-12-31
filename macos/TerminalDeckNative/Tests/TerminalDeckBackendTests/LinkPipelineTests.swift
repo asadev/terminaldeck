@@ -936,7 +936,7 @@ struct LinkPipelineTests {
                     "candidate:1 1 udp 2122260223 127.000.000.001x 9 typ host", "candidate:1 1 udp 2122260223 evil/host.local 9 typ host"] {
             #expect(!BackendLinkCandidate.usable(bad) && !PeerLink.usableRemote(bad), "\(bad)")
         }
-        for good in ["candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host", "candidate:2 1 udp 1686052607 94.200.1.2 61000 typ srflx raddr 0.0.0.0 rport 0",
+        for good in ["candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host", "candidate:2 1 udp 1686052607 203.0.113.5 61000 typ srflx raddr 0.0.0.0 rport 0",
                      "candidate:3 1 udp 2122260223 4f1c2a3b-1111-2222-3333-444455556666.local 50000 typ host", "candidate:4 1 udp 41885439 2606:4700::1 3478 typ relay"] {
             #expect(BackendLinkCandidate.usable(good) && PeerLink.usableRemote(good), "\(good)")
         }

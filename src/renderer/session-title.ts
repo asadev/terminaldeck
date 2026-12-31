@@ -273,7 +273,7 @@ export function distinguishingIdLength(ids: readonly string[]): number {
  * returns the *whole* path for `C:\Users\Kiwi\Projects\app`, so every surface
  * that asks this for a name — a project row, a tab's qualifier, the folder on a
  * held session's row, the "in <folder>" line in two pickers — printed a full
- * Windows path where a word belongs. Seen on `DESKTOP-DDGMNCV` on 2026-08-17, in
+ * Windows path where a word belongs. Seen on `DESKTOP-EXAMPLE` on 2026-08-17, in
  * a rail 264px wide.
  *
  * A backslash is a legal character in a POSIX directory name, so this is not

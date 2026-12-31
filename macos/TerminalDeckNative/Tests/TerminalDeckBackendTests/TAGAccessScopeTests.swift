@@ -37,7 +37,7 @@ import TerminalDeckNativeCore
     func testEveryScopeRequestIsRefusedWithoutACardAndChangesNothing() async throws {
         let r = try await rig { _ in XCTFail("no card may be shown"); return true }
         let servers = BackendServersStore(dataRoot: r.root.appendingPathComponent("servers"), policy: .init(mayRead: true, mayWrite: true))
-        let server = try servers.add(.init(name: "iMatch", address: "100.86.183.128", username: "admin"))
+        let server = try servers.add(.init(name: "iMaple", address: "100.100.100.15", username: "admin"))
         try await r.requests.setServerStore(servers)
         let c = await caller(r)
         XCTAssertEqual(c.tiers, [.read]); XCTAssertFalse(c.tasks); XCTAssertEqual(c.askFirst, false)
@@ -45,7 +45,7 @@ import TerminalDeckNativeCore
         XCTAssertEqual(policy?.tool.tier, .read); XCTAssertEqual(policy?.keyRequiresTasks, false)
         XCTAssertTrue(policy?.visible(to: nil, caller: c) == true)
         let asks = [arguments("tasks"), arguments("work"), arguments("full"),
-                    NativeRPCValue.object([.init("scope", .string("server")), .init("serverId", .string(server.id)), .init("reason", .string("Read my iMatch Docker status"))])]
+                    NativeRPCValue.object([.init("scope", .string("server")), .init("serverId", .string(server.id)), .init("reason", .string("Read my iMaple Docker status"))])]
         for (index, args) in asks.enumerated() {
             if index > 0 { r.clock.advance(600_000) }   // past the request guard
             let result = await r.control.call(name: "access_request_scope", arguments: args, options: .init(caller: c))

@@ -10,7 +10,7 @@ import TerminalDeckNativeCore
 /// environment, no files. Each `sample()` measures the change since the previous one, so the first answer has no CPU.
 ///
 /// "What's using it" groups processes the way a person names them: a Terminal Deck session (and everything it
-/// started) by its project and title ("Deck Dev · build"), an app by its bundle name (every helper of Chrome is
+/// started) by its project and title ("Deck Lab · build"), an app by its bundle name (every helper of Chrome is
 /// "Google Chrome"), anything else by its process name.
 public actor BackendSystemActivity {
     /// A running session's top process and the name it is shown by.

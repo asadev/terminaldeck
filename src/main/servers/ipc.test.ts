@@ -519,7 +519,7 @@ describe('a terminal that can drive the browser window attached to it', () => {
           {
             id: 's1',
             name: 'Office PC',
-            address: '100.69.56.25',
+            address: '100.100.100.10',
             port: 2222,
             username: 'asad',
             credential: 'password',

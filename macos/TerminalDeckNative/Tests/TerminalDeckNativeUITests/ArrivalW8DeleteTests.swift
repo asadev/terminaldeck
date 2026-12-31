@@ -591,9 +591,30 @@ struct ArrivalW8DeleteTests {
       let number = head + 1
       try await save(ArrivalW8DeleteTests.generation(number, entries: entries, intent: intent))
       let answer = try capability(number).answer
-      return .init(requestId: answer.requestId, generation: answer.generation,
+      let receipt = ArrivalIndexPublished(requestId: answer.requestId, generation: answer.generation,
         parentGeneration: try .init(number - 1), descriptorHash: answer.descriptorHash, inventory: answer.inventory,
         sequence: try .init(number), committedAt: ArrivalW8DeleteTests.now)
+      let request = ArrivalPublishIndexRequest(requestId: answer.requestId, scope: "account", projectId: nil,
+        parentGeneration: try .init(number - 1), descriptorHash: answer.descriptorHash, indexBundleIds: answer.indexBundleIds,
+        inventory: answer.inventory, signature: answer.signature, members: answer.members, deleteIntent: intent)
+      accepted[answer.requestId] = .init(pending: .init(subject: ArrivalB9Fixtures.subject, observationHash: String(repeating: "0", count: 64),
+        request: request, recipients: BackendArrivalCatalogPublisher.intendedRecipients), receipt: receipt)
+      return receipt
+    }
+    /// The common publisher's receipts (needed for every delete since 26 Nov), kept in memory here.
+    private var accepted: [String: BackendArrivalCatalogPublisher.Accepted] = [:]
+    func accepted(_ requestId: String) -> BackendArrivalCatalogPublisher.Accepted? { accepted[requestId] }
+    func accepted(for recipient: BackendArrivalCatalogPublisher.Recipient) -> BackendArrivalCatalogPublisher.Accepted? {
+      accepted.values.first { $0.pending.recipients.contains(recipient) }
+    }
+    nonisolated func publisher() throws -> BackendArrivalCatalogPublisher {
+      var journal = BackendArrivalCatalogPublisher.Journal(load: { nil }, save: { _ in }, clear: { _ in })
+      journal.accepted = { await self.accepted($0) }
+      journal.findAccepted = { await self.accepted(for: $0) }
+      journal.acknowledge = { _, _ in }
+      return try .init(subject: ArrivalB9Fixtures.subject, deviceId: ArrivalW8DeleteTests.device, expectedKinds: [],
+        ports: .init(current: { true }, read: { nil }, exhaustive: { true }, seal: { _, _, _, _ in throw ArrivalFailure.unavailable },
+          sign: { _ in throw ArrivalFailure.unavailable }, publish: { _ in throw ArrivalFailure.unavailable }), journal: journal)
     }
   }
 
@@ -794,13 +815,14 @@ struct ArrivalW8DeleteTests {
         useVersion: { _, _ in throw BackendArrivalW8Delete.Failure.missingWriterLease })
       let choices = root.appendingPathComponent("sync-choices.json")
       let coordinator = BackendArrivalW8Delete(subject: ArrivalB9Fixtures.subject, deviceId: ArrivalW8DeleteTests.device, lifetime: lifetime,
-        ports: .init(check: { try lifetime.check() },
+        ports: try .init(check: { try lifetime.check() },
           syncEnabled: { _ in CloudSyncChoices.load(choices).isOn(.codeBackup) },
           mark: { try await owner.arrivalW8Mark($0, lease: $1) },
           target: { entry in .init(item: ArrivalW8DeleteTests.item(id: entry.recordId)) },
           owners: { [:] }, manuals: { duplicateManual ? [manual, manual] : [manual] },
           history: { try await state.read($0, $1) }, publish: { try await state.publish($0, $1) },
-          sourceChanged: { await state.sourceChanged($0) }, macName: { _ in "Fixture Mac" }, now: { ArrivalW8DeleteTests.now }))
+          sourceChanged: { await state.sourceChanged($0) }, macName: { _ in "Fixture Mac" }, now: { ArrivalW8DeleteTests.now })
+          .withPublicationAcknowledgements(state.publisher()))
       try await coordinator.accept(entries: [ArrivalW8DeleteTests.entry()], projectId: nil, complete: true)
       if !duplicateManual { try await coordinator.start() }
       return .init(root: root, owner: owner, state: state, coordinator: coordinator, lifetime: lifetime)

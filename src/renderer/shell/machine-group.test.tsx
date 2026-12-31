@@ -11,9 +11,9 @@ import { StoreProvider, type Project } from '../state/store'
  * The machine group in the rail, and the three things he asked for on
  * 2026-08-18.
  *
- * The screen he was looking at: a `DESKTOP-DDGMNCV` heading with a monitor
+ * The screen he was looking at: a `DESKTOP-EXAMPLE` heading with a monitor
  * glyph, and **every session row under it wearing the same monitor glyph**, with
- * a "New session on DESKTOP-DDGMNCV" row bolted underneath the list.
+ * a "New session on DESKTOP-EXAMPLE" row bolted underneath the list.
  *
  *   1. *"You don't need to give icon of the remote next to all of them — only
  *      above there, next to the PC, the remote device."* The rows below take the
@@ -50,7 +50,7 @@ const REMOTE: WorkspaceTab[] = [
     label: 'Fix the parser',
     status: 'working',
     projectPath: 'C:\\Users\\asad\\site',
-    machine: { id: MACHINE_ID, name: 'DESKTOP-DDGMNCV' },
+    machine: { id: MACHINE_ID, name: 'DESKTOP-EXAMPLE' },
     closable: true,
   },
   {
@@ -59,7 +59,7 @@ const REMOTE: WorkspaceTab[] = [
     label: 'Session 2',
     status: 'idle',
     projectPath: 'C:\\Users\\asad\\site',
-    machine: { id: MACHINE_ID, name: 'DESKTOP-DDGMNCV' },
+    machine: { id: MACHINE_ID, name: 'DESKTOP-EXAMPLE' },
     closable: true,
   },
 ]
@@ -67,7 +67,7 @@ const REMOTE: WorkspaceTab[] = [
 function machineGroup(overrides: Partial<SidebarMachine> = {}): SidebarMachine {
   return {
     machineId: MACHINE_ID,
-    name: 'DESKTOP-DDGMNCV',
+    name: 'DESKTOP-EXAMPLE',
     sessions: REMOTE,
     canClose: true,
     ...overrides,
@@ -199,10 +199,10 @@ describe('the machine heading is the project heading', () => {
 
   it('offers New session and Delete on the machine, in the rail', () => {
     const html = rail()
-    expect(html).toContain('New session on DESKTOP-DDGMNCV')
+    expect(html).toContain('New session on DESKTOP-EXAMPLE')
     // *"Instead of saying close just say delete"* — 2026-08-27. The object was
     // already the sessions rather than the machine, so only the verb moved.
-    expect(html).toContain('Delete the sessions on DESKTOP-DDGMNCV')
+    expect(html).toContain('Delete the sessions on DESKTOP-EXAMPLE')
   })
 
   it('never prints a keyboard shortcut on the machine’s New session', () => {
@@ -211,7 +211,7 @@ describe('the machine heading is the project heading', () => {
     // somewhere else — the same class of untruth as a folder chip that opens
     // nothing.
     const html = rail()
-    const button = /<button[^>]*aria-label="New session on DESKTOP-DDGMNCV"[^>]*>/.exec(html)?.[0]
+    const button = /<button[^>]*aria-label="New session on DESKTOP-EXAMPLE"[^>]*>/.exec(html)?.[0]
     expect(button, 'the machine’s New session button has changed shape').toBeTruthy()
     expect(button).not.toMatch(/⌘|Ctrl/)
   })
@@ -240,7 +240,7 @@ describe('the machine heading is the project heading', () => {
     // nothing.
     const html = rail({ machines: [machineGroup({ canClose: false })] })
     const button =
-      /<button[^>]*aria-label="Delete the sessions on DESKTOP-DDGMNCV"[^>]*>/.exec(html)?.[0] ?? ''
+      /<button[^>]*aria-label="Delete the sessions on DESKTOP-EXAMPLE"[^>]*>/.exec(html)?.[0] ?? ''
     expect(button).toContain('aria-disabled="true"')
     expect(button).toContain('cannot end sessions from here')
   })
@@ -251,7 +251,7 @@ describe('a remote row says where it is, in its hover and nowhere else', () => {
     // The line carries the name and nothing else — that is what taking the mark
     // off every row means. The fact has to survive somewhere, and the hover is
     // where the rail already puts the account when the line runs out of room.
-    expect(rail()).toContain('Fix the parser — C:\\Users\\asad\\site on DESKTOP-DDGMNCV')
+    expect(rail()).toContain('Fix the parser — C:\\Users\\asad\\site on DESKTOP-EXAMPLE')
   })
 
   it('says that the machine survives the close, wherever the close now lives', () => {
@@ -287,7 +287,7 @@ describe('a remote row says where it is, in its hover and nowhere else', () => {
 
     // The row still says which machine it belongs to, in the one place it ever
     // did — its own tooltip.
-    expect(rail()).toContain('on DESKTOP-DDGMNCV')
+    expect(rail()).toContain('on DESKTOP-EXAMPLE')
   })
 
   it('offers no rename on a remote row whose machine cannot take one', () => {

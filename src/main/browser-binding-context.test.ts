@@ -242,13 +242,13 @@ describe('what the agent is told is what is true', () => {
       title: 'Orders',
       url: 'http://localhost:3000/orders',
       hostMachineId: 'm-desktop',
-      hostMachineName: 'DESKTOP-DDGMNCV',
+      hostMachineName: 'DESKTOP-EXAMPLE',
     })
 
     const answered = await knock(endpoint, 'UserPromptSubmit', 's1')
 
     expect(answered.context).toContain(
-      'B1 — Orders — http://localhost:3000/orders — served by DESKTOP-DDGMNCV',
+      'B1 — Orders — http://localhost:3000/orders — served by DESKTOP-EXAMPLE',
     )
   })
 

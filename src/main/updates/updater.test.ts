@@ -174,7 +174,7 @@ const WIN_EXEC = 'C:\\Users\\Kiwi\\AppData\\Local\\Programs\\Terminal Deck\\Term
 const WIN_FEED = 'C:\\Users\\Kiwi\\AppData\\Local\\Programs\\Terminal Deck\\resources\\app-update.yml'
 
 /**
- * The installed Windows build, as it is on `desktop-ddgmncv`.
+ * The installed Windows build, as it is on `desktop-example`.
  *
  * The real paths from the real machine, because the point of these cases is the
  * difference between the installed artifact and the portable one, and a made-up
@@ -589,7 +589,7 @@ describe('state transitions', () => {
   })
 
   it('installs silently and comes back, because the button said Restart', () => {
-    // Watched failing on desktop-ddgmncv with the library's defaults: the app
+    // Watched failing on desktop-example with the library's defaults: the app
     // quit, the NSIS setup sat on a page nobody could click for fifty seconds,
     // `Terminal Deck.exe` was still 0.1.5.0 and no app was running. With `/S`
     // and `--force-run` the same staged installer put 0.1.6.0 in place and the

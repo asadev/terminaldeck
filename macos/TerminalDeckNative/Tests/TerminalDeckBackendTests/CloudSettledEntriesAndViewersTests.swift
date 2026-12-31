@@ -172,7 +172,7 @@ struct CloudSettledEntriesAndViewersTests {
         let now = Self.t1826
         let mini = Self.stale[0], phone = Self.stale[1], browser = Self.stale[2]
         var devices = [w.device(Self.book, added: 1, seen: now, display: "Asad's MacBook Pro"),
-                       w.device(mini, added: 1, seen: now - 60_000, display: "Asad's Mac mini", label: "imatch-mac-mini.local"),
+                       w.device(mini, added: 1, seen: now - 60_000, display: "Asad's Mac mini", label: "imaple-mac-mini.local"),
                        w.device(phone, added: 1, seen: now - 3_600_000, display: "TD iPhone", platform: .ios, role: "viewer", label: "TD iPhone"),
                        w.device(browser, added: 1, seen: now - 120_000, display: "Web", platform: .web, role: "viewer", label: "Web")]
         devices[1].lastPulledSeq = CloudSequence(10); devices[1].lastPulledAt = now - 10_000

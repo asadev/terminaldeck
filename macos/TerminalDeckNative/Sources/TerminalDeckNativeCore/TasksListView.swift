@@ -150,8 +150,8 @@ public enum TaskList {
     /// row opens its details but its ring, status, dates, tags, drag and menus stay still.
     public static func editableInList(_ task: TaskRow) -> Bool { task.local }
 
-    /// The one quiet mark on a task that came from a connected system: "From iLoop" (the connection's name) on the
-    /// Mac it reached, "From iLoop, on Mac mini" on a copy; nil on his own tasks.
+    /// The one quiet mark on a task that came from a connected system: "From iLeaf" (the connection's name) on the
+    /// Mac it reached, "From iLeaf, on Mac mini" on a copy; nil on his own tasks.
     public static func source(_ task: TaskRow, connections: [CrmConnection]) -> String? {
         guard !task.local else { return nil }
         if let copy = task.copyFrom, !copy.isEmpty { return copy }

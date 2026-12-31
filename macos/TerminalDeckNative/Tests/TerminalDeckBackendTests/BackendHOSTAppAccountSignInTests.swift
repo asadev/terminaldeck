@@ -32,6 +32,26 @@ final class BackendHOSTAppAccountSignInTests: XCTestCase, @unchecked Sendable {
         addTeardownBlock { await state.close(); try? FileManager.default.removeItem(at: root) }
         return .init(configuration: configuration, owner: owner, signer: signer)
     }
+    /// 31 Dec: a saved account that names the data folder through its link is still this app's; one that is a link is not.
+    func testAccountsOfADataFolderBehindALinkStayOwned() throws {
+        let root = URL(fileURLWithPath: "/private/tmp/LinkOwned-" + UUID().uuidString), kept = root.appendingPathComponent("kept"), link = root.appendingPathComponent("link")
+        let outside = root.appendingPathComponent("outside")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        for one in [kept.appendingPathComponent("account-logins/a"), outside] { try FileManager.default.createDirectory(at: one, withIntermediateDirectories: true) }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: kept)
+        try FileManager.default.createSymbolicLink(at: kept.appendingPathComponent("account-logins/b"), withDestinationURL: outside)
+        let configuration = try BackendAccountConfiguration(dataDirectory: kept, homeDirectory: root, appName: "Link fixture", appID: "terminaldeck",
+            helperExecutable: URL(fileURLWithPath: "/usr/bin/true"), inheritedEnvironment: [:])
+        func owned(_ path: String) -> Bool {
+            BackendAccountSignInStorage.ownsFolder(.init(id: "x", name: "x", provider: "claude", configDir: path, system: false, color: "", createdAt: 0), configuration: configuration)
+        }
+        for base in [kept.path, link.path] {
+            XCTAssertTrue(owned(base + "/account-logins/a"), base)
+            XCTAssertFalse(owned(base + "/account-logins/b"), base)
+            XCTAssertFalse(owned(base + "/account-logins/a/deeper"), base)
+        }
+        XCTAssertFalse(owned(outside.path))
+    }
     func testMissingBinaryDoesNotCreateAccountOrFolder() async throws {
         let f = try await fixture(installed: false)
         do { _ = try await f.call("profiles:add-signin", [.object([.init("provider", .string("claude")), .init("name", .string("Missing"))])]); XCTFail("Missing AI must refuse.") } catch {}
@@ -201,12 +221,12 @@ final class BackendHOSTAppAccountSignInTests: XCTestCase, @unchecked Sendable {
     }
     func testAddAccountFreesANameThatAnAccountSignedInAsAnotherLoginCarried() async throws {
         let f = try await fixture()
-        try await savedLogin(f, id: "app-imatch", name: "app.imatch.ae@gmail.com", email: "app.imatch.ae@gmail.com")
-        try await savedLogin(f, id: "imza", name: "imzapremium@gmail.com", email: "app.imatch.ae@gmail.com")
-        let added = try await f.call("profiles:add-signin", [.object([.init("provider", .string("claude")), .init("name", .string("imzapremium@gmail.com"))])])
+        try await savedLogin(f, id: "app-imaple", name: "first.login@example.com", email: "first.login@example.com")
+        try await savedLogin(f, id: "shop", name: "other.one@example.com", email: "first.login@example.com")
+        let added = try await f.call("profiles:add-signin", [.object([.init("provider", .string("claude")), .init("name", .string("other.one@example.com"))])])
         let renames = await f.owner.renames
-        XCTAssertEqual(renames, ["imzapremium@gmail.com→app.imatch.ae@gmail.com (second copy)"])
-        XCTAssertEqual(added["accountName"].string, "imzapremium@gmail.com")
+        XCTAssertEqual(renames, ["other.one@example.com→first.login@example.com (second copy)"])
+        XCTAssertEqual(added["accountName"].string, "other.one@example.com")
         _ = try await f.call("profiles:signin-cancel", [.string(try XCTUnwrap(added["flow"].string))])
     }
     // 4 Nov: Sign in on this Mac's own login runs Claude Code's own sign-in (browser), never a new chat, only after

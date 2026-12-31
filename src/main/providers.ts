@@ -482,7 +482,7 @@ export const WSL_FOUND_PREFIX = 'agent-found:'
  *
  * ## The exit status is not the answer, and reading it as one hid a whole distro
  *
- * Measured on `DESKTOP-DDGMNCV` on 2026-08-17, running this exact command line
+ * Measured on `DESKTOP-EXAMPLE` on 2026-08-17, running this exact command line
  * by hand against the machine's own Ubuntu-24.04:
  *
  *     stdout: "agent-found:claude\n"

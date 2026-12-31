@@ -2197,7 +2197,7 @@ describe('taking the active tab off the bar', () => {
       id: MACHINE_TAB,
       kind: 'session',
       label: 'AAAA',
-      machine: { id: 'm-1', name: 'DESKTOP-DDGMNCV' },
+      machine: { id: 'm-1', name: 'DESKTOP-EXAMPLE' },
       closable: true,
     },
     {

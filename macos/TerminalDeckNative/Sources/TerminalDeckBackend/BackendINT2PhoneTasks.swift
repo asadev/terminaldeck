@@ -2,12 +2,12 @@ import Foundation
 import TerminalDeckNativeCore
 
 /**
- * The phone's task screens, made as iLoop's My Work and task page (Tasks seat, iOS batch 1, 27 Oct 2026).
+ * The phone's task screens, made like another project's My Work and task page (Tasks seat, iOS batch 1, 27 Oct 2026).
  *
  * What the `tasks` panel adds for them, on top of the rows and actions it always sent:
  *  - every task row carries `meta`, the task's own words as data (status, priority, dates, who has it and what
  *    kind they are, tags, board, type, whether an agent works it), so the phone sorts, groups, filters and tints
- *    the list the way iLoop does without opening each task;
+ *    the list the way that project does without opening each task;
  *  - the list offers three quick actions on the panel itself — tick (`quick_status`), snooze (`quick_due`) and
  *    Trash (`quick_delete`) — each naming its task in a field, so two hundred rows do not each carry a form;
  *  - a task's own page (`scope: task:<id>`) is the task row with every action the page offers, then its parts as
@@ -108,7 +108,7 @@ public enum BackendINT2PhoneTasks {
 
     static func priorityChoices() -> [(id: String, label: String)] { [("", "None")] + priorities.map { ($0, $0) } }
 
-    /// The New task form's extra fields (iLoop's composer): status, priority, the two dates and who does it.
+    /// The New task form's extra fields (that project's composer): status, priority, the two dates and who does it.
     static func createFields(statuses: [String], agents: [V]) -> [V] {
         [field("status", "Status", value: "To-Do", choices: statusChoices(statuses)),
          field("priority", "Priority", choices: priorityChoices()),
@@ -182,7 +182,7 @@ public enum BackendINT2PhoneTasks {
         return (ActivityFeedRules.partsText(parts), ActivityFeedRules.category(activity.kind)?.rawValue)
     }
 
-    /// A field's value in a few words (the page shows it read-only, as iLoop does).
+    /// A field's value in a few words (the page shows it read-only, as that project does).
     static func fieldDisplay(_ value: V) -> String {
         switch value {
         case .string(let text): return text.isEmpty ? "—" : String(text.prefix(120))

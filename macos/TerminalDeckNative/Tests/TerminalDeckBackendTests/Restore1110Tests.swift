@@ -90,9 +90,9 @@ struct Restore1110OpenTabsTests {
     @Test func anEmptyAITabNobodyUsedSinceItStartedDoesNotComeBackAgain() async throws {
         try await BackendFoundationTestsS5SessionsWithWorld { world in
             let started = now - 50 * hour
-            let unused = row(try world.folder("imatch"), "k-unused", provider: "codex", extra: [
+            let unused = row(try world.folder("imaple"), "k-unused", provider: "codex", extra: [
                 .init(NativeOpenSessionLedger.startedAtKey, .number(started)), .init(NativeOpenSessionLedger.activityKey, .number(started + 5_000))])
-            let used = row(try world.folder("imatch-ios"), "k-used", provider: "codex", extra: [
+            let used = row(try world.folder("imaple-ios"), "k-used", provider: "codex", extra: [
                 .init(NativeOpenSessionLedger.startedAtKey, .number(started)), .init(NativeOpenSessionLedger.activityKey, .number(started + 10 * 60_000))])
             let run = try await Restore1110Run(world, rows: [unused, used], stamps: ["k-unused": now, "k-used": now])
             let result = try await run.coordinator.restore()
@@ -154,7 +154,7 @@ struct Restore1110ConversationTests {
     @Test func theHintReadsTheNewestMatchingSessionMemoryRecordWithATranscript() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("restore1110-hint-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let cwd = "/Users/someone/Deck Dev", folder = NativeTranscriptPaths.encodeProjectPath(cwd)
+        let cwd = "/Users/someone/Deck Lab", folder = NativeTranscriptPaths.encodeProjectPath(cwd)
         func record(_ name: String, id: String, agent: String?, at: Double, transcript: Bool) throws {
             let dir = root.appendingPathComponent(name); try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let path = root.appendingPathComponent("projects/\(folder)/\(id).jsonl")
@@ -200,10 +200,10 @@ struct Restore1110ConversationTests {
 @Suite("Restore 1110: each tab on its own account, agent and project")
 struct Restore1110AccountTests {
     @Test func aSavedTabRecordsItsProjectWhoOpenedItAndWhenItStarted() {
-        var input = BackendCreateSessionInput(cwd: "/w/imatch", provider: "claude"); input.projectId = "imatch"; input.origin = .copilot
-        let meta = BackendFoundationTestsSessionsFixtures.meta("s1", cwd: "/w/imatch")
+        var input = BackendCreateSessionInput(cwd: "/w/imaple", provider: "claude"); input.projectId = "imaple"; input.origin = .copilot
+        let meta = BackendFoundationTestsSessionsFixtures.meta("s1", cwd: "/w/imaple")
         let saved = BackendNativeLedger.savedLaunch(meta, input: input, deviceKey: nil)
-        #expect(saved["projectId"].string == "imatch")
+        #expect(saved["projectId"].string == "imaple")
         #expect(saved[NativeOpenSessionLedger.openedByKey].string == "hoot")
         #expect(saved[NativeOpenSessionLedger.startedAtKey].number == meta.createdAt)
         #expect(BackendNativeLedger.openedBy(BackendCreateSessionInput(cwd: "/w", provider: "claude"), restoring: true) == "restore")
@@ -215,10 +215,10 @@ struct Restore1110AccountTests {
         let store = NativeStateStore(initialState: NativeStateStore.defaults)
         let ledger = try await BackendNativeLedger.activate(store: store)
         try await store.ledgerNote("s1", saved: row("/w", "k1", provider: "claude", extra: [.init("profileId", .string("asad"))]))
-        var meta = BackendFoundationTestsSessionsFixtures.meta("s1", cwd: "/w"); meta.profileId = "imatch"; meta.homeProfileId = "asad"
+        var meta = BackendFoundationTestsSessionsFixtures.meta("s1", cwd: "/w"); meta.profileId = "imaple"; meta.homeProfileId = "asad"
         await ledger.followAccount(meta)
         let saved = try await store.ledgerGet("s1")
-        #expect(saved["profileId"].string == "imatch"); #expect(saved["homeProfileId"].string == "asad")
+        #expect(saved["profileId"].string == "imaple"); #expect(saved["homeProfileId"].string == "asad")
     }
     @Test func aSwitchedTabComesBackOnItsLoginAccountsOwnFolderWhenItsChatIsVisibleThere() async throws {
         try await BackendFoundationTestsS5SessionsWithWorld { world in

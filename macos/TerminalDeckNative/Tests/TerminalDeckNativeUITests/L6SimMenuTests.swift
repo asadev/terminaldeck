@@ -192,7 +192,7 @@ final class L6SimMenuTests: XCTestCase {
 
     @MainActor private func render<V: View>(_ view: V, dark: Bool, size: CGSize, name: String) throws {
         let output = URL(fileURLWithPath: ProcessInfo.processInfo.environment["L6SIM_RENDER_OUTPUT"] ??
-            "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10/built.noindex")
+            NSTemporaryDirectory() + "built.noindex")
         XCTAssertTrue(output.lastPathComponent.hasSuffix(".noindex"))
         let appearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
         let host = NSHostingView(rootView: AnyView(view.frame(width: size.width, height: size.height)

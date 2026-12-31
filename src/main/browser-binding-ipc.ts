@@ -549,7 +549,7 @@ function menuRow(lead: string, said: string): string {
  * How a machine is named in a menu heading. Empty id means this computer.
  *
  * By its hostname, like every other heading on the same menu. It read "This
- * computer" above a group whose sibling heading read "DESKTOP-DDGMNCV", which is
+ * computer" above a group whose sibling heading read "DESKTOP-EXAMPLE", which is
  * one phrase among names in a list whose whole job is telling machines apart —
  * the same shape that had three different computers all called "This machine" on
  * the browser bar: *"I don't know what to trust."*

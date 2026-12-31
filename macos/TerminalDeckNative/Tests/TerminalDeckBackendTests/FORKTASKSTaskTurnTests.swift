@@ -90,10 +90,10 @@ final class FORKTASKSTaskTurnTests: XCTestCase {
 
     func testARealTaskNamesItsProjectAndAgentsAndIsNotCalledEmpty() {
         let brief = Brief.hootAssigned(title: "Fix the login page", taskID: "key-1:77", body: "It throws on an empty password.\nKeep the old error text.",
-                                       project: Brief.projectLine(name: "iMatch", folder: "/work/imatch"), givenBy: "u-asad, through the CRM",
+                                       project: Brief.projectLine(name: "iMaple", folder: "/work/imaple"), givenBy: "u-asad, through the CRM",
                                        agents: ["Builder (builder)", "Tester (tester, paused)"], local: false)
         XCTAssertFalse(brief.contains("no real work"))
-        XCTAssertTrue(brief.contains("Project: iMatch (folder /work/imatch)"))
+        XCTAssertTrue(brief.contains("Project: iMaple (folder /work/imaple)"))
         XCTAssertTrue(brief.contains("> It throws on an empty password.\n> Keep the old error text."))
         XCTAssertTrue(brief.contains("tasks_delegate: Builder (builder), Tester (tester, paused)."))
         XCTAssertTrue(brief.contains("to the CRM this task came from"))
@@ -109,10 +109,10 @@ final class FORKTASKSTaskTurnTests: XCTestCase {
 
     func testATaskGivenToHootIsATaskTurnAndItsAnswerIsItsCommentOnTheTask() async throws { try await F.withFixture { rig in
         let hoot = await Self.bind(rig)
-        await rig.engine.setProjectNames { _ in "iMatch" }
+        await rig.engine.setProjectNames { _ in "iMaple" }
         await hoot.answer("This task only says Hi. What would you like me to do?")
         await hoot.hold()
-        let task = try await Self.make(rig, title: "test", text: "Hi", to: "hoot", in: "/work/imatch")
+        let task = try await Self.make(rig, title: "test", text: "Hi", to: "hoot", in: "/work/imaple")
         // Hoot has it and is working: the same cue any assignee gets, and the thread's "is writing" proof.
         await hoot.arrived()
         let working = try await rig.record(task.id)
@@ -126,7 +126,7 @@ final class FORKTASKSTaskTurnTests: XCTestCase {
         XCTAssertTrue(told.isEmpty); XCTAssertEqual(turns.count, 1)
         XCTAssertEqual(turns[0].taskID, task.id); XCTAssertEqual(turns[0].title, "test"); XCTAssertEqual(turns[0].body, "Hi")
         XCTAssertTrue(turns[0].brief.contains("\n\n> Hi\n\n")); XCTAssertTrue(turns[0].brief.contains("Task id: \(task.id)\n"))
-        XCTAssertTrue(turns[0].brief.contains("Project: iMatch (folder /work/imatch)")); XCTAssertTrue(turns[0].brief.contains("Given by: the owner"))
+        XCTAssertTrue(turns[0].brief.contains("Project: iMaple (folder /work/imaple)")); XCTAssertTrue(turns[0].brief.contains("Given by: the owner"))
         // Its start and its answer are ITS comments on the task.
         let notes = try await rig.notes(task.id)
         XCTAssertTrue(notes.contains("hoot/progress: Hoot started on this."), notes.joined(separator: " | "))

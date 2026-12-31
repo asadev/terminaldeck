@@ -664,7 +664,7 @@ extension CloudSyncTransportTests {
 extension CloudSyncTransportTests {
   func testRemoteTESTServiceAuthBoundaryOnceWith150RequestCeiling() async throws {
     // Only the agreed TEST URL may enable this check. There is no production or credential fallback.
-    let urlFile = URL(fileURLWithPath: "/Users/imatch/Deck Dev/code/td-native-shell/macos/night/codex/cloud-server-test-url.txt")
+    let urlFile = (0..<4).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }.appendingPathComponent("night/codex/cloud-server-test-url.txt")
     guard FileManager.default.fileExists(atPath: urlFile.path) else { throw XCTSkip("Lane C has not supplied its TEST URL.") }
     let line = try String(contentsOf: urlFile, encoding: .utf8).split(separator: "\n").first { $0.hasPrefix("https://") }
     let base = try XCTUnwrap(line.flatMap { URL(string: String($0)) })

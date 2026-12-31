@@ -93,7 +93,7 @@ final class ORGRenderTests: XCTestCase {
 
     @MainActor func capture(dark: Bool, size: CGSize) throws {
         let output = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ORG_RENDER_OUTPUT"] ??
-            "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10/built.noindex", isDirectory: true)
+            NSTemporaryDirectory() + "built.noindex", isDirectory: true)
         guard output.lastPathComponent.hasSuffix(".noindex") else {
             throw failure("ORG renders require a .noindex folder.")
         }
@@ -112,16 +112,16 @@ final class ORGRenderTests: XCTestCase {
 
     static var fixture: [AgentProfile] {
         let rows: [(String, String?, String, String)] = [
-            ("analyst", "@hoot", "imatch", "chart.bar"),
-            ("accounts-keeper", "analyst", "imatch", "person.badge.key"),
-            ("matchmaker", "analyst", "imatch", "star"),
-            ("db-surgeon", "analyst", "imatch", "cylinder.split.1x2"),
-            ("ios-engineer", "@hoot", "imatch", "iphone"),
-            ("android-engineer", "ios-engineer", "imatch", "apps.iphone"),
+            ("analyst", "@hoot", "imaple", "chart.bar"),
+            ("accounts-keeper", "analyst", "imaple", "person.badge.key"),
+            ("matchmaker", "analyst", "imaple", "star"),
+            ("db-surgeon", "analyst", "imaple", "cylinder.split.1x2"),
+            ("ios-engineer", "@hoot", "imaple", "iphone"),
+            ("android-engineer", "ios-engineer", "imaple", "apps.iphone"),
             ("portal-mechanic", "@hoot", "crm", "wrench"),
             ("crm-db", "portal-mechanic", "crm", "cylinder.split.1x2"),
             ("diff-verifier", "portal-mechanic", "crm", "checkmark.shield"),
-            ("whatsapp-officer", "accounts-keeper", "imatch", "message"),
+            ("whatsapp-officer", "accounts-keeper", "imaple", "message"),
             ("critic", nil, "independent", "ladybug"),
         ]
         let independent = ["scribe", "ops-watcher", "inspector", "n8n-mechanic", "design-keeper",
@@ -139,9 +139,9 @@ final class ORGRenderTests: XCTestCase {
 
     static var liveFixture: [AWWatchAgent] {
         let rows = [("@hoot", "Hoot", "hoot", "working", "independent"),
-                    ("accounts-keeper", "accounts-keeper", "task", "working", "imatch"),
-                    ("db-surgeon", "db-surgeon", "task", "working", "imatch"),
-                    ("ios-engineer", "ios-engineer", "task", "waiting", "imatch"),
+                    ("accounts-keeper", "accounts-keeper", "task", "working", "imaple"),
+                    ("db-surgeon", "db-surgeon", "task", "working", "imaple"),
+                    ("ios-engineer", "ios-engineer", "task", "waiting", "imaple"),
                     ("portal-mechanic", "portal-mechanic", "task", "working", "crm")]
         return rows.compactMap { id, name, kind, state, project in
             AWWatchAgent.decode(.object([

@@ -52,7 +52,7 @@
  *
  * This half was written from documented and widely-known output formats. One
  * line of it has since been checked against a real Windows machine
- * (`desktop-ddgmncv`, 2026-08-14): an IPv6-only dev server really is printed as
+ * (`desktop-example`, 2026-08-14): an IPv6-only dev server really is printed as
  *
  *     TCP    [::1]:5199             [::]:0                 LISTENING       22200
  *
@@ -70,7 +70,7 @@ import type { CommandSpec } from './lookup'
  *
  * Carried out of the scan because it is the only place that knows it, and
  * because a tunnel that dials the wrong one gets `ECONNREFUSED` on a port the
- * same scan just said was live. Measured on `desktop-ddgmncv` rather than
+ * same scan just said was live. Measured on `desktop-example` rather than
  * assumed: `node --host localhost` on Windows binds **`::1` only**
  * (`{"address":"::1","family":"IPv6"}`), `netstat -ano` prints it as
  * `TCP  [::1]:5199  [::]:0  LISTENING`, and dialling `127.0.0.1:5199` from the

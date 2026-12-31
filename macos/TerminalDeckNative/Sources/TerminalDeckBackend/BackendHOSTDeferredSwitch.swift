@@ -279,7 +279,7 @@ public actor BackendHOSTDeferredSwitch {
     private func validateDirectory(_ path: String) throws {
         let root = operations.dataRoot.standardizedFileURL.resolvingSymlinksInPath()
         let target = URL(fileURLWithPath: path)
-        guard BackendAccountFiles.descendant(target.path, root: root.path), target.path == target.resolvingSymlinksInPath().path else {
+        guard ArrivalNativeSystemPath.plain(target.path, below: root.path) else {
             throw BackendSessionFailure.unsupported("This session keeps its login in a folder the app does not own, so nothing was changed.")
         }
         var info = stat()

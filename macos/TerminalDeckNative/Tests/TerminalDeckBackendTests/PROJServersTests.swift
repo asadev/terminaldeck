@@ -92,19 +92,19 @@ private struct PROJConnectedTasksFake: BackendConnectedTasksTransport {
 struct PROJServersTests {
     @Test func crmAddLookAndReadOnlyRefusalUseScratchConfig() async throws {
         let ssh = BackendDockerMCPServerSSHConfig(evaluate: { request in
-            #expect(request.arguments.last == "imza-vps")
-            return .init(code: 0, stdout: "hostname 46.28.44.154\nuser root\nport 22\nidentityfile ~/.ssh/fixture\nproxycommand none\n")
+            #expect(request.arguments.last == "shop-vps")
+            return .init(code: 0, stdout: "hostname 192.0.2.54\nuser root\nport 22\nidentityfile ~/.ssh/fixture\nproxycommand none\n")
         })
         let app = try PROJServersScratchFixture(sshConfig: ssh)
         defer { app.cleanup() }
         #expect(app.root.path.hasSuffix(".noindex"))
         let added = try await app.call("servers:add", .object([
-            .init("method", .string("ssh-config")), .init("sshAlias", .string("imza-vps")),
+            .init("method", .string("ssh-config")), .init("sshAlias", .string("shop-vps")),
             .init("projectId", .string("crm")), .init("lookOnly", .bool(true))]))
         #expect(added["ok"].bool == true)
         let id = try #require(added["id"].string)
         let row = try #require(try app.store.get(id))
-        #expect(row.resolvedProjectId == "crm" && row.isLookOnly && row.address == "46.28.44.154")
+        #expect(row.resolvedProjectId == "crm" && row.isLookOnly && row.address == "192.0.2.54")
         let looked = try await app.call("servers:look", .string(id))
         #expect(looked["ok"].bool == true && looked["view"]["facts"]["serverId"].string == id)
         let filtered = try await app.call("servers:list", .object([.init("projectId", .string("crm"))]))
@@ -123,18 +123,18 @@ struct PROJServersTests {
     @Test(.madeUpProjects) func legacyServerFoldersInferTheirProjectAndAServerNameNeverDoes() throws {
         let rows: NativeRPCValue = .object([.init("servers", .array([
             .object([.init("id", .string("one")), .init("address", .string("fixture.test")), .init("startIn", .string("/work/crm/site"))]),
-            .object([.init("id", .string("two")), .init("address", .string("fixture.test")), .init("sshAlias", .string("imza-server"))]),
+            .object([.init("id", .string("two")), .init("address", .string("fixture.test")), .init("sshAlias", .string("shop-server"))]),
             .object([.init("id", .string("three")), .init("address", .string("fixture.test"))]),
         ]))])
         #expect(BackendServersStore.readServers(rows).map(\.resolvedProjectId) == ["crm", "independent", "independent"])
     }
 
-    @Test func oldILoopConnectionLoadsAsCRMPersistsAndFiltersWithoutNetwork() async throws {
+    @Test func oldNamedConnectionLoadsAsCRMPersistsAndFiltersWithoutNetwork() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("proj-tasks-" + UUID().uuidString + ".noindex")
         defer { try? FileManager.default.removeItem(at: root) }
         let persistence = try BackendTaskPersistence(directory: root, ownership: .exclusive)
         try persistence.write(BackendConnectedTasksService.fileName, value: .object([.init("connections", .array([
-            .object([.init("id", .string("iloop-old")), .init("name", .string("iLoop")), .init("url", .string("https://fixture.invalid/mcp"))]),
+            .object([.init("id", .string("crm-old")), .init("name", .string("CRM")), .init("url", .string("https://fixture.invalid/mcp"))]),
             .object([.init("id", .string("independent")), .init("name", .string("Other")), .init("url", .string("https://other.invalid/mcp"))]),
         ]))]))
         let service = BackendConnectedTasksService(persistence: persistence, secrets: BackendConnectedTasksMemorySecrets(),
@@ -143,7 +143,7 @@ struct PROJServersTests {
         let filtered = try await service.state(projectId: "crm")
         #expect(filtered["connections"].elements?.count == 1)
         #expect(filtered["connections"].elements?.first?["projectId"].string == "crm")
-        _ = try await service.update("iloop-old", .object([.init("name", .string("CRM tasks"))]))
+        _ = try await service.update("crm-old", .object([.init("name", .string("CRM tasks"))]))
         let saved = try #require(try persistence.read(BackendConnectedTasksService.fileName))
         #expect(saved["connections"].elements?.first?["projectId"].string == "crm")
         let visible = try #require(ConnectedTaskSystem(filtered["connections"].elements!.first!))
@@ -159,7 +159,7 @@ struct PROJServersTests {
         let service = BackendConnectedTasksService(persistence: persistence, secrets: secrets, transport: fake, agents: agents)
         try await service.start()
         let first = try await service.connect(.object([
-            .init("name", .string("iLoop")), .init("url", .string("https://fixture.invalid/mcp")),
+            .init("name", .string("iLeaf")), .init("url", .string("https://fixture.invalid/mcp")),
             .init("token", .string(fake.token)), .init("projectId", .string("independent"))]))
         let second = try await service.connect(.object([
             .init("name", .string("Workshop")), .init("url", .string("https://other.invalid/mcp")),
@@ -203,7 +203,7 @@ struct PROJServersTests {
         #expect(try await registry.filter([BackendServersSummary(retained).wireValue], projectID: "workshop").count == 1)
         let new = try store.add(.init(name: "New", address: "other.invalid", username: "fixture"))
         #expect(new.projectId == "independent" && !new.projectIdInferred)
-        let crm = BackendServersStoredServer(id: "crm", name: "CRM", address: "46.28.44.154", username: "fixture", sshAlias: "imza-vps")
+        let crm = BackendServersStoredServer(id: "crm", name: "CRM", address: "192.0.2.54", username: "fixture", sshAlias: "shop-vps")
         #expect(crm.projectId == nil && crm.projectIdInferred, "a server name means no project by itself")
     }
 
@@ -220,23 +220,23 @@ struct PROJServersTests {
         }
         let persistence = try BackendTaskPersistence(directory: root, ownership: .exclusive)
         try persistence.write(BackendConnectedTasksService.fileName, value: .object([.init("connections", .array([
-            connection("iloop", "iLoop"),                           // his case: no project saved → crm
-            connection("crm-named", "CRM", project: "imatch"),       // a project already saved is never changed
-            connection("imatch-named", "iMatch"),                   // "imatch" is not registered in this test → untouched
+            connection("old-crm", "CRM"),                           // his case: no project saved → crm
+            connection("crm-named", "CRM", project: "imaple"),       // a project already saved is never changed
+            connection("imaple-named", "iMaple"),                   // "imaple" is not registered in this test → untouched
             connection("other", "Tracker"),                         // a name the old rule never knew → untouched
         ]))]))
         let agents = BackendConnectedTasksService.Agents(create: { _ in "fixture" }, outcome: { _ in nil }, agent: { _ in nil })
-        let registered = PROJMadeUp.projects.filter { $0.id != "imatch" }
+        let registered = PROJMadeUp.projects.filter { $0.id != "imaple" }
         try await PROJRegisteredProjects.$scoped.withValue(registered) {
             let service = BackendConnectedTasksService(persistence: persistence, secrets: BackendConnectedTasksMemorySecrets(), agents: agents)
             try await service.start()
             let saved = try #require(try persistence.read(BackendConnectedTasksService.fileName))["connections"].elements ?? []
             func savedProject(_ id: String) -> String? { saved.first { $0["id"].string == id }?["projectId"].string }
-            #expect(savedProject("iloop") == "crm", "written into its own saved settings")
-            #expect(savedProject("crm-named") == "imatch")
-            #expect(savedProject("imatch-named") == nil && savedProject("other") == nil)
+            #expect(savedProject("old-crm") == "crm", "written into its own saved settings")
+            #expect(savedProject("crm-named") == "imaple")
+            #expect(savedProject("imaple-named") == nil && savedProject("other") == nil)
             let shown = try await service.state()["connections"].elements ?? []
-            #expect(shown.first { $0["id"].string == "imatch-named" }?["projectIdInferred"].bool == true, "no name decides a project")
+            #expect(shown.first { $0["id"].string == "imaple-named" }?["projectIdInferred"].bool == true, "no name decides a project")
             // Once: the next start finds a project saved and writes nothing.
             let bytes = try Data(contentsOf: root.appendingPathComponent(BackendConnectedTasksService.fileName))
             let again = BackendConnectedTasksService(persistence: persistence, secrets: BackendConnectedTasksMemorySecrets(), agents: agents)
@@ -245,7 +245,7 @@ struct PROJServersTests {
         }
         // A rename later never moves it back: the saved project stays.
         #expect(BackendConnectedTasksService.migrateLegacyProjects([connection("x", "Renamed", project: "crm")], registered: []).changed == false)
-        #expect(BackendConnectedTasksService.migrateLegacyProjects([connection("y", "iLoop")], registered: []).changed == false, "no registered project: nothing")
+        #expect(BackendConnectedTasksService.migrateLegacyProjects([connection("y", "CRM")], registered: []).changed == false, "no registered project: nothing")
     }
 
     @Test func legacyCustomTaskSourceFolderStaysInferableAndExplicitChoiceClearsMarker() async throws {
@@ -255,8 +255,8 @@ struct PROJServersTests {
         let persistence = try BackendTaskPersistence(directory: root, ownership: .exclusive)
         let legacy: NativeRPCValue = .object([.init("id", .string("old-custom")), .init("name", .string("Old tracker")), .init("url", .string("https://fixture.invalid/mcp")), .init("folder", .string(folder))])
         let explicit = legacy.setting("id", .string("explicit")).setting("projectId", .string("independent"))
-        let iloop = legacy.setting("id", .string("iloop")).setting("name", .string("iLoop"))
-        try persistence.write(BackendConnectedTasksService.fileName, value: .object([.init("connections", .array([legacy, explicit, iloop]))]))
+        let named = legacy.setting("id", .string("old-crm")).setting("name", .string("CRM"))
+        try persistence.write(BackendConnectedTasksService.fileName, value: .object([.init("connections", .array([legacy, explicit, named]))]))
         let agents = BackendConnectedTasksService.Agents(create: { _ in "fixture" }, outcome: { _ in nil }, agent: { _ in nil })
         let service = BackendConnectedTasksService(persistence: persistence, secrets: BackendConnectedTasksMemorySecrets(), agents: agents)
         try await service.start()
@@ -268,7 +268,7 @@ struct PROJServersTests {
         let row = try #require(rows.first { $0["id"].string == "old-custom" })
         let dto = try #require(ConnectedTaskSystem(row))
         #expect(dto.projectID == nil && dto.projectIdInferred && dto.folder == folder)
-        #expect(rows.first { $0["id"].string == "iloop" }?["projectId"].string == "crm")
+        #expect(rows.first { $0["id"].string == "old-crm" }?["projectId"].string == "crm")
         _ = try await service.update("old-custom", .object([.init("name", .string("Renamed tracker"))]))
         let reloaded = BackendConnectedTasksService(persistence: persistence, secrets: BackendConnectedTasksMemorySecrets(), agents: agents)
         try await reloaded.start()

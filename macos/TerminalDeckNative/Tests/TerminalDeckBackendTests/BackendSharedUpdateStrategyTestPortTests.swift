@@ -84,7 +84,7 @@ final class BackendSharedUpdateStrategyTestPortTests: XCTestCase {
     @MainActor func testSemverishSourceParseIntMissingFieldsAndSuffixRules() {
         let cases: [(String, String, Bool)] = [
             ("1.2.4", "1.2.3", true), ("1.2.3", "1.2.3", false), ("1.2.2", "1.2.3", false),
-            ("0.10.1", "0.9.1", true), ("v1.2.4", "v1.2.3", true), ("1.2.3-beta.1", "1.2.3", false),
+            ("0.10.1", "0.9.1", true), ("0.23.10", "0.23.9", true), ("0.23.9", "0.23.10", false), ("v1.2.4", "v1.2.3", true), ("1.2.3-beta.1", "1.2.3", false),
             ("1.2.3", "1.2.3-beta.1", false), ("1.2.4-beta.1", "1.2.3", true),
             ("1.2", "1.2.0", false), ("1.2.0.1", "1.2", true), ("01.002.003", "1.2.3", false),
             ("1.2.4extra", "1.2.3", true), ("1.+3.0", "1.2.9", true), ("1.bad.0", "1.0.0", false),

@@ -124,8 +124,8 @@ struct CodingAIAccountModelTests {
         var older = codex; older.name = "Default (Codex)"           // an older host's generated name
         #expect(!CodingAIAccountLabels.hasChosenName(older))
         var renamed = system; renamed.name = "Studio login"
-        #expect(CodingAIAccountLabels.chatLabel(renamed, signedIn("app.imatch.ae@gmail.com")) == "Studio login")
-        #expect(CodingAIAccountLabels.chatLabel(system, signedIn("app.imatch.ae@gmail.com")) == "app.imatch.ae")
+        #expect(CodingAIAccountLabels.chatLabel(renamed, signedIn("first.login@example.com")) == "Studio login")
+        #expect(CodingAIAccountLabels.chatLabel(system, signedIn("first.login@example.com")) == "first.login")
         #expect(CodingAIAccountLabels.chatLabel(system, nil) == "Your own Claude Code install")
         #expect(CodingAIAccountLabels.chatLabel(system, CodingAISignIn(state: .signedOut, account: "old@x.com")) == "Your own Claude Code install")
         #expect(CodingAIAccountLabels.chatLabel(codex, signedIn(nil, plan: "ChatGPT")) == "Codex · signed in with ChatGPT")

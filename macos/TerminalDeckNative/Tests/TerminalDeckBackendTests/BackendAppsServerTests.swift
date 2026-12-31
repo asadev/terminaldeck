@@ -119,7 +119,7 @@ struct BackendAppsServerTests {
             #expect(name.hasPrefix("td-test"), "\(name)")
         }
         #expect(layout.opt == "/opt/td-test-terminaldeck" && layout.data == "/var/lib/td-test-terminaldeck-server")
-        #expect(layout.hooksHost(ipv4: "178.105.239.176") == "td-test-hooks.178-105-239-176.sslip.io")
+        #expect(layout.hooksHost(ipv4: "198.51.100.175") == "td-test-hooks.198-51-100-175.sslip.io")
         #expect(throws: NativeRPCError.self) { try BackendAppsServerLayout(prefix: "td-test", stateRoot: "/var/lib/terminaldeck/other") }
     }
 

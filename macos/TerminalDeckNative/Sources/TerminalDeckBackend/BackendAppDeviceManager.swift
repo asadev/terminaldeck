@@ -230,7 +230,14 @@ public actor BackendAppDeviceManager {
                 if ["ready", "booting", "offline"].contains(row["state"].string ?? ""), current[id]?["state"].string == "shutdown" { return id }
                 return nil
             })
+            // Another emulator under the same number is another device.
+            let replaced = lastListed.compactMap { id, row -> String? in
+                guard let before = row["avd"].string, !before.isEmpty, let now = current[id]?["avd"].string, !now.isEmpty else { return nil }
+                return before == now ? nil : id
+            }
             lastListed = current
+            // What was opened belongs to the device that went (one that is watched closes with its own pictures).
+            for id in gone.union(replaced) where (watches[id] ?? [:]).isEmpty { await closeSession(id) }
             for id in gone { lastUse[id] = nil; underTest[id] = nil }
             awaitStarting(rows)
             if !gone.isEmpty { await BackendAppDeviceLifecycle.shared.exited(gone) }

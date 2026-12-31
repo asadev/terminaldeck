@@ -65,7 +65,7 @@ final class BackendRemoteServeHostPortTests: XCTestCase {
         XCTAssertTrue(BackendRemoteServeEnrollment.noSSHD(2222).contains("127.0.0.1 port 2222"))
         XCTAssertTrue(BackendRemoteServeEnrollment.noSSHD(2222).contains("TERMINALDECK_SSHD_PORT"))
         let examples: [([String: String], Int)] = [([:],22),(["TERMINALDECK_SSHD_PORT":"2200"],2200),
-            (["SSH_CONNECTION":"100.64.0.9 51875 100.86.107.119 2222"],2222),
+            (["SSH_CONNECTION":"100.64.0.9 51875 100.100.100.11 2222"],2222),
             (["TERMINALDECK_SSHD_PORT":"2200","SSH_CONNECTION":"a b c 2222"],2200),(["SSH_CONNECTION":"not-a-connection-string"],22)]
         for (env, port) in examples { XCTAssertEqual(BackendRemoteServeEnrollment.port(environment: env), port) }
     }
@@ -85,7 +85,7 @@ final class BackendRemoteServeHostPortTests: XCTestCase {
                 do { _ = try await Self.signIn(access); XCTFail("Expected refusal") }
                 catch let error as NativeRPCError { XCTAssertEqual(error.code, code); XCTAssertEqual(error.message, message); XCTAssertFalse(error.message.contains("fixture-secret")) }
             }
-            let allowed = await trust.enrollmentAllowed(address: "100.86.107.119")
+            let allowed = await trust.enrollmentAllowed(address: "100.100.100.11")
             XCTAssertEqual(allowed, !counts)
             let before = await peer.calls
             do { _ = try await Self.signIn(access); XCTFail("Expected refusal") } catch {}
@@ -160,7 +160,7 @@ final class BackendRemoteServeHostPortTests: XCTestCase {
     }
     private func temporary() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("BackendRemoteServeHostPort-" + UUID().uuidString) }
     private static func signIn(_ access: BackendRemoteServeEnrollment) async throws -> BackendRemoteCredential {
-        try await access.signIn(username: "asad", secret: "fixture-secret", method: "password", deviceName: "Asad’s iPhone", address: "100.86.107.119", peerPublicKey: Data(repeating: 7, count: 32))
+        try await access.signIn(username: "asad", secret: "fixture-secret", method: "password", deviceName: "Asad’s iPhone", address: "100.100.100.11", peerPublicKey: Data(repeating: 7, count: 32))
     }
     private enum Failure: Error { case configuration }
     private actor Clock {

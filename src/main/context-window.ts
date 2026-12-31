@@ -20,7 +20,7 @@
  *
  * which is exactly what `promptTokens` in `cost.ts` already sums, so this module
  * reuses the parse rather than writing a second one. Measured live while this
- * was being written: the session in `-Users-apple-ClaudeAsad` read
+ * was being written: the session in `-Users-apple-ClaudeHome` read
  * `2 + 75511 + 1703 = 77216`, and by the end of the same session the same
  * arithmetic on the same file read 87295. It advances every time the agent
  * replies, with no help from this app.
@@ -78,7 +78,7 @@
  * says nothing about the main thread — so it is not read here.
  *
  * The consequence is not hypothetical. The live session in
- * `-Users-apple-ClaudeAsad` reached a prompt of **999,876 tokens** on lines
+ * `-Users-apple-ClaudeHome` reached a prompt of **999,876 tokens** on lines
  * whose recorded model is the bare `claude-opus-5`. Against a 200k denominator
  * that draws as 500%.
  *
@@ -222,7 +222,7 @@ export interface ContextWindowSource {
    *
    * The count that matters for the ambiguity above, and it is deliberately not
    * "how many transcripts are in the folder". That number is 81 for
-   * `~/ClaudeAsad` on this machine, and a dropdown saying "the most recent of 81
+   * `~/ClaudeHome` on this machine, and a dropdown saying "the most recent of 81
    * conversations" would read as a warning about something that is not a risk:
    * eighty of those were last written weeks ago and cannot be the tab somebody
    * is looking at. What can be is another transcript being written *now*, so
@@ -515,7 +515,7 @@ async function claudeCandidates(
  * open in this folder right now" from "this folder has history". A session
  * idling for a quarter of an hour is not what somebody is reading a token count
  * off, and counting it would put a warning on nearly every long-lived project —
- * `~/ClaudeAsad` holds 81 transcripts — which trains people to ignore the
+ * `~/ClaudeHome` holds 81 transcripts — which trains people to ignore the
  * warning that matters.
  */
 export const RIVAL_WINDOW_MS = 10 * 60 * 1000
@@ -750,7 +750,7 @@ async function codexRolloutsFor(
  * More than one, because the newest rollout for a folder frequently has no
  * token figure in it at all. Measured here: of the eleven rollouts under
  * `~/.codex/sessions`, only two carry a `token_count` event with a non-null
- * `info`, and the newest rollout for `/Users/apple/ClaudeAsad` — from
+ * `info`, and the newest rollout for `/Users/apple/ClaudeHome` — from
  * 2026-06-04 — is not one of them. Returning the first match and stopping made
  * this report "Codex has not completed a turn in this folder yet" about a
  * folder with two sessions' worth of recorded context, which is the same
@@ -893,7 +893,7 @@ export async function readContextWindow(
    * `Written 7d ago` about a session he had opened minutes earlier, in a folder
    * an agent was working in at that moment.
    *
-   * Measured in `~/.claude/projects/-Users-apple-ClaudeAsad` while diagnosing
+   * Measured in `~/.claude/projects/-Users-apple-ClaudeHome` while diagnosing
    * it. The transcript this picked, `d4601913-…`, had an mtime ten minutes old
    * and not one line written after 12 August — the file had been touched
    * without a turn being added to it, which Claude Code does when it rewrites

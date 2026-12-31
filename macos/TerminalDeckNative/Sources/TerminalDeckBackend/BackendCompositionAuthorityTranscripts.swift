@@ -8,6 +8,29 @@ public enum BackendCompositionAuthorityTranscripts {
     public static func belongs(_ path: String, scope: NativeTranscriptScope,
                                cancellation: BackendMCPCancellation? = nil) async throws -> Bool {
         guard let folders = scope.projectFolders else { return true }
+        let cwd = try await recordedFolder(path, scope: scope, cancellation: cancellation)
+        return folders.contains { BackendCompositionAuthority.within(cwd, $0) }
+    }
+    /// The scope that reads one session's record, for a caller who may see that session. A session in a subfolder of a
+    /// granted folder keeps its record in a directory of its own, beside the project's, so the granted folders alone never
+    /// reach it (31 Dec: sessions_wait, sessions_get and sessions_result refused a session's own chat there). Only a record
+    /// whose own folder line lies inside the grant, and which lies in that folder's directory, is reached; every other
+    /// path gets the granted scope back and is refused by it as before.
+    public static func recordScope(_ path: String, granted: NativeTranscriptScope) async throws -> NativeTranscriptScope {
+        guard granted.projectFolders != nil, (try? NativeTranscriptPaths.assertTranscript(path, scope: granted)) == nil else { return granted }
+        var stores = granted; stores.projectFolders = nil
+        do {
+            let folder = try await recordedFolder(path, scope: stores)
+            let own = try BackendCostService.sessionScope(granted, folder: folder)
+            guard granted.projectFolders?.contains(where: { BackendCompositionAuthority.within(folder, $0) }) == true else { return granted }
+            _ = try NativeTranscriptPaths.assertTranscript(path, scope: own)
+            return own
+        } catch is CancellationError { throw CancellationError() }
+        catch { return granted }
+    }
+    /// The folder a record names itself, from its first lines.
+    private static func recordedFolder(_ path: String, scope: NativeTranscriptScope,
+                                       cancellation: BackendMCPCancellation? = nil) async throws -> String {
         let approved = try NativeTranscriptPaths.assertTranscript(path, scope: scope)
         return try await Task.detached(priority: .utility) {
             let descriptor = Darwin.open(approved, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
@@ -27,7 +50,7 @@ public enum BackendCompositionAuthorityTranscripts {
                     guard line.count <= 1024 * 1024 else { continue }
                     if let value = try? NativeRPCValue.parseJSON(Data(line), maximumBytes: 1024 * 1024),
                        let cwd = value["cwd"].string, cwd.hasPrefix("/"), cwd.utf8.count <= 4096 {
-                        return folders.contains { BackendCompositionAuthority.within(cwd, $0) }
+                        return cwd
                     }
                     if lines >= 256 { break }
                 }

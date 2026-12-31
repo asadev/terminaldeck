@@ -1,6 +1,6 @@
 import Foundation
 
-/// 27 Oct (Asad: opening iLoop on the phone took 11–22 s with today's session host). What a phone is sent when it
+/// 27 Oct (Asad: opening another project on the phone took 11–22 s with today's session host). What a phone is sent when it
 /// attaches to a session kept by a session host older than the remount (`BackendTerminalRemount`). Such a host
 /// answers with its raw tail (up to 4,000 reads: megabytes for an agent whose full-screen view animates) and with
 /// its own parse of the session as text (`screen`, `scrollbackText`). The phone needs the screen and its history,

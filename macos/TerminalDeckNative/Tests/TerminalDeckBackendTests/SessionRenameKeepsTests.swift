@@ -134,7 +134,7 @@ final class SessionRenameLifecycleTests: XCTestCase, @unchecked Sendable {
                 appDataRoot: runtime.configuration.dataDirectory, liveSessions: { [] })
             let cost = BackendCostService(projects: projects, scopeProvider: { _, _ in throw BackendAccountFailure("No transcripts in this fixture") }, push: { _, _, _ in })
             let writes = BackendF4Box<[String]>([])
-            for (id, folder) in [("decker", "/deck"), ("commander", "/imatch")] {
+            for (id, folder) in [("decker", "/deck"), ("commander", "/imaple")] {
                 var input = BackendCreateSessionInput(cwd: folder, provider: "codex"); input.chat = true
                 let meta = BackendSessionMeta(id: id, input: input, spawn: .init(provider: "codex", command: "/never-run", args: [], path: "/usr/bin"))
                 try manager.registerChat(meta, controls: .init(send: { text in writes.update { $0.append(text) } }, stop: {}, text: { "" }, pid: { nil }))

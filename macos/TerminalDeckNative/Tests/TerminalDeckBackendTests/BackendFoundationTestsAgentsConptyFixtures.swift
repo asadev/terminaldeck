@@ -72,7 +72,7 @@ final class BackendFoundationTestsAgentsConptyFixtures: XCTestCase {
     // Verbatim src/main/agent-controls.conpty.json; no local/remote process.
     private static let recorded = ###"""
 {
-  "capturedOn": "DESKTOP-DDGMNCV, Windows 11 Pro 10.0.26200",
+  "capturedOn": "DESKTOP-EXAMPLE, Windows 11 Pro 10.0.26200",
   "capturedAt": "2026-08-17",
   "cli": "claude 2.1.233",
   "spawn": "%COMSPEC% /c C:\\\\Users\\\\Kiwi\\\\.local\\\\bin\\\\claude.exe",

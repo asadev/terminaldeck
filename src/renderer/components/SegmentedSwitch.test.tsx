@@ -92,7 +92,7 @@ describe('one segmented switch', () => {
       <SegmentedSwitch
         options={[
           { id: 'here', label: 'Studio', title: 'The configuration on Studio' },
-          { id: 'm1', label: 'DESKTOP-DDGMNCV' },
+          { id: 'm1', label: 'DESKTOP-EXAMPLE' },
         ]}
         value="here"
         onChange={() => {}}
@@ -204,9 +204,9 @@ describe('nobody builds a second one', () => {
      * machine" on this side would make this a comparison of markup that quietly
      * pinned a label the product no longer uses.
      */
-    const seats = scopesFor('DESKTOP-DDGMNCV')
+    const seats = scopesFor('DESKTOP-EXAMPLE')
     const scope = renderToStaticMarkup(
-      <ScopeSwitch scope="servers" here="DESKTOP-DDGMNCV" onScope={() => {}} />,
+      <ScopeSwitch scope="servers" here="DESKTOP-EXAMPLE" onScope={() => {}} />,
     )
     const shared = renderToStaticMarkup(
       <SegmentedSwitch

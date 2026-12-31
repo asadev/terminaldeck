@@ -30,8 +30,8 @@ describe('PageScope', () => {
   })
 
   it('names another machine when the page is reporting on one', () => {
-    const html = renderToStaticMarkup(<PageScope path="/home/kiwi/AAAA" machine="DESKTOP-DDGMNCV" />)
-    expect(html).toContain('on DESKTOP-DDGMNCV')
+    const html = renderToStaticMarkup(<PageScope path="/home/kiwi/AAAA" machine="DESKTOP-EXAMPLE" />)
+    expect(html).toContain('on DESKTOP-EXAMPLE')
     expect(html).not.toContain('on this ')
   })
 
@@ -45,8 +45,8 @@ describe('PageScope', () => {
    * Integrations case, where the subject is a machine rather than a project.
    */
   it('stands on the machine alone when there is no folder', () => {
-    const html = renderToStaticMarkup(<PageScope path={null} machine="DESKTOP-DDGMNCV" />)
-    expect(html).toContain('on DESKTOP-DDGMNCV')
+    const html = renderToStaticMarkup(<PageScope path={null} machine="DESKTOP-EXAMPLE" />)
+    expect(html).toContain('on DESKTOP-EXAMPLE')
     expect(html).not.toContain('page-scope-path')
   })
 

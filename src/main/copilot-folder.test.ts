@@ -116,7 +116,7 @@ describe('which folders are acceptable', () => {
     /*
      * No scanner, and this is the case that says so.
      *
-     * A chosen folder may hold credentials — `~/ClaudeAsad/credentials/` does —
+     * A chosen folder may hold credentials — `~/ClaudeHome/credentials/` does —
      * and that is not a new exposure: any session started there reads the same
      * files. What would be new is a heuristic guessing which folders are
      * sensitive, and it would be wrong in both directions: it would miss a
@@ -164,13 +164,13 @@ describe('the report a pane draws', () => {
     //
     // The expectation is built with `normalize` rather than written as a POSIX
     // literal. `chosenCopilotHome` normalises, and on Windows that turns
-    // `/Volumes/Work/ClaudeAsad` into `\Volumes\Work\ClaudeAsad` — which is
+    // `/Volumes/Work/ClaudeHome` into `\Volumes\Work\ClaudeHome` — which is
     // correct behaviour and used to fail this test on the Windows runner only.
     // Writing the separator by hand tests which machine the suite is on; asking
     // for the same normalisation tests the rule the function actually holds.
-    const picked = normalize('/Volumes/Work/ClaudeAsad')
+    const picked = normalize('/Volumes/Work/ClaudeHome')
     expect(chosenCopilotHome(`  ${picked}  `)).toBe(picked)
-    expect(chosenCopilotHome('  /Volumes/Work/ClaudeAsad  ')).toBe(picked)
+    expect(chosenCopilotHome('  /Volumes/Work/ClaudeHome  ')).toBe(picked)
     expect(chosenCopilotHome('')).toBeNull()
     expect(chosenCopilotHome(7)).toBeNull()
   })

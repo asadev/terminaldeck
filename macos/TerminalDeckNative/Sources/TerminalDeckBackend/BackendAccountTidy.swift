@@ -3,8 +3,8 @@ import os
 import TerminalDeckNativeCore
 
 /// 4 Nov (Asad's recording, install #26): "I am trying to add one more account but it says 'this account already
-/// exists'. But if I scroll all the accounts it's not there." The account "imzapremium@gmail.com" had been signed in
-/// with another login (app.imatch.ae@gmail.com). Settings folds a second copy of a login into the row of its first
+/// exists'. But if I scroll all the accounts it's not there." The account "other.one@example.com" had been signed in
+/// with another login (first.login@example.com). Settings folds a second copy of a login into the row of its first
 /// copy, so the list never showed that name, while Add account still refused it as taken.
 ///
 /// The tidy makes the name match the login: an account whose name is an email address, while its own folder says

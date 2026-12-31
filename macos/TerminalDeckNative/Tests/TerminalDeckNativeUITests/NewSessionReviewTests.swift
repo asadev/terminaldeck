@@ -137,7 +137,7 @@ final class NewSessionReviewTests: XCTestCase {
         // The lead is chosen when the lists come back for the project (pickLead); here they are applied directly.
         model.apply(Self.lists(), detected: LandingNewSessionTests.detected, added: .null, pickLead: true)
         XCTAssertEqual(model.agentID, "lead-1", "a new session starts with the project's lead: nobody has to choose")
-        XCTAssertEqual(NativeLandingPlaceMenu(model: model).placeName, "iMatch", "the lead is the default, so only the project shows")
+        XCTAssertEqual(NativeLandingPlaceMenu(model: model).placeName, "iMaple", "the lead is the default, so only the project shows")
     }
 
     // MARK: 6, 7. The account menu

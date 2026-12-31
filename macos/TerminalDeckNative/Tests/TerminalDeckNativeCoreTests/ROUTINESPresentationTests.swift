@@ -5,7 +5,7 @@ struct ROUTINESPresentationTests {
     @Test func editingPreservesUnownedHeadersCommentsAndAdditionalTriggers() {
         let source = "# Old\nwhen: schedule 08:30\nwhen: session-failed\nin: /tmp/routines-test\nenabled: yes\nquiet-for: 2m\nmax-runs-per-hour: 3\ncustom: keep me\n# A note\n\n---\nOld instructions\n"
         var draft = ROUTINESDraft.read(id: "test", text: source)
-        draft.name = "New"; draft.prompt = "Read logs"; draft.projectID = "imatch"; draft.agentID = "critic"
+        draft.name = "New"; draft.prompt = "Read logs"; draft.projectID = "imaple"; draft.agentID = "critic"
         #expect(draft.problem == nil)
         #expect(draft.text.contains("when: session-failed"))
         #expect(draft.text.contains("quiet-for: 2m"))
@@ -13,7 +13,7 @@ struct ROUTINESPresentationTests {
         #expect(draft.text.contains("custom: keep me"))
         #expect(draft.text.contains("# A note"))
         #expect(draft.text.contains("agent-id: critic"))
-        #expect(draft.text.contains("project-id: imatch"))
+        #expect(draft.text.contains("project-id: imaple"))
         #expect(!draft.text.contains("Old instructions"))
     }
     @Test func invalidFieldsCannotInjectRoutineHeaders() {
@@ -26,11 +26,11 @@ struct ROUTINESPresentationTests {
         draft.time = "08:30"; draft.hours = 169; #expect(draft.problem != nil)
     }
     @Test func legacyRoutinesBelongToHootAndMetadataSurvivesReading() {
-        let rows = ROUTINESRoutine.list(.parse("[{\"id\":\"legacy\",\"name\":\"Legacy\",\"state\":\"armed\",\"enabled\":true},{\"id\":\"owned\",\"name\":\"Owned\",\"agentId\":\"critic\",\"projectId\":\"imatch\",\"state\":\"paused\",\"enabled\":true,\"lastOutcome\":\"failed\"}]"))
+        let rows = ROUTINESRoutine.list(.parse("[{\"id\":\"legacy\",\"name\":\"Legacy\",\"state\":\"armed\",\"enabled\":true},{\"id\":\"owned\",\"name\":\"Owned\",\"agentId\":\"critic\",\"projectId\":\"imaple\",\"state\":\"paused\",\"enabled\":true,\"lastOutcome\":\"failed\"}]"))
         #expect(rows.count == 2)
         #expect(rows[0].agentID == "@hoot")
         #expect(rows[0].projectID == "every-project")
-        #expect(rows.filter { $0.projectID == "imatch" }.map(\.id) == ["owned"])
+        #expect(rows.filter { $0.projectID == "imaple" }.map(\.id) == ["owned"])
         #expect(rows.filter(ROUTINESFilter.on.accepts).map(\.id) == ["legacy"])
         #expect(rows.filter(ROUTINESFilter.failed.accepts).map(\.id) == ["owned"])
     }
