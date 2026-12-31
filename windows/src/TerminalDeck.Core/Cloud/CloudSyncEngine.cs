@@ -231,7 +231,7 @@ public sealed partial class CloudSyncEngine
         captures[owner] = job;
         _ = TrackWorkAsync(job);
       }
-      try { added += await job.WaitAsync(OwnerSlice, ct); }
+      try { await WaitForOwnerAsync(job, ct); added += await job; }
       catch (TimeoutException) { _ = NotifyReadyAsync(job); continue; } // collect this exact capture next turn
       catch { captures.TryRemove(owner, out _); throw; }
       captures.TryRemove(owner, out _);
@@ -527,11 +527,28 @@ public sealed partial class CloudSyncEngine
       placements[entry.Seq] = job;
       _ = TrackWorkAsync(job);
     }
-    try { await job.WaitAsync(OwnerSlice, ct); }
+    try { await WaitForOwnerAsync(job, ct); }
     catch (TimeoutException) { _ = NotifyReadyAsync(job); throw new CloudFailure("owner_busy", retryable: true); }
     catch { placements.TryRemove(entry.Seq, out _); throw; }
     placements.TryRemove(entry.Seq, out _);
   }
+  // Owner work and ledger retries share the engine's clock. A frozen fixture clock must not turn
+  // thread-pool contention into an owner timeout. Production supplies the ordinary real clock.
+  private async Task WaitForOwnerAsync(Task job, CancellationToken ct)
+  {
+    var started = now();
+    while (true)
+    {
+      var remaining = (long)OwnerSlice.TotalMilliseconds - (now() - started);
+      if (remaining <= 0 && !job.IsCompleted) throw new TimeoutException();
+      try { await job.WaitAsync(TimeSpan.FromMilliseconds(Math.Clamp(remaining, 1, (long)OwnerSlice.TotalMilliseconds)), ct); return; }
+      catch (TimeoutException)
+      {
+        if (job.IsCompleted) { await job; return; } // Preserve an owner's own TimeoutException, including a completion race.
+      }
+    }
+  }
+
   private async Task NotifyReadyAsync(Task job)
   {
     if (!notifications.TryAdd(job, 0)) return;

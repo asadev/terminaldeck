@@ -156,6 +156,17 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
+      - name: Six installed-package tests for a core change
+        if: needs.changes.outputs.ui != 'true'
+        shell: pwsh
+        run: ./windows/scripts/windows/build-and-test.ps1 -Configuration Release -Platform x64 -InstalledPackageOnly
+      - name: Keep installed-package results for a core change
+        if: always() && needs.changes.outputs.ui != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installed-package
+          path: windows/.artifacts/windows-check/InstalledPackage.trx
+          retention-days: 14
       - name: Keep focused UI receipts
         if: always() && needs.changes.outputs.ui == 'true'
         uses: actions/upload-artifact@v4
