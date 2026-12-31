@@ -22,6 +22,27 @@ public sealed class W31LbDiagnosticTests
     finally { owner.StopWatching(); }
   }
 
+  // Only the part below the project's own folder says whether a change is a build's: a project that itself lies in C:\code\build is
+  // told of its changes like any other (on the Mac the whole path was looked at).
+  [Fact]
+  public async Task A_project_inside_a_folder_named_code_or_build_gets_its_file_events()
+  {
+    using var f = new CloudFolderFixture(); var key = CloudProjectFoldersRules.Key("inside-code"); var root = Path.Combine(f.Base, "code", "build", "dist", "Project");
+    Directory.CreateDirectory(Path.Combine(root, "node_modules")); Directory.CreateDirectory(Path.Combine(root, "notes"));
+    var owner = new CloudFolderOwner(f.DeviceA, Path.Combine(f.Base, "unused"), Path.Combine(f.Base, "state"), f.Keeper("watch"), () => true,
+      CloudFileKind.ProjectFolders, () => 500_000_000_000, () => f.Clock.Ms, _ => { }, new CloudFolderRoots(new Dictionary<string, string> { [key] = root }));
+    var dirty = typeof(CloudFolderOwner).GetField("dirty", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+    try
+    {
+      owner.StartWatching(); await Task.Delay(300); dirty.SetValue(owner, false);
+      File.WriteAllText(Path.Combine(root, "node_modules", "made.js"), "x"); await Task.Delay(700); Assert.False((bool)dirty.GetValue(owner)!);
+      File.WriteAllText(Path.Combine(root, "notes", "plan.md"), "x");
+      for (var wait = 0; wait < 50 && !(bool)dirty.GetValue(owner)!; wait++) await Task.Delay(100);
+      Assert.True((bool)dirty.GetValue(owner)!);
+    }
+    finally { owner.StopWatching(); }
+  }
+
   [Fact]
   public async Task A_waiting_arrival_reports_once_then_reports_when_its_folder_returns()
   {

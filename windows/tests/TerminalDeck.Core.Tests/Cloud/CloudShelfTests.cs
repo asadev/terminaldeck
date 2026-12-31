@@ -397,6 +397,32 @@ public sealed class CloudShelfTests
     Assert.Equal(before, fake.Calls.Count(c => c.Path == "/shelf/sealed/index"));
   }
 
+  /// 31 Dec: a Cloud that gives no answer for the list was asked again at every look, all of it read each time, for hours. The waits
+  /// get longer up to the normal rhythm; the list goes up when the Cloud answers.
+  [Fact]
+  public async Task SealedRound_ACloudThatGivesNoAnswerIsAskedLessAndLessOften()
+  {
+    var fake = new FakeShelf(); var notes = new List<string>(); long now = 1_000_000; var reads = 0; var key = "k-1";
+    var round = new CloudShelfSealedRound(new CloudShelfSealedPutter(new CloudShelfPutter(fake.Send, null), null), new Material(() =>
+    {
+      reads++;
+      return new CloudShelfSealedMaterial.Ready(Sealer(), [Record("api", "b", "api-key", "{\"name\":\"Main\",\"provider\":\"x\",\"kind\":\"key\",\"baseURL\":\"https://api.example\",\"key\":\"" + key + "\"}")], new Dictionary<string, string>(), new Dictionary<string, string>());
+    }), notes.Add, () => now);
+    await round.RunAsync("1", "Office PC", atLaunch: true, "s"); Assert.Contains("saved passwords: put 1", notes[^1]);
+    key = "k-2"; fake.Answer = (path, _) => path.StartsWith("/shelf/sealed/", StringComparison.Ordinal) ? throw new IOException("no answer") : null;
+    await round.RunAsync("1", "Office PC", false, "moved"); reads = 0; var started = now; var tries = new List<long>();
+    for (var look = 0; look < 120; look++) // One hour of looks, one every 30 s, as the app does.
+    {
+      now += 30_000; var before = fake.Calls.Count;
+      if (round.RetryDue() || round.Settling) await round.RunAsync("1", "Office PC", false, "moved");
+      if (fake.Calls.Count > before) tries.Add((now - started) / 1000);
+    }
+    Assert.InRange(tries.Count, 6, 12); Assert.InRange(reads, 6, 12);
+    fake.Answer = null; now += CloudShelfSealedRound.RebuildMs; Assert.True(round.RetryDue());
+    await round.RunAsync("1", "Office PC", false, "moved");
+    Assert.False(round.Settling); Assert.Contains("saved passwords: put 1", notes[^1]);
+  }
+
   [Fact]
   public async Task SealedRound_LockedSaysSo_KeptOffClearsOnce()
   {

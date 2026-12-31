@@ -640,9 +640,13 @@ public sealed class CloudShelfSealedRound(CloudShelfSealedPutter putter, ICloudS
   public string? LastLine { get; private set; }
   public const long RebuildMs = 600_000;
 
-  public void Soon() { RetryAt = clock(); retried = false; }
+  // A list that got no answer from the Cloud counted as "still settles": every look read all of it and sent it again, for hours. The
+  // next try waits 30 s, then each time twice as long, up to the normal rhythm; nothing is read meanwhile.
+  private long silentUntil;
+  private int silent;
+  public void Soon() { RetryAt = clock(); retried = false; silentUntil = 0; silent = 0; }
   public bool RetryDue() => RetryAt is { } at && clock() >= at;
-  public bool Settling => seen.Count > 0;
+  public bool Settling => seen.Count > 0 && clock() >= silentUntil;
   private static string Title(CloudShelfSeal.Kind kind) => kind == CloudShelfSeal.Kind.SavedPasswords ? "saved passwords" : "secret files";
   private static string SourceTitle(string id) => CloudShelfWords.Plain(id) ?? "a source";
 
@@ -650,6 +654,7 @@ public sealed class CloudShelfSealedRound(CloudShelfSealedPutter putter, ICloudS
   public async Task<bool> RunAsync(string throughSeq, string? from, bool atLaunch, string signal)
   {
     var now = clock();
+    if (atLaunch) silentUntil = 0; if (now < silentUntil) return false;
     var daily = CloudShelfSeal.Kinds.Any(k => putter.Due(k, now));
     var retry = RetryAt is { } at && now >= at;
     if (!(atLaunch || seen.Count > 0 || daily || retry || signal != lastSignal || now - lastBuild >= RebuildMs)) return false;
@@ -683,7 +688,7 @@ public sealed class CloudShelfSealedRound(CloudShelfSealedPutter putter, ICloudS
     try { items = CloudShelfSealed.Items(ready.Records, ready.ProjectNames); }
     catch (Exception) { Say("could not be read"); Again(); return; }
     var parts = new List<string>();
-    var trouble = ready.Failed.Count > 0;
+    var trouble = ready.Failed.Count > 0; var unanswered = false;
     foreach (var kind in CloudShelfSeal.Kinds)
     {
       var known = putter.Current.Kinds.GetValueOrDefault(CloudShelfSeal.Raw(kind));
@@ -727,13 +732,14 @@ public sealed class CloudShelfSealedRound(CloudShelfSealedPutter putter, ICloudS
         case CloudShelfSealedPutter.Outcome.Behind: seen.Remove(kind); parts.Add(Title(kind) + ": a newer list from another device is there"); break;
         case CloudShelfSealedPutter.Outcome.Off: seen.Clear(); Say(Title(kind) + ": the service keeps the shelf off (" + (refusal ?? "off") + ")"); return;
         case CloudShelfSealedPutter.Outcome.Missing: seen.Clear(); Say("the service has no sealed shelf (" + (refusal ?? "not found") + ")"); return;
-        default: trouble = true; parts.Add(Title(kind) + ": refused, tried again shortly (" + (refusal ?? "waiting") + ")"); break;
+        default: unanswered = true; parts.Add(Title(kind) + ": refused, tried again shortly (" + (refusal ?? "waiting") + ")"); break;
       }
     }
     if (ready.Failed.Count > 0)
       parts.Add("not read this round: " + string.Join(", ", ready.Failed.Keys.Order(StringComparer.Ordinal).Select(s => SourceTitle(s) + " (" + (CloudShelfWords.Plain(ready.Failed[s]) ?? "could not be read") + ")")));
     Say(string.Join("; ", parts));
-    if (trouble) Again(); else retried = false;
+    if (unanswered) RetryAt = silentUntil = clock() + Math.Min(RebuildMs, CloudShelf.SettleMs << Math.Min(silent++, 6));
+    else { silent = 0; if (trouble) Again(); else retried = false; }
   }
 
   private void Again()
