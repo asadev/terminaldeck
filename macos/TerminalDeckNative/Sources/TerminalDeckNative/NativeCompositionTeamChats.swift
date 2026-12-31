@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import TerminalDeckBackend
 import TerminalDeckNativeCore
 
@@ -74,7 +75,7 @@ extension NativeCompositionProduction {
                     _ = try await gate.authority.knownFolder(cwd, native: caller)
                     try BackendDeckCoreCatalogueBuiltins.requireExistingFolder(cwd)
                     try BackendAgentStartSelection.requireSafeFolder(cwd, storageRoot: storageRoot, workspaceFolders: await workspaces?.liveFolders() ?? [])
-                    try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: cwd, sessions: await runtime.sessions(caller), startedByCaller: resolved.startedByCopilot)
+                    let beside = try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: cwd, sessions: await runtime.sessions(caller), startedByCaller: resolved.startedByCopilot)
                     let title = try args["title"].requireString("title", nonempty: true)
                     let text = try args["text"].requireString("brief", nonempty: true)
                     try await gate.authorize(caller, .act, "Start this agent's job", true)
@@ -109,7 +110,7 @@ extension NativeCompositionProduction {
                     await gate.noteResult(caller, .object([.init("sessionId", .string(meta.id))]))
                     let value = try NativeRPCValue.parseJSON(JSONEncoder().encode(meta))
                     await NativeButtonActions.openQuietly(value)
-                    return .value(value.setting("account", account?.wire ?? .null).setting("keepOpen", .bool(input.teamJob?.keepOpen == true))
+                    return .value(value.setting("account", account?.wire ?? .null).setting("note", beside.map(NativeRPCValue.string) ?? .missing).setting("keepOpen", .bool(input.teamJob?.keepOpen == true))
                         .setting("startup", delivery["startup"]).setting("delivery", delivery["delivery"])
                         .setting("events", .object([.init("tool", .string("sessions_conversations")), .init("do", .string("events"))])))
                 }
@@ -171,15 +172,50 @@ extension NativeCompositionProduction {
                 case "open":
                     let meta = try await chats.openJobHistory(id)
                     let value = try NativeRPCValue.parseJSON(JSONEncoder().encode(meta))
-                    await MainActor.run {
-                        if let row = value.foundation as? [String: Any] { AppModel.shared.buttonActions.openedHistory(row) }
-                    }
+                    try await NativeTeamHistoryOpening.present(value)
                     try await registry.publish("session:created", arguments: [value], ownerID: BackendCompositionRoot.appOwnerID)
                     return .value(value)
                 default: throw NativeRPCError.invalidArguments("Unknown conversation action.")
                 }
             }
         }]
+    }
+}
+
+/// Explicit Open is different from starting a quiet background job: it must select the conversation or fail.
+@MainActor
+enum NativeTeamHistoryOpening {
+    static func open(_ value: NativeRPCValue, windowVisible: () -> Bool = { true }, admit: ([String: Any]) -> Bool,
+                     select: (String) async -> NativeRPCValue) async throws {
+        guard windowVisible() else { throw NativeRPCError(code: "no-window", message: "Open the main window before opening a conversation.") }
+        guard let row = value.foundation as? [String: Any], let id = row["id"] as? String,
+              UUID(uuidString: id) != nil, row["chat"] as? Bool == true, admit(row) else {
+            throw NativeRPCError(code: "history-not-opened", message: "This conversation could not be added to the window.")
+        }
+        let result = await select(id)
+        guard windowVisible() else { throw NativeRPCError(code: "no-window", message: "The main window closed before the conversation could be shown.") }
+        guard result["ok"].bool == true else {
+            throw NativeRPCError(code: "history-not-opened", message: result["why"].string ?? "This conversation could not be shown in the window.")
+        }
+    }
+
+    static func present(_ value: NativeRPCValue) async throws {
+        guard let window = NativeButtonPresentation.mainWindow(in: NSApp?.windows ?? []), window.isVisible else {
+            throw NativeRPCError(code: "no-window", message: "Open the main window before opening a conversation.")
+        }
+        let app = AppModel.shared
+        try await open(value, windowVisible: { window.isVisible }, admit: { row in
+            let admitted: Bool
+            if row["exitCode"] == nil || row["exitCode"] is NSNull {
+                app.buttonActions.created(row)
+                admitted = app.buttonActions.tabs.tabs.contains { $0.id == row["id"] as? String }
+            } else { admitted = app.buttonActions.openedHistory(row) }
+            if admitted, let id = row["id"] as? String {
+                NativeTerminalSessions.shared.session(for: id).adoptSessionMetadata(row)
+                app.applyButtonState()
+            }
+            return admitted
+        }, select: { await NativeWindowCommands.focus($0) })
     }
 }
 

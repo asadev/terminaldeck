@@ -113,12 +113,16 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
     /// have (yet): Hoot's projects_add or the team import open a folder without the page hearing of it until it next
     /// reloads, which is why "Terminal Deck" (~/Deck Dev) was missing from his Projects (Asad, 11 Oct).
     private var projectFolders: [SidebarProject] {
-        SIDEBARLayout.projectRows(open: folderProjects, registry: registry).filter { !store.folderIsRemoved($0.id) }
+        store.projectRows(open: folderProjects, registry: registry)
     }
     /// The registered project a session belongs to (its own project id, else its folder), or nil for Independent.
     private func sessionProject(_ id: String) -> PROJProject? {
         let saved = store.sessionProjects[id]
-        let folder = saved?.cwd ?? SIDEBARLayout.project(for: id, in: state)?.id
+        let remote: RemoteSessionFacts? = {
+            guard case .machine(let machine, let session) = SessionTarget(tabId: id) else { return nil }
+            return NativeMachineLinks.shared.snapshot.links[machine]?.session(session)
+        }()
+        let folder = saved?.cwd ?? remote?.cwd ?? SIDEBARLayout.project(for: id, in: state)?.id
         let project = PROJProjects.resolve(projectID: saved?.projectID, folder: folder, projects: registry)
         guard project != PROJProjects.independentID else { return nil }
         return registry.first { $0.id == project }
@@ -128,7 +132,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
     private var running: [SidebarItem] {
         // Read once here (`all` joins and sorts every Cloud row), and once per redraw: the body hands the list on.
         let cloud = NativeCloudChats.shared, cloudRows = cloud.all, links = NativeMachineLinks.shared.snapshot
-        return NativeSessionRailContinuity.shared.project(NativeRemoteSessionRows.running(state, localIDs: store.liveIDs ?? [],
+        return NativeSessionRailContinuity.shared.project(NativeRemoteSessionRows.running(state, localIDs: store.listedIDs ?? [],
             links: links, liveRefs: cloud.liveRefs, cloudRows: cloudRows, moves: cloud.moves,
             started: NativeSessionRailContinuity.shared.started(store.started))).filter {
                 !NativeChatArchives.shared.contains($0.id) && NativeRemoteSessionRows.listed($0,
@@ -163,6 +167,12 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
         let sessions = pinnedFirst(own), held = heldRows
         let waitingPage = hootLinePage(runningIDs)
         return VStack(spacing: 0) {
+            // The same quiet Needs you control as the collapsed frame, at the open panel's top.
+            if cloudLine {
+                NativeCloudStatusShortLive(open: { choose(Sidebar21Pages.cloudID) })
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     newSessionRow
@@ -185,11 +195,11 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
                             Sidebar21More(pages: pages, pins: pagePins, choose: { choose($0) }, dismiss: { moreOpen = false })
                                 .padding(4)
                         }
-                    if pinnedPages.contains(where: { $0.id == Sidebar21Pages.projectsID }) { projectsSection(projectCounts(own)) }
+                    let lines = runningLines(sessions)
+                    if pinnedPages.contains(where: { $0.id == Sidebar21Pages.projectsID }) { projectsSection(projectCounts(lines)) }
                     // Sessions in the Cloud (15 Nov): his other machines' sessions sit with this Mac's own, each beside
                     // the same project's. 18 Nov (Asad: "we don't need this earlier chats here"): no "Earlier chats" lines in
                     // this list; their page is opened from a session's or a project's menu.
-                    let lines = runningLines(sessions)
                     if !lines.isEmpty || hostFailed {
                         header("Sessions")
                         ForEach(lines, id: \.id) { line in
@@ -313,11 +323,20 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
         guard line.live, let item = line.item else { return nil }
         return { NativeMachineSessionRoute.open(tabId: item.id) }
     }
-    /// The number on each project's row: its running sessions that are not pinned (a pinned session shows only under
-    /// Pinned). Counted once for all the rows.
-    private func projectCounts(_ running: [SidebarItem]) -> [String: Int] {
-        running.reduce(into: [:]) { counts, session in
-            guard !pins.isPinned(session.id), let project = sessionProject(session.id)?.id else { return }
+    /// Count the rendered running sessions once, including pins; readable history and retained refusals count zero.
+    func projectCounts(_ lines: [RunningLine]) -> [String: Int] {
+        lines.reduce(into: [:]) { counts, line in
+            let project: String?
+            switch line.entry {
+            case .own(let id):
+                guard line.live || SessionTarget(tabId: id)?.machineId != nil || store.liveIDs?.contains(id) == true else { return }
+                project = sessionProject(id)?.id
+            case .other(let row):
+                guard row.closedAt == nil, row.machineOn == true else { return }
+                project = row.project?.cloudRef
+            case .earlier: return
+            }
+            guard let project else { return }
             counts[project, default: 0] += 1
         }
     }

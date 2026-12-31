@@ -174,12 +174,10 @@ extension BackendCloudBrainFiles {
                 try db.run("INSERT OR IGNORE INTO receipt_resources(preparation,store_id,key,version) VALUES (?,?,?,?)",
                            [.text(prepared.preparationId),.text(fields[0]),.text(fields[1]),.text(fields[2])])
             }
-        }
-        // Lane L3 review (cost): the file is assembled (retained) and placed; its part bodies are not needed again.
-        // The row stays (with its fingerprint), so the same record sent again is still known and still checked.
-        // fix9 C49: pictures (screenshots, project pictures) are freed the same way in every engine; their operations
-        // are made again from the retained copy (`operation(_:index:)`).
-        try db.transaction {
+            // Lane L3 review (cost): the file is assembled (retained) and placed; its part bodies are not needed again.
+            // The row stays (with its fingerprint), so the same record sent again is still known and still checked.
+            // fix9 C49: pictures (screenshots, project pictures) are freed the same way in every engine; their operations
+            // are made again from the retained copy (`operation(_:index:)`). One save with the receipt (31 Dec, row 25).
             for identity in order {
                 guard let status = statuses[identity], status.1 != "retained_waiting" else { continue }
                 guard lean || ready[identity].map({ partsGoAfterPlacing($0.part) }) == true else { continue }
@@ -239,7 +237,8 @@ extension BackendCloudBrainFiles {
     /// The reason recorded for an own older version that came back (cause C, 26 Nov).
     static let ownOlderVersion = "own_older_version"
     /// `signer`: the pack's VERIFIED signer (review S3), never the record's own origin field.
-    private func place(_ p: BackendCloudBrainFilesPart, signer: String, retainingOnly: Bool = false, replacingRetainedCopy: Bool = false) async throws -> Outcome {
+    private func place(_ p: BackendCloudBrainFilesPart, signer: String, retainingOnly: Bool = false, replacingRetainedCopy: Bool = false,
+                       alongside: (() throws -> Void)? = nil) async throws -> Outcome {
         let db = try database()
         func record(_ status: String, destination: String?, localHash: String?, reason: String?) throws {
             try db.run("""
@@ -282,16 +281,17 @@ extension BackendCloudBrainFiles {
             }
             if let lifetime = CloudArrivalWriteLifetime.current {
                 return try lifetime.withMutation {
-                    try write(p, destination: destination, bytes: bytes, signer: signer, replacingRetainedCopy: replacingRetainedCopy, record: record)
+                    try write(p, destination: destination, bytes: bytes, signer: signer, replacingRetainedCopy: replacingRetainedCopy, alongside: alongside, record: record)
                 }
             }
-            return try write(p, destination: destination, bytes: bytes, signer: signer, replacingRetainedCopy: replacingRetainedCopy, record: record)
+            return try write(p, destination: destination, bytes: bytes, signer: signer, replacingRetainedCopy: replacingRetainedCopy, alongside: alongside, record: record)
         }
     }
 
     /// Create-only placement with read-back. Different existing bytes stay; the incoming version is kept beside them (S05).
     private func write(_ p: BackendCloudBrainFilesPart, destination: URL, bytes: Data, signer: String,
-                       replacingRetainedCopy: Bool = false, record: (String, String?, String?, String?) throws -> Void) throws -> Outcome {
+                       replacingRetainedCopy: Bool = false, alongside: (() throws -> Void)? = nil,
+                       record: (String, String?, String?, String?) throws -> Void) throws -> Outcome {
         let db = try database(), fm = FileManager.default
         let target = destination.standardizedFileURL
         guard target.isFileURL, target.path.hasPrefix("/"), !target.path.contains("/../") else { throw CloudFailure.unsafeConfiguration }
@@ -345,8 +345,11 @@ extension BackendCloudBrainFiles {
                 try retain(target, hash: existing)
                 try remember(pending: true)
                 try replace(target, with: bytes, expecting: existing)
-                try remember(pending: false)
-                try record("applied", target.path, localHash, "newer_version")
+                try db.transaction {
+                    try remember(pending: false)
+                    try record("applied", target.path, localHash, "newer_version")
+                    try alongside?()
+                }
                 return .init(status: (.applied, "newer_version"), wrote: true)
             }
             // 26 Nov (cause C, Mac mini: 6,674 conflict copies of its own old versions): a version THIS Mac made, arriving
@@ -377,8 +380,13 @@ extension BackendCloudBrainFiles {
             try db.run("DELETE FROM files WHERE source_id=? AND path=? AND pending=1", [.text(owner?.sourceId ?? ""),.text(ownerRelative ?? "")])
             throw CloudFailure.versionChanged
         }
-        try remember(pending: false)
-        try record("applied", target.path, localHash, nil)
+        // 31 Dec (sweep row 25): what the finished file changes in the records is ONE disk-confirmed save (three before).
+        // The row written before the file (`pending`) keeps its own: a stop in between must find it.
+        try db.transaction {
+            try remember(pending: false)
+            try record("applied", target.path, localHash, nil)
+            try alongside?()
+        }
         return .init(status: (.applied, nil), wrote: true)
     }
 
@@ -395,12 +403,16 @@ extension BackendCloudBrainFiles {
         let retained = retainedURL(part.resourceHash)
         // The owner can recover a missing engine copy from independently verified, readable history.
         if !FileManager.default.fileExists(atPath: retained.path) { try createOnly(retained, bytes: verifiedBytes) }
-        _ = try await place(part, signer: signer, replacingRetainedCopy: true)
         // fix9 C48: placed now (its row no longer reads 'backlog_history'), so its first operation is not needed again.
-        if lean {
+        var freed = false
+        func freeOperation() throws {
+            guard lean, !freed else { return }
             try db.run("UPDATE parts SET body=X'',operation=X'' WHERE store_id=? AND key=? AND version=? AND kind='put'",
                        [.text(resource.text(0)), .text(resource.text(1)), .text(version)])
+            freed = true
         }
+        _ = try await place(part, signer: signer, replacingRetainedCopy: true, alongside: freeOperation)
+        try freeOperation()
     }
 
     /// fix9 C49: screenshots and project pictures keep no pieces once placed, in a lean engine or not.
@@ -414,7 +426,7 @@ extension BackendCloudBrainFiles {
         let temporary = target.deletingLastPathComponent().appendingPathComponent(".td-cloud-" + UUID().uuidString)
         try bytes.write(to: temporary, options: .withoutOverwriting)
         defer { unlink(temporary.path) }
-        try BackendCloudBrainMemoryHash.synchronize(temporary)
+        try BackendCloudBrainMemoryHash.synchronizeBytes(temporary)
         if link(temporary.path, target.path) != 0 {
             if errno == EEXIST { throw BackendCloudBrainFilesRace.exists }
             throw CloudFailure.unavailable
@@ -426,7 +438,7 @@ extension BackendCloudBrainFiles {
         let temporary = target.deletingLastPathComponent().appendingPathComponent(".td-cloud-" + UUID().uuidString)
         try bytes.write(to: temporary, options: .withoutOverwriting)
         defer { unlink(temporary.path) }
-        try BackendCloudBrainMemoryHash.synchronize(temporary)
+        try BackendCloudBrainMemoryHash.synchronizeBytes(temporary)
         guard try BackendCloudBrainMemoryHash.file(target) == expecting else { throw CloudFailure.versionChanged }
         if rename(temporary.path, target.path) != 0 { throw CloudFailure.unavailable }
         try BackendCloudBrainMemoryHash.synchronizeDirectory(target.deletingLastPathComponent())
@@ -511,9 +523,14 @@ extension BackendCloudBrainFiles {
     public func readiness() async throws -> CloudVerification {
         let db = try database()
         let waiting = Int(try db.first("SELECT COUNT(*) FROM resources WHERE status='waiting'")?.int(0) ?? 0)
+        // 31 Dec: an old version whose other packs left the Cloud never completes. It is not on its way once a version of
+        // the same file at least as new is here (arrived, or saved on this Mac); only the count changes, its parts stay.
         let partial = Int(try db.first("""
-            SELECT COUNT(*) FROM (SELECT p.store_id,p.key,p.version FROM parts p WHERE p.kind='put' AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.store_id=p.store_id AND
-            r.key=p.key AND r.version=p.version) GROUP BY p.store_id,p.key,p.version)
+            SELECT COUNT(*) FROM (SELECT p.store_id AS store_id,p.key AS key,MAX(p.created_at) AS created_at FROM parts p WHERE p.kind='put'
+            AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.store_id=p.store_id AND r.key=p.key AND r.version=p.version)
+            GROUP BY p.store_id,p.key,p.version) w
+            WHERE NOT EXISTS (SELECT 1 FROM resources r WHERE r.store_id=w.store_id AND r.key=w.key AND r.created_at>=w.created_at)
+            AND NOT EXISTS (SELECT 1 FROM files f WHERE f.store_id=w.store_id AND f.key=w.key AND f.pending=0 AND f.created_at>=w.created_at)
             """)?.int(0) ?? 0)
         let unplaced = Int(try db.first("SELECT COUNT(*) FROM files WHERE pending=1")?.int(0) ?? 0)
         let placed = Int(try db.first("SELECT COUNT(*) FROM resources WHERE status IN ('applied','already_present','kept_both','archived')")?.int(0) ?? 0)

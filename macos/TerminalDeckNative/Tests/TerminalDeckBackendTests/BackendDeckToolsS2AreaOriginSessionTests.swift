@@ -147,7 +147,6 @@ final class BackendDeckToolsS2AreaOriginSessionTests: BackendDeckCoreTestPortSec
     func testSessionProvenanceL136GivesTwoStartsTwoDifferentTurns() async throws {
         let f = try rig()
         let first = await f.call("sessions.start", o([("cwd", .string("/work/api"))]))
-        // A second folder: two copilot-started sessions in one working tree are refused.
         let second = await f.call("sessions.start", o([("cwd", .string("/work/web"))]))
         XCTAssertNotEqual(first.row["id"], second.row["id"])
         let starts = f.surface.starts

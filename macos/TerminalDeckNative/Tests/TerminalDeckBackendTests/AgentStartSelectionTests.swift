@@ -53,12 +53,12 @@ final class AgentStartSelectionTests: XCTestCase {
             }
         }
     }
-    func testAllStartToolsKeepOverlappingWorkAndAppStorageRefusals() throws {
+    func testAllStartToolsAllowASecondChatInAFolderAndKeepTheAppStorageRefusal() throws {
         let row = args([("id", "busy"), ("cwd", "/fixture/project")]).setting("exitCode", .null)
-        XCTAssertThrowsError(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/fixture/project", sessions: [row], startedByCaller: { _ in true })) { error in
-            XCTAssertTrue(error.localizedDescription.contains("separate git worktree"))
-        }
-        XCTAssertNoThrow(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/fixture/another", sessions: [row], startedByCaller: { _ in true }))
+        let note = try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/fixture/project", sessions: [row], startedByCaller: { _ in true })
+        XCTAssertTrue(note?.contains("busy") == true, "the answer names the session already working there")
+        XCTAssertNil(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/fixture/project", sessions: [row], startedByCaller: { _ in false }))
+        XCTAssertNil(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/fixture/another", sessions: [row], startedByCaller: { _ in true }))
         XCTAssertThrowsError(try BackendAgentStartSelection.requireSafeFolder("/fixture/data/inside", storageRoot: "/fixture/data"))
         XCTAssertNoThrow(try BackendAgentStartSelection.requireSafeFolder("/fixture/data-project", storageRoot: "/fixture/data"))
     }

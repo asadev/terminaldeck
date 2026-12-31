@@ -107,6 +107,9 @@ struct CloudMemoryWritesTests {
         let plan = try await f.store.writesPlan(DeckMemoryStore.cloudUnfinishedVersionsQuery)
         #expect(plan.contains { $0.contains("cloud_memory_parts_many") }, "\(plan)")
         #expect(!plan.contains { $0.contains("TEMP B-TREE") }, "\(plan)")
+        // Idle load (31 Dec): the rows without a place are found by their own small index, not by reading every version.
+        let unplaced = try await f.store.writesPlan("SELECT COUNT(*) FROM cloud_memory_versions v WHERE resource_key LIKE 'row/%' AND projection IS NULL AND resource_key NOT LIKE 'row/board/%'")
+        #expect(unplaced.contains { $0.contains("cloud_memory_versions_unplaced") }, "\(unplaced)")
         let ready = try await f.store.cloudMemoryReadiness().verified
         #expect(!ready)
         await f.close()

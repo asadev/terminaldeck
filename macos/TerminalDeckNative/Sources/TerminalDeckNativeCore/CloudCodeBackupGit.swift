@@ -37,9 +37,59 @@ public enum CloudCodeBackupGit {
     return digest.finalize().map { String(format: "%02x", $0) }.joined()
   }
 
+  /// 31 Dec (row 31): what a linked worktree holds that its repository does not. `common`: the repository's own `.git`.
+  /// `files`: changed, staged and untracked files, ignored ones too (git's own look, by its file stamps). `objects`: its commit
+  /// and everything in its index, so nothing staged is lost when the repository's copy packs them. nil: its files cannot
+  /// be told from its repository (a merge under way, a repository inside it, no commit yet, a file git must not look at), so
+  /// it is copied whole.
+  struct Worktree: Equatable, Sendable {
+    let common: String
+    let head: String
+    let branch: String
+    let files: [String]
+    let objects: [String]
+  }
+  static func worktree(source: URL, scratch: URL) async throws -> Worktree? {
+    let git = ArrivalGitRestoreNativeGit(scratch: scratch)
+    func command(_ arguments: [String]) async throws -> Data? {
+      let result = try await git.run(at: source, gitDirectory: nil, arguments: arguments, input: Data())
+      return result.status == 0 ? result.bytes : nil
+    }
+    func line(_ arguments: [String]) async throws -> String? {
+      try await command(arguments).map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+    guard let common = try await line(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+      let head = try await line(["rev-parse", "--verify", "HEAD"]), let index = try await command(["ls-files", "--stage", "-z"]),
+      let marks = try await command(["ls-files", "-v", "-z"]) else { return nil }
+    // A file git was told not to look at (`S`: skip-worktree, a small letter: assume-unchanged) is never named as changed.
+    guard !marks.split(separator: 0).contains(where: { row in
+      row.first.map { $0 == UInt8(ascii: "S") || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains($0) } ?? false
+    }) else { return nil }
+    var objects: Set<String> = [head]
+    for row in index.split(separator: 0) {
+      let fields = String(decoding: row, as: UTF8.self).split(maxSplits: 3, whereSeparator: { $0 == " " || $0 == "\t" })
+      guard fields.count == 4, fields[0] != "160000", fields[2] == "0" else { return nil }
+      objects.insert(String(fields[1]))
+    }
+    // A file only announced to git (`add --intent-to-add`) is listed with the empty content, which need not be stored.
+    objects.subtract(["e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"])
+    guard let listed = try await command(["ls-files", "-z", "--modified", "--others"]),
+      let staged = try await command(["diff-index", "--cached", "--name-only", "--no-renames", "-z", head]) else { return nil }
+    var files = Set<Data>()
+    for row in listed.split(separator: 0) + staged.split(separator: 0) {
+      // "folder/": a repository of its own inside it.
+      if row.last == UInt8(ascii: "/") { return nil }
+      files.insert(Data(row))
+    }
+    let paths = files.sorted { $0.lexicographicallyPrecedes($1) }.compactMap { String(data: $0, encoding: .utf8) }
+    guard paths.count == files.count else { return nil }
+    return .init(common: common, head: head, branch: try await line(["symbolic-ref", "-q", "HEAD"]) ?? "", files: paths, objects: objects.sorted())
+  }
+
   /// `history`: this Mac's own folder for the packs of this repository's earlier copies (fix11 D15). With it, a copy
   /// carries those packs unchanged and packs only what is new since them; without it, the whole history is packed.
-  public static func capture(source: URL, package: URL, scratch: URL, allowedRoot: URL? = nil, history: URL? = nil) async throws -> Facts {
+  /// `also`: objects its linked worktrees hold (`Worktree.objects`), packed with it.
+  public static func capture(source: URL, package: URL, scratch: URL, allowedRoot: URL? = nil, history: URL? = nil, also: [String] = []) async throws -> Facts {
     let parent = try CloudBackupDirectory(path: package.deletingLastPathComponent().path)
     let output = try parent.createDirectory(package.lastPathComponent)
     let sourceDirectory = try CloudBackupDirectory(path: source.path)
@@ -84,7 +134,7 @@ public enum CloudCodeBackupGit {
     let index = try await command(["ls-files", "--stage", "-z"])
     let stashes = try await command(["reflog", "show", "--format=%H", "refs/stash"], absent: [1, 128])
     let reflogs = try await command(["reflog", "show", "--all", "--format=%H"], absent: [1, 128])
-    var roots = Set<String>()
+    var roots = Set(also)
     if !rawHead.isEmpty { roots.insert(rawHead) }
     for row in String(decoding: refs, as: UTF8.self).split(separator: "\n") {
       if let oid = row.split(separator: " ").first { roots.insert(String(oid)) }

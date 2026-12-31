@@ -7,9 +7,13 @@ public struct BackendDeckToolsAppCaller: Sendable {
     public let kind: Kind
     public let sessionID: String?, machineID: String?, keyName: String?, keyID: String?
     public let fullControlKey: Bool
+    /// The folders an access key is limited to. nil = no limit (and always nil for every other caller).
+    public let folders: [String]?
     public var standsInForHoot: Bool { kind == .key && fullControlKey }
     public var reachesLikeHoot: Bool { kind == .local || standsInForHoot }
-    public init(kind: Kind, sessionID: String? = nil, machineID: String? = nil, keyName: String? = nil, keyID: String? = nil, fullControlKey: Bool = false) {
+    public init(kind: Kind, sessionID: String? = nil, machineID: String? = nil, keyName: String? = nil, keyID: String? = nil, fullControlKey: Bool = false,
+                folders: [String]? = nil) {
+        self.folders = kind == .key ? folders : nil
         self.fullControlKey = kind == .key && keyID?.isEmpty == false && fullControlKey
         self.kind = kind; self.sessionID = sessionID; self.machineID = machineID; self.keyName = keyName; self.keyID = keyID
     }

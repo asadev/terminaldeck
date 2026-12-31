@@ -27,15 +27,16 @@ struct NativeCodingAIAccountFacts: Equatable {
     }
 
     static func make(account: CodingAIAccount, signIn: CodingAISignIn?, model: CodingAIAccountRowModel,
-                     usage: String? = nil, apiStatus: String? = nil, keptCopies: Int = 0) -> NativeCodingAIAccountFacts {
+                     usage: String? = nil, apiStatus: String? = nil, keptCopies: Int = 0,
+                     refusal: AccountRefusalLedger.Refusal? = nil) -> NativeCodingAIAccountFacts {
         let dot: Dot
         var state: String?
         if account.isAPIKey {
-            dot = account.apiCheckState == "invalid" ? .needsAction : .ready
-            if dot == .needsAction { state = keyNotWorking }
+            dot = account.apiCheckState == "invalid" || refusal != nil ? .needsAction : .ready
+            if dot == .needsAction { state = account.apiCheckState == "invalid" ? keyNotWorking : needsAttention }
         } else if model.state == .signedOut {
             dot = .needsAction; state = needsSignIn
-        } else if model.problem != nil {
+        } else if model.problem != nil || refusal != nil {
             dot = .needsAction; state = needsAttention
         } else if model.state == .signedIn {
             dot = .ready
@@ -46,6 +47,11 @@ struct NativeCodingAIAccountFacts: Equatable {
         var lines: [String] = []
         if let address = CodingAIAccountLabels.accountLabel(signIn) ?? CodingAILogins.normalizedEmail(signIn?.remembered) { lines.append(address) }
         lines.append(account.isAPIKey ? (apiStatus ?? "API key") : model.stateLine)
+        // A signed-out login says that first; what a chat was told before is no longer the point.
+        if let refusal, model.state != .signedOut {
+            let when = Date(timeIntervalSince1970: refusal.at / 1000).formatted(date: .abbreviated, time: .shortened)
+            lines.append(refusal.line + "\n\nA chat was told this on " + when + ". The next answer from this account clears it.")
+        }
         var marks: [String] = []
         if model.defaultBadge { marks.append("Default") }
         if model.ownInstallBadge { marks.append("Your own install") }
@@ -133,7 +139,8 @@ struct NativeCodingAIAccountRow: View {
         NativeCodingAIAccountFacts.make(account: account, signIn: store.signIn[account.id], model: model,
                                         usage: NativeAccountLevelsModel.shared.usage[account.id],
                                         apiStatus: account.isAPIKey ? (NativeAPIAccounts.shared.busy.contains(account.id) ? "Checking…" : NativeAPIAccounts.status(account)) : nil,
-                                        keptCopies: store.copies(of: account).count)
+                                        keptCopies: store.copies(of: account).count,
+                                        refusal: NativeAccountRefusals.shared[account.id])
     }
 
     var body: some View {

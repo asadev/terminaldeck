@@ -1364,7 +1364,7 @@ public struct ArrivalGitRestoreNativeGit: ArrivalGitRestoreGitPort {
     } catch CloudBackupError.incomplete { throw ArrivalGitRestoreFailure.waiting(.objects) }
   }
   public func run(at root: URL, gitDirectory: URL?, arguments: [String], input: Data) async throws -> ArrivalRepositoryCommandResult {
-    guard ["init", "config", "update-ref", "symbolic-ref", "for-each-ref", "cat-file", "merge-base", "fsck", "reflog", "rev-list", "rev-parse", "ls-files"].contains(arguments.first ?? ""),
+    guard ["init", "config", "update-ref", "symbolic-ref", "for-each-ref", "cat-file", "merge-base", "fsck", "reflog", "rev-list", "rev-parse", "ls-files", "diff-index"].contains(arguments.first ?? ""),
       !arguments.contains(where: { $0.contains("\0") }) else { throw ArrivalGitRestoreFailure.invalidManifest }
     let running = RestoreGitProcess()
     let task = Task.detached(priority: .utility) { [scratch] in

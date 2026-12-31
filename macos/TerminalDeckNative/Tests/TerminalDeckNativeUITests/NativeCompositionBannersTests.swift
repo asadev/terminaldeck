@@ -2,6 +2,16 @@ import XCTest
 @testable import TerminalDeckNative
 
 final class NativeCompositionBannersTests: XCTestCase {
+    @MainActor func testAnUnbundledRunnerCanCloseABannerAndReceivesAPlainDeliveryFailure() async throws {
+        let owner = NativeCompositionBanners()
+        let banner = try XCTUnwrap(owner.make(title: "Fixture", body: "Fixture", silent: true) as? NativeCompositionBanner)
+        var closes = 0
+        banner.closed { closes += 1 }
+        banner.close()
+        XCTAssertEqual(closes, 1)
+        let outcome = await owner.post(title: "Fixture", body: "Fixture")
+        XCTAssertFalse(outcome.delivered)
+    }
     @MainActor func testDismissReleasesCallbacksWithoutClicking() throws {
         let owner = NativeCompositionBanners()
         let banner = try XCTUnwrap(owner.make(title: "Done", body: "Answer", silent: true) as? NativeCompositionBanner)

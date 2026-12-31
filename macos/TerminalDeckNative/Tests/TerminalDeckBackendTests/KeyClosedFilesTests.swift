@@ -114,7 +114,7 @@ final class KeyClosedFilesTests: XCTestCase {
             "AppData/cloud-secret-known/a.json", "AppData/cloud-secret-conflicts/a.json", "AppData/project-secret-files/files-a.json", "AppData/remote/access-keys.json",
             "AppData/remote/relay-identity.json", "AppData/remote/reach-guest-key.json", "AppData/session-tools/native-a/b/deck-control.token", "AppData/before-0.1/remote/access-keys.json",
             "AppData/host/secret", "AppData/receiver/receiver.json", "AppData/hook/hook-endpoint.conf", "AppData/mcp-launch/hoot.json", "AppData/cloud/a1/sync.sqlite", "AppData/cloud/a1/sync.sqlite-wal", "AppData/cloud/a1/sync.sqlite-shm", "AppData/hoot/deck-control.json",
-            "AppData/account-logins/one/claude/.claude.json", "Library/Application Support/terminaldesk-app/remote/access-keys.json"], in: root)
+            "AppData/account-logins/one/claude/.claude.json", "Library/Application Support/terminaldeck-copy/remote/access-keys.json"], in: root)
         try await assertOpen(["AppData/logs/terminaldeck.log", "AppData/settings.json", "AppData/browser-screenshots/marked-a.png", "AppData/servers/servers.json", "AppData/routines/night.md",
             "AppData/account-logins/one/claude/projects/-work/chat.jsonl", "AppData/hoot/screenshots/a.png", "AppData/remote/goals.json"], in: root)
     }
@@ -183,6 +183,15 @@ final class KeyClosedFilesTests: XCTestCase {
         }
     }
 
+    /// git names a new folder and not its files; "credentials" stays closed, since git's diff can show a file named "null" in it.
+    func testANewFolderIsNotASecretFileByItsName() async throws {
+        let root = try folder(); for path in ["reset-password/page.md", "credentials/page.md"] { try write(path, in: root) }
+        let git = BackendDeckToolsFleetDiffTests.Git(root: root.path, paths: ["reset-password/", "credentials/"], diff: "")
+        let review = BackendGitReview(git: .init(authority: authority(fullKey, root: root), runner: git), sessionViews: { [] })
+        let value = try await review.collect(cwd: root.path, context: .init(caller: .page, ownerID: "fixture"))
+        XCTAssertEqual(value["files"].elements?.map { $0["omitted"] }, [.string("empty"), .string("secret-file")])
+    }
+
     func testAFileMentionedInAChatOrAttachedToATaskIsClosedToKeysOnly() async throws {
         let root = try folder(), context = NativeRPCContext(caller: .page, ownerID: "fixture"); try write("shop.env", in: root)
         let mention = [NativeRPCValue.object([.init("path", .string("shop.env"))])]
@@ -219,6 +228,41 @@ final class KeyClosedFilesTests: XCTestCase {
         let key = try await open(.key), hoot = try await open(.local), session = try await open(.session)
         XCTAssertEqual(key["text"], .null); XCTAssertEqual(key["note"], .string(BackendKeyClosedFiles.sentence("shop.env")))
         XCTAssertEqual(hoot["text"], .string("inside")); XCTAssertEqual(session["text"], .string("inside"))
+    }
+
+    /// "cp .env notes.txt" in a synced folder. A key with Full control, the person's own assistant's too, keeps the text.
+    func testTheCloudsCopyOfASecretUnderAPlainNameIsClosedToKeysWithoutFullControl() async throws {
+        let secret = "# live\nPORT=80\nexport SHOP_API_KEY=\"abcd1234efgh\" # new\n"
+        func open(_ name: String, _ text: String, as caller: BackendDeckCoreSecurityCaller) async throws -> NativeRPCValue {
+            let item = BackendCloudContents.Item(id: "a", kind: .cloudFolder, name: name, place: "work", changedBy: "Studio Mac", changedAt: 1, presence: [],
+                                                 onDevices: [], history: [], bytes: 6, entries: nil, note: nil, isText: true)
+            let actions = BackendCloudManagerTools.Actions(
+                contents: { .init(contents: .init(devices: [], counts: [:], items: [item], activity: []), handles: [:]) },
+                read: { _, _ in .init(item: item, versions: [], text: text) }, change: { _ in "done" })
+            let who: BackendDeckToolsAppCaller = caller.kind == .key
+                ? .init(kind: .key, keyID: caller.keyID, fullControlKey: caller.standsInForHoot, folders: caller.folders)
+                : .init(kind: caller.kind == .local ? .local : .session, sessionID: caller.sessionID)
+            let access = BackendDeckToolsAppAccess(caller: { _ in who }, knownFolder: { _, folder in folder }, session: { _, _ in .null }, runnableProject: { _, folder in folder },
+                rpc: { _ in throw NativeRPCError.invalidArguments("Unused") }, authorize: { _, _, _, _, _, _ in }, record: { _, _, _, _ in })
+            let tool = try XCTUnwrap(try BackendCloudManagerTools.definitions(access: access, actions: actions).first { $0.spec.id == BackendCloudManagerTools.openID })
+            // As the tool door makes it: the levels of the call are the caller's own.
+            let context = BackendMCPCallContext(sessionID: "fixture", machineID: "", projectRoot: nil, attended: true,
+                allowedTools: BackendCloudManagerTools.allIDs, allowedTiers: caller.tiers, cancellation: .init())
+            let reply = try await tool.handler(context, .object([.init("name", .string(name))]))
+            return try XCTUnwrap(reply.structuredContent)
+        }
+        let limited: [BackendDeckCoreSecurityCaller] = [lookKey, .init(kind: .key, tiers: [.read, .act], keyID: "act"), .init(kind: .key, tiers: [.read], keyID: "folder", folders: ["/work"])]
+        for key in limited {
+            let copy = try await open("notes.txt", secret, as: key)
+            XCTAssertEqual(copy["text"], .null, key.keyID ?? ""); XCTAssertEqual(copy["note"], .string(BackendKeyClosedFiles.sentence("notes.txt")), key.keyID ?? "")
+            for (name, text) in [("notes.txt", "Set SHOP_API_KEY=abcd1234efgh first.\nThen start.\n"), ("shop.py", "API_KEY = \"abcd1234efgh\"\n")] {
+                let plain = try await open(name, text, as: key); XCTAssertEqual(plain["text"], .string(text), name)
+            }
+        }
+        XCTAssertTrue(hootKey.standsInForHoot && fullKey.isFullControlKey)
+        for other in [fullKey, hootKey, .local, session] {
+            let copy = try await open("notes.txt", secret, as: other); XCTAssertEqual(copy["text"], .string(secret), other.keyID ?? "")
+        }
     }
 
     // MARK: the app's own wiring
@@ -267,6 +311,31 @@ final class KeyClosedFilesTests: XCTestCase {
         }
     }
 
+    // MARK: a copy under a plain name (31 Dec)
+
+    /// "cp .env notes.txt": the name says nothing, so a file that is nothing but a secret is known by its content.
+    func testACopyOfASecretUnderAPlainNameIsClosedToKeysOnly() async throws {
+        let root = try folder(), key = "-----BEGIN OPENSSH PRIVATE" + " KEY-----\nAAAA\n-----END OPENSSH PRIVATE" + " KEY-----\n", token = "Zq7" + "xT4mB9vK2sLw8Rj5Nc3Yd6Fh1Gp0Ae"
+        let secret = ["a.txt": key, "b.json": "{\"type\": \"x\", \"private_key\": \"" + key.prefix(20) + "\"}", "c.txt": "# live\nPORT=80\nexport SHOP_API_KEY=\"abcd1234efgh\" # new\n",
+                      "d": "[default]\nregion = eu\naws_secret_access_key = abcd1234/efgh\n", "e.txt": "DATABASE_URL=postgres://shop:pw@db/shop\n", "f.txt": token + "\n"]
+        for (name, text) in secret {
+            try Data(text.utf8).write(to: root.appendingPathComponent(name))
+            for caller in keys {
+                for reply in try await reads(name, as: caller, in: root) { XCTAssertTrue(reply.isError, name + " for " + (caller.keyID ?? "")) }
+            }
+            for other in [BackendDeckCoreSecurityCaller.local, session] {
+                for reply in try await reads(name, as: other, in: root) { XCTAssertFalse(reply.isError, name + ": " + self.text(reply)) }
+            }
+        }
+        let plain = ["g.txt": "SHOP_API_KEY=\nDB_PASSWORD=<your password>\nTOKEN=$SHOP_TOKEN\n", "h.txt": "API_URL=https://api2.example.com/v1\nMAX_TOKENS=4096\nTOKENIZER=gpt2-bpe50k\n",
+                     "i.md": "Set SHOP_API_KEY=abcd1234efgh first.\nThen start.\n", "j.txt": String(repeating: "0a1b", count: 16), "k.txt": "/Users/me/Projects/shop2/build-0042/output.log",
+                     "l.py": "API_KEY = \"abcd1234efgh\"\n", "m.json": "{\"token\": \"abcd1234efgh\"}", "n.txt": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "o.txt": ""]
+        for (name, text) in plain {
+            try Data(text.utf8).write(to: root.appendingPathComponent(name))
+            for reply in try await reads(name, as: fullKey, in: root) { XCTAssertFalse(reply.isError, name + ": " + self.text(reply)) }
+        }
+    }
+
     // MARK: a folder of names like a real one
 
     func testTheNameRuleOverAFolderOfNames() {
@@ -275,10 +344,11 @@ final class KeyClosedFilesTests: XCTestCase {
                       "maps-key", "play-service-account.json", "Upload.JKS", "AuthKey_A1.P8", "cert.PEM", "release.keystore", "keystore.properties", ".site_session_cookie", ".mail-creds.md",
                       ".samplepw", ".mail-login", "shop-creds-2026.md", "credentials", "secrets.yml", "id_ed25519",
                       "passwords.csv", "Chrome Passwords.csv", "client_secret_12-ab.apps.json", "X_SECRET.txt", "github-token.txt", "api-keys.txt", "deploy-pw.txt", "recovery-codes.txt", "cookies.txt",
-                      "vault.kdbx", "office.ovpn", "key.pem.bak", "id_rsa.bak", "shop-token.old", "accessKeys.csv", "x_secret.txt.before", "a.pem.before"]
+                      "vault.kdbx", "office.ovpn", "key.pem.bak", "id_rsa.bak", "shop-token.old", "accessKeys.csv", "x_secret.txt.before", "a.pem.before", "special-token.txt.bak", "shop_special_tokens.txt", "foreign-api-keys.txt",
+                      "primary_key.txt", "translation_key.txt"]
         let open = ["environment.md", "README.md", "tokens.md", "token-counter.swift", "password-reset.tsx", "PasswordField.kt", "keyboard.json", "monkey", "package.json", ".env.example", "shop.env.example",
                     ".gitignore", ".zshrc", "keys.ts", "secretary.txt", "design-tokens.css", "service-account.md", "report.pdf", "tokens.txt", "tokens.json",
-                    "password.json", "id_rsa.pub", "design-tokens.txt", "Token.graphql", "reset-password.html"]
+                    "password.json", "special_tokens.txt", "added_tokens.txt", "foreign-keys.txt", "translation_keys.csv", "id_rsa.pub", "design-tokens.txt", "Token.graphql", "reset-password.html"]
         XCTAssertEqual(secret.filter { !closed.closes(home + "work/" + $0) }, []); XCTAssertEqual(open.filter { closed.closes(home + "work/" + $0) }, [])
         // In a folder of credentials only the source code stays readable.
         let inside = (secret + open).filter { closed.closes(home + "Credentials/" + $0) }

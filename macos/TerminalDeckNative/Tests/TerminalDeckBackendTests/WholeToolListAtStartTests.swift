@@ -175,6 +175,42 @@ final class WholeToolListAtStartTests: XCTestCase {
         await close(door)
     }
 
+    /// 31 Dec: a tool that is there answers although the Cloud does not; a list, and a tool that is not there, still wait.
+    func testACallToAReadyToolDoesNotWaitForTheCloud() async throws {
+        let door = try await door(.init(limit: 60, afterApp: 60)), began = ContinuousClock.now
+        async let early = Self.ask(door, "tools/call", Self.object(("name", .string("early_one")), ("arguments", .object([]))))
+        try await Task.sleep(for: .milliseconds(100))
+        door.gate.finished(.app)
+        let answer = try await early
+        XCTAssertTrue(answer.compact.contains("answer of early.one"), answer.compact)
+        XCTAssertLessThan(began.duration(to: .now), .seconds(20))
+        XCTAssertFalse(door.gate.isOpen, "a list still waits for the Cloud tools")
+        XCTAssertTrue(door.lines.all.isEmpty, "a call to a ready tool is not a short list")
+        async let late = Self.ask(door, "tools/call", Self.object(("name", .string("cloud_late")), ("arguments", .object([]))))
+        try await Task.sleep(for: .milliseconds(100))
+        try await door.control.register([try policy("cloud.late")])
+        door.gate.finished(.cloud)
+        let second = try await late
+        XCTAssertTrue(second.compact.contains("answer of cloud.late"), second.compact)
+        await close(door)
+    }
+
+    /// 31 Dec: the relay says that the caller has gone; the call it held here ends at once instead of at the limit.
+    func testACallerThatLeavesTheRelayEndsItsCall() async throws {
+        let door = try await door(.init(limit: 60, afterApp: 60)), gone = BackendMCPCancellation(), began = ContinuousClock.now
+        let board = BackendCompositionRelaySwitchboard(serving: BackendRelayMCPServing(), toolSet: door.gate)
+        try await board.install(door.server)
+        let body = try Self.object(("jsonrpc", .string("2.0")), ("id", .number(1)), ("method", .string("tools/list")), ("params", .object([]))).encodedJSON()
+        let head = BackendRelayPacketCodec.MCPRequestHead(pathKey: door.key, authorization: nil, protocolVersion: nil, userAgent: "App")
+        let call = Task { await BackendRelayCaller.$gone.withValue(gone) { await board.answer(head, body: body) } }
+        try await Task.sleep(for: .milliseconds(100))
+        gone.cancel()
+        _ = await call.value
+        XCTAssertLessThan(began.duration(to: .now), .seconds(20))
+        XCTAssertFalse(door.gate.isOpen)
+        await close(door)
+    }
+
     func testACallerThatLeavesDoesNotStayWaiting() async {
         let gate = BackendDeckCoreToolSetGate(limit: 60, afterApp: 60), gone = BackendMCPCancellation()
         let waiting = Task { await gate.wait(cancellation: gone) }

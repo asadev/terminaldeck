@@ -269,6 +269,11 @@ extension DeckMemoryStore {
             // s67: the job that changes these notes looks once, when it is done.
             if cloudTogether > 0, area == .notes, let owner { cloudTogetherOwners.insert(owner); return }
             if area == .templates, let ref, DeckMemoryCategory(rawValue: ref) != nil { try cloudCaptureChangedFiles(paths: ["templates/" + ref]) }
+            // A topic writer already indexed its one path. Looking at its owner's
+            // whole folder again made each topic save cost every retained note.
+            else if area == .topics, let owner, let ref, let row = try topicRow(owner, ref) {
+                try cloudCaptureChangedFiles(paths: [row.text(3)])
+            }
             else if let owner { try cloudCaptureChangedFiles(paths: [owner.folder]) }
             else if let ref, ref.contains("/"), (try? DeckMemoryCloudSchema.safePath(ref, root: root)) != nil { try cloudCaptureChangedFiles(paths: [ref]) }
             else { try cloudMarkFilesDirty() }

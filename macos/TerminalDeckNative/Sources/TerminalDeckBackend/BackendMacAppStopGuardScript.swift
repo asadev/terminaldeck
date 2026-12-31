@@ -25,6 +25,54 @@ public enum BackendMacAppStopGuardScript {
             .replacingOccurrences(of: "__TD_ROOTS__", with: q(dataRoots.joined(separator: "\n")))
     }
 
+    /// `sudo` gives its command an environment without the AIs' marks, so `sudo pkill` passed for the person's own. This file,
+    /// beside the two, lets them look first and then hands everything over unchanged; it asks for nothing itself.
+    public static func sudo(shim: String, real: String = "/usr/bin/sudo") -> String {
+        (sudoSource + "\n").replacingOccurrences(of: "__TD_REAL__", with: BackendMacAppHandoffOpenShimScript.quote(real))
+            .replacingOccurrences(of: "__TD_SHIM__", with: BackendMacAppHandoffOpenShimScript.quote(shim))
+    }
+
+    private static let sudoSource = #"""
+#!/bin/sh
+# Written by Terminal Deck at every start; an edit here is lost then.
+#
+# When an AI in a session runs sudo pkill or sudo killall, the guard beside this
+# file looks first what that would stop. Everything else goes to the real sudo.
+REAL='__TD_REAL__'
+SHIM='__TD_SHIM__'
+[ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}${GEMINI_CLI:-}" ] || exec "$REAL" "$@"
+[ -z "${TD_ORDERED:-}" ] || exec "$REAL" "$@"
+
+# Past sudo's own options to the command. Only a refusal of the guard is a failure.
+look() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --) shift; break ;;
+      --user|--group|--host|--prompt|--chdir|--chroot|--close-from|--command-timeout|--other-user|--role|--type|--login-class|--auth-type)
+        shift; [ "$#" -eq 0 ] || shift ;;
+      --*) shift ;;
+      -?*)
+        # Letters that take a value: the rest of the word, or the next word.
+        case "${1#-}" in *[aCcDghpRrTtUu]) NEXT=1 ;; *) NEXT= ;; esac
+        case "${1#-}" in *[aCcDghpRrTtUu]?*) NEXT= ;; esac
+        shift; [ -z "$NEXT" ] || [ "$#" -eq 0 ] || shift ;;
+      TD_ORDERED=?*) return 0 ;;
+      *=*) shift ;;
+      *) break ;;
+    esac
+  done
+  case "${1:-}" in
+    pkill|/usr/bin/pkill|"$SHIM/pkill") TOOL=pkill ;;
+    killall|/usr/bin/killall|"$SHIM/killall") TOOL=killall ;;
+    *) return 0 ;;
+  esac
+  shift
+  [ ! -x "$SHIM/$TOOL" ] || TERMINALDECK_ONLY_LOOK=1 "$SHIM/$TOOL" "$@"
+}
+look "$@" || exit 1
+exec "$REAL" "$@"
+"""#
+
     private static let source = #"""
 #!/bin/sh
 # Written by Terminal Deck at every start; an edit here is lost then.
@@ -40,10 +88,18 @@ REAL='__TD_REAL__'
 LISTER='__TD_LISTER__'
 ROOTS='__TD_ROOTS__'
 
+# sudo, beside this file, only asks: it hands over itself.
+ONLY_LOOK=${TERMINALDECK_ONLY_LOOK:-}
+unset TERMINALDECK_ONLY_LOOK
+hand_over() {
+  [ -z "$ONLY_LOOK" ] || exit 0
+  exec "$REAL" "$@"
+}
+
 # A person's shell has none of the marks the AI programs set for their commands
 # (Claude Code; Codex, two; Gemini). TD_ORDERED: the person ordered this.
-[ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}${GEMINI_CLI:-}" ] || exec "$REAL" "$@"
-[ -z "${TD_ORDERED:-}" ] || exec "$REAL" "$@"
+[ -n "${CLAUDECODE:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}${GEMINI_CLI:-}" ] || hand_over "$@"
+[ -z "${TD_ORDERED:-}" ] || hand_over "$@"
 
 # The list, with the same arguments. pgrep spares itself and everything above it
 # as pkill does, and this script becomes pkill later, so both see the same set.
@@ -65,10 +121,10 @@ would_stop() {
 }
 
 # Signal 0 only asks whether a program runs.
-[ "${1:-}" != "-0" ] || exec "$REAL" "$@"
+[ "${1:-}" != "-0" ] || hand_over "$@"
 
-FOUND=$(would_stop "$@") || exec "$REAL" "$@"
-[ -n "$FOUND" ] || exec "$REAL" "$@"
+FOUND=$(would_stop "$@") || hand_over "$@"
+[ -n "$FOUND" ] || hand_over "$@"
 
 # First line: how many programs. Then one line per part of Terminal Deck.
 HITS=$({ printf '%s\n' "$FOUND" "==table=="; /bin/ps -axwwo pid=,ppid=,comm= 2>/dev/null; } |
@@ -99,7 +155,7 @@ HITS=$({ printf '%s\n' "$FOUND" "==table=="; /bin/ps -axwwo pid=,ppid=,comm= 2>/
       }
       if (hits != "") printf "%d\n%s", total, hits
     }' 2>/dev/null)
-[ -n "$HITS" ] || exec "$REAL" "$@"
+[ -n "$HITS" ] || hand_over "$@"
 
 TOTAL=
 PARTS=

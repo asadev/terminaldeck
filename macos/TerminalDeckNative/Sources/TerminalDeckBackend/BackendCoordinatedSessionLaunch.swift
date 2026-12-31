@@ -328,6 +328,7 @@ public actor BackendCoordinatedSessionLaunch {
         var projectServerName: String?
         var project: BackendPreparedProjectTools?
         var created: BackendSessionMeta?
+        let kept = KeptChoice()
         var notices: [String] = []
         do {
             if let settings = input.agentSettings {
@@ -424,8 +425,15 @@ public actor BackendCoordinatedSessionLaunch {
             await gate.enter(); gated = true
             guard !stopped else { throw BackendSessionFailure.closed }
             try Task.checkCancellation()
-            let session = try await BackendAGSLaunchScope.$prepared.withValue(agsPrepared) {
-                try await launcher.create(finalInput, context: finalContext, turn: turn, holding: held.adding(gate))
+            // 31 Dec: written before the program starts. After it, an app that died in between left a session the helper
+            // keeps without its settings: a restart lost its model and mode, and its tool limits read as "none".
+            var keep: (@Sendable (String) async throws -> Void)?
+            let preparedLaunch = agsPrepared
+            if let settings { keep = { tab in try await self.keepChoice(settings, tab: tab, in: kept) } }
+            let session = try await BackendAGSLaunchScope.$keepChoice.withValue(keep) {
+                try await BackendAGSLaunchScope.$prepared.withValue(preparedLaunch) {
+                    try await launcher.create(finalInput, context: finalContext, turn: turn, holding: held.adding(gate))
+                }
             }
             created = session
             // Before the session's tools are bound to it: its first call finds the rule.
@@ -441,9 +449,7 @@ public actor BackendCoordinatedSessionLaunch {
             if let agsPrepared, let agsBinding {
                 try await agsBinding.bind(agsPrepared, session: session)
                 if let tab = session.tabKey {
-                    let held = Set(launcher.manager.list().compactMap(\.tabKey)).union(agsTabs.values).union([tab])
-                        .union(await agsSavedTabs?() ?? [])
-                    try await agsChoices?.save(tabKey: tab, settings: agsPrepared.settings, keeping: held)
+                    if kept.tab != tab { try await keepChoice(agsPrepared.settings, tab: tab, in: kept) }
                     agsTabs[session.id] = tab
                 }
             }
@@ -465,8 +471,27 @@ public actor BackendCoordinatedSessionLaunch {
             if let browser { await sessionTools.abandon(browser.id) }
             if let project { await projectTools.abandon(project.id) }
             if let created { toolRules[created.id] = nil; launcher.manager.kill(created.id); await launcher.removed(created.id, reason: .stopped) }
+            await giveBack(kept)
             throw error
         }
+    }
+    /// What a launch wrote down for its tab, and what was there before it.
+    private final class KeptChoice: @unchecked Sendable {   // one launch's own; only this actor touches it
+        var tab: String?, before: AGSAgentSettings?
+    }
+    private func keepChoice(_ settings: AGSAgentSettings, tab: String, in kept: KeptChoice) async throws {
+        guard let agsChoices else { return }
+        let held = Set(launcher.manager.list().compactMap(\.tabKey)).union(agsTabs.values).union([tab])
+            .union(await agsSavedTabs?() ?? [])
+        let before = try await agsChoices.choice(tabKey: tab)
+        try await agsChoices.save(tabKey: tab, settings: settings, keeping: held)
+        kept.tab = tab; kept.before = before
+    }
+    /// The start failed: a tab that goes on (a restart of it did not come up) has its earlier settings again.
+    private func giveBack(_ kept: KeptChoice) async {
+        guard let tab = kept.tab, let agsChoices else { return }
+        if let before = kept.before { try? await agsChoices.save(tabKey: tab, settings: before) }
+        else { try? await agsChoices.remove(tabKey: tab) }
     }
 
     public func arrivalResourcesReleased(_ id: String) async { await launcher.arrivalResourcesReleased(id) }

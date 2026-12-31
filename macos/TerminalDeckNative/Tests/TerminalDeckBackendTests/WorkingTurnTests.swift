@@ -160,6 +160,51 @@ final class WorkingTurnTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    /// 31 Dec: after an app start no event tells the status of a session its helper kept. It stood as idle here until its
+    /// next change, and one that waited on a question raised no alert.
+    func testASessionThatAskedBeforeTheAppStartedAsksHereToo() async throws {
+        try await withLifecycle(provider: "claude", script: "stty -echo; read go; printf 'Do you want to proceed?\\n  1. Yes\\n  2. No\\n'; cat >/dev/null") { lifecycle, id, recorder in
+            recorder.finish() // nothing reaches the lifecycle any more, as for what happened before the app started
+            try lifecycle.manager.write(id, data: "go\n")
+            try await Self.until(seconds: 5) { lifecycle.manager.knownStatus(id) == .input }
+            let status = await lifecycle.status(sessionID: id), baseline = await lifecycle.acceptedAlertBaseline()
+            XCTAssertEqual(status, .input)
+            XCTAssertEqual(baseline.first { $0.id == id }?.status, .input)
+            let now = await lifecycle.acceptedAlertStatus(sessionID: id)
+            XCTAssertEqual(now, .input)
+            await lifecycle.noteHook(Self.hook("Stop", id))
+            let heard = await lifecycle.status(sessionID: id)
+            XCTAssertEqual(heard, .completed, "what is told since counts more")
+        }
+    }
+
+    /// 31 Dec: a plain terminal that prints without a pause stood as "waiting": its screen was read only once it was still.
+    func testAShellThatPrintsWithoutAPauseIsWorking() async throws {
+        let script = "stty -echo; printf '$ '; read go; i=0; while [ $i -lt 100 ]; do echo line $i; i=$((i+1)); sleep 0.03; done; printf '$ '; cat"
+        try await withLifecycle(provider: "shell", script: script) { lifecycle, id, recorder in
+            try await Self.until(seconds: 3) { recorder.accepted.last == .waiting }
+            let start = recorder.accepted.count // its first prompt was work of a moment itself
+            try lifecycle.manager.write(id, data: "go\n") // not through the lifecycle: Enter alone would say it
+            try await Self.until(seconds: 3) { recorder.accepted.last == .working }
+            try await Task.sleep(for: .milliseconds(1_000))
+            XCTAssertEqual(recorder.accepted.last, .working, "for as long as it prints")
+            try await Self.until(seconds: 10) { recorder.accepted.last == .waiting }
+            XCTAssertEqual(Array(recorder.accepted.dropFirst(start)), [.working, .waiting])
+        }
+    }
+    func testTypingInAShellIsNoWorkAndAShortCommandEnds() async throws {
+        try await withLifecycle(provider: "shell", script: "printf '$ '; while read line; do printf '$ '; done") { lifecycle, id, recorder in
+            try await Self.until(seconds: 3) { recorder.accepted.last == .waiting }
+            let start = recorder.accepted.count
+            for _ in 0..<15 { try await lifecycle.write(sessionID: id, data: "a"); try await Task.sleep(for: .milliseconds(100)) }
+            XCTAssertEqual(Array(recorder.accepted.dropFirst(start)), [], "what he types is echoed, nothing works")
+            // Its screen reads the same before and after a command this short.
+            try await lifecycle.write(sessionID: id, data: "\n")
+            try await Self.until(seconds: 1) { recorder.accepted.last == .working }
+            try await Self.until(seconds: 4) { recorder.accepted.last == .waiting }
+        }
+    }
+
     func testTheWatchEndsATurnWhoseStopNeverCame() async throws {
         try await withLifecycle(provider: "claude", script: "stty -echo; cat >/dev/null") { lifecycle, id, recorder in
             await lifecycle.setTurnTimingForTesting(.init(quiet: 300, interruptQuiet: 100, interruptWait: 150, confirm: 200))

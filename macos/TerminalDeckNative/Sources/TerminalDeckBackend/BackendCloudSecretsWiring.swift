@@ -6,6 +6,14 @@ import TerminalDeckNativeCore
 /// Nothing in this file opens a network connection, a Keychain item or a file by itself: every port is handed in
 /// by the account assembly, and without that hand-over none of it exists.
 public enum BackendCloudSecretsLean {
+    /// Giving an owner the same confirmed keys again is not a key change. In particular,
+    /// it must not invalidate a capture suspended while reading that owner's document.
+    static func sameStoreKeys(_ old: CloudSecretsStoreKeys?, _ current: CloudSecretsStoreKeys?, source: String) -> Bool {
+        guard let old, let current, old.epoch == current.epoch else { return false }
+        return old.shared(Data(source.utf8)) == current.shared(Data(source.utf8))
+            && old.local.withUnsafeBytes({ CloudSecretsCrypto.hash(Data($0)) })
+                == current.local.withUnsafeBytes({ CloudSecretsCrypto.hash(Data($0)) })
+    }
     /// Browser logins share one routed source across profiles; all other sources retain their domains.
     /// Rotating provider sign-ins remain excluded. Browser cookies/site-data use L2e's locked owner.
     /// 14 Nov (owner): project secret files join as `project-files` under `project` (BackendProjectSecretFilesStore).
@@ -1072,6 +1080,11 @@ public actor BackendCloudSecretsGraph {
     private var pressProblem: String?
     /// Review B-M2: the last failed save to Cloud per source id, in plain words; cleared by the next good save.
     private var saveFailures: [String: String] = [:]
+    /// 31 Dec (rows 27, 30): the kinds whose save met a hindrance that passes by itself, how often each was tried, and the
+    /// one task that does them again. Before, a kind waited for the next round (15 minutes, or a restart), without a line.
+    private var savesToRepeat: Set<String> = []
+    private var saveTries: [String: Int] = [:]
+    private var repeatSaves: Task<Void, Never>?
     /// fix11 D08: kinds that wait on purpose (`CloudSecretsSourceWaiting`, not a failed save), so the log says the wait
     /// once and says when it ends; never a gap.
     private var waitingQuietly: Set<String> = []
@@ -1085,6 +1098,8 @@ public actor BackendCloudSecretsGraph {
     /// Waits the given milliseconds (the app: a real sleep; tests: nothing). Used only to ask again after this Mac's
     /// request ran out, and to look again a moment after a device joined.
     private let pause: @Sendable (Int64) async -> Void
+    /// Drops the kept status answer, so the next look at the requests asks the service (the app: the status cache).
+    private let freshStatus: @Sendable () async -> Void
     private var askAgain: Task<Void, Never>?
     /// fix9 C31: tries of the same unsigned request in a row; the pause doubles from 5 s up to 5 minutes, and the tries
     /// end once that request has run out (a new one is asked only by the next look, never every few seconds).
@@ -1147,6 +1162,7 @@ public actor BackendCloudSecretsGraph {
                 automatic: CloudSecretsAutoTrust? = nil, passkey: (any CloudSecretsPasskeyPort)? = nil,
                 spareOfferWait: (@Sendable () async -> Void)? = nil,
                 log: CloudSecretsLog = .none,
+                freshStatus: @escaping @Sendable () async -> Void = {},
                 pause: @escaping @Sendable (Int64) async -> Void = { try? await Task.sleep(nanoseconds: UInt64(max(0, $0)) * 1_000_000) }) throws {
         let kept = BackendCloudSecretsLean.admitted(stores)
         guard Set(kept.map(\.sourceId)).count == kept.count else { throw CloudFailure.idReused }
@@ -1179,7 +1195,7 @@ public actor BackendCloudSecretsGraph {
             (store as? any CloudDeleteOwning).map { (store.sourceId, $0) }
         })
         self.changed = changed
-        self.automatic = automatic; self.pause = pause; self.turnsOnBySelf = turnsOnBySelf
+        self.automatic = automatic; self.pause = pause; self.freshStatus = freshStatus; self.turnsOnBySelf = turnsOnBySelf
         self.startAgainAvailable = startAgainAvailable; self.deadAfter = deadAfter; self.passkey = passkey
         self.spareOfferWait = spareOfferWait
         self.log = log
@@ -1591,10 +1607,14 @@ public actor BackendCloudSecretsGraph {
     }
     /// A request or a device change: answer now, and look twice more a moment later when something was left (this
     /// Mac's trusted-device list takes in a newly joined device a few seconds after the service lists it).
+    /// 31 Dec: a request seen before it was signed is looked at again with a fresh status. The kept answer has no
+    /// signature in it, so the two later looks saw the same unsigned request and his phone waited for a click.
     private func answerSoon() async {
         for attempt in 0..<3 {
             guard await answerBySelf() else { break }
-            if attempt < 2 { await pause(5_000) }
+            guard attempt < 2 else { break }
+            await pause(5_000)
+            if await service.takeLeftUnsigned() { await freshStatus() }
         }
     }
     /// Joins the sources (once) and sends what changed in each. Only while this Mac holds the confirmed key AND its
@@ -1617,17 +1637,65 @@ public actor BackendCloudSecretsGraph {
         if failures.isEmpty { note(nil) }
     }
     /// One source's save to Cloud. A failure is kept and named on the page (review B-M2), never dropped.
-    private func capture(_ id: String, ifMoved: Bool = false) async {
+    private func capture(_ id: String, ifMoved: Bool = false, again: Bool = false) async {
         do {
             // A source that failed or waited is always read whole, so its line on the page ends as soon as it can.
             if ifMoved, saveFailures[id] == nil, !waitingQuietly.contains(id) { try await service.captureIfMoved(sourceId: id) }
             else { _ = try await service.captureChanged(sourceId: id) }
             let wasFailing = saveFailures.removeValue(forKey: id) != nil
+            savesToRepeat.remove(id); saveTries[id] = nil
             let wasWaiting = waitingQuietly.remove(id) != nil
             if wasFailing || wasWaiting {
                 log.say("saving " + BackendCloudSecretsLeanCoverage.title(id) + " works again")
             }
+        } catch CloudFailure.secretsLocked where !again {
+            // This Mac holds the key (`captureAll` and the others asked), the kind's own store had it not in hand at this
+            // moment: another step was just putting it away and back. Once more before it counts as failed.
+            await pause(1_000)
+            guard !sealed else { return }
+            await capture(id, ifMoved: ifMoved, again: true)
         } catch { failed(id, error) }
+    }
+    private static func passes(_ error: any Error) -> Bool {
+        switch error as? CloudFailure {
+        case .unavailable, .secretsLocked, .gateClosed: return true
+        case .remote(let detail): return detail.retryable
+        default: return false
+        }
+    }
+    /// One retry task, with a capped backoff, until the passing failures clear. A quiet owner
+    /// need not emit another change or wait for a reconnect to have its last save completed.
+    private func repeatPassingSaves() {
+        guard repeatSaves == nil, !savesToRepeat.isEmpty, !sealed else { return }
+        let pause = self.pause
+        repeatSaves = Task { [weak self] in
+            let waits: [Int64] = [30_000, 60_000, 120_000, 240_000]
+            var attempt = 0
+            while !Task.isCancelled {
+                await pause(waits[min(attempt, waits.count - 1)])
+                guard !Task.isCancelled, let self, await self.repeatSavesNow() else { break }
+                attempt = min(attempt + 1, waits.count - 1)
+            }
+            guard !Task.isCancelled else { return }
+            await self?.repeatsEnded()
+        }
+    }
+    private func repeatSavesNow() async -> Bool {
+        guard !sealed else { return false }
+        guard await service.protection() == .protected, await localStanding() == .ready else { return true }
+        let before = saveFailures
+        let failures = await registrar.registerAvailable()
+        for id in savesToRepeat.sorted() {
+            guard !sealed else { return false }
+            if let error = failures[id] { failed(id, error) } else { await capture(id) }
+        }
+        if saveFailures != before { changed() }
+        return !savesToRepeat.isEmpty
+    }
+    private func repeatsEnded() {
+        repeatSaves = nil
+        // A new passing failure may have arrived as the task was ending. Keep its place.
+        repeatPassingSaves()
     }
     private func failed(_ id: String, _ error: any Error) {
         // A blocked login store and a lost local key have their own state line; they are not a failed save.
@@ -1645,6 +1713,7 @@ public actor BackendCloudSecretsGraph {
         // once the wait ends. The session-host wait above keeps its own named line.
         if let waiting = error as? any CloudSecretsSourceWaiting {
             saveFailures.removeValue(forKey: id)
+            savesToRepeat.remove(id); saveTries[id] = nil
             if waitingQuietly.insert(id).inserted {
                 log.say("saving " + BackendCloudSecretsLeanCoverage.title(id) + " waits: " + waiting.waitingWords)
             }
@@ -1658,6 +1727,10 @@ public actor BackendCloudSecretsGraph {
             log.say("saving " + BackendCloudSecretsLeanCoverage.title(id) + " did not finish: " + Self.cause(error))
         }
         saveFailures[id] = words
+        saveTries[id, default: 0] += 1
+        guard Self.passes(error) else { savesToRepeat.remove(id); return }
+        savesToRepeat.insert(id)
+        repeatPassingSaves()
     }
     /// "Sync now" on the Cloud page: the voice key and a renamed server have no change signal of their own.
     private var syncingNow = false
@@ -2136,6 +2209,7 @@ public actor BackendCloudSecretsGraph {
     /// nil while locked or sealed, when this Mac does not hold it, or when it is not one plain value.
     public func revealValue(sourceId: String, recordId: String) async -> String? {
         guard !sealed, await service.protection() == .protected else { return nil }
+        if sourceId == BackendCloudLooseKeyFiles.looseSourceId { return try? await revealKeyFile(recordId: recordId) }
         // Review fix 8: an MCP server, a server key or a Receiver record is not one plain value (its only plain text
         // can be the sending Mac's name or a source name): nothing is shown for them.
         guard Self.revealable(sourceId: sourceId) else { return nil }
@@ -2146,8 +2220,14 @@ public actor BackendCloudSecretsGraph {
         }
         return nil
     }
+    /// The same unlock gate as a saved password. No value, path or error text is logged or kept.
+    public func revealKeyFile(recordId: String) async throws -> String? {
+        guard !sealed, await service.protection() == .protected else { throw CloudFailure.secretsLocked }
+        guard let files = stores[BackendCloudLooseKeyFiles.looseSourceId] as? BackendCloudLooseKeyFiles else { throw CloudFailure.unavailable }
+        return try await files.revealText(recordId: recordId)
+    }
     /// The one value a saved password holds: the text itself, or the one secret field of its record.
-    static func revealable(sourceId: String) -> Bool { !["mcp-user", "ssh", "receiver", "key-files", "provider-logins"].contains(sourceId) }
+    static func revealable(sourceId: String) -> Bool { !["mcp-user", "ssh", "receiver", "provider-logins"].contains(sourceId) }
     static func plainValue(_ raw: NativeRPCValue) -> String? {
         if case .string(let text) = raw { return text.isEmpty ? nil : text }
         guard let fields = raw.fields else { return nil }
@@ -2246,6 +2326,7 @@ public actor BackendCloudSecretsGraph {
         browserTask?.cancel(); browserObservation = nil
         await browserTask?.value
         askAgain?.cancel(); askAgain = nil
+        repeatSaves?.cancel(); repeatSaves = nil; savesToRepeat = []
         stopObserving?(); stopObserving = nil
         for observer in sourceObservers.values { observer.finish() }
         sourceObservers.removeAll()

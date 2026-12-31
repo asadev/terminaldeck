@@ -130,6 +130,9 @@ final class NativeCloudRecoveryInteraction: CloudSecretsInteractionPort {
     }
     static let transferConfirmationAccept = NSApplication.ModalResponse.alertSecondButtonReturn
     private func present(_ alert: NSAlert, accept: NSApplication.ModalResponse) async throws -> Bool {
+        try await presentResponse(alert) == accept
+    }
+    private func presentResponse(_ alert: NSAlert) async throws -> NSApplication.ModalResponse {
         guard let parent = parent(), panel == nil, activeAlert == nil else { throw CloudFailure.unavailable }
         activeAlert = alert
         // R3 (lean scope item 4), for every approval answered here ("Allow this device", "Codes match", "Add this MCP
@@ -142,9 +145,11 @@ final class NativeCloudRecoveryInteraction: CloudSecretsInteractionPort {
         }
         defer { activeAlert = nil; NativeCloudSheetGuard.shared.closed(watch) }
         return await withTaskCancellationHandler {
-            if Task.isCancelled { return false }
+            if Task.isCancelled { return .abort }
             return await withCheckedContinuation { continuation in
-                alert.beginSheetModal(for: parent) { continuation.resume(returning: NativeCloudSheetGuard.accepted($0, accept: accept, remote: remote)) }
+                alert.beginSheetModal(for: parent) { response in
+                    continuation.resume(returning: NativeCloudSheetGuard.accepted(response, accept: response, remote: remote) ? response : .abort)
+                }
             }
         } onCancel: { Task { @MainActor [weak self] in
             if let alert = self?.activeAlert { alert.window.sheetParent?.endSheet(alert.window, returnCode: .abort) }
@@ -198,7 +203,17 @@ final class NativeCloudRecoveryInteraction: CloudSecretsInteractionPort {
         "\(name) wants to open your saved passwords. Allow it only if you are setting it up now."
     }
     func allowDevice(_ display: CloudSecretsApprovalDisplay) async throws -> Bool {
-        try await present(Self.allowDeviceAlert(display), accept: Self.allowDeviceAccept)
+        try await deviceDecision(display) == .allow
+    }
+    static func deviceDecision(response: NSApplication.ModalResponse) -> CloudSecretsDeviceDecision {
+        switch response {
+        case .alertFirstButtonReturn: return .refuse
+        case allowDeviceAccept: return .allow
+        default: return .dismissed
+        }
+    }
+    func deviceDecision(_ display: CloudSecretsApprovalDisplay) async throws -> CloudSecretsDeviceDecision {
+        Self.deviceDecision(response: try await presentResponse(Self.allowDeviceAlert(display)))
     }
     func showMatchingCode(_ display: CloudSecretsApprovalDisplay) async throws {
         guard let parent = parent(), panel == nil, activeAlert == nil else { throw CloudFailure.unavailable }

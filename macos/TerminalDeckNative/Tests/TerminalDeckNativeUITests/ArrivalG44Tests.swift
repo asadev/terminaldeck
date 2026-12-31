@@ -552,6 +552,8 @@ private actor G44Provider: BackendProviderLaunchResolver {
 
 private actor G44Accounts: BackendAccountLaunchResolver {
   nonisolated let readiness = BackendLaunchReadiness.ready
+  let fixtureHome: URL
+  init(fixtureHome: URL) { self.fixtureHome = fixtureHome }
   private var identity: String? = "system:codex"
   private var home: String?
   private(set) var resolved = 0, abandoned = 0
@@ -560,7 +562,7 @@ private actor G44Accounts: BackendAccountLaunchResolver {
   func resolve(_ input: BackendCreateSessionInput, provider: BackendProviderSpec, loginPath: String, context: BackendLaunchContext) async throws -> BackendAccountLaunch {
     resolved += 1
     return .init(profile: identity.map { .init(id: $0, name: "Scratch") }, homeProfileID: home,
-      environment: [:], path: loginPath, reservationID: "scratch-reservation")
+      environment: ["HOME": fixtureHome.path, "CLAUDE_CONFIG_DIR": fixtureHome.appendingPathComponent(".claude").path], path: loginPath, reservationID: "scratch-reservation")
   }
   func continuingConversationID(_ input: BackendCreateSessionInput, account: BackendAccountLaunch, live: [BackendSessionMeta]) async throws -> String? { nil }
   func bind(_ account: BackendAccountLaunch, session: BackendSessionMeta) async throws {}
@@ -675,7 +677,7 @@ private struct G44Fixture: Sendable {
     let provider = G44Provider(binary: binary, directory: directory, helpers: helpers)
     let accountLifetime = CloudArrivalWriteLifetime()
     let authority = G44Authority(lifetime: accountLifetime, directory: directory, helpers: helpers)
-    let accounts = G44Accounts(), endpoint = G44Endpoint(), project = G44Project()
+    let accounts = G44Accounts(fixtureHome: directory.appendingPathComponent("home")), endpoint = G44Endpoint(), project = G44Project()
     let ledger = G44Ledger(file: directory.appendingPathComponent("started.json")), started = G44Started(), command = G44Command()
     let files = G44Files(directory: directory.appendingPathComponent("private-ags"))
     let tools = try BackendSessionToolLeases(endpoint: endpoint, userData: directory)

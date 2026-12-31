@@ -1,4 +1,5 @@
 import Foundation
+import TerminalDeckNativeCore
 
 /// 27 Dec: the tools door opens in the middle of the app's start, while tools are still being registered. An AI app keeps
 /// the first list it gets for its whole conversation, so a list or a call that comes that early waits here until every
@@ -10,14 +11,17 @@ public final class BackendDeckCoreToolSetGate: @unchecked Sendable {
     /// `without`: parts that could not be read; the door no longer waits for them, and the log line names them.
     private var missing = Set(Part.allCases), without: Set<Part> = [], opened = false, saidShort = false
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    /// Calls to a tool that is already registered: they need the app's own part only, never the network.
+    private var appWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var timers: [Task<Void, Never>] = []
     private var count: (@Sendable () async -> Int)?, report: (@Sendable (String) -> Void)?
     private var began: ContinuousClock.Instant?
     private var opening: [@Sendable () -> Void] = []
 
     /// `limit`: the longest the door stays closed after it began. `afterApp`: the longest the Cloud (the network) may
-    /// keep it closed once the app's own tools are all there.
-    public init(limit: Double = 45, afterApp: Double = 20) { self.limit = limit; self.afterApp = afterApp }
+    /// keep it closed once the app's own tools are all there. 31 Dec: 10, was 20. In every start on record the Cloud
+    /// tools came 1 to 3 seconds after the app's own; only a dead network took the whole time, and a list waited for it.
+    public init(limit: Double = 45, afterApp: Double = 10) { self.limit = limit; self.afterApp = afterApp }
     deinit { timers.forEach { $0.cancel() } }
     public var isOpen: Bool { lock.withLock { opened } }
 
@@ -40,11 +44,14 @@ public final class BackendDeckCoreToolSetGate: @unchecked Sendable {
     /// This part cannot be read now: the door opens without it as soon as the other one is there.
     public func missed(_ part: Part) { settle(part, there: false) }
     private func settle(_ part: Part, there: Bool) {
-        let (done, whole) = lock.withLock { () -> (Bool, Bool) in
-            guard !opened, missing.contains(part) else { return (false, false) }
+        let (done, whole, ready) = lock.withLock { () -> (Bool, Bool, [CheckedContinuation<Void, Never>]) in
+            guard !opened, missing.contains(part) else { return (false, false, []) }
             if there { missing.remove(part); without.remove(part) } else { without.insert(part) }
-            return (missing.isSubset(of: without), missing.isEmpty)
+            guard part == .app else { return (missing.isSubset(of: without), missing.isEmpty, []) }
+            defer { appWaiters.removeAll() }
+            return (missing.isSubset(of: without), missing.isEmpty, Array(appWaiters.values))
         }
+        ready.forEach { $0.resume() }
         if done { open(whole ? "all" : "short") } else if part == .app, there { arm(afterApp) }
     }
     /// Reads the Cloud part: once more after a moment when there was no answer (Wi-Fi not up yet, a busy service), and
@@ -57,12 +64,40 @@ public final class BackendDeckCoreToolSetGate: @unchecked Sendable {
     }
     /// Returns when the door is open, the caller has gone, or `seconds` (what the caller can still wait) are over.
     public func wait(atMost seconds: Double? = nil, cancellation: BackendMCPCancellation) async {
+        await hold(forApp: false, atMost: seconds, cancellation: cancellation)
+        if !isOpen, !cancellation.isCancelled { say("short") }
+    }
+    /// The same for the app's own tools alone: the Cloud (the network) is not waited for.
+    public func waitForApp(atMost seconds: Double? = nil, cancellation: BackendMCPCancellation) async {
+        await hold(forApp: true, atMost: seconds, cancellation: cancellation)
+    }
+    /// Before a call runs: a tool that is there is called as soon as the app's own part is there; one that is not there
+    /// yet, and an answer that is itself a list of tools, waits for the whole set.
+    public func waitForCall(to name: String, arguments: NativeRPCValue, in control: BackendDeckCoreSecurityControl,
+                            atMost seconds: Double? = nil, cancellation: BackendMCPCancellation) async {
+        guard !isOpen else { return }
+        let arrived = ContinuousClock.now
+        await waitForApp(atMost: seconds, cancellation: cancellation)
+        guard !isOpen, !cancellation.isCancelled, await !Self.isThere(name, arguments: arguments, in: control) else { return }
+        let gone = arrived.duration(to: .now).components
+        await wait(atMost: seconds.map { $0 - Double(gone.seconds) - Double(gone.attoseconds) / 1e18 }, cancellation: cancellation)
+    }
+    private static func isThere(_ name: String, arguments: NativeRPCValue, in control: BackendDeckCoreSecurityControl) async -> Bool {
+        typealias Describe = BackendDeckCoreCatalogueDescribe
+        guard let outer = await control.policy(named: name)?.tool.id, outer != Describe.id else { return false }
+        guard [Describe.runID, Describe.lookID].contains(outer) else { return true }
+        guard let target = try? BackendDeckCoreCatalogueRunTarget.parse(arguments) else { return true } // refused as it is
+        guard let inner = await control.policy(named: target.name)?.tool.id else { return false }
+        return inner != Describe.id
+    }
+    private func hold(forApp: Bool, atMost seconds: Double?, cancellation: BackendMCPCancellation) async {
         let id = UUID()
         var watch: UUID?, timer: Task<Void, Never>?
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let waits = lock.withLock { () -> Bool in
-                guard !opened else { return false }
-                waiters[id] = continuation; return true
+                guard !opened, !forApp || missing.contains(.app) && !without.contains(.app) else { return false }
+                if forApp { appWaiters[id] = continuation } else { waiters[id] = continuation }
+                return true
             }
             guard waits else { continuation.resume(); return }
             watch = cancellation.observe { [weak self] in self?.release(id) }
@@ -76,10 +111,11 @@ public final class BackendDeckCoreToolSetGate: @unchecked Sendable {
         }
         timer?.cancel()
         if let watch { cancellation.removeObserver(watch) }
-        if !isOpen, !cancellation.isCancelled { say("short") }
     }
 
-    private func release(_ id: UUID) { lock.withLock { waiters.removeValue(forKey: id) }?.resume() }
+    private func release(_ id: UUID) {
+        lock.withLock { waiters.removeValue(forKey: id) ?? appWaiters.removeValue(forKey: id) }?.resume()
+    }
     private func arm(_ seconds: Double) {
         let timer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
@@ -92,8 +128,8 @@ public final class BackendDeckCoreToolSetGate: @unchecked Sendable {
         let taken = lock.withLock { () -> ([CheckedContinuation<Void, Never>], [Task<Void, Never>], [@Sendable () -> Void])? in
             guard !opened else { return nil }
             opened = true
-            defer { waiters.removeAll(); timers.removeAll(); opening.removeAll() }
-            return (Array(waiters.values), timers, opening)
+            defer { waiters.removeAll(); appWaiters.removeAll(); timers.removeAll(); opening.removeAll() }
+            return (Array(waiters.values) + Array(appWaiters.values), timers, opening)
         }
         guard let (waiting, running, told) = taken else { return }
         running.forEach { $0.cancel() }

@@ -1074,7 +1074,11 @@ final class AppModel {
     var shownProject: String {
         guard let screen = currentScreen, screen.kind == "session", let group = sessionGroup(screen.id) else { return "" }
         // The project's own name ("CRM"), not its folder's ("ClaudeCRM"); a folder of no project keeps the rail's name.
-        let project = NativeProjectNames.project(folder: group.id) ?? group.title
+        let job = AGTTeamChatHistory.shared.rows.first { $0["session"]["id"].string == screen.id }
+        let origin = SIDEBARSessionLine.originSubtitle(group: group.id, title: group.title,
+            sessionTitle: SIDEBARProjectStore.shared.sessionTitles[screen.id] ?? sidebar?.item(id: screen.id)?.title,
+            starter: job?["job"]["fromName"].string)
+        let project = NativeProjectNames.project(folder: group.id) ?? origin
         return project == windowTitle ? "" : project
     }
     /// The rail's project group (folder) a session is listed under.

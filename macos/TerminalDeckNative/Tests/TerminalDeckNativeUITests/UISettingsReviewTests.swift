@@ -73,17 +73,22 @@ final class UISettingsReviewTests: XCTestCase {
         let rows = D.rows(account: accountDevices(now: ms), old: [], now: now)
         func line(_ name: String) -> String { D.secondLine(rows.first { $0.name == name }!, now: now, calendar: calendar) }
         XCTAssertEqual(line("Sam's Mac mini"), "This Mac")
-        XCTAssertEqual(line("Sam's MacBook Pro"), "Active now", "the name says MacBook Pro already")
-        XCTAssertEqual(line("iPhone 13 Pro Max"), "Last seen yesterday")
-        XCTAssertEqual(line("SAM Pixel8"), "Android phone · Last seen " + D.day(ms - 4 * Self.day, now: now, calendar: calendar))
-        XCTAssertEqual(line("Office PC"), "Last seen " + D.day(ms - 5 * Self.day, now: now, calendar: calendar), "\"Office PC\" says PC")
-        XCTAssertTrue(line("Chrome on Mac").hasPrefix("Browser · Last seen "))
-        XCTAssertTrue(line("TD Hoot Edition").hasPrefix("Phone · Last seen "))
-        // A day, never a clock time; the year only when it is not this year.
-        XCTAssertEqual(D.day(ms - 3_600_000, now: now, calendar: calendar), "today")
-        XCTAssertFalse(D.day(ms - 4 * Self.day, now: now, calendar: calendar).contains(":"))
-        XCTAssertFalse(D.day(ms - 4 * Self.day, now: now, calendar: calendar).contains("2026"))
-        XCTAssertTrue(D.day(ms - 400 * Self.day, now: now, calendar: calendar).contains("2025"))
+        XCTAssertEqual(line("Sam's MacBook Pro"), "On", "the name says MacBook Pro already")
+        XCTAssertEqual(line("iPhone 13 Pro Max"), "Off · last seen 6 Nov 2026")
+        XCTAssertEqual(line("SAM Pixel8"), "Android phone · Off · last seen 3 Nov 2026")
+        XCTAssertEqual(line("Office PC"), "Off · last seen 2 Nov 2026", "\"Office PC\" says PC")
+        XCTAssertTrue(line("Chrome on Mac").hasPrefix("Browser · Off · last seen "))
+        XCTAssertTrue(line("TD Hoot Edition").hasPrefix("Phone · Off · last seen "))
+        // 31 Dec: the phones' and the web's words, minutes and hours inside a day, then the day with its year.
+        func seen(_ at: Int64?) -> String {
+            D.state(D.row(.init(name: "Mac", kind: .mac, isThisMac: false, addedAtMs: nil, lastSeenAtMs: at, deviceId: "x")), now: now, calendar: calendar)
+        }
+        XCTAssertEqual(seen(ms - 5 * 60_000 + 1), "On")
+        XCTAssertEqual(seen(ms - 5 * 60_000), "Off · last seen 5 minutes ago")
+        XCTAssertEqual(seen(ms - 90 * 60_000), "Off · last seen 1 hour ago")
+        XCTAssertEqual(seen(ms - Self.day + 1), "Off · last seen 23 hours ago")
+        XCTAssertEqual(seen(ms - Self.day), "Off · last seen 6 Nov 2026")
+        XCTAssertEqual(seen(nil), "Off")
         // Waiting for his OK is the one orange line of a row.
         XCTAssertEqual(D.secondLine(rows[2], waiting: true, now: now, calendar: calendar), D.waitingState)
     }

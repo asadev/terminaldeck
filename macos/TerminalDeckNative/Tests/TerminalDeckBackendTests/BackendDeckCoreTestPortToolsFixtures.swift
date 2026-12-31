@@ -117,7 +117,7 @@ actor BackendDeckCoreTestPortToolsApplicationFake: BackendDeckToolsAppApplicatio
     func openNotificationSettings() throws -> NativeRPCValue { try answer("openNotificationSettings",#"{"opened":true}"#) }
     func openURL(_ url: String) -> Bool { record("openURL",[.string(url)]); return true }
     func list() -> NativeRPCValue? { responses["uiList"] }
-    func perform(kind: String,target: String) -> NativeRPCValue? { record("uiPerform",[.string(kind),.string(target)]); return responses["uiPerform"] }
+    func perform(kind: String,target: String,thisComputerOnly: Bool) -> NativeRPCValue? { if thisComputerOnly { record("uiThisComputerOnly",[.string(target)]) }; record("uiPerform",[.string(kind),.string(target)]); return responses["uiPerform"] }
 }
 
 struct BackendDeckCoreTestPortToolsHookFake: BackendDeckToolsAppHookService {

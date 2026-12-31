@@ -52,6 +52,15 @@ import TerminalDeckNativeCore
         }
         XCTAssertTrue(NativeChatTable.columnWidths(header: (1...7).map { "Column \($0)" }, rows: [], available: 380).isEmpty)
     }
+    func testLongLineFadesOnlyWhereMoreFollows() {
+        func cut(_ x: CGFloat, _ width: CGFloat) -> NativeChatCutEdges { .of(visible: CGRect(x: x, y: 0, width: 300, height: 40), width: width) }
+        XCTAssertEqual(cut(0, 900), .init(leading: false, trailing: true))
+        XCTAssertEqual(cut(200, 900), .init(leading: true, trailing: true))
+        XCTAssertEqual(cut(600, 900), .init(leading: true, trailing: false))
+        XCTAssertEqual(cut(0, 180), .init())
+        XCTAssertEqual(cut(0, 300.5), .init())
+        XCTAssertEqual(NativeChatCutEdges.of(visible: nil, width: 900), .init())
+    }
     func testFixtureDrawsNarrowWideLightDarkWithoutHorizontalOverflow() throws {
         XCTAssertFalse(EngineBridge.shared.isReady)
         NSApplication.shared.setActivationPolicy(.prohibited)

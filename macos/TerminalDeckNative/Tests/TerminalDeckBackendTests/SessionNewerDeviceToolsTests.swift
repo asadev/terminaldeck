@@ -147,6 +147,20 @@ final class SessionNewerDeviceToolsTests: XCTestCase, @unchecked Sendable {
         let done = await ran.tools
         XCTAssertEqual(done, ["devices.log", "devices.set", "devices.tree"])
     }
+    /// A helper that knows the three names itself: a refusal of a tool whose work one of them does holds it all the same.
+    func testWithANewerHelperARefusedOlderToolStillHoldsTheNewOne() async throws {
+        let ran = Ran(), control = try await core(ran), deck = Self.deck, whole = BackendOrdinarySessionToolGrant.names
+        for denied in [deck + "devices_type", "devices.type"] {
+            for (wire, fine) in [("devices_steps", false), ("devices_set", false), ("devices_log", true)] {
+                let plain = try await ask(control, "tools.run", run(wire), granted: whole, denied: [denied])
+                XCTAssertEqual(!plain.isError, fine, "\(wire) \(denied): \(plain)")
+                let saved = try await ask(control, "tools.run", run(wire), granted: whole, rules: .settings(allowed: nil, denied: [denied]))
+                XCTAssertEqual(!saved.isError, fine, "\(wire) \(denied): \(saved)")
+            }
+        }
+        let free = try await ask(control, "tools.run", run("devices_steps"), granted: whole)
+        XCTAssertFalse(free.isError, "\(free)")
+    }
     func testTheRuleIsReadFromTheSettingsSavedAtLaunch() async throws {
         let choices = BackendAGSSessionChoices(persistence: try .init(directory: FileManager.default.temporaryDirectory, ownership: .memory), cipher: NewerToolsCipher())
         let locked = await BackendLaunchedToolRules.saved(tabKey: "tab-a", choices: choices)

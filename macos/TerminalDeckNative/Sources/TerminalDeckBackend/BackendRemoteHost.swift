@@ -676,7 +676,7 @@ public actor BackendRemoteHost {
                 guard pending.count < 2048 else { await disconnect(id, code: 1013, reason: "output backed up"); continue }
                 live[id]?.pendingAttachmentEvents[session] = pending + [item]; continue
             }
-            await deliverSessionEvent(item.event, connectionID: id)
+            await deliverSessionEvent(item.event, connectionID: id, sequence: item.sequence)
         }
         if case .exit = item.event { status[session] = nil; accepted[session] = nil; try? await broadcastSessions() }
         if case .removed = item.event { status[session] = nil; accepted[session] = nil; try? await broadcastSessions() }
@@ -705,10 +705,26 @@ public actor BackendRemoteHost {
         }
         if list { try? await broadcastSessions() }
     }
-    private func deliverSessionEvent(_ event: BackendSessionEvent, connectionID: UUID) async {
+    private func deliverSessionEvent(_ event: BackendSessionEvent, connectionID: UUID, inDelivery: Bool = false, sequence: UInt64? = nil) async {
         let session: String
         switch event { case .data(let id, _), .exit(let id, _), .status(let id, _), .removed(let id, _): session = id }
         guard live[connectionID]?.attached.contains(session) == true else { return }
+        let ordered: Bool
+        switch event { case .data, .status: ordered = true; case .exit, .removed: ordered = false }
+        if !inDelivery, ordered {
+            // The permission check below suspends this actor. A replay could otherwise begin during it:
+            // status would end replay halfway, or a cursor update would land inside its history. Own the
+            // replay's per-session turn across both the check and write. Other sessions keep their turns.
+            let turn = Delivery(connection: connectionID, session: session)
+            await beginDelivery(turn); defer { endDelivery(turn) }
+            guard let boundary = live[connectionID]?.attachmentBoundaries[session] else { return }
+            if !boundary.ready, sequence != nil || !event.isOutput { return }
+            // A replay queued before this event may now include it. Never deliver that line a second time.
+            if let sequence, sequence <= boundary.sequence { return }
+            if case .status(_, let value) = event, accepted[session].map({ $0 != value }) == true { return }
+            await deliverSessionEvent(event, connectionID: connectionID, inDelivery: true)
+            return
+        }
         if case .removed = event {
             live[connectionID]?.attached.remove(session); live[connectionID]?.attachmentBoundaries[session] = nil
             live[connectionID]?.pendingAttachmentEvents[session] = nil; signalPTYWaiters()
@@ -783,7 +799,7 @@ public actor BackendRemoteHost {
             live[id]?.pendingAttachmentEvents[sessionID] = nil; live[id]?.attachmentBoundaries[sessionID] = before
             if !again { live[id]?.attached.remove(sessionID) }
             signalPTYWaiters()
-            if let before, before.ready { for item in waiting where item.redrawn == nil && item.sequence > before.sequence { await deliverSessionEvent(item.event, connectionID: id) } }
+            if let before, before.ready { for item in waiting where item.redrawn == nil && item.sequence > before.sequence { await deliverSessionEvent(item.event, connectionID: id, inDelivery: true) } }
             live[id]?.viewSizes[sessionID] = nil; _ = try? pushViewerSizes(sessionID)
             await unknown(id, sessionID); return
         }
@@ -824,7 +840,7 @@ public actor BackendRemoteHost {
                 if redrawn > snapshot.redrawn { try await deliverInTurn(id, sessionID, from: ptySource); return }
                 continue
             }
-            await deliverSessionEvent(next.event, connectionID: id)
+            await deliverSessionEvent(next.event, connectionID: id, inDelivery: true)
         }
         live[id]?.pendingAttachmentEvents[sessionID] = nil
         if live[id]?.attached.contains(sessionID) == true { live[id]?.attachmentBoundaries[sessionID] = .init(sequence: snapshot.sequence, ready: true, redrawn: snapshot.redrawn) }
@@ -1207,7 +1223,10 @@ public actor BackendRemoteHost {
                 try await send(id, .init(.closed, fields: [.init("id", .string(session))]))
             } else {
                 guard let rename = operations.rename else { await unavailable(id, "This host cannot rename a session."); return }
-                guard try await rename(session, message["title"].string!) else { await unknown(id, session); return }
+                let title = try message["title"].requireString("session title")
+                guard try await rename(session, title) else { await unknown(id, session); return }
+                let given = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                SessionNames.rememberGiven(session, title: given.isEmpty ? nil : given)
             }
             try await broadcastSessions()
         default:
@@ -1524,8 +1543,9 @@ public actor BackendRemoteHost {
     private func sessions(_ context: BackendRemoteHostContext) async throws -> [NativeRPCValue] {
         var result: [NativeRPCValue] = []
         let seen = await ledgerSeen()
+        let names = await explicitSessionNames()
         for session in sessionSource where try await visible(session.id, context: context) {
-            let row = sessionValue(session, seen: seen[session.id])
+            let row = sessionValue(session, seen: seen[session.id], given: names[session.id])
             // 14 Nov (`start.rid`): the rid of this device's own start, as its row's `rid`, for a phone that claimed it.
             result.append(startRid(session.id, context: context).map { row.setting("rid", .string($0)) } ?? row)
         }
@@ -1594,11 +1614,26 @@ public actor BackendRemoteHost {
         }
         return frames
     }
-    private func sessionValue(_ meta: BackendSessionMeta, seen: Double? = nil) -> NativeRPCValue {
+    /// `title` in the saved launch is written by rename, unlike the generated metadata title.
+    /// Read the app's ledger, not a new field from the running (possibly older) session host.
+    private func explicitSessionNames() async -> [String: String] {
+        do {
+            return Dictionary(try await state.ledgerEntries().compactMap { entry in
+                entry.saved["title"].string.map { (entry.id, $0) }
+            }, uniquingKeysWith: { first, _ in first })
+        } catch {
+            BackendRemoteRelayClient.note("Session rename history could not be read; keeping the supplied names unchanged.")
+            return Dictionary(sessionSource.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+    static func shownSessionTitle(_ meta: BackendSessionMeta, given: String?) -> String {
+        SessionNames.shown(given: SessionNames.given(meta.id) ?? given, own: meta.title, rail: "", folder: meta.cwd)
+    }
+    private func sessionValue(_ meta: BackendSessionMeta, seen: Double? = nil, given: String? = nil) -> NativeRPCValue {
         // The status the session's own events last gave, never a full snapshot of it (that carries its whole raw
         // history: megabytes per session, for every list sent to a phone).
         let state = meta.exitCode == nil ? accepted[meta.id] ?? status[meta.id] ?? manager.knownStatus(meta.id) ?? manager.screen(meta.id).map { BackendSessionClassifier.classify(viewport: $0) } ?? .idle : .exited
-        let row = NativeRPCValue.object([.init("id", .string(meta.id)), .init("title", .string(meta.title)), .init("cwd", .string(meta.cwd)), .init("provider", .string(meta.provider)),
+        let row = NativeRPCValue.object([.init("id", .string(meta.id)), .init("title", .string(Self.shownSessionTitle(meta, given: given))), .init("cwd", .string(meta.cwd)), .init("provider", .string(meta.provider)),
             .init("status", .string(state.rawValue)), .init("exitCode", meta.exitCode.map { .number(Double($0)) } ?? .null),
             .init("lastActivityAt", .number(Self.lastActivityAt(meta, live: manager.lastActivity(meta.id), seen: seen)))])
         // Additive: a phone that knows chats lists this one with them; an older phone ignores the field.
@@ -1621,22 +1656,38 @@ public actor BackendRemoteHost {
     /// account's own list, so no device filter applies; sessions the app hides from every list stay out. Read only.
     public func cloudListed() async -> [BackendCloudChatsListedSession] {
         let seen = await ledgerSeen()
+        let names = await explicitSessionNames()
         return sessionSource.filter { !BackendRemoteServeSessionHidden.shared.contains($0.id) }.map { meta in
-            let row = sessionValue(meta, seen: seen[meta.id])
-            return BackendCloudChatsListedSession(meta: meta, status: row["status"].string ?? "idle",
+            let row = sessionValue(meta, seen: seen[meta.id], given: names[meta.id])
+            var shown = meta
+            shown.title = Self.shownSessionTitle(meta, given: names[meta.id])
+            return BackendCloudChatsListedSession(meta: shown, status: row["status"].string ?? "idle",
                                                   lastUsedAt: row["lastActivityAt"].number ?? meta.createdAt)
         }
     }
     /// Earlier chats (15 Nov): the names the app still keeps for its sessions, by every conversation each one had, so a
     /// past history is named as the side panel named it. Read only.
     public func cloudKnownNames() async -> [String: String] {
-        guard let entries = try? await state.ledgerEntries() else { return [:] }
+        let entries: [NativeOpenSessionLedger.Entry]
+        do { entries = try await state.ledgerEntries() }
+        catch {
+            BackendRemoteRelayClient.note("Saved session names could not be read; keeping the archive's supplied names unchanged.")
+            return [:]
+        }
         var names: [String: String] = [:]
+        let source = sessionSource
+        let byID = Dictionary(source.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for entry in entries {
-            guard let title = entry.saved["title"].string?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
+            let given = entry.saved["title"].string.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            guard let title = byID[entry.id].map({ Self.shownSessionTitle($0, given: given) }) ?? SessionNames.given(entry.id) ?? given else { continue }
             let ids = [entry.saved["agentSessionId"].string].compactMap { $0 }
                 + (entry.saved[NativeOpenSessionLedger.knownConversationsKey].elements ?? []).compactMap(\.string)
             for id in ids where names[id] == nil { names[id] = title }
+        }
+        for meta in source {
+            if let conversation = meta.agentSessionId, names[conversation] == nil {
+                names[conversation] = Self.shownSessionTitle(meta, given: nil)
+            }
         }
         return names
     }
@@ -1852,6 +1903,13 @@ public actor BackendRemoteHost {
         guard let row = live[id] else { throw NativeRPCError(code: "unavailable", message: "The remote connection is closed.") }
         if (message.kind == .sessions || message.kind == .folders), grant == nil {
             throw NativeRPCError(code: "unauthorized", message: "This device’s access does not permit session or folder lists.")
+        }
+        var message = message
+        if message.kind == .created, let sessionID = message.value["session"]["id"].string,
+           let meta = sessionSource.first(where: { $0.id == sessionID }) {
+            let names = await explicitSessionNames()
+            message = try .init(.created, fields: message.value.setting("session", message.value["session"].setting("title",
+                .string(Self.shownSessionTitle(meta, given: names[sessionID])))).fields?.filter { $0.key != "t" } ?? [])
         }
         let stamped = Self.stamped(message, to: id), text = try BackendRemoteProtocol.serialize(stamped)
         // A refusal without a rid goes out only after every frame before its own has been answered (29 Oct): a phone

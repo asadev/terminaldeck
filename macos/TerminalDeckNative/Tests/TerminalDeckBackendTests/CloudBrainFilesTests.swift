@@ -7,6 +7,33 @@ import TerminalDeckNativeCore
 struct CloudBrainFilesTests {
     typealias F = CloudBrainFilesFixture
 
+    /// Idle load (31 Dec): patterns are taken apart once and compared as bytes. The answers are `fnmatch`'s, name by name.
+    @Test func aPatternTakenApartOnceAnswersAsNameByNameComparison() {
+        func match(_ p: ArraySlice<Substring>, _ s: ArraySlice<Substring>) -> Bool {
+            guard let head = p.first else { return s.isEmpty }
+            if head == "**" { return match(p.dropFirst(), s) || (!s.isEmpty && match(p, s.dropFirst())) }
+            guard let name = s.first, fnmatch(String(head), String(name), 0) == 0 else { return false }
+            return match(p.dropFirst(), s.dropFirst())
+        }
+        func prefix(_ p: ArraySlice<Substring>, _ d: ArraySlice<Substring>) -> Bool {
+            guard let name = d.first else { return !p.isEmpty }
+            guard let head = p.first else { return false }
+            if head == "**" { return true }
+            return fnmatch(String(head), String(name), 0) == 0 && prefix(p.dropFirst(), d.dropFirst())
+        }
+        let patterns = BackendCloudBrainFilesNames.locks + ["", "*", "**", "**/*", "a", "a/**", "a/*", "**/a", "**/a/**", "a/**/b", "a/**/*.md", "**/**/b",
+            "*.md", "a*", "a*c", "*a*", "a?c", "[ab]c", "a\\*", "**/.trash/**", "plugins/cache/**", "plugins/plugin-directory-cache*", "caf\u{e9}*", "**.md", "ab*ba"]
+        let paths = ["", "a", "b", "abc", "a/b", "a/b/c", "a/x/y/b", "a/n.md", "a/x/n.md", "n.md", ".md", "ac", "bc", "a*", "aba", "abba", "x/.trash/a", ".trash/a",
+            ".trash", "plugins/cache", "plugins/cache/x/y", "plugins/plugin-directory-cache-2", "caf\u{e9}.md", "caf\u{e9}/a", "x/one.lock", ".DS_Store", "x/.td-cloud-1/a", "A", "a/B"]
+        for pattern in patterns {
+            for path in paths {
+                let p = pattern.split(separator: "/")[...], s = path.split(separator: "/")[...]
+                #expect(BackendCloudBrainFilesGlob.matches(pattern, path) == match(p, s), "\(pattern) on \(path)")
+                #expect(BackendCloudBrainFilesGlob.couldContain(pattern, directory: path) == prefix(p, s), "\(pattern) above \(path)")
+            }
+        }
+    }
+
     @Test func everyByteSurvivesAToBIncludingEmptyAndMultiPartFiles() async throws {
         let f = try F(); defer { f.close() }
         let big = Data((0..<(70 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 31) })
@@ -91,6 +118,30 @@ struct CloudBrainFilesTests {
         #expect(try f.read("a/notes/skill.md") == Data("version two\n".utf8))
     }
 
+    /// Old versions that lost a pack in the Cloud are not "still arriving" once a newer version is here.
+    @Test func anOldVersionThatLostAPackIsNotStillArriving_fin31() async throws {
+        let f = try F(); defer { f.close() }
+        try f.write("a/notes/big.bin", data: Data(repeating: 7, count: 40 * 1024))
+        let a = try f.notes("a", device: f.deviceA), b = try f.notes("b", device: f.deviceB)
+        _ = try await a.reconcile()
+        let (old, cursor) = try await F.local(a)
+        func part(_ op: CloudOperation) async throws {
+            _ = try await b.applyPrepared(try await b.validateIncoming([op], files: []), origin: .init(deviceId: f.deviceA, sequence: .init(1)))
+        }
+        #expect(old.count == 2)
+        try await part(old[0])
+        #expect(try await b.readiness().verified == false, "the newest version waits for its other part")
+        try await Task.sleep(nanoseconds: 5_000_000)
+        try f.write("a/notes/big.bin", data: Data(repeating: 8, count: 40 * 1024))
+        _ = try await a.reconcile()
+        let new = try await F.local(a, after: cursor).operations
+        #expect(new.count == 2)
+        try await part(new[0])
+        #expect(try await b.readiness().verified == false)
+        _ = try await F.apply(b, new, device: f.deviceA)
+        #expect(try f.read("b/notes/big.bin") == Data(repeating: 8, count: 40 * 1024))
+        #expect(try await b.readiness().verified)
+    }
     @Test func aDamagedPartOrHashAppliesZeroBytes_S06() async throws {
         let f = try F(); defer { f.close() }
         try f.write("a/notes/two-parts.bin", data: Data(repeating: 7, count: 40 * 1024))
@@ -177,6 +228,30 @@ struct CloudBrainFilesTests {
         #expect(try await engines[0].reconcile(paths: ["deep/er/changed.md"]).archived == 0)
     }
 
+    /// 31 Dec (row 25, review of the join): a file that cannot be read stops the look; the ones found the same before it stay noted.
+    @Test func aLookThatOneFileStopsStillNotesTheFilesFoundTheSame() async throws {
+        let f = try F(); defer { f.close() }
+        let names = ["a.md", "b.md", "c.md"], locked = f.url("a/notes/c.md").path
+        for name in names { try f.write("a/notes/" + name, "text of " + name) }
+        let a = try f.notes("a", device: f.deviceA)
+        #expect(try await a.reconcile().journaled == 3)
+        // Only the time of each file moves, and the third cannot be read.
+        let later = Date(timeIntervalSince1970: 1_700_000_000)
+        for name in names { try FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: f.url("a/notes/" + name).path) }
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: locked)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked) }
+        await #expect(throws: (any Error).self) { try await a.reconcile() }
+        #expect(try await a.notedTimeForFixture("a.md") == 1_700_000_000)
+        #expect(try await a.notedTimeForFixture("b.md") == 1_700_000_000)
+        #expect(try await a.notedTimeForFixture("c.md") != 1_700_000_000)
+        // It can be read again: a look that ends by itself notes it in one save, and nothing is sent again.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked)
+        try await a.countNotesForFixture()
+        #expect(try await a.reconcile().journaled == 0)
+        #expect(try await a.notesForFixture() == 1)
+        #expect(try await a.notedTimeForFixture("c.md") == 1_700_000_000)
+    }
+
     @Test func aLocalRemovalBecomesAnArchiveMarkerNotADeletion_S15() async throws {
         let f = try F(); defer { f.close() }
         try f.write("a/notes/old.md", "history\n"); try f.write("a/notes/keep.md", "still here\n")
@@ -220,4 +295,12 @@ struct CloudBrainFilesTests {
         _ = try await a.sourceInventory()
         #expect(!f.exists("a/state"))
     }
+}
+
+private extension BackendCloudBrainFiles {
+    func notedTimeForFixture(_ path: String) throws -> Double? {
+        try database().first("SELECT mtime FROM files WHERE source_id='notes' AND path=?", [.text(path)])?.double(0)
+    }
+    func countNotesForFixture() throws { try database().savesForTests = 0 }
+    func notesForFixture() throws -> Int { try database().savesForTests ?? 0 }
 }

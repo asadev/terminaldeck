@@ -76,6 +76,8 @@ enum HootTurnEnd: Equatable {
         // diagnostic line reads as a failure he can try again, never as the raw line.
         if isDiagnostic(trimmed) { return .failed(failedSentence) }
         if trimmed.isEmpty || trimmed == "Stopped." || trimmed == "Stopped" { return trimmed.isEmpty ? .failed(failedSentence) : .stopped }
+        // The account was turned away: why, and what to do, in one plain line.
+        if let refused = AccountRefusal.line(trimmed) { return .failed(refused) }
         let safe = NativeChatDisplayError.text(trimmed)
         return .failed(safe.isEmpty ? failedSentence : safe)
     }

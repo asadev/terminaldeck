@@ -19,7 +19,7 @@ struct NativeChatDiffCard: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).help(card.path)
             if expanded {
-                ScrollView([.horizontal, .vertical]) {
+                NativeChatSideScroll {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(card.lines.prefix(300).enumerated()), id: \.offset) { _, line in
                             HStack(alignment: .top, spacing: 8) {

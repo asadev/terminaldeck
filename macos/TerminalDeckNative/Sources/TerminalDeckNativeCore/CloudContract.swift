@@ -1450,16 +1450,90 @@ public struct CloudSecretsStatus: Codable, Equatable, Sendable {
     }
 }
 
+/// Memory at rest (31 Dec): where the one large text of a record lies sealed on this Mac (one small file per piece).
+public protocol CloudSecretTexts: AnyObject, Sendable {
+    /// Which folder and key: two of the same place read the same texts.
+    var place: String { get }
+    func text(_ slot: String) throws -> String
+    func has(_ slot: String) -> Bool
+}
+/// What a light record holds instead of its text: the name of the sealed piece, and the hash the text must have.
+public struct CloudSecretKept: Sendable {
+    public static let field = "data"
+    public let slot: String
+    public let sha256: String
+    public let texts: any CloudSecretTexts
+}
 public struct CloudSecretRecord: Codable, Equatable, Sendable {
     public let sourceId: String
     public let recordId: String
     public let domain: String
+    /// Of a light record (`kept`): everything but its large text. `whole()` reads that one back.
     public let payload: CloudValue
+    /// Nil: `payload` is all there is. Never travels: written out, a light record is written whole, or not at all when its
+    /// piece cannot be read back exactly as it was.
+    public let kept: CloudSecretKept?
     public init(sourceId: String, recordId: String, domain: String, payload: CloudValue) {
+        self.init(sourceId: sourceId, recordId: recordId, domain: domain, payload: payload, kept: nil)
+    }
+    private init(sourceId: String, recordId: String, domain: String, payload: CloudValue, kept: CloudSecretKept?) {
         self.sourceId = sourceId
         self.recordId = recordId
         self.domain = domain
         self.payload = payload
+        self.kept = kept
+    }
+    /// The same record without its text. The caller has made sure that the text lies in `slot`.
+    public func light(slot: String, texts: any CloudSecretTexts) -> CloudSecretRecord {
+        guard kept == nil, let text = payload.raw[CloudSecretKept.field].string else { return self }
+        return .init(sourceId: sourceId, recordId: recordId, domain: domain, payload: .init(payload.raw.removing(CloudSecretKept.field)),
+                     kept: .init(slot: slot, sha256: CloudSyncBytes.hash(Data(text.utf8)), texts: texts))
+    }
+    /// The record with its text. Throws when the piece is gone or is not what it was: never a record with a hole.
+    public func whole() throws -> CloudSecretRecord {
+        guard let kept else { return self }
+        let text = try kept.texts.text(kept.slot)
+        guard CloudSyncBytes.hash(Data(text.utf8)) == kept.sha256 else { throw CloudFailure.checksumMismatch }
+        return .init(sourceId: sourceId, recordId: recordId, domain: domain, payload: .init(payload.raw.setting(CloudSecretKept.field, .string(text))))
+    }
+    /// A light record and a whole one are the same when everything beside the text is, and the text has the hash.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.recordId == rhs.recordId, lhs.sourceId == rhs.sourceId, lhs.domain == rhs.domain else { return false }
+        func same(_ light: CloudValue, _ kept: CloudSecretKept, _ whole: CloudValue) -> Bool {
+            guard let text = whole.raw[CloudSecretKept.field].string,
+                  CloudValue(whole.raw.removing(CloudSecretKept.field)) == light else { return false }
+            return CloudSyncBytes.hash(Data(text.utf8)) == kept.sha256
+        }
+        switch (lhs.kept, rhs.kept) {
+        case (nil, nil): return lhs.payload == rhs.payload
+        case (let one?, let other?): return one.sha256 == other.sha256 && lhs.payload == rhs.payload
+        case (let one?, nil): return same(lhs.payload, one, rhs.payload)
+        case (nil, let other?): return same(rhs.payload, other, lhs.payload)
+        }
+    }
+    /// Set only where this Mac's own sealed holding is written and read: there a light record stays light.
+    public static let textsKey = CodingUserInfoKey(rawValue: "terminaldeck.secret-texts")!
+    private enum CodingKeys: String, CodingKey { case sourceId, recordId, domain, payload, kept }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var kept: CloudSecretKept?
+        // Without `textsKey` (everything that travels) the field is not looked at, like any other unknown one.
+        if let texts = decoder.userInfo[Self.textsKey] as? any CloudSecretTexts, let saved = try c.decodeIfPresent([String].self, forKey: .kept) {
+            guard saved.count == 2 else { throw CloudFailure.invalidRequest }
+            kept = .init(slot: saved[0], sha256: saved[1], texts: texts)
+        }
+        self.init(sourceId: try c.decode(String.self, forKey: .sourceId), recordId: try c.decode(String.self, forKey: .recordId),
+                  domain: try c.decode(String.self, forKey: .domain), payload: try c.decode(CloudValue.self, forKey: .payload), kept: kept)
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sourceId, forKey: .sourceId)
+        try c.encode(recordId, forKey: .recordId)
+        try c.encode(domain, forKey: .domain)
+        if let kept, let own = encoder.userInfo[Self.textsKey] as? any CloudSecretTexts, own.place == kept.texts.place {
+            try c.encode(payload, forKey: .payload)
+            try c.encode([kept.slot, kept.sha256], forKey: .kept)
+        } else { try c.encode(whole().payload, forKey: .payload) }
     }
 }
 
@@ -1633,6 +1707,8 @@ public protocol CloudOutboxPort: Sendable {
     /// SYNC contract addition: the read-back cloud receipt of a record, or nil while it is not yet acknowledged
     /// (queued, in flight, held or parked). An adapter writes its own "already uploaded" mark only from this.
     func cloudReceipt(operationId: String) async throws -> CloudOperationReceipt?
+    /// 31 Dec (sweep row 32): which of these records the Cloud has read back, asked in one go.
+    func cloudReceived(operationIds: [String]) async throws -> Set<String>
     /// SYNC contract addition: a stable identity of this account's local outbox (queue and receipts). It changes
     /// only if the outbox was lost or rebuilt; an adapter that keeps its own "uploaded" marks compares it.
     func outboxIdentity() async throws -> String
@@ -1752,6 +1828,11 @@ public extension CloudOutboxPort {
     func abandonUnpublishedSetup() async throws { throw CloudFailure.unsupportedFormat }
     func retryParked(domains: Set<String>) async throws {}
     func cloudReceipt(operationId: String) async throws -> CloudOperationReceipt? { nil }
+    func cloudReceived(operationIds: [String]) async throws -> Set<String> {
+        var received: Set<String> = []
+        for id in operationIds { if (try? await cloudReceipt(operationId: id)) != nil { received.insert(id) } }
+        return received
+    }
     func outboxIdentity() async throws -> String { throw CloudFailure.unsupportedFormat }
     func contextReady(projectId: String, sources: Set<String>) async throws -> CloudContextReady { try await contextReady(projectId: projectId) }
     func serviceTime() -> Int64? { nil }

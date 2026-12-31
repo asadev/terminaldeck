@@ -276,6 +276,7 @@ extension DeckMemoryStore {
         if db.captureLost != nil { cloudNoticeCaptureLoss() }
         if cloudCaptureLost { return (try? cloudHealCapture()) == true ? 1 : 0 }
         guard cloudMemoryEnabled else { return 0 }
+        cloudRecordCopies.otherWork = true   // until this step has found nothing to do; a step that fails leaves it so
         // The one rule first (settling second copies, sweeping after 30 days, cleanup times): before the reconcile, so
         // the reconcile never reads a half-settled copy.
         // A failure here never stops the reconcile or the queue; it is said once and tried again next step.
@@ -287,6 +288,10 @@ extension DeckMemoryStore {
         if rows == 0, files == 0, !pending, let state = cloudStateRoot {
             try? FileManager.default.removeItem(at: state.appendingPathComponent("capture-gap"))
         }
+        // 31 Dec: only when nothing else is to be done here. It runs beside this step in small portions (`THE PACE`), never
+        // inside it, and never counts as work, so it wakes nothing by itself.
+        cloudRecordCopies.otherWork = rows != 0 || files != 0 || oneRule != 0 || pending
+        if !cloudRecordCopies.otherWork { cloudStartRecordCopies() }
         return rows + files + oneRule
     }
 }

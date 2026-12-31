@@ -64,11 +64,11 @@ final class BackendFoundationTestsF4SwitchInPlaceLive: XCTestCase, @unchecked Se
     /// TS beforeAll: stand-in agent and `security`, the system install's folder and login, the runtime, the core.
     private func core() async throws -> Core {
         let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let helper = packageRoot.appendingPathComponent(".build/out/Products/Debug/F4AccountShimHelper")
+        let helper = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("F4AccountShimHelper")
         let helperSource = packageRoot.appendingPathComponent("Sources/F4AccountShimHelper/main.swift")
         guard (try? String(contentsOf: helperSource, encoding: .utf8))?.contains("F4_FAKE_SECURITY") == true,
               FileManager.default.isExecutableFile(atPath: helper.path) else {
-            throw XCTSkip("Waiting on NIGHT-REQUESTS \"F4 → O2: the test shim helper uses a stand-in security\": without it a pass-through could reach the real keychain.")
+            throw BackendAccountFailure("The required fake-security-only F4 fixture helper has not been built.")
         }
         let root = try BackendF4Runtime.makeRoot()
         let bin = root.appendingPathComponent("bin"), systemDir = root.appendingPathComponent("own-claude")

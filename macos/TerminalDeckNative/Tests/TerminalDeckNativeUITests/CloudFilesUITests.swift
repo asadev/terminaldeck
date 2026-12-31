@@ -72,6 +72,140 @@ struct CloudFilesUITests {
         try #require(model.model?.items(.memory).first { $0.name == "Plan for the launch" })
     }
 
+    @MainActor final class AccountLifetime { var current = true }
+    actor BoundOwner: CloudDeleteOwning {
+        var calls = 0
+        let after: @Sendable () async -> Void
+        init(after: @escaping @Sendable () async -> Void = {}) { self.after = after }
+        func deleteItems(_ items: [CloudDeleteItem], scope: CloudDeleteScope, by actor: CloudDeleteActor) async throws -> CloudBinGroup {
+            calls += 1
+            await after()
+            return .init(id: actor.group, by: actor.by, macName: actor.macName, at: actor.at, items: items)
+        }
+        func bringBack(_ items: [CloudDeleteItem], to: CloudBringBackDestination) async throws -> [CloudDeleteItem] { [] }
+        func notHere() async throws -> [CloudNotHereItem] { [] }
+        func binGroups() async throws -> [CloudBinGroup] { [] }
+        func putBackGroup(_ group: String) async throws -> [CloudDeleteItem] { [] }
+        func deleteForGood(_ items: [CloudDeleteItem]) async throws {}
+    }
+
+    @Test func changingAccountDuringUndoNeverDispatchesTheOriginalItems() async throws {
+        let done = Done(), model = try page(done)
+        let item = try plan(model), gate = gated(model)
+        model.startRemove(item)
+        let tasks = Array(model.pendingTasks.values)
+        model.attachLastPage(nil)
+        await finish(tasks, gate)
+        #expect(done.all.isEmpty)
+        #expect(model.actionLine == NativeCloudContentsModel.removalAccountChanged)
+    }
+
+    @Test func changingAccountDuringDiscoveryOrBetweenOwnersRefusesTheNextDispatch() async throws {
+        let lifetime = AccountLifetime(), first = BoundOwner(), second = BoundOwner()
+        let model = try page(Done()), actor = model.personDeleteActor()
+        let items = [CloudDeleteItem(id: "one", kind: "boot", name: "One"),
+                     CloudDeleteItem(id: "two", kind: "memory", name: "Two")]
+        do {
+            _ = try await NativeCloudDeleteOps.bindDelete(items, scope: .everywhere, actor: actor,
+                current: { lifetime.current }, resolve: {
+                    lifetime.current = false
+                    return ["boot": first, "memory": second]
+                })
+            Issue.record("An account change during owner discovery must refuse the binding")
+        } catch is NativeCloudBoundDelete.AccountChanged {} catch { Issue.record("Unexpected error: \(error)") }
+        #expect(await first.calls == 0)
+        #expect(await second.calls == 0)
+        lifetime.current = true
+        let switching = BoundOwner { await MainActor.run { lifetime.current = false } }
+        let bound = try await NativeCloudDeleteOps.bindDelete(items, scope: .everywhere, actor: actor,
+            current: { lifetime.current }, resolve: { ["boot": switching, "memory": second] })
+        do {
+            _ = try await bound.run()
+            Issue.record("A replacement account must never receive the second route")
+        } catch is NativeCloudBoundDelete.AccountChanged {} catch { Issue.record("Unexpected error: \(error)") }
+        #expect(await switching.calls == 1)
+        #expect(await second.calls == 0)
+    }
+
+    @Test func bringBackResultClearsItsRowBeforeAnyFullRead() throws {
+        let model = try page(Done())
+        var contents = try #require(model.model)
+        let index = try #require(contents.items.firstIndex { $0.name == "Plan for the launch" })
+        contents.items[index].localMark = .notOnThisMac
+        let item = contents.items[index]
+        model.show(contents, handles: model.handles)
+        #expect(model.selectedItem == nil)
+        model.showReturned(item.deleteItems)
+        let returned = try #require(model.model?.items.first { $0.id == item.id })
+        #expect(returned.localMark == nil)
+        #expect(model.binChoice(for: [returned])?.enabled == true)
+        #expect(model.reads == 0, "the action result updates the row without another read")
+    }
+
+    @Test func cloudOnlyResultKeepsItsLocalRowAndMarksItAtOnce() async throws {
+        let model = try page(Done())
+        model.read = { nil } // The next full read is unavailable; the action still supplies its own state.
+        let item = try plan(model), gate = gated(model)
+        model.startDelete([item], scope: .cloud)
+        let tasks = Array(model.pendingTasks.values)
+        await finish(tasks, gate)
+        let kept = try #require(model.model?.items.first { $0.id == item.id })
+        #expect(kept.localMark == .onlyOnThisMac)
+        #expect(model.binGroups.flatMap(\.items).contains { $0.id == item.deleteItems.first?.id })
+    }
+
+    @Test(arguments: [CloudDeleteScope.cloud, .everywhere])
+    func partialRemovalChangesOnlyTheItemsReturnedByTheOwner(scope: CloudDeleteScope) throws {
+        let model = try page(Done())
+        let rows = try #require(model.model?.items(.memory).filter { !$0.deleteItems.isEmpty })
+        #expect(rows.count >= 2)
+        let targets = Array(rows.prefix(2)).flatMap(\.deleteItems)
+        let returned = try #require(targets.first), failed = try #require(targets.last)
+        let before = CloudNotHereItem(item: failed, mark: .notOnThisMac, at: now)
+        model.deleteState = .init(marks: [before])
+        let actor = model.personDeleteActor()
+        let group = CloudBinGroup(id: actor.group, by: actor.by, macName: actor.macName, at: actor.at, items: [returned])
+        model.showRemoved([group], targets: targets, scope: scope, at: actor.at)
+        #expect(model.deleteState?.marks.contains(before) == true, "the failed item's original mark survives")
+        #expect(model.deleteState?.marks.contains { $0.item == failed && $0.mark == .onlyOnThisMac } == false)
+        #expect(model.deleteState?.groups.flatMap(\.items) == [returned])
+        #expect(model.actionLine?.hasPrefix("Moved 1 of ") == true)
+        #expect(model.actionLine?.contains("Some items could not be removed") == true)
+    }
+
+    @Test func removalStaysBusyAfterUndoUntilItsOwnerAnswers() async throws {
+        let account = NativeCloudAccount()
+        account.fixtureSnapshot(F.snapshot(now: now))
+        let started = AsyncStream<Void>.makeStream()
+        let finish = UndoGate()
+        let deletes = NativeCloudDeleteOps(delete: { _, _, _ in
+            started.continuation.yield()
+            await finish.wait()
+            throw CloudFailure.unavailable
+        })
+        let model = NativeCloudContentsModel(account: account, read: { .empty }, deletions: deletes)
+        let fixture = F.fileManager(now: now)
+        let built = try #require(BackendCloudContentsBuilder.build(contents: fixture.contents,
+            snapshot: F.snapshot(now: now), names: fixture.names, memoryChanges: true, now: now))
+        model.show(built.model, handles: built.handles)
+        model.deleteGateOpen = true
+        model.undoWait = { _ in }
+        let item = try plan(model)
+        model.startRemove(item)
+        let tasks = Array(model.pendingTasks.values)
+        for await _ in started.stream { break }
+        #expect(model.pending.isEmpty, "Undo has ended")
+        #expect(model.pendingWhat(for: item) != nil, "the owner is still removing it")
+        #expect(model.binChoice(for: [item])?.enabled == false)
+        model.stop()
+        #expect(model.pendingWhat(for: item) != nil, "leaving is not Undo and does not clear an active removal")
+        await finish.open()
+        for task in tasks { await task.value }
+        #expect(model.pendingWhat(for: item) == nil)
+        #expect(model.actionLine == NativeCloudContentsModel.couldNotRemove)
+        started.continuation.finish()
+    }
+
     /// fix11 C10: only his Undo cancels a press. Leaving the page (or closing the window) makes the waiting press at once;
     /// it used to cancel it without a word (an engineering choice of 15 Nov, not his: a press does what it says).
     @Test func undoWithinTheTimeCancelsAndLeavingThePageMakesThePress() async throws {

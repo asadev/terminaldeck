@@ -19,6 +19,33 @@ public enum BackendCloudChatsReadable {
     /// A message's text as phones take it (`BackendPhoneChats.conversation`).
     public static let maximumTextBytes = 65_536
 
+    /// The raw keeper's manual Open uses the same message decoders as the Cloud's readable stream.
+    /// Descriptors, tool records and raw JSON never become a conversation's visible text.
+    public static func savedEvents(_ data: Data, conversation: String) -> [HootChatEvent] {
+        func event(_ line: Data) -> HootChatEvent? {
+            guard let raw = try? NativeRPCValue.parseJSON(line, maximumBytes: maximumLineBytes),
+                  let event = try? HootChatEvent(wire: raw), [.user, .message, .error].contains(event.record.kind) else { return nil }
+            return event
+        }
+        if let app = appChat(data), !app.events.isEmpty { return app.events.compactMap { event($0.line) } }
+        var result: [HootChatEvent] = []
+        func append(_ message: Message, provider: HootChatProvider) {
+            if let line = Self.line(message, conversation: conversation, sequence: result.count + 1, provider: provider), let made = event(line) { result.append(made) }
+        }
+        if let gemini = Self.gemini(data) {
+            for message in gemini.messages { append(message, provider: .gemini) }
+            return result
+        }
+        for bytes in data.split(separator: 0x0a) where bytes.count <= maximumLineBytes {
+            let bytes = Data(bytes)
+            if let made = event(bytes) { result.append(made); continue }
+            let claude = messages(line: bytes, format: .claude)
+            if !claude.isEmpty { for message in claude { append(message, provider: .claude) } }
+            else { for message in messages(line: bytes, format: .codex) { append(message, provider: .codex) } }
+        }
+        return result
+    }
+
     /// One readable message before it becomes an event line.
     public struct Message: Sendable, Equatable {
         public enum Role: Sendable, Equatable { case person, ai }

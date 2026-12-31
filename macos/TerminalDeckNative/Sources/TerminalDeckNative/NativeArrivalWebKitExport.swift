@@ -524,7 +524,7 @@ enum NativeArrivalWebKitExport {
 
   /// The frozen String model cannot hold an unpaired UTF-16 surrogate. Refuse loss rather
   /// than Foundation's replacement-character repair; g22 needs a lossless code-unit model.
-  static func units(_ value: NativeRPCValue, site: String) throws -> String {
+  nonisolated static func units(_ value: NativeRPCValue, site: String) throws -> String {
     let raw = try value.requireArray("UTF-16")
     let units = try raw.map { UInt16(try integer($0, maximum: 65_535)) }
     let result = String(decoding: units, as: UTF16.self)
@@ -533,7 +533,7 @@ enum NativeArrivalWebKitExport {
     }
     return result
   }
-  static func integer(_ value: NativeRPCValue, maximum: Int64) throws -> Int64 {
+  nonisolated static func integer(_ value: NativeRPCValue, maximum: Int64) throws -> Int64 {
     guard let number = value.number, number >= 0, number.rounded() == number,
       number < 9_223_372_036_854_775_808, number <= Double(maximum) else { throw Failure.malformed }
     return Int64(number)
@@ -654,7 +654,10 @@ extension NativeArrivalWebKitExport {
       }
       guard let text = result as? String, let bytes = text.data(using: .utf8) else { throw Failure.malformed }
       // No application-imposed JSON byte ceiling; binary payloads never use this path.
-      let value = try NativeRPCValue.fromFoundation(JSONSerialization.jsonObject(with: bytes, options: [.fragmentsAllowed]))
+      // Idle load (31 Dec): a page's saved text comes as one number per letter; it is read away from the main thread.
+      let value = try await Task.detached(priority: .utility) {
+        try NativeRPCValue.fromFoundation(JSONSerialization.jsonObject(with: bytes, options: [.fragmentsAllowed]))
+      }.value
       if !cleanup { try Task.checkCancellation() }
       guard value["error"].bool != true else {
         throw NotCarried(site: origin, reason: Reason(rawValue: value["reason"].string ?? "") ?? .readFailed, values: nil)

@@ -341,7 +341,7 @@ struct HootChatSource: Equatable, Sendable {
     private(set) var catalogue = HootComposerCatalogue()
     @ObservationIgnored private var referenceSearch: Task<Void, Never>?
     /// The pushes after which the @ list and "N sessions available" are read again (#42).
-    static let mentionEvents = ["session:created", "session:exit", "session:removed", "session:renamed", "tasks:changed"]
+    static let mentionEvents = ["session:created", "session:exit", "session:removed", "session:renamed", "tasks:changed", "project-registry:changed"]
     @ObservationIgnored private var mentionFeed: [EngineSubscription] = []
     @ObservationIgnored private var mentionReload: Task<Void, Never>?
     private(set) var referenceRoot = ""
@@ -1591,7 +1591,7 @@ struct HootChatSource: Equatable, Sendable {
             }
         }
         do {
-            let sessions = BrowserSessionChoice.read(try await EngineBridge.shared.invoke("session:list"))
+            let sessions = BrowserSessionChoice.read(try await EngineBridge.shared.invoke("session:list")).map { $0.named } // the side panel's names
             let labels = NativePROJLabels.shared
             labels.start()
             var mentions = sessions.map {

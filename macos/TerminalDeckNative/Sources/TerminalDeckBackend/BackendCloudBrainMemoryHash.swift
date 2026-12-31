@@ -19,6 +19,12 @@ enum BackendCloudBrainMemoryHash {
         defer { Darwin.close(directory) }
         guard fsync(directory) == 0 else { throw CocoaError(.fileWriteUnknown) }
     }
+    /// 31 Dec (sweep row 25): the file's bytes only. A temporary file that gets its real name next needs no save of its
+    /// folder yet: the folder is saved once, with the real name.
+    static func synchronizeBytes(_ url: URL) throws {
+        let file = try FileHandle(forWritingTo: url); defer { try? file.close() }
+        try file.synchronize()
+    }
     static func synchronizeDirectory(_ directory: URL) throws {
         let fd = Darwin.open(directory.path, O_RDONLY)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }

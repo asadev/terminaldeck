@@ -87,6 +87,8 @@ public protocol CloudProjectHeadSource: CloudDomainAdapter {
 /// What the last whole round of the list did, kept in the store: a restart never makes a round of its own.
 struct CloudProjectHeadsRound: Codable, Equatable {
   static let key = "project-heads-published"
+  /// How far the last portion this Mac put up reached.
+  static let reachedKey = "project-heads-reached"
   /// At most three rounds a day. The list helps a new computer start; what is newer than it arrives by the feed.
   static let gap: Int64 = 8 * 60 * 60_000
   /// So many files go up at a time (32 pages and the two calls around them), then this Mac's own work goes first.

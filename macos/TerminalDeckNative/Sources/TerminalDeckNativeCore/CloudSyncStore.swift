@@ -6,7 +6,12 @@ import Darwin
 public final class CloudSyncStore: @unchecked Sendable {
   private let lock = NSRecursiveLock()
   private var transactionDepth = 0
-  private let db: OpaquePointer
+  private var db: OpaquePointer
+  /// 31 Dec: the open file was given up by the system ("vnode linked while in use": a backup program put a second name on
+  /// it), and every step of sync failed until the app was started again. The next use outside a transaction opens it anew,
+  /// at most every 5 s. Under `lock`.
+  private var lost: Int32?
+  private var openedAgain: UInt64 = 0
   public let root: URL
   public let subject: CloudSubject
   private let journalFault: CloudSyncFault
@@ -49,6 +54,7 @@ public final class CloudSyncStore: @unchecked Sendable {
       // 0.23.4 CPU (23 Nov, additive): the send loop asks, for each record it may send, whether an earlier edit of the
       // same record is parked; without this the question walked every earlier row of the outbox, once per record.
       try execute("CREATE INDEX IF NOT EXISTS outbox_parked_entity ON outbox(domain,entityId) WHERE state='parked'")
+      try execute("CREATE INDEX IF NOT EXISTS outbox_left_out ON outbox(opId) WHERE state='left-out'")
       try execute("CREATE TABLE IF NOT EXISTS applied (segmentId TEXT PRIMARY KEY, seq TEXT NOT NULL UNIQUE, digest TEXT NOT NULL)")
       try execute("CREATE TABLE IF NOT EXISTS checkpoint_applied (checkpointId TEXT PRIMARY KEY,seq TEXT NOT NULL,digest TEXT NOT NULL)")
       try execute("CREATE TABLE IF NOT EXISTS entity_heads (domain TEXT NOT NULL, entityId TEXT NOT NULL, revision TEXT NOT NULL, PRIMARY KEY(domain,entityId,revision))")
@@ -133,6 +139,28 @@ public final class CloudSyncStore: @unchecked Sendable {
   }
   deinit { sqlite3_close(db) }
 
+  private func openAgainIfLost() {
+    guard transactionDepth == 0, let code = lost else { return }
+    let now = DispatchTime.now().uptimeNanoseconds
+    guard openedAgain == 0 || now &- openedAgain > 5_000_000_000 else { return }
+    openedAgain = now
+    var opened: OpaquePointer?
+    guard sqlite3_open_v2(root.appendingPathComponent("sync.sqlite").path, &opened, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, let opened else {
+      if let opened { sqlite3_close(opened) }
+      return   // tried again after 5 s; until then each failure is told as before
+    }
+    // The former one goes first: it may still hold the file's lock from what it could not finish.
+    sqlite3_close_v2(db)
+    db = opened
+    sqlite3_busy_timeout(db, 5000)
+    guard ["journal_mode=WAL", "synchronous=FULL", "fullfsync=ON", "checkpoint_fullfsync=ON"].allSatisfy({
+      sqlite3_exec(db, "PRAGMA " + $0, nil, nil, nil) == SQLITE_OK }) else { return }
+    lost = nil
+    CloudSyncDiagnostics.shared.info("cloud: the sync record file was closed by the system (code \(code)) and is open again")
+  }
+  private func note(_ status: Int32) {
+    if [SQLITE_IOERR, SQLITE_CANTOPEN].contains(status & 0xff) { lost = status }
+  }
   func transaction<T>(_ body: () throws -> T) throws -> T {
     lock.lock()
     defer { lock.unlock() }
@@ -159,8 +187,10 @@ public final class CloudSyncStore: @unchecked Sendable {
   func rows(_ sql: String, _ args: [Data] = []) throws -> [[Data]] {
     lock.lock()
     defer { lock.unlock() }
+    openAgainIfLost()
     var statement: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw CloudFailure.unavailable }
+    let prepared = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+    guard prepared == SQLITE_OK, let statement else { note(prepared); throw CloudFailure.unavailable }
     defer { sqlite3_finalize(statement) }
     for (index, data) in args.enumerated() {
       // An empty value is bound explicitly as an empty BLOB, never as NULL (a NULL pointer to sqlite3_bind_blob
@@ -173,7 +203,7 @@ public final class CloudSyncStore: @unchecked Sendable {
     while true {
       let step = sqlite3_step(statement)
       if step == SQLITE_DONE { return result }
-      guard step == SQLITE_ROW else { throw CloudFailure.unavailable }
+      guard step == SQLITE_ROW else { note(step); throw CloudFailure.unavailable }
       result.append((0..<sqlite3_column_count(statement)).map { index in
         let length = Int(sqlite3_column_bytes(statement, index))
         guard length > 0, let bytes = sqlite3_column_blob(statement, index) else { return Data() }
@@ -340,6 +370,20 @@ public final class CloudSyncStore: @unchecked Sendable {
     return try !rows("SELECT outbox.opId FROM outbox JOIN operation_projects ON outbox.opId=operation_projects.opId WHERE outbox.state='queued' AND (operation_projects.projectId IS NULL OR length(operation_projects.projectId)=0 OR operation_projects.projectId=?)" + predicate + " LIMIT 1", [Data(projectId.utf8)] + (names ?? []).map { Data($0.utf8) }).isEmpty
   }
   func queuedCount() throws -> Int { Int(String(decoding: try rows("SELECT count(*) FROM outbox WHERE state='queued'")[0][0], as: UTF8.self)) ?? 0 }
+  /// How many records the Cloud confirmed. Idle load (31 Dec): the status line asks this every minute, and counting read
+  /// the whole table from the disk each time (0.55 s). Rows are only ever added, so after the first count of a run only the
+  /// rows behind it are counted.
+  func verifiedCount() throws -> Int {
+    lock.lock(); defer { lock.unlock() }
+    func number(_ sql: String) throws -> Int64 { Int64(String(decoding: try rows(sql)[0][0], as: UTF8.self)) ?? 0 }
+    let last = try number("SELECT coalesce(max(rowid),0) FROM verified_ops")
+    let from = verifiedCounted.flatMap { $0.last <= last ? $0 : nil } ?? (last: 0, count: 0)
+    let count = from.last == last ? from.count : from.count + Int(try number("SELECT count(*) FROM verified_ops WHERE rowid>" + String(from.last)))
+    // Inside an unfinished change the rows may still be taken back: answered, not kept.
+    if transactionDepth == 0 { verifiedCounted = (last, count) }
+    return count
+  }
+  private var verifiedCounted: (last: Int64, count: Int)?
   /// 15 Dec 2026 (CPU-SAMPLE-0.23.6.15): whether any record waits to go up (one row of the waiting-rows index).
   func hasQueued() throws -> Bool { try !rows("SELECT 1 FROM outbox WHERE state='queued' LIMIT 1").isEmpty }
   /// fix12: how many records of each kind wait to go up (the waiting-rows index only; ~10 ms for 32,000 rows).
@@ -422,6 +466,8 @@ public final class CloudSyncStore: @unchecked Sendable {
       try rows("SELECT r.bytes FROM outbox JOIN records r ON r.opId=outbox.opId WHERE outbox.opId=? AND outbox.state='queued'", [Data($0.utf8)]).first?[0]
     }
   }
+  /// How far `emptyLeftOutRecords` looked since this store opened; nil: all of them.
+  var leftOutLooked: Data? = Data()
   /// The receipts' index by position is there (`settleOwnListedPacks`).
   var receiptsIndexed = false
   /// 14 Dec (SYNC-DRAIN.md): queued records of `domain` whose record id `leftOut` names leave the send queue: state
@@ -446,6 +492,7 @@ public final class CloudSyncStore: @unchecked Sendable {
         for id in named { try execute("UPDATE outbox SET state='left-out' WHERE opId=? AND state='queued'", [id]) }
         measured = [:]
       }
+      leftOutLooked = Data()
       total += named.count
     }
   }

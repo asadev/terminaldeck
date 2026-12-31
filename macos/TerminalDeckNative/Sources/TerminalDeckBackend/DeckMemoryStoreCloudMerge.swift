@@ -222,23 +222,40 @@ extension DeckMemoryStore {
     /// (b) that store sent an INDEX ENTRY whose file is one of THIS Mac's own files under `archive/projects/<id>/` (the
     ///     Mac mini: the MacBook's two note entries name the mini's own archived files, so the MacBook holds them).
     /// Only these two kept facts are compared (store id plus the exact archive path prefix); never names or content.
-    /// A yes is remembered for the store's life (it cannot become false: kept versions are never deleted); a no is
-    /// asked again next time (the file may arrive later).
+    /// A yes is remembered for the store's life (it cannot become false: kept versions are never deleted); a no holds for
+    /// the versions looked at, and only the ones added since are asked next time (the file may arrive later).
+    /// 31 Dec (idle load): the page and the readiness check ask this again and again, and one no read every kept version of
+    /// that store from the disk (66,000 on his Mac, about a second and a half). Versions are only added; the one thing that
+    /// changes on an old one is where it was placed, and that forgets every no (`cloudKeepVersion`, or another connection).
     func cloudArchiveSharedWith(origin: String, project: String) throws -> Bool {
         let memo = origin + "\n" + project
         if cloudArchiveShared.contains(memo) { return true }
         guard try cloudAttached() else { return false }
         let prefix = "archive/projects/" + project + "/", length = Int64(prefix.count)
         let ownStore = try cloudStoreId()
-        let placedFromThem = try db.first("SELECT 1 FROM cloud_memory_versions WHERE store_id=? AND resource_key>='file/' AND resource_key<'file0' AND substr(projection,1,?)=? LIMIT 1",
-                                          [.text(origin), .int(length), .text(prefix)]) != nil
+        let asked = (cloudStateRoot?.path ?? "") + "\n" + memo
+        let last = try db.first("SELECT max(rowid) FROM cloud_memory_versions")?.int(0) ?? 0
+        let others = try db.first("PRAGMA cloud.data_version")?.int(0) ?? 0
+        // "+": the whole question goes over the store's own index as before, not over the row numbers.
+        var table = "cloud_memory_versions", added = "+rowid>?", from: Int64 = 0
+        if let no = cloudArchiveRefused[asked], no.others == others, no.last <= last {
+            if no.last == last { return false }
+            table = "cloud_memory_versions NOT INDEXED"; added = "rowid>?"; from = no.last
+        }
+        let placedFromThem = try db.first("SELECT 1 FROM \(table) WHERE \(added) AND store_id=? AND resource_key>='file/' AND resource_key<'file0' AND substr(projection,1,?)=? LIMIT 1",
+                                          [.int(from), .text(origin), .int(length), .text(prefix)]) != nil
         let theyNameOurs = placedFromThem ? true : try db.first("""
-            SELECT 1 FROM cloud_memory_versions WHERE store_id=? AND resource_key>='row/' AND resource_key<'row0'
+            SELECT 1 FROM \(table) WHERE \(added) AND store_id=? AND resource_key>='row/' AND resource_key<'row0'
               AND json_extract(CAST(body AS TEXT),'$.references.path.table')='file'
               AND json_extract(CAST(body AS TEXT),'$.references.path.storeId')=?
               AND substr(json_extract(CAST(body AS TEXT),'$.references.path.id.value'),1,?)=? LIMIT 1
-            """, [.text(origin), .text(ownStore), .int(length), .text(prefix)]) != nil
-        guard placedFromThem || theyNameOurs else { return false }
+            """, [.int(from), .text(origin), .text(ownStore), .int(length), .text(prefix)]) != nil
+        cloudArchiveReads += 1
+        guard placedFromThem || theyNameOurs else {
+            // Inside a change that may still be taken back, nothing is remembered.
+            if !db.inTransaction { cloudArchiveRefused[asked] = (last, others) }
+            return false
+        }
         cloudArchiveShared.insert(memo)
         return true
     }
@@ -483,12 +500,11 @@ extension DeckMemoryStore {
                             throw CloudReleaseRowProblem.versionMissing
                         }
                         try db.run("DELETE FROM \(table) WHERE store_id=? AND resource_key=? AND revision=?", args)
-                        let raw = try cloudIncomingFolder().appendingPathComponent(p.storeId + "/" + p.resourceHash)
                         if p.key.hasPrefix("file/") {
-                            _ = try cloudProjectFile(p, from: raw)
+                            _ = try cloudProjectFile(p, from: cloudIncomingFolder().appendingPathComponent(p.storeId + "/" + p.resourceHash))
                             // Review M2: index entries kept for this file (arrived first) are restored now, as on import.
                             try cloudReconcileLabels(storeId: p.storeId, path: String(p.key.dropFirst(5)))
-                        } else { _ = try cloudProjectRow(p, from: raw) }
+                        } else { _ = try cloudPlaceRow(p, body: cloudRecordBody(p)) }
                         try db.exec("RELEASE SAVEPOINT cloud_release_row")
                         if !(try cloudIsWaiting(p)) {
                             placedHere += 1
@@ -536,11 +552,16 @@ extension DeckMemoryStore {
         if (error as NSError).domain == NSCocoaErrorDomain { return "its file could not be read or written" }
         return "it could not be placed"
     }
-    /// A whole kept version rebuilt as a single logical part (bytes are read from the account's incoming copy).
+    /// A whole kept version rebuilt as a single logical part (a file's bytes are read from the account's incoming copy, a
+    /// record's from the database).
     func cloudStoredPart(storeId: String, key: String, version: String) throws -> CloudBrainMemoryPart? {
-        guard let v = try db.first("SELECT inventory,parents,content_hash FROM cloud_memory_versions WHERE store_id=? AND resource_key=? AND revision=?", [.text(storeId),.text(key),.text(version)]) else { return nil }
-        let raw = try cloudIncomingFolder().appendingPathComponent(storeId + "/" + v.text(2))
-        let size = (try FileManager.default.attributesOfItem(atPath: raw.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard let v = try db.first("SELECT inventory,parents,content_hash,length(body) FROM cloud_memory_versions WHERE store_id=? AND resource_key=? AND revision=?", [.text(storeId),.text(key),.text(version)]) else { return nil }
+        let size: Int64
+        if !key.hasPrefix("file/"), v.int(3) > 0 { size = v.int(3) }
+        else {
+            let raw = try cloudIncomingFolder().appendingPathComponent(storeId + "/" + v.text(2))
+            size = (try FileManager.default.attributesOfItem(atPath: raw.path)[.size] as? NSNumber)?.int64Value ?? 0
+        }
         return CloudBrainMemoryPart(storeId: storeId, inventoryRow: v.text(0), key: key, version: version, resourceHash: v.text(2), bytes: String(size),
                                     index: 0, count: 1, parents: try JSONDecoder().decode([String].self, from: v.data(1) ?? Data("[]".utf8)), data: "")
     }
@@ -676,14 +697,13 @@ extension DeckMemoryStore {
             try db.run("DELETE FROM \(table) WHERE store_id=? AND resource_key=? AND revision=?", [.text(w.text(0)),.text(w.text(1)),.text(w.text(2))])
             guard let p = try cloudStoredPart(storeId: w.text(0), key: w.text(1), version: w.text(2)) else { continue }
             // Re-running the projection either applies the winner, keeps the loser as history, or marks it pending again.
-            let raw = try cloudIncomingFolder().appendingPathComponent(p.storeId + "/" + p.resourceHash)
             // The one rule: a file (or a removal) kept while this Mac's own edit was not a revision yet.
             if p.key.hasPrefix("file/") {
                 // A newer version of the same resource arrived since: that one was decided on its own.
                 if let head = try db.first("SELECT version FROM cloud_memory_export_heads WHERE resource_key=?", [.text(p.storeId + ":" + p.key)])?.string(0),
                    head != p.version, let headRev = try cloudRevision(storeId: p.storeId, key: p.key, version: head), headRev.ancestors.contains(p.version) { continue }
-                _ = try cloudProjectFile(p, from: raw)
-            } else { _ = try cloudProjectRow(p, from: raw) }
+                _ = try cloudProjectFile(p, from: cloudIncomingFolder().appendingPathComponent(p.storeId + "/" + p.resourceHash))
+            } else { _ = try cloudPlaceRow(p, body: cloudRecordBody(p)) }
         }
     }
 

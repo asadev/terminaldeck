@@ -13,16 +13,21 @@ enum SIDEBARSessionLine {
     /// from `session:list`, else the rail's; an empty one is its folder's name. Never the page's "Session 2", which
     /// stands in for a session still named after its folder.
     static func title(given: String?, own: String?, rail: String, folder: String?, retained: String? = nil) -> String {
-        let retained = retained.flatMap { isPlaceholder($0) ? nil : $0 }
-        for candidate in [given, retained, own] {
-            let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !text.isEmpty { return text }
+        SessionNames.shown(given: given, own: own, rail: rail, folder: folder, retained: retained)
+    }
+
+    static func jobTitle(_ title: String) -> String { SessionNames.jobTitle(title) }
+
+    /// Origin groups are not projects. Their old generic Hoot label must not become the window's subtitle.
+    static func originSubtitle(group: String, title: String, sessionTitle: String?, starter: String?) -> String {
+        guard !group.hasPrefix("/") else { return title }
+        if let starter, !starter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Started by " + starter }
+        if let sessionTitle, let arrow = sessionTitle.range(of: " → "),
+           sessionTitle.range(of: " · ", range: arrow.upperBound..<sessionTitle.endIndex) != nil {
+            return "Started by " + sessionTitle[..<arrow.lowerBound]
         }
-        let rail = rail.trimmingCharacters(in: .whitespacesAndNewlines)
-        let placeholder = isPlaceholder(rail)
-        if !rail.isEmpty && !placeholder { return rail }
-        let name = folder.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
-        return name.isEmpty ? "Untitled session" : name
+        // A generic origin is not evidence that Hoot was the starter.
+        return group == "hoot-started" || title == "Started by Hoot" ? "" : title
     }
 
     /// C20 (23 Dec): the name the tab strip and the window title give a session tab: the side panel's own name for it,

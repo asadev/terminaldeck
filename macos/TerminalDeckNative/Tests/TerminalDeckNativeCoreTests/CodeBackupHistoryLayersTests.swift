@@ -101,4 +101,117 @@ final class CodeBackupHistoryLayersTests: XCTestCase, @unchecked Sendable {
     try FileManager.default.removeItem(at: package)
     XCTAssertFalse(FileManager.default.fileExists(atPath: package.path))
   }
+
+  /// 31 Dec, row 31: two real projects hold more files than one copy can record, so nothing of them was copied. Such
+  /// a folder goes without what is saved another way, and everything unfinished is in the copy.
+  func testAVeryLargeFolderLeavesOutOnlyWhatIsSavedAnotherWay() async throws {
+    let f = try CloudBackupFixture(); defer { f.clean() }
+    let home = f.base.appendingPathComponent("home"), scratch = f.base.appendingPathComponent("scratch"), packages = f.base.appendingPathComponent("packages")
+    let app = f.source.appendingPathComponent("code/app"), lane = f.source.appendingPathComponent("code/lane"), part = f.source.appendingPathComponent("code/part")
+    let notes = f.source.appendingPathComponent("notes")
+    for folder in [home, scratch, packages, app, notes] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    func write(_ text: String, _ url: URL) throws { try Data(text.utf8).write(to: url) }
+    try write("saved by the project folders\n", notes.appendingPathComponent("a.md"))
+    try git(app, home, ["init", "-q"])
+    try commit(app, home, "a.txt", "one\n"); try commit(app, home, "b.txt", "two\n")
+    try git(app, home, ["clone", "-q", "--depth", "1", "file://" + app.path, part.path])
+    try git(app, home, ["worktree", "add", "-q", "-b", "lane", lane.path])
+    try commit(lane, home, "c.txt", "only on the lane\n")
+    try write("changed\n", lane.appendingPathComponent("a.txt"))
+    try write("untracked\n", lane.appendingPathComponent("new.txt"))
+    try write("staged\n", lane.appendingPathComponent("staged.txt"))
+    try git(lane, home, ["add", "staged.txt"])
+    let kept: @Sendable (String) -> Bool = { $0.hasPrefix("notes/") }
+
+    let leaving = try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: kept)
+    XCTAssertEqual(leaving.worktrees, 1)
+    XCTAssertEqual(leaving.plain, ["code/part"], "A shallow clone does not stop the folder: its files go, its history does not.")
+    // code, app + 2, lane + 3, part + 2.
+    XCTAssertEqual(try CloudCodeBackupPackage.measure(source: f.source, stopAfter: .max, leaving: leaving).items, 11)
+    let look = try await CloudCodeBackupPackage.fingerprint(source: f.source, scratch: scratch, known: [:], leaving: leaving)
+    let package = packages.appendingPathComponent("one"), work = package.appendingPathComponent("work")
+    let made = try await CloudCodeBackupPackage.capture(source: f.source, package: package, scratch: scratch, leaving: leaving)
+    XCTAssertEqual(made.sourceDigest, look.digest)
+    XCTAssertEqual(made.repositories, ["code/app"])
+    let files = try FileManager.default.subpathsOfDirectory(atPath: work.path).filter { $0.contains(".") }.sorted()
+    XCTAssertEqual(files, ["code/app/a.txt", "code/app/b.txt", "code/lane/a.txt", "code/lane/new.txt", "code/lane/staged.txt", "code/part/a.txt", "code/part/b.txt"])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: work.appendingPathComponent("notes").path))
+
+    // A note is the project folders' business; a file of the lane is this copy's.
+    try write("another note\n", notes.appendingPathComponent("b.md"))
+    var again = try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: kept)
+    var digest = try await CloudCodeBackupPackage.fingerprint(source: f.source, scratch: scratch, known: look.hashes, leaving: again).digest
+    XCTAssertEqual(digest, look.digest)
+    try write("changed once more\n", lane.appendingPathComponent("a.txt"))
+    again = try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: kept)
+    digest = try await CloudCodeBackupPackage.fingerprint(source: f.source, scratch: scratch, known: look.hashes, leaving: again).digest
+    XCTAssertNotEqual(digest, look.digest)
+
+    // On a new Mac: the repository with the lane's branch and commit, and the lane's unfinished files beside it.
+    let placed = try await CloudCodeBackupPackage.restore(package: package, scratch: scratch)
+    let restored = placed.appendingPathComponent("code/app")
+    XCTAssertEqual(try git(restored, home, ["rev-parse", "lane"]), try git(lane, home, ["rev-parse", "HEAD"]))
+    XCTAssertEqual(try git(restored, home, ["show", "lane:c.txt"]), "only on the lane")
+    XCTAssertEqual(try String(contentsOf: placed.appendingPathComponent("code/lane/a.txt"), encoding: .utf8), "changed\n")
+    XCTAssertEqual(try git(restored, home, ["status", "--porcelain"]), "")
+  }
+
+  /// 31 Dec, the review of row 31: git names no change of a file it was told not to look at (often his own settings), so
+  /// such a worktree is copied whole.
+  func testAWorktreeWithAFileGitMustNotLookAtIsCopiedWhole() async throws {
+    let f = try CloudBackupFixture(); defer { f.clean() }
+    let home = f.base.appendingPathComponent("home"), scratch = f.base.appendingPathComponent("scratch"), packages = f.base.appendingPathComponent("packages")
+    let app = f.source.appendingPathComponent("code/app"), lane = f.source.appendingPathComponent("code/lane")
+    for folder in [home, scratch, packages, app] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    try git(app, home, ["init", "-q"])
+    try commit(app, home, "config.json", "the same for everyone\n")
+    try git(app, home, ["worktree", "add", "-q", "-b", "lane", lane.path])
+    let kept: @Sendable (String) -> Bool = { _ in false }
+    for (number, mark) in ["skip-worktree", "assume-unchanged"].enumerated() {
+      try git(lane, home, ["update-index", "--" + mark, "config.json"])
+      try Data("his own values \(number)\n".utf8).write(to: lane.appendingPathComponent("config.json"))
+      let leaving = try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: kept)
+      XCTAssertEqual(leaving.worktrees, 0, mark)
+      let package = packages.appendingPathComponent(mark)
+      _ = try await CloudCodeBackupPackage.capture(source: f.source, package: package, scratch: scratch, leaving: leaving)
+      XCTAssertEqual(try String(contentsOf: package.appendingPathComponent("work/code/lane/config.json"), encoding: .utf8), "his own values \(number)\n", mark)
+      try git(lane, home, ["update-index", "--no-" + mark, "config.json"])
+    }
+    // Without a mark git names the change itself.
+    let leaving = try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: kept)
+    XCTAssertEqual(leaving.linked["code/lane"]?.work.files, ["config.json"])
+  }
+
+  /// 31 Dec, the review of row 31: the copy says which commit and branch a worktree's files belong to, and the commits of
+  /// a worktree without a branch have a name after a restore.
+  func testACopySaysWhichCommitAWorktreeBelongsToAndNamesOneWithoutABranch() async throws {
+    let f = try CloudBackupFixture(); defer { f.clean() }
+    let home = f.base.appendingPathComponent("home"), scratch = f.base.appendingPathComponent("scratch"), packages = f.base.appendingPathComponent("packages")
+    let app = f.source.appendingPathComponent("code/app"), lane = f.source.appendingPathComponent("code/lane")
+    let loose = f.source.appendingPathComponent("code/loose one"), still = f.source.appendingPathComponent("code/still")
+    for folder in [home, scratch, packages, app] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    try git(app, home, ["init", "-q"])
+    try commit(app, home, "a.txt", "one\n")
+    try git(app, home, ["worktree", "add", "-q", "-b", "lane", lane.path])
+    try git(app, home, ["worktree", "add", "-q", "--detach", loose.path])
+    try git(app, home, ["worktree", "add", "-q", "--detach", still.path])
+    try commit(loose, home, "b.txt", "only here\n")
+    let head = try git(loose, home, ["rev-parse", "HEAD"]), first = try git(app, home, ["rev-parse", "HEAD"])
+    let leaving = try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: { _ in false })
+    XCTAssertEqual(leaving.worktrees, 3)
+    let package = packages.appendingPathComponent("one")
+    let made = try await CloudCodeBackupPackage.capture(source: f.source, package: package, scratch: scratch, leaving: leaving)
+    XCTAssertEqual(made.excluded.filter { $0.contains("worktree") }.sorted(), [
+      "code/lane:unchanged-worktree-files:" + first + ":refs/heads/lane:code/app",
+      "code/loose one:unchanged-worktree-files:" + head + "::code/app",
+      "code/still:unchanged-worktree-files:" + first + "::code/app"])
+
+    let restored = try await CloudCodeBackupPackage.restore(package: package, scratch: scratch).appendingPathComponent("code/app")
+    let name = "worktree-code-loose-one-" + head.prefix(8)
+    // A commit another branch holds already needs no name of its own.
+    XCTAssertEqual(try git(restored, home, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]).split(separator: "\n").map(String.init),
+                   ["lane", "main", name])
+    XCTAssertEqual(try git(restored, home, ["rev-parse", name]), head)
+    XCTAssertEqual(try git(restored, home, ["show", name + ":b.txt"]), "only here")
+  }
 }

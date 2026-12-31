@@ -178,6 +178,11 @@ public enum CloudBootFilesRules {
     /// - a bin folder named `.trash` anywhere (Claude's `skills/.trash` and `plugins/.trash`);
     /// - Codex's plugin download cache: `plugins/cache/` in a Codex home, `.codex/plugins/cache/` in a project;
     /// - Claude's plugin directory cache: `plugins/plugin-directory-cache*` in a Claude home, `.claude/plugins/…` in a project.
+    /// 31 Dec (sweep row 35): and Claude's running marks in its plugins and skills folders, in a Claude home and in `.claude/`
+    /// of a project. On the Mac mini they were 2,667 of 27,744 files and 1,929 of 18,124 versions sent:
+    /// - `.in_use/<process number>`: which running session uses a plugin; says nothing on another Mac;
+    /// - `plugins/marketplaces/<name>.staging/`: a download that has not taken its place yet (the marketplace itself travels);
+    /// - `.last-complete-round`, `plugins/.last_inuse_sweep`, `plugins/install-counts-cache.json`: when it last looked.
     /// His skills, synced skills and plugins, marketplaces, agents, rules and every instruction file still travel.
     public static func appsOwn(kind: CloudBootFilesPlaceKind, relative: String) -> Bool {
         guard let pieces = parts(relative) else { return false }
@@ -192,11 +197,30 @@ public enum CloudBootFilesRules {
         guard let last = pieces.last else { return false }
         if appsOwnFolders(kind: kind, pieces.dropLast()) { return true }
         let claudePlugins: [String]? = kind == .claude ? ["plugins"] : kind == .project ? [".claude", "plugins"] : nil
-        guard let lead = claudePlugins, pieces.count == lead.count + 1, zip(lead, pieces).allSatisfy({ same($0, $1) }) else { return false }
-        return last.lowercased().hasPrefix("plugin-directory-cache")
+        guard let lead = claudePlugins else { return false }
+        if same(last, ".last-complete-round") {
+            let below = claudeOwn(kind: kind, pieces)
+            return below.count == 4 && same(below[below.startIndex + 1], "synced")
+        }
+        guard pieces.count == lead.count + 1, zip(lead, pieces).allSatisfy({ same($0, $1) }) else { return false }
+        return last.lowercased().hasPrefix("plugin-directory-cache") || same(last, ".last_inuse_sweep") || same(last, "install-counts-cache.json")
+    }
+    /// The part of a path from Claude's `plugins` or `skills` folder on; empty when it is not in one.
+    private static func claudeOwn(kind: CloudBootFilesPlaceKind, _ pieces: [String]) -> ArraySlice<String> {
+        let below: ArraySlice<String>
+        switch kind {
+        case .claude: below = pieces[...]
+        case .project: below = pieces.first.map { same($0, ".claude") } == true ? pieces.dropFirst() : []
+        default: below = []
+        }
+        return below.first.map { same($0, "plugins") || same($0, "skills") } == true ? below : []
     }
     static func appsOwnFolders(kind: CloudBootFilesPlaceKind, _ folders: ArraySlice<String>) -> Bool {
         if folders.contains(where: { $0.lowercased() == ".trash" }) { return true }
+        let claude = claudeOwn(kind: kind, Array(folders))
+        if claude.contains(where: { same($0, ".in_use") }) { return true }
+        if claude.count >= 3, same(claude[claude.startIndex], "plugins"), same(claude[claude.startIndex + 1], "marketplaces"),
+           claude[claude.startIndex + 2].hasSuffix(".staging") { return true }
         let codexCache: [String]? = kind == .codex ? ["plugins", "cache"] : kind == .project ? [".codex", "plugins", "cache"] : nil
         guard let lead = codexCache, folders.count >= lead.count else { return false }
         return zip(lead, folders).allSatisfy { same($0, $1) }

@@ -128,7 +128,8 @@ enum NativeCloudSecretsAssembly {
             localStanding: { await migration.standing() },
             changed: { Task { @MainActor in NativeCloudSecrets.shared.reload() } }, turnsOnBySelf: true,
             startAgainAvailable: automatic != nil, automatic: automatic, passkey: passkey,
-            spareOfferWait: BackendCloudSecretsGraph.randomSpareOfferWait, log: log) else { return nil }
+            spareOfferWait: BackendCloudSecretsGraph.randomSpareOfferWait, log: log,
+            freshStatus: { [cache = sink.statusCache] in cache.invalidate("a request was not signed yet") }) else { return nil }
         await graph.tools.arrivalCoverage { [weak graph] in
             guard let graph, !(await graph.isSealed()) else { throw CloudFailure.unavailable }
             return graph.notSaved

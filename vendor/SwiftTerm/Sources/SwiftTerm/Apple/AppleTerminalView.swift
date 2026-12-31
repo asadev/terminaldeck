@@ -2907,7 +2907,7 @@ extension TerminalView {
     }
 
     /// Terminal Deck: a modifier key alone and a released key are reported to a program that asks for every key,
-    /// but they type nothing: `endsSelection` is false for them.
+    /// but they type nothing: `endsSelection` is false for them. They do not scroll to the caret either.
     func send(data: ArraySlice<UInt8>, endsSelection: Bool)
     {
         #if DEBUG
@@ -2923,7 +2923,10 @@ extension TerminalView {
         }
         #endif
         recordUserInput()
-        ensureCaretIsVisible ()
+        // Terminal Deck: nor do they scroll: Command for Copy leaves the text he scrolled up to in view.
+        if endsSelection {
+            ensureCaretIsVisible ()
+        }
         #if os(iOS) || os(visionOS)
         if TerminalView.textInputDebugEnabled {
             let previewBytes = data.prefix(32).map { String(format: "%02X", $0) }.joined(separator: " ")

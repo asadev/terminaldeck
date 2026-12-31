@@ -34,8 +34,13 @@ import TerminalDeckBackend
     }
 
     static func run() async throws {
-        guard NSHomeDirectory().hasPrefix("/private/tmp/td-glitch-sidebar-"),
-              ProcessInfo.processInfo.environment["TD_NATIVE_DATA_DIR"]?.hasPrefix("/private/tmp/td-glitch-sidebar-") == true,
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().standardizedFileURL
+        let owned = home.deletingLastPathComponent()
+        let temporary = URL(fileURLWithPath: "/private/tmp").resolvingSymlinksInPath().standardizedFileURL
+        guard home.lastPathComponent == "home", owned.lastPathComponent.hasPrefix("td-glitch-sidebar-"),
+              owned.deletingLastPathComponent() == temporary,
+              let dataPath = ProcessInfo.processInfo.environment["TD_NATIVE_DATA_DIR"],
+              URL(fileURLWithPath: dataPath).resolvingSymlinksInPath().standardizedFileURL == owned.appendingPathComponent("data"),
               let destination = ProcessInfo.processInfo.environment["SIDEBAR_OUTPUT"],
               URL(fileURLWithPath: destination).lastPathComponent.hasSuffix(".noindex") else {
             throw SIDEBARRenderError.isolation

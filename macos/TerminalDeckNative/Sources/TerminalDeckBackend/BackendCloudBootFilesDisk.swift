@@ -115,6 +115,8 @@ enum BackendCloudBootFilesDisk {
 
     // MARK: Read
 
+    /// A file with one name, or this very user's own file with more.
+    static func oneName(_ info: stat) -> Bool { info.st_nlink == 1 || info.st_uid == geteuid() }
     static func read(root: URL, relative: String, cap: Int = CloudBootFilesFormat.maximumFileBytes) -> Found {
         guard let parts = CloudBootFilesRules.parts(relative), let name = parts.last, !name.isEmpty else { return .blocked("name") }
         guard let top = openRoot(root) else { return .blocked("unreachable") }
@@ -141,8 +143,9 @@ enum BackendCloudBootFilesDisk {
         var info = stat()
         guard fstat(descriptor, &info) == 0 else { return .blocked("unreadable") }
         guard (info.st_mode & S_IFMT) == S_IFREG else { return .blocked("in-the-way") }
-        // A second hard name could be a way to read (or to seem to change) some other file.
-        guard info.st_nlink == 1 else { return .blocked("link") }
+        // 31 Dec: his own file may have a second name (Google Drive keeps one while it saves a file; his AI settings stayed out of
+        // the Cloud for it). What is in it is checked as in every file, and a write makes a new file under this one name.
+        guard oneName(info) else { return .blocked("link") }
         guard info.st_size <= off_t(cap) else { return .blocked("too-large") }
         guard let bytes = contents(descriptor, limit: cap) else { return .blocked("unreadable") }
         var after = stat()
@@ -400,7 +403,9 @@ enum BackendCloudBootFilesDisk {
     private static func file(_ folder: Int32, _ name: String, relative: String, kind: CloudBootFilesPlaceKind, skipSetup: Bool,
                              pass: BackendCloudBootFilesLooks.Pass?, into walk: inout Walk) {
         if skipSetup, CloudBootFilesRules.settingsFile(kind: kind, relative: relative) { walk.present.insert(relative); return }
-        if let refusal = CloudBootFilesRules.refusal(kind: kind, relative: relative) {
+        // Idle load (31 Dec): only a file these rules let through has a kept answer, and they speak of its kind and path only,
+        // so they are not asked again for one that has it (they were about a quarter of every walk).
+        if pass?.has(relative) != true, let refusal = CloudBootFilesRules.refusal(kind: kind, relative: relative) {
             switch refusal {
             case .hidden, .never, .rebuildable: walk.excluded[refusal.rawValue, default: 0] += 1
             case .path, .notListed: walk.gaps["name", default: 0] += 1

@@ -91,6 +91,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
   static let projectHeadsQuiet: Int64 = 60 * 60_000
   /// Another computer's list is on its way, or this one's upload ran out of time: the same portion again after the back-off.
   static let projectHeadsLater: Set<String> = ["publication_busy", "stage_expired", "incomplete_project_heads"]
+  /// 31 Dec: refusals that pass by themselves (another computer's list is ahead of this Mac for a moment, the plan is not
+  /// known yet): tried again after the back-off, three times. Before, the refused files waited for the round of 8 hours later.
+  static let projectHeadsPassing: Set<String> = ["baseline_changed", "storage_required"]
   /// s69: the count of the packs that may go, kept while this Mac's own work goes first: it goes on where it stopped.
   private struct SpaceRound {
     let through: UInt64
@@ -573,7 +576,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     var exclusions = coverage.exclusions
     if let domain, secretsDomains.contains(domain) {
       for key in ["protectedSendFailure", "protectedFailure"] { if let text: String = try store.value(key) { reasons.append(text) } }
-      let packs = Int(String(decoding: try store.rows("SELECT count(*) FROM parked_packs")[0][0], as: UTF8.self)) ?? 0
+      let parked = try store.parkedPackCounts(), packs = parked.waiting
       if packs > 0 { reasons.append("\(packs) saved-password packs cannot be opened on this Mac yet; they are kept and retried."); complete = false }
       let retired = Int(String(decoding: try store.rows(Self.retiredSendsCountQuery, [Data(domain.utf8)])[0][0], as: UTF8.self)) ?? 0
       // Round 6 S6: a retired item may be the only copy of that change: a GAP until saved passwords re-save it
@@ -581,6 +584,8 @@ public actor CloudSyncEngine: CloudOutboxPort {
       if retired > 0 { reasons.append("\(retired) saved-password items were sealed with an older key and never uploaded; they wait to be saved again under the new key."); complete = false }
       let superseded = Int(String(decoding: try store.rows("SELECT count(*) FROM superseded_packs")[0][0], as: UTF8.self)) ?? 0
       if superseded > 0 { exclusions.append("\(superseded) saved-password packs were sealed with an older key that the new key replaced; no device can open them.") }
+      // The service says only "locked" for these, never why: the line names every reason it has, and claims none.
+      if parked.noKeyOpens > 0 { exclusions.append("The Cloud keeps \(parked.noKeyOpens) saved-password packs locked for this Mac (their key was replaced, this Mac is not approved yet, or the plan does not hold their kind); they are kept and tried again.") }
     }
     if let domain, brainDomains.contains(domain), let text: String = try store.value("memoryProtectedRefusal") {
       reasons.append(text); complete = false
@@ -2245,18 +2250,14 @@ public actor CloudSyncEngine: CloudOutboxPort {
   /// a failure of one. A service without this (switched off: 404) is asked again the next day.
   private func nameSpaceIfDue() async {
     if adapters["project-folders"] == nil { return await saySwitchedOffIfDue() }
-    // On again: a later "off" is said at once, whatever day it is.
-    if (try? store.value(CloudSpaceDue.offKey) as CloudSpaceDue?) != nil {
-      do { try store.execute("DELETE FROM metadata WHERE key=?", [Data(CloudSpaceDue.offKey.utf8)]) }
-      catch { _ = CloudSyncDiagnostics.shared.report("the list of packs that may go", error) }
-    }
     guard let folders = adapters["project-folders"], kindsNotTaken(["project-folders"]).isEmpty else { return }
     // s69: a door that is missing in between was never said: from 22 to 28 Dec it passed for a service without the list.
     guard let port = transport as? any CloudSpaceNamesPort, let owner = folders as? any CloudSpaceSource else {
       return sayListNotUp("space", "space: the list of packs that may go cannot go up (a part of this app does not pass it on)")
     }
+    await saySwitchedOnAgain(port)
     let end = Date().addingTimeInterval(scheduledSliceSeconds)
-    var taken = false
+    var taken = false, counted: SpaceRound?
     func due(in gap: Int64) {
       spaceRound = nil
       do { try store.set(CloudSpaceDue.key, CloudSpaceDue(nextAt: CloudSyncBytes.now() + gap, taken: taken)) }
@@ -2281,7 +2282,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
       try store.prepareSpaceNames()
       // s69: with his own work waiting it gives way at the 10-s slice like every long step, and goes on in the next turn
       // from where it was. It began anew an hour later before, so a Mac that is written on all day might never get through.
-      var round = spaceRound.flatMap { $0.through <= through ? $0 : nil } ?? SpaceRound(through: through, since: CloudSyncBytes.now())
+      var round = spaceRound.flatMap { $0.through <= through && CloudSyncBytes.now() - $0.since < CloudSpaceDue.day ? $0 : nil } ?? SpaceRound(through: through, since: CloudSyncBytes.now())
       while round.positions == nil {
         let page = try await owner.replacedProjectFiles(after: round.after, limit: 128)
         try store.countReplaced(page.files, through: round.through, into: &round.count)
@@ -2302,6 +2303,8 @@ public actor CloudSyncEngine: CloudOutboxPort {
         sayListNotUp("space", "space: the list of packs that may go is not made (" + waits + ")")
         return due(in: CloudSpaceDue.soon)
       }
+      // 31 Dec: a network that fails now costs only the sending, never the count.
+      counted = round
       let setAside = try store.spaceSetAside(), names = round.names.filter { !setAside.contains($0) }
       let pages = CloudSpaceNames.pages(names, through: round.through, list: UUID().uuidString.lowercased())
       var named = 0, refused = 0
@@ -2317,7 +2320,9 @@ public actor CloudSyncEngine: CloudOutboxPort {
     } catch {
       let off = CloudSyncTransport.isNotFound(error)
       if off { taken = false }
-      due(in: CloudSpaceDue.gap(after: error))
+      let gap = CloudSpaceDue.gap(after: error)
+      due(in: gap)
+      if gap == CloudSpaceDue.again { spaceRound = counted }
       if off { sayListNotUp("space", "space: the service does not take a list of packs that may go") }
       else {
         CloudSyncDiagnostics.shared.info("space: the list of packs that may go did not go up (" + CloudSyncDiagnostics.kind(error) + "); it is made again later")
@@ -2350,6 +2355,25 @@ public actor CloudSyncEngine: CloudOutboxPort {
     } catch { _ = CloudSyncDiagnostics.shared.report("the word that project folders are switched off here", error) }
   }
 
+  /// Project folders are on again. Said at once, also while this Mac is not level yet: the service believes the last "off"
+  /// for up to 48 hours and would clear meanwhile without waiting for this Mac's list. The word is forgotten only when the
+  /// service heard this (or has no such lists), so a later "off" is said at once, whatever day it is.
+  private func saySwitchedOnAgain(_ port: any CloudSpaceNamesPort) async {
+    do {
+      let said: CloudSpaceDue? = try store.value(CloudSpaceDue.offKey)
+      guard said != nil else { return }
+      do {
+        _ = try await port.nameSpace(.question())
+        let next: CloudSpaceDue? = try store.value(CloudSpaceDue.key)
+        try store.set(CloudSpaceDue.key, CloudSpaceDue(nextAt: next?.nextAt ?? 0, taken: true))
+      } catch where CloudSyncTransport.isNotFound(error) {}
+      try store.execute("DELETE FROM metadata WHERE key=?", [Data(CloudSpaceDue.offKey.utf8)])
+    } catch is CancellationError {
+    } catch {
+      CloudSyncDiagnostics.shared.info("space: the Cloud was not told that project folders are on again here (" + CloudSyncDiagnostics.kind(error) + "); it is told at the next fetch")
+    }
+  }
+
   // MARK: Current project files, ahead of retained history
 
   /// The list of current project files: names, versions and positions from the owner's records, using receipts already read
@@ -2376,9 +2400,19 @@ public actor CloudSyncEngine: CloudOutboxPort {
       guard await ownersFree(["project-folders"]) else { return }
       try store.prepareProjectHeads()
       var round = projectHeadsRound ?? (nil, 0, 0, 0, 0, "", CloudSyncBytes.now())
+      // His Cloud began anew: the service has no list, or one that ends before what this Mac put up (another computer's, a
+      // list never goes back). What went up before counts no more. 31 Dec: asked in the middle of a round too; the files
+      // that had gone up before the break were missing in the new list for good.
+      if try store.hasSentProjectHeads() {
+        let last: CloudSequence = try store.value(CloudProjectHeadsRound.reachedKey) ?? .zero
+        let list = try await port.projectHeads(after: nil, generation: nil)
+        if list == nil || list!.through < last {
+          try store.forgetSentProjectHeads()
+          try store.set(CloudProjectHeadsRound.reachedKey, CloudSequence.zero)
+          projectHeadsRound = nil; round = (nil, 0, 0, 0, 0, "", CloudSyncBytes.now())
+        }
+      }
       if projectHeadsRound == nil {
-        // The service has no list (his Cloud began anew): what went up before counts no more.
-        if try store.hasSentProjectHeads(), try await port.projectHeads(after: nil, generation: nil) == nil { try store.forgetSentProjectHeads() }
         // What changes from here on is for the next round.
         projectHeadsPublishNeeded = false
         projectHeadsRound = round
@@ -2400,9 +2434,12 @@ public actor CloudSyncEngine: CloudOutboxPort {
           do {
             try await port.publishProjectHeads(heads, through: CloudSequence(through))
             try store.noteSentProjectHeads(heads)
+            try store.set(CloudProjectHeadsRound.reachedKey, CloudSequence(through))
             round.sent += heads.count
+            projectHeadsPublishAttempts = 0
           } catch CloudFailure.remote(let detail) where !detail.retryable && !CloudSyncTransport.accountCodes.contains(detail.code)
             && !Self.projectHeadsLater.contains(detail.code) {
+            if Self.projectHeadsPassing.contains(detail.code), projectHeadsPublishAttempts < 3 { throw CloudFailure.remote(detail) }
             // Refused for good: these wait for the next round, the others go on.
             round.refused += heads.count; round.refusal = detail.code
           }
@@ -2416,7 +2453,8 @@ public actor CloudSyncEngine: CloudOutboxPort {
       projectHeadsRound = nil
       projectHeadsPublishAttempts = 0
       if round.refused + round.notWhole > 0 { projectHeadsPublishNeeded = true }
-      try store.set(CloudProjectHeadsRound.key, CloudProjectHeadsRound(nextAt: CloudSyncBytes.now() + CloudProjectHeadsRound.gap,
+      try store.set(CloudProjectHeadsRound.key, CloudProjectHeadsRound(
+        nextAt: CloudSyncBytes.now() + (Self.projectHeadsPassing.contains(round.refusal) ? CloudSpaceDue.soon : CloudProjectHeadsRound.gap),
         through: CloudSequence(through), files: round.files, sent: round.sent))
       if round.refused > 0 { notUp("\(round.refused) of \(round.files) files were refused, remote " + round.refusal) }
       else { listWentUp(list) }
@@ -3124,7 +3162,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
         // A cleared position holds no password pack at all: nothing to keep or retry.
         if entry.isClearedPosition { continue }
         if storageClass == .secrets, entry.storageClass == .secrets, entry.locked == true {
-          try parkPack(entry.seq, reason: "This saved-password pack cannot be opened on this Mac (an older or unknown key).")
+          try parkPack(entry.seq, reason: CloudSyncStore.lockedPack)
           continue
         }
         guard entry.storageClass == storageClass, let device = entry.deviceId, let first = active[device], entry.seq >= first else { continue }
@@ -3879,20 +3917,30 @@ public actor CloudSyncEngine: CloudOutboxPort {
   private func retryParkedPacks(force: Bool) async throws -> [CloudImportReceipt] {
     guard let secretsContent, await secretsContent.state(storageClass: .secrets).available else { return [] }
     var receipts: [CloudImportReceipt] = []
-    for row in try store.rows("SELECT seq,attempts,nextAt FROM parked_packs ORDER BY CAST(seq AS INTEGER)") {
+    for row in try store.rows("SELECT seq,attempts,nextAt,reason FROM parked_packs ORDER BY CAST(seq AS INTEGER)") {
       let seq = try CloudSequence(rawValue: String(decoding: row[0], as: UTF8.self))
       let attempts = Int(String(decoding: row[1], as: UTF8.self)) ?? 0
-      guard force || (Int64(String(decoding: row[2], as: UTF8.self)) ?? 0) <= CloudSyncBytes.now(),
-        let n = UInt64(seq.rawValue), n > 0 else { continue }
-      let again = { try self.store.execute("UPDATE parked_packs SET attempts=CAST(? AS INTEGER),nextAt=CAST(? AS INTEGER) WHERE seq=?",
-        [Data(String(attempts + 1).utf8), Data(String(CloudSyncBytes.now() + Self.parkedGap(attempts + 1)).utf8), row[0]]) }
+      let due = (Int64(String(decoding: row[2], as: UTF8.self)) ?? 0) <= CloudSyncBytes.now()
+      guard force || due, let n = UInt64(seq.rawValue), n > 0 else { continue }
+      // A try before its time (at launch, by hand) is no wait: the count and the next time stay, so the count always says
+      // how long the pack has waited (`CloudSyncStore.lockedTries`).
+      let again = { guard due else { return }
+        try self.store.execute("UPDATE parked_packs SET attempts=CAST(? AS INTEGER),nextAt=CAST(? AS INTEGER) WHERE seq=?",
+          [Data(String(attempts + 1).utf8), Data(String(CloudSyncBytes.now() + Self.parkedGap(attempts + 1)).utf8), row[0]]) }
       let current = await secretsContent.state(storageClass: .secrets).epoch
       guard let entry = try await transport.changes(after: CloudSequence(n - 1), limit: 1).segments.first, entry.seq == seq else { try again(); continue }
       if let older = entry.keyEpoch, older < current {
         try store.transaction { try supersedePack(seq, keyEpoch: older); try store.execute("DELETE FROM parked_packs WHERE seq=?", [row[0]]) }
         continue
       }
-      guard entry.locked != true, entry.keyEpoch != nil else { try again(); continue }
+      guard entry.locked != true, entry.keyEpoch != nil else {
+        if row[3] == Data(CloudSyncStore.lockedPack.utf8) { try again(); continue }
+        // Parked by an older version, or readable in between: its hour begins now.
+        try store.execute("UPDATE parked_packs SET reason=?,attempts=0,nextAt=CAST(? AS INTEGER) WHERE seq=?",
+          [Data(CloudSyncStore.lockedPack.utf8), Data(String(CloudSyncBytes.now() + Self.parkedGap(0)).utf8), row[0]])
+        continue
+      }
+      try store.execute("UPDATE parked_packs SET reason=? WHERE seq=?", [Data(CloudSyncStore.readablePack.utf8), row[0]])
       do {
         // Judged like any pack once it can be read with its descriptor (it may then wait or be refused).
         receipts += try await receive(entry, cursorKey: "none")
@@ -4102,6 +4150,19 @@ public actor CloudSyncEngine: CloudOutboxPort {
     guard let row = try store.rows("SELECT seq,committedAt FROM op_receipts WHERE opId=?", [Data(operationId.utf8)]).first else { return nil }
     return .init(operationId: operationId, sequence: try CloudSequence(rawValue: String(decoding: row[0], as: UTF8.self)),
       committedAt: row[1].isEmpty ? nil : Int64(String(decoding: row[1], as: UTF8.self)))
+  }
+  /// 31 Dec (sweep row 32): `cloudReceipt` for many records with one question per 400. On the Mac mini 21,187 key-file
+  /// records that are never sent were asked for one after the other at every look at the key files.
+  public func cloudReceived(operationIds: [String]) async throws -> Set<String> {
+    var received: Set<String> = [], from = 0
+    while from < operationIds.count {
+      let page = operationIds[from..<min(from + 400, operationIds.count)]
+      from += page.count
+      for row in try store.rows("SELECT opId FROM op_receipts WHERE opId IN (" + page.map { _ in "?" }.joined(separator: ",") + ")", page.map { Data($0.utf8) }) {
+        received.insert(String(decoding: row[0], as: UTF8.self))
+      }
+    }
+    return received
   }
   /// Contract addition: the service's time as best this Mac knows it (see CloudSyncServiceClock); nil = unknown.
   public nonisolated func serviceTime() -> Int64? { CloudSyncServiceClock.serviceTime(store) }
@@ -4375,7 +4436,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
             // superseded (an intentional exclusion), never parked and retried for ever.
             try supersedePack(entry.seq, keyEpoch: older)
           } else if entry.locked == true {
-            try parkPack(entry.seq, reason: "This saved-password pack cannot be opened on this Mac (an older or unknown key).")
+            try parkPack(entry.seq, reason: CloudSyncStore.lockedPack)
           } else {
             receipts += try await receive(entry, cursorKey: "secretsSeq")
           }
@@ -4699,7 +4760,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     // hold the account-wide flag (saved passwords never block memory).
     let blocked = locallyBlocked || protectedPending || bootstrapCut != nil || parked > 0 || parkedSends > 0
     // Parked records are kept as cloud-verified for inventories, but they are not applied here.
-    let applied = max(0, (Int(String(decoding: try store.rows("SELECT count(*) FROM verified_ops")[0][0], as: UTF8.self)) ?? 0) - parked)
+    let applied = max(0, try store.verifiedCount() - parked)
     return .init(queued: try store.queuedCount(), applied: applied,
       blocked: (blocked || budgetState.blocked != nil || budgetState.retryAt > CloudSyncBytes.now()) ? 1 : 0,
       brainSeq: try store.value("brainSeq") ?? .zero, secretsSeq: try store.value("secretsSeq") ?? .zero, coverage: try reportedCoverage())

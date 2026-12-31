@@ -49,7 +49,13 @@ public actor BackendCompositionRelaySwitchboard: BackendDeckCoreRelayInstallatio
             return .init(status: 404, contentType: "application/json", body: Data("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"Nothing answered at this address. The computer may be off or not connected, or this link may have been turned off.\"}}".utf8))
         }
         let answer = await server.answerRelayMarked(authorization: head.authorization, pathKey: head.pathKey,
-            userAgent: head.userAgent, protocolVersion: head.protocolVersion, body: body, heldMilliseconds: head.heldMilliseconds, cancellation: BackendMCPCancellation())
+            userAgent: head.userAgent, protocolVersion: head.protocolVersion, body: body, heldMilliseconds: head.heldMilliseconds,
+            cancellation: BackendRelayCaller.gone ?? BackendMCPCancellation())
         return .init(status: answer.response.status, contentType: answer.response.headers["content-type"], body: answer.response.body, refused: answer.refused)
     }
+}
+
+/// The caller of the relay call that is being answered now; cancelled when the relay says it has gone.
+public enum BackendRelayCaller {
+    @TaskLocal public static var gone: BackendMCPCancellation?
 }

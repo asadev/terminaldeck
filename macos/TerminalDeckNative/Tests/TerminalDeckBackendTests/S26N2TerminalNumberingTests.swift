@@ -90,6 +90,45 @@ final class S26N2TerminalNumberingTests: XCTestCase, @unchecked Sendable {
         try await open(hosted.id, app, sent)
         try client.stopAll(); _ = await helper.drain()
     }
+    /// 31 Dec: a size its keeper is slow to take held up every other session, and whoever gave it, for up to 0.3 s.
+    func testASizeThatHangsHoldsNothingUp() async throws {
+        let root = try scratch(), sent = Sent()
+        let paths = try BackendHOSTPaths(dataDirectory: root); _ = try paths.secret(create: true)
+        let helper = BackendPTYManager(inheritedEnvironment: [:], onEvent: { _ in })
+        let server = try BackendHOSTServer(paths: paths, hostVersion: "size-fixture", manager: helper,
+            launch: { try helper.hostCreate($0) }, snapshot: { helper.hostSnapshot($0) }, onIdle: {})
+        let client = try BackendHOSTClient(paths: paths)
+        let app = BackendPTYManager(inheritedEnvironment: ["HOME": root.path, "LANG": "en_US.UTF-8"], onEvent: { sent.add($0) })
+        app.enableCleanRedraws()
+        let bridge = BackendHOSTManagerBridge(client: client, write: { try client.write($0, bytes: $1, expectedCreatedAt: $2) },
+            drain: { try await client.drain(timeoutMilliseconds: $0) }, setWatched: { try client.setWatched($0) },
+            stampIndependent: { $0.ownerIndependent = true })
+        let ready = XCTestExpectation(description: "attached")
+        try app.installHOSTFrontend(bridge, ready: { ready.fulfill() }, disconnected: {})
+        await fulfillment(of: [ready], timeout: 5)
+        defer { client.detach(); server.stopListening(); helper.beginShutdown(); app.beginShutdown() }
+        let hosted = try app.createHOST(.init(cwd: root.path, cols: 100, rows: 30, provider: "shell"),
+            spawn: .init(provider: "shell", command: "/bin/sh", args: ["-c", "read go; echo stuck; cat"], path: "/usr/bin:/bin"),
+            context: BackendLaunchContext(), machineID: "", independent: true)
+        let pid = try XCTUnwrap(helper.pidOf(hosted.id))
+        // The first size of a plain terminal looks what runs in it; from then on it gets its sizes alone.
+        try app.resize(hosted.id, cols: 90, rows: 25)
+        _ = await app.cleanScreen(hosted.id)
+        for _ in 0..<300 where BackendPTYManager.terminalSize(ofProgram: pid) != .init(cols: 90, rows: 25) { try await Task.sleep(for: .milliseconds(10)) }
+        // The keeper stands still for a second once its session prints.
+        let held = helper.remoteServeObserve { if case .data(_, let text) = $0.event, text.contains("stuck") { usleep(1_000_000) } }
+        try app.write(hosted.id, data: "go\n")
+        try await Task.sleep(for: .milliseconds(150))
+        let clock = ContinuousClock(), begun = clock.now
+        try app.resize(hosted.id, cols: 80, rows: 24)
+        XCTAssertLessThan(clock.now - begun, .milliseconds(150), "the size goes on by itself")
+        _ = await app.cleanScreen(hosted.id)
+        XCTAssertLessThan(clock.now - begun, .milliseconds(700), "who needs it waits a moment, not for ever")
+        for _ in 0..<300 where BackendPTYManager.terminalSize(ofProgram: pid) != .init(cols: 80, rows: 24) { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(BackendPTYManager.terminalSize(ofProgram: pid), .init(cols: 80, rows: 24), "and it arrives")
+        held.cancel()
+        try client.stopAll(); _ = await helper.drain()
+    }
     #endif
 
     func testOutputHasANumberFromTheAskingUntilOneNewerThanTheHistoryWentOut() {

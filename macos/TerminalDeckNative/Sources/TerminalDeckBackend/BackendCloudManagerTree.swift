@@ -411,6 +411,7 @@ public enum BackendCloudManagerWords {
     }
     /// The "Size" column: a file's size, a folder's number of items; nothing when it has no size of its own.
     public static func size(_ item: BackendCloudContents.Item) -> String {
+        if item.kind == .sessions { return "" }
         if let entries = item.entries { return BackendCloudContentsWords.entries(entries) }
         return item.bytes.map(BackendCloudContentsWords.size) ?? ""
     }

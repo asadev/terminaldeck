@@ -9,7 +9,9 @@ import TerminalDeckNativeCore
 @MainActor
 enum NativeProjectSecretFiles {
     /// Where the ledger, the sealed waiting arrivals and the stricter setting live (folder 0700, files 0600).
-    nonisolated static func stateRoot(_ dataRoot: URL) -> URL { dataRoot.appendingPathComponent("project-secret-files", isDirectory: true) }
+    nonisolated static func stateRoot(_ dataRoot: URL) -> URL {
+        NativeCloudLaunch.dataFolder(dataRoot).appendingPathComponent("project-secret-files", isDirectory: true)
+    }
 
     /// One store for one identity. `requireWriter`: the app's own check (a read-only copy never writes his folders).
     static func store(production: NativeCompositionProduction, dataRoot: URL,

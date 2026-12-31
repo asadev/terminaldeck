@@ -6,6 +6,39 @@ import TerminalDeckNativeCore
 /// The real dispatcher with inert effects. No app, alerts, windows or sessions.
 @MainActor
 final class ToolButtonFocus21Tests: XCTestCase {
+    func testHistoryOpenUsesSelectionAndNeverReportsSuccessWhenSelectionFails() async throws {
+        let model = model()
+        let wire = NativeRPCValue.object([.init("id", .string(second)), .init("title", .string("Finished conversation")),
+            .init("cwd", .string("/work/harbor")), .init("chat", .bool(true)), .init("exitCode", .number(0))])
+        var selected: [String] = []
+        try await NativeTeamHistoryOpening.open(wire, admit: { model.openedHistory($0) }, select: { id in
+            selected.append(id)
+            let result = await model.runForTool(.selectTab(id)).value
+            return .object([.init("ok", .bool(result.succeeded))])
+        })
+        XCTAssertEqual(selected, [second])
+        XCTAssertEqual(model.tabs.activeID, second)
+        do {
+            try await NativeTeamHistoryOpening.open(wire, admit: { model.openedHistory($0) }, select: { _ in
+                .object([.init("ok", .bool(false)), .init("why", .string("The main window closed."))])
+            })
+            XCTFail("An unseen conversation must not return success")
+        } catch { XCTAssertEqual(error.localizedDescription, "The main window closed.") }
+        do {
+            try await NativeTeamHistoryOpening.open(wire, admit: { _ in false }, select: { _ in
+                XCTFail("An unadmitted conversation cannot be selected"); return .null
+            })
+            XCTFail("Failed admission must not return success")
+        } catch { XCTAssertEqual((error as? NativeRPCError)?.code, "history-not-opened") }
+        var visible = true
+        do {
+            try await NativeTeamHistoryOpening.open(wire, windowVisible: { visible }, admit: { model.openedHistory($0) }, select: { _ in
+                visible = false
+                return .object([.init("ok", .bool(true))])
+            })
+            XCTFail("A selection in a window that closed must not return success")
+        } catch { XCTAssertEqual((error as? NativeRPCError)?.code, "no-window") }
+    }
     private let first = "11111111-1111-4111-8111-111111111111"
     private let second = "22222222-2222-4222-8222-222222222222"
 

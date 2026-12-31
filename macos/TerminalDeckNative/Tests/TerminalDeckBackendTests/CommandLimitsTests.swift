@@ -84,8 +84,9 @@ final class CommandLimitsTests: XCTestCase {
             .object([.init("id", .string("\(id)")), .init("cwd", .string(folder)), .init("provider", .string(provider)), .init("exitCode", .null)])
         }
         let shells = (0..<7).map { row($0, "shell", "/work/api") }
-        XCTAssertNoThrow(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/work/api", sessions: shells, startedByCaller: { _ in true }))
-        XCTAssertThrowsError(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/work/api", sessions: shells + [row(8, "claude", "/work/api")], startedByCaller: { _ in true }))
+        XCTAssertNil(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/work/api", sessions: shells, startedByCaller: { _ in true }))
+        // 31 Dec: an AI's second chat in one folder starts while the first works; the answer names the first.
+        XCTAssertNotNil(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/work/api", sessions: shells + [row(8, "claude", "/work/api")], startedByCaller: { _ in true }))
         let five = (0..<5).map { row($0, "claude", "/work/\($0)") }
         XCTAssertThrowsError(try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: "/work/api", sessions: five, startedByCaller: { _ in true }))
     }

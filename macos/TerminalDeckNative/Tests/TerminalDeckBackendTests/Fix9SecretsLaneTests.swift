@@ -120,6 +120,26 @@ struct Fix9SecretsLaneTests {
         #expect(!found.contains(locked.path))
     }
 
+    // Idle load (31 Dec): a kept answer is asked before the path rules; what is new, changed or gone is still seen.
+    @Test func aSecondLookAnswersTheSameAndSeesWhatChanged() async throws {
+        let disk = try Disk(); defer { try? FileManager.default.removeItem(at: disk.root) }
+        try ready(disk, ["A"])
+        let home = "A/home/.claude/"
+        for name in ["plans/open.md", "plans/gone.md", "skills/x/SKILL.md", "skills/x/.env", "plans/mine.local.md"] { try disk.write(home + name, Data("text".utf8)) }
+        let inventory = BackendCloudInstructionSecrets.Inventory()
+        func look() async throws -> Set<String> {
+            Set(try await inventory.files(places: disk.places("A"), hootRoot: disk.url("A/hoot"), home: disk.url("A/home")))
+        }
+        func path(_ name: String) -> String { disk.url(home + name).path }
+        let first = try await look()
+        #expect(first.isSuperset(of: ["plans/open.md", "plans/gone.md", "skills/x/.env"].map(path)))
+        #expect(first.isDisjoint(with: ["skills/x/SKILL.md", "plans/mine.local.md"].map(path)))
+        #expect(try await look() == first)
+        try disk.write(home + "plans/new.md", Data("text".utf8)); try disk.write(home + "plans/open.md", Data("other text".utf8))
+        try FileManager.default.removeItem(atPath: path("plans/gone.md"))
+        #expect(try await look() == first.subtracting([path("plans/gone.md")]).union([path("plans/new.md")]))
+    }
+
     // C38: a key file inside a project folder is owned by key-files only.
     @Test func c38_projectKeyFileIsNotOwnedTwice() async throws {
         let disk = try Disk(); defer { try? FileManager.default.removeItem(at: disk.root) }
@@ -133,6 +153,32 @@ struct Fix9SecretsLaneTests {
         #expect(found.contains(disk.url("A/home/.claude/skills/x/.env").path))
         #expect(BackendArrivalKeys.keyFilesClaim(relative: ".claude/skills/x/.env"))
         #expect(!BackendArrivalKeys.keyFilesClaim(relative: ".claude/plans/work.md"))
+    }
+
+    // SV4 (31 Dec): his own file with two names is not read again while it stays the same; a write through the other name is seen.
+    @Test func aFileWithTwoNamesIsReadOnceAndAWriteThroughItsOtherNameIsSeen() async throws {
+        let disk = try Disk(); defer { try? FileManager.default.removeItem(at: disk.root) }
+        try ready(disk, ["A"])
+        let history = disk.url("A/home/.claude/file-history/one/v1"), hook = disk.url("A/home/.claude/hooks/check.sh"), other = disk.url("A/other-name")
+        try disk.write("A/home/.claude/file-history/one/v1", Data("text".utf8))
+        try disk.write("A/home/.claude/hooks/check.sh", Data("echo checked\n".utf8))
+        try FileManager.default.linkItem(at: history, to: disk.url("A/history-other-name"))
+        try FileManager.default.linkItem(at: hook, to: other)
+        let inventory = BackendCloudInstructionSecrets.Inventory()
+        func look() async throws -> [String] {
+            try await inventory.files(places: disk.places("A"), hootRoot: disk.url("A/hoot"), home: disk.url("A/home"))
+        }
+        let first = try await look()
+        #expect(first.contains(history.path) && !first.contains(hook.path))
+        #expect(await inventory.kept == 2, "both answers are kept although each file has two names")
+        #expect(try await look() == first)
+        // The same file, written in place through its other name: it holds a made-up key now.
+        let handle = try FileHandle(forWritingTo: other)
+        try handle.seekToEnd(); try handle.write(contentsOf: Data(("export KEY=sk-" + "ant-api03-" + String(repeating: "aB3x", count: 12) + "\n").utf8)); try handle.close()
+        #expect(try await look().contains(hook.path))
+        try FileManager.default.removeItem(at: other)
+        #expect(try await look().contains(hook.path))
+        #expect(await inventory.kept == 2)
     }
 
     // C31: the same unsigned approval request is tried with a growing pause, and not after it ran out.

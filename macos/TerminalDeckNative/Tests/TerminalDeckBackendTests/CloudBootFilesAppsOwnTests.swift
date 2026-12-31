@@ -16,7 +16,11 @@ struct CloudBootFilesAppsOwnTests {
             (.claude, "skills/x/.Trash/old.md"), (.claude, "plugins/plugin-directory-cache-v2.json"),
             (.codex, "plugins/cache/openai-bundled/browser/25.1024.73168/docs/tab-shortcuts-ui.md"), (.codex, "skills/.trash/y/SKILL.md"),
             (.project, ".claude/skills/.trash/x/SKILL.md"), (.project, ".codex/plugins/cache/b/1/docs/a.md"),
-            (.project, ".claude/plugins/plugin-directory-cache-v2.json"), (.gemini, "extensions/.trash/e/GEMINI.md")
+            (.project, ".claude/plugins/plugin-directory-cache-v2.json"), (.gemini, "extensions/.trash/e/GEMINI.md"),
+            // 31 Dec (row 35): Claude's running marks.
+            (.claude, "plugins/synced/a_b/p~g2/.in_use/43135"), (.claude, "plugins/cache/m/p/1/.in_use/9"), (.project, ".claude/plugins/synced/a/p/.in_use/9"),
+            (.claude, "plugins/marketplaces/official.staging/plugins/p/skills/z/SKILL.md"), (.claude, "skills/synced/a_b/.last-complete-round"),
+            (.claude, "plugins/synced/a_b/.last-complete-round"), (.claude, "plugins/.last_inuse_sweep"), (.claude, "plugins/install-counts-cache.json")
         ]
         for (kind, path) in leftOut {
             #expect(Rules.refusal(kind: kind, relative: path) == .rebuildable, "\(kind) \(path)")
@@ -28,7 +32,9 @@ struct CloudBootFilesAppsOwnTests {
             (.claude, "skills/cache-tips/SKILL.md"), (.claude, "skills/x/cache/notes.md"), (.claude, "plugins/cache/m/p/1/skills/s/SKILL.md"),
             (.codex, "skills/x/SKILL.md"), (.codex, "plugins/synced/p/SKILL.md"), (.codex, "skills/.system/s/SKILL.md"),
             (.project, ".claude/skills/review/SKILL.md"), (.project, ".codex/plugins/p/SKILL.md"), (.project, "CLAUDE.md"),
-            (.agents, "skills/x/SKILL.md")
+            (.agents, "skills/x/SKILL.md"),
+            (.claude, "plugins/marketplaces/official/plugins/p.staging/SKILL.md"), (.claude, "plugins/synced/a_b/.marketplaces.json"),
+            (.claude, "plugins/synced/a_b/manifest.json"), (.claude, "plugins/installed_plugins.json"), (.claude, "skills/in_use/SKILL.md")
         ]
         for (kind, path) in travels {
             #expect(Rules.refusal(kind: kind, relative: path) == nil, "\(kind) \(path)")
@@ -41,6 +47,9 @@ struct CloudBootFilesAppsOwnTests {
         #expect(!Rules.appsOwnFolder(kind: .claude, relative: "plugins/cache"))
         #expect(!Rules.appsOwnFolder(kind: .claude, relative: "skills/synced"))
         #expect(!Rules.appsOwnFolder(kind: .codex, relative: "plugins"))
+        #expect(Rules.appsOwnFolder(kind: .claude, relative: "plugins/synced/a_b/p/.in_use"))
+        #expect(Rules.appsOwnFolder(kind: .claude, relative: "plugins/marketplaces/official.staging"))
+        #expect(!Rules.appsOwnFolder(kind: .claude, relative: "plugins/marketplaces/official"))
     }
 
     @Test func queuedRecordIdsAreReadTheSameWay() {
@@ -78,6 +87,22 @@ struct CloudBootFilesAppsOwnTests {
         #expect(try await a.travelOperations([bin, cache]).isEmpty)
     }
 
+    /// 31 Dec: marks an earlier build recorded are not taken for files he removed once they are no longer looked at.
+    @Test func aRunningMarkThatWasKnownIsNeverTakenForARemovedFile() async throws {
+        let f = try F(); defer { f.close() }
+        let mark = "plugins/synced/a_b/p/.in_use/43135"
+        try f.write("a/home/.claude/skills/review/SKILL.md", "his skill\n")
+        let home = f.home(.claude, "a/home/.claude")
+        let a = try await f.mac("a", device: f.deviceA, places: [home])
+        // An earlier build agreed on it; the program has removed it since.
+        try await a.setBase(home.sourceId, mark, String(repeating: "a", count: 64))
+        let first = try await F.local(a)
+        try await a.lookAgainAtMissing()
+        let later = try await F.local(a, after: first.cursor)
+        #expect(!F.keys(first.operations + later.operations).contains(F.prefix(home: .claude) + mark))
+        #expect(try await a.marksForTests().isEmpty)
+    }
+
     @Test func aMacSendsItsSkillsButNotTheAppsBinOrCache() async throws {
         let f = try F(); defer { f.close() }
         let claudeTravels = ["CLAUDE.md", "skills/review/SKILL.md", "skills/synced/x/SKILL.md", "plugins/synced/p/skills/y/SKILL.md",
@@ -101,4 +126,8 @@ struct CloudBootFilesAppsOwnTests {
         #expect((walk.excluded["rebuildable"] ?? 0) >= 3, "skills/.trash, plugins/.trash and the cache file: \(walk.excluded)")
         #expect(walk.reliable)
     }
+}
+
+private extension BackendCloudBootFiles {
+    func marksForTests() throws -> [CloudDeleteMark] { try deleteState().marks() }
 }

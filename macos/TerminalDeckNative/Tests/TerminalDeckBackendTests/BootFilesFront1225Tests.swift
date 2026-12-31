@@ -78,6 +78,37 @@ struct BootFilesFront1225Tests {
         await a.boot.stop()
     }
 
+    /// Idle load (31 Dec): "what do you hold" walks a place again only when something in it changed.
+    @Test func whatIsHeldIsCountedAgainOnlyAfterAChange() async throws {
+        let f = try F(); defer { f.close() }
+        try f.write("one/CLAUDE.md", "one\n"); try f.write("one/.claude/skills/s/SKILL.md", "skill\n"); try f.write("two/CLAUDE.md", "two\n")
+        let one = f.project("p1", "one"), two = f.project("p2", "two"), a = try await Mac(f, [one, two])
+        try await a.calm()
+        let first = try await a.boot.coverage(), walks = await a.boot.coverageWalks
+        #expect(first.map(\.items) == [2, 1])
+        for _ in 0..<5 { #expect(try await a.boot.coverage() == first) }
+        #expect(await a.boot.coverageWalks == walks)
+        // A new, a changed and a removed file are counted at the next question.
+        try f.write("two/AGENTS.md", "more\n"); try f.write("two/CLAUDE.md", "two, longer\n")
+        try await a.eventsArrive(two)
+        #expect(try await a.boot.coverage().map(\.items) == [2, 2])
+        #expect(await a.boot.coverageWalks == walks + 1)
+        try FileManager.default.removeItem(at: f.url("one/.claude/skills/s/SKILL.md"))
+        try await a.eventsArrive(one)
+        #expect(try await a.boot.coverage().map(\.items) == [1, 2])
+        // A lost event and the hourly net count again; a folder that went away is not answered from what was kept.
+        let watch = try #require(await a.boot.watch), before = await a.boot.coverageWalks
+        watch.note(one.sourceId, base: "/anything", paths: [], lost: true)
+        _ = try await a.boot.coverage()
+        #expect(await a.boot.coverageWalks == before + 1)
+        a.clock.advance(BackendCloudBootFiles.netGap)
+        _ = try await a.boot.coverage()
+        #expect(await a.boot.coverageWalks == before + 3)
+        try FileManager.default.removeItem(at: f.url("two"))
+        #expect(try await a.boot.coverage().map(\.complete) == [true, false])
+        await a.boot.stop()
+    }
+
     /// What an AI writes while it works waits for the ten minutes; an instruction, a lost event and a moved folder do not.
     @Test func whichEventsAskForALookAtOnce() {
         typealias W = BackendCloudBootFilesWatch
@@ -164,7 +195,13 @@ struct BootFilesFront1225Tests {
         #expect(await a.boot.placeDue(project, at: a.clock.ms) == false)
         a.clock.advance(3_600_000 - BackendCloudBootFiles.calmGap)
         #expect(await a.boot.netIsDue())
+        // 31 Dec (row 53): the look names itself in the log, and only the hourly one does.
+        let lines = ArriveRelLines()
+        CloudSyncDiagnostics.shared.setSink { lines.add($0) }
         try await a.boot.setPlaces([project])
+        try await a.boot.setPlaces([project])
+        CloudSyncDiagnostics.shared.setSink(nil)
+        #expect(lines.all.filter { $0.contains("AI instruction files: the hourly look visited 1 of 1 folders") }.count == 1)
         #expect(await a.boot.netIsDue() == false)
         a.clock.advance(BackendCloudBootFiles.calmGap)                       // ten minutes later: the second look marks it
         #expect(await a.boot.lookIsDue())

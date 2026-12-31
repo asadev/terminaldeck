@@ -30,11 +30,12 @@ public struct CloudBrowserCookie: Codable, Equatable, Sendable {
     /// One cookie per identity. A site may hold the same name twice, once for its exact host and once for all its
     /// subdomains; both have one identity, and two records under one id stopped ALL browser data (24 Dec). A cookie that
     /// can travel comes first, then the exact host's, then the one that lasts longest. The website store is not touched.
-    /// `differing` counts the cookies left out whose value is not the kept one's.
-    public static func onePerIdentity(_ cookies: [Self], now: Double) -> (kept: [Self], differing: Int) {
+    /// `beside` holds the subdomains' cookie of a kept exact one (31 Dec: both are saved, see `besideIdentity`).
+    /// `differing` counts the cookies left out of both whose value is not a saved one's.
+    public static func onePerIdentity(_ cookies: [Self], now: Double) -> (kept: [Self], beside: [String: Self], differing: Int) {
+        func travels(_ cookie: Self) -> Bool { (cookie.expires.map { $0 > now } ?? true) && (try? cookie.validate()) != nil }
         func rank(_ cookie: Self) -> (Int, Int, Double, String) {
-            let travels = (cookie.expires.map { $0 > now } ?? true) && (try? cookie.validate()) != nil
-            return (travels ? 1 : 0, cookie.hostOnly ? 1 : 0, cookie.expires ?? 0, cookie.value)
+            (travels(cookie) ? 1 : 0, cookie.hostOnly ? 1 : 0, cookie.expires ?? 0, cookie.value)
         }
         var kept: [Self] = [], places: [String: Int] = [:], groups: [String: [Self]] = [:]
         for cookie in cookies {
@@ -43,10 +44,52 @@ public struct CloudBrowserCookie: Codable, Equatable, Sendable {
             guard let place = places[id] else { places[id] = kept.count; kept.append(cookie); continue }
             if rank(cookie) > rank(kept[place]) { kept[place] = cookie }
         }
-        let differing = kept.reduce(0) { total, cookie in
-            total + (groups[cookie.identity] ?? []).filter { $0.value != cookie.value }.count
+        var beside: [String: Self] = [:]
+        for cookie in kept where cookie.hostOnly && travels(cookie) {
+            let id = cookie.identity
+            beside[id] = groups[id]?.filter { !$0.hostOnly && travels($0) }.max { rank($0) < rank($1) }
         }
-        return (kept, differing)
+        let differing = kept.reduce(0) { total, cookie in
+            let id = cookie.identity
+            return total + (groups[id] ?? []).filter { $0.value != cookie.value && $0.value != beside[id]?.value }.count
+        }
+        return (kept, beside, differing)
+    }
+    /// 31 Dec: the same name for the exact host AND for all subdomains are two cookies, and both are saved. The exact one
+    /// keeps `identity`; the subdomains' one travels beside it under this second id. `identity` itself must not change:
+    /// every Mac refuses a cookie whose id is not its `identity`, and one refused item stops that Mac's whole feed. So the
+    /// second item is a cookie of its own name that ended long ago, which older versions read and leave alone, and the
+    /// real cookie lies in its field `beside`.
+    public var besideIdentity: String { carrier.identity }
+    private var carrier: Self {
+        // A control character is in no real cookie's name.
+        .init(profileId: profileId, domain: domain, path: path, name: name + "\u{1}subdomains", value: "", partitionKey: partitionKey,
+              hostOnly: hostOnly, httpOnly: httpOnly, secure: secure, sameSite: sameSite, expires: 1, session: false)
+    }
+    private enum BesideKey: String, CodingKey { case beside }
+    private struct Carried: Encodable {
+        let cookie: CloudBrowserCookie
+        func encode(to encoder: Encoder) throws {
+            try cookie.carrier.encode(to: encoder)
+            var fields = encoder.container(keyedBy: BesideKey.self)
+            try fields.encode(cookie, forKey: .beside)
+        }
+    }
+    private struct Carrying: Decodable { let beside: CloudBrowserCookie? }
+    /// The bytes a cookie travels as.
+    public func material(beside: Bool) throws -> Data {
+        try beside ? CloudSyncCanonical.encode(Carried(cookie: self)) : CloudSyncCanonical.encode(self)
+    }
+    /// The real cookie of a received item, its id proved.
+    public static func received(_ bytes: Data, id: String) throws -> (cookie: Self, beside: Bool) {
+        let item = try JSONDecoder().decode(Self.self, from: bytes)
+        try item.validate()
+        guard item.identity == id, item.partitionKey == nil else { throw CloudFailure.invalidRequest }
+        guard let cookie = try JSONDecoder().decode(Carrying.self, from: bytes).beside else { return (item, false) }
+        try cookie.validate()
+        guard !cookie.hostOnly, cookie.partitionKey == nil, cookie.profileId == item.profileId,
+              cookie.besideIdentity == id else { throw CloudFailure.invalidRequest }
+        return (cookie, true)
     }
     public func validate() throws {
         // Discard-at-session-end and an expiry date are independent Foundation attributes.

@@ -93,6 +93,7 @@ final class NativeCompositionINT2HOSTCore {
                     context: BackendLaunchContext(deviceBoundary: scope.deviceBoundary, appFenceID: scope.appFenceID,
                         rememberTab: scope.rememberTab, isAppComposed: scope.isAppComposed, requiresInAppOwner: true))
                 await sessions.manager.takeUpActivity(meta.id, from: sessions.ledger)
+                await DeckMemorySessionCenter.shared?.takeUp(snapshot.session, input: input)
             }
             if !dispatchInstalled {
                 let originalAccounts: BackendAccountLaunchAdapter?

@@ -108,18 +108,27 @@ public struct CloudSecretsApprovalDisplay: Sendable {
     public var signedOutBy: String? = nil
     public var signedOutAt: Int64? = nil
 }
+/// Closing a sheet refuses this request, but is not the person's lasting "Don't allow" decision.
+public enum CloudSecretsDeviceDecision: Sendable, Equatable { case allow, refuse, dismissed }
 /// Native person-only boundary: tools can open these flows, never fill their answers.
 public protocol CloudSecretsInteractionPort: Sendable {
     func confirmWords(_ words: [String], positions: [Int]) async throws -> CloudRecoveryConfirmation
     func finishWords(succeeded: Bool) async
     func recoveryWords() async throws -> [String]
     func allowDevice(_ display: CloudSecretsApprovalDisplay) async throws -> Bool
+    func deviceDecision(_ display: CloudSecretsApprovalDisplay) async throws -> CloudSecretsDeviceDecision
     func showMatchingCode(_ display: CloudSecretsApprovalDisplay) async throws
     func showTransferCode(_ display: CloudSecretsApprovalDisplay) async throws
     func confirmTransferCode(_ display: CloudSecretsApprovalDisplay) async throws -> Bool
     func dismiss() async
     func finishApproval() async
     func confirmReset() async throws -> Bool
+}
+public extension CloudSecretsInteractionPort {
+    /// Older interaction ports report button choices only; native sheets also distinguish dismissal.
+    func deviceDecision(_ display: CloudSecretsApprovalDisplay) async throws -> CloudSecretsDeviceDecision {
+        try await allowDevice(display) ? .allow : .refuse
+    }
 }
 
 public enum CloudSecretsProof {

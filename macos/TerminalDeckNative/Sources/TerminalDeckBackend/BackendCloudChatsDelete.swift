@@ -200,16 +200,23 @@ public struct BackendCloudChatsBinned: Sendable, Equatable, Decodable {
 /// The Your Cloud page's "Sessions and chats": every session's and earlier chat's copy in the Cloud, as the page's
 /// existing rows (name; its project; which machine; its date) with the bin buttons every kind has.
 public enum BackendCloudChatsContents {
-    public static func items(_ rows: [BackendCloudSessionsRead.Row]) -> [BackendCloudContents.Item] {
-        rows.map { row in
-            let name = BackendCloudContentsWords.plain(row.name) ?? "Session"
+    public static func displayName(_ name: String?) -> String {
+        guard let name = BackendCloudContentsWords.plain(name),
+              name.range(of: #"(?:^|\s)(?:/|~/|[A-Za-z]:\\)"#, options: .regularExpression) == nil else { return "Chat" }
+        return name
+    }
+    public static func items(_ rows: [BackendCloudSessionsRead.Row], names: [String: String] = [:], changes: [String: Int64] = [:]) -> [BackendCloudContents.Item] {
+        rows.filter { $0.machineOn != false || $0.readable == true }.map { row in
+            let ownName = row.sessionId.flatMap { names[$0] } ?? row.conversationId.flatMap { names[$0] }
+            let name = displayName(ownName ?? row.name)
             let machine = BackendCloudContentsWords.plain(row.machineName) ?? "another Mac"
             let place = [row.project?.name.isEmpty == false ? row.project?.name : nil, row.closedAt != nil ? "Earlier chat" : nil].compactMap { $0 }
             var item = BackendCloudContents.Item(id: "sessions|" + row.ref, kind: .sessions, name: name,
                                                  place: place.isEmpty ? nil : place.joined(separator: " · "), changedBy: machine,
-                                                 changedAt: Int64(row.lastUsedAt ?? row.closedAt ?? 0), presence: ["On " + machine],
+                                                 changedAt: row.sessionId.flatMap { changes[$0] } ?? Int64(row.lastUsedAt ?? row.closedAt ?? 0), presence: ["On " + machine],
                                                  onDevices: [machine], history: [], bytes: nil, entries: nil, note: nil, isText: false)
             item.canRemove = true
+            item.canOpen = row.readable == true
             // Cloud file manager: Sessions and chats › project › its sessions, and "Earlier chats" inside the project.
             let project = row.project.flatMap { BackendCloudContentsWords.plain($0.name) } ?? BackendCloudManagerTree.noProject
             item.folder = [project] + (row.closedAt != nil ? [BackendCloudManagerTree.earlierChats] : [])
@@ -219,9 +226,10 @@ public enum BackendCloudChatsContents {
         }
     }
     /// The page's model with the chats added (and their count, so the kind is listed while the Cloud holds any).
-    public static func adding(_ rows: [BackendCloudSessionsRead.Row], to model: BackendCloudContents) -> BackendCloudContents {
+    public static func adding(_ rows: [BackendCloudSessionsRead.Row], to model: BackendCloudContents,
+                              names: [String: String] = [:], changes: [String: Int64] = [:]) -> BackendCloudContents {
         var made = model
-        let items = items(rows)
+        let items = items(rows, names: names, changes: changes)
         made.items.removeAll { $0.kind == .sessions }
         made.items += items
         made.items.sort { $0.changedAt != $1.changedAt ? $0.changedAt > $1.changedAt : $0.name < $1.name }

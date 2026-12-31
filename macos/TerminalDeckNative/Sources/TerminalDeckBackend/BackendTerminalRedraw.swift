@@ -133,8 +133,27 @@ public enum BackendTerminalRedraw {
 
     /// To the top and the first row cleared: how a drawing of the whole screen begins. Runs on all output.
     static func beginsDrawing(_ text: String) -> Bool { has("\u{1b}[H\u{1b}[2K", in: text) }
+    /// At most six bytes held across a read boundary; ordinary output is still only searched once, not parsed here.
+    static func drawingPrefix(_ text: String) -> Int {
+        let head: StaticString = "\u{1b}[H\u{1b}[2K"
+        var text = text
+        return text.withUTF8 { bytes in
+            guard let base = bytes.baseAddress else { return 0 }
+            for length in stride(from: min(head.utf8CodeUnitCount - 1, bytes.count), through: 1, by: -1) {
+                if memcmp(base + bytes.count - length, head.utf8Start, length) == 0 { return length }
+            }
+            return 0
+        }
+    }
     /// It wipes the terminal's history.
     static func wipes(_ text: String) -> Bool { has("\u{1b}[3J", in: text) }
+    /// It asks to be told when its terminal is looked at, or no longer. Runs on all output.
+    static func asksForFocus(_ text: String) -> Bool { has("\u{1b}[?1004", in: text) }
+    /// The cursor stands in Claude Code's text box: that is what this terminal shows now. Nil: there is no text box.
+    public static func isInTextBox(_ terminal: Terminal) -> Bool? {
+        let rows = rows(of: terminal)
+        return rows.draft.isEmpty ? nil : rows.draft.contains(rows.count - terminal.rows + terminal.buffer.y)
+    }
     private static func has(_ start: StaticString, in text: String) -> Bool {
         var text = text
         return text.withUTF8 { bytes in bytes.count >= start.utf8CodeUnitCount && memmem(bytes.baseAddress!, bytes.count, start.utf8Start, start.utf8CodeUnitCount) != nil }
@@ -215,10 +234,12 @@ public enum BackendTerminalRedraw {
     /// text, so the drawing's length says where to look, and its first words where exactly. It says nothing about the rows
     /// below: the program can have left some out (`staying`).
     /// `found`: the drawing's words are on the old screen; without them the cut is only where its length says.
-    static func place(of fresh: Rows, in old: Rows) -> (keep: Int, found: Bool) {
+    /// `part`: the last row above it ends with the very words that the drawing begins with, for this many letters it has more:
+    /// the tall screen ends in the middle of that row (a long command in a narrow pane is several rows there, one here).
+    static func place(of fresh: Rows, in old: Rows) -> (keep: Int, found: Bool, part: Staying.Part?) {
         let total = fresh.letters.count
-        guard total > 0 else { return (old.count, false) }
-        var found = false
+        guard total > 0 else { return (old.count, false, nil) }
+        var found = false, exact = false
         var cut = max(0, old.letters.count - total)
         // Its first rows, one by one, until one's words are found (a table's cells read in another order at another width).
         search: for row in 0..<min(40, fresh.count) where !fresh.isEmpty(row) {
@@ -237,7 +258,7 @@ public enum BackendTerminalRedraw {
                 best = start
             }
             guard let best else { continue }
-            cut = max(0, best - before); found = true
+            cut = max(0, best - before); found = true; exact = before == 0
             // Rows above the match can read differently at another width (Claude Code's header shortens the folder's
             // path to fit): the drawing begins where its own first row stands on the old screen.
             if row > 0, let top = (0..<row).first(where: { !fresh.isEmpty($0) }) {
@@ -248,22 +269,37 @@ public enum BackendTerminalRedraw {
             }
             break search
         }
-        guard cut > 0 else { return (0, found) }
+        guard cut > 0 else { return (0, found, nil) }
         // A row the cut goes through stays: a few words twice rather than any lost.
         var keep = (0..<old.count).first { old.starts[$0] >= cut && !old.isEmpty($0) } ?? old.count
         // Rows without letters just above it (a table's edge, a blank row) stay too, but for those the drawing begins with.
         var edges = (0..<fresh.count).first { !fresh.isEmpty($0) } ?? 0
         while edges > 0, keep > 0, old.isEmpty(keep - 1) { keep -= 1; edges -= 1 }
-        return (keep, found)
+        // The words after the cut stand in the drawing right below it: without them the row and the drawing read as the whole.
+        if exact, let last = (0..<keep).last(where: { !old.isEmpty($0) }), old.starts[last] < cut, cut < old.end(last), !old.barred[last],
+           fresh.letters.starts(with: old.letters[cut..<old.end(last)]) { return (keep, found, .init(row: last, letters: cut - old.starts[last])) }
+        return (keep, found, nil)
     }
-    static func text(of terminal: Terminal, rows: [Range<Int>], width: Int) -> String {
-        rows.reduce(into: "") { $0 += text(of: terminal, from: $1.lowerBound, first: $1.upperBound, width: width) }
+    static func text(of terminal: Terminal, rows: [Range<Int>], width: Int, part: Staying.Part? = nil) -> String {
+        rows.reduce(into: "") { $0 += text(of: terminal, from: $1.lowerBound, first: $1.upperBound, width: width, part: part) }
+    }
+    /// The cells of a row up to its letter number `letters` (`rows(of:)` counts them).
+    private static func cells(_ line: BufferLine, letters: Int, terminal: Terminal) -> Int {
+        var left = letters
+        for column in 0..<min(line.count, terminal.getDims().cols) {
+            guard let scalar = terminal.getCharacter(for: line[column]).unicodeScalars.first?.value,
+                  scalar > 0x20, scalar != 0xa0, !(0x2500...0x259f).contains(scalar) else { continue }
+            left -= 1
+            if left == 0 { return column + max(1, Int(line[column].width)) }
+        }
+        return line.count
     }
     /// The bytes that write a terminal's first `count` rows (`from`: without those above it) on another one: a row the
     /// next one continues runs on into it, every other row ends with a line break. Colours, styles and links are kept.
     /// A coloured bar with nothing written at its end (his own messages in Claude Code) ends at `width`, so it does not
     /// run on into empty rows.
-    public static func text(of terminal: Terminal, from: Int = 0, first count: Int, width: Int) -> String {
+    /// `part`: of this row only its first letters.
+    static func text(of terminal: Terminal, from: Int = 0, first count: Int, width: Int, part: Staying.Part? = nil) -> String {
         var out = ""
         let cols = terminal.getDims().cols, top = terminal.buffer.totalLinesTrimmed
         var offset = from
@@ -274,6 +310,7 @@ public enum BackendTerminalRedraw {
             let written = line.lastIndex { Self.writtenLength($0, terminal: terminal) > 0 }
                 .map { $0 * cols + Self.writtenLength(line[$0], terminal: terminal) } ?? 0
             var left = max(written, min(width, (line.count - 1) * cols + BackendTerminalRemount.paintedLength(line[line.count - 1], terminal: terminal)))
+            if let part, part.row == offset - 1 { left = min(left, (line.count - 1) * cols + cells(line[line.count - 1], letters: part.letters, terminal: terminal)) }
             for row in line where left > 0 {
                 out += BackendTerminalRemount.cells(row, terminal: terminal, links: true, through: min(left, cols))
                 left -= cols
@@ -324,6 +361,8 @@ public enum BackendTerminalRedraw {
             if !inReal { leaveOutWipes() }
             return cleared
         }
+        /// All it printed came as text, and behind the last wipe of it is something: that is its page.
+        var drewBehindWipe: Bool { onTall.range(of: wipe, options: .backwards).map { !Self.isAlone($0, in: onTall) } == true }
         /// Nothing is written behind this wipe.
         private static func isAlone(_ wiped: Range<String.Index>, in text: String) -> Bool { BackendTerminalRedraw.letters(in: String(text[wiped.upperBound...]), atMost: 1) == 0 }
         private func isCleared(_ last: Rows, before: Bool, drewTall: Bool, drewReal: Bool) -> (Bool, inReal: Bool) {
@@ -354,10 +393,26 @@ public enum BackendTerminalRedraw {
             onTall = onTall.replacingOccurrences(of: wipe, with: ""); onReal = onReal.replacingOccurrences(of: wipe, with: "")
         }
 
+        /// The program made its conversation shorter between its two drawings. Its own first rows tell: they stand at the top of
+        /// the second one, so that is all of its conversation, and the first one had more than the real screen has rows. In a
+        /// pane too low for them the second drawing looks like the end of any text: then nothing can tell.
+        var isShortened: Bool {
+            let first = Sheet(cols: cols, rows: tall), second = Sheet(cols: cols, rows: rows), frame = realFrame
+            second.terminal.feed(text: String(onReal[frame...]))
+            let below = BackendTerminalRedraw.rows(of: second.terminal)
+            guard below.count <= rows, let name = below.head.first(where: { !below.isEmpty($0) }), below.frame != nil || below.text(name).starts(with: "ClaudeCodev".unicodeScalars.map(\.value)) else { return false }
+            first.terminal.feed(text: onTall + onReal[..<frame])
+            let above = BackendTerminalRedraw.rows(of: first.terminal), end = (above.blank.lastIndex(of: false) ?? -1) + 1
+            let begin = (0..<end).last { above.text($0).elementsEqual(below.text(name)) }
+            return begin.map { end - $0 > rows } ?? above.isFull
+        }
+
         /// The row of the tall screen that is the last one of the real screen: where the program's second drawing is
         /// the same text as its first. (Its own count of its rows includes an empty one at the end, and rows it
         /// printed in between.) Read once, before `write`.
         public private(set) var bottom = 0
+        /// Everything below the matched real page is empty or a transient status on the helper's layout.
+        private(set) var removesHelperTail = false
         public mutating func findBottom() {
             let first = Sheet(cols: cols, rows: tall), second = Sheet(cols: cols, rows: rows)
             first.terminal.feed(text: onTall + onReal[..<realFrame])
@@ -365,8 +420,9 @@ public enum BackendTerminalRedraw {
             let above = BackendTerminalRedraw.rows(of: first.terminal), below = BackendTerminalRedraw.rows(of: second.terminal)
             let top = max(0, above.count - tall)
             let used = (top..<above.count).last { !above.isEmpty($0) }.map { $0 - top } ?? 0
+            let lastText = (top..<above.count).last { !above.isEmpty($0) && !above.isStatus($0) }
             var best = (matches: 0, bottom: used)
-            for candidate in max(0, used - 4)...(used + rows) {
+            func look(_ candidate: Int) {
                 var matches = 0
                 // Its first row lands on the screen's top row, also when it draws a row more than fits.
                 for here in 0..<below.count where !below.isEmpty(here) {
@@ -376,8 +432,27 @@ public enum BackendTerminalRedraw {
                 }
                 if matches > best.matches { best = (matches, candidate) }
             }
+            let near = max(0, used - 4)
+            for candidate in near...(used + rows) { look(candidate) }
+            // A spinner can have addressed a row near the bottom of the temporary tall screen. Its blank
+            // padding is not conversation history. When the usual end has no good match, find the real
+            // page above it. At most 1,000 candidates, only on a completed redraw, never on live text.
+            if !below.letters.isEmpty, best.matches < max(1, (0..<below.count).count(where: { !below.isEmpty($0) }) / 2) {
+                // Never move above unknown text: a shorter conversation can share its old header.
+                for candidate in min(near, max(0, (lastText ?? top) - top))..<near { look(candidate) }
+            }
             // A drawing shorter than the screen starts at its top: nothing goes up into the history.
             bottom = best.bottom
+            let belowPage = min(above.count, top + bottom + 1)
+            removesHelperTail = best.matches > 0 && (belowPage..<above.count).allSatisfy { above.blank[$0] || above.isStatus($0) }
+            if below.letters.isEmpty,
+               let lastText,
+               top + used - lastText >= rows,
+               ((lastText + 1)..<above.count).allSatisfy({ above.blank[$0] || above.isStatus($0) }) {
+                // No real page yet: its last readable text is known, even when a helper spinner far below
+                // it was the last paint. Unknown text never qualifies for this trim.
+                bottom = lastText - top + 1; removesHelperTail = true
+            }
         }
     }
 
@@ -414,15 +489,68 @@ public enum BackendTerminalRedraw {
             terminal.feed(text: clear + all)
         }
     }
+    /// Writes what the program printed (`width`: at so many columns, when that is more), but a drawing of its whole screen only
+    /// as far as its text is not here yet: what it wrote behind one belongs to it. Another one of the same size goes over the one
+    /// before, as on every screen.
+    static func feed(_ texts: [(text: String, width: Int)], onceOnly terminal: Terminal) {
+        var splitter = Splitter(), drawn: (sheet: Sheet, clears: Int)?
+        func take() {
+            guard let sheet = drawn?.sheet else { return }
+            drawn = nil
+            let here = rows(of: terminal), new = news(rows(of: sheet.terminal), to: here)
+            guard !new.isEmpty else { return }
+            let all = text(of: terminal, first: here.box, width: terminal.cols) + "\r\n" + text(of: sheet.terminal, rows: new, width: terminal.cols)
+            terminal.feed(text: clear + all)
+        }
+        func write(_ piece: Splitter.Piece) {
+            switch piece {
+            case .drawing(let words, let clears) where clears > 2 && clears != .max:
+                if drawn.map({ abs($0.clears - clears) > 1 }) ?? true {
+                    take()
+                    drawn = (Sheet(cols: terminal.cols, rows: clears > terminal.rows + 1 ? clears : terminal.rows, scrollback: 12_000), clears)
+                }
+                drawn?.sheet.terminal.feed(text: words)
+            case .drawing(let words, _), .text(let words): (drawn?.sheet.terminal ?? terminal).feed(text: words)
+            case .nothing: break
+            }
+        }
+        for (words, width) in texts {
+            for one in [terminal, drawn?.sheet.terminal].compactMap({ $0 }) where one.cols < width { one.resize(cols: width, rows: one.rows) }
+            splitter.feed(words).forEach(write)
+        }
+        splitter.quiet(long: true).forEach(write)
+        write(.text(splitter.rest()))
+        take()
+    }
     /// Clears the terminal, its history included, and leaves its modes (keys, mouse, paste) alone.
     public static let clear = "\u{1b}[r\u{1b}[0m\u{1b}[H\u{1b}[2J\u{1b}[3J"
 
     /// Writes the older rows and the drawing on a cleared terminal. `feed` writes to that same terminal.
     public static func write(_ drawing: Drawing, under older: String, on terminal: Terminal, feed: (String) -> Void) {
+        let frame = drawing.realFrame
+        let real = Sheet(cols: drawing.cols, rows: drawing.rows)
+        real.terminal.feed(text: String(drawing.onReal[frame...]))
+        if !real.terminal.isCurrentBufferAlternate, real.terminal.getScrollInvariantLine(row: real.terminal.buffer.totalLinesTrimmed + drawing.rows) != nil {
+            // This redraw printed more than fits on screen. Writing it over the tall drawing only erases its
+            // visible tail; its beginning has already scrolled out and would be kept a second time. Compose
+            // the two explicit drawings first, then write the real one's exact cursor/layout once.
+            let tall = Sheet(cols: drawing.cols, rows: drawing.tall)
+            tall.terminal.feed(text: drawing.onTall + drawing.onReal[..<frame])
+            let stays = staying(rows(of: tall.terminal), above: rows(of: real.terminal))
+            let extra = text(of: tall.terminal, rows: stays.rows, width: drawing.cols, part: stays.part)
+            terminal.resize(cols: drawing.cols, rows: drawing.rows)
+            feed(clear + older + extra + BackendTerminalRemount.render(real.terminal, modes: .init(), links: true))
+            return
+        }
         terminal.resize(cols: drawing.cols, rows: drawing.tall)
         if !older.isEmpty { feed(older + String(repeating: "\n", count: drawing.tall - 1) + "\r") }
-        let frame = drawing.realFrame
         feed(drawing.onTall + drawing.onReal[..<frame])
+        if drawing.removesHelperTail, drawing.bottom + 1 < drawing.tall {
+            // SwiftTerm correctly preserves painted rows below the cursor on shrink. A helper-only spinner
+            // there would therefore preserve all its blank padding too. Only this proven empty/status tail
+            // may go; any unknown text below the match still stays.
+            feed("\u{1b}[\(drawing.bottom + 2);1H\u{1b}[J")
+        }
         // SwiftTerm drops the rows under the cursor when a screen gets shorter, and Claude Code's cursor is in its
         // text box with its status rows below: the cursor goes to the bottom of the drawing first. The redraw that
         // follows places it again.
@@ -443,8 +571,8 @@ public enum BackendTerminalRedraw {
     final class Sheet: TerminalDelegate {
         private(set) var terminal: Terminal!
         private(set) var answers: [UInt8] = []
-        /// `BackendTerminalKeptScreen.cut` of what it holds.
-        var cut: [[UInt32]] = []
+        /// `BackendTerminalKeptScreen.cut` of what it holds, and `BackendTerminalKeptScreen.bare`.
+        var cut: [[UInt32]] = [], bare: String?
         init(cols: Int, rows: Int, scrollback: Int = 4_000) {
             terminal = Terminal(delegate: self, options: TerminalOptions(cols: cols, rows: rows, termName: "xterm-256color", scrollback: scrollback))
         }
@@ -590,6 +718,15 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
         asked = .init(cols: cols, rows: rows, scrollback: 0)
     }
 
+    /// A whole drawing arrived without a requested resize. It has the same replacement boundary as a managed
+    /// drawing, without asking the program to draw again. A late tall drawing still asks for the real size.
+    static func capturing(_ base: BackendTerminalKeptScreen, times: Times) -> BackendTerminalRedrawFlow {
+        let flow = BackendTerminalRedrawFlow(base: base, current: nil, modes: base.open().modes,
+            cols: base.cols, rows: base.rows, tall: BackendTerminalRedraw.tallRows(cols: base.cols, rows: base.rows) ?? base.rows, times: times)
+        flow.phase = .real
+        return flow
+    }
+
     func begin() -> Action {
         phase = .tall; step += 1; nudged = times.nudge >= times.tall
         return .give(cols: drawing.cols, rows: drawing.tall, wait: min(times.nudge, times.tall))
@@ -635,7 +772,11 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
             case .nothing: // no use waiting for the rest: the next size makes it draw, or the next try
                 if phase == .waiting || phase == .ended { continue }
                 if wanted != nil { action = restart() } else if phase == .tall { action = giveReal() } else { stopped = true; end(); action = .end }
-            case .text(let text): live += text; plain(text)
+            case .text(let text):
+                // A provisional real-size view does not have the tall helper's layout. Its cursor updates
+                // stay with that drawing until the real page replaces it; ordinary text is still retained.
+                if !drewTall || phase == .ended { live += text }
+                plain(text)
             case .drawing(let text, let clears):
                 if phase == .ended { live += text; late += text; continue }
                 // Rows cleared tell which size it is for; a wiped screen does not say, so the last size given counts.
@@ -645,11 +786,16 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
                 guard forTall || forReal else {
                     // One for an earlier size, late: the program draws again for this one. Shown, it would be a copy.
                     if clears > 2, clears != .max { continue }
-                    live += text; plain(text); continue
+                    if !drewTall { live += text }
+                    plain(text); continue
                 }
                 if wanted != nil {
                     if BackendTerminalRedraw.wipes(text) { cleared = true }
                     action = restart(); continue
+                }
+                // A wipe in a frame of its own: its rows are still to come, and only they tell what it was for (`Drawing.isCleared`).
+                if forReal, BackendTerminalRedraw.wipes(text), BackendTerminalRedraw.letters(in: text, atMost: 1) == 0 {
+                    plain(["\u{1b}[?2026h", "\u{1b}[?2026l"].reduce(text) { $0.replacingOccurrences(of: $1, with: "") }); continue
                 }
                 if forTall {
                     drawing.onTall += text; drewTall = true
@@ -737,72 +883,96 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
 
     /// Makes the screen from what is here so far, away from the queue. No old copy can be in it: a drawing replaces its
     /// stretch of the text from before the change, whichever size it was for. `measure`: nil when nothing was drawn.
-    func compose() -> @Sendable () -> (sheet: BackendTerminalRedraw.Sheet, modes: BackendTerminalModes, measure: BackendTerminalRedraw.Measure?) {
-        let drawing = drawing, base = base, current = current, printed = printed, modes = modes
+    func compose() -> @Sendable () -> Made {
+        let base = base, current = current, printed = printed, modes = modes
         let before = clearedBefore, wiped = cleared || BackendTerminalRedraw.wipes(drawing.onTall) || BackendTerminalRedraw.wipes(drawing.onReal)
         var drewTall = drewTall, drewReal = drewReal
         var drawn = drawing
-        if wiped, !drewTall, !drewReal { (drewTall, drewReal) = (drawn.splitAtWipe(), true) }
+        if wiped, !drewTall, !drewReal, drawn.drewBehindWipe { (drewTall, drewReal) = (drawn.splitAtWipe(), true) }
         return { [drawing = drawn, drewTall, drewReal] in
             guard drewTall || drewReal else {
                 var sheet = (current ?? base).open().sheet
                 sheet.terminal.resize(cols: drawing.cols, rows: drawing.rows)
-                sheet.terminal.feed(text: printed)
+                BackendTerminalRedraw.feed(printed, keepingTextOf: sheet.terminal)
                 if sheet.isEmptied {
                     // What it printed since is no page: his last text without it.
                     sheet = (current ?? base).open().sheet
                     sheet.terminal.resize(cols: drawing.cols, rows: drawing.rows)
                 }
-                return (sheet.readable(), modes, nil)
+                sheet = sheet.readable()
+                sheet.bare = current?.bareScreen(adding: printed)
+                return (sheet, modes, nil)
             }
             var drawing = drawing, cleared = false
             if wiped {
                 cleared = drawing.leaveOutWipes(BackendTerminalRedraw.rows(of: (current ?? base).open().sheet.terminal), before: before, drewTall: drewTall, drewReal: drewReal)
             }
-            if !drewTall { drawing.tall = drawing.rows }
-            drawing.findBottom()
-            let fresh = BackendTerminalRedraw.rows(of: drawing)
-            let sheet = base.open().sheet, terminal = sheet.terminal!
-            let old = BackendTerminalRedraw.rows(of: terminal)
-            var older = "", cut: [[UInt32]] = [], measure = BackendTerminalRedraw.Measure(old: old.count, drawing: fresh.count)
-            func keep(_ rows: BackendTerminalRedraw.Rows, of terminal: Terminal) {
-                let staying = BackendTerminalRedraw.staying(rows, above: fresh, cut: base.cut)
-                cut = staying.cut
-                older = BackendTerminalRedraw.text(of: terminal, rows: staying.rows, width: drawing.cols)
-                measure.old = rows.count
-                measure.kept = staying.count; measure.copies = staying.copies; measure.found = staying.found
+            func put(_ drawing: BackendTerminalRedraw.Drawing, on base: BackendTerminalKeptScreen, _ current: BackendTerminalKeptScreen?, _ printed: String,
+                     drewTall: Bool, drewReal: Bool) -> Made {
+                Self.put(drawing, on: base, current: current, printed: printed, modes: modes, cleared: cleared, drewTall: drewTall, drewReal: drewReal)
             }
-            // What came after that screen, before this redraw and while it waited: the program can have made its
-            // conversation shorter since, so not all of it is in the drawing. After his /clear only what is newer than that.
-            // When it cleared in one of its drawings, that drawing has all of it.
-            if cleared ? BackendTerminalRedraw.wipes(printed) : current != nil || BackendTerminalRedraw.letters(in: printed, atMost: 1) > 0 {
-                // With room for more rows than a session keeps: in a long one the oldest rows would fall out here, and it
-                // would no longer have all of the older screen.
-                let later = (current ?? base).open(scrollback: 12_000).sheet.terminal!
-                // Never narrower: that would cut the rows it has.
-                if later.cols < drawing.cols { later.resize(cols: drawing.cols, rows: later.rows) }
-                if cleared { later.feed(text: printed) } else { BackendTerminalRedraw.feed(printed, keepingTextOf: later) }
-                let laterRows = BackendTerminalRedraw.rows(of: later)
-                if !cleared, BackendTerminalRedraw.added(old, to: laterRows, above: fresh).rows == 0 {
-                    // It still has all of the older screen: only it is asked. The older one does not know the newest part,
-                    // and a tool there with the same title as one in the drawing would be taken for that newer one.
-                    keep(laterRows, of: later)
-                } else {
-                    if !cleared { keep(old, of: terminal) }
-                    let before = cleared ? BackendTerminalRedraw.rows(of: BackendTerminalRedraw.Sheet(cols: drawing.cols, rows: drawing.rows).terminal) : old
-                    let added = BackendTerminalRedraw.added(laterRows, to: before, above: fresh)
-                    older += BackendTerminalRedraw.text(of: later, rows: added.stays, width: drawing.cols)
-                    measure.old += added.rows; measure.kept += added.stays.reduce(0) { $0 + $1.count }
-                }
-            } else if !cleared {
-                keep(old, of: terminal)
-            }
-            terminal.feed(text: BackendTerminalRedraw.clear)
-            terminal.resize(cols: drawing.cols, rows: drawing.rows)
-            BackendTerminalRedraw.write(drawing, under: older, on: terminal) { terminal.feed(text: $0) }
-            sheet.cut = cut
-            return (drewReal || cleared ? sheet : sheet.readable(), modes, measure)
+            guard drewTall, drewReal, !cleared, drawing.isShortened else { return put(drawing, on: base, current, printed, drewTall: drewTall, drewReal: drewReal) }
+            // The second drawing is of another, shorter conversation: the first one is text from before it like any other, and
+            // what the second has of that (a tool with its title) goes, the rest stays. Put on top of each other it stood twice.
+            var first = drawing, second = BackendTerminalRedraw.Drawing(cols: drawing.cols, rows: drawing.rows, tall: drawing.rows)
+            let frame = drawing.realFrame
+            first.onTall += drawing.onReal[..<frame]; first.onReal = ""; second.onReal = String(drawing.onReal[frame...])
+            let tall = put(first, on: base, current, printed, drewTall: true, drewReal: false).sheet
+            let shown = BackendTerminalKeptScreen(cols: drawing.cols, rows: drawing.rows,
+                                                  screen: BackendTerminalRemount.render(tall.terminal, modes: modes, links: true), cut: tall.cut)
+            return put(second, on: shown, nil, "", drewTall: false, drewReal: true)
         }
+    }
+    typealias Made = (sheet: BackendTerminalRedraw.Sheet, modes: BackendTerminalModes, measure: BackendTerminalRedraw.Measure?)
+    /// A drawing on the text from before it. `cleared`: he cleared the conversation in it.
+    private static func put(_ drawing: BackendTerminalRedraw.Drawing, on base: BackendTerminalKeptScreen, current: BackendTerminalKeptScreen?, printed: String,
+                            modes: BackendTerminalModes, cleared: Bool, drewTall: Bool, drewReal: Bool) -> Made {
+        var drawing = drawing
+        if !drewTall { drawing.tall = drawing.rows }
+        drawing.findBottom()
+        let fresh = BackendTerminalRedraw.rows(of: drawing)
+        let sheet = base.open().sheet, terminal = sheet.terminal!
+        let old = BackendTerminalRedraw.rows(of: terminal)
+        var older = "", cut: [[UInt32]] = [], measure = BackendTerminalRedraw.Measure(old: old.count, drawing: fresh.count)
+        /// `whole`: something else follows these rows, not the drawing itself.
+        func keep(_ rows: BackendTerminalRedraw.Rows, of terminal: Terminal, whole: Bool = false) {
+            let staying = BackendTerminalRedraw.staying(rows, above: fresh, cut: base.cut)
+            cut = staying.cut
+            older = BackendTerminalRedraw.text(of: terminal, rows: staying.rows, width: drawing.cols, part: whole ? nil : staying.part)
+            measure.old = rows.count
+            measure.kept = staying.count; measure.copies = staying.copies; measure.found = staying.found
+        }
+        // What came after that screen, before this redraw and while it waited: the program can have made its
+        // conversation shorter since, so not all of it is in the drawing. After his /clear only what is newer than that.
+        // When it cleared in one of its drawings, that drawing has all of it.
+        if cleared ? BackendTerminalRedraw.wipes(printed) : current != nil || BackendTerminalRedraw.letters(in: printed, atMost: 1) > 0 {
+            // With room for more rows than a session keeps: in a long one the oldest rows would fall out here, and it
+            // would no longer have all of the older screen. Without the copies that the program's own late drawings put there.
+            let bare = cleared ? nil : current?.withoutCopies(scrollback: 12_000, adding: printed, width: drawing.cols)
+            let later = (bare ?? (current ?? base).open(scrollback: 12_000).sheet).terminal!
+            // Never narrower: that would cut the rows it has.
+            if later.cols < drawing.cols { later.resize(cols: drawing.cols, rows: later.rows) }
+            if cleared { later.feed(text: printed) } else if bare == nil { BackendTerminalRedraw.feed(printed, keepingTextOf: later) }
+            let laterRows = BackendTerminalRedraw.rows(of: later)
+            if !cleared, BackendTerminalRedraw.added(old, to: laterRows, above: fresh).rows == 0 {
+                // It still has all of the older screen: only it is asked. The older one does not know the newest part,
+                // and a tool there with the same title as one in the drawing would be taken for that newer one.
+                keep(laterRows, of: later)
+            } else {
+                let before = cleared ? BackendTerminalRedraw.rows(of: BackendTerminalRedraw.Sheet(cols: drawing.cols, rows: drawing.rows).terminal) : old
+                let added = BackendTerminalRedraw.added(laterRows, to: before, above: fresh)
+                if !cleared { keep(old, of: terminal, whole: !added.stays.isEmpty) }
+                older += BackendTerminalRedraw.text(of: later, rows: added.stays, width: drawing.cols)
+                measure.old += added.rows; measure.kept += added.stays.reduce(0) { $0 + $1.count }
+            }
+        } else if !cleared {
+            keep(old, of: terminal)
+        }
+        terminal.feed(text: BackendTerminalRedraw.clear)
+        terminal.resize(cols: drawing.cols, rows: drawing.rows)
+        BackendTerminalRedraw.write(drawing, under: older, on: terminal) { terminal.feed(text: $0) }
+        sheet.cut = cut
+        return (drewReal || cleared ? sheet : sheet.readable(), modes, measure)
     }
 }
 
@@ -816,9 +986,11 @@ struct BackendTerminalKeptScreen: Sendable {
     private(set) var sinceBytes = 0
     /// The letters of the older rows that a narrow drawing had only cut at its edge (`BackendTerminalRedraw.Staying`).
     var cut: [[UInt32]] = []
+    /// `screen` without the copies that late drawings left in it; nil: there are none.
+    private(set) var bare: String?
 
-    init(cols: Int, rows: Int, screen: String, since: String = "", cut: [[UInt32]] = []) {
-        self.cols = cols; self.rows = rows; self.screen = screen; self.cut = cut
+    init(cols: Int, rows: Int, screen: String, since: String = "", cut: [[UInt32]] = [], bare: String? = nil) {
+        self.cols = cols; self.rows = rows; self.screen = screen; self.cut = cut; self.bare = bare
         if !since.isEmpty { add(since) }
     }
     mutating func add(_ text: String) { since.append(text); sinceBytes += text.utf8.count }
@@ -830,6 +1002,34 @@ struct BackendTerminalKeptScreen: Sendable {
         sheet.cut = cut
         for text in [screen] + since { sheet.terminal.feed(text: text); modes.scan(Array(text.utf8)) }
         return (sheet, modes)
+    }
+    /// The same text with `printed` (written at `width` columns) behind it, for a redraw that asks what of it stays. A drawing
+    /// the program sent when nobody waited for it any more was written under rows it has as well, so they stand twice in the
+    /// screen it shows. Which bytes are such a drawing is known, not guessed: only what it has and this screen has not is added
+    /// here. Nil: it is just what `open` gives.
+    func withoutCopies(scrollback: Int, adding printed: String = "", width: Int = 0) -> BackendTerminalRedraw.Sheet? {
+        let text = since.joined()
+        // His /clear takes what stands above it, as ever.
+        guard bare != nil || BackendTerminalRedraw.beginsDrawing(text), !BackendTerminalRedraw.wipes(text), !BackendTerminalRedraw.wipes(printed) else { return nil }
+        let sheet = BackendTerminalRedraw.Sheet(cols: cols, rows: rows, scrollback: scrollback)
+        sheet.terminal.feed(text: bare ?? screen)
+        BackendTerminalRedraw.feed([(text, 0), (printed, width)], onceOnly: sheet.terminal)
+        return sheet
+    }
+    /// `bare` of the screen that is made of this one, all that was printed in it. It ends as that one does, with the program's
+    /// text box and the cursor in it, for what is printed next; nil without them: then the copies stay.
+    func bareScreen(adding printed: String = "") -> String? {
+        guard let sheet = withoutCopies(scrollback: 4_000, adding: printed) else { return nil }
+        let whole = open().sheet
+        whole.terminal.feed(text: printed)
+        let kept = BackendTerminalRedraw.rows(of: sheet.terminal), shown = BackendTerminalRedraw.rows(of: whole.terminal), cursor = whole.terminal.getCursorLocation()
+        let end = (shown.blank.lastIndex(of: false) ?? -1) + 1, at = shown.count - whole.terminal.rows + cursor.y
+        guard shown.box < end, (shown.box..<end).contains(at) else { return nil }
+        // Without a box of its own its text ends with the screen's empty rows.
+        let above = kept.box < kept.count ? kept.box : min(kept.count, (kept.blank.lastIndex(of: false) ?? -1) + 2)
+        return BackendTerminalRedraw.text(of: sheet.terminal, first: above, width: cols)
+            + BackendTerminalRedraw.text(of: whole.terminal, from: shown.box, first: end, width: cols)
+            + "\u{1b}[\(end - at)A" + (cursor.x > 0 ? "\u{1b}[\(cursor.x)C" : "")
     }
     func render() -> String {
         guard !since.isEmpty else { return screen }
@@ -843,8 +1043,8 @@ struct BackendTerminalKeptScreen: Sendable {
         return BackendTerminalRemount.render(sheet.readable().terminal, modes: modes, links: true)
     }
     /// The same screen after `pressed` (the first `count` pieces of what was printed) was written into it.
-    mutating func press(_ pressed: String, count: Int) {
-        screen = pressed; since.removeFirst(min(count, since.count))
+    mutating func press(_ pressed: String, bare: String?, count: Int) {
+        screen = pressed; self.bare = bare; since.removeFirst(min(count, since.count))
         sinceBytes = since.reduce(0) { $0 + $1.utf8.count }
     }
 }

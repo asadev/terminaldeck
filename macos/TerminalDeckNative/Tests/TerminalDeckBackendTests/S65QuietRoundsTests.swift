@@ -31,7 +31,7 @@ struct S65QuietRoundsTests {
 
     @Test func aRoundWithNothingChangedReadsNoSourceAndSendsNothing() async throws {
         let service = S26N4Shelf(room: 100), r = try rig({ try await service.handle($0, $1, $2) })
-        r.feed.set("api", (0..<3).map { Self.key("api", $0, "a" + String($0)) }); r.feed.set("browser-tabs", [Self.key("browser-tabs", 9, "b")])
+        r.feed.set("api", (0..<3).map { Self.key("api", $0, "a" + String($0)) }); r.feed.set("signing", [Self.key("signing", 9, "b")])
         _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: true, signal: ["1"])
         #expect(await service.named.count == 4)
         let read = r.feed.reads, sent = await service.offered
@@ -44,7 +44,7 @@ struct S65QuietRoundsTests {
         #expect(r.notes.lines.last?.contains("saved passwords: unchanged") == true)
 
         // One source moved: only that one is read, once, although its list settles for half a minute.
-        r.feed.set("browser-tabs", [Self.key("browser-tabs", 9, "changed")])
+        r.feed.set("signing", [Self.key("signing", 9, "changed")])
         for _ in 0..<3 {
             _ = await r.round.run(throughSeq: "2", from: nil, atLaunch: false, signal: ["b"])
             r.clock.now += BackendCloudShelf.settleMs
@@ -56,6 +56,34 @@ struct S65QuietRoundsTests {
         r.clock.now += BackendCloudShelf.dayMs
         _ = await r.round.run(throughSeq: "3", from: nil, atLaunch: false, signal: ["c"])
         #expect(r.feed.reads == read + 3)
+    }
+
+    /// 31 Dec, SV3: the installed app put the whole list of 862 again at nearly every look, because the AIs kept writing steps
+    /// into the record of releases, which no phone can read there.
+    @Test func aStepWrittenIntoTheRecordOfReleasesPutsNoListAgain() async throws {
+        let service = S26N4Shelf(room: 100), r = try rig({ try await service.handle($0, $1, $2) })
+        r.feed.set("api", (0..<3).map { Self.key("api", $0, "a" + String($0)) })
+        r.feed.set("deployment-history", [Self.key("deployment-history", 0, "step 0")])
+        _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: true, signal: ["0"])
+        let sent = await service.offered
+        #expect(await service.named.count == 3)
+        for step in 1..<4 {
+            r.feed.set("deployment-history", [Self.key("deployment-history", 0, "step " + String(step))])
+            for _ in 0..<2 {
+                r.clock.now += 600_000
+                _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: false, signal: [String(step)])
+            }
+        }
+        #expect(await service.offered == sent)
+        #expect(r.notes.lines.filter { $0.contains("saved passwords: put") }.count == 1)
+        #expect(!r.notes.lines.contains { $0.contains("settling") })
+        // A real password still goes up.
+        r.feed.set("api", (0..<4).map { Self.key("api", $0, "a" + String($0)) })
+        for _ in 0..<2 {
+            r.clock.now += BackendCloudShelf.settleMs
+            _ = await r.round.run(throughSeq: "2", from: nil, atLaunch: false, signal: ["new"])
+        }
+        #expect(await service.named.count == 4)
     }
 
     @Test func aLongListGoesOnFromTheSamePiecesWithoutReadingAgain() async throws {
@@ -95,7 +123,7 @@ struct S65QuietRoundsTests {
     /// The service's own sum (the service `decoded`, `commit`) over the pieces as they are stored there.
     @Test func aListNeverNamesMoreThanTheServiceTakes() throws {
         let big = String(repeating: "x", count: 200_000)
-        var records = (0..<70).map { Self.key("browser-tabs", $0, big + String($0)) }
+        var records = (0..<70).map { Self.key("signing", $0, big + String($0)) }
         records += (100..<140).map { Self.key("api", $0, "small " + String($0)) }
         let items = try #require(BackendCloudShelfSealed.items(records, projectNames: [:])[.savedPasswords])
         let made = try BackendCloudShelfSealed.pieces(.savedPasswords, items: items, sealer: Self.sealer(),

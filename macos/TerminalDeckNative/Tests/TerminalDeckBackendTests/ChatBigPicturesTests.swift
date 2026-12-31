@@ -187,6 +187,7 @@ struct ChatBigPicturesTests {
         try FileManager.default.copyItem(at: URL(fileURLWithPath: source), to: chatFile)
         let original = try NativeRPCValue.parseJSON(Data(contentsOf: chatFile))
         let before = original["events"].elements ?? []
+        let hadInlinePictures = before.contains(where: BackendChatMedia.carriesPicture)
         let script = try Self.stubClaude(in: root)
         let manager = BackendPTYManager(inheritedEnvironment: ["PATH": "/usr/bin:/bin"]) { _ in }
         let chats = BackendSessionChats(manager: manager, directory: root.appendingPathComponent("chats"), publish: { _, _ in },
@@ -208,9 +209,14 @@ struct ChatBigPicturesTests {
         #expect(after.count > before.count)
         for (index, old) in before.enumerated() {
             #expect(after[index]["sequence"] == old["sequence"] && after[index]["kind"] == old["kind"] && after[index]["messageId"] == old["messageId"])
-            if !["toolResult", "toolCall"].contains(old["kind"].string ?? "") { #expect(after[index]["value"] == old["value"], "event \(index) is unchanged") }
+            if !hadInlinePictures || !["toolResult", "toolCall"].contains(old["kind"].string ?? "") { #expect(after[index]["value"] == old["value"], "event \(index) is unchanged") }
         }
-        #expect(try Data(contentsOf: folder.appendingPathComponent("chat.json.pre-media")) == Data(contentsOf: URL(fileURLWithPath: source)), "his original, byte for byte")
+        let backup = folder.appendingPathComponent("chat.json.pre-media")
+        if hadInlinePictures {
+            #expect(try Data(contentsOf: backup) == Data(contentsOf: URL(fileURLWithPath: source)), "his original, byte for byte")
+        } else {
+            #expect(!FileManager.default.fileExists(atPath: backup.path), "already compact history needs no migration backup; every original value is checked above")
+        }
         let size = try Data(contentsOf: chatFile).count
         print("real copy: \(before.count) events, \(try Data(contentsOf: URL(fileURLWithPath: source)).count) -> \(size) bytes, wire \(wire) bytes")
         #expect(size < 3 * 1_048_576)

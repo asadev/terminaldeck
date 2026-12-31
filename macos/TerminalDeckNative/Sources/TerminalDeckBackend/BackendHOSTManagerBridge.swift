@@ -7,6 +7,7 @@ public final class BackendHOSTManagerBridge: @unchecked Sendable {
     public typealias Write = @Sendable (String, Data, Double?) throws -> Void
     public typealias Drain = @Sendable (Int) async throws -> Bool
     private let client: BackendHOSTClient
+    var supportsClaudeTerminalHelper: Bool { client.hello.claudeTerminalHelper == 1 }
     private let writeInput: Write
     private let waitForDrain: Drain
     private let watch: @Sendable (Bool) throws -> Void

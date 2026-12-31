@@ -98,7 +98,7 @@ public final class CloudBrainAgentsStore: @unchecked Sendable {
 
   private static func open(_ file: URL) throws -> OpaquePointer {
     var handle: OpaquePointer?
-    guard sqlite3_open_v2(file.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK,
+    guard sqlite3_open_v2(ArrivalNativeSystemPath.database(file.path), &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK,
           let handle else {
       if let handle { sqlite3_close(handle) }
       throw CloudBrainStoreError.unavailable("The Cloud bookkeeping file could not be opened.")
@@ -109,7 +109,7 @@ public final class CloudBrainAgentsStore: @unchecked Sendable {
   private static func healthy(_ file: URL) -> Bool {
     var handle: OpaquePointer?
     // Read-write without create: a WAL left by a crash is recovered here instead of being taken for damage.
-    guard sqlite3_open_v2(file.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let handle else {
+    guard sqlite3_open_v2(ArrivalNativeSystemPath.database(file.path), &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let handle else {
       if let handle { sqlite3_close(handle) }
       return false
     }

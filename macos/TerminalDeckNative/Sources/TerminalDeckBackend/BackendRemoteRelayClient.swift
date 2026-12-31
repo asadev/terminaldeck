@@ -108,7 +108,8 @@ public actor BackendRemoteRelayClient {
     private var reason: String?
     private var retryAt: Double?
     private var channels: [Data: Channel] = [:]
-    private var mcpPending: [Data: Task<Void, Never>] = [:]
+    private struct PendingCall { let task: Task<Void, Never>, caller: BackendMCPCancellation }
+    private var mcpPending: [Data: PendingCall] = [:]
     /// What this connection last told the relay about serving MCP (nil: nothing yet on this connection).
     private var mcpTeller = BackendRelayTeller<BackendRelayMCPServing.Word>()
     private var queuedBytes = 0
@@ -492,7 +493,8 @@ public actor BackendRemoteRelayClient {
             channels[packet.channel]?.chain = task
         case 3: await closeChannel(packet.channel)
         case 0x10: await mcpRequest(packet.channel, payload: packet.payload)
-        case 0x12: mcpPending.removeValue(forKey: packet.channel)?.cancel()
+        case 0x12: // The caller has gone: what still runs for it ends too. (A dropped link says nothing about the caller.)
+            if let call = mcpPending.removeValue(forKey: packet.channel) { call.caller.cancel(); call.task.cancel() }
         case 0x21, 0x23:
             if host != nil {
                 let type = packet.type, channel = packet.channel, payload = packet.payload
@@ -626,9 +628,10 @@ public actor BackendRemoteRelayClient {
         guard let request = BackendRelayPacketCodec.decodeMCPRequest(payload), request.body.count <= BackendRelayPacketCodec.maximumMCPRequestBytes else {
             return mcpRefuse(id, Self.mcpUnreadable, epoch: epoch)
         }
-        mcpPending[id] = Task { [weak self] in
+        let caller = BackendMCPCancellation()
+        let task = Task { [weak self] in
             do {
-                let result = try await mcp(request.head, request.body)
+                let result = try await BackendRelayCaller.$gone.withValue(caller) { try await mcp(request.head, request.body) }
                 try Task.checkCancellation()
                 await self?.mcpReply(id, response: result.body.count <= BackendRelayPacketCodec.maximumMCPResponseBytes ? result : Self.mcpTooLarge, epoch: epoch)
             } catch {
@@ -637,6 +640,7 @@ public actor BackendRemoteRelayClient {
             }
             await self?.finishMCP(id)
         }
+        mcpPending[id] = PendingCall(task: task, caller: caller)
     }
     private func finishMCP(_ id: Data) { mcpPending[id] = nil }
     static let mcpBusy = mcpProblem(429, "This computer is busy with other calls. Try again in a moment.")
@@ -721,7 +725,7 @@ public actor BackendRemoteRelayClient {
         // what that one opens is not this one's to clear.
         let closing = Array(channels.values)
         channels = [:]
-        for task in mcpPending.values { task.cancel() }; mcpPending = [:]
+        for call in mcpPending.values { call.task.cancel() }; mcpPending = [:]
         if host != nil { await BackendRCVRelayLink.shared.closed() } // RCV
         // A reset (retrying): a connection whose direct link is up carries on (`closed`, §11.4). Stopped on purpose
         // (remote access off, the app quitting): every connection ends, links included.

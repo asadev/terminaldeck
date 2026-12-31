@@ -85,7 +85,10 @@ public struct BackendGitService: Sendable {
     }
     /// A changed file whose lines an access key does not get; the file itself may be gone already.
     func closedToKey(root: String, relative: String, context: NativeRPCContext) async throws -> Bool {
-        let written = root + "/" + relative
+        var written = root + "/" + relative, isFolder: ObjCBool = false
+        // git names an untracked folder, not its files, and a folder is not judged by its own name ("reset-password"). Of one
+        // its diff against /dev/null can show a single file: the one named "null".
+        if FileManager.default.fileExists(atPath: written, isDirectory: &isFolder), isFolder.boolValue { written += written.hasSuffix("/") ? "null" : "/null" }
         let real = try? BackendFilesystemAuthority.canonical(URL(fileURLWithPath: written), mustExist: false).path
         return try await authority.closedToKey([written, real ?? written], context: context)
     }

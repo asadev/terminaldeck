@@ -67,6 +67,7 @@ public actor BackendCloudAccountOutboxFactory: CloudOutboxPort {
     public func abandonUnpublishedSetup() async throws { try await resolve().abandonUnpublishedSetup() }
     public func retryParked(domains: Set<String>) async throws { try await resolve().retryParked(domains: domains) }
     public func cloudReceipt(operationId: String) async throws -> CloudOperationReceipt? { try await resolve().cloudReceipt(operationId: operationId) }
+    public func cloudReceived(operationIds: [String]) async throws -> Set<String> { try await resolve().cloudReceived(operationIds: operationIds) }
     public func outboxIdentity() async throws -> String { try await resolve().outboxIdentity() }
     public func contextReady(projectId: String, sources: Set<String>) async throws -> CloudContextReady {
         try await resolve().contextReady(projectId: projectId, sources: sources)

@@ -14,6 +14,7 @@ private actor MigrationCostSecrets: CloudSecretsLogicalStore {
   var arrivals: [String] = []
   func seed(_ records: [CloudSecretRecord]) { rows = Dictionary(uniqueKeysWithValues: records.map { ($0.recordId, $0) }) }
   func capture() -> [CloudSecretRecord] { fullReads += 1; return Array(rows.values) }
+  func drop(_ ids: [String]) { for id in ids { rows[id] = nil } }
   func capture(recordIds: Set<String>) -> [CloudSecretRecord] { recordIds.compactMap { rows[$0] } }
   func validate(_ record: CloudSecretRecord) {}
   func merge(_ record: CloudSecretRecord) throws -> CloudApplyStatus {
@@ -64,7 +65,7 @@ extension MigrationLiveShapeTests {
       payload: payload, payloadHash: BackendCloudBrainMemoryHash.bytes(try CloudWire.canonical(payload)))
   }
 
-  @Test func incomingFileChecksOnlyItsOwnRemovalAndAFullCaptureStillChecksAllFiles() async throws {
+  @Test func incomingFileChecksOnlyItsOwnRemovalAndAFullCaptureStillChecksEveryFileItDidNotFind() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("migration-missing-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let store = MigrationCostSecrets(), checks = MigrationMissingChecks()
@@ -83,9 +84,12 @@ extension MigrationLiveShapeTests {
     #expect(Set(targeted).count == 401)
     #expect(await store.attempts()["missing"] == nil, "a locally removed target still stays removed")
     let seconds = Date().timeIntervalSince(began)
+    // A full inventory finds the files itself (28 Dec); every unmarked one it did not find is asked for, and only those.
+    let gone = (0..<400).filter { $0 % 4 == 0 }.map { "file-" + String($0) }
+    await store.drop(gone)
     _ = try await owner.capture()
     let full = await checks.take()
-    #expect(full.count == 400, "full inventories still check all unmarked files")
+    #expect(full.count == gone.count && Set(full) == Set(gone), "full inventories still check every unmarked file they did not find")
     print("live-shape removal checks: 401 incoming files, 401 checks instead of 160801; \(seconds) seconds")
   }
 

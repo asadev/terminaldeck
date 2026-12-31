@@ -48,6 +48,25 @@ final class CloudSyncS64SettledWalkTests: XCTestCase, @unchecked Sendable {
   private func marked(_ store: CloudSyncStore) throws -> [String] { try store.rows("SELECT opId FROM record_stubs ORDER BY opId").map { String(decoding: $0[0], as: UTF8.self) } }
   private func walk(_ store: CloudSyncStore) throws -> CloudSyncSettledWalk { try XCTUnwrap(try store.value(CloudSyncStore.settledWalkKey)) }
 
+  /// Idle load (31 Dec): the confirmed records are counted whole once a run; the answer is always the table's own count.
+  func testTheConfirmedRecordsAreCountedFromWhereTheLastCountStopped() throws {
+    let root = try scratch(), store = try open(root)
+    func whole() throws -> Int { Int(String(decoding: try store.rows("SELECT count(*) FROM verified_ops")[0][0], as: UTF8.self)) ?? -1 }
+    XCTAssertEqual(try store.verifiedCount(), 0)
+    for index in 0..<5 { try add(store, "a-\(index)") }
+    XCTAssertEqual(try store.verifiedCount(), 5)
+    XCTAssertEqual(try store.verifiedCount(), 5)
+    // One that is there already is not counted twice; one taken back with its change is not counted at all.
+    try store.execute("INSERT OR IGNORE INTO verified_ops(opId) VALUES (?)", [Data("a-1".utf8)])
+    struct Stop: Error {}
+    XCTAssertThrowsError(try store.transaction { try add(store, "b-1"); XCTAssertEqual(try store.verifiedCount(), 6); throw Stop() })
+    XCTAssertEqual(try store.verifiedCount(), 5)
+    for index in 0..<3 { try add(store, "c-\(index)") }
+    XCTAssertEqual(try store.verifiedCount(), 8)
+    XCTAssertEqual(try whole(), 8)
+    XCTAssertEqual(try open(root).verifiedCount(), 8, "a new start counts whole")
+  }
+
   func testAnOrdinaryStepLooksAtTheNewRowsOnly() throws {
     let store = try open(scratch())
     try store.transaction { for index in 0..<1_300 { try add(store, "old-\(index)") } }
@@ -146,6 +165,8 @@ final class CloudSyncS64SettledWalkTests: XCTestCase, @unchecked Sendable {
     }
     let old = try open(scratch()), new = try open(scratch())
     try build(old); try build(new)
+    // 31 Dec (row 27): a left-out record leaves its content too, read back or not; the old walk took only read-back ones.
+    try old.execute("INSERT OR IGNORE INTO verified_ops(opId) SELECT opId FROM outbox WHERE state='left-out'")
     try oldWalk(old)
     try new.stubSettledRecords(now: start)
     let content = "SELECT opId,bytes FROM records ORDER BY opId"

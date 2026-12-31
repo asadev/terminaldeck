@@ -25,17 +25,14 @@ final class BackendDeckCoreCatalogueDispatchTests: XCTestCase {
         XCTAssertEqual(failed["attentionReason"], .string("process-failed"))
         XCTAssertEqual(BackendDeckCoreAttention.status(exitCode: 0, live: "input"), "exited", "terminal exits keep their existing meaning")
     }
-    func testCodexChatDropsIndependentDoesNotBypassWorkingFolderGuard() throws {
+    func testASecondSessionInOneFolderStartsWithANoteAboutTheFirst() throws {
         let surface = BackendDeckCoreCatalogueDispatchTestSurface()
         surface.sessions = [surface.session(id: "mine", cwd: "/work")]
         let args = Rules.object([("cwd", .string("/work")), ("projectId", .string("independent"))])
-        XCTAssertThrowsError(try Builtins.checkStart(surface: surface, context: context(started: ["mine"]), arguments: args)) { error in
-            XCTAssertTrue(error.localizedDescription.contains("does not give it a separate folder"))
-            XCTAssertTrue(error.localizedDescription.contains("separate git worktree"))
-            XCTAssertTrue(error.localizedDescription.contains("wait for it to finish"))
-        }
+        let note = try Builtins.checkStart(surface: surface, context: context(started: ["mine"]), arguments: args)
+        XCTAssertTrue(note?.contains("mine") == true)
         surface.sessions[0] = surface.sessions[0].setting("exitCode", .number(0))
-        XCTAssertNoThrow(try Builtins.checkStart(surface: surface, context: context(started: ["mine"]), arguments: args))
+        XCTAssertNil(try Builtins.checkStart(surface: surface, context: context(started: ["mine"]), arguments: args))
     }
     func testMissingDependenciesFailInsteadOfReturningEmptySuccess() async throws {
         let surface = BackendDeckCoreCatalogueDispatchTestSurface()
@@ -75,12 +72,12 @@ final class BackendDeckCoreCatalogueDispatchTests: XCTestCase {
         XCTAssertThrowsError(try Builtins.requireStartableFolder(surface: surface, caller: caller, path: "/work-other"))
         XCTAssertThrowsError(try Builtins.requireKnownFolder(surface, path: "/private/secret"))
     }
-    func testStartRefusesAppStorageSameFolderAndFiveSessionCeiling() throws {
+    func testStartRefusesAppStorageAndFiveSessionCeilingButNotTheSameFolder() throws {
         let surface = BackendDeckCoreCatalogueDispatchTestSurface()
         surface.projects = ["/state/work", "/work"]
         XCTAssertThrowsError(try Builtins.checkStart(surface: surface, context: context(), arguments: .object([.init("cwd", .string("/state/work"))])))
         surface.sessions = [surface.session(id: "mine", cwd: "/work")]
-        XCTAssertThrowsError(try Builtins.checkStart(surface: surface, context: context(started: ["mine"]), arguments: .object([.init("cwd", .string("/work"))])))
+        XCTAssertNoThrow(try Builtins.checkStart(surface: surface, context: context(started: ["mine"]), arguments: .object([.init("cwd", .string("/work"))])))
         surface.sessions = (0..<5).map { surface.session(id: "s\($0)", cwd: "/other\($0)") }
         XCTAssertThrowsError(try Builtins.checkStart(surface: surface, context: context(started: Set((0..<5).map { "s\($0)" })), arguments: .object([.init("cwd", .string("/work"))])))
         surface.sessions = []

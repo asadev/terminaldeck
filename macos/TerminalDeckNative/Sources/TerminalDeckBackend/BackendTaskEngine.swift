@@ -566,9 +566,9 @@ public actor BackendTaskEngine: BackendTaskExecuting {
             catch {
                 if arrivalRemovals[id] != nil { return }
                 let message = error.localizedDescription
-                if message.contains("already have a session running in") || message.contains("sessions running, which is the limit") {
+                if message.contains("sessions running, which is the limit") {
                     _ = try await store.update(id, patch: fields([("process", .string("queued"))]))
-                    if message.contains("sessions running, which is the limit"), let oldest = try await store.all().filter({ $0.sessionID != nil && $0.value["keepOpenUntil"].number != nil && $0.value["keepAliveUntilClose"].bool != true }).min(by: { ($0.value["keepOpenUntil"].number ?? 0) < ($1.value["keepOpenUntil"].number ?? 0) }) { try await close(oldest.id) }
+                    if let oldest = try await store.all().filter({ $0.sessionID != nil && $0.value["keepOpenUntil"].number != nil && $0.value["keepAliveUntilClose"].bool != true }).min(by: { ($0.value["keepOpenUntil"].number ?? 0) < ($1.value["keepOpenUntil"].number ?? 0) }) { try await close(oldest.id) }
                 } else if !stopped, let setup = error as? NativeRPCError, setup.code == "setup-needed", let file = setup.details["briefFile"].string, try await record(id).sessionID != nil {
                     // FORK-TASKS (c): Claude Code's own first-run, sign-in or folder-trust screen. Nothing is typed into
                     // it and the task is not failed: it waits, and starts by itself once the session shows its prompt.

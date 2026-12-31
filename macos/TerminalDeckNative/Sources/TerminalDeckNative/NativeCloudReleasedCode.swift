@@ -41,7 +41,12 @@ enum NativeCloudReleasedCode {
       recover: { project, folder, package, scratch, current in
         _ = try await actions.recoverCloudCode(projectID: project, folder: folder, package: package, scratch: scratch, current: current)
       }, allowed: { NativeCloudSyncChoices.isOn(.codeBackup, dataRoot: dataRoot)
-        && NativeCloudLaunch.memoryChoice(dataRoot: dataRoot, subjectHash: context.subjectHash) != false }, lifetime: lifetime)
+        && NativeCloudLaunch.memoryChoice(dataRoot: dataRoot, subjectHash: context.subjectHash) != false }, lifetime: lifetime,
+      carried: { root in
+        guard CloudProjectFoldersRules.isOn(),
+          NativeCloudBrainRegistration.rowsHere(dataRoot).contains(CloudProjectFoldersRules.inventoryRow) else { return nil }
+        return CloudProjectFoldersRules.carried(in: root)
+      })
   }
 }
 

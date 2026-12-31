@@ -44,12 +44,14 @@ final class BackendCloudBootFilesLooks {
         fileprivate let settled: Int64
         fileprivate init(place: String, before: [String: Verdict], settled: Int64) { self.place = place; self.before = before; self.settled = settled }
 
+        /// Whether this path had an answer at an earlier look (made with these same rules): the path itself is allowed.
+        func has(_ relative: String) -> Bool { before[relative] != nil }
         /// The earlier answer for the file that stands under this name now, when it is still the same file. nil: read it.
         func known(_ folder: Int32, _ name: String, relative: String, kind: CloudBootFilesPlaceKind) -> Verdict? {
             guard let held = before[relative] else { return nil }
             var info = stat()
             // The same conditions as a read (`BackendCloudBootFilesDisk.read`): a plain file with one name, never a link.
-            guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+            guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0, (info.st_mode & S_IFMT) == S_IFREG, BackendCloudBootFilesDisk.oneName(info),
                   Stamp(info) == held.stamp else { return nil }
             if held.accepted, held.secret == nil, CloudBootFilesRules.secretChecked(kind: kind, relative: relative)
                 || CloudBootFilesRules.privateWork(kind: kind, relative: relative) { return nil }
@@ -69,7 +71,7 @@ final class BackendCloudBootFilesLooks {
     var settleNanoseconds: Int64 = 2_000_000_000
 
     /// What the answers were made with: the app's build and every secret pattern. Raise the first word when a rule that
-    /// the patterns do not show changes inside one build.
+    /// the patterns do not show (also one about paths, `CloudBootFilesRules.refusal`) changes inside one build.
     static let rules: String = {
         let app = ["CFBundleShortVersionString", "CFBundleVersion"].map { Bundle.main.infoDictionary?[$0] as? String ?? "" }
         let patterns = BackendSharedRedact.compiledRules.map { String($0.options.rawValue) + " " + $0.pattern }
@@ -139,7 +141,7 @@ final class BackendCloudBootFilesLooks {
     static func current(_ held: Verdict?, root: URL, relative: String) -> Verdict? {
         guard let held else { return nil }
         var info = stat()
-        guard lstat(root.path + "/" + relative, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+        guard lstat(root.path + "/" + relative, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, BackendCloudBootFilesDisk.oneName(info),
               Stamp(info) == held.stamp else { return nil }
         return held
     }

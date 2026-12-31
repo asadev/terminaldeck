@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import TerminalDeckNativeCore
 
@@ -44,6 +45,10 @@ extension BackendCloudBootFiles {
         if known.hash == row.text(2) { here += 1; bytes += known.stamp.size } else { waiting.insert(key) }
         continue
       }
+      // 31 Dec (idle load): a file that is not there needs no reading; before, every folder on the way to it was listed,
+      // for each of the thousands of placed files he no longer has here.
+      var info = stat()
+      if lstat(place.root.path + "/" + row.text(1), &info) != 0, errno == ENOENT || errno == ENOTDIR { waiting.insert(key); continue }
       switch BackendCloudBootFilesDisk.read(root: place.root, relative: row.text(1)) {
       case .file(let data) where BackendCloudBrainMemoryHash.bytes(data) == row.text(2):
         here += 1

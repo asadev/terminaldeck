@@ -28,7 +28,9 @@ enum NativeCompositionDeckToolsUI {
     /// The `BackendDeckToolsAppUIService` the deck tools are built with.
     nonisolated static func service() -> BackendCompositionDeckToolsAppUI {
         BackendCompositionDeckToolsAppUI(list: { try await NativeCompositionDeckToolsUI.list() },
-                                         perform: { kind, target in try await NativeCompositionDeckToolsUI.perform(kind: kind, target: target) })
+                                         perform: { kind, target, thisComputerOnly in
+                                             try await NativeCompositionDeckToolsUI.perform(kind: kind, target: target, thisComputerOnly: thisComputerOnly)
+                                         })
     }
 
     /// `BackendCompositionFiles.Dependencies.showProject` — sessions-lane.ts:219
@@ -61,20 +63,54 @@ enum NativeCompositionDeckToolsUI {
             guard listed.insert(id).inserted else { continue }
             commands.append(.object([.init("id", .string(id)), .init("title", .string(command.title)), .init("group", .string("Menu"))]))
         }
-        return BackendUIGMemoryDiscovery.uiListing(listing.setting("commands", .array(commands)))
+        // 31 Dec: the More pages (Screens, Cloud, Projects…) and the native window's own session rows; the page knows neither.
+        for more in Sidebar21MCP.pages() {
+            guard let id = NativeWindowCommand.id(forPage: more.id), listed.insert(id).inserted else { continue }
+            commands.append(.object([.init("id", .string(id)), .init("title", .string(more.title)), .init("group", .string("View"))]))
+        }
+        var sessions = listing["sessions"].elements ?? []
+        var rows = Set(sessions.compactMap { $0["id"].string })
+        for row in AppModel.shared.visibleSidebar?.allItems ?? [] where row.kind == .session && !row.isHeld && rows.insert(row.id).inserted {
+            sessions.append(.object([.init("id", .string(row.id)), .init("title", .string(row.title))]))
+        }
+        return BackendUIGMemoryDiscovery.uiListing(listing.setting("commands", .array(commands)).setting("sessions", .array(sessions)))
     }
 
-    /// ui-bridge.ts `do({ kind, target })`; a menu-only action runs as its menu item does.
-    static func perform(kind: String, target: String) async throws -> NativeRPCValue? {
+    /// ui-bridge.ts `do({ kind, target })`; a menu-only action runs as its menu item does. 31 Dec: what the native
+    /// window owns runs there, and "done" is said only for a change that can be seen (NativeWindowCommands).
+    static func perform(kind: String, target: String, thisComputerOnly: Bool = false) async throws -> NativeRPCValue? {
         guard kind != "run" || UIGMemoryVisibility.showsCommand(target) else {
             throw NativeRPCError(code: "unavailable", message: UIGMemoryVisibility.unavailableTitle)
         }
-        if kind == "run", let command = nativeCommand(target) {
-            guard mainPage() != nil else { return nil }
-            AppCommandRunner.perform(command, model: AppModel.shared)
-            return .object([.init("ok", .bool(true)), .init("did", .string("ran \(target)"))])
+        guard mainPage() != nil else { return nil }
+        if kind == "focus" { return await NativeWindowCommands.focus(target) }
+        if kind == "run", let command = NativeWindowCommand.of(target) {
+            guard CloudSubscriptionOffers.shared.showsCommand(target) else { return NativeWindowCommands.refused("\(target) is not available here.") }
+            let listed = try await list()?["commands"].elements?.first { $0["id"].string == target }
+            guard listed?["enabled"].bool != false else {
+                _ = await NativeWindowCommands.run(.page("store"))
+                return NativeWindowCommands.refused("\(listed?["title"].string ?? target) is switched off on this Mac. It is switched on in the Store.")
+            }
+            return await NativeWindowCommands.run(command, thisComputerOnly: thisComputerOnly)
         }
-        return try await call(kind: kind, target: target)
+        let before = NativeWindowCommands.look()
+        let answer: NativeRPCValue
+        if kind == "run", let command = nativeCommand(target) {
+            AppCommandRunner.perform(command, model: AppModel.shared)
+            answer = NativeWindowCommands.done("ran \(target)")
+            if case .openURL = command.action { return answer } // opens in the person's own browser, outside this window
+        } else {
+            guard let said = try await call(kind: kind, target: target) else { return nil }
+            guard said["ok"].bool == true else { return said }
+            answer = said
+        }
+        if kind == "settings" || ["app.preferences", "app.about", "app.setup"].contains(target) {
+            // Hoot's and the Browser's settings are places of their own, not pages of the Settings window.
+            if ["copilot", "hoot", "browser", "scraping"].contains(target), await NativeWindowCommands.settled({ NativeWindowCommands.look() != before }) { return answer }
+            return await NativeWindowCommands.settings(answer["did"].string ?? "opened Settings", section: nil)
+        }
+        if await NativeWindowCommands.settled({ NativeWindowCommands.look() != before }) { return answer }
+        return NativeWindowCommands.unseen("The window took \(target), but nothing on screen changed. Check what it was meant to do before trying it again.")
     }
 
     static func call(kind: String, target: String) async throws -> NativeRPCValue? {

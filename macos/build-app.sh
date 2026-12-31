@@ -50,7 +50,8 @@ BUILD=(swift build -c release --build-system swiftbuild --arch "$(uname -m)" --p
 if [ -n "${TD_BUILD_BIN_DIR:-}" ]; then
   BIN_DIR="$TD_BUILD_BIN_DIR"
 else
-  "${BUILD[@]}" -Xlinker -platform_version -Xlinker macos -Xlinker "$MIN_OS" -Xlinker "$SDK_VERSION"
+  # -S: the linker leaves out its debug records; they carried the build machine's folder names into the public app.
+  "${BUILD[@]}" -Xlinker -S -Xlinker -platform_version -Xlinker macos -Xlinker "$MIN_OS" -Xlinker "$SDK_VERSION"
   BIN_DIR="$("${BUILD[@]}" --show-bin-path)"
 fi
 [ -x "$BIN_DIR/$EXE" ] || { echo "error: $BIN_DIR/$EXE was not built" >&2; exit 1; }

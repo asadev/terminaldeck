@@ -19,7 +19,7 @@ public actor BackendMacAppHandoffOpenShim {
     public static let directoryName = "shim"
     private let files: any BackendMacAppHandoffShimFiles
     private var installed: BackendMacAppHandoffShimInstalled?
-    /// Why `pkill`, `killall` or the login shells' files could not be written; `open` works without them.
+    /// Why `pkill`, `killall`, `sudo` or the login shells' files could not be written; `open` works without them.
     public private(set) var stopGuardProblem: String?
     public init(files: any BackendMacAppHandoffShimFiles) { self.files = files }
     public static func directory(_ dataRoot: String) -> String { URL(fileURLWithPath: dataRoot).appendingPathComponent(directoryName).path }
@@ -38,12 +38,16 @@ public actor BackendMacAppHandoffOpenShim {
             for tool in BackendMacAppStopGuardScript.Tool.allCases {
                 try await files.write(folder + "/" + tool.rawValue, text: BackendMacAppStopGuardScript.make(tool, dataRoots: roots), mode: 0o755)
             }
+            try await files.write(folder + "/sudo", text: BackendMacAppStopGuardScript.sudo(shim: folder), mode: 0o755)
             let shell = BackendMacAppLoginShellScript.directory(shim: folder); try await files.makeDirectory(shell)
             for file in BackendMacAppLoginShellScript.files(shim: folder) { try await files.write(shell + "/" + file.name, text: file.text, mode: 0o644) }
+            let paths = BackendMacAppLoginShellScript.pathFiles(shim: folder), root = BackendMacAppLoginShellScript.paths(shim: folder)
+            if !paths.isEmpty { for folder in ["/etc/paths.d", "/etc/manpaths.d"] { try await files.makeDirectory(root + folder) } }
+            for file in paths { try await files.write(root + "/" + file.name, text: file.text, mode: 0o644) }
         } catch { stopGuardProblem = error.localizedDescription }
         let result = BackendMacAppHandoffShimInstalled(directory: folder, browser: path); installed = result; return result
     }
-    /// Only `open` goes: it needs the app. `pkill`, `killall` and the login shells' files stay for the sessions that live on in the host.
+    /// Only `open` goes: it needs the app. `pkill`, `killall`, `sudo` and the login shells' files stay for the sessions that live on in the host.
     public func remove(dataRoot: String) async throws { installed = nil; try await files.remove(Self.directory(dataRoot) + "/open") }
 }
 

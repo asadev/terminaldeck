@@ -55,6 +55,9 @@ public enum BackendCloudChats {
     /// instead of sending the same bytes again at the next round.
     public static let refusedWaitMs: Int64 = 600_000
     public static let refusedWaitMaxMs: Int64 = 3_600_000
+    /// The service cannot read ONE chat's record (`chat_unreadable`): that chat alone waits, a minute doubling to a day.
+    public static let unreadableWaitMs: Int64 = 60_000
+    public static let unreadableWaitMaxMs: Int64 = 86_400_000
 
     // MARK: The list row (contract §1, the Mac's own list)
 
@@ -104,6 +107,17 @@ public enum BackendCloudChats {
         public var row: Row
         public var source: Source
         public init(row: Row, source: Source) { self.row = row; self.source = source }
+    }
+
+    /// The old list date was the host's last-activity value (with its kept/creation fallback). Cloud's Changed column needs
+    /// the conversation's last write, including output written while a different tab is selected.
+    public static func dated(_ listed: Listed) -> Listed {
+        var made = listed
+        let files = [listed.source.raw, listed.source.snap].compactMap { $0 } + listed.source.tools
+        if let changed = files.compactMap({ look($0)?.mtime }).max() {
+            made.row.lastUsedAt = Int64(changed * 1000)
+        }
+        return made
     }
 
     /// The side panel's states in the contract's words (BackendRemoteHost's phone status).
@@ -219,6 +233,12 @@ extension BackendCloudChats {
         guard let values = try? FileManager.default.attributesOfItem(atPath: url.path),
               (values[.type] as? FileAttributeType) == .typeRegular, let size = (values[.size] as? NSNumber)?.int64Value else { return nil }
         return (size, (values[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+    }
+    /// Its size alone, asked of the disk directly: the catch-up asks it of every history and tool file every minute.
+    static func size(_ url: URL) -> Int64? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Int64(info.st_size)
     }
     /// `count` bytes from `offset` (fewer at the end), read through a handle: a history is never loaded whole.
     static func read(_ url: URL, from offset: Int64, count: Int) -> Data? {
@@ -434,7 +454,9 @@ public actor BackendCloudChatsUploader {
 
     let send: Send
     let directory: URL?
-    public private(set) var state: State
+    public private(set) var state: State { didSet { unsaved = true } }
+    /// Whether `state` was touched since it was last written (`save`).
+    private var unsaved = true
     public private(set) var missing = false
     /// `chats_full` (a cap the service was given): nothing more goes up until the next launch. Never silent on the
     /// service's side; here it only stops trying.
@@ -456,6 +478,29 @@ public actor BackendCloudChatsUploader {
         refusedUntil = clock() + refusedWait
         CloudSyncDiagnostics.shared.info("chats: the Cloud refused POST /v1" + path + " (" + String(status) + (code.map { " " + $0 } ?? "")
             + "); chats wait " + String(refusedWait / 60_000) + " min before the next try")
+    }
+    /// 31 Dec (SV1): what the service answered `chat_unreadable` for, by session and stream. The same bytes went again every
+    /// ~30 s for ever; now that stream waits, a minute doubling to a day, and no other chat waits with it. A change of the
+    /// chat (`mark`), any other answer, a move to another Mac or a new launch starts fresh.
+    var unreadable: [String: [String: (mark: String, wait: Int64, until: Int64)]] = [:]
+    func mark(_ session: String, _ name: String) -> String {
+        let held = stream(session, name)
+        return "\(held.gen)|\(held.length)|\(held.pieced)|\(held.seenSize)|\(held.seenMtime)"
+    }
+    func waits(_ session: String, _ name: String, mark now: String? = nil) -> Bool {
+        guard let held = unreadable[session]?[name], held.mark == now ?? mark(session, name) else { return false }
+        return clock() < held.until
+    }
+    func answered(_ session: String, _ name: String, code: String?, mark now: String? = nil) {
+        guard code == "chat_unreadable" else { unreadable[session]?[name] = nil; return }
+        let current = now ?? mark(session, name), before = unreadable[session]?[name]
+        let wait = before?.mark == current ? min((before?.wait ?? 0) * 2, BackendCloudChats.unreadableWaitMaxMs) : BackendCloudChats.unreadableWaitMs
+        unreadable[session, default: [:]][name] = (current, wait, clock() + wait)
+        // Once, not at every try.
+        if before == nil {
+            CloudSyncDiagnostics.shared.info("chats: the Cloud cannot read its record of chat " + session + " (" + name
+                + "); this chat waits longer each time, up to a day, the others go on")
+        }
     }
     /// Files the catch-up still has to send (for the status line), by the last look.
     public private(set) var sourceBytes: Int64 = 0
@@ -510,8 +555,12 @@ public actor BackendCloudChatsUploader {
     }
     func save() {
         guard let directory else { return }
+        let file = directory.appendingPathComponent("state.json", isDirectory: false)
+        // Idle load (31 Dec): every round, every 30 seconds, encoded and wrote the whole file (1.2 MB) with nothing new in it.
+        guard unsaved || !FileManager.default.fileExists(atPath: file.path) else { return }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        if let data = try? JSONEncoder().encode(state) { try? data.write(to: directory.appendingPathComponent("state.json"), options: .atomic) }
+        // Not written (a full disk): it stays unsaved, and the next save tries again.
+        if let data = try? JSONEncoder().encode(state), (try? data.write(to: file, options: .atomic)) != nil { unsaved = false }
     }
 
     // MARK: The readable copy's open tail (kept on disk until it is closed into a piece)
@@ -756,7 +805,8 @@ public actor BackendCloudChatsUploader {
     /// One look at every listed session (about every 30 s): ONE call carries this Mac's list when it changed (at most
     /// every 15 s, and once at launch) and every stream's new bytes; then tails due are closed and quiet app chats'
     /// files go up. Nothing grew and the list is the same: nothing is sent.
-    public func round(_ listed: [BackendCloudChats.Listed]) async -> Outcome {
+    public func round(_ input: [BackendCloudChats.Listed]) async -> Outcome {
+        let listed = input.map(BackendCloudChats.dated)
         guard !missing else { return .missing }
         guard !full else { return .later }
         guard clock() >= refusedUntil else { return .later }
@@ -787,7 +837,7 @@ public actor BackendCloudChatsUploader {
             var jobs: [(String, Job)] = []
             if item.source.readable != nil { jobs.append(("read", .read)) }
             if let raw = item.source.raw {
-                total += BackendCloudChats.look(raw)?.size ?? 0
+                total += BackendCloudChats.size(raw) ?? 0
                 jobs.append(("raw", .file("raw", raw, item.source.readable == .gemini ? BackendCloudChats.geminiQuietMs : 0)))
             }
             if !session.noTools {
@@ -801,6 +851,7 @@ public actor BackendCloudChatsUploader {
                 }
                 switch look {
                 case .part(let plan):
+                    if waits(id, name) { continue }
                     // Each part gzip-compressed on its own; the body stays under the service's 8 MiB a call.
                     guard let gz = BackendCloudChats.gzip(plan.bytes)?.base64EncodedString(), gz.utf8.count + 512 <= budget else { continue }
                     budget -= gz.utf8.count + 512
@@ -821,7 +872,7 @@ public actor BackendCloudChatsUploader {
                                      introduce: listDue ? introduce.map(\.sessionId) : [], close: listDue ? closing : [])
             if outcome == .missing { return .missing }
         }
-        state.listed = listed.count
+        if state.listed != listed.count { state.listed = listed.count }
         // Tails due: 4 MiB raw (1 MiB readable), 64 parts, 10 minutes without growth, or a big addition waiting.
         for item in listed {
             let id = item.row.sessionId
@@ -864,6 +915,7 @@ public actor BackendCloudChatsUploader {
             }
             for part in decoded?.parts ?? [] {
                 guard let plan = plans.first(where: { $0.session == part.session && $0.stream == part.stream }) else { continue }
+                answered(plan.session, plan.stream, code: part.ok == true ? nil : part.code)
                 if part.ok == true { commit(plan, have: part.have); continue }
                 switch part.code {
                 case "chat_offset", "old_gen":
@@ -876,6 +928,7 @@ public actor BackendCloudChatsUploader {
                 case "too_many_streams": var held = state.sessions[plan.session] ?? Session(); held.noTools = true; state.sessions[plan.session] = held
                 case "piece_needed": closeSoon.insert(key(plan.session, plan.stream))
                 case "chats_full": full = true
+                case "chat_unreadable": continue // this chat waits (`answered`, above)
                 default: continue // bad_bytes or a code this build does not know: the same bytes are planned again next tick
                 }
             }
@@ -891,7 +944,7 @@ public actor BackendCloudChatsUploader {
     func close(_ session: String, _ name: String, _ item: BackendCloudChats.Listed?) async -> Bool {
         let held = stream(session, name)
         let size = held.tail.reduce(0, +)
-        guard size > 0, !busy.contains(key(session, name)) else { return false }
+        guard size > 0, !busy.contains(key(session, name)), !waits(session, name) else { return false }
         let bytes: Data?
         if name == "read" {
             bytes = spool(session).flatMap { try? Data(contentsOf: $0) }
@@ -921,6 +974,7 @@ public actor BackendCloudChatsUploader {
         switch answer {
         case .ok(let reply):
             refusedWait = 0
+            answered(session, name, code: nil)
             let decoded = try? JSONDecoder().decode(PieceAnswer.self, from: reply)
             now.pieced = decoded?.pieced ?? (held.pieced + Int64(bytes.count))
             now.pieces = (decoded?.index).map { $0 + 1 } ?? (held.pieces + 1)
@@ -939,7 +993,9 @@ public actor BackendCloudChatsUploader {
             save()
             return true
         case .refused(let status, let code, _):
+            answered(session, name, code: code)
             switch code {
+            case "chat_unreadable": break // this chat waits, not every chat
             case "binned": var s = state.sessions[session] ?? Session(); s.binned = true; state.sessions[session] = s
             case "not_yours": var s = state.sessions[session] ?? Session(); s.notYours = true; state.sessions[session] = s; movedAway(session, nil)
             case "chats_full": full = true
@@ -964,10 +1020,10 @@ public actor BackendCloudChatsUploader {
         let order = listed.sorted { $0.row.lastUsedAt > $1.row.lastUsedAt }
         for item in order where item.source.readable == .claude || item.source.readable == .codex {
             let id = item.row.sessionId
-            guard let session = state.sessions[id], !session.binned, !session.notYours, !busy.contains(key(id, "read")),
-                  let file = item.source.raw, let seen = BackendCloudChats.look(file) else { continue }
+            guard let session = state.sessions[id], !session.binned, !session.notYours, !busy.contains(key(id, "read")), !waits(id, "read"),
+                  let file = item.source.raw, let size = BackendCloudChats.size(file) else { continue }
             let held = stream(id, "read")
-            guard held.source == file.path, seen.size - held.sourceOffset > Int64(BackendCloudChats.partRawBytes) else { continue }
+            guard held.source == file.path, size - held.sourceOffset > Int64(BackendCloudChats.partRawBytes) else { continue }
             let before = held.sourceOffset
             switch lookRead(id, item, now: now, catchUp: true) {
             case .part(let plan): return await piece(id, "read", held: stream(id, "read"), bytes: plan.bytes, extra: plan)
@@ -984,9 +1040,9 @@ public actor BackendCloudChatsUploader {
             var files: [(String, URL)] = []
             if let raw = item.source.raw, item.source.readable != .gemini { files.append(("raw", raw)) }
             for tool in item.source.tools where !session.noTools { files.append(("tool:" + tool.lastPathComponent, tool)) }
-            for (name, url) in files where !busy.contains(key(id, name)) {
+            for (name, url) in files where !busy.contains(key(id, name)) && !waits(id, name) {
                 let held = stream(id, name)
-                guard held.source == url.path, let seen = BackendCloudChats.look(url), seen.size - held.length > Int64(BackendCloudChats.partRawBytes) else { continue }
+                guard held.source == url.path, let size = BackendCloudChats.size(url), size - held.length > Int64(BackendCloudChats.partRawBytes) else { continue }
                 if !held.tail.isEmpty { return await close(id, name, item) }
                 let count = BackendCloudChats.rawPieceBytes
                 guard let bytes = BackendCloudChats.read(url, from: held.length, count: count), bytes.count == count else { continue }
@@ -997,7 +1053,8 @@ public actor BackendCloudChatsUploader {
         // Then the earlier chats (Terminal Deck's own past sessions), newest first, once each is a closed session's.
         guard earlier else { return false }
         let closed = state.archive.values.filter { $0.stage == .closed }.sorted { $0.row.lastUsedAt > $1.row.lastUsedAt }
-        for entry in closed {
+        // An earlier chat the service cannot read is passed over while it waits: never marked done, never in the others' way.
+        for entry in closed where !(unreadable[entry.row.sessionId] ?? [:]).values.contains(where: { now < $0.until }) {
             if let sent = await archivedStep(entry.listed) { return sent }
             state.archive[entry.row.sessionId]?.stage = .done
             save()
@@ -1070,6 +1127,7 @@ public actor BackendCloudChatsUploader {
         let bytes = (try? BackendCloudBrainAppChats.neutralise(file.lastPathComponent, raw)) ?? raw
         let sha = BackendCloudChats.hex(bytes)
         guard sha != session.snapSha else { session.snapChangedAt = nil; state.sessions[id] = session; return }
+        guard !waits(id, "snap", mark: sha) else { return }
         // Bigger than one call: the readable copy and the history carry it; the saved file is not sent.
         guard bytes.count <= BackendCloudChats.maximumRawBytes, let gz = BackendCloudChats.gzip(bytes), gz.count <= 6 * 1_048_576,
               let data = try? JSONEncoder().encode(SnapBody(session: id, rawLen: bytes.count, sha256: sha, gz: gz.base64EncodedString())) else {
@@ -1077,13 +1135,15 @@ public actor BackendCloudChatsUploader {
         }
         switch await call("POST", "/chats/snap", data) {
         case .ok:
+            answered(id, "snap", code: nil)
             var after = state.sessions[id] ?? Session(); after.snapSha = sha; after.snapChangedAt = nil; state.sessions[id] = after
         case .refused(let status, let code, _):
+            answered(id, "snap", code: code, mark: sha)
             var after = state.sessions[id] ?? Session()
             if code == "binned" { after.binned = true }
             if code == "not_yours" { after.notYours = true; movedAway(id, nil) }
             if code == "chats_full" { full = true }
-            if ![Optional("binned"), "not_yours", "chats_full"].contains(code) { refused("/chats/snap", status: status, code: code) }
+            if ![Optional("binned"), "not_yours", "chats_full", "chat_unreadable"].contains(code) { refused("/chats/snap", status: status, code: code) }
             state.sessions[id] = after
         case .lost: break
         }
@@ -1102,7 +1162,10 @@ public actor BackendCloudChatsUploader {
             // Bigger than one call: its readable copy carries it.
             session.snapSha = sha; state.sessions[id] = session; save(); return true
         }
-        guard case .ok = await call("POST", "/chats/snap", data) else { return false }
+        let answer = await call("POST", "/chats/snap", data)
+        if case .refused(_, let code, _) = answer { answered(id, "snap", code: code, mark: sha) }
+        guard case .ok = answer else { return false }
+        answered(id, "snap", code: nil)
         var after = state.sessions[id] ?? Session(); after.snapSha = sha; state.sessions[id] = after; save()
         return true
     }
@@ -1157,6 +1220,7 @@ public actor BackendCloudChatsUploader {
         await resume()
         guard !missing else { return nil }
         if needsHead.contains(id) { await refreshHead(id) }
+        unreadable[id] = nil
         for _ in 0..<10_000 { guard await catchUpStep([item], earlier: false) else { break } }
         for _ in 0..<64 {
             guard state.sessions[id]?.notYours != true, !full else { return nil }
@@ -1173,7 +1237,7 @@ public actor BackendCloudChatsUploader {
             if state.sessions[id]?.noTools != true { for tool in item.source.tools { jobs.append(("tool:" + tool.lastPathComponent, tool)) } }
             for (name, url) in jobs where !busy.contains(key(id, name)) {
                 let look = url.map { lookFile(id, name, $0, now: now) } ?? lookRead(id, item, now: now + BackendCloudChats.lineQuietMs, catchUp: false)
-                if case .part(let plan) = look, let gz = BackendCloudChats.gzip(plan.bytes)?.base64EncodedString() { plans.append((plan, gz)) }
+                if case .part(let plan) = look, !waits(id, name), let gz = BackendCloudChats.gzip(plan.bytes)?.base64EncodedString() { plans.append((plan, gz)) }
             }
             guard !plans.isEmpty else { break }
             let parts = plans.map { PartBody(session: $0.plan.session, stream: $0.plan.stream, gen: $0.plan.gen, from: $0.plan.from,

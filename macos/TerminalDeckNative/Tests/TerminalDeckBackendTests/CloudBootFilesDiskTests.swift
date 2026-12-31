@@ -84,7 +84,8 @@ struct CloudBootFilesDiskTests {
         try f.write("r/big.md", data: Data(repeating: 0x61, count: 1_048_577))
         #expect(Disk.read(root: root, relative: "big.md", cap: 1_048_576) == .blocked("too-large"))
         try FileManager.default.linkItem(at: f.url("r/Name.md"), to: f.url("r/second-name.md"))
-        #expect(Disk.read(root: root, relative: "second-name.md") == .blocked("link"))
+        // 31 Dec: his own file with a second name (a backup program's) is read.
+        #expect(Disk.read(root: root, relative: "second-name.md") == .file(Data("text\n".utf8)))
         #expect(Disk.read(root: f.url("not-there"), relative: "x.md") == .blocked("unreachable"))
     }
 }

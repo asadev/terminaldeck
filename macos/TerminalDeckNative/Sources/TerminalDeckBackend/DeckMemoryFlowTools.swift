@@ -17,6 +17,20 @@ public enum DeckMemoryFlowTools {
     /// Whose memory this caller may act on: Hoot and the app may name an owner; a session only ever gets its own.
     public typealias Owner = @Sendable (BackendMCPCallContext, _ requested: String?) async throws -> String
 
+    /// A key limited to some folders runs the helper and the tidy-up for the projects in them only. The status (titles of
+    /// every project's waiting work) and the one checklist belong to all projects, so they are not in its reach.
+    public static func check(_ caller: BackendDeckCoreSecurityCaller, tool: String, owner requested: String?) throws {
+        guard caller.kind == .key, let folders = caller.folders else { return }
+        let projects = Set(BackendAgentProjectAccess.projects(inside: folders).map { DeckMemoryOwner.folderName($0.id) })
+        guard tool == runHelper || tool == runTidy else {
+            throw NativeRPCError(code: "not-permitted", message: "This key is limited to some folders, and this tool works on the memory of every project.")
+        }
+        guard let project = requested.flatMap({ DeckMemoryOwner($0)?.projectID }), projects.contains(project) else {
+            throw NativeRPCError(code: "not-permitted", message: "This key is limited to some folders. Pass owner, one of its own projects (for example project:<id>)"
+                + (projects.isEmpty ? "; no whole project lies in its folders." : ": " + projects.sorted().joined(separator: ", ") + "."))
+        }
+    }
+
     public static func install(server: BackendNativeMCPServer, ownerID: String = ownerID, authorize: @escaping Authorize, owner: @escaping Owner,
                                checklist: @escaping @Sendable () async -> String) async throws {
         let string = NativeRPCValue.object([.init("type", .string("string"))])

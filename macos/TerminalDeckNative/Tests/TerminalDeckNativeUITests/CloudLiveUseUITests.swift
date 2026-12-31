@@ -12,6 +12,14 @@ import TerminalDeckBackend
 @Suite("Live use from another Mac — the Runs on page")
 @MainActor
 struct CloudLiveUseUITests {
+    @Test func aSavedConversationReadFailureIsShownAsAReadFailure() async {
+        let reader = NativeCloudChatReader()
+        reader.fetch = { _, _, _ in nil }
+        await reader.open("fixture-ref")
+        #expect(reader.loaded)
+        #expect(reader.problem != nil)
+        #expect(reader.events.isEmpty)
+    }
     static let ref = "0123456789abcdef0123456789abcdef"
 
     static func row(_ sessionId: String, kind: String = "session", on: Bool = true, closed: Bool = false, name: String = "Fix the login page") throws -> BackendCloudSessionsRead.Row {

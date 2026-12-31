@@ -229,6 +229,9 @@ public struct BackendAGSLaunchBinding: Sendable {
 public enum BackendAGSLaunchScope {
     @TaskLocal public static var prepared: BackendAGSPreparedLaunch?
     @TaskLocal public static var restoring = false
+    /// Writes the launch's private settings under the tab it gets. The launcher calls it once the tab is known and before
+    /// the program starts: a session the helper keeps after an app crash then has its settings.
+    @TaskLocal static var keepChoice: (@Sendable (_ tabKey: String) async throws -> Void)?
     /// FIXRESTART (16 Oct): true only while a restore relaunches a tab from ITS OWN saved private settings
     /// (BackendAGSSessionChoices, read by the app, never caller-supplied). That record is what the session already
     /// ran with (including the bypass a fresh start gets, and servers the launch itself turned off), so it is not a

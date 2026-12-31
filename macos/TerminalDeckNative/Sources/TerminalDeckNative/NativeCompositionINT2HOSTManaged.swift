@@ -133,7 +133,7 @@ final class NativeCompositionINT2HOSTManaged {
     func prepare(dependencies: BackendCompositionSessions.Dependencies,
                  projectSource: any BackendProjectMCPSource) async throws -> BackendCompositionSessions {
         let accountRecovery = BackendAccountVaultRecovery(configuration: dependencies.accounts)
-        _ = try? accountRecovery.prepareIfFreshOrMigratable()
+        _ = try? await accountRecovery.aside { try $0.prepareIfFreshOrMigratable() }
         _ = try? BackendAccountProfileStore.cleanEmptyAccountFolders(configuration: dependencies.accounts)
         guard owner.root.preparedSessions.manager.localSessionCount() == 0 else {
             throw BackendHOSTFailure.remote("Existing in-app sessions still require their original account owner.")
@@ -226,10 +226,10 @@ final class NativeCompositionINT2HOSTManaged {
             try await appSignIn.apiAccounts.storeNativeKey(id: id, key: key, context: context)
         }
         await app.facade.installLocalAccountHandler { channel, args, context, olderHost in
-            if channel == "profiles:vault-status" { return try accountRecovery.status() }
+            if channel == "profiles:vault-status" { return try await accountRecovery.aside { try $0.status() } }
             if channel == "profiles:vault-recover" {
                 guard context.caller == .nativeApp else { throw BackendAccountFailure("Click Allow login store in Settings › Coding AIs on this Mac.") }
-                return try accountRecovery.recover()
+                return try await accountRecovery.aside { try $0.recover() }
             }
             return try await appSignIn.invoke(channel, args: args, context: context, olderHost: olderHost)
         }
@@ -369,6 +369,7 @@ final class NativeCompositionINT2HOSTManaged {
                     context: .init(deviceBoundary: scope.deviceBoundary, appFenceID: scope.appFenceID,
                         rememberTab: scope.rememberTab, isAppComposed: scope.isAppComposed, requiresInAppOwner: true))
                 await sessions.manager.takeUpActivity(meta.id, from: sessions.ledger)
+                await DeckMemorySessionCenter.shared?.takeUp(snapshot.session, input: input)
             }
         }
         // The old helper already keeps the latest conversation per live session. Hydrate those facts once on

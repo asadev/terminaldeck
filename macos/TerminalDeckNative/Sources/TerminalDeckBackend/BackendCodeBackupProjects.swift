@@ -126,6 +126,11 @@ public struct BackendCodeBackupGitReader: Sendable {
         return excludeMarker + "\n" + (heavy + credentialPatterns + folders + leaveOutPatterns).joined(separator: "\n") + "\n"
     }
 
+    /// The three lists taken apart once: every file of every project is asked against all of them.
+    private static let credentialNames = credentialPatterns.map { BackendCloudBrainFilesName($0.lowercased()) }
+    private static let keyNames = keyPatterns.map { BackendCloudBrainFilesName($0.lowercased()) }
+    private static let leaveOutNames = leaveOutPatterns.map { BackendCloudBrainFilesName($0.lowercased()) }
+
     public enum SecretKind: Sendable, Equatable { case none, credential, maybeKey, leaveOut }
 
     /// The kind of a path by its name alone.
@@ -134,12 +139,13 @@ public struct BackendCodeBackupGitReader: Sendable {
         let parts = lower.split(separator: "/").map(String.init)
         guard let name = parts.last else { return .none }
         let folders = parts.dropLast()
-        func matches(_ patterns: [String]) -> Bool { patterns.contains { fnmatch($0.lowercased(), name, 0) == 0 } }
+        let bytes = Array(name.utf8)[...]
+        func matches(_ names: [BackendCloudBrainFilesName]) -> Bool { names.contains { $0.matches(bytes) } }
         if folders.contains(where: credentialFolders.contains) { return .credential }
         if name == "debug.keystore" { return .leaveOut }
-        if matches(credentialPatterns) { return .credential }
-        if matches(keyPatterns) { return .maybeKey }
-        if matches(leaveOutPatterns) || folders.contains(where: leaveOutFolders.contains) { return .leaveOut }
+        if matches(credentialNames) { return .credential }
+        if matches(keyNames) { return .maybeKey }
+        if matches(leaveOutNames) || folders.contains(where: leaveOutFolders.contains) { return .leaveOut }
         return .none
     }
 

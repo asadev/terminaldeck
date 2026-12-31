@@ -190,10 +190,9 @@ struct NativeScreensList: View {
             .padding(.horizontal, 10).frame(height: 52)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(.secondary)
-                TextField("", text: $model.search).textFieldStyle(.plain).font(.system(size: 13)).accessibilityLabel("Search devices")
-                    .background(alignment: .leading) {
-                        if model.search.isEmpty { Text("Search").font(.system(size: 13)).foregroundStyle(.secondary).accessibilityHidden(true) }
-                    }
+                // 31 Dec: the shared field, as on every page that stays loaded behind another: a hidden page never takes his typing.
+                NativeSessionTextField("", text: $model.search, prompt: Text("Search").font(.system(size: 13)).foregroundStyle(.secondary))
+                    .textFieldStyle(.plain).font(.system(size: 13)).accessibilityLabel("Search devices")
                 if !model.search.isEmpty {
                     Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(.secondary) }
                         .buttonStyle(.plain).help("Clear").accessibilityLabel("Clear the search")
@@ -258,6 +257,7 @@ struct NativeScreensRow: View {
                     .frame(width: 32, height: 32)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(entry.name).font(.system(size: 13, weight: .semibold)).foregroundStyle(.primary)
+                        .lineLimit(1).truncationMode(.middle)
                     HStack(spacing: 4) {
                         if step != nil { Circle().fill(Color.accentColor).frame(width: 6, height: 6) }
                         Text(step.map(model.line) ?? DeviceScreens.kindLine(entry)).font(.system(size: 11)).foregroundStyle(.secondary)

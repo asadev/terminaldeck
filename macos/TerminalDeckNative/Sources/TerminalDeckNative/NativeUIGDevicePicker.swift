@@ -76,11 +76,12 @@ struct NativeUIGDeviceList: View {
         let working = entry.busy || entry.model.busy[device.id] != nil
         return HStack(spacing: 8) {
             Circle().fill(device.available ? Color.green : Color.secondary.opacity(0.35)).frame(width: 7, height: 7)
-                .accessibilityLabel(device.available ? "Running" : "Off")
+                .accessibilityLabel(device.stateLine)
             VStack(alignment: .leading, spacing: 1) {
                 Text(device.name).font(.callout.weight(current ? .semibold : .regular)).lineLimit(1).truncationMode(.middle)
                 let os = Self.os(device)
-                if !os.isEmpty { Text(os).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                let line = device.hasNoPicture ? "No picture" : os
+                if !line.isEmpty { Text(line).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             }
             Spacer(minLength: 6)
             if current {
@@ -89,7 +90,7 @@ struct NativeUIGDeviceList: View {
                 NativeSessionButton(device.available ? "Open" : "Start") { choose(device) }
                     .controlSize(.small)
                     .disabled(working || (!device.available && !device.canBoot))
-                    .help(device.available ? "Show \(device.name) in this panel" : "Start \(device.name) and show it in this panel")
+                    .help(device.available ? "Show \(device.name) in this panel" : !device.canBoot ? device.stateLine : "Start \(device.name) and show it in this panel")
             }
             Color.clear.frame(width: 26, height: 24) // the ⋯ button sits here (the shared row menu's overlay)
         }

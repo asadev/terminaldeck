@@ -174,6 +174,209 @@ extension CloudSyncTests {
     XCTAssertFalse(try h.store.savedPasswordsArrived(source: "other", domain: "app"), "a pack that cannot be opened may hold it")
   }
 
+  /// 31 Dec, L7: the lists are read in one look. A pack that moves from one waiting list to another at that moment is
+  /// always seen in one of them.
+  func testSavedPasswordsHaveArrivedIsOneLookWhileAPackMovesBetweenTheLists() async throws {
+    let h = try await migrationProtected(.apply), store = h.store
+    _ = try await h.engine.pull()
+    XCTAssertTrue(try store.savedPasswordsArrived(source: "other", domain: "app"))
+    try store.waitForKind(seq: .init(1), storageClass: .secrets, deviceId: device, domains: ["app"])
+    let moving = Task.detached {
+      for _ in 0..<300 {
+        try store.transaction {
+          try store.execute("INSERT INTO parked_packs(seq,reason,attempts,nextAt) VALUES (?,?,0,0)", [Data("1".utf8), Data("fixture".utf8)])
+          try store.execute("DELETE FROM kind_waiting_packs")
+        }
+        try store.transaction {
+          try store.waitForKind(seq: .init(1), storageClass: .secrets, deviceId: "fixture", domains: ["app"])
+          try store.execute("DELETE FROM parked_packs")
+        }
+      }
+    }
+    var seen = 0
+    for _ in 0..<300 { if try store.savedPasswordsArrived(source: "other", domain: "app") { seen += 1 } }
+    try await moving.value
+    XCTAssertEqual(seen, 0)
+  }
+
+  /// 31 Dec, row 102: a pack of saved passwords this Mac refused, or holds because its device is not trusted here, may have
+  /// his settings in it. The feed is read to its end all the same, so only these lists say that something is missing.
+  private func savedPasswordsPack(trusting key: CloudSyncTestIdentity?) async throws
+    -> (reader: CloudSyncEngine, store: CloudSyncStore, adapter: CloudSyncFixtureAdapter, list: CloudSyncFixtureTrust, sender: CloudSyncTestIdentity) {
+    let mac = CloudSyncTestIdentity(deviceId: device, seed: 7), other = CloudSyncTestIdentity(deviceId: secondMac, seed: 8)
+    let server = try CloudSyncFixtureServer(root: scratch(), device: other.deviceId), protected = CloudSyncProtectedFixtureContent()
+    let (sender, _, _) = try await trustProtectedEngine(root: scratch(), server: server, identity: other, trust: CloudSyncFixtureTrust([other]), content: protected)
+    _ = try await sender.enqueue([try await reviewProtectedOperation(protected)])
+    _ = try await sender.flush()
+    await server.switchDevice(mac.deviceId)
+    let list = try CloudSyncFixtureTrust([mac])
+    if let key { try await list.store(other.deviceId, key: key.jwk()) }
+    let (reader, store, adapter) = try await trustProtectedEngine(root: scratch(), server: server, identity: mac, trust: list, content: protected)
+    _ = try await reader.pull()
+    return (reader, store, adapter, list, other)
+  }
+  func testARefusedPackOfSavedPasswordsMeansTheyHaveNotAllArrived() async throws {
+    // The key stored here for that device is not its own: the signature does not check.
+    let h = try await savedPasswordsPack(trusting: CloudSyncTestIdentity(deviceId: secondMac, seed: 9))
+    XCTAssertEqual(try h.store.refusedRows().map(\.storageClass), [.secrets])
+    XCTAssertEqual(try h.store.value("secretsSeq") as CloudSequence?, try h.store.value("headSeq") as CloudSequence?, "the feed is read to its end")
+    XCTAssertFalse(try h.store.savedPasswordsArrived(source: "ai-settings", domain: "app"), "what is in the pack is not known")
+    // Checked again under the right key it is taken, and nothing is missing any more.
+    try await h.list.trust(h.sender)
+    _ = try await h.reader.checkRefusedAgain(sequence: nil)
+    let taken = await h.adapter.count()
+    XCTAssertEqual(taken, 1)
+    XCTAssertTrue(try h.store.savedPasswordsArrived(source: "ai-settings", domain: "app"))
+    // Past the list only a count is kept; it says the same. A refused pack of ordinary work holds nothing here.
+    try h.store.recordRefused(seq: .init(50), storageClass: .brain, deviceId: secondMac, reason: "fixture")
+    XCTAssertTrue(try h.store.savedPasswordsArrived(source: "ai-settings", domain: "app"))
+    h.store.refusedRowLimit = 1
+    try h.store.recordRefused(seq: .init(51), storageClass: .secrets, deviceId: secondMac, reason: "fixture")
+    XCTAssertEqual(try h.store.refusedRows().count, 1)
+    XCTAssertFalse(try h.store.savedPasswordsArrived(source: "ai-settings", domain: "app"))
+  }
+  func testAHeldPackOfSavedPasswordsMeansTheyHaveNotAllArrived() async throws {
+    let h = try await savedPasswordsPack(trusting: nil)
+    XCTAssertEqual(try h.store.heldRows().first?.firstSecretsSeq, CloudSequence(1))
+    XCTAssertEqual(try h.store.value("secretsSeq") as CloudSequence?, try h.store.value("headSeq") as CloudSequence?, "the feed is read to its end")
+    XCTAssertFalse(try h.store.savedPasswordsArrived(source: "ai-settings", domain: "app"), "what is in the pack is not known")
+    // The device is trusted: its pack is released, and nothing is missing any more.
+    try await h.list.trust(h.sender)
+    _ = try await h.reader.pull()
+    let taken = await h.adapter.count()
+    XCTAssertEqual(taken, 1)
+    XCTAssertTrue(try h.store.savedPasswordsArrived(source: "ai-settings", domain: "app"))
+    // Ordinary work that waits holds nothing here; a device past the list does.
+    try h.store.hold(deviceId: thirdMac, seq: .init(50), storageClass: .brain, domains: ["memory"], operations: 1)
+    XCTAssertTrue(try h.store.savedPasswordsArrived(source: "ai-settings", domain: "app"))
+    h.store.heldRowLimit = 1
+    XCTAssertFalse(try h.store.hold(deviceId: secondMac, seq: .init(51), storageClass: .secrets, domains: ["app"], operations: 1))
+    XCTAssertFalse(try h.store.savedPasswordsArrived(source: "ai-settings", domain: "app"))
+  }
+
+  /// 31 Dec, L6: a pack whose key was replaced is known here, so "all has arrived" is not taken for "nothing is missing".
+  func testAPackOfAReplacedKeyIsKnown() async throws {
+    let store = try await migrationProtected(.apply).store
+    XCTAssertFalse(store.savedPasswordsUnderReplacedKey())
+    try store.execute("INSERT INTO superseded_packs(seq,keyEpoch,recordedAt) VALUES (?,1,0)", [Data("1".utf8)])
+    XCTAssertTrue(store.savedPasswordsUnderReplacedKey())
+  }
+
+  /// 31 Dec: the service lists a pack of a replaced key as locked without saying which key it had, so six of them stayed
+  /// parked on his Mac and "the saved passwords have arrived" was no for good. After the hour of waits they count like
+  /// packs under a replaced key; they stay where they are, and one that can be read after all is taken as before.
+  func testPacksNoKeyOpensCountAsUnderAReplacedKeyAfterAnHourOfTries() async throws {
+    let server = try CloudSyncFixtureServer(root: scratch(), device: device), protected = CloudSyncProtectedFixtureContent()
+    var ids: [String] = []
+    for _ in 0..<6 {
+      let id = UUID().uuidString.lowercased()
+      let envelope = try await protected.seal(CloudSyncPack.encode([try await reviewProtectedOperation(protected)]), blobId: id, storageClass: .secrets, purpose: .secret, epoch: 1, codec: .identity)
+      let bytes = try CloudSyncCanonical.encode(envelope)
+      _ = try await server.commit(.init(descriptor: .init(segmentId: id, requestId: UUID().uuidString.lowercased(), storageClass: .secrets,
+        purpose: .secret, domains: ["api-key"], keyEpoch: 1, sha256: CloudSyncBytes.hash(bytes), bytes: Int64(bytes.count), opCount: 1,
+        format: "td-ops-1", signature: CloudSyncBytes.base64(Data(repeating: 7, count: 64))), ciphertext: CloudSyncBytes.base64(bytes)))
+      ids.append(id)
+    }
+    await server.lock(segments: Set(ids))
+    let (reader, store, adapter) = try await reviewProtectedClient(try scratch(), server: server, content: protected)
+    _ = try await reader.pull()
+    func parked() throws -> Int { try store.rows("SELECT seq FROM parked_packs").count }
+    func arrived() throws -> Bool { try store.savedPasswordsArrived(source: "ai-settings", domain: "app") }
+    XCTAssertEqual(try store.value("secretsSeq") as CloudSequence?, CloudSequence(6), "the feed is read to its end")
+    XCTAssertEqual(try parked(), 6)
+    // Tries before their time (launches, a person's retry) are no waits, however many.
+    try store.execute("UPDATE parked_packs SET nextAt=CAST(? AS INTEGER)", [Data(String(CloudSyncBytes.now() + 3_600_000).utf8)])
+    for _ in 0..<8 { try await reader.retryParked(domains: ["api-key"]) }
+    XCTAssertFalse(try arrived(), "locked a moment ago: this Mac may still be let in")
+    XCTAssertFalse(store.savedPasswordsUnderReplacedKey())
+    for wait in 1...6 {
+      XCTAssertFalse(try arrived(), "before wait \(wait)")
+      try store.execute("UPDATE parked_packs SET nextAt=0")
+      try await reader.retryParked(domains: ["api-key"])
+    }
+    XCTAssertTrue(try arrived(), "nothing that can come is missing")
+    XCTAssertTrue(store.savedPasswordsUnderReplacedKey(), "and what was in them is known to be missing")
+    XCTAssertEqual(try parked(), 6, "they stay where they are")
+    let counts = try store.parkedPackCounts()
+    XCTAssertEqual(counts.waiting, 0); XCTAssertEqual(counts.noKeyOpens, 6)
+    // What the Cloud status tool says about them: locked, kept and tried; only a pack whose key is known to be
+    // replaced is one that no device can open.
+    try store.set("coverage:secret-source", CloudCoverage(sourceId: "secret-source", inventoryRow: "I01", complete: true, items: 1, bytes: 0, blockedReasons: []))
+    try store.set("coverage-domain:secret-source", "api-key")
+    let said = try await reader.coverage(sourceId: "secret-source")
+    XCTAssertTrue(said.complete)
+    XCTAssertTrue(said.exclusions.contains { $0.hasPrefix("The Cloud keeps 6 saved-password packs locked for this Mac") && $0.hasSuffix("kept and tried again.") })
+    XCTAssertFalse(said.exclusions.contains { $0.contains("no device can open") })
+    try store.execute("INSERT INTO superseded_packs(seq,keyEpoch,recordedAt) VALUES (?,1,0)", [Data("40".utf8)])
+    let both = try await reader.coverage(sourceId: "secret-source")
+    XCTAssertTrue(both.exclusions.contains { $0.hasPrefix("1 saved-password packs were sealed with an older key") })
+    try store.execute("DELETE FROM superseded_packs")
+    // A refused pack beside them still means no.
+    try store.recordRefused(seq: .init(50), storageClass: .secrets, deviceId: secondMac, reason: "fixture")
+    XCTAssertFalse(try arrived())
+    try store.dropRefused(seq: .init(50))
+    XCTAssertTrue(try arrived())
+    // One can be read after all: it is taken, the others go on as they were.
+    await server.lock(segments: Set(ids.dropFirst()))
+    try await reader.retryParked(domains: ["api-key"])
+    let taken = await adapter.count()
+    XCTAssertEqual(taken, 1)
+    XCTAssertEqual(try parked(), 5)
+    XCTAssertTrue(try arrived())
+    // One that can be read but is not placed yet is waited for again, however often it was tried.
+    try store.execute("UPDATE parked_packs SET reason=? WHERE seq=?", [Data(CloudSyncStore.readablePack.utf8), Data("6".utf8)])
+    XCTAssertFalse(try arrived())
+    await server.lock(segments: [])
+    try await reader.retryParked(domains: ["api-key"])
+    XCTAssertEqual(try parked(), 0)
+    XCTAssertTrue(try arrived())
+    XCTAssertFalse(store.savedPasswordsUnderReplacedKey())
+  }
+
+  /// 31 Dec, review note 4: up to 0.23.8.1 launches and presses counted as tries, so a pack parked minutes before the update
+  /// came with a high count. Its hour begins at the first try here; one that is only briefly locked is waited for and taken.
+  func testAHighCountOfAnOlderVersionIsNoHour() async throws {
+    let server = try CloudSyncFixtureServer(root: scratch(), device: device), protected = CloudSyncProtectedFixtureContent()
+    let id = UUID().uuidString.lowercased()
+    let envelope = try await protected.seal(CloudSyncPack.encode([try await reviewProtectedOperation(protected)]), blobId: id, storageClass: .secrets, purpose: .secret, epoch: 1, codec: .identity)
+    let bytes = try CloudSyncCanonical.encode(envelope)
+    _ = try await server.commit(.init(descriptor: .init(segmentId: id, requestId: UUID().uuidString.lowercased(), storageClass: .secrets,
+      purpose: .secret, domains: ["api-key"], keyEpoch: 1, sha256: CloudSyncBytes.hash(bytes), bytes: Int64(bytes.count), opCount: 1,
+      format: "td-ops-1", signature: CloudSyncBytes.base64(Data(repeating: 7, count: 64))), ciphertext: CloudSyncBytes.base64(bytes)))
+    await server.lock(segments: [id])
+    let (reader, store, adapter) = try await reviewProtectedClient(try scratch(), server: server, content: protected)
+    _ = try await reader.pull()
+    func arrived() throws -> Bool { try store.savedPasswordsArrived(source: "ai-settings", domain: "app") }
+    // As the older version left it.
+    try store.execute("UPDATE parked_packs SET reason=?,attempts=20,nextAt=0",
+      [Data("This saved-password pack cannot be opened on this Mac (an older or unknown key).".utf8)])
+    XCTAssertFalse(try arrived(), "before the first try here")
+    try await reader.retryParked(domains: ["api-key"])
+    XCTAssertFalse(try arrived()); XCTAssertFalse(store.savedPasswordsUnderReplacedKey())
+    XCTAssertEqual(try store.rows("SELECT attempts FROM parked_packs").first?.first, Data("0".utf8), "the hour begins")
+    for wait in 1...5 {
+      try store.execute("UPDATE parked_packs SET nextAt=0")
+      try await reader.retryParked(domains: ["api-key"])
+      XCTAssertFalse(try arrived(), "wait \(wait)")
+    }
+    // The Mac is let in within the hour: the pack is taken.
+    await server.lock(segments: [])
+    try await reader.retryParked(domains: ["api-key"])
+    let taken = await adapter.count()
+    XCTAssertEqual(taken, 1)
+    XCTAssertTrue(try store.rows("SELECT seq FROM parked_packs").isEmpty)
+    XCTAssertTrue(try arrived()); XCTAssertFalse(store.savedPasswordsUnderReplacedKey())
+  }
+
+  /// 31 Dec, T8: Macs whose own clocks differ judge "the newer change" by the service's time, once it is known.
+  func testTheTimeHisMacsAgreeOnIsTheServices() throws {
+    let store = try makeStore(scratch())
+    XCTAssertEqual(store.agreedNow(), CloudSyncBytes.now(), accuracy: 5_000)
+    let now = CloudSyncBytes.now(), ahead: Int64 = 3_600_000
+    try CloudSyncServiceClock.observe(store, serverTime: now + ahead, sentAt: now, receivedAt: now)
+    XCTAssertEqual(store.agreedNow(), CloudSyncBytes.now() + ahead, accuracy: 5_000)
+  }
+
   func testMigrationLockedKeyAndCancellationDoNotAdvanceOrParkTheProtectedFeed() async throws {
     for failure in [MigrationProtectedOwner.Failure.locked, .cancelled] {
       let h = try await migrationProtected(failure)

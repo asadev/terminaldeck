@@ -45,7 +45,7 @@ public extension DeviceScreens {
         switch entry.kind {
         case "emulator": return "Emulator"
         case "physical": return entry.available || entry.stateLine.isEmpty ? (entry.platform == "ios" ? "iPhone" : "Android phone") : entry.stateLine
-        default: return "Simulator"
+        default: return entry.hasNoPicture ? "No picture" : "Simulator"
         }
     }
     /// "iOS 27.0" is "27.0" at the right of a row.

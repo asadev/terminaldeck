@@ -535,6 +535,10 @@ extension CloudSyncTests {
     XCTAssertEqual(origin?.committedAt, 1000)
     let incoming = try await client.cloudReceipt(operationId: remote.opId)
     XCTAssertEqual(incoming?.sequence, CloudSequence(1))
+    // 31 Dec (sweep row 32): the same answers for many records at once, over more than one page of 400.
+    let unknown = (0..<900).map { "never-sent-" + String($0) }
+    let received = try await client.cloudReceived(operationIds: [local.opId] + unknown + [remote.opId])
+    XCTAssertEqual(received, [local.opId, remote.opId])
     let identity = try await client.outboxIdentity()
     let (reopened, _, _) = try await engine(root: root, server: server)
     let again = try await reopened.outboxIdentity()

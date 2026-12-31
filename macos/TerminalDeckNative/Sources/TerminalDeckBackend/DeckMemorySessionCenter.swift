@@ -67,6 +67,8 @@ public final class DeckMemorySessionCenter: @unchecked Sendable {
     private let lock = NSLock()
     private var services: DeckMemorySessionServices
     private var entries: [String: Entry] = [:]
+    /// Kept sessions nothing was written down for, until the seats can be read (`takeUp`).
+    private var unnoted: [String: BackendCreateSessionInput] = [:]
     /// 28 Oct (CPU): sessions whose prompt lines wait for the board to settle, and the one flush that writes them.
     private var boardSettling = DeckMemoryBoardSettle()
     /// Seconds a board change waits for the next one before the prompt lines are written again.
@@ -155,6 +157,30 @@ public final class DeckMemorySessionCenter: @unchecked Sendable {
         entry.taskProject = input.taskProject; entry.projectId = input.projectId
         save(session.id, entry)
         await rebuild(session, owner: owner, reason: "start", lastMessages: [])
+    }
+
+    /// A session the helper kept while the app was away, with the input it was started from. When the app died before
+    /// `started` wrote down whose session it is, that is done now, so it has its seat. At an app start this waits until
+    /// the seats can be read (`seatsReady`).
+    public func takeUp(_ session: BackendSessionMeta, input: BackendCreateSessionInput) async {
+        guard session.exitCode == nil, !wasNoted(session.id, input: input) else { return }
+        guard BackendAGTMemoryOwners.shared != nil else { lock.withLock { unnoted[session.id] = input }; return }
+        await started(session, input: input)
+    }
+    /// The seats can be read now: every kept session that waited for them is written down.
+    public func seatsReady() async {
+        let waiting: [String: BackendCreateSessionInput] = lock.withLock { let all = unnoted; unnoted = [:]; return all }
+        guard !waiting.isEmpty else { return }
+        for session in manager.list() where session.exitCode == nil {
+            if let input = waiting[session.id] { await started(session, input: input) }
+        }
+    }
+    /// `started` writes what the launch said. A hook of a session it never heard of makes an entry with none of it.
+    private func wasNoted(_ id: String, input: BackendCreateSessionInput) -> Bool {
+        guard let entry = load(id) else { return false }
+        func said(_ values: String?...) -> Bool { values.contains { $0 != nil } }
+        return said(entry.tabKey, entry.agentProfileID, entry.agentInstructions, entry.claudeAgent, entry.taskID, entry.taskProject, entry.projectId)
+            || !said(input.agentProfileID, input.agentInstructions, input.claudeAgent, input.taskID, input.taskProject, input.projectId)
     }
 
     /// A session was renamed, or the person made a session the lead of a project: ask again whose each

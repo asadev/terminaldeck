@@ -12,6 +12,9 @@ struct NativeCommandPalette: View {
     let model: AppModel
 
     @State private var query = ""
+    @State private var filesRequested = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var searchTruncated = false
     @State private var active = 0
     @State private var copied = false
     @State private var files: [String] = []
@@ -31,9 +34,20 @@ struct NativeCommandPalette: View {
     @MainActor static var recents: [String: [String]] = [:]
 
     private var root: String? { request.projectRoot }
-    private var mode: PaletteMode { Palette.mode(of: query, projectRoot: root) }
-    private var scope: String { Palette.sessionScope(query) }
-    private var term: (text: String, line: Int?) { Palette.term(of: query, projectRoot: root) }
+    // Search Sessions owns its mode separately from editable text. Selecting or replacing
+    // everything in the field can never turn it into a file search.
+    static func effectiveQuery(_ text: String, openedAs mode: PaletteMode) -> String {
+        mode == .sessions && !text.hasPrefix("?") ? "?" + text : text
+    }
+    static func resultStatus(count: Int, searching: Bool, truncated: Bool) -> String {
+        if searching { return "Reading past sessions…" }
+        let results = count == 1 ? "1 result" : "\(count) results"
+        return truncated ? results + " · Search limit reached" : results
+    }
+    private var effectiveQuery: String { Self.effectiveQuery(query, openedAs: request.mode) }
+    private var mode: PaletteMode { Palette.mode(of: effectiveQuery, projectRoot: root) }
+    private var scope: String { Palette.sessionScope(effectiveQuery) }
+    private var term: (text: String, line: Int?) { Palette.term(of: effectiveQuery, projectRoot: root) }
 
     enum Row: Identifiable {
         case file(String, [MatchRange])
@@ -82,7 +96,7 @@ struct NativeCommandPalette: View {
                 }
                 Divider()
                 footer
-                Text(copied ? "Copied to the clipboard." : (rows.count == 1 ? "1 result" : "\(rows.count) results"))
+                Text(copied ? "Copied to the clipboard." : Self.resultStatus(count: rows.count, searching: mode == .sessions && searching, truncated: mode == .sessions && searchTruncated))
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -100,7 +114,12 @@ struct NativeCommandPalette: View {
         }
         .onAppear(perform: start)
         .onChange(of: opening) { start() }
-        .onChange(of: query) { active = 0; copied = false; searchSessions() }
+        .onChange(of: query) {
+            active = 0; copied = false
+            searchSessions()
+            if mode == .files, !filesRequested { loadFiles() }
+        }
+        .onDisappear { cancelSearch() }
         .onChange(of: active) { copied = false }
     }
 
@@ -244,7 +263,8 @@ struct NativeCommandPalette: View {
     }
 
     private var emptyMessage: String {
-        Palette.emptyMessage(mode: mode, term: term.text, scope: scope, sessionsUnavailable: sessionsUnavailable,
+        if mode == .sessions, searchTruncated, !searching { return "No matches in the sessions checked before the search limit." }
+        return Palette.emptyMessage(mode: mode, term: term.text, scope: scope, sessionsUnavailable: sessionsUnavailable,
                              sessionsError: sessionsError, searching: searching,
                              filesLoading: filesLoading, filesUnavailable: filesUnavailable)
     }
@@ -252,11 +272,13 @@ struct NativeCommandPalette: View {
     // MARK: Behaviour
 
     private func start() {
-        query = Palette.seed(mode: request.mode, projectRoot: root)
+        query = request.mode == .sessions ? "" : Palette.seed(mode: request.mode, projectRoot: root)
         active = 0
         copied = false
         fieldFocused = true
-        loadFiles()
+        filesRequested = false
+        if mode == .files { loadFiles() }
+        searchSessions()
     }
 
     private func close() {
@@ -310,6 +332,7 @@ struct NativeCommandPalette: View {
     /// deleted since the last open appear without a relaunch (#46).
     private func loadFiles() {
         guard let root else { return }
+        filesRequested = true
         let cached = Self.fileCache[root]
         files = cached ?? []
         filesLoading = cached == nil
@@ -328,22 +351,38 @@ struct NativeCommandPalette: View {
         }
     }
 
-    private func searchSessions() {
-        guard mode == .sessions, let root else { return }
-        let trimmed = term.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func cancelSearch() {
         searchRun += 1
+        searchTask?.cancel()
+        searchTask = nil
+        searching = false
+        Task { _ = try? await EngineBridge.shared.invoke("session-search:cancel") }
+    }
+
+    private func searchSessions() {
+        searchRun += 1
+        searchTask?.cancel()
         let run = searchRun
-        if trimmed.count < 2 {
+        guard mode == .sessions, let root else {
+            searching = false
+            Task { _ = try? await EngineBridge.shared.invoke("session-search:cancel") }
+            return
+        }
+        let trimmed = term.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchTruncated = false
+        if trimmed.isEmpty {
             hits = []; searching = false; sessionsError = nil; sessionsUnavailable = false
             Task { _ = try? await EngineBridge.shared.invoke("session-search:cancel") }
             return
         }
+        hits = []
         searching = true
         sessionsError = nil
+        sessionsUnavailable = false
         let scope = self.scope
-        Task {
-            try? await Task.sleep(for: Palette.sessionDebounce)
-            guard run == searchRun else { return }
+        searchTask = Task {
+            do { try await Task.sleep(for: Palette.sessionDebounce) } catch { return }
+            guard run == searchRun, !Task.isCancelled else { return }
             do {
                 let request: [String: Any] = ["cwd": root, "query": trimmed, "scope": scope,
                                               "roles": Palette.searchRoles, "maxHits": Palette.maxSessionHits]
@@ -354,8 +393,10 @@ struct NativeCommandPalette: View {
                    let data = try? JSONSerialization.data(withJSONObject: raw),
                    let decoded = try? JSONDecoder().decode([SessionHit].self, from: data) {
                     hits = decoded; searching = false; sessionsUnavailable = false
-                } else if (answer["error"] as? String) != "cancelled" {
-                    hits = []; searching = false; sessionsError = answer["message"] as? String
+                    searchTruncated = answer["truncated"] as? Bool == true
+                } else {
+                    hits = []; searching = false
+                    sessionsError = answer["message"] as? String ?? "Past sessions could not be read."
                 }
             } catch {
                 guard run == searchRun else { return }

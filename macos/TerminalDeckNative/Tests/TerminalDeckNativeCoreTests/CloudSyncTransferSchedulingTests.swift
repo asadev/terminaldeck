@@ -350,17 +350,23 @@ extension CloudSyncTests {
     XCTAssertEqual(try store.kindWaitingCount(), 0)
   }
 
-  func testTransferLiveShape32000HistoryPacksAnd70000ChatsDrainWithRealClock() async throws {
+  /// The shape of his Mac on 22 Dec (32,000 history packs, 70,000 chats) at a tenth of its size, with a tenth of the packs in
+  /// one batch: the same 32 batches. At full size it said how fast the Mac was that day (152 to 301 s of its 300 s, 26 Dec).
+  /// What made such a drain slow is counted now, not timed: batches, list reads and page reads.
+  func testTransferLiveShapeHistoryPacksAndChatsDrainInBoundedBatches() async throws {
+    let historyCount = 3_200, chatCount = 7_000
     let server = TransferMemoryTransport(device: device), peer = CloudSyncTestIdentity(deviceId: secondMac, seed: 8)
     let domains = ["brain/memory/i02", "brain/files/i20", "projects", "project-folders", "agents", "accounts", "settings", "brain/memory/i05"]
     let log = TransferApplyLog()
     let (engine, store, owners) = try await transferEngine(server: server, domains: domains, log: log)
+    let perBatch = CloudSyncEngine.kindWaitingPerPullDefault / 10
+    await engine.setKindWaitingPerPull(perBatch)
     var segments: [CloudSegment] = []
-    for index in 0..<32_000 {
+    for index in 0..<historyCount {
       segments.append(try await signedSegment([transferOperation(domains[0], index: index, origin: peer.deviceId)], by: peer))
     }
-    for start in stride(from: 0, to: 70_000, by: 250) {
-      let operations = try (start..<min(70_000, start + 250)).map { try transferOperation(domains[1], index: $0, origin: peer.deviceId) }
+    for start in stride(from: 0, to: chatCount, by: 250) {
+      let operations = try (start..<min(chatCount, start + 250)).map { try transferOperation(domains[1], index: $0, origin: peer.deviceId) }
       segments.append(try await signedSegment(operations, by: peer))
     }
     for (index, domain) in domains.dropFirst(2).enumerated() {
@@ -375,20 +381,23 @@ extension CloudSyncTests {
       try store.set("headSeq", CloudSequence(UInt64(segments.count)))
       try store.set("baseline", "feed")
     }
-    let started = Date(), deadline = started.addingTimeInterval(300)
+    let started = Date(), batches = (segments.count + perBatch - 1) / perBatch
+    let listReads = await engine.quietReads.kindWaiting, pageReads = await server.metrics().reads
     var pulls = 0
-    repeat { _ = try await engine.pull(); pulls += 1 } while try store.kindWaitingCount() > 0 && Date() < deadline
+    repeat { _ = try await engine.pull(); pulls += 1 } while try store.kindWaitingCount() > 0 && pulls < batches
     let seconds = Date().timeIntervalSince(started)
     let history = await owners[0].count(), chats = await owners[1].count(), order = await log.values()
-    XCTAssertEqual(history, 32_000)
-    XCTAssertEqual(chats, 70_000)
+    XCTAssertEqual(history, historyCount)
+    XCTAssertEqual(chats, chatCount)
     XCTAssertEqual(Array(order.prefix(6)), Array(domains.dropFirst(2)))
-    XCTAssertEqual(try store.kindWaitingCount(), 0)
-    XCTAssertLessThan(seconds, 300, "real-clock engine drain must finish inside the bounded fixture window")
-    let before = await server.metrics().reads
+    XCTAssertEqual(try store.kindWaitingCount(), 0, "every batch takes its full share: \(batches) batches for \(segments.count) packs")
+    let before = await server.metrics().reads, listsRead = await engine.quietReads.kindWaiting - listReads
+    XCTAssertLessThanOrEqual(listsRead, pulls, "the whole waiting list is read once per batch, never per pack")
+    // One read of the feed and at most one page anew per batch, and each page of positions once.
+    XCTAssertLessThanOrEqual(before - pageReads, 3 * pulls + 2 * (segments.count / CloudSyncEngine.feedPageLimit + 1), "waiting packs are read in pages, never one by one")
     await engine.startEvents()
     // Starting automatic sync also performs its finite startup housekeeping
-    // over these 102,000 imported operations. Observe a sustained idle state
+    // over these 10,200 imported operations. Observe a sustained idle state
     // after hello has arrived, rather than sampling between its startup turns.
     let idleDeadline = Date().addingTimeInterval(30)
     var idleSince: Date?
@@ -415,7 +424,7 @@ extension CloudSyncTests {
     XCTAssertEqual(quiet, settled, "the empty backlog must stop requesting work")
     XCTAssertTrue(afterQuiet.idle, "the empty backlog must remain idle")
     XCTAssertNil(afterQuiet.broken)
-    print("transfer live shape: 32000 history packs + 70000 chat operations; \(pulls) batches; \(seconds) s; idle reads \(quiet - settled); startup reads \(settled - before)")
+    print("transfer live shape: \(historyCount) history packs + \(chatCount) chat operations; \(pulls) batches; \(seconds) s; idle reads \(quiet - settled); startup reads \(settled - before)")
   }
 }
 

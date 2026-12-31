@@ -24,10 +24,28 @@ public enum DeckMemoryTools {
     /// Who is calling, as the app knows it.
     struct Caller: Sendable {
         var stamp: DeckMemoryStamp
-        /// Hoot and connected AI apps see the whole memory; a session sees its own seat and its project.
+        /// Hoot and connected AI apps see the whole memory; a session sees its own seat and its project;
+        /// an AI app whose key is limited to some folders sees the projects inside them (`projects`).
         var seesAll: Bool
         var kind: BackendDeckToolsAppCaller.Kind
         var author: DeckMemoryAuthor
+        /// The projects a folder-limited key may use, by the name memory keeps them under. nil = no such limit.
+        var projects: Set<String>? = nil
+
+        /// For a folder-limited key: whether this seat, or what is labelled like this, is in one of its projects.
+        func holds(_ owner: DeckMemoryOwner) -> Bool {
+            guard let projects, let project = owner.projectID else { return false }
+            return projects.contains(project)
+        }
+        func holds(_ labels: DeckMemoryLabels) -> Bool {
+            if holds(labels.owner) { return true }
+            guard let projects, let project = labels.project else { return false }
+            return projects.contains(DeckMemoryOwner.folderName(project))
+        }
+    }
+    /// What a folder-limited key is told when it names something outside its projects.
+    static func outside(_ caller: Caller) -> NativeRPCError {
+        K.refused("This key is limited to some folders, so it uses the memory of the projects in them only: " + (caller.projects ?? []).sorted().joined(separator: ", ") + ".")
     }
     static func caller(_ access: BackendDeckToolsAppAccess, _ context: BackendMCPCallContext, memoryCenter: DeckMemoryCenter = .shared) async throws -> Caller {
         let who = try await access.caller(context)
@@ -35,7 +53,16 @@ public enum DeckMemoryTools {
         case .local:
             return .init(stamp: .hoot, seesAll: true, kind: .local, author: .orchestrator)
         case .key:
-            return .init(stamp: .init(owner: .hoot, agent: who.keyName.map { "ai-app:" + $0 } ?? "ai-app"), seesAll: true, kind: .key, author: .agent)
+            let app = who.keyName.map { "ai-app:" + $0 } ?? "ai-app"
+            if let folders = who.folders {
+                let projects = Set(BackendAgentProjectAccess.projects(inside: folders).map { DeckMemoryOwner.folderName($0.id) })
+                guard let first = projects.min() else {
+                    throw K.refused("This key is limited to some folders, and no whole project lies in them, so there is no memory for it to use.")
+                }
+                return .init(stamp: .init(owner: .project(first), project: projects.count == 1 ? first : nil, agent: app),
+                             seesAll: false, kind: .key, author: .agent, projects: projects)
+            }
+            return .init(stamp: .init(owner: .hoot, agent: app), seesAll: true, kind: .key, author: .agent)
         case .session:
             guard who.machineID == nil || who.machineID == "" else { throw K.refused("This session runs on another computer, and the memory is on this one.") }
             guard let id = who.sessionID, !id.isEmpty else { throw K.refused("This session is not one this app is running.") }
@@ -56,9 +83,15 @@ public enum DeckMemoryTools {
     /// The seat a call is about. Hoot and AI apps may name one (`seat`: "lead:crm", "projects/crm/roles/ios", …);
     /// a session always gets its own, plus (for reading) its project's shared space.
     static func seat(_ args: NativeRPCValue, _ caller: Caller, reading: Bool) throws -> DeckMemoryOwner {
-        guard let named = try K.optStr(args, "seat", trimmed: true) else { return caller.stamp.owner }
+        guard let named = try K.optStr(args, "seat", trimmed: true) else {
+            // A key with several projects says which one it means; none is picked for it.
+            if let projects = caller.projects, projects.count > 1 { throw BackendDeckToolsArgs.bad("Pass seat, for example lead:<project>. This key's projects: " + projects.sorted().joined(separator: ", ") + ".") }
+            return caller.stamp.owner
+        }
         guard let owner = DeckMemoryOwner(named) else { throw BackendDeckToolsArgs.bad("seat must look like hoot, lead:<project>, role:<project>/<role>, role:<role> or project:<project>") }
-        if caller.seesAll || owner == caller.stamp.owner { return owner }
+        if caller.seesAll { return owner }
+        if caller.projects != nil { guard caller.holds(owner) else { throw outside(caller) }; return owner }
+        if owner == caller.stamp.owner { return owner }
         if reading, let project = caller.stamp.project, owner == .project(project) { return owner }
         throw K.refused("A session reads and writes its own seat's memory only. Leave seat out.")
     }
@@ -112,24 +145,41 @@ public enum DeckMemoryTools {
         // An AI asked: replaced notes come back too, below the current ones and labelled, so it sees what changed.
         var wanted = DeckMemorySearchQuery(query, limit: limit, since: since, until: until, includeReplaced: true)
         // A session searches its project (every seat in it) or, outside a project, its own seat.
-        if !caller.seesAll { if let project = caller.stamp.project { wanted.project = project } else { wanted.owner = caller.stamp.owner } }
+        if caller.projects == nil, !caller.seesAll { if let project = caller.stamp.project { wanted.project = project } else { wanted.owner = caller.stamp.owner } }
         // 30 Oct (Decker: memory_search timed out): the search has a time budget. Matching by meaning reads up to 40,000
         // stored vectors and needs the meaning model; on a busy Mac with little free memory that can take minutes. Past
         // the budget the words alone answer (the full-text index, fast), and the answer says so.
         let store = DeckMemory.store
         var note: String?
         let asked = wanted
-        let first = await BackendMCPCallBudget.within(searchSeconds) { try? await store.search(asked) }
+        let first = await BackendMCPCallBudget.within(searchSeconds) { try? await find(asked, for: caller, in: store) }
         var found = first ?? nil
         if first == nil {   // the budget ran out (a search that failed outright answers nil inside, not here)
             var words = wanted; words.mode = .words
             let byWords = words
-            found = await BackendMCPCallBudget.within(wordsSeconds) { try? await store.search(byWords) } ?? nil
+            found = await BackendMCPCallBudget.within(wordsSeconds) { try? await find(byWords, for: caller, in: store) } ?? nil
             note = "Matching by meaning took too long on this Mac just now, so these are word matches."
         }
         guard let found else { return nil }
         return K.object([("results", .array(found.hits.map { wire($0, whole: caller.kind == .local) })), ("byMeaning", .bool(found.usedMeaning)), ("note", opt(note ?? found.notice)),
                          ("next", .string("memory.diary.read opens the moment around a diary result (pass its ref as id)."))])
+    }
+
+    /// One search. A folder-limited key's is one search in each of its projects, the best results first.
+    static func find(_ query: DeckMemorySearchQuery, for caller: Caller, in store: any DeckMemoryStoring) async throws -> DeckMemorySearchResult {
+        guard let projects = caller.projects else { return try await store.search(query) }
+        var all = DeckMemorySearchResult(hits: [], usedMeaning: false), seen = Set<String>()
+        for project in projects.sorted() {
+            var one = query; one.project = project
+            let found = try await store.search(one)
+            // Without the lines around a short diary reply: a conversation can have moved here from another project.
+            // memory.diary.read opens them, each line checked.
+            all.hits += found.hits.filter { caller.holds($0.labels) && seen.insert($0.id).inserted }.map { var hit = $0; hit.context = nil; return hit }
+            all.usedMeaning = all.usedMeaning || found.usedMeaning
+            all.notice = all.notice ?? found.notice
+        }
+        all.hits = Array(all.hits.sorted { $0.score > $1.score }.prefix(max(1, query.limit)))
+        return all
     }
 
     // MARK: The tools
@@ -206,9 +256,8 @@ public enum DeckMemoryTools {
         if context.cancellation.isCancelled { throw CancellationError() }
     }
 
-    private static func run(_ id: String, args: NativeRPCValue, caller: Caller, access: BackendDeckToolsAppAccess,
-                            context: BackendMCPCallContext) async throws -> NativeRPCValue {
-        let memory = DeckMemory.store
+    static func run(_ id: String, args: NativeRPCValue, caller: Caller, access: BackendDeckToolsAppAccess,
+                    context: BackendMCPCallContext, memory: any DeckMemoryStoring = DeckMemory.store) async throws -> NativeRPCValue {
         // An AI app holding a key is not at the keyboard: its changes always wait for the person's own answer.
         let mustAnswer = caller.kind == .key
         switch id {
@@ -223,7 +272,8 @@ public enum DeckMemoryTools {
             return value
         case "memory.board.read":
             let project = try K.optStr(args, "project", trimmed: true), limit = try BackendDeckToolsArgs.optInt(args, "limit", 60, 1, 200)
-            if let project, !caller.seesAll, project != caller.stamp.project { throw K.refused("A session reads its own project's rows. Leave project out.") }
+            if let project, caller.projects != nil { guard caller.holds(.project(project)) else { throw outside(caller) } }
+            else if let project, !caller.seesAll, project != caller.stamp.project { throw K.refused("A session reads its own project's rows. Leave project out.") }
             let since = try K.optStr(args, "since", trimmed: true).map { text -> Date in
                 guard let date = DeckMemoryFiles.date(text) else { throw BackendDeckToolsArgs.bad("since must be an ISO date, like 2026-10-11 or 2026-10-11T08:00:00Z") }
                 return date
@@ -233,16 +283,28 @@ public enum DeckMemoryTools {
                                              waitingOnly: try BackendDeckToolsArgs.optBool(args, "waitingOnly", false), changedSince: since, limit: limit)
             // A session outside any seat (a plain session) still sees its project's rows.
             if !caller.seesAll, case .project = caller.stamp.owner { query.owner = caller.stamp.owner }
-            let rows = try await memory.board(query)
+            var rows: [DeckMemoryBoardRow] = []
+            if let projects = caller.projects {
+                query.owner = nil
+                for one in project.map({ [$0] }) ?? projects.sorted() {
+                    query.project = one
+                    for row in try await memory.board(query) where !rows.contains(where: { $0.id == row.id }) { rows.append(row) }
+                }
+                rows = Array(rows.sorted { $0.labels.date > $1.labels.date }.prefix(limit))
+            } else { rows = try await memory.board(query) }
             try await access.record(context, id, K.object([("project", opt(project))]), K.object([("rows", K.n(rows.count))]))
             return K.object([("rows", .array(rows.map(wire))), ("states", .string("attempted = tried, nobody confirmed. reported = the worker says it is done. verified = checked, with the proof named."))])
         case "memory.diary.read":
             guard let number = args["id"].number, number >= 1, number.rounded() == number else { throw BackendDeckToolsArgs.bad("id must be a diary row id (a whole number)") }
             let before = try BackendDeckToolsArgs.optInt(args, "before", 6, 0, 40), after = try BackendDeckToolsArgs.optInt(args, "after", 6, 0, 40)
             try await gate(access, context, id, tier: .read, sentence: "Read a moment in the diary", safe: K.object([("id", .number(number))]))
-            let rows = try await memory.diary(around: Int64(number), before: before, after: after)
+            var rows = try await memory.diary(around: Int64(number), before: before, after: after)
+            if caller.projects != nil {
+                guard let middle = rows.first(where: { $0.id == Int64(number) }), caller.holds(middle.labels) else { throw outside(caller) }
+                rows = rows.filter { caller.holds($0.labels) }
+            }
             // A session opens moments of its own project or seat only.
-            if !caller.seesAll, let middle = rows.first(where: { $0.id == Int64(number) }) {
+            else if !caller.seesAll, let middle = rows.first(where: { $0.id == Int64(number) }) {
                 let mine = middle.labels.owner == caller.stamp.owner || (caller.stamp.project != nil && middle.labels.project == caller.stamp.project)
                 guard mine else { throw K.refused("That moment belongs to another project's memory.") }
             }
@@ -259,7 +321,7 @@ public enum DeckMemoryTools {
                 return K.object([("seat", .string(seat.key)), ("job", .string(job)), ("row", row.map(wire) ?? .null)])
             }
             var book = try await memory.playbook(seat)
-            if book.rows.isEmpty, seat != .hoot { seat = .hoot; book = try await memory.playbook(.hoot) }
+            if book.rows.isEmpty, seat != .hoot, caller.projects == nil { seat = .hoot; book = try await memory.playbook(.hoot) }
             try await access.record(context, id, K.object([("seat", .string(seat.key))]), K.object([("rows", K.n(book.rows.count))]))
             return K.object([("seat", .string(seat.key)), ("rows", .array(book.rows.map(wire)))])
         case "memory.note.add":
@@ -286,7 +348,7 @@ public enum DeckMemoryTools {
             return value
         case "memory.topic.update":
             let seat = caller.stamp.owner
-            guard seat.isSeat else { throw K.refused("This session holds no seat, so it keeps no 'where we are' topic. Its messages are in the diary all the same.") }
+            guard seat.isSeat else { throw caller.kind == .key ? K.refused("This key is limited to some folders and holds no seat. Write a note with memory.note.add instead.") : K.refused("This session holds no seat, so it keeps no 'where we are' topic. Its messages are in the diary all the same.") }
             let title = try K.str(args, "title", trimmed: true), text = try K.str(args, "text")
             let done = try BackendDeckToolsArgs.optBool(args, "done", false)
             let safe = K.object([("seat", .string(seat.key)), ("title", .string(title)), ("job", opt(caller.stamp.job)), ("characters", K.n(text.count))])
@@ -300,7 +362,8 @@ public enum DeckMemoryTools {
         case "memory.note.archive":
             let noteID = try K.str(args, "id", trimmed: true), reason = try K.str(args, "reason", trimmed: true)
             guard let note = try await memory.note(id: noteID) else { throw BackendDeckToolsArgs.bad("there is no note with the id \(noteID)") }
-            guard caller.seesAll || note.labels.owner == caller.stamp.owner else { throw K.refused("That note belongs to another seat, so this session cannot archive it.") }
+            if caller.projects != nil { guard caller.holds(note.labels.owner) else { throw outside(caller) } }
+            else { guard caller.seesAll || note.labels.owner == caller.stamp.owner else { throw K.refused("That note belongs to another seat, so this session cannot archive it.") } }
             let safe = K.object([("id", .string(noteID)), ("seat", .string(note.labels.seat)), ("title", .string(note.title))])
             try await gate(access, context, id, tier: .alter, sentence: "Archive the memory note “\(note.title)” (\(reason))", ownerMustAnswer: mustAnswer, safe: safe)
             let archived = try await memory.archiveNote(id: noteID, reason: reason, replacedBy: nil)
@@ -309,7 +372,7 @@ public enum DeckMemoryTools {
         case "playbook.update":
             var seat = try seat(args, caller, reading: false)
             if !seat.hasPlaybook { seat = seat.projectID.map(DeckMemoryOwner.lead) ?? .hoot }
-            guard caller.seesAll || seat == caller.stamp.owner else { throw K.refused("Only Hoot, or the lead whose playbook it is, may propose a change to it.") }
+            guard caller.seesAll || caller.holds(seat) || seat == caller.stamp.owner else { throw K.refused("Only Hoot, or the lead whose playbook it is, may propose a change to it.") }
             let incoming = try (args["rows"].elements ?? []).map { row -> DeckMemoryPlaybookRow in
                 let job = (row["job"].string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !job.isEmpty else { throw BackendDeckToolsArgs.bad("every row needs a job") }
@@ -336,7 +399,7 @@ public enum DeckMemoryTools {
             return K.object([("seat", .string(seat.key)), ("rows", .array(saved.rows.map(wire)))])
         case "handoff.present":
             let seat = caller.stamp.owner
-            guard seat.isSeat else { throw K.refused("This session holds no seat, so it keeps no handoffs. Its messages are in the diary all the same.") }
+            guard seat.isSeat else { throw caller.kind == .key ? K.refused("This key is limited to some folders and holds no seat. Write a note with memory.note.add instead.") : K.refused("This session holds no seat, so it keeps no handoffs. Its messages are in the diary all the same.") }
             let title = try K.str(args, "title", trimmed: true), markdown = try K.str(args, "markdown")
             var topic = try K.optStr(args, "topic", trimmed: true)
             if let named = topic, ["whole conversation", "the whole conversation", "everything", "all"].contains(named.lowercased()) { topic = nil }
@@ -378,7 +441,9 @@ public enum DeckMemoryTools {
             else if let title = (try? await access.session(context, session))?["title"].string, !title.isEmpty { who = title }
         }
         if let rule {
-            let found = await resolveRule(rule, owner: caller.stamp.owner, memory: DeckMemory.store)
+            // A folder-limited key gets its own words back: finding the rule reads every project's notes.
+            var found: (id: String?, title: String, full: String, matched: Bool) = (nil, DeckMemoryShortTitle.fallback(rule), rule, false)
+            if caller.projects == nil { found = await resolveRule(rule, owner: caller.stamp.owner, memory: DeckMemory.store) }
             lines.append(JobFlowWords.line(kind: .rule, title: found.title, step: nil, stepTitle: nil))
             value.append(("rule", K.object([("id", opt(found.id)), ("title", .string(found.title)), ("rule", .string(found.full)),
                                              ("matched", .bool(found.matched))])))

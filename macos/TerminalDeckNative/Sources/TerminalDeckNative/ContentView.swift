@@ -104,6 +104,7 @@ struct ContentView: View {
         // title beside the strip pushed the strip into the toolbar's overflow "»"). Pages name themselves in their heading.
         .toolbar(removing: model.windowBarShowsTitle ? nil : .title)
         .modifier(NativeButtonProblems(actions: model.buttonActions))
+        .modifier(NativeSidePanelFollower(visibility: $columnVisibility, detailMinX: detailMinX))
         .nativeAppDialogs(model) // the page's dialogs, drawn natively (lane S)
         // Settings wait for the person; screen requests choose their own focus policy.
         .onChange(of: model.settingsWindowRequest) {
