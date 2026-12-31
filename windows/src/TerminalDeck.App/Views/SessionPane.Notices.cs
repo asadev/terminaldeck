@@ -54,7 +54,11 @@ public sealed partial class SessionPane
     sessionNotice.AutoDismiss = true; sessionNotice.Message = message; sessionNotice.IsOpen = !string.IsNullOrWhiteSpace(message);
   }
   private bool ended;
-  private bool IsEnded => draft.State is "exited" or "ended";
+  private bool IsEnded => draft.State is "exited" or "ended" || NotReopened;
+  // An AI that ended is started again by itself once in ten minutes. After that its row stands under "Not reopened" and
+  // nothing runs here: the tab says so too, instead of a dead screen that takes no typing.
+  private bool NotReopened => runtime?.Sessions.FirstOrDefault(row => row.Definition.Id == draft.Id) is
+    { State: TerminalDeck.Core.Sessions.SessionState.Held, RestartAfterExit: true } or { State: TerminalDeck.Core.Sessions.SessionState.Held, AutoRestartHold: true };
   private void ShowEnded(bool value)
   {
     ended = value; endedOverlay.Visibility = value ? Visibility.Visible : Visibility.Collapsed; PostSizing();
@@ -71,7 +75,12 @@ public sealed partial class SessionPane
   private void DraftStateChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
   {
     if (args.PropertyName != nameof(SessionDraft.State)) return;
-    DispatcherQueue.TryEnqueue(() => { if (!disposed) ShowEnded(IsEnded); });
+    DispatcherQueue.TryEnqueue(async () =>
+    {
+      // The one automatic start needs a moment: no card may flash up before it.
+      if (NotReopened) await Task.Delay(TimeSpan.FromSeconds(3));
+      if (!disposed) ShowEnded(IsEnded);
+    });
   }
   internal void TerminalActionFailed(Exception error)
   {
