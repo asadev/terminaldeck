@@ -41,11 +41,29 @@ public static partial class CloudFolderDisk
   {
     [FieldOffset(0)] public uint Mask;
     [FieldOffset(28)] public ushort Mode;
+    [FieldOffset(80)] public long BirthSeconds;
+    [FieldOffset(88)] public uint BirthNanoseconds;
     [FieldOffset(96)] public long ChangeSeconds;
     [FieldOffset(104)] public uint ChangeNanoseconds;
   }
   [DllImport("libc.so.6", EntryPoint = "statx", SetLastError = true)]
   private static extern int LinuxStatx(int directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, out LinuxInformation information);
+
+  // FileInfo's Unix creation-time fallback can change when a directory gains
+  // children. A selected root needs the actual birth time, when available.
+  internal static long BirthStamp(string path, long fallback)
+  {
+    if (!OperatingSystem.IsLinux()) return fallback;
+    try
+    {
+      if (LinuxStatx(-100, path, 0x100, 0x801, out var linux) == 0 && (linux.Mask & 0x801) == 0x801
+        && (linux.Mode & 0xf000) is 0x4000 or 0x8000 && linux.BirthNanoseconds < 1_000_000_000)
+        return checked(DateTime.UnixEpoch.Ticks + linux.BirthSeconds * TimeSpan.TicksPerSecond + linux.BirthNanoseconds / 100);
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or OverflowException
+      or DllNotFoundException or EntryPointNotFoundException) { return fallback; }
+    return fallback;
+  }
 
   /// The disk's change time, in UTC ticks. A hint to read again, never evidence of different content or delete intent.
   /// NTFS changes it even when a writer puts the original size and last-write time back. Zero means unavailable.
