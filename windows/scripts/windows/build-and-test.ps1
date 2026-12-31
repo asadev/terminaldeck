@@ -61,6 +61,9 @@ function Results([string] $trx) {
   @($xml.GetElementsByTagName('UnitTestResult') | ForEach-Object { [pscustomobject]@{ Name = $_.testName; Outcome = $_.outcome } })
 }
 
+# Pin SDK lookup to the Windows root even when a caller starts at the repository root.
+Push-Location $root
+try {
 # 1. The SDK global.json asks for.
 $wanted = (Get-Content (Join-Path $root 'global.json') -Raw | ConvertFrom-Json).sdk.version
 $have = (& dotnet --version) 2>$null
@@ -70,8 +73,6 @@ $sameBand = $w[0] -eq $h[0] -and $w[1] -eq $h[1] -and [math]::Floor([int]$w[2] /
 if (-not $sameBand) { throw "global.json wants SDK $wanted (or a later patch of the same band); this machine has $have." }
 Note "SDK $have (global.json $wanted)"
 
-Push-Location $root
-try {
   # 2. Build. Plain .NET (net10.0) and Windows-only (net10.0-windows); WinUI ones need -p:Platform.
   $all = git ls-files '*.csproj' | ForEach-Object { $_ -replace '/', '\' }
   if ($CloudOnly) { $all = @('src\TerminalDeck.Core\TerminalDeck.Core.csproj', 'tests\TerminalDeck.Core.Tests\TerminalDeck.Core.Tests.csproj') }
