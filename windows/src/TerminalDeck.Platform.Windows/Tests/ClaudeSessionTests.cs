@@ -103,6 +103,8 @@ public sealed class ClaudeSessionTests
     {
       await terminal.DisposeAsync(); stop.Dispose();
       if (reference is not null) await new AccountCredentials(secrets, root).DeleteAsync(reference);
+      // Claude's own start of the app's tools bridge made this folder's session-host entry.
+      await secrets.DeleteAsync($"{TerminalDeck.Core.Brand.Name}/{root.NamespaceId}/keeper/auth-v2");
       try { Directory.Delete(root.DirectoryPath, true); } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { System.Diagnostics.Trace.WriteLine("Scratch left behind: " + error.GetType().Name); }
     }
   }

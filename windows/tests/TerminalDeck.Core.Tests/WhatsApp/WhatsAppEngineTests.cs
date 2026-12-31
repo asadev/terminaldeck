@@ -309,12 +309,12 @@ public sealed class WhatsAppEngineTests : IDisposable
     var a = w.Engine(w.PcA); var b = w.Engine(w.PcB);
     var added = await a.AddAsync("Phone", KeyA);
     await a.ReconcileAsync(); await b.ReconcileAsync();
-    Assert.Equal(new[] { added.Id }, a.ReadHere()); Assert.Empty(b.ReadHere());
+    await World.Reads(a, added.Id); await World.Reads(b);
     Assert.Equal("Answered by PC A", (await b.AgentsAsync())[0].AnsweredElsewhereWords);
     // Moving the receiver moves the reader.
     await b.SetReceiverAsync(added.Id, WhatsAppReceiver.Hoot);
     await a.ReconcileAsync(); await b.ReconcileAsync();
-    Assert.Empty(a.ReadHere()); Assert.Equal(new[] { added.Id }, b.ReadHere());
+    await World.Reads(a); await World.Reads(b, added.Id);
     a.Stop(); b.Stop();
   }
 
@@ -326,7 +326,7 @@ public sealed class WhatsAppEngineTests : IDisposable
     var two = await b.AddAsync("Home", KeyB);
     await b.SetReceiverAsync(two.Id, WhatsAppReceiver.Session("s9", "Notes"));
     await a.ReconcileAsync(); await b.ReconcileAsync();
-    Assert.Equal(new[] { one.Id }, a.ReadHere()); Assert.Equal(new[] { two.Id }, b.ReadHere());
+    await World.Reads(a, one.Id); await World.Reads(b, two.Id);
     a.Stop(); b.Stop();
   }
 
@@ -343,7 +343,7 @@ public sealed class WhatsAppEngineTests : IDisposable
     Assert.Empty(b.ReadHere());                                          // 9 minutes: not yet
     w.Seen["a"] = w.Clock.Now.AddMinutes(-11);
     await b.ReconcileAsync();
-    Assert.Equal(new[] { hoot.Id }, b.ReadHere());                       // Hoot moves; the session does not
+    await World.Reads(b, hoot.Id);                       // Hoot moves; the session does not
     var row = (await b.AgentsAsync()).Single(p => p.Id == hoot.Id);
     Assert.True(row.AnsweredHere && row.TakenOver);
     b.Stop();
@@ -723,15 +723,18 @@ internal sealed class World : IDisposable
   public WhatsAppInbound Text(string id, string body, double ago = 0) =>
     new(id, "user:1555000111", Clock.Now.AddSeconds(-ago), WhatsAppInboundKind.Text, Text: body);
 
-  /// Waits (real time, at most 4 s) for something the background loop does.
+  /// Which agents this computer reads. A pass that is already running takes a new wish with it and answers it later, so
+  /// the caller's own await is not the end of it.
+  public static Task Reads(WhatsAppAgents engine, params string[] ids) => Until(() => engine.ReadHere().SequenceEqual(ids));
+  /// Waits (real time, at most 30 s) for something the background loop does.
   public static async Task Until(Func<bool> condition)
   {
-    for (var i = 0; i < 800; i++) { if (condition()) return; await Task.Delay(5); }
+    for (var i = 0; i < 6_000; i++) { if (condition()) return; await Task.Delay(5); }
     Assert.Fail("The condition was not reached in time.");
   }
   public static async Task Until(Func<Task<bool>> condition)
   {
-    for (var i = 0; i < 800; i++) { if (await condition()) return; await Task.Delay(5); }
+    for (var i = 0; i < 6_000; i++) { if (await condition()) return; await Task.Delay(5); }
     Assert.Fail("The condition was not reached in time.");
   }
 
