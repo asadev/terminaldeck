@@ -419,6 +419,12 @@ public sealed class WebRtcLink : ILinkConnection, ILinkAnswerConnection
     if (announced || channelStates[1] != 1 || channelStates[2] != 1 || channelStates[3] != 1) return;
     announced = true;
     var stats = await StatsAsync().ConfigureAwait(false);
+    // The other side can reach this PC before its own address has come over the relay. The engine then gives none for it, and a
+    // link on the same network was named "internet", which ends one that may only stay local. The address is there a moment later.
+    for (var tries = 0; tries < 25 && stats is not null && HidesOtherSide(stats) && Volatile.Read(ref closed) == 0; tries++)
+    {
+      await Task.Delay(20).ConfigureAwait(false); stats = await StatsAsync().ConfigureAwait(false) ?? stats;
+    }
     Path = stats is null ? "unknown" : PathFrom(stats);
     OverTcp = stats is not null && OverTcpFrom(stats);
     if (Volatile.Read(ref closed) == 0) events.Open(Path);
@@ -450,6 +456,13 @@ public sealed class WebRtcLink : ILinkConnection, ILinkAnswerConnection
         remote.ValueKind == JsonValueKind.Object ? Text(remote, "candidateType") : null, remote.ValueKind == JsonValueKind.Object ? Text(remote, "address") ?? Text(remote, "ip") : null);
     }
     catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException) { return "unknown"; }
+  }
+
+  /// The other side's address was only learned from its checks so far; the engine keeps such a one to itself.
+  public static bool HidesOtherSide(string json)
+  {
+    try { return SelectedPair(json) is { Remote: { ValueKind: JsonValueKind.Object } remote } && Text(remote, "candidateType") == "prflx" && string.IsNullOrEmpty(Text(remote, "address") ?? Text(remote, "ip")); }
+    catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException) { return false; }
   }
 
   /// M5: whether the selected pair crosses TCP. This side's relayed candidate says how it reaches its TURN server
