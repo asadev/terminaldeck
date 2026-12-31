@@ -156,6 +156,8 @@ public static partial class TerminalRedraw
   // the end, to go in front of what follows. `overtaken`: what was printed for sizes that another one replaced before they
   // were finished, oldest first.
   public static string? Compose(Before before, TerminalSize size, int tall, string onTall, bool drewTall, string onReal, string state, out string rest, out Measure measure, IReadOnlyList<Piece>? overtaken = null, int mostBytes = SessionKeeper.MaximumReplayBytes, int? minimumLetters = null)
+    => Compose(before, size, tall, onTall, drewTall, onReal, state, out rest, out measure, overtaken, mostBytes, minimumLetters, asks: true);
+  private static string? Compose(Before before, TerminalSize size, int tall, string onTall, bool drewTall, string onReal, string state, out string rest, out Measure measure, IReadOnlyList<Piece>? overtaken, int mostBytes, int? minimumLetters, bool asks)
   {
     rest = ""; measure = new(0, 0, 0, 0, false);
     var home = Home(onReal, 0);
@@ -237,19 +239,27 @@ public static partial class TerminalRedraw
     IReadOnlyList<TerminalSheet.Row> drawn = drewTall && !inReal ? above.Filled : [];
     var realPast = screen.Filled.Take(screen.Past).ToList();
     var overflow = realPast.Any(row => row.Written > 0) && (!drewTall || realPast.Count >= size.Rows);
-    var upper = overflow ? realPast : drawn.Take(Top(drawn, real)).ToList();
+    var top = Top(drawn, real); var upper = overflow ? realPast : drawn.Take(top).ToList();
     var own = OwnScreen(before.Rows, drawn, upper, tall); if (own) upper.Clear();
 
-    if (!cleared && drewTall && IsShortened(drawn, real, size.Rows))
+    var shortened = !cleared && drewTall && IsShortened(drawn, real, size.Rows);
+    // Its two drawings do not tell how they belong together: whoever has the program asks it for both once more. All of the
+    // conversation it has by then is in the first of them.
+    var isDoubtful = asks && !shortened && !cleared && drewTall && !own && !overflow && Full(realLetters) && !GoesOn(realLetters, new(drawn), top);
+    if (shortened || isDoubtful)
     {
       // First preserve the tall page as earlier text; then compare the shorter complete page with that result.
       var tail = drawn.TakeLast(size.Rows - 1).ToList();
       var shown = "\u001b[?2026h\u001b[H\u001b[2J" + string.Join("\r\n", Lines(tail, 0, tail.Count, size.Columns)) + "\u001b[?2026l";
-      var middle = Compose(before, size, tall, first, true, shown, state, out _, out _, overtaken, mostBytes);
+      var middle = Compose(before, size, tall, first, true, shown, state, out _, out _, overtaken, mostBytes, null, asks: false);
       if (middle is not null && Before.Read([new(middle, size)]) is { } earlier)
       {
-        RemoveDrawingHead(earlier, drawn);
-        return Compose(earlier, size, tall, "", false, second, state, out rest, out measure, mostBytes: mostBytes);
+        if (isDoubtful) measure = measure with { Again = earlier };
+        else
+        {
+          RemoveDrawingHead(earlier, drawn);
+          return Compose(earlier, size, tall, "", false, second, state, out rest, out measure, mostBytes: mostBytes);
+        }
       }
     }
 
@@ -437,10 +447,10 @@ public static partial class TerminalRedraw
   private static bool IsShortened(IReadOnlyList<TerminalSheet.Row> drawn, IReadOnlyList<TerminalSheet.Row> real, int rows)
   {
     var below = new Letters(real); var name = Enumerable.Range(below.Head.From, below.Head.Count).FirstOrDefault(r => !below.Empty(r), -1);
-    if (name < 0 || !(below.Frame is not null || below.Part(below.Of(name)).StartsWith("ClaudeCodev".Select(c => (int)c).ToArray()))) return false;
+    if (name < 0 || !(below.Frame is not null || below.Part(below.Of(name)).StartsWith(ClaudeCode))) return false;
     var above = new Letters(drawn); var end = drawn.Count; while (end > 0 && above.Blank(end - 1)) end--;
     var begin = Enumerable.Range(0, end).LastOrDefault(r => above.Part(above.Of(r)).SequenceEqual(below.Part(below.Of(name))), -1);
-    return begin >= 0 ? end - begin > rows : Full(above);
+    return begin >= 0 ? end - begin > rows || HasOwn(above, new(begin, Math.Max(begin, above.Box)), below) : Full(above);
   }
   private static void RemoveDrawingHead(Before earlier, IReadOnlyList<TerminalSheet.Row> drawing)
   {
@@ -678,12 +688,14 @@ public static partial class TerminalRedraw
   private static int Top(IReadOnlyList<TerminalSheet.Row> drawn, IReadOnlyList<TerminalSheet.Row> real)
   {
     var above = drawn.Select(r => r.Text).ToArray(); var here = real.Select(r => r.Text).ToArray();
-    var end = Math.Max(0, above.Length - Array.FindLastIndex(here, t => t.Length > 0) - 1); var best = (Matches: 0, At: end);
+    var end = Math.Max(0, above.Length - Array.FindLastIndex(here, t => t.Length > 0) - 1); var best = (Matches: 0, Told: 0, At: end); var box = new Letters(real).Box;
     void Look(int at)
     {
-      var matches = 0;
-      for (var i = 0; i < here.Length && at + i < above.Length; i++) if (here[i].Length > 0 && here[i] == above[at + i]) matches++;
-      if (matches > best.Matches) best = (matches, at);
+      // Its text tells before the text box, which ends every screen: new rows above that moved it down.
+      int matches = 0, told = 0;
+      for (var i = 0; i < here.Length && at + i < above.Length; i++) if (here[i].Length > 0 && here[i] == above[at + i]) { matches++; if (i < box) told++; }
+      // Of places alike the lower one: it covers no text of the first drawing.
+      if (told > best.Told || told == best.Told && (matches > best.Matches || told > 0 && at > best.At)) best = (matches, told, at);
     }
     var near = Math.Max(0, above.Length - here.Length - 4);
     for (var at = near; at <= above.Length; at++) Look(at);
@@ -703,6 +715,30 @@ public static partial class TerminalRedraw
     return best.At;
   }
 
+  // The second drawing (its first row stands at `start` of the first one) goes on from the first: what it covers there stands in it
+  // too, and new rows only follow. If not, the program can have made its conversation shorter in between, or printed more than the
+  // pane shows, a command it had run before among it.
+  private static bool GoesOn(Letters below, Letters above, int start)
+  {
+    var head = below.Head; for (var row = head.From; row < head.To; row++) if (below.Part(below.Of(row)).StartsWith(ClaudeCode)) return true; // all of its conversation
+    var told = Enumerable.Range(0, below.Box).Where(row => !below.Empty(row) && !below.IsStatus(row)).ToArray(); var box = above.Box;
+    bool There(int row) => start + row < above.Count && above.Part(above.Of(start + row)).SequenceEqual(below.Part(below.Of(row)));
+    if (told.Length == 0) return true;
+    if (!There(told[0])) return false;
+    // The end of one paragraph can read like that of another: a row or two in common above new ones say little.
+    var same = told.Count(There); if (same < 3 && same < told.Length) return false;
+    foreach (var row in told)
+    {
+      // A short row in place of another one is a counter.
+      if (There(row) || below.Of(row).Count < 12) continue;
+      // The row he sees being written has become longer.
+      if (start + row < box && !above.Empty(start + row) && !above.IsStatus(start + row) && !below.Part(below.Of(row)).StartsWith(above.Part(above.Of(start + row)))) return false;
+      // The same words again, elsewhere.
+      if (!below.IsMore(row) && Enumerable.Range(0, box).Any(at => above.Part(above.Of(at)).SequenceEqual(below.Part(below.Of(row))))) return false;
+    }
+    return true;
+  }
+
   // Where the fresh drawing begins on the old screen: how many of the old rows are above that. Both end with the same
   // text, so the drawing's length says where to look, and its first words where exactly. It says nothing about the rows
   // below: the program can have left some out (Stays). Found: the drawing's words are on the old screen; without them the
@@ -717,28 +753,35 @@ public static partial class TerminalRedraw
       if (fresh.Empty(row)) continue;
       var before = fresh.Starts[row]; var key = Math.Min(48, total - before);
       if (key < 16 && row > 0) break;
-      var wanted = total - before; var found = -1;
+      var wanted = total - before; var found = -1; var alike = 0;
+      // Commands that only differ at their end begin with the same words: the place where all of the paragraph is the same is
+      // meant, and of places alike the one that the drawing's length says.
+      var end = row + 1; while (end < fresh.Count && !fresh.Blank(end) && !fresh.IsMessage(end)) end++;
+      end = fresh.Start(end);
       // A little new text can have come in between; a stretch that is on the old screen twice is longer.
       var latest = Math.Min(old.All.Length - Math.Min(wanted - wanted / 10, old.All.Length), old.All.Length - key);
       for (var at = latest; at >= Math.Max(0, old.All.Length - wanted * 3 - 20_000); at--)
       {
         if (!old.Same(at, fresh.All, before, key)) continue;
-        if (found >= 0 && Math.Abs(old.All.Length - found - wanted) <= Math.Abs(old.All.Length - at - wanted)) break;
-        found = at;
+        var same = key; while (at + same < old.All.Length && before + same < end && old.All[at + same] == fresh.All[before + same]) same++;
+        if (found >= 0 && (same < alike || same == alike && Math.Abs(old.All.Length - found - wanted) <= Math.Abs(old.All.Length - at - wanted))) continue;
+        found = at; alike = same;
       }
       if (found < 0) continue;
       cut = Math.Max(0, found - before); known = true; exact = before == 0;
       // Rows above the match can read differently at another width (Claude Code's header shortens the folder's path):
       // the drawing begins where its own first row stands on the old screen.
       var top = 0; while (top < row && fresh.Empty(top)) top++;
-      if (top < row && fresh.End(top) - fresh.Starts[top] is >= 12 and var length)
+      if (top < row && fresh.End(top) - fresh.Starts[top] >= 12)
         for (var same = old.Count - 1; same >= 0; same--)
-          if (old.Starts[same] < found && old.Starts[same] + before + 400 >= found && old.End(same) - old.Starts[same] == length && old.Same(old.Starts[same], fresh.All, fresh.Starts[top], length)) { cut = old.Starts[same]; break; }
+          if (old.Starts[same] < found && old.Starts[same] + before + 400 >= found && Letters.IsCut(old.Part(old.Of(same)), fresh.Part(fresh.Of(top)))) { cut = old.Starts[same]; break; }
       break;
     }
     if (cut <= 0) return (0, known, null);
     // A row the cut goes through stays: a few words twice rather than any lost.
     var keep = 0; while (keep < old.Count && (old.Starts[keep] < cut || old.Empty(keep))) keep++;
+    // Only near it: then the cut goes through no paragraph, whose rows are compared together.
+    if (!exact) while (keep > 0 && keep < old.Count && !old.Blank(keep - 1) && !old.IsMessage(keep)) keep--;
     // Rows without letters just above it (a table's edge, a blank row) stay too, but for those the drawing begins with.
     var edges = 0; while (edges < fresh.Count && fresh.Empty(edges)) edges++;
     while (edges > 0 && keep > 0 && old.Empty(keep - 1)) { keep--; edges--; }

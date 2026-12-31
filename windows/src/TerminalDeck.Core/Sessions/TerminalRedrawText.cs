@@ -14,6 +14,8 @@ public static partial class TerminalRedraw
   {
     public bool Complete { get; init; } = true;
     public int MinimumLetters { get; init; }
+    // The two drawings do not tell how they belong together: the screen to start from when the program is asked for both once more.
+    public Before? Again { get; init; }
     public string Line => string.Create(CultureInfo.InvariantCulture, $"old rows {Old}, drawing {Drawing}, kept above it {Kept}, taken away as copies {Copies}, its words {(Found ? "found" : "not found")}");
   }
   // Places next to each other, in rows or in letters: `To` is the first one after them.
@@ -35,17 +37,30 @@ public static partial class TerminalRedraw
   {
     var gone = new HashSet<int>(); var drawn = new HashSet<int>(); var left = new List<int[]>();
     var takenOld = new List<int>(); var takenNew = new List<int>(); var older = new HashSet<int>();
-    foreach (var group in cut.GroupBy(row => string.Join(',', row)))
+    var groups = cut.GroupBy(row => string.Join(',', row)).Select(group => (Row: group.First(), Count: group.Count())).ToArray();
+    var beside = groups.Select(group => (group.Row, Whole: old.Places(group.Row).Where(r => r.To <= old.Box).TakeLast(group.Count).ToArray())).ToArray();
+    foreach (var (row, count) in groups)
     {
-      var row = group.First(); var all = old.Places(row).Where(r => r.To <= old.Box).ToList(); var here = all.TakeLast(group.Count()).ToList();
+      var all = old.Places(row).Where(r => r.To <= old.Box).ToList(); var here = all.TakeLast(count).ToList();
       var there = fresh.Places(row).Where(r => r.To <= fresh.Box).ToList(); var whole = Math.Min(here.Count, there.Count);
       static IEnumerable<int> WithBlank(Span range, Letters all) => Enumerable.Range(range.From, range.Count + (range.To < all.Count && all.Blank(range.To) ? 1 : 0));
-      foreach (var range in here.TakeLast(whole)) { gone.UnionWith(WithBlank(range, old)); takenOld.AddRange(Enumerable.Range(range.From, range.Count).Where(r => !old.Empty(r))); }
+      void Take(Span range) { gone.UnionWith(WithBlank(range, old)); takenOld.AddRange(Enumerable.Range(range.From, range.Count).Where(r => !old.Empty(r))); }
+      void TakeDrawn(Span range) { drawn.UnionWith(WithBlank(range, fresh)); takenNew.AddRange(Enumerable.Range(range.From, range.Count).Where(r => !fresh.Empty(r))); }
+      if (whole > 0 && InOrder(row, beside, old, fresh) is { } order)
+      {
+        // It is known which row of the old text each one of the drawing is, and whose the whole ones beside the cut ones are.
+        var went = here.FindAll(range => order.Whole.TryGetValue(range.From, out var form) && order.Drawn.ContainsValue(form));
+        foreach (var range in went) Take(range);
+        foreach (var range in there) if (order.Drawn.TryGetValue(range.From, out var at) && old.Cut(at) is not null) { Take(new(at, at + 1)); TakeDrawn(range); }
+        foreach (var range in all) if (!went.Contains(range) && !order.Drawn.ContainsValue(range.From)) older.UnionWith(WithBlank(range, old));
+        left.AddRange(Enumerable.Repeat(row, here.Count - went.Count)); continue;
+      }
+      foreach (var range in here.TakeLast(whole)) Take(range);
       var parts = Enumerable.Range(0, old.Count).Where(at => !gone.Contains(at) && old.Cut(at) is { } part && row.AsSpan().StartsWith(part)).ToList();
       var allDrawn = parts.Count <= Enumerable.Range(0, fresh.Box).Count(at => !drawn.Contains(at) && fresh.Cut(at) is null && parts.Any(part => fresh.Part(fresh.Of(at)).StartsWith(old.Cut(part))));
       var found = whole > 0 && allDrawn ? Math.Max(whole, Math.Min(parts.Count, there.Count)) : whole;
-      foreach (var at in parts.TakeLast(found)) { gone.UnionWith(WithBlank(new(at, at + 1), old)); takenOld.Add(at); }
-      foreach (var range in there.TakeLast(found)) { drawn.UnionWith(WithBlank(range, fresh)); takenNew.AddRange(Enumerable.Range(range.From, range.Count).Where(r => !fresh.Empty(r))); }
+      foreach (var at in parts.TakeLast(found)) Take(new(at, at + 1));
+      foreach (var range in there.TakeLast(found)) TakeDrawn(range);
       if (whole > 0 && found == there.Count && !Enumerable.Range(there[0].From, there[0].Count).Any(fresh.Head.Has))
         foreach (var range in all.Take(all.Count - whole)) older.UnionWith(WithBlank(range, old));
       if (whole == 0) left.AddRange(Enumerable.Repeat(row, here.Count));
@@ -62,6 +77,23 @@ public static partial class TerminalRedraw
     foreach (var row in left) if (stays.Cut.Count(r => r.SequenceEqual(row)) < left.Count(r => r.SequenceEqual(row))) stays.Cut.Add(row);
     return stays with { Rows = ranges, Cut = stays.Cut.OrderBy(row => old.Places(row).LastOrDefault().From).ToList(),
       Part = stays.Part is { } part ? (rows[part.Row], part.Letters) : null };
+  }
+  // Rows that read alike as far as a narrow drawing had them ("… report abou…") are told apart by their order, which is the same
+  // in the old text and in the drawing; the drawing has the last ones. `row`: one of those, whole; `whole`: the whole rows that
+  // stay beside their cut forms, which stand in the order of those. Drawn: for the drawing's row the one of the old text. Whole:
+  // for a whole row its cut form. Null when the order does not fit.
+  private static (Dictionary<int, int> Drawn, Dictionary<int, int> Whole)? InOrder(int[] row, (int[] Row, Span[] Whole)[] whole, Letters old, Letters fresh)
+  {
+    var forms = Enumerable.Range(0, old.Box).Where(at => old.Cut(at) is { } part && row.AsSpan().StartsWith(part)).ToArray(); if (forms.Length == 0) return null;
+    var words = forms.Select(at => old.Cut(at)!).DistinctBy(part => string.Join(',', part)).ToArray();
+    bool Alike(ReadOnlySpan<int> text) { foreach (var part in words) if (text.StartsWith(part)) return true; return false; }
+    var kept = whole.Where(one => Alike(one.Row)).SelectMany(one => one.Whole).OrderBy(range => range.From).ToArray(); if (kept.Length > forms.Length) return null;
+    var mine = Enumerable.Range(0, old.Box).Where(at => !kept.Any(range => range.Has(at)) && Alike(old.Part(old.Of(at)))).ToArray();
+    var theirs = Enumerable.Range(0, fresh.Box).Where(at => Alike(fresh.Part(fresh.Of(at)))).ToArray();
+    var pairs = theirs.Zip(mine.Skip(Math.Max(0, mine.Length - theirs.Length))).ToArray();
+    static ReadOnlySpan<int> Said(Letters all, int at) => all.Cut(at) is { } part ? part : all.Part(all.Of(at));
+    foreach (var (there, here) in pairs) if (!Said(fresh, there).StartsWith(Said(old, here)) && !Said(old, here).StartsWith(Said(fresh, there))) return null;
+    return (pairs.ToDictionary(pair => pair.First, pair => pair.Second), kept.Zip(forms).ToDictionary(pair => pair.First.From, pair => pair.Second));
   }
   internal sealed record Taken(int[] Old, int[] Fresh)
   {
@@ -88,7 +120,53 @@ public static partial class TerminalRedraw
       }
     }
     foreach (var row in older ?? []) stays[row] = true;
+    var moved = MovedBelow(old, known ?? fresh); foreach (var row in moved.Rows) stays[row] = false;
+    foreach (var row in moved.Cut) if (stays[row] && old.Part(old.Of(row)).ToArray() is var whole && !cut.Exists(other => other.SequenceEqual(whole))) cut.Add(whole);
+    // The session's own first rows are in every drawing, cut or broken for its width. When none of those on the old screen was
+    // found again, the last ones are the drawing's: else they stood in the middle of the text once more for each shortening.
+    var heads = old.HeadsLike(fresh);
+    if (heads.Count > 0 && heads.TrueForAll(head => Enumerable.Range(head.From, head.Count).Any(row => stays[row]))) for (var row = heads[^1].From; row < heads[^1].To; row++) stays[row] = false;
+    // Only the row right above the drawing: with another one between them its end would be missing there. The blank rows under it
+    // are in the drawing.
+    if (part is { } goesOn)
+      if (stays[goesOn.Row] && !Enumerable.Range(goesOn.Row + 1, old.Count - goesOn.Row - 1).Any(row => stays[row] && !old.Blank(row))) for (var row = goesOn.Row + 1; row < old.Count; row++) stays[row] = false;
+      else part = null;
     return new(Ranges(stays, old), found, keep - above.Count) { Cut = cut.OrderBy(row => old.Places(row).LastOrDefault().From).ToList(), Part = part };
+  }
+  private static readonly int[] ClaudeCode = "ClaudeCodev".Select(c => (int)c).ToArray();
+  // When Claude Code makes its conversation shorter it keeps its last messages, and draws them behind the note that says so; on the
+  // old screen they stand before that note. The drawing shows the session's own first rows and the note ("✻ …") right below them,
+  // so its conversation begins there now, and what follows in the very order it stood before the note is not said again.
+  private static (List<int> Rows, List<int> Cut) MovedBelow(Letters old, Letters fresh)
+  {
+    var head = fresh.Head; var name = Enumerable.Range(head.From, head.Count).FirstOrDefault(row => !fresh.Empty(row), -1);
+    if (name < 0 || !fresh.Part(fresh.Of(name)).StartsWith(ClaudeCode)) return ([], []);
+    var drawn = fresh.Blocks(new(head.To, fresh.Box)); if (drawn.Count < 2 || fresh.All[drawn[0].Letters.From] != 0x273b) return ([], []);
+    // "… +23 lines (ctrl+o to expand)" can go on in the next row.
+    static (int Rows, int[] Text) Said(Letters all, Letters.Block block)
+    {
+      var rows = Enumerable.Range(block.Rows.From, block.Rows.Count).TakeWhile(row => !all.IsMore(row)).Where(row => !all.Empty(row) && !all.IsStatus(row)).ToArray();
+      return (rows.Length, [.. rows.SelectMany(row => all.Part(all.Of(row)).ToArray())]);
+    }
+    var here = old.Blocks(new(0, old.Box)); var told = drawn.ConvertAll(block => Said(fresh, block)); var were = here.ConvertAll(block => Said(old, block));
+    bool Same(int a, int b) => were[a].Rows > 0 && told[b].Rows > 0 &&
+      (were[a].Rows == 1 && told[b].Rows == 1 ? Letters.IsCut(were[a].Text, told[b].Text) : were[a].Text.AsSpan().SequenceEqual(told[b].Text));
+    var note = here.Count - 1; while (note > 0 && !Same(note, 0)) note--; if (note <= 0) return ([], []);
+    for (var count = Math.Min(note, drawn.Count - 1); count > 0; count--)
+    {
+      var before = note - count - 1; if (!Enumerable.Range(1, count).All(at => Same(before + at, at))) continue;
+      // Whole here and cut there: it stays, like every such row.
+      var cut = Enumerable.Range(1, count).Where(at => drawn[at].Rows.Count == 1 && fresh.Cut(drawn[at].Rows.From) is not null && old.Cut(here[before + at].Rows.From) is null).Select(at => here[before + at].Rows).ToArray();
+      int from = here[note - count].Rows.From, to = here[note].Rows.To;
+      return (Enumerable.Range(from, to - from).Where(row => !cut.Any(rows => rows.Has(row))).ToList(), cut.Select(rows => rows.From).ToList());
+    }
+    return ([], []);
+  }
+  // Some of these rows is text that the other one has not: no line about how far the program is, nor what it was cut to.
+  private static bool HasOwn(Letters rows, Span part, Letters other)
+  {
+    var known = new Known(other);
+    return Enumerable.Range(part.From, part.Count).Any(row => !rows.IsStatus(row) && !rows.IsMore(row) && rows.Cut(row) is null && known.Has(rows, row) == false);
   }
   // The rows of a later screen that the older one has not, and of those the ones that the drawing has not either.
   internal static (int Rows, List<Span> Stays) Added(Letters later, Letters before, Letters fresh)
@@ -179,7 +257,7 @@ public static partial class TerminalRedraw
       for (var at = 0; at < keys.Length; at++) { if (!places.TryGetValue(keys[at], out var here)) places[keys[at]] = here = []; here.Add(at); }
     }
     // The drawing has this whole row; null for a row too short to tell. A table's cells stand in another order at another width.
-    private bool? Has(Letters old, int row)
+    public bool? Has(Letters old, int row)
     {
       var all = old.Of(row); if (all.Count < Least) return null;
       if (places.TryGetValue(Hash(old.All, new(all.From, all.From + Least)), out var here))
@@ -310,9 +388,11 @@ public static partial class TerminalRedraw
       {
         if (old.IsStatus(row) || old.IsMore(row)) continue;
         if (old.Cut(row) is { } part && drawn.Any(at => fresh.Part(fresh.Of(at)).StartsWith(part) && (fresh.Cut(at) is not { } shorter || shorter.Length > part.Length))) continue;
+        // What is behind the edge is not in the drawing, however much of its last word is ("item-10)", "item-1…").
+        if (old.Cut(row) is null && cutHere.Exists(part => old.Part(old.Of(row)).StartsWith(part))) { left.Add(row); continue; }
         var own = old.Words(row); var has = own.Count(word => words.Has(old, word));
         // One short line in place of another: its newer wording ("Calling a tool 3 times", "Called ... 5 times").
-        if (has < own.Count && (!(replaced && old.Of(row).Count <= 60 && has * 2 >= own.Count) || old.Cut(row) is null && cutHere.Any(part => old.Part(old.Of(row)).StartsWith(part)))) left.Add(row);
+        if (has < own.Count && !(replaced && old.Of(row).Count <= 60 && has * 2 >= own.Count)) left.Add(row);
       }
       if (left.Count == 0) return;
       var before = found.Count; Stretch();
@@ -340,7 +420,15 @@ public static partial class TerminalRedraw
       void Stretch()
       {
         // Another copy of what the drawing has elsewhere.
-        if (text.NotCopied(old, between.FindAll(row => !old.IsStatus(row))) is { } copied) { found.AddRange(copied.Where(left.Contains)); return; }
+        if (text.NotCopied(old, between.FindAll(row => !old.IsStatus(row))) is { } copied)
+        {
+          // A paragraph or a tool's title with a row of its own is no copy: what it has in common with another one is its text too.
+          var stay = copied.Where(left.Contains).ToHashSet(); var heads = old.HeadsLike(fresh);
+          bool Head(int row) => heads.Exists(head => head.Has(row));
+          var told = blocks.FindAll(block => stay.Any(row => block.Rows.Has(row) && !Head(row) && old.Starts[row] < block.Title.To &&
+            (old.Of(row).Count >= Known.Least || old.Part(old.Of(row)).ContainsAnyInRange('0', '9'))));
+          found.AddRange(between.Where(row => stay.Contains(row) || !Head(row) && told.Exists(block => block.Rows.Has(row)))); return;
+        }
         // A tool's output goes or stays with the tool's row: how much of it is shown is another matter at every width.
         foreach (var block in blocks)
         {
@@ -554,6 +642,34 @@ public static partial class TerminalRedraw
         if (!(Begins(row, ">/clear") || Begins(row, "⎿(nocontent)") || Begins(row, "※Tip:"))) return false;
       }
       return true;
+    }
+    // The places where this text has the same first rows as that drawing, each as wide as it was then: a row can be cut at the edge
+    // ("with medium …") or in its middle ("/…/shop"), broken in two, or two of them be one. Another version, model or folder is not the same.
+    public List<Span> HeadsLike(Letters fresh)
+    {
+      var head = Enumerable.Range(fresh.Head.From, fresh.Head.Count).Where(row => !fresh.Empty(row)).ToArray(); var places = new List<Span>();
+      if (head.Length == 0 || !fresh.Part(fresh.Of(head[0])).StartsWith(ClaudeCode)) return places;
+      static List<int[]> Parts(ReadOnlySpan<int> text)
+      {
+        var parts = new List<int[]>(); while (text.IndexOf(0x2026) is >= 0 and var at) { if (at > 0) parts.Add(text[..at].ToArray()); text = text[(at + 1)..]; }
+        if (text.Length > 0) parts.Add(text.ToArray()); return parts;
+      }
+      var box = Box;
+      for (var row = 0; row < box; row++)
+      {
+        if (Empty(row) || !IsCut(Part(Of(row)), fresh.Part(fresh.Of(head[0])))) continue;
+        var end = row + 1; while (end < Math.Min(row + 8, box) && !Blank(end) && !IsMessage(end)) end++;
+        if (end == Math.Min(row + 8, box)) end = Math.Min(row + 4, box);
+        var all = Part(new(Starts[row], End(end - 1))).ToArray(); var from = row;
+        if (Array.TrueForAll(head[1..], there =>
+        {
+          var own = fresh.Part(fresh.Of(there)).ToArray(); if (Parts(own).TrueForAll(part => all.AsSpan().IndexOf(part) >= 0)) return true;
+          for (var at = from; at < end; at++)
+            if (Part(Of(at)).Contains(0x2026) && Parts(Part(Of(at))) is var parts && parts.Sum(part => part.Length) >= 8 && parts.TrueForAll(part => own.AsSpan().IndexOf(part) >= 0)) return true;
+          return false;
+        })) places.Add(new(row, end));
+      }
+      return places;
     }
     // The same tool's row, one of them cut shorter ("…").
     public static bool IsCut(ReadOnlySpan<int> a, ReadOnlySpan<int> b)

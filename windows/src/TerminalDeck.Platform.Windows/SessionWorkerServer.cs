@@ -187,7 +187,7 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
   {
     var pieces = new List<TerminalRedraw.Piece>(); var taken = 0; bool alone;
     TerminalRedraw.Before? before = null; var overtaken = new List<TerminalRedraw.Piece>(); var cycle = new RepairCycle();
-    var tall = TerminalRedraw.TallRows(size) ?? size.Rows;
+    var tall = TerminalRedraw.TallRows(size) ?? size.Rows; var started = Environment.TickCount64;
     lock (gate)
     {
       if (late is { } previous && held is not null)
@@ -246,6 +246,32 @@ public sealed class SessionWorkerServer(AppDataRoot root, WorkerLaunch launch, R
       }
       var realFrom = taken; var real = await DrawAsync(size, TerminalRedraw.RealCap);
       var screen = TerminalRedraw.Compose(before, size, tall, high.Text, high.Drew, real.Text, real.State, out var rest, out var measure, overtaken);
+      if (screen is not null && measure is { Complete: true, Again: { } onceMore } && sizes!.Newest() == size)
+      {
+        // Its two drawings do not tell how they belong together: it is asked for both once more, before anything is shown. It
+        // answers in some milliseconds; nobody waits much longer than for a program that does not draw at all.
+        TerminalSizeDelivery.LogIn(root.DirectoryPath)($"terminal redraw: {size.Columns}x{size.Rows} asked once more, its text changed between the two drawings");
+        var pair = screen + rest; var behind = taken; string begun;
+        int Left(int cap) => (int)Math.Clamp(started + TerminalRedraw.TallCap + TerminalRedraw.RealCap - Environment.TickCount64, 200, cap);
+        // What came behind the first two was written for those and is in the next ones; only its end can be the beginning of something.
+        lock (gate) { if (held is null) return; begun = TerminalRedraw.RetainUnfinished(new(rest + held.ToString(taken, held.Length - taken), size)).Text; taken = held.Length; }
+        before = onceMore; overtaken.Clear();
+        high = await DrawAsync(new(size.Columns, tall), Left(TerminalRedraw.TallCap)); high = high with { Text = begun + high.Text };
+        realFrom = taken; real = await DrawAsync(size, Left(TerminalRedraw.RealCap));
+        if (!high.Drew && !real.Drew)
+        {
+          // It did not draw: what it drew before is what there is, with all it printed since.
+          lock (gate)
+          {
+            if (held is null) return;
+            var since = held.ToString(behind, held.Length - behind);
+            if (!since.Contains("\u001b[H", StringComparison.Ordinal))
+            { replay.Replace(pair + since); held = null; late = null; whole = true; replaySize = size; Publish("reset", redrawn: true); return; }
+          }
+          before = TerminalRedraw.Before.Read([new(pair, size)]) ?? before;
+        }
+        screen = TerminalRedraw.Compose(before, size, tall, high.Text, high.Drew, real.Text, real.State, out rest, out measure);
+      }
       if (screen is not null && (high.Drew || real.Drew)) TerminalSizeDelivery.LogIn(root.DirectoryPath)($"terminal redraw: {size.Columns}x{size.Rows} {measure.Line}");
       lock (gate)
       {
