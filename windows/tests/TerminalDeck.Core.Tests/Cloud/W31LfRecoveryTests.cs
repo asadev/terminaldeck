@@ -49,7 +49,10 @@ public sealed class W31LfRecoveryTests
     var journal = Path.Combine(account, "sync", "state.json.capture-journal"); File.Delete(journal); Directory.CreateDirectory(journal);
     var owner = new CloudTestAdapter(f.DeviceA); owner.Add("waiting-version");
     var capture = await owner.CaptureAsync(() => f.Clock.Ms, default);
-    Assert.ThrowsAny<IOException>(() => sync.Enqueue(capture.Operations));
+    // Replacing a directory with a file is access denied on Windows; Unix
+    // reports an I/O error. Keep the journal-only obstruction and exact checks.
+    if (OperatingSystem.IsWindows()) Assert.Throws<UnauthorizedAccessException>(() => sync.Enqueue(capture.Operations));
+    else Assert.ThrowsAny<IOException>(() => sync.Enqueue(capture.Operations));
     Assert.Empty(sync.Outbox); Assert.Single((await owner.CaptureAsync(() => f.Clock.Ms, default)).Operations);
   }
 
