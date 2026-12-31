@@ -14,6 +14,11 @@ public struct BackendRemoteServeAccountChannels: Sendable {
                 foldersChanged: @escaping @Sendable (String) async -> Void, sessionsChanged: @escaping @Sendable () async -> Void) {
         self.trust = trust; self.lifecycle = lifecycle; self.hidden = hidden; self.foldersChanged = foldersChanged; self.sessionsChanged = sessionsChanged
     }
+    static func runningRow(_ meta: BackendSessionMeta, status: BackendSessionStatus) -> NativeRPCValue {
+        .object([.init("id", .string(meta.id)), .init("title", .string(BackendSessionShownNames.shared.title(meta))), .init("cwd", .string(meta.cwd)),
+            .init("provider", .string(meta.provider)), .init("status", .string(status.rawValue)),
+            .init("exitCode", meta.exitCode.map { .number(Double($0)) } ?? .null)])
+    }
     public func register(in registry: NativeChannelRegistry, ownerID: String, policy: @escaping NativeChannelRegistry.Policy) async throws {
         for channel in Self.channels.sorted() { try await registry.register(channel, ownerID: ownerID, policy: policy) { _, args in try await invoke(channel, arguments: args) } }
     }
@@ -35,9 +40,7 @@ public struct BackendRemoteServeAccountChannels: Sendable {
         case "remote:sessions": return .array(await trust.remoteServeSessionGrants().map(\.wireValue))
         case "remote:sessions:running":
             return .array(await lifecycle.metadata(transcripts: false).filter { !hidden.contains($0.session.id) }.map { meta in
-                .object([.init("id", .string(meta.session.id)), .init("title", .string(meta.session.title)), .init("cwd", .string(meta.session.cwd)),
-                    .init("provider", .string(meta.session.provider)), .init("status", .string(meta.status.rawValue)),
-                    .init("exitCode", meta.session.exitCode.map { .number(Double($0)) } ?? .null)])
+                Self.runningRow(meta.session, status: meta.status)
             })
         case "remote:sessions:set":
             if let id = arg(0).string, !id.isEmpty { try await trust.remoteServeSetSessionGrants(id, mode: arg(1), sessions: arg(2).elements ?? []); await sessionsChanged() }

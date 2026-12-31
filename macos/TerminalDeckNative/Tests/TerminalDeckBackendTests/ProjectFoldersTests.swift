@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 import TerminalDeckNativeCore
@@ -418,6 +419,21 @@ struct ProjectFoldersTests {
         now.value += 10
         #expect(await b.folders!.placeMissing().isEmpty, "It waits; no new tries at once")
         #expect(Self.listing(b.projectsFolder.path).count == before)
+    }
+
+    /// 31 Dec: the test above (and the arrival of project folders) was red only beside many other tests, with "busy": a
+    /// program being started holds a copy of every open file for a moment, and the list's lock was given back by closing
+    /// alone. `dup` is such a copy. A lock still held is refused as before.
+    @Test func aProgramStartedDuringASaveDoesNotKeepTheProjectListLocked() throws {
+        let root = try Self.scratch()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("projects.registry.json.arrival-writer.lock")
+        let first = try BackendArrivalB8LockFile.open(file), heldByAStartingProgram = dup(first)
+        #expect(heldByAStartingProgram >= 0)
+        defer { close(heldByAStartingProgram) }
+        #expect(throws: BackendArrivalB8Failure.busy) { _ = try BackendArrivalB8LockFile.open(file) }
+        BackendArrivalB8LockFile.close(first)
+        BackendArrivalB8LockFile.close(try BackendArrivalB8LockFile.open(file))
     }
 
     /// A link at `Projects/Deck` (to his own folder) is never followed or written into; "Deck" and "deck" are two folders.

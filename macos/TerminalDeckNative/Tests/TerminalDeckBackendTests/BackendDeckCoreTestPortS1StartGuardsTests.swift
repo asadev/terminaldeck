@@ -49,10 +49,10 @@ final class BackendDeckCoreTestPortS1StartGuardsTests: BackendDeckCoreTestPortSe
         }
     }
     // TSCASE start-guards.test.ts:160
-    func testStartGuardsL160SecondCopilotSessionInSameTreeRefused() throws {
+    func testStartGuardsL160SecondCopilotSessionInSameTreeStarts() throws {
         let built = try startRig(sessions: [live("mine-1", "/work/api")], owned: ["mine-1"]), precheck = try XCTUnwrap(built.start.precheck)
-        assertError({ try precheck(self.o([("cwd", .string("/work/api"))]), built.context) }, contains: "one working tree")
-        // A different folder is fine: the rule is about the tree, not about a count.
+        // 31 Dec: refused before; more than one hand per seat is how a team works.
+        XCTAssertNoThrow(try precheck(o([("cwd", .string("/work/api"))]), built.context))
         XCTAssertNoThrow(try precheck(o([("cwd", .string("/work/web"))]), built.context))
     }
     // TSCASE start-guards.test.ts:175

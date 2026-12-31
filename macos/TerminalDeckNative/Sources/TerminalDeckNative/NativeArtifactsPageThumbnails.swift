@@ -54,7 +54,7 @@ final class NativeArtifactsPageThumbnails {
 
     /// One name per version of a page: its path and when it was last changed.
     static func key(_ url: URL, modifiedAt: Double) -> String {
-        let digest = SHA256.hash(data: Data((url.standardizedFileURL.path + "\u{0}" + String(Int64(modifiedAt))).utf8))
+        let digest = SHA256.hash(data: Data(("utf8-v2\u{0}" + url.standardizedFileURL.path + "\u{0}" + String(Int64(modifiedAt))).utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -131,6 +131,7 @@ final class NativeArtifactsPageCamera: NSObject, WKNavigationDelegate {
     private var page: URL?
     private var loaded: CheckedContinuation<Bool, Never>?
     private var committed = false
+    private var startingDataPage = false
 
     func picture(of url: URL) async -> NSImage? {
         // The one recorded file, as a regular file: never a link, a folder or a pipe.
@@ -138,6 +139,9 @@ final class NativeArtifactsPageCamera: NSObject, WKNavigationDelegate {
         var info = stat()
         guard file.isFileURL, lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         page = file
+        // File URLs without a charset declaration defaulted to a legacy encoding in WebKit.
+        // Read off the main actor, then supply the UTF-8 encoding with the original file as base.
+        guard let data = await Task.detached(priority: .utility, operation: { try? Data(contentsOf: file) }).value else { return nil }
 
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -157,8 +161,9 @@ final class NativeArtifactsPageCamera: NSObject, WKNavigationDelegate {
 
         let finished = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             loaded = continuation
-            // Read access is this file alone: nothing beside it can be loaded, by the page or by its scripts.
-            view.loadFileURL(file, allowingReadAccessTo: file)
+            // Supply only this file's bytes; no directory read grant is issued.
+            startingDataPage = true
+            Self.loadPage(data, file: file, in: view)
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(NativeArtifactsPageThumbnails.timeLimit))
                 self?.finish(false)
@@ -176,6 +181,11 @@ final class NativeArtifactsPageCamera: NSObject, WKNavigationDelegate {
         return image
     }
 
+    static func loadPage(_ data: Data, file: URL, in view: WKWebView) {
+        // The original URL keeps relative anchors and the one-file navigation policy intact.
+        view.load(data, mimeType: "text/html", characterEncodingName: "UTF-8", baseURL: file)
+    }
+
     private func finish(_ value: Bool) {
         guard let continuation = loaded else { return }
         loaded = nil
@@ -188,10 +198,17 @@ final class NativeArtifactsPageCamera: NSObject, WKNavigationDelegate {
             // A frame inside the page may hold what the page itself wrote, never another address.
             return ["about", "data", "blob"].contains(target.scheme?.lowercased() ?? "") ? .allow : .cancel
         }
+        // load(data:) may introduce its document as about:blank instead of its file base URL.
+        // Allow that one initial synthetic navigation, never an about:blank opened by the page.
+        if startingDataPage, navigationAction.navigationType == .other,
+           target.absoluteString == "about:blank" || (target.isFileURL && target.standardizedFileURL.path == page?.path) {
+            startingDataPage = false
+            return .allow
+        }
         // The main frame stays on the one file (a jump to a heading inside it is still that file).
         return target.isFileURL && target.standardizedFileURL.path == page?.path ? .allow : .cancel
     }
-    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { committed = true }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { startingDataPage = false; committed = true }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { finish(true) }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) { finish(false) }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) { finish(false) }

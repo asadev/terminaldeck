@@ -218,9 +218,16 @@ enum NativePhoneStart {
         let known = Set(providers.compactMap { $0["id"].string })
         let saved = CodingAIAccountsParse.snapshot(CodingAIJSON(profiles.foundation)).accounts
         let signIns = await signInFacts(saved, invoke: invoke)
-        let names = AccountChipRules.loginNames(saved, signIn: signIns)
+        // Settings folds sign-in folders for the same provider/login into one row. New session uses that SAME rule.
+        let shown = CodingAILogins.oneRowPerEmail(saved, signIn: signIns)
+        let aliases = CodingAILogins.duplicates(saved, signIn: signIns)
+        let names = AccountChipRules.loginNames(shown, signIn: signIns)
+        providers = providers.map { row in
+            guard let id = row["defaultAccount"].string, let canonical = aliases[id]?.id else { return row }
+            return row.setting("defaultAccount", .string(canonical))
+        }
         let limited = await limitReached(invoke: invoke)
-        let accounts: [NativeRPCValue] = saved.compactMap { account in
+        let accounts: [NativeRPCValue] = shown.compactMap { account in
             let provider = account.provider ?? "claude"
             guard known.contains(provider) else { return nil }
             let signIn = signIns[account.id]
@@ -245,7 +252,8 @@ enum NativePhoneStart {
             let provider = row["claudeAgent"].string != nil ? "claude" : (row["provider"].string ?? "claude")
             return .object([.init("id", .string(id)), .init("name", .string(row["name"].string ?? id)), .init("provider", .string(provider)), .init("lead", .bool(false))])
         }
-        var fields: [NativeRPCValue.Field] = [.init("providers", .array(providers)), .init("accounts", .array(accounts)), .init("agents", .array(agents + homed))]
+        var fields: [NativeRPCValue.Field] = [.init("providers", .array(providers)), .init("accounts", .array(accounts)), .init("agents", .array(agents + homed)),
+            .init("accountAliases", .object(aliases.sorted { $0.key < $1.key }.map { .init($0.key, .string($0.value.id)) }))]
         if let preferred = [projectAI, prefs["defaultProvider"].string].compactMap({ $0 }).first(where: known.contains) {
             fields.append(.init("defaultProvider", .string(preferred)))
         }

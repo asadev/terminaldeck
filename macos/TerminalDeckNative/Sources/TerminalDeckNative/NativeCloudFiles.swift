@@ -16,6 +16,7 @@ struct NativeCloudOpened: Equatable {
     let text: String?
     /// CLOUD-FILES-4: when an item that has text could not show it, the one plain line that says why (never an empty area).
     var line: String? = nil
+    var conversation: [HootChatEvent]? = nil
 }
 
 /// A change waiting out its 10 seconds behind one "Undo" line (as the Devices page does for "Sign out this device").
@@ -77,6 +78,7 @@ struct NativeCloudFileOps: Sendable {
 
 extension NativeCloudContentsModel {
     static let couldNotRemove = "Some items could not be removed. Check the list and try again."
+    static let removalAccountChanged = "The account changed before removal finished. Check the original account's list."
     static let couldNotPutBack = "That could not be put back. Nothing was changed."
     static let couldNotUse = "That version could not be used. Nothing was changed."
     static let couldNotDelete = "That could not be finished. What is left stays as it was."
@@ -108,6 +110,7 @@ extension NativeCloudContentsModel {
     }
     /// Opens an item in the reading pane (nil closes it). A shown saved password's value goes with any change.
     func choose(_ item: BackendCloudContents.Item?) {
+        revealTurn = UUID()
         selected = item?.id
         versionChosen = nil
         revealed = nil
@@ -119,6 +122,28 @@ extension NativeCloudContentsModel {
     /// Reads what is open now: the chosen version's text, else the item's. Called whenever the selection changes.
     func open() async {
         guard let item = selectedItem else { opened = nil; return }
+        // Saved chats use the paged conversation reader, never a file preview or a facts-only pane.
+        if item.kind == .sessions {
+            opened = nil
+            if item.id.hasPrefix("sessions|") { return }
+            let version = versionChosen
+            do {
+                if let saved = try await NativeArrivalWavePresentation.shared.open(item, version, arrivalAllowsBinRead), let text = saved.text {
+                    let events = await Task.detached(priority: .userInitiated) {
+                        BackendCloudChatsReadable.savedEvents(Data(text.utf8), conversation: item.id)
+                    }.value
+                    guard selected == item.id, versionChosen == version, !Task.isCancelled else { return }
+                    opened = .init(itemId: item.id, versionId: version, text: nil,
+                        line: events.isEmpty ? "Nothing to read in this conversation." : nil, conversation: events)
+                } else if selected == item.id {
+                    opened = .init(itemId: item.id, versionId: version, text: nil, line: "This conversation could not be read. Open it again to try again.")
+                }
+            } catch {
+                guard selected == item.id, versionChosen == version, !Task.isCancelled else { return }
+                opened = .init(itemId: item.id, versionId: version, text: nil, line: "This conversation could not be read. Open it again to try again.")
+            }
+            return
+        }
         do {
             if let value = try await NativeArrivalWavePresentation.shared.open(item, versionChosen, arrivalAllowsBinRead) {
                 opened = value
@@ -210,13 +235,55 @@ extension NativeCloudContentsModel {
         let actor = personDeleteActor()
         let what: NativeCloudUndo.What = rows.count == 1 ? .remove(itemId: rows[0].id) : .group(actor.group)
         NativeCloudSheetGuard.shared.pagePress(model: account) {
+            let turn = deleteAccountTurn
+            let current: @MainActor @Sendable () -> Bool = { [weak self] in self?.deleteAccountTurn == turn }
+            // Resolve the original account's owners while Undo waits, never the next account's owners.
+            let binding = Task { @MainActor in
+                guard current() else { throw NativeCloudBoundDelete.AccountChanged() }
+                if let prepare = deletions.prepareDelete { return try await prepare(targets, scope, actor, current) }
+                let delete = deletions.delete
+                return NativeCloudBoundDelete {
+                    guard current() else { throw NativeCloudBoundDelete.AccountChanged() }
+                    return try await delete(targets, scope, actor)
+                }
+            }
             later(.init(what: what, line: BackendCloudFilesWords.removing)) { model in
-                do { _ = try await model.deletions.delete(targets, scope, actor); model.actionLine = "Moved to the Bin for 30 days." }
-                catch { model.actionLine = Self.couldNotRemove; model.account.say(Self.couldNotRemove) }
+                model.actionRevision += 1
+                do {
+                    let bound = try await binding.value
+                    let groups = try await bound.run()
+                    guard current() else { throw NativeCloudBoundDelete.AccountChanged() }
+                    model.actionRevision += 1
+                    model.showRemoved(groups, targets: targets, scope: scope, at: actor.at)
+                }
+                catch {
+                    let line = error is NativeCloudBoundDelete.AccountChanged ? Self.removalAccountChanged : Self.couldNotRemove
+                    model.actionLine = line; model.account.say(line)
+                }
                 model.selection.subtract(rows.map(\.id))
             }
             pendingRows[what] = Set(rows.map(\.id))
         }
+    }
+    /// Owners may finish only part of a batch. Their returned items alone authorise the immediate row changes.
+    func showRemoved(_ groups: [CloudBinGroup], targets: [CloudDeleteItem], scope: CloudDeleteScope, at: Int64) {
+        let requested = Set(targets.map(BackendCloudDeletePage.key))
+        let keys = Set(groups.flatMap(\.items).map(BackendCloudDeletePage.key)).intersection(requested)
+        var state = deleteState ?? .init()
+        state.groups = BackendCloudDeletePage.merge(state.groups + groups)
+        state.marks.removeAll { keys.contains(BackendCloudDeletePage.key($0.item)) }
+        if scope == .cloud {
+            state.marks += targets.filter { keys.contains(BackendCloudDeletePage.key($0)) }
+                .map { .init(item: $0, mark: .onlyOnThisMac, at: at) }
+        }
+        deleteState = state
+        binGroups = BackendCloudDeletePage.merge(binGroups + groups)
+        if let contents = model {
+            show(BackendCloudDeletePage.applying(state.marks, groups: state.groups, to: contents), handles: handles)
+        }
+        actionLine = keys.count == requested.count ? "Moved to the Bin for 30 days."
+            : "Moved \(keys.count) of \(requested.count) to the Bin. Some items could not be removed. Check the list and try again."
+        if keys.count != requested.count, let actionLine { account.say(actionLine) }
     }
     func bringBack(_ rows: [BackendCloudContents.Item], to destination: CloudBringBackDestination) {
         let items = rows.flatMap(\.deleteItems)
@@ -224,11 +291,32 @@ extension NativeCloudContentsModel {
         NativeCloudSheetGuard.shared.pagePress(model: account) {
             runPageChange {
                 self.actionLine = destination == .thisMac ? "Bringing back…" : "Putting in Cloud again…"
-                do { _ = try await self.deletions.bringBack(items, destination); self.actionLine = destination == .thisMac ? "Brought back to this Mac." : "Put in Cloud again." }
+                self.actionRevision += 1
+                do {
+                    let returned = try await self.deletions.bringBack(items, destination)
+                    self.actionRevision += 1
+                    self.showReturned(returned)
+                    self.actionLine = returned.count == items.count
+                        ? (destination == .thisMac ? "Brought back to this Mac." : "Put in Cloud again.")
+                        : Self.couldNotPutBack
+                }
                 catch { self.actionLine = Self.couldNotPutBack; self.account.say(Self.couldNotPutBack) }
                 await self.refresh()
             }
         }
+    }
+    /// The owner's result is newer than any list already being read.
+    func showReturned(_ returned: [CloudDeleteItem]) {
+        let keys = Set(returned.map(BackendCloudDeletePage.key))
+        deleteState?.marks.removeAll { keys.contains(BackendCloudDeletePage.key($0.item)) }
+        guard var contents = model else { return }
+        for index in contents.items.indices where contents.items[index].deleteItems.contains(where: { keys.contains(BackendCloudDeletePage.key($0)) }) {
+            contents.items[index].localMark = nil
+            contents.items[index].elsewhere = nil
+            contents.items[index].canRemove = BackendCloudDeletePage.offersBinButtons(contents.items[index].deleteItems)
+            arrivalRowReturned(contents.items[index])
+        }
+        show(contents, handles: handles)
     }
     func putBack(_ item: BackendCloudContents.Item) {
         NativeCloudSheetGuard.shared.pagePress(model: account) {
@@ -299,6 +387,7 @@ extension NativeCloudContentsModel {
         pageTasks[id] = Task {
             await work()
             self.pageTasks[id] = nil
+            if self.offscreen { self.releasePageDetails() }
         }
     }
     func personDeleteActor() -> CloudDeleteActor {
@@ -347,13 +436,21 @@ extension NativeCloudContentsModel {
     /// made now (each acts only on what it captured at its press). The task holds the model, so a closed window's
     /// presses still finish and say their line.
     func finishWaiting() {
-        let waiting = pending.keys.compactMap { what in pendingActs[what] }
+        let waiting = pending.keys.compactMap { what -> (NativeCloudUndo.What, @MainActor (NativeCloudContentsModel) async -> Void)? in
+            guard let act = pendingActs[what] else { return nil }
+            removingRows[what] = pendingRows[what]
+            return (what, act)
+        }
         undoAll()
         guard !waiting.isEmpty else { return }
         let id = UUID()
         pageTasks[id] = Task { @MainActor in
-            for act in waiting { await act(self) }
+            for (what, act) in waiting {
+                await act(self)
+                self.removingRows[what] = nil
+            }
             self.pageTasks[id] = nil
+            if self.offscreen { self.releasePageDetails() }
         }
     }
     /// Each change waits on its own: a second one never cancels the first; each has its own Undo.
@@ -367,9 +464,11 @@ extension NativeCloudContentsModel {
             guard !Task.isCancelled, let self, self.pending[change.what] == change else { return }
             self.pending[change.what] = nil
             self.pendingTasks[change.what] = nil
-            self.pendingRows[change.what] = nil
+            self.removingRows[change.what] = self.pendingRows.removeValue(forKey: change.what)
             self.pendingActs[change.what] = nil
             await act(self)
+            self.removingRows[change.what] = nil
+            if self.offscreen { self.releasePageDetails(); return }
             if case .remove(let id) = change.what, self.selected == id { self.choose(nil) }
             await self.refresh()
         }
@@ -495,6 +594,11 @@ extension NativeCloudContentsModel {
 }
 
 /// Injected page operations. Bin closures have no tool registration and are called only by guarded page presses.
+struct NativeCloudBoundDelete: Sendable {
+    struct AccountChanged: Error {}
+    let run: @MainActor @Sendable () async throws -> [CloudBinGroup]
+}
+
 struct NativeCloudDeleteOps: Sendable {
     struct Read: Sendable {
         var marks: [CloudNotHereItem] = []
@@ -522,6 +626,26 @@ struct NativeCloudDeleteOps: Sendable {
     var putBackItem: @Sendable (CloudDeleteItem, CloudBinGroup?) async throws -> Void = { _, _ in throw CloudFailure.unavailable }
     var deleteForGood: @Sendable ([CloudDeleteItem]) async throws -> Void = { _ in throw CloudFailure.unavailable }
     var makeRoot: @Sendable (BackendCloudContents.Kind) async throws -> Void = { _ in throw CloudFailure.unavailable }
+    var prepareDelete: (@MainActor @Sendable ([CloudDeleteItem], CloudDeleteScope, CloudDeleteActor,
+        @escaping @MainActor @Sendable () -> Bool) async throws -> NativeCloudBoundDelete)? = nil
+
+    @MainActor static func bindDelete(_ items: [CloudDeleteItem], scope: CloudDeleteScope, actor: CloudDeleteActor,
+        current: @escaping @MainActor @Sendable () -> Bool,
+        resolve: @MainActor () async -> [String: any CloudDeleteOwning]) async throws -> NativeCloudBoundDelete {
+        guard current() else { throw NativeCloudBoundDelete.AccountChanged() }
+        let owners = await resolve()
+        // Discovery may await several owners. A changed lifetime invalidates the whole result.
+        guard current() else { throw NativeCloudBoundDelete.AccountChanged() }
+        return NativeCloudBoundDelete {
+            var groups: [CloudBinGroup] = []
+            for (route, batch) in Dictionary(grouping: items, by: BackendCloudDeletePage.route).sorted(by: { $0.key < $1.key }) {
+                guard current() else { throw NativeCloudBoundDelete.AccountChanged() }
+                guard let owner = owners[route] else { throw CloudFailure.unavailable }
+                groups.append(try await owner.deleteItems(batch, scope: scope, by: actor))
+            }
+            return BackendCloudDeletePage.merge(groups)
+        }
+    }
 
     static let live = NativeCloudDeleteOps(read: { includeBin in
         let owners = await NativeCloudDeleteOwners.all()
@@ -535,7 +659,7 @@ struct NativeCloudDeleteOps: Sendable {
         for (kind, lines) in files { for (id, line) in lines ?? [:] { read.rowErrors[kind + "|" + id] = line } }
         return read
     }, delete: { items, scope, actor in
-        let owners = await NativeCloudDeleteOwners.all()
+        let owners = await NativeCloudDeleteOwners.all(routes: Set(items.map(BackendCloudDeletePage.route)))
         var groups: [CloudBinGroup] = []
         for (route, batch) in Dictionary(grouping: items, by: BackendCloudDeletePage.route).sorted(by: { $0.key < $1.key }) {
             guard let owner = owners[route] else { throw CloudFailure.unavailable }
@@ -543,7 +667,7 @@ struct NativeCloudDeleteOps: Sendable {
         }
         return BackendCloudDeletePage.merge(groups)
     }, bringBack: { items, destination in
-        let owners = await NativeCloudDeleteOwners.all()
+        let owners = await NativeCloudDeleteOwners.all(routes: Set(items.map(BackendCloudDeletePage.route)))
         var restored: [CloudDeleteItem] = []
         for (route, batch) in Dictionary(grouping: items, by: BackendCloudDeletePage.route) {
             guard let owner = owners[route] else { throw CloudFailure.unavailable }
@@ -551,7 +675,7 @@ struct NativeCloudDeleteOps: Sendable {
         }
         return restored
     }, putBackGroup: { group in
-        let owners = await NativeCloudDeleteOwners.all()
+        let owners = await NativeCloudDeleteOwners.all(routes: Set(group.items.map(BackendCloudDeletePage.route)))
         // fix11 C13: every owner's answer is compared with its own part of the removal (no casts: W8 wraps some owners),
         // so "Put back all" never says it is done while part of the group stays in the Bin.
         var back: [CloudDeleteItem] = [], notBack: [CloudDeleteItem] = []
@@ -601,7 +725,7 @@ struct NativeCloudDeleteOps: Sendable {
             throw CloudFailure.unavailable
         }
     }, deleteForGood: { items in
-        let owners = await NativeCloudDeleteOwners.all()
+        let owners = await NativeCloudDeleteOwners.all(routes: Set(items.map(BackendCloudDeletePage.route)))
         // fix11 C11: one owner that cannot finish never stops the others (Empty Bin goes through every kind); the press
         // still says it could not be finished, and what is left stays in the Bin.
         var first: Error?
@@ -614,6 +738,10 @@ struct NativeCloudDeleteOps: Sendable {
         if kind == .cloudFolder, let owner = await MainActor.run(body: { NativeCloudFolder.current }) { try await owner.makeFolderAgain() }
         else if kind == .artifacts, let owner = await MainActor.run(body: { NativeCloudArtifacts.shared.owner }) { try await owner.owner.makeFolderAgain() }
         else { throw CloudFailure.unavailable }
+    }, prepareDelete: { items, scope, actor, current in
+        try await bindDelete(items, scope: scope, actor: actor, current: current) {
+            await NativeCloudDeleteOwners.all(routes: Set(items.map(BackendCloudDeletePage.route)))
+        }
     })
 
     /// fix11 D02: the owners' marks and Bin, each owner on its own. One that cannot answer (saved passwords not open on
@@ -727,44 +855,47 @@ enum NativeCloudDeleteOwners {
     /// browser logins, WhatsApp keys, task tokens, Receiver keys, SSH keys, AI sign-ins and others) had a Bin no page
     /// could reach and bin buttons that always failed. Project secret files keep their own route
     /// ("project-secret-files"), so the same Bin is never read twice; the portable kinds keep theirs (above).
-    static func secretOwners(_ graph: BackendCloudSecretsGraph) async -> [String: any CloudDeleteOwning] {
+    static func secretOwners(_ graph: BackendCloudSecretsGraph, routes: Set<String>? = nil) async -> [String: any CloudDeleteOwning] {
         var owners: [String: any CloudDeleteOwning] = [:]
         for source in await graph.deleteSourceIds()
-        where source != BackendProjectSecretFilesRules.sourceId && !portableSources.contains(source) {
+        where source != BackendProjectSecretFilesRules.sourceId && !portableSources.contains(source)
+            && (routes?.contains("secrets|" + source) ?? true) {
             guard let owner = await graph.deleteOwner(sourceId: source) else { continue }
             owners["secrets|" + source] = NativeCloudSecretsDeleteRoute(graph: graph, sourceId: source, owner: owner)
         }
         return owners
     }
     /// Every owner by its route (`BackendCloudDeletePage.route`): one entry per owner, so reads never count twice.
-    static func all() async -> [String: any CloudDeleteOwning] {
+    static func all(routes: Set<String>? = nil) async -> [String: any CloudDeleteOwning] {
+        func needs(_ route: String) -> Bool { routes?.contains(route) ?? true }
         var owners: [String: any CloudDeleteOwning] = [:]
-        if let memory = await NativeCloudFileOps.store() { owners["memory"] = memory }
-        if let folder = NativeCloudFolder.current { owners["cloudFolder"] = folder }
-        if let artifacts = NativeCloudArtifacts.shared.owner { owners["artifacts"] = artifacts }
+        if needs("memory"), let memory = await NativeCloudFileOps.store() { owners["memory"] = memory }
+        if needs("cloudFolder"), let folder = NativeCloudFolder.current { owners["cloudFolder"] = folder }
+        if needs("artifacts"), let artifacts = NativeCloudArtifacts.shared.owner { owners["artifacts"] = artifacts }
         // G21 extends this actor. Its raw publication adapter is W8's sole chat writer;
         // the existing readable-chat Bin keeps its own methods, without raw manual actions.
         let arrivalOwners = await NativeArrivalWavePresentation.shared.deleteOwners()
-        if let chats = NativeCloudChats.shared.deleteOwner { owners[BackendCloudChatsDeleteOwner.kind] = chats }
-        if let boot = NativeCloudBoot.shared.boot { owners["boot"] = boot }
-        if let tasks = NativeCloudBrainRegistration.kinds?.tasks { owners["task"] = tasks }
-        if let agents = NativeCloudRecords.shared.records?.agents { owners["agent"] = agents }
-        if let projects = NativeCloudRecords.shared.records?.projects ?? offlineProjects { owners["project"] = projects }
+        if needs(BackendCloudChatsDeleteOwner.kind), let chats = NativeCloudChats.shared.deleteOwner { owners[BackendCloudChatsDeleteOwner.kind] = chats }
+        if needs("boot"), let boot = NativeCloudBoot.shared.boot { owners["boot"] = boot }
+        if needs("task"), let tasks = NativeCloudBrainRegistration.kinds?.tasks { owners["task"] = tasks }
+        if needs("agent"), let agents = NativeCloudRecords.shared.records?.agents { owners["agent"] = agents }
+        if needs("project"), let projects = NativeCloudRecords.shared.records?.projects ?? offlineProjects { owners["project"] = projects }
         // Lane L3: the sealed Bin's owners. Project secret files are one store; saved passwords and MCP servers are
         // one owner per source (nil while saved passwords are sealed).
-        if let secretFiles = BackendProjectSecretFilesHolder.shared.store { owners["project-secret-files"] = secretFiles }
-        if let graph = NativeCloudSecrets.shared.graph {
-            for (route, owner) in await secretOwners(graph) { owners[route] = owner }
-            for source in portableSources {
+        if needs("project-secret-files"), let secretFiles = BackendProjectSecretFilesHolder.shared.store { owners["project-secret-files"] = secretFiles }
+        let needsSecrets = routes.map { $0.contains { $0.hasPrefix("secrets|") || portableSources.contains($0) } } ?? true
+        if needsSecrets, let graph = NativeCloudSecrets.shared.graph {
+            for (route, owner) in await secretOwners(graph, routes: routes) { owners[route] = owner }
+            for source in portableSources where needs(source) {
                 if let owner = await graph.deleteOwner(sourceId: source) { owners[source] = owner }
             }
         }
         // fix11 C09: project folders (on since 23 Dec): a file removed by hand is "Not on this Mac · Bring back"; one an
         // AI removed went everywhere into the folder engine's own Bin, listed here for Put back by hand.
-        if let running = NativeCloudBrainRegistration.current, let folders = await running.projectFoldersOwner() {
+        if needs(CloudFileKind.projectFolders.keeperKind), let running = NativeCloudBrainRegistration.current, let folders = await running.projectFoldersOwner() {
             owners[CloudFileKind.projectFolders.keeperKind] = folders
         }
-        for (route, owner) in arrivalOwners where route != BackendCloudChatsDeleteOwner.kind {
+        for (route, owner) in arrivalOwners where route != BackendCloudChatsDeleteOwner.kind && needs(route) {
             owners[route] = owner
         }
         return owners

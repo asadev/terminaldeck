@@ -76,6 +76,12 @@ final class CloudRecoverySheetTests: XCTestCase {
         XCTAssertEqual(NativeCloudRecoveryInteraction.allowDeviceAccept, .alertSecondButtonReturn)
         print("CloudRecoverySheetTests first-code-default assertions=4")
     }
+    func testOnlyTheDontAllowButtonMakesALastingRefusal() {
+        XCTAssertEqual(NativeCloudRecoveryInteraction.deviceDecision(response: .abort), .dismissed)
+        XCTAssertEqual(NativeCloudRecoveryInteraction.deviceDecision(response: .stop), .dismissed)
+        XCTAssertEqual(NativeCloudRecoveryInteraction.deviceDecision(response: .alertFirstButtonReturn), .refuse)
+        XCTAssertEqual(NativeCloudRecoveryInteraction.deviceDecision(response: .alertSecondButtonReturn), .allow)
+    }
     func testReallyCancelledTaskAfterTheServerAcceptedKeepsTheWordsOnTheRealSheet() async {
         let interaction = NativeCloudRecoveryInteraction(parent: { nil })
         let state = NativeCloudRecoverySheetState(words: Array(repeating: "example", count: 24), positions: [1, 7, 23], confirm: { _ in }, cancel: {})

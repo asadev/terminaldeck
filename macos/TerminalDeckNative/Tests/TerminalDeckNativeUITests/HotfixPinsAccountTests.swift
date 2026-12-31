@@ -116,7 +116,9 @@ import TerminalDeckNativeCore
                     NativeLocalAccountChip.shellAccountInstructions
                     NewSessionAccountMenu(groups: [
                         NewSessionAccountGroup(provider: "claude", name: "Claude Code", accounts: [.init(id: "a", name: "Example", provider: "claude", state: .ready)]),
-                        NewSessionAccountGroup(provider: "codex", name: "Codex", accounts: [.init(id: "b", name: "Work", provider: "codex", state: .ready)])],
+                        NewSessionAccountGroup(provider: "codex", name: "Codex", accounts: [.init(id: "b", name: "Work", provider: "codex", state: .ready)]),
+                        NewSessionAccountGroup(provider: "gemini", name: "Gemini", accounts: [.init(id: "g", name: "Studio", provider: "gemini", state: .ready)]),
+                        NewSessionAccountGroup(provider: "shell", name: "Shell", accounts: [])],
                         chosenProvider: "claude", chosenAccount: nil, pick: { _, _ in }, addAccount: {})
                 }.padding(6).frame(width: width).background(DeckTokens.frame).environment(\.colorScheme, scheme)
                 let host = NSHostingView(rootView: view)

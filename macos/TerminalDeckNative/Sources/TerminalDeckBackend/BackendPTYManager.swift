@@ -32,6 +32,13 @@ public final class BackendPTYManager: @unchecked Sendable {
     private var activityListener: (@Sendable (String, Double) -> Void)?
     /// 28 Oct: when each session last printed (ms since 1970), and the last owner change's turn.
     private var outputAt: [String: Double] = [:]
+    /// 31 Dec: a plain shell's output without a pause (`noteFlow`), and the sessions that show "working" for it.
+    private struct Flow { var since: Double; var last: Double }
+    private var flows: [String: Flow] = [:]
+    private var flowing: Set<String> = [], flowEnding: Set<String> = []
+    /// When something was last sent into each session: what follows it at once is its echo.
+    private var sentAt: [String: Double] = [:]
+    private static let flowMilliseconds = 700.0
     private var ownerTurns: UInt64 = 0
     private let resizeOrder = NSLock()
     /// 24 Dec: this app's clean redraws of its Claude Code sessions (`BackendTerminalRedraws`). Nil in the session host.
@@ -124,7 +131,8 @@ public final class BackendPTYManager: @unchecked Sendable {
             log: { BackendRemoteRelayClient.note($0) },
             measured: { BackendRemoteRelayClient.note($0) },
             actual: { [weak self] id in self?.pidOf(id).flatMap(Self.terminalSize(ofProgram:)) },
-            over: { [weak self] id in self?.programEnded(id) ?? false }))
+            over: { [weak self] id in self?.programEnded(id) ?? false },
+            runsClaude: { [weak self] id in self?.pidOf(id).map(Self.runsClaude(inTerminalOf:)) ?? false }))
         synchronized { redraws = made }
     }
     /// Known to have ended; false for a session not known here.
@@ -146,19 +154,40 @@ public final class BackendPTYManager: @unchecked Sendable {
         return synchronized { sessions[id].map { (remoteServeSequence, $0.remount()) } }
     }
     /// Claude Code breaks its lines itself, for the width it has. Everything else gets its size once, as it is.
+    /// A plain terminal is one of those while Claude Code runs in it, started by hand or over ssh (31 Dec).
     private func redrawsCleanly(_ id: String) -> BackendTerminalRedraws? {
-        synchronized { kindForActivity(id).flatMap { $0.provider == "claude" && !$0.chat ? redraws : nil } }
+        synchronized {
+            guard let redraws, let kind = kindForActivity(id), !kind.chat else { return nil }
+            return kind.provider == "claude" || kind.provider == "shell" && redraws.isClean(id) ? redraws : nil
+        }
+    }
+    /// A plain terminal: what runs in it is looked at when it gets a new size.
+    private func canHoldClaude(_ id: String) -> BackendTerminalRedraws? {
+        synchronized { redraws.flatMap { all in kindForActivity(id).flatMap { $0.provider == "shell" && !$0.chat && all.canHoldClaude(id) ? all : nil } } }
+    }
+    private func isShell(_ id: String) -> Bool { synchronized { kindForActivity(id)?.provider == "shell" } }
+    /// Claude Code has the terminal of this shell now: the group of processes in front there is its own.
+    static func runsClaude(inTerminalOf shell: Int32) -> Bool {
+        var info = proc_bsdinfo()
+        let length = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(shell, PROC_PIDTBSDINFO, 0, &info, length) == length, info.e_tpgid > 0, let front = Int32(exactly: info.e_tpgid) else { return false }
+        // Itself, or a script that node runs.
+        return BackendAGTProcessTable.arguments(front).prefix(2).contains { ["claude", "claude.exe"].contains(($0 as NSString).lastPathComponent) }
     }
     /// Returns once the session's screen is the finished one for its size: a redraw under way, or the first of this
     /// app for a session that ran before it (its host's saved screen can hold text of older sizes).
     @discardableResult
     public func cleanScreen(_ id: String) async -> Bool {
-        guard let redraws = redrawsCleanly(id) else { return false }
+        guard let redraws = redrawsCleanly(id) else {
+            // A plain terminal's new size can still be on its way, or Claude Code was found in it just now.
+            if let redraws = synchronized({ self.redraws }), await redraws.finished(id) { return true }
+            await sized(id); return false
+        }
         synchronized {
             guard !redraws.isRunning(id), !redraws.isOwed(id), !redraws.isLost(id), redraws.keptScreen(id) == nil, let size = viewers[id]?.applied else {
                 redraws.looked(id); return
             }
-            redraws.begin(id, cols: size.cols, rows: size.rows, from: size)
+            redraws.begin(id, cols: size.cols, rows: size.rows, from: size, shell: isShell(id))
         }
         return await redraws.finished(id)
     }
@@ -166,9 +195,20 @@ public final class BackendPTYManager: @unchecked Sendable {
     /// none is on its way (the session has that size already, another device has it, the size was refused, it is not
     /// a session that is redrawn) it is told at once.
     public func answerSize(_ id: String, cols: Int, rows: Int) {
-        synchronized { redraws?.answer(id, cols: cols, rows: rows) }
+        // Not before the program has it: what it prints for the old size comes first.
+        synchronized { whenSized(id, atMost: 300) { [weak self] in self?.redraws?.answer(id, cols: cols, rows: rows) } }
     }
     private func keptRemount(_ id: String) -> String? { synchronized { redraws?.keptScreen(id) }?.shown() }
+
+    /// Compose private-helper arguments only when the process owning exec understands them.
+    /// With an older attached host retain its existing ordinary authentication route.
+    public var supportsClaudeTerminalHelper: Bool {
+        #if TD_HOST_INTEGRATED
+        return synchronized { hostFrontend?.supportsClaudeTerminalHelper ?? true }
+        #else
+        return true
+        #endif
+    }
 
     #if TD_HOST_INTEGRATED
     private var hostFrontend: BackendHOSTManagerBridge?
@@ -193,6 +233,7 @@ public final class BackendPTYManager: @unchecked Sendable {
                     self.noteForActivity(event)
                     self.remoteServeSequence = max(self.remoteServeSequence, value.sequence)
                     if self.redraws?.absorb(event, sequence: value.sequence) != true { self.send(event, sequence: value.sequence) }
+                    self.noteFlow(event)
                 }
             }, ready: { [weak self] in self?.queue.async(execute: ready) }, disconnected: disconnected)
         } catch { throw error } // Never silently select a second local owner.
@@ -280,7 +321,7 @@ public final class BackendPTYManager: @unchecked Sendable {
             var env = try resolvedEnvironment ?? BackendSessionEnvironment.forSession(id: id, inherited: inheritedEnvironment, spawn: spawn)
             if resolvedEnvironment == nil, let shim = openShim {
                 env["PATH"] = BackendMacAppHandoffOpenShim.prepend(path: env["PATH"] ?? "", shim: shim.directory)
-                BackendMacAppLoginShellScript.apply(to: &env, shim: shim.directory)
+                BackendMacAppLoginShellScript.apply(to: &env, shim: shim.directory, tab: spawn.provider == "shell" ? spawn.command : nil)
                 env["BROWSER"] = shim.browser
             }
             launching.insert(id)
@@ -331,7 +372,7 @@ public final class BackendPTYManager: @unchecked Sendable {
     public func list() -> [BackendSessionMeta] { synchronized {
         let local = order.compactMap { sessions[$0]?.meta ?? chats[$0]?.meta }
         #if TD_HOST_INTEGRATED
-        return local + (hostFrontend?.list() ?? []).filter { sessions[$0.id] == nil }
+        return local + (hostFrontend?.list() ?? []).filter { sessions[$0.id] == nil && chats[$0.id] == nil }
         #else
         return local
         #endif
@@ -452,7 +493,7 @@ public final class BackendPTYManager: @unchecked Sendable {
             var env = try BackendSessionEnvironment.forSession(id: id, inherited: inheritedEnvironment, spawn: spawn)
             if let shim = openShim {
                 env["PATH"] = BackendMacAppHandoffOpenShim.prepend(path: env["PATH"] ?? "", shim: shim.directory)
-                BackendMacAppLoginShellScript.apply(to: &env, shim: shim.directory)
+                BackendMacAppLoginShellScript.apply(to: &env, shim: shim.directory, tab: spawn.provider == "shell" ? spawn.command : nil)
                 env["BROWSER"] = shim.browser
             }
             env["CLAUDECODE"] = nil
@@ -619,7 +660,8 @@ public final class BackendPTYManager: @unchecked Sendable {
     /// quiet for 120 ms, never longer than 600 ms (`TerminalSettle`). How long it waited, in ms.
     @discardableResult
     public func settle(_ id: String) async -> Double {
-        if let redraws = redrawsCleanly(id), await redraws.finished(id) { return 0 }
+        if let redraws = synchronized({ self.redraws }), await redraws.finished(id) { return 0 }
+        await sized(id)
         let settle = TerminalSettle(start: Self.now())
         while let wake = settle.next(now: Self.now(), lastOutput: lastOutput(id)) {
             try? await Task.sleep(for: .milliseconds(max(1, Int((wake - Self.now()).rounded(.up)))))
@@ -652,7 +694,7 @@ public final class BackendPTYManager: @unchecked Sendable {
         let now = Self.now()
         switch event {
         case .removed(let id, _):
-            viewers[id] = nil; activity[id] = nil; outputAt[id] = nil; redrawUntil[id] = nil; activityKind[id] = nil
+            viewers[id] = nil; activity[id] = nil; outputAt[id] = nil; redrawUntil[id] = nil; activityKind[id] = nil; sentAt[id] = nil
         case .data(let id, _):
             outputAt[id] = now
             let kind = kindForActivity(id)
@@ -661,6 +703,46 @@ public final class BackendPTYManager: @unchecked Sendable {
             if kindForActivity(id)?.chat == true { markActivity(id, at: now) } // a chat's status is its engine's real turn
         case .exit(let id, _):
             markActivity(id, at: now)
+        }
+    }
+    /// A plain shell whose program prints without a pause is at work. Its screen is judged only once it is still, so such a
+    /// program stood as "waiting" (the prompt it was started from) for as long as it ran. What he types, a mouse he moves and
+    /// a redraw for a new size are answered at once: output counts from a pause's length after them on.
+    /// For a session of another process (its helper) the end is told here too: the helper never knew of the work.
+    private func noteFlow(_ event: BackendSessionEvent) {
+        switch event {
+        case .status(let id, _), .exit(let id, _), .removed(let id, _): flows[id] = nil; flowing.remove(id); flowEnding.remove(id)
+        case .data(let id, _):
+            guard watched, let kind = kindForActivity(id) else { return }
+            let now = Self.now()
+            guard BackendSessionActivity.outputCounts(provider: kind.provider, chat: kind.chat, at: now, redrawUntil: redrawUntil[id]) else { return }
+            var flow = flows[id] ?? .init(since: now, last: now)
+            if now - flow.last >= Self.flowMilliseconds { flow.since = now }
+            flow.last = now; flows[id] = flow
+            guard !flowing.contains(id), now - max(flow.since, sentAt[id] ?? 0) >= Self.flowMilliseconds else { return }
+            if let session = sessions[id] { // its own quiet moment judges it again (`received`)
+                if session.watching, session.meta.exitCode == nil { setStatus(session, next: .working) }
+                return
+            }
+            flowing.insert(id); flowEnding.remove(id)
+            send(.status(id: id, status: .working), sequence: remoteServeSequence)
+            endFlow(id, after: Self.flowMilliseconds)
+        }
+    }
+    private func endFlow(_ id: String, after wait: Double) {
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(wait) + 5)) { [weak self] in
+            guard let self, self.flowing.contains(id), let flow = self.flows[id] else { return }
+            let left = flow.last + Self.flowMilliseconds - Self.now()
+            if left > 0 { self.endFlow(id, after: left); return }
+            self.flowing.remove(id); self.flows[id] = nil; self.flowEnding.insert(id)
+            // What the helper said last, asked away from this queue. A status that comes from it meanwhile is newer.
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let status = self?.knownStatus(id) ?? .idle
+                self?.queue.async { [weak self] in
+                    guard let self, self.flowEnding.remove(id) != nil else { return }
+                    self.send(.status(id: id, status: status), sequence: self.remoteServeSequence)
+                }
+            }
         }
     }
     private func kindForActivity(_ id: String) -> (provider: String, chat: Bool)? {
@@ -682,6 +764,7 @@ public final class BackendPTYManager: @unchecked Sendable {
 
     /// The session's status as last known here, without asking its session host for a snapshot.
     public func knownStatus(_ id: String) -> BackendSessionStatus? {
+        if synchronized({ flowing.contains(id) }) { return .working }
         #if TD_HOST_INTEGRATED
         if let bridge = synchronized({ hostFrontend }), bridge.owns(id) { return bridge.cachedStatus(id) }
         #endif
@@ -689,9 +772,8 @@ public final class BackendPTYManager: @unchecked Sendable {
     }
 
     private func noteTyping(_ id: String, _ bytes: Data) {
-        guard Self.isTyping(bytes) else { return }
-        let at = Self.now()
-        synchronized { markActivity(id, at: at) }
+        let at = Self.now(), typed = Self.isTyping(bytes)
+        synchronized { sentAt[id] = at; if typed { markActivity(id, at: at) } }
     }
     private static func now() -> Double { Date().timeIntervalSince1970 * 1000 }
 
@@ -780,8 +862,8 @@ public final class BackendPTYManager: @unchecked Sendable {
                 return
             }
             expectRedraw(id)
-            if let redraws = redrawsCleanly(id) {
-                synchronized { redraws.begin(id, cols: size.cols, rows: size.rows, from: had) }
+            if let redraws = redrawsCleanly(id) ?? canHoldClaude(id) {
+                synchronized { redraws.begin(id, cols: size.cols, rows: size.rows, from: had, shell: isShell(id)) }
                 resized = true
                 return
             }
@@ -792,26 +874,40 @@ public final class BackendPTYManager: @unchecked Sendable {
         return resized
     }
 
-    /// A session host that does not answer (up to 10 s) holds up its own session only: the call goes on by itself on
-    /// that session's line, and one that fails is given again (`BackendTerminalRedraws.missed`).
-    private final class Given: @unchecked Sendable { let done = DispatchSemaphore(value: 0); var error: (any Error)? }
+    /// A session host that does not answer (up to 10 s) holds up nothing: the call goes on by itself on that session's
+    /// line, and one that fails is given again (`BackendTerminalRedraws.missed`). Until 31 Dec every other session, and
+    /// whoever gave the size, waited up to 0.3 s for it. What needs the program at its new size waits by itself (`sized`).
+    private var giving: [String: Int] = [:]
+    private var sizeWaiters: [String: [UUID: @Sendable () -> Void]] = [:]
     private func give(_ id: String, _ size: BackendTerminalSize) throws {
-        guard let line = synchronized({ redraws?.gives(id, size) }) else {
+        guard let line = synchronized({ () -> DispatchQueue? in
+            guard let line = redraws?.gives(id, size) else { return nil }
+            giving[id, default: 0] += 1
+            return line
+        }) else {
             do { try apply(id, size) } catch { synchronized { self.viewers[id]?.applied = nil }; throw error }
             return
         }
-        let given = Given()
         line.async { [self] in
-            do { try apply(id, size); synchronized { redraws?.gave(id, size, error: nil) } } catch {
-                given.error = error
-                synchronized {
-                    if self.viewers[id]?.applied == size { self.viewers[id]?.applied = nil }
-                    redraws?.gave(id, size, error: error)
-                }
+            var failed: (any Error)?
+            do { try apply(id, size) } catch { failed = error }
+            synchronized {
+                if failed != nil, self.viewers[id]?.applied == size { self.viewers[id]?.applied = nil }
+                redraws?.gave(id, size, error: failed)
+                giving[id] = giving[id].flatMap { $0 > 1 ? $0 - 1 : nil }
+                if giving[id] == nil { for waiter in sizeWaiters.removeValue(forKey: id) ?? [:] { waiter.value() } }
             }
-            given.done.signal()
         }
-        if given.done.wait(timeout: .now() + .milliseconds(300)) == .success, let error = given.error { throw error }
+    }
+    /// On the queue: `work` runs once the sizes given to this session have reached its program, or after `atMost` ms.
+    private func whenSized(_ id: String, atMost: Int, _ work: @escaping @Sendable () -> Void) {
+        guard giving[id] != nil else { work(); return }
+        let key = UUID()
+        sizeWaiters[id, default: [:]][key] = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(atMost)) { [weak self] in self?.sizeWaiters[id]?.removeValue(forKey: key)?() }
+    }
+    private func sized(_ id: String) async {
+        await withCheckedContinuation { done in queue.async { [self] in whenSized(id, atMost: 300) { done.resume() } } }
     }
 
     /// The order lock is never waited for on the manager queue: a resize decided there (none is today) runs
@@ -895,7 +991,7 @@ public final class BackendPTYManager: @unchecked Sendable {
     /// (25 Dec, `BackendTerminalNumbering`). No number for a Claude Code session: its clean screen is not read from its
     /// keeper, and it replaces everything its terminal had. Never on the manager's queue: it asks the session's keeper.
     public func remountNumbered(_ id: String) -> (text: String, through: UInt64?) {
-        guard !isChat(id), redrawsCleanly(id) == nil else { return (remount(id), nil) }
+        guard !isChat(id), redrawsCleanly(id) == nil || isShell(id) else { return (remount(id), nil) }
         expectRedraw(id)
         synchronized { numbering.begin(id) }
         let read = numberedScreen(id)
@@ -903,6 +999,8 @@ public final class BackendPTYManager: @unchecked Sendable {
         return (read?.text ?? "", read?.through)
     }
     private func numberedScreen(_ id: String) -> (text: String, through: UInt64)? {
+        // A plain terminal that Claude Code ran in: its clean screen is here, read in the same turn as the number.
+        if let (kept, through) = synchronized({ redraws?.keptScreen(id).map { ($0, remoteServeSequence) } }) { return (kept.shown(), through) }
         #if TD_HOST_INTEGRATED
         if let bridge = synchronized({ hostFrontend }), bridge.owns(id) {
             guard let actual = try? bridge.snapshot(id, remount: true) else { return nil }
@@ -1117,7 +1215,7 @@ public final class BackendPTYManager: @unchecked Sendable {
         let text = session.decoder.push(bytes)
         if !text.isEmpty {
             session.replay.append(text)
-            emit(.data(id: id, text: text))
+            emit(.data(id: id, text: text)); noteFlow(.data(id: id, text: ""))
         }
         guard session.watching, session.meta.exitCode == nil else { return }
         // A prompt's redraw/cursor/footer is not another turn. A visible work

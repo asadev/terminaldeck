@@ -49,7 +49,14 @@ actor CloudSecretsFixtureLocal: CloudSecretsLocalKeyPort, CloudSecretsHandOverBo
     /// The hand-over book beside the key (PASSWORDS-2): survives anything that only deletes files.
     var book: CloudSecretsHandOverBook?
     var failBook = false
-    func handOverBook() throws -> CloudSecretsHandOverBook? { if failBook { throw CloudFailure.unavailable }; return book }
+    var bookReadsBeforeFailure: Int?
+    func handOverBook() throws -> CloudSecretsHandOverBook? {
+        if failBook || bookReadsBeforeFailure == 0 { throw CloudFailure.unavailable }
+        if let left = bookReadsBeforeFailure { bookReadsBeforeFailure = left - 1 }
+        return book
+    }
+    /// Reads can fail while writes still succeed: the old key-change fault overwrote the settings in that case.
+    func failBookRead(after successfulReads: Int?) { bookReadsBeforeFailure = successfulReads }
     func saveHandOverBook(_ value: CloudSecretsHandOverBook) throws { if failBook { throw CloudFailure.unavailable }; book = value }
     func breakBook(_ broken: Bool) { failBook = broken }
 }
@@ -58,6 +65,7 @@ actor CloudSecretsFixtureUI: CloudSecretsInteractionPort {
     var entered: [String]?
     var confirm = true
     var allow = true
+    var deviceSheetDismissed = false
     var resetAllowed = true
     var expectedTransferCode: String?
     var transferConfirmation = true
@@ -80,6 +88,11 @@ actor CloudSecretsFixtureUI: CloudSecretsInteractionPort {
         if let whileConfirming { try await whileConfirming() }
         return allow
     }
+    func deviceDecision(_ display: CloudSecretsApprovalDisplay) async throws -> CloudSecretsDeviceDecision {
+        let allowed = try await allowDevice(display)
+        return deviceSheetDismissed ? .dismissed : (allowed ? .allow : .refuse)
+    }
+    func dismissDeviceSheet() { deviceSheetDismissed = true }
     func showMatchingCode(_ display: CloudSecretsApprovalDisplay) { displays.append(display) }
     func showTransferCode(_ display: CloudSecretsApprovalDisplay) { displays.append(display) }
     func confirmTransferCode(_ display: CloudSecretsApprovalDisplay) -> Bool {

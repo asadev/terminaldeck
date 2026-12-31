@@ -1,4 +1,5 @@
 import Foundation
+import SwiftTerm
 
 /// The clean redraws of this app's Claude Code sessions (24 Dec; the why: `BackendTerminalRedraw`). While a session
 /// gets a new size nothing it prints goes out, for a second at most; then every viewer is given one finished screen: this
@@ -25,6 +26,8 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         var actual: @Sendable (String) -> BackendTerminalSize? = { _ in nil }
         /// On the queue: the session's program has ended, also when that was before this app started (no event tells then).
         var over: @Sendable (String) -> Bool = { _ in false }
+        /// Away from the queue: Claude Code is what runs in front in this plain terminal of this Mac.
+        var runsClaude: @Sendable (String) -> Bool = { _ in false }
     }
 
     private final class Running: @unchecked Sendable {
@@ -42,6 +45,10 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         var showing = false, since = ""
         /// The session's saved screen did not come in time: who opens the session waits for it, there is nothing to show.
         var blind = false
+        /// A plain terminal that Claude Code has left: its text gets the new size as it is, nobody is asked to draw it.
+        var still = false
+        /// An unsolicited whole page is composed through the same engine; no initial resize or retry is needed.
+        var unsolicited = false
         let begun = DispatchTime.now()
         var milliseconds: Int { Int((DispatchTime.now().uptimeNanoseconds - begun.uptimeNanoseconds) / 1_000_000) }
         /// Calls to the session host, in order, away from the queue: one line for each session, so that a slow size
@@ -76,6 +83,15 @@ final class BackendTerminalRedraws: @unchecked Sendable {
     private var ended: Set<String> = []
     private var checking: Set<String> = []
     private var counts: [String: Int] = [:]
+    /// Plain terminals, and those of them in which Claude Code runs (`isClaude`).
+    private var shells: Set<String> = [], guests: Set<String> = []
+    /// Whether the program in a session asks to be told when its terminal is looked at. Claude Code does from its start to its
+    /// end; without it no plain terminal is looked into. Nil: not seen since this app started.
+    private var focus: [String: Bool] = [:]
+    /// The end of a chunk that can be the beginning of that request.
+    private var tails: [String: String] = [:]
+    /// A full-page start split between two reads. Never more than six ASCII bytes per clean session.
+    private var pagePrefixes: [String: String] = [:]
     /// One session draws at a time; the others wait in line, a slow one no longer than `times.turn`.
     private var drawing: Running?
     private var line: [(id: String, run: Running)] = []
@@ -99,11 +115,46 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         return made
     }
 
-    /// Give the session this size. `from`: the size its saved screen has, when known.
-    func begin(_ id: String, cols: Int, rows: Int, from: BackendTerminalSize?) {
+    // MARK: Claude Code in a plain terminal, started by hand or on another computer through ssh
+
+    /// This plain terminal can have Claude Code in it: its new size goes through `begin`, which looks. `sinceStart`: all it
+    /// ever printed came through here.
+    func canHoldClaude(_ id: String, sinceStart: Bool = false) -> Bool { kept[id] != nil || running[id] != nil || focus[id] ?? !sinceStart }
+    /// Its clean screen is kept here, like that of a Claude Code session.
+    func isClean(_ id: String) -> Bool { kept[id] != nil || guests.contains(id) }
+    /// Its program asks for the focus, and the cursor stands in Claude Code's text box; while a question stands there instead
+    /// of the box, it was seen before (`knew`). No shell and no other program leaves that picture: behind Claude Code's end, or
+    /// that of its connection, the cursor is in the shell's line below the box. (Of a program on this Mac the process itself
+    /// tells: `Actions.runsClaude`.)
+    static func isClaude(_ terminal: Terminal, _ modes: BackendTerminalModes, knew: Bool) -> Bool {
+        guard modes.privateModes[1004] == true else { return false }
+        return BackendTerminalRedraw.isInTextBox(terminal) ?? knew
+    }
+    /// On all output. True: Claude Code has just left this plain terminal.
+    private func watchFocus(_ id: String, _ text: String) -> Bool {
+        let start = "\u{1b}[?1004"
+        var all = text
+        if let tail = tails.removeValue(forKey: id) { all = tail + text }
+        if let escape = all.utf8.suffix(start.utf8.count).lastIndex(of: 0x1b) {
+            let end = String(all[escape...])
+            if start.hasPrefix(end) { tails[id] = end }
+        }
+        guard BackendTerminalRedraw.asksForFocus(all) else { return false }
+        let on = all.range(of: start + "h", options: .backwards), off = all.range(of: start + "l", options: .backwards)
+        if let off { if on.map({ $0.lowerBound < off.lowerBound }) ?? true { focus[id] = false } else { focus[id] = true } } else if on != nil { focus[id] = true }
+        guard off != nil, guests.remove(id) != nil else { return false }
+        owed[id] = nil // nobody is there to draw it
+        return true
+    }
+
+    /// Give the session this size. `from`: the size its saved screen has, when known. `shell`: a plain terminal.
+    func begin(_ id: String, cols: Int, rows: Int, from: BackendTerminalSize?, shell: Bool = false) {
+        if let prefix = pagePrefixes.removeValue(forKey: id) { pass(id, prefix) }
         given[id] = .init(cols: cols, rows: rows); lost[id] = nil; sizeOnly.remove(id)
+        if shell { shells.insert(id) }
         if actions.over(id) { ended.insert(id) }
         if let run = running[id] {
+            run.unsolicited = false
             run.cols = cols; run.rows = rows
             guard let flow = run.flow else { return } // not begun yet: it begins with this size
             if let tall = BackendTerminalRedraw.tallRows(cols: cols, rows: rows), flow.change(cols: cols, rows: rows, tall: tall) {
@@ -206,7 +257,7 @@ final class BackendTerminalRedraws: @unchecked Sendable {
 
     private func start(_ id: String, _ run: Running, from: BackendTerminalSize?) {
         running[id] = run
-        let known = kept[id], clean = owed[id]?.base
+        let known = kept[id], clean = owed[id]?.base, shell = shells.contains(id), knew = guests.contains(id)
         if !run.shown {
             queue.asyncAfter(deadline: .now() + .milliseconds(times.hold)) { [self] in
                 guard running[id] === run, !run.shown else { return }
@@ -224,7 +275,8 @@ final class BackendTerminalRedraws: @unchecked Sendable {
             }
             let opened = saved?.open()
             let state = (saved, opened?.modes, opened?.sheet.isBlank ?? true)
-            queue.async { [self] in open(id, run, saved: state.0, clean: clean, modes: state.1, blank: state.2, after: sequence, actual: actual) }
+            let claude = !shell || opened.map { Self.isClaude($0.sheet.terminal, $0.modes, knew: knew) || $0.modes.privateModes[1004] == true && actions.runsClaude(id) } ?? false
+            queue.async { [self] in open(id, run, saved: state.0, clean: clean, modes: state.1, blank: state.2, after: sequence, actual: actual, claude: claude) }
         }
     }
 
@@ -241,28 +293,39 @@ final class BackendTerminalRedraws: @unchecked Sendable {
     }
 
     private func open(_ id: String, _ run: Running, saved: BackendTerminalKeptScreen?, clean: BackendTerminalKeptScreen?,
-                      modes: BackendTerminalModes?, blank: Bool, after sequence: UInt64, actual: BackendTerminalSize?) {
+                      modes: BackendTerminalModes?, blank: Bool, after sequence: UInt64, actual: BackendTerminalSize?, claude: Bool) {
         guard running[id] === run else { return }
-        guard var saved, var modes, var tall = BackendTerminalRedraw.tallRows(cols: run.cols, rows: run.rows) else { plain(id, run); return }
+        guard var saved, let modes, var tall = BackendTerminalRedraw.tallRows(cols: run.cols, rows: run.rows) else { plain(id, run); return }
         if actual == .init(cols: run.cols, rows: tall) { tall -= 1 }
-        var blank = blank, clean = clean
-        for item in run.held where item.sequence > sequence {
-            guard case .data(_, let text) = item.event else { continue }
-            saved.add(text); modes.scan(Array(text.utf8)); blank = false
-            // He cleared it: the old text is not to come back. `clean` is from before the clear and would bring it back;
-            // `saved` was just given the same clear (above), so it is empty by itself and stays as the screen to begin at.
-            if text.contains("\u{1b}[3J") { clean = nil }
-        }
+        let held = run.held.compactMap { item -> String? in if item.sequence > sequence, case .data(_, let text) = item.event { text } else { nil } }
+        // The history was wiped in this moment: his /clear, or only for a drawing of the program's own. Written into the saved
+        // screen it would take his text away at once; the redraw takes it as what came while it waits, and judges it.
+        let wiped = BackendTerminalRedraw.wipes(held.joined())
+        var now = modes
+        for text in held { now.scan(Array(text.utf8)); if !wiped { saved.add(text) } }
         // A program with the whole screen to itself draws all of it at any size, and has no history to clean.
         // Nor has one that has not drawn anything yet (a session just started).
-        guard modes.alternate != true, !blank else { plain(id, run); return }
+        // Looked at now, also when nothing stands there yet: a plain terminal gets its next size alone.
+        if shells.contains(id) { focus[id] = now.privateModes[1004] == true }
+        guard now.alternate != true, !blank || !held.isEmpty else { plain(id, run); return }
+        if shells.contains(id) {
+            if claude, focus[id] == true { guests.insert(id) } else {
+                guests.remove(id)
+                guard kept[id] != nil else { plain(id, run); return } // a plain terminal as ever
+                run.still = true // its clean text stays that, though Claude Code has left
+            }
+        }
         run.held = []
-        let flow = BackendTerminalRedrawFlow(base: clean ?? saved, current: clean == nil ? nil : saved, modes: modes,
+        let flow = BackendTerminalRedrawFlow(base: clean ?? saved, current: clean == nil ? nil : saved, modes: wiped ? modes : now,
                                              cols: run.cols, rows: run.rows, tall: tall, times: times)
         run.flow = flow
+        if wiped { for text in held {
+            let answer = flow.received(text).answer
+            if !run.shown, !answer.isEmpty { run.work.async { [actions] in actions.answer(id, answer) } }
+        } }
         if run.blind { run.blind = false; if run.after.isEmpty { show(id, run) } } // at last: his text, before anything is asked
         // Nobody is there to draw (25 Dec: an ended session waited 30 s for it): its text at this size, at once.
-        if !run.after.isEmpty || ended.contains(id) { stop(id, run, flow); return }
+        if !run.after.isEmpty || ended.contains(id) || run.still { stop(id, run, flow); return }
         if drawing == nil { draw(id, run, flow) } else { line.append((id, run)) }
     }
 
@@ -326,6 +389,7 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         switch action {
         case .none: return
         case .give(let cols, let rows, let wait):
+            run.unsolicited = false // a late tall page now needs the real size, like any managed redraw
             let step = flow.step
             run.work.async { [self] in
                 // A size that could not be given: its time runs out at once.
@@ -351,7 +415,7 @@ final class BackendTerminalRedraws: @unchecked Sendable {
                 let (sheet, modes, measure) = compose()
                 let screen = BackendTerminalRemount.render(sheet.terminal, modes: modes, links: true)
                 if let measure { actions.measured("terminal redraw: \(size) \(measure.line)") }
-                queue.async { [self, cut = sheet.cut] in finish(id, run, flow, screen: screen, cut: cut) }
+                queue.async { [self, cut = sheet.cut, bare = sheet.bare] in finish(id, run, flow, screen: screen, cut: cut, bare: bare) }
             }
         }
     }
@@ -390,17 +454,17 @@ final class BackendTerminalRedraws: @unchecked Sendable {
             let (sheet, modes) = again?.open() ?? { let made = compose(); return (made.sheet, made.modes) }()
             if sheet.terminal.cols != cols || sheet.terminal.rows != rows { sheet.terminal.resize(cols: cols, rows: rows) }
             let screen = BackendTerminalRemount.render(sheet.terminal, modes: modes, links: true)
-            queue.async { [self, cut = sheet.cut] in
+            queue.async { [self, cut = sheet.cut, bare = again == nil ? sheet.bare : again?.bareScreen()] in
                 guard running[id] === run else { return }
                 run.showing = false
                 if run.cols != cols || run.rows != rows, !flow.hasEnded {
                     // Another size meanwhile. What was printed since belongs to the screen the next one is made from.
                     if run.shown || again != nil { show(id, run); return }
-                    kept[id] = .init(cols: cols, rows: rows, screen: screen, since: run.since, cut: cut)
+                    kept[id] = .init(cols: cols, rows: rows, screen: screen, since: run.since, cut: cut, bare: bare)
                     run.shown = true; show(id, run); return
                 }
                 run.shown = true
-                kept[id] = .init(cols: cols, rows: rows, screen: screen, since: run.since, cut: cut)
+                kept[id] = .init(cols: cols, rows: rows, screen: screen, since: run.since, cut: cut, bare: bare)
                 counts[id, default: 0] += 1
                 give(id, cols, rows, screen + run.since)
                 wake(run, true)
@@ -414,21 +478,26 @@ final class BackendTerminalRedraws: @unchecked Sendable {
     }
 
     /// `screen`: nil when everything is on screen already.
-    private func finish(_ id: String, _ run: Running, _ flow: BackendTerminalRedrawFlow, screen: String?, cut: [[UInt32]] = []) {
+    private func finish(_ id: String, _ run: Running, _ flow: BackendTerminalRedrawFlow, screen: String?, cut: [[UInt32]] = [], bare: String? = nil) {
         guard running[id] === run else { return }
         running[id] = nil
         let before = owed[id]
         if let screen {
-            kept[id] = .init(cols: flow.cols, rows: flow.rows, screen: screen, since: flow.late, cut: cut)
+            kept[id] = .init(cols: flow.cols, rows: flow.rows, screen: screen, since: flow.late, cut: cut, bare: bare)
             counts[id, default: 0] += 1
             give(id, flow.cols, flow.rows, screen + flow.late)
         }
-        if flow.drewTall, !flow.stopped {
+        if run.unsolicited {
+            // A late page is now canonical too. Existing resize debt keeps its own retry policy.
+            if !flow.drewReal { actions.log("terminal redraw: \(flow.cols)x\(flow.rows) live page unfinished, earlier text kept") }
+        } else if flow.drewTall, !flow.stopped {
             owed[id] = nil
             if run.shown || before != nil {
                 let since = before?.begun ?? run.begun
                 actions.log("terminal redraw: \(flow.cols)x\(flow.rows) made good after \((DispatchTime.now().uptimeNanoseconds - since.uptimeNanoseconds) / 1_000_000) ms")
             }
+        } else if shells.contains(id), run.still || !flow.drewReal && !flow.stopped {
+            owed[id] = nil; guests.remove(id) // it is not there (any more), and a shell has nothing to make good
         } else if run.after.isEmpty, !ended.contains(id) {
             if before == nil { actions.log("terminal redraw: \(flow.cols)x\(flow.rows) \(flow.stopped ? "cleared and left empty" : flow.drewReal ? "drawn too late" : "unanswered") after \(run.milliseconds) ms, its text from before stays") }
             owed[id] = .init(base: flow.base, tries: (before?.tries ?? 0) + 1, begun: before?.begun ?? run.begun)
@@ -451,7 +520,11 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         }
         done(run)
     }
-    private func forget(_ id: String) { kept[id] = nil; counts[id] = nil; owed[id] = nil; given[id] = nil; works[id] = nil; sizeOnly.remove(id) }
+    private func forget(_ id: String) {
+        kept[id] = nil; counts[id] = nil; owed[id] = nil; given[id] = nil; works[id] = nil; sizeOnly.remove(id)
+        shells.remove(id); guests.remove(id); focus[id] = nil; tails[id] = nil
+        pagePrefixes[id] = nil
+    }
 
     /// The program is alive: it is asked again after a while, a few times; after that only when he looks at it.
     private func plan(_ id: String) {
@@ -470,6 +543,7 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         switch event {
         case .data(let id, let text):
             if !ended.isEmpty { ended.remove(id) }
+            let left = watchFocus(id, text)
             if let run = running[id] {
                 guard let flow = run.flow else {
                     run.held.append((event, sequence))
@@ -481,20 +555,33 @@ final class BackendTerminalRedraws: @unchecked Sendable {
                 else if !answer.isEmpty, !run.showing { run.work.async { [actions] in actions.answer(id, answer) } }
                 if run.showing { run.since += live }
                 if flow.modes.alternate == true, !flow.hasEnded { stop(id, run, flow); return true }
+                if left, !flow.hasEnded { run.still = true; stop(id, run, flow); return true }
                 if flow.isDrawing { listen(id, run, flow) }
                 perform(action, id, run)
                 return true
             }
-            if kept[id] != nil {
-                kept[id]!.add(text); press(id)
-                // It draws its whole screen and nobody asked it to: its size was changed behind this app's back.
-                if BackendTerminalRedraw.beginsDrawing(text) { check(id) }
-            }
             if owed[id] != nil {
-                if text.contains("\u{1b}[3J") { owed[id] = nil } else { plan(id) } // he cleared it: the old text is not to come back
+                if text.contains("\u{1b}[3J") { owed[id] = nil } else { plan(id) }
+            }
+            if kept[id] != nil {
+                let prefix = pagePrefixes.removeValue(forKey: id) ?? ""
+                let all = prefix.isEmpty ? text : prefix + text
+                if BackendTerminalRedraw.beginsDrawing(all) {
+                    if let screen = kept[id] { capture(id, screen, .data(id: id, text: all), sequence) }
+                    return true
+                }
+                let held = BackendTerminalRedraw.drawingPrefix(all)
+                if held > 0 { pagePrefixes[id] = String(decoding: all.utf8.suffix(held), as: UTF8.self) }
+                let plain = held == 0 ? all : String(decoding: all.utf8.dropLast(held), as: UTF8.self)
+                if !prefix.isEmpty || held > 0 {
+                    pass(id, plain, sequence: sequence); press(id)
+                    return true
+                }
+                kept[id]!.add(text); press(id)
             }
             return false
         case .exit(let id, _), .removed(let id, _):
+            if let prefix = pagePrefixes.removeValue(forKey: id) { pass(id, prefix, sequence: sequence) }
             ended.insert(id); lost[id] = nil
             guard let run = running[id] else {
                 if case .removed = event { forget(id) } else { owed[id] = nil }
@@ -504,6 +591,35 @@ final class BackendTerminalRedraws: @unchecked Sendable {
             if let flow = run.flow { stop(id, run, flow) }
             return true
         case .status: return false
+        }
+    }
+    /// Hold a whole redraw and all updates behind it until its exact layout is published. This also prevents the
+    /// Mac's live terminal from keeping the old page while the phone's later snapshot happens to look clean.
+    private func capture(_ id: String, _ base: BackendTerminalKeptScreen, _ event: BackendSessionEvent, _ sequence: UInt64) {
+        let run = Running(cols: base.cols, rows: base.rows, work: work(id))
+        run.unsolicited = true; run.held = [(event, sequence)]; running[id] = run
+        run.paint.async { [self] in
+            let flow = BackendTerminalRedrawFlow.capturing(base, times: times)
+            queue.async { [self] in
+                guard running[id] === run else { return }
+                run.flow = flow
+                if (run.cols != base.cols || run.rows != base.rows), let tall = BackendTerminalRedraw.tallRows(cols: run.cols, rows: run.rows) {
+                    _ = flow.change(cols: run.cols, rows: run.rows, tall: tall)
+                }
+                let held = run.held; run.held = []
+                for item in held { _ = absorb(item.event, sequence: item.sequence) }
+                guard !flow.hasEnded else { return }
+                queue.asyncAfter(deadline: .now() + .milliseconds(max(0, times.hold - run.milliseconds))) { [self] in
+                    guard running[id] === run, !run.shown, !flow.hasEnded else { return }
+                    show(id, run)
+                }
+                guard run.unsolicited else { return } // a captured tall page now has the normal real-size deadline
+                let step = flow.step
+                queue.asyncAfter(deadline: .now() + .milliseconds(times.long)) { [self] in
+                    guard running[id] === run, run.flow === flow else { return }
+                    perform(flow.timedOut(step: step), id, run)
+                }
+            }
         }
     }
     /// A drawing without marks ends when nothing more comes for a moment.
@@ -525,17 +641,17 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         guard let screen = kept[id], screen.sinceBytes > BackendTerminalKeptScreen.mostSince, pressing.insert(id).inserted else { return }
         let count = screen.since.count
         DispatchQueue.global(qos: .utility).async { [self] in
-            let pressed = screen.render()
+            let pressed = screen.render(), bare = screen.bareScreen()
             queue.async { [self] in
                 pressing.remove(id)
                 // Only into the same screen: a redraw in between made a new one.
-                if running[id] == nil, kept[id]?.screen == screen.screen { kept[id]!.press(pressed, count: count) }
+                if running[id] == nil, kept[id]?.screen == screen.screen { kept[id]!.press(pressed, bare: bare, count: count) }
             }
         }
     }
 
-    func drop(_ id: String) { kept[id] = nil; owed[id] = nil }
-    func dropAll() { kept = [:]; owed = [:] }
+    func drop(_ id: String) { kept[id] = nil; owed[id] = nil; pagePrefixes[id] = nil }
+    func dropAll() { kept = [:]; owed = [:]; guests = []; focus = [:]; tails = [:]; pagePrefixes = [:] }
 
     // MARK: From anywhere
 

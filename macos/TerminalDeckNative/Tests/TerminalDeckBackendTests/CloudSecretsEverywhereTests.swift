@@ -78,6 +78,113 @@ struct CloudSecretsEverywhereTests {
         }
     }
 
+    // 1b. 31 Dec: his phone took the answer and lost it (earlier phone apps dropped it): it asks again with the same keys and
+    // is answered again by itself, with no click. With another wrapping key it waits for a person, as every device does.
+    @Test func aPhoneThatLostTheAnswerIsAnsweredAgainByItself() async throws {
+        let server = CloudSecretsFixtureServer()
+        let a = try await mac(server)
+        await a.graph.catchUp()
+        let p = try await phone(server)
+        pair(a, p)
+        _ = try await handOver(a, p)
+        #expect(await server.usedApprovals.count == 1)
+        _ = try await handOver(a, p)                                                 // the first answer was never taken
+        #expect(await server.usedApprovals.count == 2)
+        #expect(try await p.client.coordinator.receiveApproval())
+        #expect(await p.client.local.value?.root == a.client.local.value?.root)
+        #expect(await a.client.ui.displays.isEmpty)
+        let epoch = await server.epoch
+        let book = try #require(await a.client.local.book)
+        #expect(book.answered == [CloudSecretsHandOverBook.key(p.registration.deviceId, epoch)], "written once")
+    }
+
+    // 1c. The same phone id and signing key with ANOTHER sealing key, its request validly signed: not the phone answered
+    // before, so the once-only rule stands and it waits for a person.
+    @Test func theSamePhoneWithAnotherSealingKeyIsNotAnsweredAgain() async throws {
+        let server = CloudSecretsFixtureServer()
+        let a = try await mac(server)
+        await a.graph.catchUp()
+        let p = try await phone(server)
+        pair(a, p)
+        _ = try await handOver(a, p)
+        #expect(await server.usedApprovals.count == 1)
+        let keys = try CloudSecretsFixtureKeys(sign: p.client.keys.signing.rawRepresentation, wrap: CloudSecretsFixtureKeys().wrapping.rawRepresentation)
+        let changed = try keys.registration(p.registration.deviceId)
+        #expect(changed.signPublicJwk == p.registration.signPublicJwk && changed.wrapPublicJwk != p.registration.wrapPublicJwk)
+        await server.swapWrapKey(p.registration.deviceId, to: changed.wrapPublicJwk)
+        let box = p.trust
+        let again = CloudRecoveryCoordinator(subject: CloudSubject(issuer: CloudWire.issuer, sub: CloudSecretsFixtureServer.sub), device: changed,
+            keys: keys, local: CloudSecretsFixtureLocal(), control: p.client.control, words: BackendCloudRecoveryMnemonic(),
+            interaction: p.client.ui, policy: p.client.policy, resetTicket: { CloudSecretsFixtureServer.resetTicket })
+        await again.use(automatic: CloudSecretsAutoTrust(on: { box.isOn() }, pinned: { box.pinned($0) }))
+        let pending = try await again.requestApproval()
+        #expect(await server.requestSignatures[pending.approvalId] != nil)           // the service took the signature
+        await a.graph.event(notice("approval"))
+        #expect(await server.usedApprovals.count == 1)
+        #expect(await a.graph.page().approvals.map(\.id) == [pending.approvalId])
+    }
+
+    // 1d. "Don't allow" does what it says: a phone answered before and then refused by him is not answered by itself when it
+    // asks again. His Allow clears that.
+    @Test func aPhoneHeRefusedWaitsForHisClickUntilHeAllowsIt() async throws {
+        let server = CloudSecretsFixtureServer()
+        let a = try await mac(server)
+        await a.graph.catchUp()
+        let p = try await phone(server)
+        pair(a, p)
+        _ = try await handOver(a, p)
+        #expect(await server.usedApprovals.count == 1)
+        // Left for him because its signature never came; he presses "Don't allow" (the service counts that as an answer too).
+        let unsigned = try await p.client.coordinator.requestApproval()
+        await server.setSignature(unsigned.approvalId, nil)
+        await a.graph.event(notice("approval"))
+        #expect(await server.usedApprovals.count == 1)
+        await a.client.ui.setAllow(false)
+        try await a.client.coordinator.approve(id: unsigned.approvalId)
+        #expect(await server.usedApprovals.count == 2)
+        let epoch = await server.epoch
+        #expect(await a.client.local.book?.hasRefused(p.registration.deviceId, epoch: epoch) == true)
+        // It asks again, signed: listed for his click, not answered.
+        let signed = try await handOver(a, p)
+        #expect(await server.requestSignatures[signed.approvalId] != nil)
+        #expect(await server.usedApprovals.count == 2)
+        #expect(await a.graph.page().approvals.map(\.id) == [signed.approvalId])
+        // His Allow lets it in, and from then on it is answered by itself again.
+        await a.client.ui.setAllow(true)
+        try await a.client.coordinator.approve(id: signed.approvalId)
+        #expect(await server.usedApprovals.count == 3)
+        #expect(await a.client.local.book?.refused == nil)
+        _ = try await handOver(a, p)
+        #expect(await server.usedApprovals.count == 4)
+    }
+    // An older record has no refusals; a refusal counts for its own key generation only.
+    @Test func aSheetThatClosedByItselfRefusesOnlyThatRequest() async throws {
+        let server = CloudSecretsFixtureServer()
+        let a = try await mac(server)
+        await a.graph.catchUp()
+        let p = try await phone(server)
+        pair(a, p)
+        _ = try await handOver(a, p)
+        let unsigned = try await p.client.coordinator.requestApproval()
+        await server.setSignature(unsigned.approvalId, nil)
+        await a.client.ui.dismissDeviceSheet()
+        try await a.client.coordinator.approve(id: unsigned.approvalId)
+        #expect(await server.usedApprovals.count == 2, "the closed sheet still refuses that one request")
+        #expect(await a.client.local.book?.refused == nil)
+        _ = try await handOver(a, p)
+        #expect(await server.usedApprovals.count == 3, "the next signed request is answered by itself")
+    }
+
+    @Test func aRefusalIsKeptPerKeyGenerationAndAnOlderRecordStillReads() throws {
+        let old = try JSONDecoder().decode(CloudSecretsHandOverBook.self, from: Data(#"{"answered":["x@1"],"askOnNewDevice":false,"policyAt":0}"#.utf8))
+        #expect(old.refused == nil && !old.hasRefused("x", epoch: 1))
+        var book = old
+        book.noteClick(allow: false, "X", epoch: 1); book.noteClick(allow: false, "x", epoch: 1)
+        #expect(book.refused == ["x@1"] && book.hasRefused("x", epoch: 1) && !book.hasRefused("x", epoch: 2))
+        book.noteClick(allow: true, "x", epoch: 1)
+        #expect(book.refused == nil)
+    }
+
     // 2. Every refused case: never answered, never shown as a sheet that could hand it over.
     // (15 Nov, later: a browser of his account is answered like a phone, as its own kind: CloudSecretsBrowserAnswerTests.)
     @Test func aRemovedDeviceAChangedKeyOrAPhoneNotPinnedHereNeverGetsIt() async throws {

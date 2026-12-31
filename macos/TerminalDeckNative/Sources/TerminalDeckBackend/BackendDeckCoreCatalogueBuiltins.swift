@@ -125,34 +125,39 @@ public enum BackendDeckCoreCatalogueBuiltins {
         return known
     }
     private static func normalizeFolder(_ raw: String) -> String { BackendRemoteServeSessionPolicy.normalizeFolder(raw) }
-    public static func checkStart(surface: any BackendDeckCoreCatalogueSurface, context: Context, arguments args: NativeRPCValue) throws {
+    /// Answers `requireStartRoom`'s note about the caller's other session in this folder, when there is one.
+    @discardableResult
+    public static func checkStart(surface: any BackendDeckCoreCatalogueSurface, context: Context, arguments args: NativeRPCValue) throws -> String? {
         let cwd = try requireStartableFolder(surface: surface, caller: context.caller, path: Rules.string(args, "cwd"))
         let root = surface.appStateRoot(), prefix = surface.appStateRoot().hasSuffix("/") ? root : root + "/"
         if (cwd == root || cwd.hasPrefix(prefix)) && !surface.taskWorkspaceFolders().contains(cwd) {
             throw BackendDeckCoreSecurityRefusal(.notPermitted, "\(cwd) is inside this app's own storage (\(root)). A session started there would be editing the app's state from underneath it. Start it in one of the project folders instead.")
         }
         // A plain shell is no AI at work in the folder: any number of them may run, also beside an AI session.
+        var beside: String?
         if args["provider"].string != "shell" {
-            try requireStartRoom(cwd: cwd, sessions: surface.listSessions(), startedByCaller: context.startedByCopilot)
+            beside = try requireStartRoom(cwd: cwd, sessions: surface.listSessions(), startedByCaller: context.startedByCopilot)
         }
         _ = try checkBrief(args)
         if surface.hasAsyncAccountChoices { _ = try Rules.optionalString(args, "account") }
         else { _ = try chooseAccount(surface: surface, arguments: args) }
+        return beside
     }
-    /// All AI start tools keep the same overlapping-work and live-session limits.
-    public static func requireStartRoom(cwd: String, sessions: [NativeRPCValue], startedByCaller: (String) -> Bool) throws {
+    /// All AI start tools keep the same live-session limit. A second session in a folder where the caller's first one
+    /// works is allowed (31 Dec: more than one hand per seat is how a team works); the answer then carries this note.
+    @discardableResult
+    public static func requireStartRoom(cwd: String, sessions: [NativeRPCValue], startedByCaller: (String) -> Bool) throws -> String? {
         let sessions = sessions.filter { $0["provider"].string != "shell" }
-        if let clash = sessions.first(where: { row in
-            guard let folder = row["cwd"].string else { return false }
-            return BackendAgentProjectAccess.within(cwd, folder) && BackendAgentProjectAccess.within(folder, cwd)
-                && row["exitCode"] == .null && startedByCaller(row["id"].string ?? "")
-        }) {
-            throw BackendDeckCoreSecurityRefusal(.notPermitted, "You already have a session running in \(cwd) (\(clash["id"].string ?? "")). This guard prevents two of your agents editing the same working folder. projectId independent changes where the session is listed; it does not give it a separate folder. Use the existing session, wait for it to finish, or start the other job in a separate git worktree added through projects_add. Stop the existing session only if you mean to end its work.")
-        }
         let live = sessions.filter { $0["exitCode"] == .null && startedByCaller($0["id"].string ?? "") }
         guard live.count < maxCopilotSessions else {
             throw BackendDeckCoreSecurityRefusal(.notPermitted, "You already have \(live.count) sessions running, which is the limit. Past about five, the work comes back faster than anybody can review it. Wait for one to finish, or stop one.")
         }
+        let beside = live.filter { row in
+            guard let folder = row["cwd"].string else { return false }
+            return BackendAgentProjectAccess.within(cwd, folder) && BackendAgentProjectAccess.within(folder, cwd)
+        }.compactMap { $0["id"].string }
+        guard !beside.isEmpty else { return nil }
+        return "Also working in this folder, started by you: \(beside.joined(separator: ", ")). Give each its own files, or its own git worktree."
     }
     public static func checkBrief(_ args: NativeRPCValue) throws -> String? {
         guard let brief = try Rules.optionalString(args, "brief") else { return nil }
@@ -303,7 +308,12 @@ public enum BackendDeckCoreCatalogueBuiltins {
             let sessions = rows.filter { (cwd == nil || $0["cwd"].string == cwd) && BackendSessionDirectory.permits($0, rows: rows, caller: context.caller, directory: true) }.map { viewOf(surface: surface, context: context, metadata: $0) }.sorted(by: BackendDeckCoreAttention.precedes)
             let blocked = sessions.filter { $0["attention"] == .string("blocked") }.count
             let summary = Rules.object([("count", .number(Double(sessions.count))), ("blocked", .number(Double(blocked)))])
-            return .init(value: NativeRPCValue.object([.init("sessions", .array(sessions))]).merging(summary), summary: summary)
+            var value = NativeRPCValue.object([.init("sessions", .array(sessions))]).merging(summary)
+            // 31 Dec: the list never looks whole when it is not. Which sessions a seat may see is unchanged.
+            if let left = BackendSessionDirectory.leftOut(rows, folder: cwd, caller: context.caller) {
+                value = value.setting("notListed", .number(Double(left.count))).setting("notListedNote", .string(left.note))
+            }
+            return .init(value: value, summary: summary)
         case "sessions.get":
             let session = try requireSession(surface: surface, context: context, id: Rules.string(args, "sessionId"))
             let record = await surface.agentRecord(session: session, windowBytes: 0)
@@ -462,7 +472,7 @@ public enum BackendDeckCoreCatalogueBuiltins {
     }
     private static func start(args: NativeRPCValue, context: Context, surface: any BackendDeckCoreCatalogueSurface) async throws -> Output {
         // Repeat the refusal rules when reached without a precheck.
-        try checkStart(surface: surface, context: context, arguments: args)
+        let beside = try checkStart(surface: surface, context: context, arguments: args)
         let cwd = try requireStartableFolder(surface: surface, caller: context.caller, path: Rules.string(args, "cwd"))
         let brief = try checkBrief(args), account = try await chooseAccountForStart(arguments: args, read: { try await surface.accountsForSessionStart() })
         let asked = try Rules.optionalString(args, "provider")
@@ -545,7 +555,8 @@ public enum BackendDeckCoreCatalogueBuiltins {
             if let reason = playbook.reason { summary = summary.setting("reason", .string(reason)) }
         }
         func answer(_ spec: NativeRPCValue) -> NativeRPCValue {
-            let value = Rules.object([("session", session), ("spec", spec)])
+            var value = Rules.object([("session", session), ("spec", spec)])
+            if let beside { value = value.setting("note", .string(beside)) }
             return playbook == nil ? value : value.setting("playbook", used)
         }
         guard let spec, let path = spec["path"].string else { return .init(value: answer(.null), summary: summary) }

@@ -130,6 +130,9 @@ extension BackendCloudBootFiles: CloudDeleteOwning {
                     wasHere: Bool = true) async throws {
         guard rootAvailable(place), CloudBootFilesRules.refusal(kind: place.kind, relative: relative) == nil else { throw CloudFailure.unavailable }
         if intent.scope == .cloud, !(await deleteRuleOpen()) { throw NativeRPCError.invalidArguments(CloudDeleteWords.cloudNeedsUpdatedMacs) }
+        // 31 Dec: as for the project files: a file already gone here when the act begins is never put back by a failed one.
+        var wasHere = wasHere
+        if case .absent = BackendCloudBootFilesDisk.read(root: place.root, relative: relative) { wasHere = false }
         let key = Self.deletePlace(place.sourceId, relative)
         try CloudFileDeleteRecords.forgetCleared(key, in: state())
         try deleteState().putIntent(intent)
@@ -253,13 +256,17 @@ extension BackendCloudBootFiles: CloudDeleteOwning {
                     }
                     while try await engine.reconcile(sourceId: place.sourceId, paths: [path], limit: 4096).remaining {}
                 }
-                try deleteState().clearMark(at: Self.deletePlace(place.sourceId, path))
+                // Gone here already ("Not on this Mac"): the mark stays until the delete is done, so a failed one leaves the
+                // file away as it was (`finishBootJournaled` clears it).
+                if case .file = BackendCloudBootFilesDisk.read(root: place.root, relative: path) {
+                    try deleteState().clearMark(at: Self.deletePlace(place.sourceId, path))
+                }
                 try await removeBoot(place, path, intent: actor.intent(place: Self.deletePlace(place.sourceId, path), scope: scope), engine: engine)
                 removed.append(item)
             } catch {
                 first = first ?? error
                 failed.append(item.name)
-                // Its mark went first: the next look visits the place, and a file that is gone here gets its mark back.
+                // The mark of a file that was here went first: the next look visits the place and judges it again.
                 if let place = try? target(item).0 { looked[place.sourceId] = nil }
                 // The answer names what was not removed: the page reads it per row from `rowErrors()`.
                 try? CloudFileDeleteRecords.setRowError(item.id, CloudFileDeleteRecords.notRemovedLine, at: now(), in: state())

@@ -54,6 +54,23 @@ struct CloudBootFilesRefusalTests {
         #expect(lines.isEmpty)
     }
 
+    /// 31 Dec (row 29): on a Mac that finds the folders of arriving records by itself, a record that does not match its own
+    /// description was refused with the bare word "invalidRequest", and nobody could say which rule it broke.
+    @Test func aRecordThatDoesNotMatchItselfIsNamedAlsoWhereFoldersAreFoundOnArrival_fin31() async throws {
+        let f = try F(); defer { f.close() }
+        let b = try await synced(f)
+        await b.setProjectResolver { _, _ in nil }
+        let good = try F.forged(key: F.prefix(project: "p") + ".claude/commands/ok.md", text: "fine\n", device: f.deviceA)
+        let wrong = CloudOperation(v: good.v, opId: good.opId, originDevice: good.originDevice, domain: good.domain, entityId: UUID().uuidString.lowercased(),
+            revision: good.revision, parents: good.parents, kind: good.kind, projectId: good.projectId, rootId: good.rootId, source: good.source,
+            createdAt: good.createdAt, payload: good.payload, payloadHash: good.payloadHash)
+        let refusal = await F.refusal(b, [wrong])
+        #expect(refusal?.operationIds == [wrong.opId])
+        #expect(refusal?.reason == BackendCloudBootFiles.engineRefusal)
+        try await F.apply(b, [good], device: f.deviceA)
+        #expect(f.text("b/app/.claude/commands/ok.md") == "fine\n")
+    }
+
     @Test func oneBadRecordIsNamedAndTheGoodOnesBesideItAreNotBlamed() async throws {
         let f = try F(); defer { f.close() }
         let b = try await synced(f)

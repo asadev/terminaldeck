@@ -63,6 +63,10 @@ public actor CloudRecoveryCoordinator {
     private var spareUnavailableSaid = false
     /// Each automatic refusal is said once per request and reason (the graph looks several times).
     private var refusalsSaid: Set<String> = []
+    /// 31 Dec: a request of a device this Mac trusts was left only because its signature was not there yet (the notice
+    /// comes about a second before the device signs). Read once by the next look, which then asks the service afresh.
+    private var leftUnsigned = false
+    public func takeLeftUnsigned() -> Bool { defer { leftUnsigned = false }; return leftUnsigned }
     private func refusal(_ approvalId: String, _ why: String) {
         guard refusalsSaid.insert(approvalId + "|" + why).inserted else { return }
         if refusalsSaid.count > 256 { refusalsSaid = [approvalId + "|" + why] }
@@ -576,7 +580,8 @@ public actor CloudRecoveryCoordinator {
         var display = CloudSecretsApprovalDisplay(deviceName: shownName, platform: target.platform,
             matchingCode: signedBy == nil || strict ? CloudSecretsCrypto.matchingCode(approval) : "")
         display.signedOutBefore = await waitsForYesItsMine(approvalId: id, target: target)
-        let allow = try await interaction.allowDevice(display)
+        let decision = try await interaction.deviceDecision(display)
+        let allow = decision == .allow
         // The sheet can remain open while the request or registered key changes.
         try await permitted()
         let fresh = try await control.status(), freshTarget = try await control.registeredDevice(target.deviceId)
@@ -592,6 +597,14 @@ public actor CloudRecoveryCoordinator {
         if allow {
             (envelope, canaryHash) = try await CloudSecretsCrypto.wrapDevice(root: key.root, sub: subject.sub, target: target,
                 epoch: key.epoch, recoveryVersion: key.version, author: device.deviceId, sign: keys.signDevicePayload)
+        } else if decision == .refuse, let bookPort {
+            // "Don't allow" holds for this key generation: the device is not answered by itself afterwards. Kept before the
+            // refusal goes out. A book that cannot be written also stops every automatic answer, so nothing slips through.
+            do {
+                var book = try await bookPort.handOverBook() ?? CloudSecretsHandOverBook()
+                book.noteClick(allow: false, target.deviceId, epoch: key.epoch)
+                try await bookPort.saveHandOverBook(book)
+            } catch { log.say("your \u{201C}Don\u{2019}t allow\u{201D} could not be kept on this Mac: " + CloudSecretsLog.cause(error)) }
         }
         let proof = try await keys.signDevicePayload(CloudSecretsProof.approval(approval, allow: allow, version: state.version, envelope: envelope, canaryHash: canaryHash))
         let answer = try await control.answerApproval(.init(requestId: UUID().uuidString.lowercased(), approvalId: id, allow: allow,
@@ -599,11 +612,13 @@ public actor CloudRecoveryCoordinator {
             proof: .init(signerDeviceId: device.deviceId, signature: CloudSecretsCrypto.encode(proof))))
         guard answer.approvalId == id, answer.state == (allow ? "approved" : "denied") else { throw CloudFailure.checksumMismatch }
         let who = CloudSecretsLog.name(shownName)
-        log.say(allow ? "answered a request from " + who + " after your click" : "refused a request from " + who + " by your click")
+        log.say(allow ? "answered a request from " + who + " after your click"
+            : "refused a request from " + who + (decision == .refuse ? " by your click" : ": the approval sheet closed"))
         // His Allow, with the device's own signature checked here or the matching code compared by him: this wrapping key
         // is the device's own (a later key change may seal to it). Best effort; without it that device just asks again.
         if allow, let bookPort, let read = try? await bookPort.handOverBook() ?? CloudSecretsHandOverBook() {
             var book = read
+            book.noteClick(allow: true, target.deviceId, epoch: key.epoch)
             book.noteWrapKeyVerified(target); try? await bookPort.saveHandOverBook(book)
         }
         if let envelope, allow, signedBy == nil {
@@ -666,13 +681,26 @@ public actor CloudRecoveryCoordinator {
         // The kind THIS Mac recorded must be the same kind the account lists now (a pinned phone never passes as a Mac).
         guard let pinned = signedBy, await mayHold(pinned.platform), CloudSecretsAutoTrust.sameKind(pinned.platform, target.platform) else {
             if let listed = await automatic.pinned(target.deviceId), listed.signKey == target.signPublicJwk {
+                if signedBy == nil { leftUnsigned = true }
                 refusal(id, "a request from " + who + (CloudSecretsAutoTrust.kind(listed.platform) != nil ? ": not signed (an older app), or not the kind of device kept here; it waits for your click" : ": not a computer, a phone or a browser"))
             } else { refusal(id, "a request from " + who + ": not listed on this Mac") }
             return nil
         }
         // Once per device per key generation (point 3), from the book beside the key; unreadable = answered.
-        guard var book = try? await bookPort.handOverBook() ?? CloudSecretsHandOverBook(),
-              !book.hasAnswered(target.deviceId, epoch: key.epoch), !(await automatic.answeredBefore(target.deviceId, key.epoch)) else {
+        // 31 Dec: except his own phone asking again with the very keys this Mac answered before. It gets the same key into
+        // the same phone, so nobody new can open it; earlier phone apps dropped the answer, and the copy in the Cloud is
+        // no use to the phone once the computer that sealed it has left the account.
+        guard var book = try? await bookPort.handOverBook() ?? CloudSecretsHandOverBook() else {
+            refusal(id, "a request from " + who + ": the hand-over record could not be read; it waits for your click"); return nil
+        }
+        // A button does what its label says: he answered this device with "Don't allow", so only his Allow lets it in.
+        guard !book.hasRefused(target.deviceId, epoch: key.epoch) else {
+            refusal(id, "a request from " + who + ": you answered it with \u{201C}Don\u{2019}t allow\u{201D} before; it waits for your click"); return nil
+        }
+        let answered = book.hasAnswered(target.deviceId, epoch: key.epoch)
+        let before = await automatic.answeredBefore(target.deviceId, key.epoch)
+        let samePhone = CloudSecretsAutoTrust.isPhone(pinned.platform) && book.wrapKeyVerified(target)
+        guard samePhone || !(answered || before) else {
             refusal(id, "a request from " + who + ": already answered once for this key; it waits for your click"); return nil
         }
         // The setting may have changed while the list was read.
@@ -680,7 +708,7 @@ public actor CloudRecoveryCoordinator {
         guard await automatic.on(), !(await askOnNewDevice()), await mayHold(pinned.platform) else { return nil }
         // Condition (a): "answered" is written beside the key BEFORE the answer goes out; if it cannot be written,
         // nothing goes out (a lost answer then waits for a person, never a second automatic one).
-        book.answered.append(CloudSecretsHandOverBook.key(target.deviceId, key.epoch))
+        if !answered { book.answered.append(CloudSecretsHandOverBook.key(target.deviceId, key.epoch)) }
         // Its own signature over this wrapping key was just checked with the pinned key: a later key change may seal to it.
         book.noteWrapKeyVerified(target)
         if book.answered.count > 256 { book.answered.removeFirst(book.answered.count - 256) }
@@ -1006,7 +1034,14 @@ public actor CloudRecoveryCoordinator {
     /// devices are answered by themselves when they ask again.
     private func markCopies(_ ids: [String], epoch: Int, keep: Bool) async throws {
         guard let bookPort, !ids.isEmpty else { return }
-        var book = (try? await bookPort.handOverBook() ?? CloudSecretsHandOverBook()) ?? CloudSecretsHandOverBook()
+        let read: CloudSecretsHandOverBook?
+        do { read = try await bookPort.handOverBook() }
+        catch {
+            // Leave the stored settings intact. While unreadable, askOnNewDevice/phonesOff use their stricter reading.
+            log.say("key change: the hand-over record could not be read; kept it unchanged; this Mac asks first and keeps saved passwords off phones while it cannot read your settings")
+            throw error
+        }
+        var book = read ?? CloudSecretsHandOverBook()
         let keys = Set(ids.map { CloudSecretsHandOverBook.key($0, epoch) })
         if keep { book.answered += keys.filter { !book.answered.contains($0) }.sorted() } else { book.answered.removeAll { keys.contains($0) } }
         if book.answered.count > 256 { book.answered.removeFirst(book.answered.count - 256) }

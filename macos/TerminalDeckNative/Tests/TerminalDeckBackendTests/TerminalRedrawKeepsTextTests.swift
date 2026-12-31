@@ -12,7 +12,7 @@ final class TerminalRedrawKeepsTextTests: XCTestCase {
     private static let note = ["✻ Conversation compacted (ctrl+o for history)", ""]
     private static func box(_ cols: Int) -> [String] {
         let line = String(repeating: "─", count: cols)
-        return [line, "❯ ", line, "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"]
+        return [line, "❯ ", line, String("  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt".prefix(cols))]
     }
     private static func wrapped(_ text: String, _ cols: Int) -> [String] {
         var rows = [""]
@@ -467,6 +467,118 @@ final class TerminalRedrawKeepsTextTests: XCTestCase {
             XCTAssertEqual(cleared.count { $0.contains("early-") || $0.contains("late-") || $0.contains("new-") || $0.contains("more-") || $0.contains("Finding") }, 0, here + ": his clear")
         } } }
     }
+    /// The same wipe between the marks of a frame of its own, with its rows in the next one; and one after which nothing comes
+    /// any more, with the program's drawing for the tall screen or without any. None of them tells that he cleared it.
+    func testAWipeWithNothingBehindItIsNoClear() throws {
+        let kept = shortened(again: false)
+        for codes in Self.wipes { for height in [9, 14, 40] {
+            let whole = Self.head + newest(160) + Self.talk("more", 5, 160) + Self.box(160), here = "\(height) rows, home \(codes.hasPrefix("\u{1b}[H") ? "first" : "last")"
+            let tall = Self.drawing(whole, 1_000), real = Self.drawing(whole, height), framed = "\u{1b}[?2026h" + codes + "\u{1b}[?2026l"
+            var rows = composed(kept, 160, height, [tall, framed, real]).rows
+            for (name, count) in [("early", 40), ("late", 6), ("new", 30), ("more", 5)] { XCTAssertEqual(Self.times(name, count, in: rows), .init(repeating: 1, count: count), "in a frame, \(here): \(name)") }
+            rows = composed(kept, 160, height, [tall, framed, Self.drawing(Self.head + Self.box(160), height)]).rows
+            XCTAssertEqual(rows.count { $0.contains("early-") || $0.contains("late-") || $0.contains("new-") || $0.contains("more-") || $0.contains("Finding") }, 0, "in a frame, \(here): his clear")
+            for drawn in [true, false] {
+                let flow = BackendTerminalRedrawFlow(base: kept, current: nil, modes: kept.open().modes, cols: 160, rows: height, tall: 1_000)
+                _ = flow.begin()
+                for piece in (drawn ? [tall] : []) + [codes] { _ = flow.received(piece) }
+                for _ in 0..<4 where !flow.hasEnded { _ = flow.timedOut(step: flow.step) }
+                XCTAssertTrue(flow.hasEnded && !flow.drewReal)
+                let made = flow.compose()()
+                rows = Self.text(.init(cols: 160, rows: height, screen: BackendTerminalRemount.render(made.sheet.terminal, modes: made.modes, links: true)))
+                for (name, count) in [("early", 40), ("late", 6), ("new", 30), ("more", drawn ? 5 : 0)] { XCTAssertEqual(Self.times(name, count, in: rows), .init(repeating: 1, count: count), "nothing after it, drawn \(drawn), \(here): \(name)") }
+            }
+        } }
+    }
+    private static func edge(_ row: String, _ cols: Int) -> String { row.count <= cols ? row : row.prefix(cols - 1) + "…" }
+    private static func said(_ name: String, _ cols: Int) -> [String] { wrapped("⏺ Sentence \(name) says what was found in this step and what is done about it.", cols) }
+    /// The whole screen of `body`; a program cuts its own first and last rows at the edge.
+    private static func page(_ body: [String], _ cols: Int) -> [String] { head.map { edge($0, cols) } + body + box(cols).map { edge($0, cols) } }
+    /// Short lines around rows that were cut when narrow. Wide again those rows are taken out of the comparison first; what is
+    /// left of the stretch is no "one line in place of another": lines the drawing has with another end stay.
+    func testLinesBesideRowsThatWereCutStay() throws {
+        let names = ["shop-alpha", "shop-beta", "shop-gamma", "shop-delta"]
+        func tree(_ cols: Int, _ day: String) -> [String] {
+            Self.said("before", cols) + ["  Lamp one is lit (\(day)-0)"] + names.map { Self.edge("  Wrote the long report about \($0)", cols) }
+                + ["  Lamp two is lit (\(day)-1)", "  Lamp three is lit (\(day)-2)", ""] + Self.said("behind", cols)
+        }
+        for height in [14, 40] {
+            let kept = Self.screen(Self.head + tree(120, "day"), 120), narrow = Self.page(tree(29, "day"), 29), wide = Self.page(tree(120, "eve"), 120)
+            let made = composed(kept, 29, height, [Self.drawing(narrow, 1_000), Self.drawing(narrow, height)]).kept
+            XCTAssertEqual(made.cut.count { row in names.contains { "Wrotethelongreportabout\($0)".unicodeScalars.map(\.value) == row } }, 4, "\(height) rows")
+            let rows = composed(made, 120, height, [Self.drawing(wide, 1_000), Self.drawing(wide, height)]).rows
+            for day in ["day", "eve"] { XCTAssertEqual(Self.times(day, 3, in: rows), [1, 1, 1], "\(height) rows, \(day)") }
+            for name in names { XCTAssertEqual(Self.count("report about \(name)", in: rows), 1, "\(height) rows, \(name)") }
+        }
+    }
+    /// One whole row, and the narrow drawing has it cut: that is no newer wording of it. It stays, also when the conversation is
+    /// shorter by the time the pane is wide again; else it stands once.
+    func testAWholeRowIsNotReplacedByItsOwnCutForm() throws {
+        func tree(_ cols: Int) -> [String] { Self.said("before", cols) + [Self.edge("⏺ Wrote the long report about shop-alpha", cols), ""] + Self.said("behind", cols) }
+        for height in [9, 14, 40] {
+            let kept = Self.screen(Self.head + tree(120), 120), narrow = Self.page(tree(29), 29)
+            let made = composed(kept, 29, height, [Self.drawing(narrow, 1_000), Self.drawing(narrow, height)])
+            let all = made.rows.joined().filter { $0 != " " }
+            XCTAssertEqual(all.components(separatedBy: "Wrotethelongreportaboutshop-alpha").count, 2, "\(height) rows, narrow: once")
+            for (what, body) in [("the same", tree(120)), ("shorter", Self.note + Self.talk("new", 3, 120))] {
+                let wide = Self.page(body, 120)
+                let rows = composed(made.kept, 120, height, [Self.drawing(wide, 1_000), Self.drawing(wide, height)]).rows
+                XCTAssertEqual(Self.count("report about shop-alpha", in: rows), 1, "\(height) rows, wide, \(what)")
+            }
+        }
+    }
+    /// A row from before with the very same words as one that was cut when narrow: when the drawing has that one whole again, it
+    /// is still the older one that the drawing does not have. Also when a third one was printed while the pane was narrow.
+    func testAnOlderRowWithTheSameWordsAsACutOneStays() throws {
+        let row = "⏺ Wrote the long report about shop-alpha", words = "Wrotethelongreportaboutshop-alpha"
+        // The rest is drawn as it was, but for one line in the older one's place.
+        for height in [9, 14, 40] {
+            var kept = Self.screen(Self.head + [row, ""] + Self.said("before", 120) + [row, ""] + Self.said("behind", 120), 120)
+            kept.cut = ["⏺\(words)".unicodeScalars.map(\.value)]
+            let wide = Self.page(["⏺ Wrote the long report about shop-omega", ""] + Self.said("before", 120) + [row, ""] + Self.said("behind", 120), 120)
+            let rows = composed(kept, 120, height, [Self.drawing(wide, 1_000), Self.drawing(wide, height)]).rows
+            XCTAssertEqual(Self.count("report about shop-alpha", in: rows), 2, "\(height) rows")
+            XCTAssertEqual(Self.count("report about shop-omega", in: rows), 1, "\(height) rows")
+        }
+        // Before a shortening once, after it once, and a third time while the pane is narrow.
+        for height in [9, 14, 40] {
+            func tree(_ cols: Int, _ times: Int) -> [String] {
+                let one = [Self.edge(row, cols), ""], whole = Self.note + Self.said("before", cols) + one + Self.said("behind", cols)
+                return times > 1 ? whole + one : whole
+            }
+            let kept = Self.screen(Self.head + [row, ""] + tree(120, 1), 120), narrow = Self.page(tree(29, 1), 29), wide = Self.page(tree(120, 2), 120)
+            var made = composed(kept, 29, height, [Self.drawing(narrow, 1_000), Self.drawing(narrow, height)]).kept
+            let third = [Self.edge(row, 29), ""] + Self.box(29).map { Self.edge($0, 29) }
+            made.add("\u{1b}[?2026h\u{1b}[1A\r\u{1b}[J" + third.joined(separator: "\r\n") + Self.back + "\u{1b}[?2026l")
+            let rows = composed(made, 120, height, [Self.drawing(wide, 1_000), Self.drawing(wide, height)]).rows
+            XCTAssertEqual(Self.count("report about shop-alpha", in: rows), 3, "\(height) rows, a third one")
+            XCTAssertEqual(Self.count("abou…", in: rows), 0, "\(height) rows: no cut form is left")
+        }
+    }
+    /// The wipe comes in the moment before the saved screen is read: it is judged like any other one. With its rows behind it, or
+    /// by itself.
+    func testAWipeBeforeTheSavedScreenIsReadIsJudgedToo() async throws {
+        final class Host: @unchecked Sendable { var redraws: BackendTerminalRedraws! }
+        let saved = shortened(again: false).render()
+        for codes in Self.wipes { for alone in [true, false] { for clear in [true, false] {
+            let host = Host(), queue = DispatchQueue(label: "redraw-early-wipe"), here = "alone \(alone), clear \(clear), home \(codes.hasPrefix("\u{1b}[H") ? "first" : "last")"
+            let rows = Self.head + (clear ? [] : newest(160)) + Self.box(160)
+            host.redraws = BackendTerminalRedraws(queue: queue, actions: .init(
+                snapshot: { _ in (0, saved) },
+                resize: { _, _, rowsNow in queue.async { _ = host.redraws.absorb(.data(id: "s", text: Self.drawing(rows, rowsNow)), sequence: 2) } },
+                answer: { _, _ in }, forward: { _, _ in }, publish: { _, _, _ in }))
+            queue.sync {
+                host.redraws.begin("s", cols: 160, rows: 40, from: .init(cols: 160, rows: 40))
+                _ = host.redraws.absorb(.data(id: "s", text: codes + (alone ? "" : rows.suffix(39).joined(separator: "\r\n") + Self.back)), sequence: 1)
+            }
+            let done = await host.redraws.finished("s"); XCTAssertTrue(done, here)
+            let kept = try XCTUnwrap(queue.sync { host.redraws.keptScreen("s") }, here)
+            if !clear { assertAllThere(kept, here); continue }
+            let text = Self.text(kept)
+            XCTAssertEqual(text.count { $0.contains("early-") || $0.contains("late-") || $0.contains("new-") || $0.contains("Finding") }, 0, here)
+            XCTAssertEqual(Self.count("Claude Code v", in: text), 1, here)
+        } } }
+    }
     /// A row that was cut when narrow, and whose words then stand only in what he is typing: the drawing does not have it.
     func testACutRowWhoseWordsStandOnlyInHisDraftStays() throws {
         let row = "⏺ Wrote the long report about the shop and all of its lamps, and where each one hangs by the path: shop-alpha"
@@ -483,6 +595,61 @@ final class TerminalRedrawKeepsTextTests: XCTestCase {
             XCTAssertEqual(Self.count("hangs by the path: shop-alpha", in: rows), 2, "\(height): the row and his draft")
         }
     }
+    /// An old message that he has fetched back into his text box: the drawing has it there only. It stays where it stood, also
+    /// in a stretch from the session's first rows to the next ones, of which the drawing has everything else; and it does not
+    /// tell that the conversation is still there after his /clear.
+    func testAnOldMessageThatStandsInHisTextBoxAgainStays() throws {
+        let message = "❯ look at all of the lamps by the path once more", line = String(repeating: "─", count: 160)
+        let typing = [line, message, line, "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"]
+        for height in [9, 14, 40] {
+            var kept = Self.screen(Self.head + [message, ""] + Self.head + Self.note + Self.talk("new", 3, 160), 160)
+            let whole = Self.head + Self.note + Self.talk("new", 3, 160) + typing
+            var rows = composed(kept, 160, height, [Self.drawing(whole, 1_000), Self.drawing(whole, height)]).rows
+            XCTAssertEqual(rows.count { $0.contains(message) }, 2, "\(height) rows: the message and his draft")
+            XCTAssertEqual(Self.count("Claude Code v", in: rows), 1, "\(height) rows")
+            XCTAssertEqual(Self.times("new", 3, in: rows), [1, 1, 1], "\(height) rows")
+            kept = Self.screen(Self.head + Self.talk("early", 20, 160) + [message, ""], 160)
+            let before = Self.head + Self.talk("early", 20, 160) + [message, ""] + Self.box(160)
+            for codes in Self.wipes {
+                rows = composed(kept, 160, height, [Self.drawing(before, 1_000), codes, Self.drawing(Self.head + typing, height)]).rows
+                XCTAssertEqual(rows.count { $0.contains("early-") }, 0, "\(height) rows: his clear")
+            }
+        }
+    }
+    /// A very old Claude Code has its first rows and its text box in frames. His /clear at any moment of a size change clears
+    /// there too; a conversation it made shorter itself, and one that goes on, stays.
+    func testHisClearInAVeryOldClaudeCodeClears() throws {
+        func framed(_ rows: [String], _ wide: Int) -> [String] {
+            let line = String(repeating: "─", count: wide)
+            return ["╭" + line + "╮"] + rows.map { "│" + $0.padding(toLength: wide, withPad: " ", startingAt: 0) + "│" } + ["╰" + line + "╯"]
+        }
+        let head = framed([" ✻ Welcome to Claude Code!", "", "   /help for help, /status for your current setup", "", "   cwd: /Users/someone/Projects/A Shop"], 52) + [""]
+        // Its last row has both ends: a drawing with fewer than 40 letters is taken for one that stopped, and asked for again.
+        let box = framed([" > "], 156) + ["  ? for shortcuts" + String(repeating: " ", count: 100) + "Bypassing Permissions"], old = Self.talk("early", 20, 160)
+        let kept = BackendTerminalKeptScreen(cols: 160, rows: 40, screen: (head + old + box).joined(separator: "\r\n") + Self.back)
+        let left = ["> /clear", "  ⎿  (no content)", ""], tips = [" Tips for getting started:", "", " 1. Run /init to create a CLAUDE.md file with instructions for Claude", " 2. Be as specific as you would with another engineer", ""]
+        for codes in Self.wipes { for height in [9, 14, 40] { for moment in [Moment.inTheTall, .between, .inTheReal] {
+            func at(_ now: [String]) -> [String] {
+                let before = head + old + box, after = head + now + box
+                func wiping(_ rows: Int) -> String { "\u{1b}[?2026h" + codes + after.suffix(rows - 1).joined(separator: "\r\n") + Self.back + "\u{1b}[?2026l" }
+                switch moment {
+                case .inTheTall: return composed(kept, 160, height, [wiping(1_000), Self.drawing(after, height)]).rows
+                case .between: return composed(kept, 160, height, [Self.drawing(before, 1_000), codes, Self.drawing(after, height)]).rows
+                default: return composed(kept, 160, height, [Self.drawing(before, 1_000), wiping(height)]).rows
+                }
+            }
+            let here = "\(height) rows, \(moment), home \(codes.hasPrefix("\u{1b}[H") ? "first" : "last")"
+            // What stands under the first rows must be in sight.
+            for (what, now) in [("nothing", []), ("the command", left), ("tips", tips)] where now.isEmpty || height == 40 || moment == .inTheTall {
+                let rows = at(now)
+                XCTAssertEqual(rows.count { $0.contains("early-") }, 0, "his clear, \(what), \(here)")
+                XCTAssertLessThanOrEqual(Self.count("Welcome to Claude Code!", in: rows), 1, here)
+            }
+            for (what, now) in [("made shorter", ["> /compact", "  ⎿  Compacted. ctrl+r to see full summary", ""]), ("goes on", Self.talk("new", 6, 160))] {
+                XCTAssertFalse(Self.times("early", 20, in: at(now)).contains(0), "\(what), \(here)")
+            }
+        } } }
+    }
     /// A page without a text box, two lines across it near its end and nothing below: its last rows are text too.
     func testLinesAcrossAPageWithoutATextBoxAreNoTextBox() throws {
         let line = String(repeating: "─", count: 120)
@@ -492,6 +659,16 @@ final class TerminalRedrawKeepsTextTests: XCTestCase {
         let rows = composed(kept, 120, 70, [Self.drawing(drawn, 1_000), Self.drawing(drawn, 70)]).rows
         XCTAssertEqual(Self.times("total", 2, in: rows), [1, 1])
         XCTAssertEqual(Self.times("new", 3, in: rows), [1, 1, 1])
+        // The same in a pane that is not much higher than the page, and a page that ends with a table: its edges are lines too.
+        func edge(_ a: String, _ b: String, _ c: String) -> String { a + String(repeating: "─", count: 12) + b + String(repeating: "─", count: 40) + c }
+        func cells(_ a: String, _ b: String) -> String { "│ " + a.padding(toLength: 11, withPad: " ", startingAt: 0) + "│ " + b.padding(toLength: 39, withPad: " ", startingAt: 0) + "│" }
+        let table = Self.head + ["⏺ The report of the first day, with a table at its end.", "", edge("┌", "┬", "┐"), cells("Morning", "eleven lamps were lit (total-0)"), edge("├", "┼", "┤"), cells("Evening", "nine lamps were lit (total-1)"), edge("└", "┴", "┘")]
+        for (what, page) in [("two lines", page), ("a table", table)] { for height in [14, 24, 40, 70] {
+            let kept = BackendTerminalKeptScreen(cols: 120, rows: height, screen: page.joined(separator: "\r\n"))
+            let rows = composed(kept, 120, height, [Self.drawing(drawn, 1_000), Self.drawing(drawn, height)]).rows
+            XCTAssertEqual(Self.times("total", 2, in: rows), [1, 1], "\(what), \(height) rows")
+            XCTAssertEqual(Self.times("new", 3, in: rows), [1, 1, 1], "\(what), \(height) rows")
+        } }
     }
     /// A narrow drawing holds rows cut at the edge. Such a row does not tell which of the old ones it is: they stay.
     func testARowCutAtTheEdgeTakesNoOtherRowAway() throws {
@@ -547,7 +724,90 @@ final class TerminalRedrawKeepsTextTests: XCTestCase {
         }
     }
 
+    func testAMatchedHeaderNeverDiscardsAnOlderLongNumericAnswer() throws {
+        for heading in ["A common heading for the retained archive", "Prompt cache (main):"] {
+            func tree(_ reference: String) -> [String] {
+                [heading] + (heading == "Prompt cache (main):" ? [] : [""])
+                    + ["        The archived invoice reference was \(reference) and the agreed amount remains recorded for this customer.", ""]
+            }
+            let base = Self.screen(Self.head + tree("12345"), 160)
+            let made = try redraw(base, 160, { _ in tree("67890") })
+            XCTAssertTrue(made.measure.found, "the test reaches a matched page, not the unknown-page fallback")
+            let replay = BackendTerminalProbe(cols: 160, rows: 40, scrollback: 10_000)
+            replay.feed(made.kept.shown())
+            for rows in [Self.text(made.kept), replay.history] {
+                XCTAssertEqual(rows.filter { $0.contains("reference was 12345") }.count, 1)
+                XCTAssertEqual(rows.filter { $0.contains("reference was 67890") }.count, 1)
+            }
+        }
+    }
+
     // MARK: The log
+
+    // MARK: Rows that stood twice (31 Dec)
+
+    /// Nobody waited any more when the program drew at last; then it made its conversation shorter, so the next drawing does not
+    /// have the older rows. Those stand once: which bytes were that late drawing is known.
+    func testADrawingAfterTheRedrawGaveUpDoublesNothing() throws {
+        let base = Self.screen(Self.head + Self.note + Self.talk("early", 20, 160), 160)
+        for height in [40, 1_000] {
+            let flow = BackendTerminalRedrawFlow(base: base, current: nil, modes: base.open().modes, cols: 90, rows: 40, tall: 1_000)
+            _ = flow.begin()
+            while !flow.hasEnded { _ = flow.timedOut(step: flow.step) }
+            let made = flow.compose()()
+            XCTAssertNil(made.measure, "nothing was drawn")
+            var shown = BackendTerminalKeptScreen(cols: 90, rows: 40, screen: BackendTerminalRemount.render(made.sheet.terminal, modes: made.modes, links: true), bare: made.sheet.bare)
+            shown.add(Self.drawing(Self.head + Self.note + Self.talk("early", 20, 90) + Self.box(90), height))
+            shown.add(Self.more(Self.note + Self.talk("new", 3, 90), 90))
+            // Also when that screen was written anew meanwhile (another size, a lot of output).
+            var pressed = shown
+            pressed.press(shown.render(), bare: shown.bareScreen(), count: shown.since.count)
+            if height == 1_000 { XCTAssertNotNil(pressed.bare) }
+            for late in [shown, pressed] {
+                let rows = Self.text(try redraw(base, 90, { Self.note + Self.talk("new", 3, $0) }, shown: late).kept)
+                XCTAssertEqual(Self.times("early", 20, in: rows), .init(repeating: 1, count: 20), "a drawing of \(height) rows")
+                XCTAssertEqual(Self.times("new", 3, in: rows), .init(repeating: 1, count: 3), "a drawing of \(height) rows")
+            }
+        }
+    }
+
+    /// The program makes its conversation shorter exactly between its two drawings: a tool that both have stands once.
+    func testAShorteningBetweenTheTwoDrawingsLeavesNoTitleTwice() throws {
+        let start = Self.head + Self.note + Self.talk("early", 6, 160), base = Self.screen(start, 160)
+        let first = start + Self.talk("ready", 1, 160) + Self.talk("mid", 12, 160) + Self.box(160), second = Self.head + Self.note + Self.talk("ready", 1, 160) + Self.box(160)
+        let flow = BackendTerminalRedrawFlow(base: base, current: nil, modes: base.open().modes, cols: 160, rows: 40, tall: 1_000)
+        _ = flow.begin()
+        _ = flow.received(Self.drawing(first, 1_000)); _ = flow.received(Self.drawing(second, 40))
+        XCTAssertTrue(flow.hasEnded)
+        let made = flow.compose()()
+        let rows = Self.text(.init(cols: 160, rows: 40, screen: BackendTerminalRemount.render(made.sheet.terminal, modes: made.modes, links: true)))
+        XCTAssertEqual(Self.times("ready", 1, in: rows), [1])
+        XCTAssertEqual(Self.times("early", 6, in: rows), .init(repeating: 1, count: 6)); XCTAssertEqual(Self.times("mid", 12, in: rows), .init(repeating: 1, count: 12))
+        XCTAssertEqual(Self.count("Claude Code v", in: rows), 1)
+    }
+
+    /// Long commands in a narrow pane, broken as Claude Code 2.1.355 breaks them (recorded 31 Dec): the conversation has more rows
+    /// than the tall screen there, so the drawing begins in the middle of a command. Its row above then ends where the drawing
+    /// goes on.
+    func testALongCommandAtTheTopOfTheTallScreenStandsOnce() throws {
+        func tool(_ number: Int, _ cols: Int) -> [String] {
+            var rest = Substring("Bash(S=/private/tmp/work/a-folder-with-a-rather-long-name-of-its-own/scratchpad/steps/step.py; echo \"$S\" result long-\(number))")
+            var rows = ["\u{23fa} " + rest.prefix(cols - 3)]
+            rest = rest.dropFirst(cols - 3)
+            while !rest.isEmpty { rows.append("      " + rest.prefix(cols - 7)); rest = rest.dropFirst(cols - 7) }
+            return rows + ["  \u{23bf}  (No output)", ""]
+        }
+        for more in 0..<7 {
+            let tree = { (cols: Int) in (0..<170).flatMap { tool($0, cols) } + (0..<more).map { "  row \($0) of the end" } + [""] }
+            var kept = Self.screen(Self.head + tree(137), 137)
+            let before = Self.text(kept).count { !$0.isEmpty }
+            for cols in [37, 45, 137] {
+                kept = try redraw(kept, cols, tree).kept
+                XCTAssertEqual(Self.times("long", 170, in: Self.text(kept)), .init(repeating: 1, count: 170), "\(more), \(cols) columns")
+            }
+            XCTAssertEqual(Self.text(kept).count { !$0.isEmpty }, before, "\(more): wide again as it was")
+        }
+    }
 
     func testEveryRedrawLeavesOneLineOfNumbers() async throws {
         final class Lines: @unchecked Sendable { var log: [String] = []; var redraws: BackendTerminalRedraws! }

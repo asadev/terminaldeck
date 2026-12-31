@@ -220,7 +220,12 @@ final class NativeCompositionCloud {
 /// starts with no Cloud object at all; only the person's own sign-in link constructs the account.
 @MainActor
 enum NativeCloudLaunch {
-    nonisolated static func folder(_ dataRoot: URL) -> URL { dataRoot.appendingPathComponent("cloud", isDirectory: true) }
+    /// 31 Dec: the data folder may be reached through a link; the Cloud's stores refuse one, so they get the folder itself.
+    nonisolated static func dataFolder(_ dataRoot: URL) -> URL {
+        let real = ArrivalNativeSystemPath.throughLinks(folder: dataRoot.path)
+        return real == dataRoot.path ? dataRoot : URL(fileURLWithPath: real, isDirectory: true)
+    }
+    nonisolated static func folder(_ dataRoot: URL) -> URL { dataFolder(dataRoot).appendingPathComponent("cloud", isDirectory: true) }
     nonisolated static func signedOutMarker(_ dataRoot: URL) -> URL { folder(dataRoot).appendingPathComponent("signed-out") }
     /// N3: written when the server explicitly said Cloud is not allowed. Holds the wall-clock second of that answer,
     /// used only to re-check at most once a day (never compared with a server time).
@@ -342,13 +347,21 @@ final class NativeCloudLateOwner {
     nonisolated static let notYet = NativeRPCError(code: "unavailable", message: "Terminal Deck is still opening this part of your Cloud. Try again in a minute.")
     private var waiting: [UUID: CheckedContinuation<Void, Never>] = [:]
     func arrived() { let all = waiting.values; waiting = [:]; all.forEach { $0.resume() } }
-    func wait(seconds: Double = 120) async {
+    /// Ends when the owner is there, after `seconds`, or as soon as the caller has gone.
+    func wait(seconds: Double = 120, cancellation: BackendMCPCancellation) async {
+        guard !cancellation.isCancelled else { return }
         let id = UUID()
         let limit = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
-            self?.waiting.removeValue(forKey: id)?.resume()
+            self?.release(id)
         }
-        await withCheckedContinuation { waiting[id] = $0 }
+        var watch: UUID?
+        await withCheckedContinuation { continuation in
+            waiting[id] = continuation
+            watch = cancellation.observe { [weak self] in Task { @MainActor in self?.release(id) } }
+        }
         limit.cancel()
+        if let watch { cancellation.removeObserver(watch) }
     }
+    private func release(_ id: UUID) { waiting.removeValue(forKey: id)?.resume() }
 }

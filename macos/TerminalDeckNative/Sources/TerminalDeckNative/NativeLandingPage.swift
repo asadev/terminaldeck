@@ -249,9 +249,8 @@ struct NewSessionAccountMenu: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(ordered) { group in
                 if group.accounts.isEmpty {
-                    NewSessionMenuRow(title: group.name, chosen: group.provider == chosenProvider, mark: group.provider) {
-                        pick(group.provider, nil); close()
-                    }
+                    if group.id != ordered.first?.id { Divider().padding(.vertical, 4) }
+                    providerRow(group)
                 } else {
                     NewSessionMenuTitle(text: group.name, provider: group.provider)
                     ForEach(group.accounts) { account in
@@ -274,6 +273,12 @@ struct NewSessionAccountMenu: View {
 
     /// AIs with logins first, in their order; then the ones without (Shell, an added CLI).
     private var ordered: [NewSessionAccountGroup] { groups.filter { !$0.accounts.isEmpty } + groups.filter { $0.accounts.isEmpty } }
+
+    func providerRow(_ group: NewSessionAccountGroup) -> NewSessionMenuRow {
+        NewSessionMenuRow(title: group.name, chosen: group.provider == chosenProvider, mark: group.provider, topLevel: true) {
+            pick(group.provider, nil); close()
+        }
+    }
 
     private func sharesName(_ account: NativeLandingModel.Account, in group: NewSessionAccountGroup) -> Bool {
         group.accounts.filter { $0.name.caseInsensitiveCompare(account.name) == .orderedSame }.count > 1
@@ -304,19 +309,24 @@ struct NewSessionMenuRow: View {
     var attention: String? = nil
     /// An AI's mark for a single-row group (Shell), or nil.
     var mark: String? = nil
+    /// A provider without account children (Shell): its icon and name align with the other provider headings.
+    var topLevel = false
     var symbol: String? = nil
     var action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: symbol ?? "checkmark").font(.system(size: 11, weight: .semibold))
-                    .opacity(symbol != nil || chosen ? 1 : 0).frame(width: 14)
-                if let mark { NativeCodingAIProviderMark(provider: mark, size: 13) }
+            HStack(spacing: topLevel ? 5 : 6) {
+                if !topLevel {
+                    Image(systemName: symbol ?? "checkmark").font(.system(size: 11, weight: .semibold))
+                        .opacity(symbol != nil || chosen ? 1 : 0).frame(width: 14)
+                }
+                if let mark { NativeCodingAIProviderMark(provider: mark, size: topLevel ? 11 : 13) }
                 Text(title).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
                 if let detail { Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
                 Spacer(minLength: 12)
+                if topLevel, chosen { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)) }
                 if let attention {
                     Circle().fill(DeckTokens.warn).frame(width: 7, height: 7).help(attention).accessibilityLabel(attention)
                 }

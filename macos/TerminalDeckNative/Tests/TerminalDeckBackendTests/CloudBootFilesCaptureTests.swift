@@ -134,7 +134,7 @@ struct CloudBootFilesCaptureTests {
         #expect(inventory.map { $0.items } == [5, 4, 3])
     }
 
-    @Test func originalAssetsIncludingHiddenFilesTravelWhileOutsideLinksAndHardNamesStay() async throws {
+    @Test func originalAssetsIncludingHiddenFilesAndSecondNamesTravelWhileOutsideLinksStay() async throws {
         let f = try F(); defer { f.close() }
         try f.write("a/app/.claude/skills/s/SKILL.md", "ok\n")
         try f.write("a/app/.claude/skills/s/icon.png", data: Data([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]))
@@ -143,18 +143,19 @@ struct CloudBootFilesCaptureTests {
         try f.write("a/outside/secret.md", "outside the project\n")
         try FileManager.default.createSymbolicLink(at: f.url("a/app/.claude/skills/s/linked.md"), withDestinationURL: f.url("a/outside/secret.md"))
         try FileManager.default.createSymbolicLink(at: f.url("a/app/.claude/commands"), withDestinationURL: f.url("a/outside"))
+        // 31 Dec: his own file with a second name travels (a backup program keeps one while it saves a file).
         try FileManager.default.linkItem(at: f.url("a/outside/secret.md"), to: f.url("a/app/.claude/skills/s/hard.md"))
         let a = try await f.mac("a", device: f.deviceA, places: [f.project("p", "a/app")])
         let snapshot = try await F.snapshot(a)
-        #expect(F.keys(snapshot.operations) == Set(["SKILL.md", "icon.png", "big.md", ".hidden.md"].map { F.prefix(project: "p") + ".claude/skills/s/" + $0 }))
-        // Nothing of this Mac's copy holds the outside file's text either.
+        #expect(F.keys(snapshot.operations) == Set(["SKILL.md", "icon.png", "big.md", ".hidden.md", "hard.md"].map { F.prefix(project: "p") + ".claude/skills/s/" + $0 }))
+        // Nothing that is only a link was copied either.
         let copy = f.listing("a/cloud/boot-files/copy")
-        let leaked = copy.filter { $0.hasSuffix("secret.md") || $0.hasSuffix("linked.md") || $0.hasSuffix("hard.md") }
+        let leaked = copy.filter { $0.hasSuffix("secret.md") || $0.hasSuffix("linked.md") }
         #expect(leaked.isEmpty)
         // A file at exactly the cap travels.
         try f.write("a/app/.claude/skills/s/full.md", data: Data(repeating: 0x61, count: 1_048_576))
         try await a.refresh()
         let again = try await F.snapshot(a)
-        #expect(F.keys(again.operations) == Set(["SKILL.md", "icon.png", "big.md", "full.md", ".hidden.md"].map { F.prefix(project: "p") + ".claude/skills/s/" + $0 }))
+        #expect(F.keys(again.operations) == Set(["SKILL.md", "icon.png", "big.md", "full.md", ".hidden.md", "hard.md"].map { F.prefix(project: "p") + ".claude/skills/s/" + $0 }))
     }
 }

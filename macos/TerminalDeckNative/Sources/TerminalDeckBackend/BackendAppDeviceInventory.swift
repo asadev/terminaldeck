@@ -115,10 +115,10 @@ public enum BackendAppDeviceInventoryParsing {
         let runtime = plainRuntime(sim.runtime)
         return BackendAppDeviceParsing.object([("id", .string("ios:" + sim.udid)), ("platform", .string("ios")), ("kind", .string("simulator")), ("state", .string(sim.state)),
             ("available", .bool(sim.state == "ready")), ("name", .string(sim.name)), ("runtime", .string(runtime.isEmpty ? last?["runtime"].string ?? "" : runtime)),
-            ("canBoot", .bool(sim.state == "shutdown")), ("canShutDown", .bool(["ready", "booting"].contains(sim.state))),
+            ("canBoot", .bool(sim.state == "shutdown")), ("canShutDown", .bool(["ready", "booting", BackendAppDeviceScreens.state].contains(sim.state))),
             ("buttons", last?["buttons"] ?? .array(["home", "lock", "volume-up", "volume-down", "action"].map(NativeRPCValue.string))),
             ("keys", last?["keys"] ?? .array(["delete", "return", "enter", "tab", "escape", "arrow-up", "arrow-down", "arrow-left", "arrow-right", "select-all"].map(NativeRPCValue.string))),
-            ("text", last?["text"] ?? .string("unicode")), ("canRotate", last?["canRotate"] ?? .bool(true)), ("note", .string("")), ("checking", .bool(true))])
+            ("text", last?["text"] ?? .string("unicode")), ("canRotate", last?["canRotate"] ?? .bool(true)), ("note", .string(sim.state == BackendAppDeviceScreens.state ? BackendAppDeviceScreens.note : "")), ("checking", .bool(true))])
     }
 }
 private final class BackendAppDeviceInventoryRace: @unchecked Sendable {
@@ -205,8 +205,10 @@ public actor BackendAppDeviceInventory {
             }
         }
         // A running emulator is never offered as "off, can start": that would start a second copy of it.
-        let verifiedAVDs = await sources.liveAVDs()
-        if let ids = await sources.liveEmulatorIDs() {
+        // Looked at a second time only when an emulator is listed (31 Dec 2026: two commands less in every other read).
+        let listsEmulator = android.contains { $0["kind"].string == "emulator" }
+        let verifiedAVDs = listsEmulator ? await sources.liveAVDs() : nil
+        if listsEmulator, let ids = await sources.liveEmulatorIDs() {
             android.removeAll { row in
                 guard row["kind"].string == "emulator", let id = row["id"].string, id.hasPrefix("android:emulator-") else { return false }
                 if let verifiedAVDs, let avd = row["avd"].string, !avd.isEmpty { return !verifiedAVDs.contains(avd) }
@@ -322,7 +324,9 @@ public struct BackendAppDevicePlatform: Sendable {
     }
     /// Waits, in one adb command, until a starting emulator answers adb (the moment the list calls it running). False
     /// when it is not known which one it is, or it did not start within four minutes.
-    func emulatorAnswers(_ id: String) async -> Bool {
+    func startEnds(_ id: String) async -> Bool {
+        // A simulator that is on and has no screen yet: the system's own wait for the end of its start.
+        if id.hasPrefix("ios:") { return await run("/usr/bin/xcrun", ["simctl", "bootstatus", String(id.dropFirst(4))], 240_000).ok }
         guard let adb = tool("platform-tools/adb") else { return false }
         let serial: String?
         if id.hasPrefix("android:emulator-") { serial = String(id.dropFirst("android:".count)) }
@@ -336,14 +340,15 @@ public struct BackendAppDevicePlatform: Sendable {
         return await run(adb, ["-s", serial, "wait-for-device"], 240_000).ok
     }
     public func sources(engine: BackendAppDeviceEngine) -> BackendAppDeviceInventorySources {
-        .init(engineDevices: {
+        let screens = BackendAppDeviceScreens()
+        return .init(engineDevices: {
             // Terminal Deck's own listing: Android devices as adb sees them (iOS Simulators come from CoreSimulator's
             // own device folders, the disk listing below). No adb on this Mac: no Android device, and that is an answer.
             guard let adb = tool("platform-tools/adb") else { return [] }
             let out = await run(adb, ["devices", "-l"], 8_000)
             guard out.ok else { return nil }
             return BackendAppDeviceAndroidParsing.devices(out.stdout).map(BackendAppDeviceAndroidParsing.row)
-        }, diskSimulators: { await currentSimulators() }, avds: { await avds() }, avdName: { await avdName($0) },
+        }, diskSimulators: { await screens.checked(await currentSimulators(), platform: self) }, avds: { await avds() }, avdName: { await avdName($0) },
            runningAVDs: { await runningAVDs() }, adbEmulators: { await adbEmulators() },
            liveEmulatorIDs: {
                guard let adb = tool("platform-tools/adb") else { return nil }
@@ -378,12 +383,24 @@ public struct BackendAppDevicePlatform: Sendable {
     public func boot(_ id: String, coldStart: Bool = false, afterShutdownID: String? = nil) async -> NativeRPCValue {
         func failure(_ message: String) -> NativeRPCValue { BackendAppDeviceParsing.object([("ok", .bool(false)), ("message", .string(message))]) }
         if id.hasPrefix("ios:") {
-            let udid = String(id.dropFirst(4)), out = await run("xcrun", ["simctl", "boot", udid], 120_000)
-            if !out.ok, out.stderr.range(of: "current state: Booted", options: .caseInsensitive) == nil {
-                return failure(firstLine(out.stderr).isEmpty ? "The simulator would not start." : firstLine(out.stderr))
+            let udid = String(id.dropFirst(4))
+            // One that came up without a screen is started once more, only when this call started it.
+            for attempt in 1...2 {
+                let out = await run("xcrun", ["simctl", "boot", udid], 120_000)
+                if !out.ok, out.stderr.range(of: "current state: Booted", options: .caseInsensitive) == nil {
+                    return failure(firstLine(out.stderr).isEmpty ? "The simulator would not start." : firstLine(out.stderr))
+                }
+                let ready = await run("xcrun", ["simctl", "bootstatus", udid, "-b"], 240_000)
+                guard ready.ok else { return failure("The simulator started but did not finish booting.") }
+                let picture = await firstPicture(udid)
+                guard picture == .noScreen else {
+                    return BackendAppDeviceParsing.object([("ok", .bool(true)), ("id", .string(id)), ("screen", .bool(picture == .shown))])
+                }
+                guard out.ok else { return failure(BackendAppDeviceScreens.note) }
+                _ = await run("xcrun", ["simctl", "shutdown", udid], 60_000)
+                if Task.isCancelled || attempt == 2 { break }
             }
-            let ready = await run("xcrun", ["simctl", "bootstatus", udid, "-b"], 240_000)
-            return ready.ok ? BackendAppDeviceParsing.object([("ok", .bool(true)), ("id", .string(id))]) : failure("The simulator started but did not finish booting.")
+            return failure("The simulator came up without a screen, so it was shut down again. Try again when this Mac is less busy.")
         }
         if id.hasPrefix("avd:") {
             guard let emulator = tool("emulator/emulator"), let adb = tool("platform-tools/adb") else { return failure("Android Studio’s emulator is not installed on this Mac.") }

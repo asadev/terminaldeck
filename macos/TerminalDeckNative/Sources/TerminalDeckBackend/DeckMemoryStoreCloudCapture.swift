@@ -71,6 +71,7 @@ extension DeckMemoryStore {
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_parts_many ON cloud_memory_parts(store_id,resource_key,revision,part,total) WHERE total>1;
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_versions_key ON cloud_memory_versions(resource_key);
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_versions_revision ON cloud_memory_versions(revision);
+                CREATE INDEX IF NOT EXISTS cloud.cloud_memory_versions_unplaced ON cloud_memory_versions(resource_key) WHERE projection IS NULL;
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_origins_remote ON cloud_memory_origins(table_name,store_id,resource_key);
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_labels_path ON cloud_memory_versions(store_id,json_extract(CAST(body AS TEXT),'$.references.path.id.value')) WHERE (projection IS NULL OR projection='history') AND resource_key>='row/' AND resource_key<'row0' AND inventory IN ('I04','I05');
                 CREATE INDEX IF NOT EXISTS cloud.cloud_memory_seq_versions_version ON cloud_memory_seq_versions(version);

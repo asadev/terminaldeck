@@ -140,13 +140,21 @@ public enum BackendAppDeviceRunningEmulators {
     /// AVD names from `ps -axo command=`: each qemu-system… or emulator process started with `-avd NAME` or `@NAME`.
     public static func avds(processList: String) -> Set<String> {
         var names = Set<String>()
-        for line in processList.split(separator: "\n") {
-            let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            // The program is the first word, or a later one when its folder had a space in it ("/Volumes/My Drive/…").
-            guard let start = words.firstIndex(where: { word in
-                let program = (word as NSString).lastPathComponent
-                return (program.hasPrefix("qemu-system") || program == "emulator") && (word == words.first || word.contains("/"))
-            }) else { continue }
+        for line in processList.utf8.split(separator: UInt8(ascii: "\n")) {
+            var words: [String] = [], start: Int?
+            // The program is the first word, or a later one when its folder had a space in it ("/Volumes/My Drive/…"), and
+            // always before the first option: an AI's command line can be a whole brief (200 KB of them on 31 Dec 2026)
+            // that names an emulator, and is neither one nor read to its end.
+            for part in line.lazy.split(whereSeparator: { $0 == UInt8(ascii: " ") || $0 == UInt8(ascii: "\t") }) {
+                if start == nil, part.first == UInt8(ascii: "-") { break }
+                let word = String(decoding: part, as: UTF8.self)
+                if start == nil {
+                    let program = word.split(separator: "/").last ?? ""
+                    if program.hasPrefix("qemu-system") || program == "emulator", words.isEmpty || word.contains("/") { start = words.count }
+                }
+                words.append(word)
+            }
+            guard let start else { continue }
             for (index, word) in words.enumerated() where index > start {
                 var name: String?
                 if word == "-avd", index + 1 < words.count { name = words[index + 1] } else if word.hasPrefix("@"), word.count > 1 { name = String(word.dropFirst()) }

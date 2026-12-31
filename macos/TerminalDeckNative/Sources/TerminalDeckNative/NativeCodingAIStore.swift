@@ -499,6 +499,7 @@ final class NativeCodingAIStore {
                 let raw = try await call("profiles:signout", [account.id])
                 busy = false
                 let answer = CodingAIAccountsParse.outcome(raw)
+                if answer.ok { NativeAccountRefusals.shared.forget(account.id) }
                 // The row settles from the probe, not the press.
                 reloadAccounts(forcing: [account.id])
                 NativeCodingAIPages.announceAccountsChanged()

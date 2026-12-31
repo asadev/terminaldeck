@@ -40,7 +40,8 @@ enum NativeCloudAISettings {
             let catchingUp = await MainActor.run { NativeCloudAccount.shared.snapshot.catchingUp }
             return BackendCloudAISettingsStore.level(catchingUp: catchingUp, sync: sync)
           },
-          availability: { on in await setAvailable(on, subjectHash: subjectHash) })
+          passedOver: { sync.savedPasswordsUnderReplacedKey() },
+          availability: { on in await setAvailable(on, subjectHash: subjectHash) }, now: { sync.agreedNow() })
       let vanished = BackendCloudKeysVanished(who: { id, seen, gone in
         guard let path = await owner.path(id) else { return .cannotKnow }
         return await CloudDeleteWitnessSlot.shared.who(removed: path,

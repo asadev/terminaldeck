@@ -171,7 +171,8 @@ public enum BackendDeckToolsAppAdmin {
 /// Implement on MainActor in the app target, using AppCommands' real handlers.
 public protocol BackendDeckToolsAppUIService: Sendable {
     func list() async throws -> NativeRPCValue?
-    func perform(kind: String, target: String) async throws -> NativeRPCValue?
+    /// `thisComputerOnly`: the caller is a key limited to folders; sessions of other computers are neither used nor named.
+    func perform(kind: String, target: String, thisComputerOnly: Bool) async throws -> NativeRPCValue?
 }
 public enum BackendDeckToolsAppUI {
     private typealias K = BackendDeckToolsAppKit
@@ -201,28 +202,44 @@ public enum BackendDeckToolsAppUI {
     }
     public static func effectiveTier(_ args: NativeRPCValue) -> BackendMCPTier { args["action"].string == "run" && args["target"].string?.hasPrefix("features.install.") == true ? .alter : .act }
     public static func definitions(service: any BackendDeckToolsAppUIService, access: BackendDeckToolsAppAccess) throws -> [BackendDeckToolsDefinition] {
-        try K.definitions(module: "ui-tools", access: access, precheck: { id, _, args in if id == "ui.do" { try refuseDialogs(args) } }, consent: { id, _, args in
+        try K.definitions(module: "ui-tools", access: access, precheck: { id, context, args in
+            guard id == "ui.do" else { return }
+            try refuseDialogs(args)
+            if try kind(args) == "focus", NativeWindowCommand.onAnotherComputer(try K.str(args, "target")), try await access.caller(context).folders != nil {
+                throw K.refused("This key may not use sessions of another computer.")
+            }
+        }, consent: { id, _, args in
             if id == "ui.list" { return (.read, "List what can be done in the window", false) }
             let target = args["target"].string ?? "?", action = args["action"].string ?? ""
             let sentence = action == "focus" ? "Bring session \(target) to the front" : action == "settings" ? "Open Settings at \(target)" : target.hasPrefix("features.install.") ? "Install the \(target.dropFirst("features.install.".count)) feature" : "Run \(target) in the window"
             return (effectiveTier(args), sentence, false)
-        }, run: { id, _, args in
+        }, run: { id, context, args in
             if id == "ui.list" {
                 let listing: NativeRPCValue?
                 do { listing = try await service.list() }
                 catch let error as NativeRPCError where ["unavailable", "missing-capability"].contains(error.code) { throw error }
                 catch { listing = nil }
-                guard let listing, listing.fields != nil else { return .init(K.object([("window", .null), ("note", .string(noWindow))]), K.object([("window", .string("none"))])) }
+                guard var listing, listing.fields != nil else { return .init(K.object([("window", .null), ("note", .string(noWindow))]), K.object([("window", .string("none"))])) }
+                // The side panel also holds sessions of the owner's other computers, which a key limited to folders may not look at.
+                if try await access.caller(context).folders != nil {
+                    listing = listing.setting("sessions", .array((listing["sessions"].elements ?? []).filter { row in
+                        row["id"].string.map(NativeWindowCommand.onAnotherComputer) != true
+                    }))
+                }
                 let commands = (listing["commands"].elements ?? []).filter { $0["id"].string.map { refused[$0] == nil } == true }
                 return .init(listing.setting("commands", .array(commands)).setting("refused", .object(refused.keys.sorted().map { .init($0, refused[$0]!) })), K.object([("commands", K.n(commands.count))]))
             }
             try refuseDialogs(args)
             let action = try kind(args), target = try K.str(args, "target"), raw: NativeRPCValue?
-            do { raw = try await service.perform(kind: action, target: target) }
+            let limited = try await access.caller(context).folders != nil
+            do { raw = try await service.perform(kind: action, target: target, thisComputerOnly: limited) }
             catch let error as NativeRPCError where ["unavailable", "missing-capability"].contains(error.code) { throw error }
             catch { raw = nil }
             guard let raw, let ok = raw["ok"].bool, let text = raw[ok ? "did" : "why"].string else { return .init(K.object([("done", .bool(false)), ("note", .string(noWindow))]), K.object([("window", .string("none"))])) }
             guard ok else { throw BackendDeckToolsArgs.bad("\(text) ui.list shows what is there.") }
+            if raw["seen"].bool == false {
+                return .init(K.object([("done", .bool(false)), ("sent", .bool(true)), ("note", .string(text))]), K.object([("action", .string(action)), ("target", .string(target)), ("seen", .bool(false))]))
+            }
             return .init(K.object([("done", .bool(true)), ("did", .string(text))]), K.object([("action", .string(action)), ("target", .string(target))]))
         })
     }

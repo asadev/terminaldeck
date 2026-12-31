@@ -92,7 +92,7 @@ struct NativeChatOwnedTerminalsView: View {
                         NativeSessionButton("Stop terminal") { model.perform("stop", fields: [.init("handle", .string(handle))]) }
                         NativeSessionButton("Close terminal") { model.perform("close", fields: [.init("handle", .string(handle))]) }
                     }
-                    ScrollView([.vertical, .horizontal]) {
+                    NativeChatSideScroll {
                         Text(model.output.isEmpty ? "No output received yet." : model.output).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                     }.frame(minHeight: 80, maxHeight: 220)
                     if model.truncated { Text("Earlier output was clipped by the terminal's bounded output buffer.").font(.caption).foregroundStyle(.secondary) }

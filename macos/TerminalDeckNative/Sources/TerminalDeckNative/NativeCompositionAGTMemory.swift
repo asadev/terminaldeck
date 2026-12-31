@@ -73,6 +73,7 @@ extension NativeCompositionProduction {
             }
             services.leaveHand = { id in await BackendAGTHands.shared.leave(sessionID: id) }
         }
+        await DeckMemorySessionCenter.shared?.seatsReady()   // a session kept through an app crash right after its start
         // The tools: agents.hands, agents.add_hand (asks first), agents.request_hands.
         do {
             let owner = "native-composition:agents-hands", mcp = root.mcp, joins = self.joins

@@ -160,6 +160,36 @@ enum BackendAccountShimParsing {
     }
 }
 
+/* -------------------------------------------------------------- processes -- */
+
+/// Who is asking, by the kernel's word: a pid with its start time (a reused pid is another process), and the line
+/// of parents above it. Nothing here is told by the asking process.
+enum BackendAccountProcessTree {
+    struct Mark: Hashable, Sendable { let pid: Int32, born: Int64 }
+    struct Step: Sendable, Equatable { let mark: Mark, shell: Bool }
+    private static let shells: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish"]
+
+    private static func read(_ pid: Int32) -> (step: Step, parent: Int32, ended: Bool)? {
+        var query: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc(), length = MemoryLayout<kinfo_proc>.size
+        let count = u_int(query.count)
+        guard sysctl(&query, count, &info, &length, nil, 0) == 0, length > 0 else { return nil }
+        let start = info.kp_proc.p_un.__p_starttime
+        let name = withUnsafeBytes(of: info.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return (Step(mark: Mark(pid: pid, born: Int64(start.tv_sec) * 1_000_000 + Int64(start.tv_usec)), shell: shells.contains(name)),
+                info.kp_eproc.e_ppid, Int32(info.kp_proc.p_stat) == SZOMB)
+    }
+    /// The process and its parents, nearest first, up to (not including) launchd.
+    static func lineage(_ pid: Int32) -> [Step] {
+        var line: [Step] = [], seen = Set<Int32>(), current = pid
+        while line.count < 64, current > 1, seen.insert(current).inserted, let found = read(current) {
+            line.append(found.step); current = found.parent
+        }
+        return line
+    }
+    static func alive(_ mark: Mark) -> Bool { read(mark.pid).map { $0.step.mark == mark && !$0.ended } ?? false }
+}
+
 /* ---------------------------------------------------------------- tickets -- */
 
 /// TS server.ts `TicketBook`: every ticket this run minted. A seat per session
@@ -184,13 +214,58 @@ public final class BackendAccountTicketBook: @unchecked Sendable {
     private var seats: [String: Seat] = [:]
     private var byAccount: [String: String] = [:]
     private var bySession: [String: String] = [:]
+    /// Native (31 Dec): the processes that asked while they were inside a bound seat's own process tree, each with the
+    /// account it was last answered as. A Claude whose parent ends (`nohup claude … &`) leaves that tree with the
+    /// session's login in its memory; the login it renews must still be saved, or the account is signed out everywhere.
+    private struct Member { var asked = false; var account: String? }
+    private var members: [String: [BackendAccountProcessTree.Mark: Member]] = [:]
+    /// Seats whose session has ended while such a process still runs. They answer that process only.
+    private var ended: Set<String> = []
+    /// `open`: a ticket tied to no process. `own`: inside the seat's process tree. `kept`: outside it now, but the
+    /// kernel showed this process, or the one that started it, inside it before. `stranger`: anybody else.
+    enum Standing: Sendable, Equatable { case open, own, kept, stranger }
+    struct Caller: Sendable, Equatable {
+        var standing = Standing.open
+        /// The program that asked through `security`: the nearest parent that is not a shell.
+        var reader: BackendAccountProcessTree.Mark?
+    }
     public init() {}
+
+    /// Where the asking process stands, and it is remembered when it is one of the seat's own.
+    func caller(_ ticket: String, lineage: [BackendAccountProcessTree.Step]) -> Caller {
+        lock.withLock {
+            guard let token = match(ticket), let root = seats[token]?.processPID else { return Caller() }
+            var held = members[token] ?? [:]
+            let inside = ended.contains(token) ? nil : lineage.firstIndex { $0.mark.pid == root }
+            guard let end = inside ?? lineage.firstIndex(where: { held[$0.mark] != nil }) else { return Caller(standing: .stranger) }
+            // Without the first: that is the short-lived `security` itself.
+            let line = lineage[...end].dropFirst()
+            held = held.filter { BackendAccountProcessTree.alive($0.key) }
+            for step in line where held[step.mark] == nil { held[step.mark] = Member() }
+            members[token] = held
+            return Caller(standing: inside == nil ? .kept : .own, reader: (line.first { !$0.shell } ?? line.first)?.mark)
+        }
+    }
+    /// The account this process was last answered as (inner nil: that account was removed); outer nil: it never asked.
+    func answered(_ ticket: String, reader: BackendAccountProcessTree.Mark?) -> String?? {
+        lock.withLock {
+            guard let reader, let token = match(ticket), let member = members[token]?[reader], member.asked else { return nil }
+            return .some(member.account)
+        }
+    }
+    /// Caller holds the lock.
+    private func drop(_ ticket: String) { seats[ticket] = nil; members[ticket] = nil; ended.remove(ticket) }
+    /// Caller holds the lock.
+    private func dropFinished() {
+        for ticket in ended where !(members[ticket] ?? [:]).keys.contains(where: BackendAccountProcessTree.alive) { drop(ticket) }
+    }
 
     /// TS `randomBytes(24).toString('hex')`. Caller holds the lock.
     private func mint(_ seat: Seat) -> String {
         var bytes = [UInt8](repeating: 0, count: 24)
         arc4random_buf(&bytes, bytes.count)
         let ticket = bytes.map { String(format: "%02x", $0) }.joined()
+        dropFinished()
         seats[ticket] = seat
         return ticket
     }
@@ -249,17 +324,26 @@ public final class BackendAccountTicketBook: @unchecked Sendable {
             return true
         }
     }
-    /// TS `noteServed`. Answers the seat as it was before (nil: no seat has this ticket).
-    func noteServed(_ ticket: String, accountID: String) -> Seat? {
+    /// TS `noteServed`. Answers the seat as it was before (nil: no seat has this ticket). A process outside the
+    /// session's tree changes only its own record: what the session itself last read stays what it is.
+    func noteServed(_ ticket: String, accountID: String, caller: Caller = Caller()) -> Seat? {
         lock.withLock {
             guard let before = seats[ticket] else { return nil }
-            seats[ticket]?.lastServed = accountID
+            if let reader = caller.reader, members[ticket]?[reader] != nil { members[ticket]?[reader] = Member(asked: true, account: accountID) }
+            if caller.standing == .open || caller.standing == .own { seats[ticket]?.lastServed = accountID }
             return before
         }
     }
-    /// TS `release`: the process has ended.
+    /// TS `release`: the process has ended. The seat stays only for a process of this session that still runs on its own.
     public func release(_ sessionID: String) {
-        lock.withLock { if let ticket = bySession.removeValue(forKey: sessionID) { seats[ticket] = nil } }
+        lock.withLock {
+            if let ticket = bySession.removeValue(forKey: sessionID) {
+                let root = seats[ticket]?.processPID
+                members[ticket] = members[ticket]?.filter { $0.key.pid != root }
+                ended.insert(ticket)
+            }
+            dropFinished()
+        }
     }
     /// TS `revoke`: stop answering for this account.
     public func revoke(_ accountID: String) {
@@ -268,13 +352,15 @@ public final class BackendAccountTicketBook: @unchecked Sendable {
             for ticket in Array(seats.keys) {
                 if seats[ticket]?.serving == accountID { seats[ticket]?.serving = nil }
                 if seats[ticket]?.lastServed == accountID { seats[ticket]?.lastServed = nil }
+                for (mark, member) in members[ticket] ?? [:] where member.account == accountID { members[ticket]?[mark]?.account = nil }
             }
         }
     }
     /// Native: a launch that never started gives its seat back.
     func abandon(_ ticket: String) {
         lock.withLock {
-            guard let seat = seats.removeValue(forKey: ticket) else { return }
+            guard let seat = seats[ticket] else { return }
+            drop(ticket)
             if let session = seat.sessionID, bySession[session] == ticket { bySession[session] = nil }
             if byAccount[seat.launch] == ticket { byAccount[seat.launch] = nil }
         }
@@ -287,7 +373,7 @@ public final class BackendAccountTicketBook: @unchecked Sendable {
             return true
         }
     }
-    func clear() { lock.withLock { seats.removeAll(); byAccount.removeAll(); bySession.removeAll() } }
+    func clear() { lock.withLock { seats.removeAll(); byAccount.removeAll(); bySession.removeAll(); members.removeAll(); ended.removeAll() } }
 }
 
 /* ---------------------------------------------------------------- answers -- */
@@ -317,6 +403,8 @@ enum BackendAccountVaultServer {
         let ticket: String
         let argv: [String]
         let stdin: String
+        /// Set by the broker from the socket's peer, never from the request.
+        var caller = BackendAccountTicketBook.Caller()
     }
     /// TS `/keychain/captured` body: ticket, the real command's exit code, argv, its stdout.
     struct CaptureReport: Sendable, Equatable {
@@ -447,14 +535,21 @@ enum BackendAccountVaultServer {
     private static func carriesOwnHash(_ request: BackendAccountKeychainRequest, _ own: Set<String?>) -> Bool {
         request.isLocked || own.contains(request.suffix)
     }
+    /// Every item asked for is this seat's own login. Another folder's login is not the seat's to give or refuse.
+    static func namesOwnLogin(_ requests: [BackendAccountKeychainRequest], ticket: String, deps: Deps) async -> Bool {
+        guard let seat = deps.tickets.seatOf(ticket) else { return true }
+        let own = await ownSuffixes(seat, deps: deps)
+        return requests.allSatisfy { carriesOwnHash($0, own) }
+    }
     /// TS `sourceFor`: where a login is served from, defaulting to the vault.
     static func sourceFor(_ account: String, deps: Deps) async -> LoginSource? {
         guard let sourceOf = deps.sourceOf else { return .vault }
         return await sourceOf(account)
     }
     /// TS `served`: record whose login a lookup was answered with, and say so when it changed.
-    private static func served(_ ticket: String, seat: BackendAccountTicketBook.Seat, account: String, deps: Deps) {
-        let before = deps.tickets.noteServed(ticket, accountID: account) ?? seat
+    private static func served(_ ticket: String, seat: BackendAccountTicketBook.Seat, account: String, caller: BackendAccountTicketBook.Caller, deps: Deps) {
+        let before = deps.tickets.noteServed(ticket, accountID: account, caller: caller) ?? seat
+        guard caller.standing == .open || caller.standing == .own else { return }
         if before.lastServed != account { deps.onServed?(BackendAccountSeatServed(sessionID: before.sessionID, accountID: account)) }
     }
 
@@ -483,7 +578,9 @@ enum BackendAccountVaultServer {
         guard requests.allSatisfy({ carriesOwnHash($0, own) }) else { return .pass }
         // Native: a write after the account last read was deleted would put that
         // account's tokens into whichever login is served now. Refused instead.
-        var lastKnown = seat.lastServed
+        // What this very process last read, when it is known: a second Claude of the session may have read another account.
+        let lastServed = deps.tickets.answered(request.ticket, reader: request.caller.reader) ?? seat.lastServed
+        var lastKnown = lastServed
         for item in requests {
             if item.isFind { lastKnown = serving }
             else if item.isAdd || item.isDelete, lastKnown == nil {
@@ -492,7 +589,7 @@ enum BackendAccountVaultServer {
         }
         // A lookup is answered as the account being served; a write or a
         // sign-out goes to the account whose login the process last read.
-        func accountOf(_ item: BackendAccountKeychainRequest) -> String { item.isFind ? serving : (seat.lastServed ?? serving) }
+        func accountOf(_ item: BackendAccountKeychainRequest) -> String { item.isFind ? serving : (lastServed ?? serving) }
         let seatNamed = await seatNaming(seat, deps: deps)
         func ownNames(_ account: String) async -> Bool {
             let source = await sourceFor(account, deps: deps)
@@ -510,7 +607,7 @@ enum BackendAccountVaultServer {
             if !launched { allLaunch = false; break }
         }
         if allLaunch {
-            if requests.contains(where: \.isFind) { served(request.ticket, seat: seat, account: serving, deps: deps) }
+            if requests.contains(where: \.isFind) { served(request.ticket, seat: seat, account: serving, caller: request.caller, deps: deps) }
             return .pass
         }
 
@@ -522,7 +619,7 @@ enum BackendAccountVaultServer {
                 await deps.markKept(seat.launch, slot)
                 return .pass
             }
-            served(request.ticket, seat: seat, account: seat.launch, deps: deps)
+            served(request.ticket, seat: seat, account: seat.launch, caller: request.caller, deps: deps)
             // `acceptCapture` is handed the argv and output, not stdin: an
             // interactive-mode lookup could never be kept, so it passes as what it is.
             let interactive = request.argv == ["-i"]
@@ -558,7 +655,7 @@ enum BackendAccountVaultServer {
         for step in steps {
             let stepProvider = await deps.providerOf(step.account) ?? provider
             last = await answerOne(step.request, account: step.account, provider: stepProvider, deps: deps)
-            if step.request.isFind { served(request.ticket, seat: seat, account: step.account, deps: deps) }
+            if step.request.isFind { served(request.ticket, seat: seat, account: step.account, caller: request.caller, deps: deps) }
             if step.request.wantsPassword, last.code == 0, !last.stdout.isEmpty, let slot = step.request.slot { delivered.append(Delivery(account: step.account, slot: slot)) }
             if !last.stdout.isEmpty { out.append(last.stdout) }
         }
@@ -591,7 +688,8 @@ enum BackendAccountVaultServer {
         var delivered: [Delivery] = []
         return await runSteps(ticket: ticket, steps: steps, deps: deps, user: user, delivered: &delivered)
     }
-    static func runSteps(ticket: String, steps: [Step], deps: Deps, user: String, delivered: inout [Delivery]) async -> Answer {
+    static func runSteps(ticket: String, steps: [Step], deps: Deps, user: String, caller: BackendAccountTicketBook.Caller = .init(),
+                         delivered: inout [Delivery]) async -> Answer {
         let seat = deps.tickets.seatOf(ticket)
         var last = ok
         var out: [String] = []
@@ -622,7 +720,7 @@ enum BackendAccountVaultServer {
                     }
                 }
             }
-            if step.request.isFind, let seat { served(ticket, seat: seat, account: step.account, deps: deps) }
+            if step.request.isFind, let seat { served(ticket, seat: seat, account: step.account, caller: caller, deps: deps) }
             if step.request.wantsPassword, last.code == 0, !last.stdout.isEmpty, let slot = step.request.slot { delivered.append(Delivery(account: step.account, slot: slot)) }
             if !last.stdout.isEmpty { out.append(last.stdout.hasSuffix("\n") ? String(last.stdout.dropLast()) : last.stdout) }
         }
@@ -1071,35 +1169,35 @@ public actor BackendAccountBroker {
     private static func encode(_ answer: BackendAccountShimAnswer) -> Data { (try? JSONEncoder().encode(answer)) ?? Data("{}".utf8) }
     private func keychain(_ raw: NativeRPCValue, peerPID: Int32) async throws -> BackendAccountShimAnswer {
         var delivered: [BackendAccountVaultServer.Delivery] = []
-        let request = BackendAccountVaultServer.readBody(raw)
-        // #533: a ticket can be read from the process list, so once a seat is bound to its
-        // provider process, a password lookup, a save or a delete must also come from that process's own tree.
-        if let request, foreign(request.ticket, peerPID: peerPID),
-           let asked = BackendAccountShimParsing.call(request.argv, stdin: request.stdin) {
+        var request = BackendAccountVaultServer.readBody(raw)
+        let caller = tickets.caller(request?.ticket ?? "", lineage: BackendAccountProcessTree.lineage(peerPID))
+        request?.caller = caller
+        // #533: a ticket can be read from the process list, so once a seat is bound to its provider process, a password
+        // lookup, a save or a delete of its login must also come from a process the kernel shows, or showed at an
+        // earlier request, inside that process's own tree. Any other program is refused, whatever ticket it carries.
+        if let request, caller.standing == .stranger,
+           let asked = BackendAccountShimParsing.call(request.argv, stdin: request.stdin),
+           await BackendAccountVaultServer.namesOwnLogin(asked, ticket: request.ticket, deps: deps) {
             // Never "not found" for a save or a delete: "not now" makes the CLI keep its login.
             if asked.contains(where: { $0.isAdd || $0.isDelete }) { return BackendAccountVaultServer.wire(.exit(BackendAccountVaultServer.notNow)) }
             if asked.contains(where: \.wantsPassword) { return BackendAccountVaultServer.wire(.exit(BackendAccountVaultServer.notFound)) }
         }
         var wire = await BackendAccountVaultServer.answerShim(request, deps: deps, delivered: &delivered)
         if case .steps(let ticket, let steps) = wire {
-            wire = .exit(await BackendAccountVaultServer.runSteps(ticket: ticket, steps: steps, deps: deps, user: keychainUser, delivered: &delivered))
+            wire = .exit(await BackendAccountVaultServer.runSteps(ticket: ticket, steps: steps, deps: deps, user: keychainUser, caller: caller, delivered: &delivered))
         }
         var reply = BackendAccountVaultServer.wire(wire)
-        if reply.kind == "exit", reply.code == 0, let request, !delivered.isEmpty {
+        if reply.kind == "exit", reply.code == 0, let request, caller.standing != .kept, !delivered.isEmpty {
             reply.lookupReceipts = try issueReceipts(delivered, ticket: request.ticket, peerPID: peerPID)
         }
         return reply
-    }
-    /// The ticket belongs to a seat bound to its provider process, and the caller is not in that process's tree.
-    private func foreign(_ ticket: String, peerPID: Int32) -> Bool {
-        guard let token = tickets.canonical(ticket), let processPID = tickets.seatOf(token)?.processPID else { return false }
-        return !Self.isDescendant(peerPID, of: processPID)
     }
     private func captured(_ raw: NativeRPCValue, peerPID: Int32) async -> Bool {
         guard let elements = raw["argv"].elements, elements.count <= 64, let code = raw["code"].number, code == code.rounded(),
               abs(code) < 1_000_000 else { return false }
         let argv = elements.compactMap(\.string)
-        guard argv.count == elements.count, !foreign(raw["ticket"].string ?? "", peerPID: peerPID) else { return false }
+        guard argv.count == elements.count,
+              tickets.caller(raw["ticket"].string ?? "", lineage: BackendAccountProcessTree.lineage(peerPID)).standing != .stranger else { return false }
         let report = BackendAccountVaultServer.CaptureReport(ticket: raw["ticket"].string ?? "", code: Int(code), argv: argv, stdout: raw["stdout"].string ?? "")
         return await BackendAccountVaultServer.acceptCapture(report, deps: deps)
     }
@@ -1139,17 +1237,7 @@ public actor BackendAccountBroker {
         }
     }
     private static func isDescendant(_ child: Int32, of root: Int32) -> Bool {
-        var current = child, seen = Set<Int32>()
-        for _ in 0..<64 {
-            if current == root { return true }
-            guard current > 1, seen.insert(current).inserted else { return false }
-            var query: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, current]
-            var info = kinfo_proc(), length = MemoryLayout<kinfo_proc>.size
-            let count = u_int(query.count)
-            guard sysctl(&query, count, &info, &length, nil, 0) == 0, length > 0 else { return false }
-            current = info.kp_eproc.e_ppid
-        }
-        return false
+        BackendAccountProcessTree.lineage(child).contains { $0.mark.pid == root }
     }
     public func close() {
         closed = true

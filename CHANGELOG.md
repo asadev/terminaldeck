@@ -10,6 +10,23 @@ A release with nothing under Unreleased is refused rather than shipped blank.
 
 ## [Unreleased]
 
+## [0.23.9] — 2026-12-31
+
+- Local Mac install of the second joined batch; public version remains 0.23.8.
+- Terminal redraw and replay keep earlier text once; session and chat names use the resolved title.
+- Cloud file actions keep their original account, show partial outcomes, and read selected key files safely.
+- Memory duplicate clearing resumes in short portions; Cloud views and topic saves avoid repeated whole-list work.
+- Agent cards, sidebar and session lists retain their complete contents and current state.
+- Claude setup preserves existing settings and keeps compatible authentication with the retained session host.
+
+## [0.23.8.1] — 2026-12-31
+
+- The app does less work while nothing happens, and keeps less in memory.
+- Cloud: a chat that cannot be read is no longer sent again and again, a record file the system closed is opened again, and a computer without room for the phones' password list says so once.
+- Two cookies with one name, one for a site and one for all its subdomains, are both saved.
+- A renewed Claude sign-in is saved for the session that asked for it.
+- Resizing and clearing a terminal keeps the right text; the size settles sooner.
+
 ## [0.23.8] — 2026-12-30
 
 - AI settings from another computer no longer carry that computer's home folder, and an older setting never replaces a newer one.

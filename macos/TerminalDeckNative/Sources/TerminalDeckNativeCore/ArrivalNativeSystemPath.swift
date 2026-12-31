@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Expand only the sealed system volume's conventional aliases. Resolving an entire source
@@ -9,6 +10,22 @@ public enum ArrivalNativeSystemPath {
 
   static func directory(_ path: String) throws -> CloudBackupDirectory {
     try CloudBackupDirectory(path: self.path(path))
+  }
+
+  /// 31 Dec: a folder that is reached through a link (his home or this app's data on another disk) under the name the disk
+  /// itself has for it: SQLite's "no links" open refuses a link anywhere in the path. Only the folders are resolved, a link
+  /// at the last name is refused as before. The same text comes back where there is no such link.
+  public static func throughLinks(folder: String) -> String {
+    guard let real = realpath(folder, nil) else { return folder }
+    defer { free(real) }
+    let found = String(cString: real)
+    return found == path(folder) ? folder : found
+  }
+  public static func database(_ file: String) -> String {
+    let name = (file as NSString).lastPathComponent, folder = (file as NSString).deletingLastPathComponent
+    guard file.hasPrefix("/"), !name.isEmpty, let real = realpath(folder, nil) else { return file }
+    defer { free(real) }
+    return (String(cString: real) as NSString).appendingPathComponent(name)
   }
 
   public static func path(_ path: String) -> String {

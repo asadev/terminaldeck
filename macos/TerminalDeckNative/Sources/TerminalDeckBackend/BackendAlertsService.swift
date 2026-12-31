@@ -15,8 +15,12 @@ public actor BackendAlertsService {
     public func start() async {
         guard observer == nil else { return }
         // We know when status was first observed, not how long it predated
-        // subscription. Under-age it rather than inventing an earlier start.
-        for metadata in await lifecycle.metadata(transcripts: false) { statusTimes[metadata.session.id] = (metadata.status, BackendUsageIO.now()) }
+        // subscription. A kept session's counts from when something last happened in it, as everywhere (26 Dec); not
+        // known: under-age it rather than inventing an earlier start.
+        for metadata in await lifecycle.metadata(transcripts: false) {
+            let id = metadata.session.id, at = BackendCompositionAuthority.firstStatusAt(metadata.status, lastActivity: lifecycle.manager.lastActivity(id), now: BackendUsageIO.now())
+            statusTimes[id] = (metadata.status, at)
+        }
         // Output chunks are skipped: the only status change output can make arrives as a status.
         observer = await lifecycle.observe(output: false) { [weak self] event in await self?.note(event) }
     }

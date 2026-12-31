@@ -17,6 +17,9 @@ extension BackendTerminalRedraw {
         /// The letters of the rows that stay only because the drawing has them cut at its edge ("shop-…"): it does not say
         /// which rows those are. A later, wider drawing that has them whole takes them away again (`BackendTerminalKeptScreen.cut`).
         var cut: [[UInt32]] = []
+        /// The row that the drawing goes on with in its middle: only its first letters stay (`place`).
+        struct Part: Sendable, Equatable { var row: Int, letters: Int }
+        var part: Part?
         var count: Int { rows.reduce(0) { $0 + $1.count } }
     }
     /// One redraw in numbers, for the app's log. Never text.
@@ -29,41 +32,80 @@ extension BackendTerminalRedraw {
     /// `cut`: those of the redraws before this one. Of a row like it from before the last ones are meant.
     static func staying(_ old: Rows, above fresh: Rows, cut: [[UInt32]]) -> Staying {
         var gone = Set<Int>(), drawn = Set<Int>(), left: [[UInt32]] = []
+        // Where rows of text were taken out: of the old text a whole row or what the narrow drawing had of it, of the drawing the whole one.
+        var takenOld: [Int] = [], takenNew: [Int] = []
+        // Rows with the same words from before those: the drawing's own are all accounted for, so it does not have these.
+        var older = Set<Int>()
         for (row, count) in Dictionary(grouping: cut, by: { $0 }).mapValues(\.count) {
             // Not in the text box: what he is typing there can be the same words.
-            let here = old.places(of: row).filter { $0.upperBound <= old.box }.suffix(count), there = fresh.places(of: row).filter { $0.upperBound <= fresh.box }, whole = min(here.count, there.count)
+            let all = old.places(of: row).filter { $0.upperBound <= old.box }, here = all.suffix(count), there = fresh.places(of: row).filter { $0.upperBound <= fresh.box }, whole = min(here.count, there.count)
             // The drawing has it whole now: one of the other, and both are left out where the texts are laid beside each other,
             // or one like it from before would be taken for the drawn one. With the blank row under it.
             func withBlank(_ rows: Range<Int>, _ all: Rows) -> Range<Int> { rows.lowerBound..<(rows.upperBound < all.count && all.blank[rows.upperBound] ? rows.upperBound + 1 : rows.upperBound) }
-            for rows in here.suffix(whole) { gone.formUnion(withBlank(rows, old)) }
-            for rows in there.suffix(whole) { drawn.formUnion(withBlank(rows, fresh)) }
-            // And what the narrow drawing had of it.
-            for at in (0..<old.count).filter({ !gone.contains($0) && old.cut($0).map(row.starts) == true }).suffix(whole) { gone.formUnion(withBlank(at..<(at + 1), old)) }
+            for rows in here.suffix(whole) { gone.formUnion(withBlank(rows, old)); takenOld += rows.filter { !old.isEmpty($0) } }
+            // And what the narrow drawing had of it. When one like it was printed at that width too, the old text has only the cut
+            // form of that one: it goes as well, but only when every cut form is a row that the drawing has whole.
+            let parts = (0..<old.count).filter { !gone.contains($0) && old.cut($0).map(row.starts) == true }
+            let isAllDrawn = parts.count <= (0..<fresh.box).count { at in !drawn.contains(at) && fresh.cut(at) == nil && parts.contains { fresh.text(at).starts(with: old.cut($0) ?? []) } }
+            let found = whole > 0 && isAllDrawn ? max(whole, min(parts.count, there.count)) : whole
+            for at in parts.suffix(found) { gone.formUnion(withBlank(at..<(at + 1), old)); takenOld.append(at) }
+            for rows in there.suffix(found) { drawn.formUnion(withBlank(rows, fresh)); takenNew += rows.filter { !fresh.isEmpty($0) } }
+            // Not the session's own first rows: they are in every drawing.
+            if whole > 0, found == there.count, !there[0].overlaps(fresh.head) { for rows in all.dropLast(whole) { older.formUnion(withBlank(rows, old)) } }
             if whole == 0 { left += Array(repeating: row, count: here.count) } // else what is left of them is from before
         }
         let rows = (0..<old.count).filter { !gone.contains($0) }, some = gone.isEmpty ? old : old.only(rows)
-        var out = staying(some, above: fresh, known: drawn.isEmpty ? nil : fresh.only((0..<fresh.count).filter { !drawn.contains($0) }))
+        let known = drawn.isEmpty ? nil : fresh.only((0..<fresh.count).filter { !drawn.contains($0) })
+        func places(_ taken: [Int], _ gone: Set<Int>, _ all: Rows) -> [Int] {
+            taken.map { row in all.starts[row] - gone.reduce(0) { $1 < row ? $0 + all.end($1) - all.starts[$1] : $0 } }
+        }
+        var out = staying(some, above: fresh, known: known, taken: .init(old: places(takenOld, gone, old), fresh: places(takenNew, drawn, fresh)),
+                          older: Set(rows.indices.filter { older.contains(rows[$0]) }))
         out.rows = out.rows.flatMap { range in range.reduce(into: [Range<Int>]()) { all, at in
             if let last = all.last, last.upperBound == rows[at] { all[all.count - 1] = last.lowerBound..<(rows[at] + 1) } else { all.append(rows[at]..<(rows[at] + 1)) }
         } }
+        out.part = out.part.map { .init(row: rows[$0.row], letters: $0.letters) }
         for row in left where out.cut.count(where: { $0 == row }) < left.count(where: { $0 == row }) { out.cut.append(row) }
         return out
     }
-    /// `known`: the drawing without the rows that were found already.
-    static func staying(_ old: Rows, above fresh: Rows, known: Rows? = nil) -> Staying {
+    /// Rows that were taken out of both texts before they are laid beside each other: the places in `letters` they stood at.
+    struct Taken {
+        var old: [Int] = [], fresh: [Int] = []
+        /// How many of them stood in these two parts. Right beside a part they count only when the other text has none there:
+        /// what both have there is not between them.
+        func count(_ a: Range<Int>, _ b: Range<Int>) -> (old: Int, fresh: Int) {
+            func standing(_ all: [Int], _ part: Range<Int>, _ others: [Int], _ there: Range<Int>) -> Int {
+                all.count { at in
+                    if at == part.lowerBound { return !others.contains(there.lowerBound) }
+                    if at == part.upperBound { return !others.contains(there.upperBound) }
+                    return part.contains(at)
+                }
+            }
+            return (standing(old, a, fresh, b), standing(fresh, b, old, a))
+        }
+    }
+    /// `known`: the drawing without the rows that were found already (`taken`). `older`: rows that stay whatever it has.
+    static func staying(_ old: Rows, above fresh: Rows, known: Rows? = nil, taken: Taken = .init(), older: Set<Int> = []) -> Staying {
         let place = place(of: fresh, in: old), text = Known(fresh)
         var out = Staying(found: place.found)
         var stays = [Bool](repeating: false, count: old.count)
         for row in copiesLeftOut(old, 0..<place.keep, text) { stays[row] = true }
         out.copies = place.keep - stays.count { $0 }
         if !fresh.letters.isEmpty {
-            let missing = missing(old, place.keep..<old.count, known.map(Known.init) ?? text)
+            let missing = missing(old, place.keep..<old.count, known.map(Known.init) ?? text, taken, replacingReadout: place.found)
             for row in missing.rows { stays[row] = true }
             for (row, count) in Dictionary(grouping: missing.cut.map { Array(old.text($0)) }, by: { $0 }).mapValues(\.count) {
                 // One like it that went already is the one the drawing has cut; then these are from before.
                 let all = old.places(of: row), here = all.count { $0.allSatisfy { stays[$0] } }
                 out.cut += Array(repeating: row, count: min(count, max(0, 2 * here - all.count)))
             }
+        }
+        for row in older { stays[row] = true }
+        // Only the row right above the drawing: with another one between them its end would be missing there. The blank rows
+        // under it are in the drawing.
+        if let part = place.part, stays[part.row], !((part.row + 1)..<old.count).contains(where: { stays[$0] && !old.blank[$0] }) {
+            out.part = part
+            for row in (part.row + 1)..<old.count { stays[row] = false }
         }
         out.rows = ranges(stays, in: old)
         return out
@@ -105,19 +147,25 @@ extension BackendTerminalRedraw {
     /// - no note and no answer comes first: else the program made the conversation shorter. After a clear only his next
     ///   message can come first;
     /// - nothing else stands there when the screen is full: it does not tell what is above it.
+    /// A very old Claude Code ("Welcome to Claude Code!" in a frame) has other notes, not known here: under its first rows only
+    /// what a /clear itself leaves may stand.
     /// `tall`: what stood on the tall screen before the wipe. The old text can have lost its first rows at its top.
     static func isCleared(_ old: Rows, now: Rows, tall: Rows?) -> Bool {
         let shown = (0..<now.box).filter { !now.isEmpty($0) }, head = now.head
-        guard !shown.isEmpty else { return now.box == now.count }
-        let first = head.filter { !now.isEmpty($0) }.map(now.text)
-        guard let name = first.first, name.starts(with: "ClaudeCodev".unicodeScalars.map(\.value)) || [old, tall].contains(where: { other in
-            guard let other, other.head.count >= first.count else { return false }
+        // An empty page is no /clear: the program can have stopped right behind its wipe.
+        guard !shown.isEmpty else { return false }
+        let first = head.filter { !now.isEmpty($0) }.map(now.text), below = shown.filter { !head.contains($0) }
+        let same = [old, tall].compactMap { $0 }.first { other in
+            guard !first.isEmpty, other.head.count >= first.count else { return false }
             return other.head.filter { !other.isEmpty($0) }.map(other.text).suffix(first.count).elementsEqual(first) { $0.elementsEqual($1) }
-        }) else { return false }
-        if now.isFull { guard now.box < now.count, shown.allSatisfy(head.contains) else { return false } }
-        if let next = shown.first(where: { now.isMessage($0) && !now.isStatus($0) }),
+        }
+        guard let name = first.first, name.starts(with: "ClaudeCodev".unicodeScalars.map(\.value)) || now.frame != nil || same != nil else { return false }
+        if now.isFull { guard now.box < now.count, below.isEmpty else { return false } }
+        if now.frame != nil || same?.frame != nil, !now.isLeftByClear(below) { return false }
+        if let next = below.first(where: { now.isMessage($0) && !now.isStatus($0) }),
            now.letters[now.starts[next]] != 0x276f || now.text(next).starts(with: "❯/compact".unicodeScalars.map(\.value)) { return false }
-        let told = now.letters[now.end(head.upperBound - 1)...]
+        // What he is typing is none of it: he can have fetched an old message back into his text box.
+        let from = now.end(head.upperBound - 1), told = now.letters[from..<max(from, now.box < now.count ? now.starts[now.box] : now.letters.count)]
         return !(0..<old.box).reversed().lazy.filter { old.end($0) - old.starts[$0] >= Known.span && !old.isStatus($0) }.prefix(10).contains { row in
             let own = old.text(row)
             return told.indices.contains { told[$0] == own.first && told[$0...].starts(with: own) }
@@ -132,8 +180,9 @@ extension BackendTerminalRedraw {
         private var whole = Set<UInt64>(), pieces = Set<UInt64>()
         /// The words of a table's rows, and what has a colon behind it, without that.
         private var cells = Set<UInt64>(), names = Set<UInt64>()
-        init(_ rows: Rows, _ range: Range<Int>) {
-            for row in range { for word in rows.words(row) {
+        /// `typed`: rows whose words do not count, but for the prompt's sign.
+        init(_ rows: Rows, _ range: Range<Int>, without typed: Range<Int> = 0..<0) {
+            for row in range { for word in rows.words(row) where word.count == 1 || !typed.contains(row) {
                 if rows.barred[row] { cells.insert(hash(rows.letters, word)) }
                 if let name = Self.name(rows, word) { names.insert(hash(rows.letters, name)) }
                 whole.insert(hash(rows.letters, word))
@@ -164,12 +213,16 @@ extension BackendTerminalRedraw {
             return !own.isEmpty && own.count(where: pieces.contains) * 2 >= own.count
         }
     }
+    /// All of a drawing but what he is typing in its text box: that is no text of the conversation yet.
     private struct Known {
         static let span = 12
         let rows: Rows, words: Words
+        private let typed: Range<Int>
         private var places: [UInt64: [Int]] = [:]
         init(_ rows: Rows) {
-            self.rows = rows; words = Words(rows, 0..<rows.count)
+            let draft = rows.draft
+            self.rows = rows; words = Words(rows, 0..<rows.count, without: draft)
+            typed = draft.isEmpty ? 0..<0 : rows.starts[draft.lowerBound]..<rows.end(draft.upperBound - 1)
             for (at, key) in windows(rows.letters, 0..<rows.letters.count, Self.span).enumerated() { places[key, default: []].append(at) }
         }
         /// The drawing has this whole row; nil for a row too short to tell. A table's cells stand in another order at another width.
@@ -178,7 +231,7 @@ extension BackendTerminalRedraw {
             guard all.count >= Self.span else { return nil }
             let letters = old.letters[all]
             for at in places[hash(old.letters, all.lowerBound..<(all.lowerBound + Self.span))] ?? []
-            where at + all.count <= rows.letters.count && rows.letters[at..<(at + all.count)].elementsEqual(letters) { return true }
+            where at + all.count <= rows.letters.count && !(at..<(at + all.count)).overlaps(typed) && rows.letters[at..<(at + all.count)].elementsEqual(letters) { return true }
             return old.barred[row] && old.words(row).allSatisfy { words.has(old, $0) }
         }
         /// What of this stretch is no copy; nil when the stretch is not the drawing's text. It is when three quarters of its
@@ -207,7 +260,7 @@ extension BackendTerminalRedraw {
         }
         private func contains(_ part: ArraySlice<UInt32>) -> Bool {
             guard let first = part.first, part.count <= rows.letters.count else { return false }
-            return (0...(rows.letters.count - part.count)).contains { rows.letters[$0] == first && rows.letters[$0..<($0 + part.count)].elementsEqual(part) }
+            return (0...(rows.letters.count - part.count)).contains { rows.letters[$0] == first && !($0..<($0 + part.count)).overlaps(typed) && rows.letters[$0..<($0 + part.count)].elementsEqual(part) }
         }
     }
     private static func hash(_ letters: [UInt32], _ range: Range<Int>) -> UInt64 {
@@ -253,8 +306,9 @@ extension BackendTerminalRedraw {
     /// blocks (a paragraph, a tool's row with its output), then between those by their letters: where the old one has
     /// something between two places they share and the drawing has not, that stays.
     /// `cut`: those of them that the drawing has cut at its edge.
-    private static func missing(_ old: Rows, _ range: Range<Int>, _ text: Known) -> (rows: [Int], cut: [Int]) {
-        let fresh = text.rows, span = 48
+    /// `taken`: rows that both have and that are in neither here. They count where a stretch is measured.
+    private static func missing(_ old: Rows, _ range: Range<Int>, _ text: Known, _ taken: Taken = .init(), replacingReadout: Bool = false) -> (rows: [Int], cut: [Int]) {
+        let fresh = text.rows, span = 48, freshHead = fresh.head
         // The program's own text box and the lines under it are drawn anew each time.
         let rows = range.lowerBound..<max(range.lowerBound, old.box), freshRows = 0..<fresh.box
         guard !rows.isEmpty else { return ([], []) }
@@ -303,15 +357,60 @@ extension BackendTerminalRedraw {
             }
             let between = old.rows(a..<c, in: rows), drawn = fresh.rows(b..<d, in: freshRows)
             guard let top = between.first, let bottom = between.last else { continue }
+            // Only the identified cache-summary age is transient. Matching anchors and indentation alone
+            // do not make a numeric answer disposable. Unknown numeric prose takes the preservation path.
+            func readout(_ blocks: [Rows.Block], _ rows: Rows, _ part: [Int], change: Range<Int>) -> Bool {
+                guard let first = part.first, let last = part.last, part.allSatisfy({ rows.indents[$0] >= 8 && !rows.barred[$0] && rows.cut($0) == nil }),
+                      let block = blocks.first(where: { $0.rows.contains(first) && $0.rows.contains(last) }) else { return false }
+                guard !block.isTool, !rows.isMessage(block.rows.lowerBound),
+                      let heading = (block.rows.lowerBound...first).last(where: { !rows.isEmpty($0) && rows.indents[$0] < 8 }),
+                      rows.text(heading).elementsEqual("Promptcache(main):".unicodeScalars.map(\.value)) else { return false }
+                func digit(_ at: Int) -> Bool { (0x30...0x39).contains(rows.letters[at]) }
+                var numberStart = change.lowerBound, numberEnd = change.upperBound
+                // Common leading/trailing digits can sit outside the differing bytes (12 -> 13).
+                while numberStart > block.letters.lowerBound, digit(numberStart - 1), change.lowerBound - numberStart < 16 { numberStart -= 1 }
+                while numberEnd < block.letters.upperBound, digit(numberEnd), numberEnd - change.upperBound < 16 { numberEnd += 1 }
+                let age = "lastactivity".unicodeScalars.map(\.value), unit = "secondsago".unicodeScalars.map(\.value)
+                guard (1...16).contains(numberEnd - numberStart), numberStart >= age.count,
+                      numberEnd + unit.count <= block.letters.upperBound,
+                      rows.letters[(numberStart - age.count)..<numberStart].elementsEqual(age),
+                      rows.letters[numberEnd..<(numberEnd + unit.count)].elementsEqual(unit) else { return false }
+                // Identify the actual summary, not a sentence that merely mentions an activity age.
+                var cursor = rows.end(heading)
+                func number(_ maximum: Int) -> Bool {
+                    let start = cursor
+                    while cursor < numberStart, digit(cursor), cursor - start <= maximum { cursor += 1 }
+                    return (1...maximum).contains(cursor - start)
+                }
+                func word(_ text: String) -> Bool {
+                    let letters = text.unicodeScalars.map(\.value)
+                    guard cursor + letters.count <= numberStart,
+                          rows.letters[cursor..<(cursor + letters.count)].elementsEqual(letters) else { return false }
+                    cursor += letters.count
+                    return true
+                }
+                return number(16) && word("requestsand") && number(3) && word("percentofinputtokensfromcache")
+            }
+            if replacingReadout, (1...16).contains(c - a), (1...16).contains(d - b),
+               a - here.old >= 16, b - here.fresh >= 16, next.old.lowerBound - c >= 16, next.fresh.lowerBound - d >= 16,
+               old.letters[a..<c].allSatisfy({ (0x30...0x39).contains($0) }), fresh.letters[b..<d].allSatisfy({ (0x30...0x39).contains($0) }),
+               readout(blocks, old, between, change: a..<c), readout(drawnBlocks, fresh, drawn, change: b..<d) { continue }
             let words = Words(fresh, (drawn.first ?? 0)..<(drawn.last.map { $0 + 1 } ?? 0))
-            let lines = between.count { !old.isStatus($0) }, replaced = lines <= 3 && drawn.count { !fresh.isStatus($0) } >= lines
+            let lines = between.count { !old.isStatus($0) }
+            // A stretch is no smaller because rows were taken out of it: "one line in place of another" is meant for a few lines only.
+            let more = drawn.last.map { taken.count(old.starts[top]..<old.end(bottom), fresh.starts[drawn[0]]..<fresh.end($0)) } ?? (old: 0, fresh: 0)
+            let drawnLines = drawn.count { !fresh.isStatus($0) } + more.fresh, replaced = lines + more.old <= 3 && drawnLines >= lines + more.old
+            // A row that is cut at the edge is no newer wording of the whole one: its end would be lost. (The session's own first
+            // rows are in every drawing.)
+            let cutHere = drawn.filter { !freshHead.contains($0) }.compactMap(fresh.cut)
             var left = Set(between.filter { row in
                 if old.isStatus(row) || old.isMore(row) { return false }
                 // It was cut at the edge itself, and the drawing has more of it.
                 if let part = old.cut(row), drawn.contains(where: { fresh.text($0).starts(with: part) && fresh.cut($0).map { $0.count > part.count } != false }) { return false }
                 let own = old.words(row), has = own.count { words.has(old, $0) }
                 // One short line in place of another: its newer wording ("Calling a tool 3 times", "Called ... 5 times").
-                return has < own.count && !(replaced && old.end(row) - old.starts[row] <= 60 && has * 2 >= own.count)
+                return has < own.count && (!(replaced && old.end(row) - old.starts[row] <= 60 && has * 2 >= own.count)
+                    || old.cut(row) == nil && cutHere.contains { old.text(row).starts(with: $0) })
             })
             guard !left.isEmpty else { continue }
             // A table that is a list there: of what stays here, the rows that the drawing shows in that form go.
@@ -493,22 +592,49 @@ extension BackendTerminalRedraw.Rows {
     var isFull: Bool { !blank.suffix(3).allSatisfy { $0 } }
     /// The row begins a message, a tool or a note of the conversation.
     func isMessage(_ row: Int) -> Bool { !isEmpty(row) && [0x23fa, 0x25cf, 0x276f, 0x273b].contains(letters[starts[row]]) }
-    /// The session's own first rows (the program's name, the model, the folder): at most four, up to a blank one.
+    /// The frame a very old Claude Code has around its first rows, from edge to edge.
+    var frame: Range<Int>? {
+        let welcome = "WelcometoClaudeCode".unicodeScalars.map(\.value)
+        guard let first = blank.firstIndex(of: false), first + 1 < count, ruled[first], text(first + 1).starts(with: welcome) || text(first + 1).dropFirst().starts(with: welcome),
+              let last = ((first + 2)..<Swift.max(first + 2, Swift.min(first + 20, count))).first(where: { ruled[$0] }) else { return nil }
+        return first..<(last + 1)
+    }
+    /// His command, its empty answer, and the tips a session begins with.
+    func isLeftByClear(_ rows: [Int]) -> Bool {
+        func begins(_ row: Int, _ words: String) -> Bool { text(row).starts(with: words.unicodeScalars.map(\.value)) }
+        var tips = false
+        return rows.allSatisfy { row in
+            if begins(row, "Tipsforgettingstarted") { tips = true; return true }
+            if tips, let first = text(row).first, (0x31...0x39).contains(first), text(row).dropFirst().first == 0x2e { return true }
+            return begins(row, ">/clear") || begins(row, "⎿(nocontent)") || begins(row, "※Tip:")
+        }
+    }
+    /// The session's own first rows (the program's name, the model, the folder): at most four, up to a blank one, or its frame.
     var head: Range<Int> {
         guard let first = blank.firstIndex(of: false), first < box else { return 0..<0 }
+        if let frame, frame.upperBound <= box { return frame }
         return first..<((first..<Swift.min(first + 4, box)).first { blank[$0] || isMessage($0) } ?? Swift.min(first + 4, box))
     }
-    /// Where the program's text box begins: the second last line across the screen, near the end. Without one: all rows.
+    /// Where the program's text box begins: the second last line across the screen, near the end of what is written. Without
+    /// one: all rows. Text can hold two such lines too, and a table has them at its end, so the "❯" he types behind must
+    /// follow: a box taken for text can stand twice, text taken for a box is lost.
     var box: Int {
-        func begins(before end: Int) -> Int? {
-            let lines = (max(0, end - 40)..<end).filter { ruled[$0] }
-            guard lines.count >= 2, let last = lines.last, last + 8 > (0..<count).last(where: { !isEmpty($0) }) ?? 0 else { return nil }
-            return lines[lines.count - 2]
-        }
-        if let box = begins(before: count) { return box }
-        // With many blank rows below it (the tall screen) only a real one, with the "❯" he types behind: text can hold two lines too.
-        guard let box = begins(before: (blank.lastIndex(of: false) ?? -1) + 1), !isEmpty(box + 1), letters[starts[box + 1]] == 0x276f else { return count }
-        return box
+        let end = (blank.lastIndex(of: false) ?? -1) + 1, lines = (max(0, end - 40)..<end).filter { ruled[$0] }
+        guard lines.count >= 2, let last = lines.last, last + 8 > (0..<count).last(where: { !isEmpty($0) }) ?? 0 else { return count }
+        let box = lines[lines.count - 2]
+        return isTyping(box + 1) ? box : count
+    }
+    /// What he is typing: the rows between the text box's two lines.
+    var draft: Range<Int> {
+        let box = box
+        guard box < count, let last = ((box + 1)..<count).first(where: { ruled[$0] }) else { return 0..<0 }
+        return (box + 1)..<last
+    }
+    /// The row begins with the prompt's sign: "❯", in a very old Claude Code ">" in a frame of its own (no row of a table, which
+    /// has one above it).
+    private func isTyping(_ row: Int) -> Bool {
+        guard !isEmpty(row) else { return false }
+        return letters[starts[row]] == 0x276f || letters[starts[row]] == 0x3e && barred[row] && !(row > 1 && barred[row - 2])
     }
     /// The line that says how much of a long output is not shown.
     func isMore(_ row: Int) -> Bool { letters[starts[row]..<end(row)].starts(with: [0x2026, 0x2b]) }

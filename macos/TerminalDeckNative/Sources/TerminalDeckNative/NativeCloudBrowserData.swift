@@ -177,8 +177,11 @@ final class NativeCloudBrowserData {
       for cookie in chosen.kept {
         do { try cookie.validate() }
         catch { problems.append(Self.cookieProblem); continue }
-        items.append(.init(kind: .cookie, profile: raw, id: cookie.identity,
-          material: .bytes(try CloudSyncCanonical.encode(cookie))))
+        items.append(.init(kind: .cookie, profile: raw, id: cookie.identity, material: .bytes(try cookie.material(beside: false))))
+        // The same name for all subdomains is a cookie of its own.
+        if let wide = chosen.beside[cookie.identity] {
+          items.append(.init(kind: .cookie, profile: raw, id: wide.besideIdentity, material: .bytes(try wide.material(beside: true))))
+        }
       }
       // localStorage travels per exact origin. WebKit's own export (fetchData) returns only
       // sites loaded right now and its records name sites, not origins (measured 27 Nov), so
@@ -246,9 +249,7 @@ final class NativeCloudBrowserData {
         throw CloudFailure.invalidRequest
       }
     case .cookie:
-      let cookie = try JSONDecoder().decode(CloudBrowserCookie.self, from: bytes)
-      try cookie.validate()
-      guard cookie.profileId == value.profileID, cookie.identity == value.id, cookie.partitionKey == nil else { throw CloudFailure.invalidRequest }
+      guard try CloudBrowserCookie.received(bytes, id: value.id).cookie.profileId == value.profileID else { throw CloudFailure.invalidRequest }
     case .siteData: _ = try NativeCloudBrowserSiteData.decode(bytes, value: value)
     case .download: try BackendBrowserDownloads.cloudValidateFile(value)
     case .downloadRecord:
@@ -281,13 +282,12 @@ final class NativeCloudBrowserData {
       guard marks.count == 1, let mark = marks.first, mark.profileID == value.profileID, mark.url == value.id else { throw CloudFailure.invalidRequest }
       return try browser.bookmarks.cloudMerge(mark, replace: replace, expectingHash: transaction.expectedHash)
     case .cookie:
-      let cookie = try JSONDecoder().decode(CloudBrowserCookie.self, from: bytes)
-      guard cookie.profileId == value.profileID, cookie.identity == value.id else { throw CloudFailure.invalidRequest }
-      try cookie.validate()
+      let (cookie, beside) = try CloudBrowserCookie.received(bytes, id: value.id)
+      guard cookie.profileId == value.profileID else { throw CloudFailure.invalidRequest }
       if cookie.expires.map({ $0 <= Date().timeIntervalSince1970 }) == true { return .alreadyPresent }
       return try await browser.reserve(value.profileID, true) {
         let native = try NativeArrivalBrowserCookies.native(bridge: browser.dataBridge, profile: value.profileID)
-        return try await NativeCloudBrowserCookieData.place(cookie, native: native, replace: replace, transaction: transaction)
+        return try await NativeCloudBrowserCookieData.place(cookie, beside: beside, native: native, replace: replace, transaction: transaction)
       }
     case .downloadRecord: return try await browser.downloads.cloudMergeRecord(value, replace: replace, context: browser.context)
     case .siteData:
@@ -322,7 +322,7 @@ final class NativeCloudBrowserData {
       guard let mark = BrowserBookmarks.decode(bytes).first else { return false }
       return try browser.bookmarks.cloudVerify(mark)
     case .cookie:
-      let cookie = try JSONDecoder().decode(CloudBrowserCookie.self, from: bytes)
+      let cookie = try CloudBrowserCookie.received(bytes, id: value.id).cookie
       if cookie.expires.map({ $0 <= Date().timeIntervalSince1970 }) == true { return true }
       return try await browser.dataBridge.cloudCookies(profileID: value.profileID).contains { $0.sameAttributes(as: cookie) }
     case .download: return try await browser.downloads.cloudVerifyFile(value)
@@ -353,29 +353,40 @@ enum NativeCloudBrowserCookieData {
   private static func same(_ left: [CloudBrowserCookie], _ right: [CloudBrowserCookie]) -> Bool {
     left.count == right.count && left.allSatisfy { cookie in right.contains { $0.sameAttributes(as: cookie) } }
   }
+  /// The very same cookie: the exact host's and the subdomains' one share their identity and never stand for each other here.
+  private static func sameCookie(_ one: CloudBrowserCookie, _ two: CloudBrowserCookie) -> Bool {
+    one.identity == two.identity && one.hostOnly == two.hostOnly
+  }
   private static func restore(_ prior: Previous, native: NativeArrivalBrowserCookies.Native) async throws -> Bool {
     let current = try await native.read()
-    let before = prior.cookies.first { $0.identity == prior.incoming.identity }
-    let present = current.first { $0.identity == prior.incoming.identity }
+    let before = prior.cookies.first { sameCookie($0, prior.incoming) }
+    let present = current.first { sameCookie($0, prior.incoming) }
     if present?.sameAttributes(as: prior.incoming) != true {
       // A later local renewal must not be erased by replaying an old recovery journal.
       return before == nil ? present == nil : present?.sameAttributes(as: before!) == true
     }
-    var restored = current.filter { $0.identity != prior.incoming.identity }
+    var restored = current.filter { !sameCookie($0, prior.incoming) }
     if let before { restored.append(before) }
     try await native.replace(restored)
     guard same(try await native.read(), restored) else { throw NativeCloudBrowserStorageFailure.rollbackFailed }
     return true
   }
-  static func place(_ cookie: CloudBrowserCookie, native: NativeArrivalBrowserCookies.Native,
+  static func place(_ cookie: CloudBrowserCookie, beside: Bool = false, native: NativeArrivalBrowserCookies.Native,
     replace: Bool, transaction: BackendCloudBrowserData.NativeTransaction) async throws -> CloudApplyStatus {
     if let pending = try await transaction.previous() {
       guard try await restore(JSONDecoder().decode(Previous.self, from: pending), native: native) else { return .keptBoth }
     }
     let before = try await native.read()
-    if let existing = before.first(where: { $0.identity == cookie.identity }) {
+    var existing = before.first { sameCookie($0, cookie) }
+    if existing == nil, !beside, let other = before.first(where: { $0.identity == cookie.identity }) {
+      // Only the other one of the two is here: a conflict, unless it came as the subdomains' half of this same pair.
+      var pair = false
+      if cookie.hostOnly { pair = try await transaction.landed(cookie.besideIdentity) }
+      if !pair { existing = other }
+    }
+    if let existing {
       if existing.sameAttributes(as: cookie) { try await transaction.commit(); return .alreadyPresent }
-      guard replace, try CloudSyncBytes.hash(CloudSyncCanonical.encode(existing)) == transaction.expectedHash else { return .keptBoth }
+      guard replace, try CloudSyncBytes.hash(existing.material(beside: beside)) == transaction.expectedHash else { return .keptBoth }
     }
     let prior = Previous(cookies: before, incoming: cookie)
     try await transaction.prepare(CloudSyncCanonical.encode(prior))
@@ -448,8 +459,10 @@ enum NativeCloudBrowserSiteData {
       while true {
         let frame = try await page.next()
         guard frame["type"].string == "local" else { break }
-        entries.append(.init(key: try NativeArrivalWebKitExport.units(frame["key"], site: origin),
-          value: try NativeArrivalWebKitExport.units(frame["value"], site: origin)))
+        entries.append(try await Task.detached(priority: .utility) {
+          Entry(key: try NativeArrivalWebKitExport.units(frame["key"], site: origin),
+            value: try NativeArrivalWebKitExport.units(frame["value"], site: origin))
+        }.value)
       }
       try await page.close()
       return entries

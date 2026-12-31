@@ -49,7 +49,7 @@ public enum CloudBackupDatabase {
     let stageURL = destination.deletingLastPathComponent().appendingPathComponent(stageName)
     let snapshot = stageURL.appendingPathComponent("snapshot.sqlite")
     var live: OpaquePointer?, copy: OpaquePointer?
-    guard sqlite3_open_v2(source.path, &live, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let live else {
+    guard sqlite3_open_v2(ArrivalNativeSystemPath.database(source.path), &live, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let live else {
       if let live { sqlite3_close(live) }; throw CloudBackupError.incomplete
     }
     defer { sqlite3_close(live) }
@@ -62,7 +62,7 @@ public enum CloudBackupDatabase {
     guard let pages = Int64(try rows(live, "PRAGMA page_count").first?.first ?? ""),
       let pageSize = Int64(try rows(live, "PRAGMA page_size").first?.first ?? ""), pages >= 0, pageSize > 0,
       pages <= (512 * 1024 * 1024) / pageSize else { throw CloudBackupError.limitExceeded }
-    guard sqlite3_open_v2(snapshot.path, &copy, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let copy else {
+    guard sqlite3_open_v2(ArrivalNativeSystemPath.database(snapshot.path), &copy, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let copy else {
       if let copy { sqlite3_close(copy) }; throw CloudBackupError.incomplete
     }
     var copyOpen = true
@@ -111,7 +111,7 @@ public enum CloudBackupDatabase {
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_size <= 512 * 1024 * 1024 else { throw CloudBackupError.limitExceeded }
     var db: OpaquePointer?
-    guard sqlite3_open_v2(file.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let db else {
+    guard sqlite3_open_v2(ArrivalNativeSystemPath.database(file.path), &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK, let db else {
       if let db { sqlite3_close(db) }; throw CloudBackupError.incomplete
     }
     defer { sqlite3_close(db) }

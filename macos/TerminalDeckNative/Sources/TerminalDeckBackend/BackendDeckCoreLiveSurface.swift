@@ -96,9 +96,10 @@ public struct BackendDeckCoreLiveSurface: BackendDeckCoreCatalogueSurface, Backe
     }
     private static func wire(_ meta: BackendSessionMeta) -> NativeRPCValue {
         // BackendSessionMeta's encoder owns the exact source field names.
-        (try? NativeRPCValue.parseJSON(JSONEncoder().encode(meta))) ?? .object([.init("id", .string(meta.id)), .init("cwd", .string(meta.cwd)),
+        let value = (try? NativeRPCValue.parseJSON(JSONEncoder().encode(meta))) ?? .object([.init("id", .string(meta.id)), .init("cwd", .string(meta.cwd)),
             .init("title", .string(meta.title)), .init("provider", .string(meta.provider)), .init("exitCode", meta.exitCode.map { .number(Double($0)) } ?? .null),
             .init("createdAt", .number(meta.createdAt)), .init("resumed", .bool(meta.resumed))])
+        return value.setting("title", .string(BackendSessionShownNames.shared.title(meta)))
     }
     public func listProjects() -> [NativeRPCValue] { state.listProjects() }
     public func appStateRoot() -> String { state.appStateRoot() }

@@ -571,13 +571,15 @@ final class NativeButtonActions {
     }
     /// Only an explicit successful history-open revives a previously closed tab.
     /// Ordinary created events and stale page snapshots keep their tombstone rule.
-    func openedHistory(_ row: [String: Any]) {
+    @discardableResult
+    func openedHistory(_ row: [String: Any]) -> Bool {
         guard let id = row["id"] as? String, UUID(uuidString: id) != nil,
               row["chat"] as? Bool == true,
               let exitCode = (row["exitCode"] as? Double) ?? (row["exitCode"] as? Int).map({ Double($0) }),
-              exitCode.isFinite, exitCode.rounded(.towardZero) == exitCode else { return }
+              exitCode.isFinite, exitCode.rounded(.towardZero) == exitCode else { return false }
         closed.remove(id); folded.remove(id)
         created(row)
+        return tabs.tabs.contains { $0.id == id }
     }
     static func replacementMetadata(_ incoming: [String: Any], knownChat: Bool) -> [String: Any] {
         var row = incoming

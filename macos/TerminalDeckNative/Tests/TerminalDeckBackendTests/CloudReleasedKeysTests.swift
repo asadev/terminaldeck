@@ -334,7 +334,8 @@ final class CloudReleasedKeysTests: XCTestCase, @unchecked Sendable {
     // 25 Dec: key files stay in the Cloud and on computers; the phones' list of saved passwords does not name them.
     expectFalse(records.isEmpty)
     expectEqual(shelf[.savedPasswords]?.count, 0)
-    expectFalse(BackendCloudSecretsGraph.revealable(sourceId: "key-files"))
+    // 31 Dec: the Mac Cloud page can Show the selected local key file through its checked reader.
+    expectTrue(BackendCloudSecretsGraph.revealable(sourceId: "key-files"))
     // Keep the same protected parts a returning Mac has downloaded.
     for record in records { _ = try await owner.merge(record) }
     let item = try require(try await owner.items().first)
@@ -601,18 +602,18 @@ final class CloudReleasedKeysTests: XCTestCase, @unchecked Sendable {
     expectEqual(Set(again.locations.compactMap { $0.file.segments.last }), ["one.key", "two.pem"])
   }
 
-  /// r12-keys-save (15 Dec 2026): a found key file the safe reader refuses (here, as on his MacBook, GnuPG's lock file and
-  /// its hard link: one file under two names) failed the whole capture at every look. It is now left out alone, never read,
-  /// and the records are exactly those of a disk without it.
-  func testAHardLinkedKeyFileIsLeftOutAloneAndTheOtherKeyFilesStay() async throws {
+  /// r12-keys-save (15 Dec 2026): GnuPG's lock file and its second name (as on his MacBook) failed the whole capture at every
+  /// look. Since 31 Dec a second name no longer keeps a key file out, so the locks are left out as what they are.
+  func testGnuPGsLockFilesAreNoKeysAndTheOtherKeyFilesStay() async throws {
     let rig = try ReleasedKeysRig(); defer { rig.remove() }
     let a = try rig.disk("A"), b = try rig.disk("B")
     for disk in [a, b] {
       try rig.write(Data("fixture-key-one".utf8), "Home/keys/one.key", at: disk)
       try rig.write(Data("fixture-key-two".utf8), "Home/keys/two.pem", at: disk)
     }
-    // On A only: a lock file and its hard link in the key folder, listed before the good files.
-    let keysA = a.appendingPathComponent("Home/keys")
+    // On A only: a lock file and its second name in GnuPG's folder, listed before the good files.
+    let keysA = a.appendingPathComponent("Home/keys/.gnupg")
+    try FileManager.default.createDirectory(at: keysA, withIntermediateDirectories: true)
     try Data("fixture-lock".utf8).write(to: keysA.appendingPathComponent("a.lock"))
     try FileManager.default.linkItem(at: keysA.appendingPathComponent("a.lock"), to: keysA.appendingPathComponent(".#lk0x0.fixture.1"))
     func files(_ records: [CloudSecretRecord]) throws -> [BackendCloudLooseKeyFiles.File] {
@@ -789,8 +790,17 @@ final class CloudReleasedKeysTests: XCTestCase, @unchecked Sendable {
     for value in records { _ = try await rawB.merge(value) }
     expectEqual(try Data(contentsOf: b.appendingPathComponent("Home/keys/key.pem")), Data("local".utf8))
     try FileManager.default.removeItem(at: b.appendingPathComponent("Home/keys/key.pem"))
-    try FileManager.default.createSymbolicLink(at: b.appendingPathComponent("Home/keys/key.pem"), withDestinationURL: a.appendingPathComponent("Home/keys/key.pem"))
-    do { _ = try await rawB.merge(record); XCTFail("Followed a link") } catch {}
+    // 31 Dec (row 18): a key that is a link travels with the file behind it. A changed file there is his own and stays, and so does the link.
+    let link = b.appendingPathComponent("Home/keys/key.pem"), behind = b.appendingPathComponent("Home/other/real.pem")
+    try rig.write(Data("local behind the link".utf8), "Home/other/real.pem", at: b)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: behind)
+    for value in records { _ = try? await rawB.merge(value) }
+    expectEqual(try Data(contentsOf: behind), Data("local behind the link".utf8))
+    expectEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), behind.path)
+    // With no file of his behind it, a link is refused as before.
+    try FileManager.default.removeItem(at: behind)
+    do { _ = try await rawB.merge(record); XCTFail("Followed a link with nothing behind it") } catch {}
+    expectFalse(FileManager.default.fileExists(atPath: behind.path))
   }
 }
 

@@ -213,6 +213,7 @@ extension NativeCompositionProduction {
         // MCP tools: what the profile's Helper and Tidy-up parts do, for sessions, Hoot and connected AI apps.
         do {
             try await DeckMemoryFlowTools.install(server: root.mcp, authorize: { native, tool, args, tier, sentence in
+                try DeckMemoryFlowTools.check(try await authority.resolve(native).caller, tool: tool, owner: args["owner"].string)
                 try await authority.authorize(native, tool: tool, arguments: args, tier: tier, sentence: sentence, ownerMustAnswer: tier == .alter)
             }, owner: { native, requested in
                 let caller = try await authority.resolve(native).caller

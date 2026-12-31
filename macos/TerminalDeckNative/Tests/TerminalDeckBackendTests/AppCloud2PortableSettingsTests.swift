@@ -6,6 +6,30 @@ import TerminalDeckNativeCore
 
 @Suite("Cloud carry: portable launch choices, tabs and AI-app settings")
 struct AppCloud2PortableSettingsTests {
+    @Test(arguments: [false, true]) func givingTheSameKeysAgainDoesNotLockAnInFlightCapture(changed: Bool) async throws {
+        let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
+        let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+        let owner = BackendCloudPortableSettingsStore(sourceId: "browser-tabs", stateRoot: root,
+            read: {
+                entered.continuation.yield()
+                for await _ in release.stream { break }
+                return Data("{}".utf8)
+            }, apply: { _ in .applied }, verify: { _ in true })
+        let keys = CloudSecretsStoreKeys(epoch: 1, sharedKey: SymmetricKey(data: Data(repeating: 3, count: 32)),
+            local: SymmetricKey(data: Data(repeating: 4, count: 32)))
+        await owner.use(keys: keys)
+        let capture = Task { try await owner.capture() }
+        for await _ in entered.stream { break }
+        let next = changed ? CloudSecretsStoreKeys(epoch: 2, sharedKey: SymmetricKey(data: Data(repeating: 5, count: 32)),
+            local: SymmetricKey(data: Data(repeating: 6, count: 32))) : keys
+        await owner.use(keys: next)
+        release.continuation.yield(); release.continuation.finish()
+        do {
+            let records = try await capture.value
+            #expect(!changed && records.isEmpty)
+        } catch CloudFailure.secretsLocked { #expect(changed, "only an actual key change invalidates the capture") }
+        entered.continuation.finish()
+    }
     private func scratch() throws -> URL {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent(".app-cloud2-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -60,8 +84,8 @@ struct AppCloud2PortableSettingsTests {
         let sourceCredentialAccepted = await receiver.match(made["key"].string)?["id"].string == localID
         #expect(preservedCredential && sourceCredentialAccepted)
         let localNotify = await receiver.notifySettings(id: localID)
-        let hasOwnWebhookSecret = localNotify?["secret"].string != nil && localNotify?["secret"] != sourceNotify["secret"]
-        #expect(hasOwnWebhookSecret, "The local notification owner makes its own signing secret")
+        let sameSigningSecret = localNotify?["secret"].string != nil && localNotify?["secret"] == sourceNotify["secret"]
+        #expect(sameSigningSecret, "31 Dec: one key signs with one secret on every Mac")
         #expect(await receiver.list().count == 2)
         let linked = try await receiver.create(keyInput("New app"))
         #expect(await receiver.list().count == 2, "Making a key with that name here joins the one that arrived")
@@ -82,7 +106,7 @@ struct AppCloud2PortableSettingsTests {
         #expect(await receiver.list().count == 2)
         print("AppCloud2PortableSettings live-shape: sealed key settings placed; 2 keys; idle/restart stable; elapsed \(started.duration(to: clock.now))")
     }
-    @Test func webhookSettingsForNewNamesKeepTheirLocalSigningValueAcrossClaimAndRestart() async throws {
+    @Test func webhookSettingsForNewNamesKeepTheSendersSigningValueAcrossClaimAndRestart() async throws {
         let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
         let source = BackendDeckCoreSecurityAccessKeys(directory: root.appendingPathComponent("a"))
         let directory = root.appendingPathComponent("b")
@@ -96,10 +120,11 @@ struct AppCloud2PortableSettingsTests {
         let row = try #require(await receiver.list().first)
         let id = try #require(row["id"].string)
         let before = try #require(await receiver.notifySettings(id: id))
-        let madeLocally = before["secret"].string != nil && before["secret"] != sourceNotify["secret"]
-        #expect(madeLocally)
-        let containsSourceSigningValue = String(decoding: bytes, as: UTF8.self).contains(sourceNotify["secret"].string ?? "never")
-        #expect(!containsSourceSigningValue)
+        // 31 Dec: the service at that address knows one secret, so his other Mac signs with the same one.
+        let sameSecret = before["secret"].string != nil && before["secret"] == sourceNotify["secret"]
+        #expect(sameSecret)
+        let shown = await receiver.list().first?["notify"]
+        #expect(shown?["secret"].isNullish != false && shown?["hasSecret"].bool == true, "it is never shown")
         _ = try await receiver.create(keyInput("Webhook app"))
         let claimed = await receiver.notifySettings(id: id)
         let claimKeptLocalValue = claimed?["secret"] == before["secret"]
@@ -109,6 +134,19 @@ struct AppCloud2PortableSettingsTests {
         #expect(after?["mode"].string == "webhook")
         let restartKeptLocalValue = after?["secret"] == before["secret"]
         #expect(restartKeptLocalValue)
+        // A new secret made on one Mac is a change: it reaches the other one too.
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let rotated = try await source.rotateWebhookSecret(id: sourceID)
+        _ = try await reopened.cloudSettingsApply(source.cloudSettingsBytes(home: "/Users/a"), home: "/Users/b")
+        let last = await reopened.notifySettings(id: id)
+        let followed = last?["secret"].string != nil && last?["secret"] == rotated["secret"]
+        #expect(followed)
+        // The list of a version that does not send it: what is here stays.
+        let old = try NativeRPCValue.parseJSON(await source.cloudSettingsBytes(home: "/Users/a")).elements ?? []
+        let without = old.map { row in row["credentials"].elements.map { held in row.setting("credentials", .array(held.map { $0.removing("signing") })) } ?? row }
+        _ = try await reopened.cloudSettingsApply(NativeRPCValue.array(without).encodedJSON(), home: "/Users/b")
+        let kept = await reopened.notifySettings(id: id)?["secret"] == last?["secret"]
+        #expect(kept)
     }
     @Test func newerLocalSettingsAndLocalRemovalSurviveOlderIncoming() async throws {
         let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }

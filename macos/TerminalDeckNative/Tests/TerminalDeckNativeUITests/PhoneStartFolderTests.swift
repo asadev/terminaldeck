@@ -89,9 +89,10 @@ final class PhoneStartFolderTests: XCTestCase {
             }
         }
         let rows = lists["accounts"].elements ?? []
-        XCTAssertEqual(rows.compactMap { $0["id"].string }, ["system", "kept-1", "kept-2", "codex-1"])
-        XCTAssertEqual(rows.compactMap { $0["name"].string }, ["app · copy 2", "new", "app", "app"])
+        XCTAssertEqual(rows.compactMap { $0["id"].string }, ["system", "kept-1", "codex-1"], "two Claude sign-in folders for one account fold just as in Settings")
+        XCTAssertEqual(rows.compactMap { $0["name"].string }, ["app", "new", "app"])
         let claude = (lists["providers"].elements ?? []).first { $0["id"].string == "claude" }
-        XCTAssertEqual(claude?["defaultAccount"].string, "kept-2")
+        XCTAssertEqual(claude?["defaultAccount"].string, "system")
+        XCTAssertEqual(lists["accountAliases"]["kept-2"].string, "system")
     }
 }

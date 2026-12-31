@@ -152,7 +152,7 @@ public enum Palette {
             if sessionsUnavailable { return "Past-session search is not connected to the main process." }
             if let sessionsError { return sessionsError }
             if searching { return "Reading past sessions…" }
-            if t.count < 2 { return "Type at least two characters. Quoted “phrases” and -exclusions work." }
+            if t.isEmpty { return "Type to search past sessions. Quoted “phrases” and -exclusions work." }
             return scope == "all" ? "Nothing on this machine said “\(t)”." : "Nothing in this project’s sessions. Start the query with ?? to search every project."
         case .files:
             if filesUnavailable { return "Could not read this project’s files." }

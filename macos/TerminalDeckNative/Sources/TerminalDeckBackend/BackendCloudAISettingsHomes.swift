@@ -206,7 +206,9 @@ struct BackendCloudAISettingsHomes: Sendable {
       guard next != name, written || came(name) || name.contains(where: { $0.contains(Self.mark) }) else { return name }
       return Self.hookTrust(name, format: format) ? nil : next
     }
-    return output == file ? nil : output
+    guard output != file else { return nil }
+    // His file keeps its line breaks and order (31 Dec): only the names and texts that were wrong change.
+    return format == .json ? BackendCloudJSONText.keeping(file, now: output) : output
   }
   private func written(_ file: Data, format: Fields.Format,
     _ change: (_ text: String, _ setting: (name: [String], shell: Bool)) -> String,

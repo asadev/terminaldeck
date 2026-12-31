@@ -436,6 +436,34 @@ final class ReleasedBrowserArrivalTests: XCTestCase {
     check(state.previous == nil)
   }
 
+  /// 31 Dec: one name for the exact host and for all subdomains; both are saved and both arrive, in either order.
+  func testOneNameForHostAndSubdomainsArrivesAsTwoCookies() async throws {
+    let a = try await rig(), b = try await rig(), c = try await rig()
+    for (rig, device) in [(a, aID), (b, bID), (c, bID)] {
+      let (_, content) = try await adapter(rig, device: device)
+      await rig.sync.use(keys: try await content.storeKeys(label: BackendCloudBrowserData.source, epoch: 1))
+    }
+    func cookie(_ value: String, hostOnly: Bool) -> CloudBrowserCookie {
+      .init(profileId: "default", domain: (hostOnly ? "" : ".") + "pair.example.test", path: "/", name: "pair", value: value,
+        hostOnly: hostOnly, httpOnly: true, secure: true, sameSite: .lax, expires: nil, session: true)
+    }
+    let exact = cookie("synthetic-exact", hostOnly: true), wide = cookie("synthetic-wide", hostOnly: false)
+    let native = try NativeArrivalBrowserCookies.native(bridge: a.bridge, profile: "default")
+    try await native.put(exact); try await native.put(wide)
+    let records = try await a.sync.capture().filter { $0.payload.raw["value"]["kind"].string == "cookie" }
+    check(records.count == 2)
+    check(await a.sync.captureProblems().contains(NativeCloudBrowserData.cookieProblem) == false)
+    for (rig, order) in [(b, records), (c, Array(records.reversed()))] {
+      for record in order { check(try await rig.sync.merge(record) == .applied) }
+      let found = try await rig.bridge.cloudCookies(profileID: "default")
+      check(found.count == 2)
+      check([exact, wide].allSatisfy { wanted in found.contains { $0.sameAttributes(as: wanted) } })
+      // The receiver's own look finds the same two items: nothing is sent back.
+      let again = try await rig.sync.capture().filter { $0.payload.raw["value"]["kind"].string == "cookie" }
+      check(Set(again.map(\.recordId)) == Set(records.map(\.recordId)))
+    }
+  }
+
   // Review P2-M2, measured through the real owner, its WebKit cookie store and the released adapter.
   func testFiftyQuickChangesBecomeOneJoinedRead() async throws {
     let a = try await rig()

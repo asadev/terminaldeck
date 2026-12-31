@@ -43,6 +43,15 @@ public enum BackendSessionDirectory {
         }
     }
 
+    /// The open sessions of this Mac that a session's own list leaves out, and why; nil when it holds them all. Never
+    /// which they are: only that the list is not the whole Mac.
+    static func leftOut(_ rows: [NativeRPCValue], folder: String?, caller: BackendDeckCoreSecurityCaller) -> (count: Int, note: String)? {
+        guard caller.kind == .session, folder == nil else { return nil }
+        let count = rows.filter { $0["exitCode"].isNullish && !permits($0, rows: rows, caller: caller, directory: true) }.count
+        guard count > 0 else { return nil }
+        return (count, "\(count) more open session\(count == 1 ? "" : "s") on this Mac \(count == 1 ? "is" : "are") not in this list: \(count == 1 ? "it belongs" : "they belong") to another project, outside this seat's project access. Do not report this list as every open session.")
+    }
+
     public static let accessRefusal = "This session is outside your project access. Lead seats can list and message other lead seats; reading or controlling another project needs its project access. The owner chooses the seat in Agents and its allowed tools under Settings → Tools and servers."
     public static let toolRefusal = "This session tool is not allowed for your seat. In Agents, the owner can open its Settings → Tools and servers, then check Allowed tools and Blocked tools. Project and message approval rules still apply."
 

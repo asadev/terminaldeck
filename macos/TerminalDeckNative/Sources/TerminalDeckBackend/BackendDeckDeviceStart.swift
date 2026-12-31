@@ -9,6 +9,9 @@ enum BackendDeckDeviceStart {
     /// The system says "started" while a phone can still show its start picture (trial, 26 Dec), and nothing tells later.
     static let screenLater = "It has started, but its screen may still show the start picture for some seconds and no news follows: before the first tap look with devices_screenshot, or wait with devices_find and waitFor."
 
+    /// What is said with "started": nothing more when the start saw the phone's own screen (`BackendAppDeviceFirstPicture`).
+    static func note(_ boot: NativeRPCValue) -> String? { boot["screen"].bool == true ? nil : screenLater }
+
     /// Nil: it is still starting and its end will be news. A caller without news waits to the end, as before.
     static func boot(_ id: String, name: String, waits: Double, service: any BackendDeckToolsMachinesDeviceService,
                      context: BackendDeckToolsMachinesContext) async throws -> NativeRPCValue? {
@@ -25,7 +28,7 @@ enum BackendDeckDeviceStart {
             if boot["ok"].bool == true, let now = boot["id"].string {
                 _ = try await service.open(now)
                 return BackendDeckKeyNews.event(kind: BackendDeckKeyNews.deviceReady, fields: [("deviceId", .string(now)), ("was", .string(id)), ("name", .string(name))],
-                    suggestedTool: "devices_tree", note: "\(name) is running now as \(now). Use that id from here on. \(screenLater)")
+                    suggestedTool: "devices_tree", note: "\(name) is running now as \(now). Use that id from here on." + (note(boot).map { " " + $0 } ?? ""))
             }
             why = boot["message"].string ?? why
         } catch { why = error.localizedDescription }

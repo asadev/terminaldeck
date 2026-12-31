@@ -43,7 +43,7 @@ struct PaletteModelTests {
     }
 
     @Test func emptyMessages() {
-        #expect(Palette.emptyMessage(mode: .sessions, term: "a", scope: "project") == "Type at least two characters. Quoted “phrases” and -exclusions work.")
+        #expect(Palette.emptyMessage(mode: .sessions, term: "", scope: "project") == "Type to search past sessions. Quoted “phrases” and -exclusions work.")
         #expect(Palette.emptyMessage(mode: .sessions, term: "deploy", scope: "all") == "Nothing on this machine said “deploy”.")
         #expect(Palette.emptyMessage(mode: .sessions, term: "x", scope: "project", sessionsUnavailable: true) == "Past-session search is not connected to the main process.")
         #expect(Palette.emptyMessage(mode: .files, term: "", scope: "project", filesLoading: true) == "Reading project files…")

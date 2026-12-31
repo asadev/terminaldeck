@@ -80,6 +80,9 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     var cloudArchivedIndexKept = 0
     /// Review M1: (origin store, archived project id) pairs proven to be the same project (`cloudArchiveSharedWith`).
     var cloudArchiveShared: Set<String> = []
+    /// The same question answered with no: up to which kept version it was asked. The counter is for tests.
+    var cloudArchiveRefused: [String: (last: Int64, others: Int64)] = [:]
+    var cloudArchiveReads = 0
     /// MAC-NEXT-7 (3): set-aside rows go back to waiting at the first release of an opening, then at most every
     /// `cloudParkedRetryGap` (the sync core's own 10-minute check of refused packs), and at once after a project or
     /// agent record was applied (`cloudRetrySetAsideNow`). nil = due now.
@@ -112,6 +115,9 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     /// s67: jobs that change several notes and look at their folders once at the end (`cloudCapturesTogether`), and the
     /// seats whose notes they changed so far.
     var cloudTogether = 0
+    /// 31 Dec: how far the one clearing of the records' second copies came (`cloudClearRecordCopies`).
+    var cloudRecordCopies = DeckMemoryRecordCopies()
+    var cloudRecordCopiesTask: Task<Void, Never>?
     var cloudTogetherOwners: Set<DeckMemoryOwner> = []
     /// The one rule (lane memory-one-rule): the 30-day keeper of kept texts and the Bin, this Mac's device id (set by
     /// the activation step) and the list of second copies the one-time settling still has to look at.
@@ -210,7 +216,7 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     public func close() {
         // R4: a normal close while capture is healthy means nothing of this run was missed (no full pass next time).
         if cloudMemoryEnabled { cloudCleanClose() }
-        closed = true; watcher?.stop(); watcher = nil; embedTask?.cancel(); embedTask = nil; cloudCloseSnapshotReaders(); db.close(); noteFiles.removeAll(); hub.finish()
+        closed = true; watcher?.stop(); watcher = nil; embedTask?.cancel(); embedTask = nil; cloudRecordCopiesTask?.cancel(); cloudRecordCopiesTask = nil; cloudCloseSnapshotReaders(); db.close(); noteFiles.removeAll(); hub.finish()
     }
     /// What this opening did once, for the app's log (empty on most openings).
     public func openingReport() -> [String] { openingLines }

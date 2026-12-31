@@ -158,7 +158,10 @@ final class NativeAccountSignInModel {
             _ = try? await EngineBridge.shared.invoke("profiles:signin-discard", [flow.accountID])
         }
         // The row reads its sign-in again at once (the answer it had is the one from before this sign-in).
-        if flow.state == "done" { NativeCodingAIStore.shared.reloadAccounts(forcing: [flow.accountID]) }
+        if flow.state == "done" {
+            NativeAccountRefusals.shared.forget(flow.accountID)
+            NativeCodingAIStore.shared.reloadAccounts(forcing: [flow.accountID])
+        }
         NativeCodingAIPages.announceAccountsChanged()
         await NativeAccountLevelsModel.shared.reload()
         await NativeAccountLevelsModel.shared.reloadUsage()

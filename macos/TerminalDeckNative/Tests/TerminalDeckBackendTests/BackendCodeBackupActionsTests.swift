@@ -591,6 +591,14 @@ final class BackendCodeBackupActionsTests: XCTestCase {
         for name in ["README.md", "id_rsa.pub", "src/credentials.swift", "keystore.md", "Config/Release.xcconfig"] {
             XCTAssertEqual(R.secretKind(name), .none, name)
         }
+        // Idle load (31 Dec): the lists are taken apart once; every name keeps `fnmatch`'s answer.
+        let names = R.secretPatterns.flatMap { [$0.replacingOccurrences(of: "*", with: ""), $0.replacingOccurrences(of: "*", with: "x"), "x" + $0, $0 + "x"] } + ["a", ".", "env", ".en"]
+        for name in names where !name.isEmpty {
+            func any(_ patterns: [String]) -> Bool { patterns.contains { fnmatch($0.lowercased(), name.lowercased(), 0) == 0 } }
+            let wanted: R.SecretKind = name.lowercased() == "debug.keystore" ? .leaveOut : any(R.credentialPatterns) ? .credential
+                : any(R.keyPatterns) ? .maybeKey : any(R.leaveOutPatterns) ? .leaveOut : .none
+            XCTAssertEqual(R.secretKind(name), wanted, name)
+        }
     }
 
     func testOnlyRealCredentialsHoldBackABranch() async throws {

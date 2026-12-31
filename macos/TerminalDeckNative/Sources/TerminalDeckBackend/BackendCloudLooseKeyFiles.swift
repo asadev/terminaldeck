@@ -41,6 +41,9 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
   private let roots: @Sendable () async throws -> [String]
   private let stateRoot: URL
   private var state: URL
+  /// Memory at rest (31 Dec): the pieces this store seals one by one, for whoever keeps its records without their bytes.
+  nonisolated let keptParts: BackendCloudKeptParts
+  private var texts: BackendCloudKeptTexts?
   private let requireWriter: @Sendable () throws -> Void
   private let excludedRoots: [String]
   private let credentialFiles: @Sendable () async throws -> [String]
@@ -78,6 +81,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     self.roots = roots
     self.stateRoot = stateRoot.appendingPathComponent("loose-key-parts", isDirectory: true)
     self.state = self.stateRoot
+    self.keptParts = BackendCloudKeptParts(root: self.stateRoot)
     self.requireWriter = requireWriter; self.credentialFiles = credentialFiles; self.ownedFiles = ownedFiles
     self.excludedRoots = ([stateRoot] + excluding).map { Self.diskPath($0.standardizedFileURL.path) }
     self.now = now
@@ -145,11 +149,17 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
   /// Tests: how many times the folders were walked, and in how many folders the last walk judged the names.
   private(set) var walks = 0
   private(set) var foldersJudged = 0
+  func forgetWalkForTests() { walked = nil }
   /// The count of names that cannot travel last written to the log (it is written again only when it changes).
   private var saidUnportable = 0
-  /// The count of found files the safe reader refuses (a hard link, or a folder above that cannot be opened safely), last
+  /// The count of found files the safe reader refuses (another user's file with more names, or a folder above that cannot be opened safely), last
   /// written to the log.
   private var saidUnreadable = 0
+  /// 31 Dec: names of key files that are a link, as the walks found them (a folder that did not change is not judged again,
+  /// so they are kept until the next whole walk). `everything` looks behind each one at every capture.
+  private var linkNames: Set<PortablePath> = []
+  /// Of those, the ones with no file of his behind them (gone, a folder, another user's). Said in the log when it changes.
+  private(set) var linksPassedOver = 0
 
   private func discover(_ paths: BackendArrivalPaths, roots given: [String], excludedRoots leftOut: [String]) throws -> BackendArrivalKeys.Discovery {
     let anchors = paths.anchors.map { anchor in
@@ -167,7 +177,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     }
     walked = nil
     let started = Date().timeIntervalSince1970
-    let disk = BackendArrivalKeys.Disk.Walk(), reads = Reads(), outside = Outside(inputs.excluded)
+    let disk = BackendArrivalKeys.Disk.Walk(), reads = Reads(), outside = Outside(inputs.excluded), links = Links()
     var known: (wholeAt: Int64, held: [String: BackendArrivalKeys.Folders.Held])?
     if let last = folders, at >= last.wholeAt, at - last.wholeAt < Self.walkLongest {
       known = (last.wholeAt, inputs.keeps(last.held, from: last.inputs))
@@ -179,7 +189,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
         let local: String
         do { local = try paths.project(paths.export(found)) } catch { reads.unknown(); throw error }
         let bytes: Data
-        do { bytes = try BackendArrivalKeys.Disk.read(local) } catch { reads.add(local, ""); throw error }
+        do { bytes = try BackendArrivalKeys.Disk.readShared(local) } catch { reads.add(local, ""); throw error }
         reads.add(local, BackendArrivalKeys.Disk.hash(bytes))
         guard let text = String(data: bytes, encoding: .utf8) else { return bytes }
         let lines = text.components(separatedBy: "\n").filter { line in
@@ -191,7 +201,12 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
         }
         return Data(lines.joined(separator: "\n").utf8)
       }, excluded: { path in
-        guard let local = try? walking.project(path) else { return true }
+        guard let local = try? walking.project(path) else {
+          if BackendArrivalKeys.namesKeyFile(path), let name = path.segments.last,
+            let folder = try? PortablePath(anchor: path.anchor, projectId: path.projectId, rootId: path.rootId, segments: Array(path.segments.dropLast())),
+            let place = try? walking.project(folder), (try? BackendArrivalKeys.Disk.node(place + "/" + name)) == .symbolicLink { links.add(path) }
+          return true
+        }
         return outside.contains(local)
       }, folders: memory)
     ports.passesOverOddLines = true
@@ -214,6 +229,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
         CloudSyncDiagnostics.shared.info("key files: \(count) \(names) a ':' or '\\' and cannot go to Cloud; \(them) left out, the other key files go on")
       }
     }
+    linkNames = known == nil ? links.names : linkNames.union(links.names)
     walked = Walked(inputs: inputs, at: known?.wholeAt ?? at, checkedAt: at, discovery: discovery, found: places, configurations: configurations.read,
       listed: record.listed, asked: record.asked, vouched: record.whole && configurations.whole && !changing)
     return discovery
@@ -255,8 +271,8 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     let kept = found.locations.filter { location in
       guard let place = places[location.file], let index = copies[place.worktree], index.holdsUnchanged(place.local) else { return true }
       let original = diskPath(index.main + place.local.dropFirst(place.worktree.count))
-      guard elsewhere.contains(original), let bytes = try? BackendArrivalKeys.Disk.read(original),
-        let copy = try? BackendArrivalKeys.Disk.read(place.local) else { return true }
+      guard elsewhere.contains(original), let bytes = try? BackendArrivalKeys.Disk.readShared(original),
+        let copy = try? BackendArrivalKeys.Disk.readShared(place.local) else { return true }
       return copy != bytes
     }
     guard kept.count != found.locations.count else { return found }
@@ -266,7 +282,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
   /// The few things the last answer rests on besides its folders, looked at one by one.
   private nonisolated static func stillHolds(_ last: Walked) -> Bool {
     last.found.allSatisfy { (try? BackendArrivalKeys.Disk.node($0)) == .file }
-      && last.configurations.allSatisfy { ((try? BackendArrivalKeys.Disk.read($0.key)).map(BackendArrivalKeys.Disk.hash) ?? "") == $0.value }
+      && last.configurations.allSatisfy { ((try? BackendArrivalKeys.Disk.readShared($0.key)).map(BackendArrivalKeys.Disk.hash) ?? "") == $0.value }
       && last.asked.allSatisfy { (try? BackendArrivalKeys.Disk.node($0.key)) == $0.value }
   }
   /// The SSH configs one walk read.
@@ -280,6 +296,12 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
   /// The left-out places for ONE walk. `diskPath` resolved the folder part of every name with realpath (every part of the
   /// path looked up again) and built URLs for it; here each folder is resolved once and its names are joined to it, the
   /// same way. Anything but a plain absolute path goes the plain way.
+  private final class Links: @unchecked Sendable {
+    private let lock = NSLock()
+    private var found: Set<PortablePath> = []
+    var names: Set<PortablePath> { lock.withLock { found } }
+    func add(_ path: PortablePath) { lock.withLock { _ = found.insert(path) } }
+  }
   private final class Outside: @unchecked Sendable {
     private let roots: [String]
     private let lock = NSLock()
@@ -328,6 +350,64 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     return tail.reduce(String(cString: real)) { ($0 as NSString).appendingPathComponent($1) }
   }
   nonisolated static func excluded(_ local: String, by roots: [String]) -> Bool { within(diskPath(local), roots) }
+
+  // MARK: A key file that is a link (31 Dec 2026)
+
+  /// `local`: the link itself. `real`: the file it leads to.
+  struct Linked: Equatable, Sendable { let local: String, real: String }
+  enum LinkLook: Equatable { case notALink, nothingBehind, file(Linked) }
+  /// Before, a key file that is a link (a dotfiles manager's, or a key kept in another folder) never went to the Cloud. Now
+  /// the file behind it travels under the link's name, when it is a plain file of this very user and in none of the places
+  /// that are left out. Only the last name may be a link; a folder above it that is one is not entered, as before.
+  nonisolated static func linkLook(_ path: PortablePath, _ paths: BackendArrivalPaths, excluded: [String]) -> LinkLook {
+    guard let name = path.segments.last, !BackendArrivalKeys.excludedAuthentication(path),
+      let folder = try? PortablePath(anchor: path.anchor, projectId: path.projectId, rootId: path.rootId, segments: Array(path.segments.dropLast())),
+      let place = try? paths.project(folder) else { return .notALink }
+    let local = place + "/" + name
+    guard (try? BackendArrivalKeys.Disk.node(local)) == .symbolicLink, !Self.excluded(local, by: excluded) else { return .notALink }
+    guard let real = fileBehind(link: local), !within(real, excluded),
+      let parts = try? PortablePath(anchor: .home, segments: real.split(separator: "/").map(String.init)),
+      !BackendArrivalKeys.excludedAuthentication(parts) else { return .nothingBehind }
+    return .file(.init(local: local, real: real))
+  }
+  nonisolated static func fileBehind(link: String) -> String? {
+    guard let resolved = realpath(link, nil) else { return nil }
+    defer { free(resolved) }
+    var info = stat()
+    guard lstat(resolved, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else { return nil }
+    return String(cString: resolved)
+  }
+  /// The place of one file: itself, or the file behind the link that has its name.
+  private nonisolated static func place(of path: PortablePath, _ paths: BackendArrivalPaths, excluded: [String]) throws -> Linked {
+    do { let local = try paths.project(path); return .init(local: local, real: local) }
+    catch ArrivalPathFailure.unsafeParent {
+      guard case .file(let found) = linkLook(path, paths, excluded: excluded) else { throw ArrivalPathFailure.unsafeParent }
+      return found
+    }
+  }
+  private func leftOut() async throws -> [String] { excludedRoots + (try await credentialFiles()).map(Self.diskPath) }
+  /// The files behind the links of this walk. One file is one saved item: a link to a file that is saved from its own place,
+  /// or by another link already, is not sent a second time.
+  private func behindLinks(_ names: Set<PortablePath>, _ paths: BackendArrivalPaths, excluded: [String], saved: [String]) -> [PortablePath: Linked] {
+    var found: [PortablePath: Linked] = [:], nothing = 0
+    if !names.isEmpty {
+      var taken = Set(saved.map(Self.diskPath))
+      for path in names.sorted(by: { ($0.segments.count, $0.template) < ($1.segments.count, $1.template) }) {
+        switch Self.linkLook(path, paths, excluded: excluded) {
+        case .notALink: linkNames.remove(path)
+        case .nothingBehind: nothing += 1
+        case .file(let linked): if taken.insert(linked.real).inserted { found[path] = linked }
+        }
+      }
+    }
+    if nothing != linksPassedOver {
+      linksPassedOver = nothing
+      if nothing > 0 {
+        CloudSyncDiagnostics.shared.info("key files: \(nothing) here \(nothing == 1 ? "is a link" : "are links") with no file of yours behind \(nothing == 1 ? "it" : "them"), not sent; the other key files go on")
+      }
+    }
+    return found
+  }
   /// `disk`: a path as `diskPath` gives it.
   nonisolated static func within(_ disk: String, _ roots: [String]) -> Bool {
     roots.contains { disk == $0 || disk.hasPrefix($0 == "/" ? "/" : $0 + "/") }
@@ -378,7 +458,8 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
         guard let part = kept[parent + "/part/" + String(n)], part.sourceId == manifest.sourceId, part.domain == manifest.domain else { return nil }
         let raw = part.payload.raw
         guard raw["parent"].string == parent, raw["sha256"].string == sha256, raw["n"].number == Double(n),
-          raw["count"].number == Double(count), raw["bytes"].number == Double(bytes), raw["retired"].bool == (n >= count) else { return nil }
+          raw["count"].number == Double(count), raw["bytes"].number == Double(bytes), raw["retired"].bool == (n >= count),
+          part.kept.map({ $0.texts.has($0.slot) }) ?? true else { return nil }   // its sealed piece went away: read the file again
         result.append(part)
       }
       return result
@@ -442,6 +523,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
   public func use(keys: CloudSecretsStoreKeys?) {
     if keys.map(Self.token) != self.keys.map(Self.token) { forgetSettled() }
     self.keys = keys
+    texts = keys.map(keptParts.texts)
     if let keys { state = stateRoot.appendingPathComponent(keys.shared(Data("loose-file-account".utf8)), isDirectory: true) }
   }
   private nonisolated static func token(_ keys: CloudSecretsStoreKeys) -> String {
@@ -459,14 +541,19 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
       keys.shared(Data("key-file-owner".utf8)) == expected.shared(Data("key-file-owner".utf8)) else { throw CloudFailure.secretsLocked }
     try requireWriter()
   }
-  private func save(_ bytes: Data, slot: String, keys: CloudSecretsStoreKeys) throws {
+  /// True: the sealed copy there was opened and holds just these bytes, so it was left as it is.
+  @discardableResult
+  private func save(_ bytes: Data, slot: String, keys: CloudSecretsStoreKeys) throws -> Bool {
     try check(keys)
+    var there = false
     let encrypted = try AES.GCM.seal(bytes, using: keys.local)
     guard let combined = encrypted.combined else { throw CloudFailure.checksumMismatch }
     copiesSaved += 1
     try BackendProjectSecretFilesStore.writePrivate(combined, to: state.appendingPathComponent(slot), root: state, keepingExisting: { current in
-      (try? AES.GCM.open(AES.GCM.SealedBox(combined: current), using: keys.local)) == bytes
+      there = (try? AES.GCM.open(AES.GCM.SealedBox(combined: current), using: keys.local)) == bytes
+      return there
     })
+    return there
   }
   /// fix9 C29: where the files are, asked once and used again for 2 s within one capture or one absence check. A capture
   /// asked for it once per known file (thousands of engine round trips for the folder list); the delete owner's per-file
@@ -507,16 +594,31 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     keys.shared(Data((part.parent + "/" + part.sha256).utf8)) + "-" + String(part.n)
   }
   /// Every key file of this Mac a whole capture reads.
-  private func everything(_ paths: BackendArrivalPaths) async throws -> (locations: [BackendArrivalKeys.Location], leftOut: [String]) {
-    // s71: a key place of his home folder that is itself a link (~/.aws of a dotfiles manager) is never followed, and it
-    // holds nothing else back.
-    let roots = try await roots().filter { ![.missing, .symbolicLink].contains(try? BackendArrivalKeys.Disk.node($0)) }
+  /// `linked`: the ones that are a link, with the file behind each.
+  private func everything(_ paths: BackendArrivalPaths) async throws
+    -> (locations: [BackendArrivalKeys.Location], leftOut: [String], linked: [PortablePath: Linked]) {
+    // s71: a key place of his home folder that is itself a link (~/.aws of a dotfiles manager) is never entered, and it
+    // holds nothing else back. One that is a key file (~/.netrc) is looked at with the other links.
+    var roots: [String] = [], links: Set<PortablePath> = []
+    for root in try await self.roots() {
+      switch try? BackendArrivalKeys.Disk.node(root) {
+      case .some(.missing): break
+      case .some(.symbolicLink): if let path = try? paths.export(root), BackendArrivalKeys.namesKeyFile(path) { links.insert(path) }
+      default: roots.append(root)
+      }
+    }
     let excluded = excludedRoots + (try await credentialFiles() + ownedFiles()).map(Self.diskPath)
     let discovery = try discover(paths, roots: roots, excludedRoots: excluded)
     guard discovery.waiting.isEmpty else { throw CloudFailure.unavailable }
     let named = try await explicitFiles()
     let explicit = try export(named, paths).map { BackendArrivalKeys.Location(file: $0, format: .bytes) }
-    return (discovery.locations + explicit, excluded)
+    // Of the named files only the settings right in his home folder (~/.gitconfig) are named although they are a link.
+    let settings = explicit.map(\.file).filter { $0.anchor == .home }
+    let linked = behindLinks(links.union(linkNames).union(settings), paths, excluded: excluded, saved: walked?.found ?? [])
+    let given = Set(settings)
+    let behind = linked.keys.filter { !given.contains($0) }.sorted { $0.template < $1.template }
+      .compactMap { BackendArrivalKeys.location(naming: $0) }
+    return (discovery.locations + explicit + behind, excluded, linked)
   }
   /// n4 [c7edc9768a7f]: his Mac knows 11,000 key files (67,000 kept parts); one capture reads and hashes every file found
   /// and opens its kept parts, every 10 minutes, to find nothing. The mark is what that capture rests on: the same list of
@@ -527,7 +629,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     guard await captureGate(), keys != nil else { return nil }
     heldPaths = nil
     let paths = try await currentPaths()
-    let (locations, leftOut) = try await everything(paths)
+    let (locations, leftOut, linked) = try await everything(paths)
     let walking = try paths.forOneWalk()   // each folder is looked at once for all its files
     guard ownFolder() else { return nil }
     var hash = SHA256()
@@ -548,7 +650,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
       if let local = try? paths.project(path), let node = try? BackendArrivalKeys.Disk.node(local), [.missing, .file].contains(node) { add(parent) }
     }
     for location in locations where location.format != .managedKeychain {
-      let local = try walking.project(location.file)
+      let local = try linked[location.file]?.real ?? walking.project(location.file)
       var info = stat()
       guard lstat(local, &info) == 0 else { return nil }
       add(local + "\u{0}" + String(describing: location.format)); add(info)
@@ -595,25 +697,28 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     }
     let paths = try await currentPaths()
     let locations: [BackendArrivalKeys.Location]
+    var linked: [PortablePath: Linked] = [:]
     if let recordIds {
       // Read just the imported files. A missing SSH reference, a locked unrelated folder, or a
       // not-yet-created key folder must never refuse read-back of a different, verified record.
       var found: [BackendArrivalKeys.Location] = []
-      let excluded = excludedRoots + (try await credentialFiles()).map(Self.diskPath)
+      let excluded = try await leftOut()
       for parent in Set(recordIds.map { $0.components(separatedBy: "/part/")[0] }).sorted() {
         guard parent.count == 64, parent.allSatisfy({ $0.isHexDigit }),
           let saved = try read(parent + "-file", keys: keys, maximum: CloudWire.maximumRecordPayloadBytes) else { continue }
         let value = try JSONDecoder().decode(File.self, from: saved)
         _ = try file(BackendCloudSecretsRecords.record(sourceId, parent, domain, value), keys: keys)
         do {
-          let local = try paths.project(value.path)
-          guard !Self.excluded(local, by: excluded), try BackendArrivalKeys.Disk.node(local) == .file else { continue }
+          let place = try Self.place(of: value.path, paths, excluded: excluded)
+          guard !Self.excluded(place.local, by: excluded), try BackendArrivalKeys.Disk.node(place.real) == .file else { continue }
+          if place.local != place.real { linked[value.path] = place }
         } catch where Self.cannotLook(error) { continue }
         found.append(.init(file: value.path, format: value.ssh == nil ? .bytes : .ssh))
       }
       locations = found
     } else {
-      locations = try await everything(paths).locations
+      let all = try await everything(paths)
+      locations = all.locations; linked = all.linked
     }
     var records: [CloudSecretRecord] = []
     var unreadable = 0, gone = 0
@@ -630,20 +735,19 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     for location in locations where location.format != .managedKeychain {
       if recordIds == nil, location.format == .bytes, let last = settled[location.file], !touched.contains(last.parent),
         listed.contains(last.parent + "-file"), !listed.contains(last.parent + "-arrival"),
-        try Stamp.now(walking.project(location.file)) == last.stamp, let same = last.records(kept) {
+        try Stamp.now(linked[location.file]?.real ?? walking.project(location.file)) == last.stamp, let same = last.records(kept) {
         records += same
         found[location.file] = last
         continue
       }
-      let local = try paths.project(location.file)
+      let local = try linked[location.file]?.real ?? paths.project(location.file)
       let before = Stamp.now(local), asked = Date().timeIntervalSince1970
       filesRead += 1
-      // r12-keys-save (15 Dec 2026): a found file the safe reader refuses for good (`Disk.chunks`: more than one name on
-      // disk, i.e. a hard link, or no longer a plain file, or a folder above it that cannot be opened without following a
-      // link) is left out by itself. Before, it failed the whole capture at every look: on his MacBook GnuPG's two
-      // hard-linked lock files kept every key file out of Cloud. The rule stays: such a file is never read or sent (a hard
-      // link is the same file as one elsewhere, perhaps outside his folders). A passing failure (gone, changed while
-      // read, an I/O error) still stops this capture, which is tried again as before.
+      // r12-keys-save (15 Dec 2026): a found file the safe reader refuses for good (`Disk.chunks`: another user's file with
+      // more than one name, or no longer a plain file, or a folder above it that cannot be opened without following a
+      // link) is left out by itself. Before, it failed the whole capture at every look. His own file with a second name (a
+      // backup program's) is read (31 Dec). A passing failure (gone, changed while read, an I/O error) still stops this
+      // capture, which is tried again as before.
       let raw: [Data]
       do {
         guard let read = try chunks(local) else { gone += 1; continue }
@@ -689,8 +793,10 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
       records.append(manifest)
       for (n, data) in chunks.enumerated() {
         let part = Part(parent: parent, sha256: file.sha256, bytes: file.bytes, n: n, count: file.count, data: data)
-        try save(part.data, slot: slot(part, keys: keys), keys: keys)
-        records.append(try BackendCloudSecretsRecords.record(sourceId, partID(part, keys: keys), domain, part))
+        let there = try save(part.data, slot: slot(part, keys: keys), keys: keys)
+        let made = try BackendCloudSecretsRecords.record(sourceId, partID(part, keys: keys), domain, part)
+        // Its bytes lie sealed in a file of their own now: they are not kept in memory as well.
+        records.append(texts.map { BackendCloudKeptParts.light(made, keys: keys, texts: $0, readBack: there) } ?? made)
       }
       // Stable material ids keep ordinary replaced-version retention. A shorter file
       // overwrites its no-longer-used tail with empty material, rather than keeping live data forever.
@@ -758,7 +864,9 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     let local: String
     do { local = try paths.project(file.path) }
     catch ArrivalPathFailure.unknownRoot { return .alreadyPresent }
-    let excluded = excludedRoots + (try await credentialFiles()).map(Self.diskPath)
+    // Where the name is a link, the file behind it takes the new value and the link stays.
+    catch ArrivalPathFailure.unsafeParent { local = try await Self.place(of: file.path, paths, excluded: leftOut()).real }
+    let excluded = try await leftOut()
     guard !Self.excluded(local, by: excluded) else { return .alreadyPresent }
     if !force, try read(parent + "-seen", keys: keys) != nil,
       try read(parent + "-restore-requested", keys: keys) == nil,
@@ -852,7 +960,8 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     }
     let file = try file(record, keys: keys)
     if outcome == .applied {
-      let paths = try await currentPaths(), actual = try BackendArrivalKeys.Disk.chunks(paths.project(file.path))
+      let paths = try await currentPaths(), excluded = try await leftOut()
+      let actual = try BackendArrivalKeys.Disk.chunks(Self.place(of: file.path, paths, excluded: excluded).real)
       return BackendArrivalKeys.Disk.chunksHash(try Self.normalized(actual, file, paths: paths)) == file.sha256
     }
     guard let saved = try read(record.recordId + "-file", keys: keys, maximum: CloudWire.maximumRecordPayloadBytes) else { return false }
@@ -865,6 +974,27 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
     do { return try await BackendArrivalKeys.Disk.node(currentPaths().project(file.path)) == .missing }
     catch where Self.cannotLook(error) { return false }
   }
+  /// One Show press. Only the sealed descriptor is opened; no capture or whole-file inventory is made.
+  /// The text is read from its actual place on this Mac, through the owner's normal path fence.
+  public func revealText(recordId: String) async throws -> String? {
+    guard let keys else { throw CloudFailure.secretsLocked }
+    guard recordId.count == 64, recordId.allSatisfy({ $0.isHexDigit }) else { throw CloudFailure.invalidRequest }
+    guard let saved = try read(recordId + "-file", keys: keys, maximum: CloudWire.maximumRecordPayloadBytes) else { return nil }
+    let descriptor = try JSONDecoder().decode(File.self, from: saved)
+    let record = try BackendCloudSecretsRecords.record(sourceId, recordId, domain, descriptor)
+    let file = try file(record, keys: keys)
+    let paths = try await currentPaths(), excluded = try await leftOut()
+    let location: Linked
+    do { location = try Self.place(of: file.path, paths, excluded: excluded) }
+    catch ArrivalPathFailure.unknownRoot { return nil }
+    guard !Self.excluded(location.local, by: excluded), !Self.excluded(location.real, by: excluded) else { throw CloudFailure.invalidRequest }
+    guard try BackendArrivalKeys.Disk.node(location.real) != .missing else { return nil }
+    let data = Data(try BackendArrivalKeys.Disk.chunks(location.real).joined())
+    try check(keys) // The account/key must still be the one that authorised the Show press.
+    guard !data.contains(0), let text = String(data: data, encoding: .utf8) else { throw RevealFailure.notText }
+    return text
+  }
+  public enum RevealFailure: Error { case notText }
   /// s71 (28 Dec 2026): the place of ONE known file cannot be looked at on this Mac: its project is not here, or a folder
   /// above it is now a link, a plain file, or a name that differs only in capitals. Nobody can say that the file is gone,
   /// so nothing is marked, and it says nothing about the others. Before, a folder replaced by a link on 26 Dec 13:57
@@ -897,7 +1027,7 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
   public func localPath(recordID: String) async throws -> String? {
     guard let keys, let bytes = try read(recordID + "-file", keys: keys, maximum: CloudWire.maximumRecordPayloadBytes) else { return nil }
     let file = try JSONDecoder().decode(File.self, from: bytes)
-    return try await currentPaths().project(file.path)
+    return try await Self.place(of: file.path, currentPaths(), excluded: leftOut()).local
   }
   /// The bytes on this disk as they are compared with a saved value (SSH references and the home folder as marks).
   private static func normalized(_ actual: [Data], _ file: File, paths: BackendArrivalPaths) throws -> [Data] {
@@ -988,13 +1118,19 @@ public actor BackendCloudLooseKeyFiles: CloudSecretsRepeatingStore, CloudSecrets
       return true
     }
     let file = try file(record, keys: keys), paths = try await currentPaths()
-    let local = try paths.project(file.path)
+    let place = try Self.place(of: file.path, paths, excluded: try await leftOut()), local = place.local
     try check(keys)
     touched.insert(record.recordId)
     walked = nil   // a file this owner removes leaves the kept answer too
     if try BackendArrivalKeys.Disk.node(local) != .missing {
-      let actual = try BackendArrivalKeys.Disk.chunks(local)
+      let actual = try BackendArrivalKeys.Disk.chunks(place.real)
       guard BackendArrivalKeys.Disk.chunksHash(try Self.normalized(actual, file, paths: paths)) == file.sha256 else { return false }
+      if place.real != local {
+        // Only the link goes: the file behind it lies in a place that was never the Cloud's to clear.
+        guard Self.fileBehind(link: local) == place.real, unlink(local) == 0 else { return false }
+        try save(Data([1]), slot: record.recordId + "-removed", keys: keys)
+        return true
+      }
       let result = try BackendProjectSecretFilesStore.unlinkExactly(URL(fileURLWithPath: local).deletingLastPathComponent(),
         URL(fileURLWithPath: local).lastPathComponent, expected: Data(actual.joined()), maximum: actual.reduce(0) { $0 + $1.count })
       guard result != .kept else { return false }

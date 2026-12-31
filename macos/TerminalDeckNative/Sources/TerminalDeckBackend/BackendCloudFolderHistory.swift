@@ -128,23 +128,46 @@ extension BackendCloudFolder {
               try placedHere(path, hash: current.rawHash),
               let bytes = await engine.retainedBytes(item.hash) else { return false }
         try await engine.projectRetainedVersion(sourceId: profile.sourceId, relative: path, version: removed, signer: signer, bytes: bytes)
+        try crashPointForTests?("history:afterRemovedVersion")
         guard try await engine.currentVersion(sourceId: profile.sourceId, relative: path)?.version == removed else { return false }
         try await arrive(path, copy: bytes, copyHash: item.hash, known: try base(path), engine: engine, permission: permission)
         return true
+    }
+
+    /// 31 Dec: the app stopped after the removed version had taken its place in the private copy and before it reached his
+    /// folder (`placeRemovedVersion`). The removal then met an earlier version there, took it for his own edit and left it,
+    /// marked "Only on this Mac". A file that is still exactly as sync placed it gets that version first, as without the stop.
+    private func finishStoppedPlacement(_ path: String, current: BackendCloudBrainFiles.VersionInfo, engine: BackendCloudBrainFiles,
+                                        permission: CloudProjectFoldersRules.LocalPathPermission) async throws {
+        guard case .file(let local) = CloudFolderDisk.read(roots, path) else { return }
+        let localHash = BackendCloudBrainMemoryHash.bytes(local)
+        guard localHash != current.rawHash, try placedHere(path, hash: localHash), let bytes = await engine.retainedBytes(current.rawHash) else { return }
+        try await arrive(path, copy: bytes, copyHash: current.rawHash, known: try base(path), engine: engine, permission: permission)
     }
 
     /// The backlog is finished. Project each final head once, retaining existing local edits by file time.
     /// Rows survive a crash or failed write, and the regular folder look retries them.
     func finishProjectHistory(engine: BackendCloudBrainFiles) async throws {
         let db = try state()
-        var paths = CloudProjectFoldersRules.LocalPaths(), recordsMissing = 0
+        var paths = CloudProjectFoldersRules.LocalPaths(), recordsMissing = 0, contentMissing = 0, noPlace = 0
         for row in try db.rows("SELECT path,operation,signer FROM folder_history ORDER BY path") {
             try Task.checkCancellation()
             do {
                 let path = row.text(0), played = try await playedProjectHead(path, engine: engine)
                 var operation = try JSONDecoder().decode(CloudOperation.self, from: row.data(1) ?? Data())
                 if let played, try Self.describe(operation, kind: profile).version != played.version {
-                    if try await engine.currentVersion(sourceId: profile.sourceId, relative: path)?.version == played.version { try historyDone(path); continue }
+                    if let current = try await engine.currentVersion(sourceId: profile.sourceId, relative: path), current.version == played.version {
+                        // 31 Dec: in the private copy already, but a stop may have come before it was listed for his folder.
+                        if try base(path)?.hash != current.rawHash, try deleteState().mark(at: path) == nil {
+                            let older = startedFreshHere() && played.old
+                            try db.transaction {
+                                try db.run("INSERT OR IGNORE INTO folder_arrived(path) VALUES (?)", [.text(path)])
+                                if older { try db.run("INSERT OR IGNORE INTO folder_arrived_old(path) VALUES (?)", [.text(path)]) }
+                                try forgetHistory(path, in: db)
+                            }
+                        } else { try historyDone(path) }
+                        continue
+                    }
                     guard let chosen = try await engine.heldOperation(sourceId: profile.sourceId, relative: path, version: played.version) else {
                         // It was in use here already, and his own change or a newer version stands on it: nothing is left to place.
                         if try await engine.wasPlaced(sourceId: profile.sourceId, relative: path, version: played.version) { try historyDone(path) }
@@ -161,11 +184,17 @@ extension BackendCloudFolder {
                     try historyDone(path)
                     continue
                 }
-                guard let permission = paths.permission(path, in: roots) else { continue }
+                guard let permission = paths.permission(path, in: roots) else {
+                    if projectHistoryFailed.insert(path).inserted { noPlace += 1 }
+                    continue
+                }
                 if item.archive {
                     // No intermediate put reached the working folder. An old deletion leaves an existing file alone;
                     // an absent file stays absent. The removal still remains in authenticated history and the Bin.
                     let current = try await engine.currentVersion(sourceId: profile.sourceId, relative: path)
+                    if let current, item.parents.contains(current.version) {
+                        try await finishStoppedPlacement(path, current: current, engine: engine, permission: permission)
+                    }
                     if let current, !item.parents.contains(current.version) {
                         // An event of this history was in use here, and the removal came after it. Anything else (his own
                         // edit, a version this history does not know) is never rolled back to the removed parent.
@@ -197,7 +226,10 @@ extension BackendCloudFolder {
                     }
                     continue
                 } else {
-                    guard let bytes = await engine.retainedBytes(item.hash) else { continue }
+                    guard let bytes = await engine.retainedBytes(item.hash) else {
+                        if projectHistoryFailed.insert(path).inserted { contentMissing += 1 }
+                        continue
+                    }
                     if CloudFolderDisk.caseClash(roots, path) || CloudFolderDisk.caseClash(copyRoot, path) {
                         try keepVersion(itemKey: itemKey(path), name: Self.name(path), place: Self.place(path),
                             at: operation.createdAt, device: operation.originDevice, content: bytes, now: now())
@@ -230,6 +262,7 @@ extension BackendCloudFolder {
                     if newerLocal != nil, !(try await mayRecordLocalNow()) { continue }
                     try await engine.projectRetainedVersion(sourceId: profile.sourceId, relative: path,
                         version: item.version, signer: signer, bytes: bytes)
+                    try crashPointForTests?("history:afterProjection")
                     if let newerLocal {
                         try rememberCurrentProjectHead(item, signer: signer, decided: played != nil)
                         try keepVersion(itemKey: itemKey(path), name: Self.name(path), place: Self.place(path),
@@ -266,6 +299,13 @@ extension BackendCloudFolder {
         }
         if recordsMissing > 0 {
             CloudSyncDiagnostics.shared.info("project file history: \(recordsMissing) files keep waiting, the record of their chosen version is missing")
+        }
+        // 31 Dec (row 23): these two passed by without a line. Each file is counted once per run; its row stays and is tried again.
+        if contentMissing > 0 {
+            CloudSyncDiagnostics.shared.info("project file history: \(contentMissing) files keep waiting, the content of their newest version is not in this Mac's store")
+        }
+        if noPlace > 0 {
+            CloudSyncDiagnostics.shared.info("project file history: \(noPlace) files keep waiting, their project folder cannot be written on this Mac now")
         }
         // The whole history was read and played: only a path that could not be placed yet still needs its order.
         if await projectBacklogWaits?(nil) == false {

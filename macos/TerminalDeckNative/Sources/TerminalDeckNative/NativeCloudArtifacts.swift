@@ -94,12 +94,15 @@ final class NativeCloudArtifacts {
     /// The page's rows as the store's entries: inside a registered project's folder only (never an outside file, never
     /// a folder that belongs to no project).
     static func entries(_ rows: [NativeArtifactsCatalogModel.Row], sessionNames: [String: String]) -> [CloudArtifactEntry] {
+        let shownNames = Dictionary(sessionNames.map { id, title in
+            (id, SessionNames.shown(given: NativeSessionNames.shared.names[id], own: title, rail: "", folder: nil))
+        }, uniquingKeysWith: { first, _ in first })
         let known = Set(NativePROJLabels.shared.projects.map(\.id)).subtracting([PROJProjects.independentID])
         return rows.compactMap { row in
             guard row.cloudPath == nil, !row.artifact.isOutside, known.contains(row.projectID) else { return nil }
             return CloudArtifactEntry(projectId: row.projectID, projectName: NativePROJLabels.shared.name(for: row.projectID), root: row.root,
                                       relPath: row.artifact.relPath, name: row.artifact.name,
-                                      madeBy: NativeArtifactsCatalogModel.madeBy(row, sessionNames: sessionNames),
+                                      madeBy: NativeArtifactsCatalogModel.madeBy(row, sessionNames: shownNames),
                                       createdAt: Int64(row.artifact.firstAt > 0 ? row.artifact.firstAt : row.artifact.lastAt))
         }
     }

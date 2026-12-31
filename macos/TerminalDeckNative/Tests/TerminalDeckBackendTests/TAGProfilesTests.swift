@@ -267,6 +267,9 @@ struct TAGProfilesTests {
         #expect(BackendTAGToolPolicy.filter(names, server: "deck-control", allowed: [], denied: []).isEmpty)
         #expect(BackendTAGToolPolicy.filter(names, server: "deck-control", allowed: ["mcp__deck-control"], denied: ["mcp__deck-control__browser_read"]) == ["browser.open", "browser_open"])
         #expect(BackendTAGToolPolicy.filter(names, server: "deck-control", allowed: ["mcp__deck-control__browser_read"], denied: ["mcp__deck-control"]).isEmpty)
+        for denied in ["browser.read", "browser_read", "mcp__deck-control__browser.read", "mcp__deck-control__browser_read"] {
+            #expect(BackendTAGToolPolicy.filter(names, server: "deck-control", allowed: nil, denied: [denied]) == ["browser.open", "browser_open"], "either spelling refuses both names")
+        }
         #expect(!BackendTAGToolPolicy.sessionNames(taskID: nil).contains("tasks.delegate"))
         let worker = BackendTAGToolPolicy.sessionNames(taskID: "local:worker")
         #expect(worker.contains("tasks.delegate"))

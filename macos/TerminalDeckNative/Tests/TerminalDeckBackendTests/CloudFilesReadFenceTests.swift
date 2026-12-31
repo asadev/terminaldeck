@@ -50,7 +50,7 @@ struct CloudFilesReadFenceTests {
         try s.folder(".claude/skills/file-link")
         try FileManager.default.createSymbolicLink(at: s.root.appendingPathComponent(".claude/skills/file-link/SKILL.md"),
                                                    withDestinationURL: s.outside.appendingPathComponent("SKILL.md"))
-        // A pipe (never blocks the read), a 2 GB file (sparse), a file with two hard names.
+        // A pipe (never blocks the read), a 2 GB file (sparse), and a file of his own with two names (read since 31 Dec).
         try s.folder(".claude/skills/pipe")
         #expect(mkfifo(s.root.appendingPathComponent(".claude/skills/pipe/SKILL.md").path, 0o644) == 0)
         try s.write(".claude/skills/big/SKILL.md", "")
@@ -64,10 +64,11 @@ struct CloudFilesReadFenceTests {
         func read(_ relative: String, listed: Bool = true) -> String? { Fence.read(root: s.root, relative: relative, listed: listed) }
         #expect(read("CLAUDE.md") == "# Rules\n")
         #expect(read(".claude/skills/deploy/SKILL.md") == "# Deploy\n")
+        #expect(read(".claude/skills/twice/SKILL.md") == "# Twice\n")
         for refused in [".claude/settings.local.json", "secrets.yaml", ".claude/skills/deploy/secrets.yaml", ".git/config",
                         ".claude/skills/deploy/mcp-servers.json", ".claude/skills/deploy/hooks/run.md",
                         ".claude/skills/linked/SKILL.md", ".claude/skills/file-link/SKILL.md", ".claude/skills/pipe/SKILL.md",
-                        ".claude/skills/big/SKILL.md", ".claude/skills/twice/SKILL.md", "../outside/SKILL.md", "/etc/hosts"] {
+                        ".claude/skills/big/SKILL.md", "../outside/SKILL.md", "/etc/hosts"] {
             #expect(read(refused) == nil, "\(refused)")
         }
         // A Cloud record alone never names a path to read: the local scan must have listed it.

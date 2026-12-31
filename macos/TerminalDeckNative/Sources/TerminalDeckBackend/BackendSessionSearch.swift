@@ -27,7 +27,7 @@ public actor BackendSessionSearchService {
     private struct QueryFailure: Error { let code: String, message: String }
     private static func parse(_ request: BackendSessionSearchRequest) throws -> Query {
         let text = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.utf16.count >= 2 else { throw QueryFailure(code: "query-too-short", message: "Type at least 2 characters.") }
+        guard !text.isEmpty else { throw QueryFailure(code: "query-too-short", message: "Type something to search for.") }
         guard text.utf16.count <= 4096 else { throw QueryFailure(code: "unsafe-regex", message: "The search query is too large.") }
         let options: NSRegularExpression.Options = request.caseSensitive ? [] : [.caseInsensitive]
         if request.regex {
@@ -56,6 +56,16 @@ public actor BackendSessionSearchService {
         guard !included.isEmpty else { throw QueryFailure(code: "query-too-short", message: "Add something to search for, not only exclusions.") }
         return Query(include: included, exclude: excluded)
     }
+    /// A literal cannot match decoded text when it is absent from the unescaped JSON line.
+    /// Escaped records and regular-expression searches still take the full decoder, preserving
+    /// Unicode escapes, newlines and quoted phrases. This avoids decoding large unrelated tool
+    /// records (and constructing timestamp formatters for them) on every keystroke.
+    static func needsDecoding(_ line: String, required: [NSRegularExpression]) -> Bool {
+        if line.contains("\\") || line.contains("\"tool_use\"") || line.contains("\"tool_result\"") { return true }
+        let range = NSRange(line.startIndex..., in: line)
+        return required.allSatisfy { $0.firstMatch(in: line, range: range) != nil }
+    }
+
     private struct Block { let role: BackendSessionSearchRole, text: String; let tool: String? }
     private static func blocks(_ raw: NativeRPCValue, roles: Set<String>) -> [Block] {
         guard raw["isMeta"].bool != true, let type = raw["type"].string else { return [] }
@@ -107,6 +117,7 @@ public actor BackendSessionSearchService {
             if seen.insert(file.path).inserted { all.append(file) }
         }
         all.sort { $0.modifiedAt > $1.modifiedAt }
+        let required = request.regex ? [] : query.include.map(\.regex)
         var hits: [NativeRPCValue] = [], opened = 0, bytes = 0, totalHits = 0, truncated = all.count > request.maxSessions, cancelled = false
         do {
             // One question for the whole search: in the shipped app it goes to the session helper.
@@ -116,9 +127,16 @@ public actor BackendSessionSearchService {
                 var local: [NativeRPCValue] = [], cwd = "", lineCount = 0
                 let scan = try await BackendUsageIO.lines(path: file.path, roots: roots, cancellation: cancellation, deadline: deadline) { line in
                     lineCount += 1
-                    guard line.contains("\"message\"") || line.contains("\"content\""), let raw = try? NativeRPCValue.parseJSON(Data(line.utf8)) else { return }
-                    if cwd.isEmpty { cwd = raw["cwd"].string ?? "" }
-                    let stamp = BackendUsageIO.timestamp(raw["timestamp"]), at = stamp > 0 ? stamp : file.modifiedAt, sidechain = raw["isSidechain"].bool == true
+                    guard line.contains("\"message\"") || line.contains("\"content\"") else { return }
+                    // Read cwd even in a nonmatching first record; later records may omit it.
+                    var first: NativeRPCValue?
+                    if cwd.isEmpty, line.contains("\"cwd\"") {
+                        first = try? NativeRPCValue.parseJSON(Data(line.utf8))
+                        cwd = first?["cwd"].string ?? ""
+                    }
+                    guard Self.needsDecoding(line, required: required),
+                          let raw = first ?? (try? NativeRPCValue.parseJSON(Data(line.utf8))) else { return }
+                    let sidechain = raw["isSidechain"].bool == true
                     for block in Self.blocks(raw, roles: roles) {
                         let range = NSRange(location: 0, length: block.text.utf16.count)
                         if query.exclude.contains(where: { $0.regex.firstMatch(in: block.text, range: range) != nil }) { continue }
@@ -133,6 +151,7 @@ public actor BackendSessionSearchService {
                             if found < rarest { rarest = found; anchor = first }
                         }
                         guard !missing, let anchor else { continue }
+                        let stamp = BackendUsageIO.timestamp(raw["timestamp"]), at = stamp > 0 ? stamp : file.modifiedAt
                         let weights: [String: Double] = ["user": 4, "assistant": 3, "thinking": 1.5, "tool": 1, "system": 0.75]
                         let source = Array(block.text.utf16)
                         func word(_ index: Int) -> Bool { guard source.indices.contains(index) else { return false }; let value = source[index]; return value == 95 || (48...57).contains(value) || (65...90).contains(value) || (97...122).contains(value) }

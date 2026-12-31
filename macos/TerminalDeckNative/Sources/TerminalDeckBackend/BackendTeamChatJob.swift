@@ -20,7 +20,7 @@ public struct BackendTeamChatJob: Codable, Equatable, Sendable {
         self.fromID = fromID; self.fromName = fromName; self.agentID = agentID; self.agentName = agentName
         self.title = title; self.taskID = taskID
     }
-    public var sessionTitle: String { fromName + " → " + agentName + " · " + title }
+    public var sessionTitle: String { title + " · " + fromName + " → " + agentName }
 }
 
 public struct BackendTeamChatRecord: Codable, Equatable, Sendable {

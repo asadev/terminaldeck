@@ -60,7 +60,6 @@ struct NativeBrowserStoreDepartment: View {
     @ViewBuilder private func page(_ model: NativeBrowserStoreModel) -> some View {
         let tools = model.tools.tools.filter { StoreRules.matches(BrowserStore.facets($0), filter) }
         VStack(alignment: .leading, spacing: 20) {
-            extensions(model)
             section(BrowserStore.builtInName) {
                 if !model.toolsProblem.isEmpty {
                     Text(model.toolsProblem).foregroundStyle(.red)
@@ -371,7 +370,7 @@ final class NativeBrowserStoreModel {
     var renameDraft = ""
 
     /// What the Store page counts and searches across departments (`onRows`).
-    var facetRows: [StoreFacets] { ext.extensions.map(BrowserStore.facets) + tools.tools.map(BrowserStore.facets) }
+    var facetRows: [StoreFacets] { tools.tools.map(BrowserStore.facets) }
     var rowsKey: [StoreFacets] { facetRows }
 
     private func call(_ channel: String, _ args: [Any?] = []) async throws -> CodingAIJSON {
@@ -392,8 +391,8 @@ final class NativeBrowserStoreModel {
     }
 
     func load() async {
+        // The Chromium extension host was retired on 4 Nov. Only the native browser tools remain.
         await loadTools()
-        await loadExtensions()
         loaded = true
     }
 

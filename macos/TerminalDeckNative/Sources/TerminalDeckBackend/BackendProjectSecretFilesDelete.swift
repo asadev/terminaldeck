@@ -87,10 +87,14 @@ final class BackendProjectSecretFilesDeleteState {
         var localMarks: [String: CloudDeleteMark]?
         var arrivalMigratedEpochs: Set<Int>? = []
         var arrivalMigrationPending: Bool?
+        /// 31 Dec: this holding keeps its large pieces by name (`BackendCloudKeptParts`); since when, and which app build made
+        /// it so. Nil: the form of every version up to 0.23.8, whole. That version reads this form too and leaves the field out.
+        var lightForm: LightForm?
+        struct LightForm: Codable { let at: Int64; let by: String }
         /// Entries skipped while reading (not stored).
         var skipped = 0
         enum CodingKeys: String, CodingKey {
-            case history, wireHeads, safety, newest, exchanged, exchangedAt, removals, republications, localRemovals, sendable, bin, deliberate, unplaced, byHand, arrivalOriginals, arrivalHeads, arrivalPublications, arrivalLegacyOperations, arrivalLegacyReceipts, arrivalTransactions, arrivalReceipts, arrivalReceived, arrivalVerifiedRemovals, arrivalVerifiedEntries, arrivalAcceptedPending, arrivalUntil, arrivalCatalogEntries, localMarks, arrivalMigratedEpochs, arrivalMigrationPending
+            case history, wireHeads, safety, newest, exchanged, exchangedAt, removals, republications, localRemovals, sendable, bin, deliberate, unplaced, byHand, arrivalOriginals, arrivalHeads, arrivalPublications, arrivalLegacyOperations, arrivalLegacyReceipts, arrivalTransactions, arrivalReceipts, arrivalReceived, arrivalVerifiedRemovals, arrivalVerifiedEntries, arrivalAcceptedPending, arrivalUntil, arrivalCatalogEntries, localMarks, arrivalMigratedEpochs, arrivalMigrationPending, lightForm
         }
         init() {}
         init(from decoder: Decoder) throws {
@@ -140,6 +144,7 @@ final class BackendProjectSecretFilesDeleteState {
             localMarks = try c.decodeIfPresent([String: CloudDeleteMark].self, forKey: .localMarks)
             arrivalMigratedEpochs = try c.decodeIfPresent(Set<Int>.self, forKey: .arrivalMigratedEpochs) ?? []
             arrivalMigrationPending = try c.decodeIfPresent(Bool.self, forKey: .arrivalMigrationPending)
+            lightForm = try? c.decode(LightForm.self, forKey: .lightForm)   // unread: the step is made again, nothing is lost
             self.skipped = skipped
         }
     }
@@ -157,13 +162,16 @@ final class BackendProjectSecretFilesDeleteState {
     var failSaves = false
     /// The two records hold the same secret for the same thing; only what rides beside it (a name) differs.
     private let sameSecret: ((CloudSecretRecord, CloudSecretRecord) -> Bool)?
-    init(root: URL, source: String, sameSecret: ((CloudSecretRecord, CloudSecretRecord) -> Bool)? = nil) {
-        self.root = root; self.source = source; self.sameSecret = sameSecret
+    /// Only for a store that seals the pieces of its files one by one (key files, private AI files); nil: always whole.
+    private let parts: BackendCloudKeptParts?
+    private var texts: BackendCloudKeptTexts?
+    init(root: URL, source: String, sameSecret: ((CloudSecretRecord, CloudSecretRecord) -> Bool)? = nil, parts: BackendCloudKeptParts? = nil) {
+        self.root = root; self.source = source; self.sameSecret = sameSecret; self.parts = parts
     }
 
     func use(_ keys: CloudSecretsStoreKeys?) {
         guard let keys else {
-            self.keys = nil; file = nil; held = Held(); db = nil; problem = false; notice = nil; arrivalDamaged = false
+            self.keys = nil; file = nil; held = Held(); db = nil; problem = false; notice = nil; arrivalDamaged = false; texts = nil
             return
         }
         let slot = keys.shared(Data(("delete-rule\n" + source).utf8))
@@ -171,6 +179,8 @@ final class BackendProjectSecretFilesDeleteState {
         if self.file == file, self.keys != nil { return }
         let retiredOriginals = self.keys.map { $0.epoch != keys.epoch } == true && !(held.arrivalOriginals ?? [:]).isEmpty
         self.keys = keys; self.file = file; held = Held(); db = nil; problem = false; notice = nil; arrivalDamaged = false
+        texts = parts?.texts(keys)
+        var found = false
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         } catch { problem = true; return }
@@ -192,7 +202,8 @@ final class BackendProjectSecretFilesDeleteState {
         // one starts; single entries that cannot be read are skipped. Neither ever looks like "locked".
         do {
             if let data = try BackendAccountFiles.boundedRead(file, maximum: Int.max) {
-                held = try JSONDecoder().decode(Held.self, from: AES.GCM.open(AES.GCM.SealedBox(combined: data), using: keys.local))
+                held = try Self.open(data, keys: keys, texts: texts)
+                found = true
                 if held.skipped > 0 { notice = BackendProjectSecretFilesWords.binDamaged }
             } else if retiredOriginals {
                 try db?.run("INSERT OR REPLACE INTO arrival_control(key,value) VALUES('originals-unavailable','1')")
@@ -212,6 +223,7 @@ final class BackendProjectSecretFilesDeleteState {
         var places = Set(held.newest.keys).union(held.removals.keys)
         for row in held.bin.values { places.insert(row.item.id) }
         for place in places { try? mutateState { try $0.clearIntent(at: place) } }
+        settleForm(found: found)
     }
     /// Reopen only epoch slots authenticated by this account's existing content owner. Old
     /// ciphertext and raw references remain in place; migration never collects or re-seals raw bytes.
@@ -223,8 +235,7 @@ final class BackendProjectSecretFilesDeleteState {
             let slot = key.shared(Data(("delete-rule\n" + source).utf8))
             let path = root.appendingPathComponent(slot + ".sealed")
             guard let bytes = try BackendAccountFiles.boundedRead(path, maximum: Int.max) else { continue }
-            var snapshot = try JSONDecoder().decode(Held.self,
-                from: AES.GCM.open(AES.GCM.SealedBox(combined: bytes), using: key.local))
+            var snapshot = try Self.open(bytes, keys: key, texts: parts?.texts(key))
             guard snapshot.skipped == 0 else { throw CloudFailure.unavailable }
             if snapshot.localMarks == nil {
                 snapshot.localMarks = try Self.arrivalReadMarks(root.appendingPathComponent(slot + ".sqlite"))
@@ -383,6 +394,7 @@ final class BackendProjectSecretFilesDeleteState {
                 merged.arrivalTransactions?[group] = nil
             }
         }
+        merged.lightForm = before.lightForm   // of the current file, never of an older one
         merged.arrivalMigratedEpochs = (before.arrivalMigratedEpochs ?? []).union(pending.map(\.0))
         merged.arrivalMigrationPending = true
         held = merged
@@ -496,7 +508,8 @@ final class BackendProjectSecretFilesDeleteState {
         try ready()
         unsaved = true
         guard !failSaves else { throw CloudFailure.unavailable }
-        guard let keys, let file, let combined = try AES.GCM.seal(JSONEncoder().encode(held), using: keys.local).combined else { throw CloudFailure.secretsLocked }
+        guard let keys, let file else { throw CloudFailure.secretsLocked }
+        let combined = try Self.sealed(held, keys: keys, texts: texts)
         try BackendArrivalW3Keys.withCurrentOwnerMutation {
             try BackendArrivalW3Keys.keeperLease?.require(BackendArrivalB9KeeperTransactions.expected)
             try BackendProjectSecretFilesStore.writePrivate(combined, to: file, root: root)
@@ -523,6 +536,143 @@ final class BackendProjectSecretFilesDeleteState {
         }
         return total == count && hasher.finalize() == expected
     }
+    // MARK: Large pieces by name (memory at rest, 31 Dec 2026)
+
+    private static func open(_ data: Data, keys: CloudSecretsStoreKeys, texts: BackendCloudKeptTexts?) throws -> Held {
+        let decoder = JSONDecoder()
+        if let texts { decoder.userInfo[CloudSecretRecord.textsKey] = texts }
+        return try decoder.decode(Held.self, from: AES.GCM.open(AES.GCM.SealedBox(combined: data), using: keys.local))
+    }
+    /// In the old form every record is written whole: a light one is read from its piece first, and when that fails nothing
+    /// is written.
+    private static func sealed(_ held: Held, keys: CloudSecretsStoreKeys, texts: BackendCloudKeptTexts?) throws -> Data {
+        let encoder = JSONEncoder()
+        if held.lightForm != nil, let texts { encoder.userInfo[CloudSecretRecord.textsKey] = texts }
+        guard let combined = try AES.GCM.seal(encoder.encode(held), using: keys.local).combined else { throw CloudFailure.secretsLocked }
+        return combined
+    }
+    /// The build this app is (tests set another one), and this Mac's own clock.
+    var build = ["CFBundleShortVersionString", "CFBundleVersion"].map { Bundle.main.infoDictionary?[$0] as? String ?? "" }.joined(separator: " ")
+    var wall: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    /// Tests: told the name of each step of the move before it is made; an error stands for that step failing.
+    @TaskLocal static var moveStep: (@Sendable (String) throws -> Void)?
+    /// A file of this name in the folder: the holding is written in the old form again, whole, and stays so (the way back).
+    static let wholeFormFile = "whole-form"
+    static let oldFormSuffix = ".before-light"
+    private static let newFormSuffix = ".new-form"
+    private static let day: Int64 = 86_400_000
+
+    /// After the holding was read. `found`: there was a file. The old form stays in use whenever this cannot be done.
+    private func settleForm(found: Bool) {
+        guard parts != nil, let file else { return }
+        sweepOldForms(except: file)
+        if FileManager.default.fileExists(atPath: root.appendingPathComponent(Self.wholeFormFile).path) {
+            guard let form = held.lightForm else { return }
+            held.lightForm = nil
+            do {
+                try saveNow()
+                unlink(file.path + Self.oldFormSuffix)
+                CloudSyncDiagnostics.shared.info("private files of " + source + ": written in the old form again, whole")
+            } catch {
+                held.lightForm = form; unsaved = false
+                CloudSyncDiagnostics.shared.info("private files of " + source + ": the old form could not be written again (" + CloudSecretsLog.cause(error) + "); the new one stays in use")
+            }
+            return
+        }
+        if held.lightForm == nil {
+            if found { moveToLightForm(file) } else { held.lightForm = .init(at: wall(), by: build) }
+        }
+        letOldFormGo()
+    }
+    /// The step from the old form to the new one, once per file. Nothing his is changed before the new file was written
+    /// beside the old one, opened again and compared with it; then the old file gets a second name and the new one its place.
+    private func moveToLightForm(_ file: URL) {
+        guard let keys, let texts else { return }
+        let read = held, beside = URL(fileURLWithPath: file.path + Self.newFormSuffix), old = file.path + Self.oldFormSuffix
+        var step = ""
+        func at(_ name: String) throws { step = name; try Self.moveStep?(name) }
+        do {
+            try at("reading the pieces back")
+            var before = read, lost = 0
+            for (id, record) in read.newest where BackendCloudKeptParts.withoutText(record) {
+                let found = BackendCloudKeptParts.found(record, keys: keys, texts: texts)
+                if found == nil { lost += 1 }
+                before.newest[id] = found
+            }
+            var next = before, light = 0, inside = 0
+            for (id, record) in before.newest {
+                let made = BackendCloudKeptParts.light(record, keys: keys, texts: texts)   // opens the piece and compares it
+                if made.kept != nil { light += 1 }
+                else if (made.payload.raw[CloudSecretKept.field].string?.utf8.count ?? 0) >= BackendCloudKeptParts.smallest { inside += 1 }
+                next.newest[id] = made
+            }
+            next.lightForm = .init(at: wall(), by: build)
+            try at("writing the new form beside the old file")
+            try BackendProjectSecretFilesStore.writePrivate(Self.sealed(next, keys: keys, texts: texts), to: beside, root: root)
+            try at("reading the new form back")
+            guard let bytes = try BackendAccountFiles.boundedRead(beside, maximum: Int.max) else { throw CloudFailure.unavailable }
+            guard try Self.same(Self.open(bytes, keys: keys, texts: texts), before) else { throw CloudFailure.checksumMismatch }
+            try at("keeping the old file")
+            let naming = old + ".naming"
+            unlink(naming)
+            guard link(file.path, naming) == 0, rename(naming, old) == 0 else { throw CloudFailure.unavailable }
+            unlink(naming)   // both names were the same file already (a stop in the middle of an earlier try)
+            try BackendCloudBrainMemoryHash.synchronizeDirectory(root)
+            try at("putting the new form in its place")
+            guard rename(beside.path, file.path) == 0 else { throw CloudFailure.unavailable }
+            held = next
+            CloudSyncDiagnostics.shared.info("private files of " + source + ": \(light) pieces are kept in their own sealed files now, \(inside) stay inside"
+                + (lost > 0 ? ", \(lost) had no piece left" : "") + "; the old file is kept beside")
+            try? BackendCloudBrainMemoryHash.synchronizeDirectory(root)
+        } catch {
+            unlink(beside.path)
+            var one = stat(), two = stat()
+            if lstat(old, &one) == 0, lstat(file.path, &two) == 0, one.st_ino == two.st_ino { unlink(old) }   // only the second name
+            CloudSyncDiagnostics.shared.info("private files of " + source + ": the new form was not taken, " + step + " failed ("
+                + CloudSecretsLog.cause(error) + "); the old form stays in use")
+        }
+    }
+    /// Everything the two hold is the same: the records one by one (a light one by its text's hash), the rest written out.
+    private static func same(_ back: Held, _ before: Held) throws -> Bool {
+        guard back.skipped == 0, back.newest.count == before.newest.count,
+              before.newest.allSatisfy({ back.newest[$0.key] == $0.value }) else { return false }
+        func sets(_ held: Held) -> [Set<String>] { [held.sendable, held.deliberate, held.unplaced, held.byHand].map { $0 ?? [] } }
+        guard sets(back) == sets(before), (back.arrivalMigratedEpochs ?? []) == (before.arrivalMigratedEpochs ?? []) else { return false }
+        func rest(_ held: Held) throws -> Data {
+            var rest = held
+            rest.newest = [:]; rest.lightForm = nil
+            rest.sendable = nil; rest.deliberate = nil; rest.unplaced = nil; rest.byHand = nil; rest.arrivalMigratedEpochs = nil
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return try encoder.encode(rest)
+        }
+        return try rest(back) == rest(before)
+    }
+    /// The old file is the way back for one version: it goes when a later build has read the new form and a week has passed,
+    /// after 30 days in any case, and at once when something is gone from the Bin for good (it would still hold it).
+    private func letOldFormGo(now: Bool = false) {
+        guard let form = held.lightForm, let file else { return }
+        let age = wall() - form.at
+        guard now || age >= 30 * Self.day || (form.by != build && age >= 7 * Self.day) else { return }
+        let old = file.path + Self.oldFormSuffix
+        if unlink(old) == 0 { CloudSyncDiagnostics.shared.info("private files of " + source + ": the old file is removed, the new form is the only one") }
+        else if errno != ENOENT { CloudSyncDiagnostics.shared.info("private files of " + source + ": the old file could not be removed (error \(errno))") }
+    }
+    /// The same for the old file of a key that is not used any more: nobody opens that holding again.
+    private func sweepOldForms(except file: URL) {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+            where name.hasSuffix(Self.oldFormSuffix) && !name.hasPrefix(file.lastPathComponent) {
+            var info = stat()
+            let path = root.appendingPathComponent(name).path
+            if lstat(path, &info) == 0, wall() - Int64(info.st_ctimespec.tv_sec) * 1000 >= 30 * Self.day { unlink(path) }
+        }
+    }
+    /// A large piece that lies sealed in its own file is not kept in memory as well.
+    private func lighten(_ record: CloudSecretRecord) -> CloudSecretRecord {
+        guard let keys, let texts else { return record }
+        return BackendCloudKeptParts.light(record, keys: keys, texts: texts)
+    }
+
     /// Sealed saves made (tests count them).
     private(set) var saves = 0
     func arrivalOriginal(_ record: CloudSecretRecord, deviceId: String, epoch: Int,
@@ -538,7 +688,7 @@ final class BackendProjectSecretFilesDeleteState {
         let identity = BackendArrivalKeys.Identity(recordId: prior?.identity.recordId ?? (source == BackendCloudBrowserPasswordsDomain.source ? record.recordId : record.sourceId + ":" + record.recordId),
             versionId: UUID().uuidString.lowercased(), parents: prior.map { [$0.identity.versionId] } ?? [],
             originDeviceId: deviceId, modifiedAt: 0)
-        let made = BackendArrivalW3Keys.Logical(record: record, identity: identity, keyEpoch: epoch, file: file)
+        let made = BackendArrivalW3Keys.Logical(record: try record.whole(), identity: identity, keyEpoch: epoch, file: file)
         try arrivalAdopt(made)
         try arrivalActivate(made)
         return made
@@ -554,6 +704,9 @@ final class BackendProjectSecretFilesDeleteState {
         }
         rows.append(original)
         let previous = held
+        if original.record.kept != nil {   // an original is held whole, whatever becomes of the piece
+            rows[rows.count - 1] = .init(record: try original.record.whole(), identity: original.identity, keyEpoch: original.keyEpoch, file: original.file)
+        }
         held.arrivalOriginals?[original.record.recordId] = rows
         do { try save() } catch { held = previous; throw error }
     }
@@ -823,9 +976,17 @@ final class BackendProjectSecretFilesDeleteState {
     func remember(_ record: CloudSecretRecord) throws {
         try ready()
         let id = record.recordId
-        if held.newest[id] == record { return }
+        if let known = held.newest[id], known == record {
+            // The same value, now light (or in this key's pieces): nothing to write for it.
+            if texts != nil, known.kept == nil || known.kept?.texts.place != texts?.place {
+                let light = lighten(record)
+                if light.kept != nil { held.newest[id] = light }
+            }
+            return
+        }
+        let record = lighten(record)
         if let old = held.newest[id] {
-            let mark = Version(version: try version(old), digest: try fingerprint(old), fileMark: old.payload.raw["mark"].string)
+            let mark = try earlier(old)
             if !(held.history[id] ?? []).contains(mark) { held.history[id, default: []].append(mark) }
             // Changed content is an ordinary edit again: it goes out in the old form (decision 6).
             let before = old.payload.raw["mark"].string, after = record.payload.raw["mark"].string
@@ -839,11 +1000,23 @@ final class BackendProjectSecretFilesDeleteState {
         held.wireHeads?[id] = nil
         try save()
     }
+    /// The replaced value as J-7 remembers it. A light one whose piece is gone or damaged is remembered without its
+    /// fingerprint: the new value must not wait for a text nobody has any more.
+    private func earlier(_ old: CloudSecretRecord) throws -> Version {
+        let mark = old.payload.raw["mark"].string
+        do { return .init(version: try version(old), digest: try fingerprint(old), fileMark: mark) }
+        catch {
+            guard let kept = old.kept, (try? old.whole()) == nil else { throw error }
+            CloudSyncDiagnostics.shared.info("private files of " + source + ": a replaced piece could not be read (" + CloudSecretsLog.cause(error) + "); the new one is kept")
+            return .init(version: held.wireHeads?[old.recordId] ?? "unread-" + kept.sha256, digest: nil, fileMark: mark)
+        }
+    }
     /// The same sealed holding, before a J-7 replacement or an ordinary incoming replacement. Not a second
     /// credential store and never a tool-readable history. A person's Bin purge also removes its matching copies.
     /// Decision 8: only the newest `safetyPerItem` per item and `safetyInAll` in all are kept.
     func keepSafety(_ record: CloudSecretRecord, at: Int64) throws {
         try ready()
+        let record = try record.whole()   // a safety copy holds its own bytes
         var kept = held.safety ?? [:]
         kept[try fingerprint(record)] = .init(record: record, at: at)
         for (_, rows) in Dictionary(grouping: kept, by: { $0.value.record.recordId }) where rows.count > Self.safetyPerItem {
@@ -983,6 +1156,7 @@ final class BackendProjectSecretFilesDeleteState {
         try ready()
         guard UUID(uuidString: actor.group) != nil, actor.at > 0, actor.at <= Self.latestAt else { throw CloudDeleteRuleError.invalidState }
         let intent = actor.intent(place: record.recordId, scope: scope)
+        let record = try record.whole()   // the Bin and the removal hold their own bytes, as always
         let before = held
         var fields: [String: String] = [:]
         CloudDeleteTravel.write(intent, into: &fields)
@@ -1112,6 +1286,7 @@ final class BackendProjectSecretFilesDeleteState {
     /// the first moment it is known.
     func expire(now: Int64?) throws {
         try ready()
+        letOldFormGo()
         guard let now, now > 0 else { return }
         var filled = false
         let expired = Set((held.arrivalUntil ?? [:]).filter { $0.value <= now }.keys)
@@ -1187,6 +1362,7 @@ final class BackendProjectSecretFilesDeleteState {
             }
         }
         try save()
+        if !gone.isEmpty { letOldFormGo(now: true) }
     }
     func marks() throws -> [CloudDeleteMark] {
         try ready()
@@ -1322,7 +1498,8 @@ public actor BackendProjectSecretFilesSavedDeleteOwner: CloudImportRetryReadines
                 return mine == theirs
             }
         }
-        keeper = .init(root: stateRoot.appendingPathComponent("sealed-bin", isDirectory: true), source: store.sourceId, sameSecret: sameSecret)
+        keeper = .init(root: stateRoot.appendingPathComponent("sealed-bin", isDirectory: true), source: store.sourceId, sameSecret: sameSecret,
+            parts: (store as? BackendCloudLooseKeyFiles)?.keptParts)
     }
     public func use(keys: CloudSecretsStoreKeys?) async {
         if keys != nil {

@@ -329,6 +329,31 @@ extension CloudSyncTests {
     XCTAssertNil(forgotten)
   }
 
+  /// 31 Dec, T9: folders on again. The service hears it at the next fetch, also when this Mac's list is not due or cannot
+  /// be made yet; until it has heard it, the word "off" is not forgotten here.
+  func testSpaceProjectFoldersOnAgainAreSaidAtOnceAndUntilTheServiceHeardIt() async throws {
+    let mac = try await spaceMac(owner: false), feed = mac.service.feed
+    try await commit([spaceOp("a")], as: mac.other, on: feed, then: mac.me)
+    await mac.engine.setProjectFoldersSwitchedOff { true }
+    _ = try await mac.engine.pull()
+    let tomorrow = CloudSyncBytes.now() + CloudSpaceDue.day - 60_000
+    try mac.store.set(CloudSpaceDue.key, CloudSpaceDue(nextAt: tomorrow, taken: true))
+    await mac.engine.setProjectFoldersSwitchedOff { false }
+    try await mac.engine.register(adapter: mac.owner)
+    await mac.service.fail(.unavailable)
+    _ = try await mac.engine.pull()
+    let kept: CloudSpaceDue? = try mac.store.value(CloudSpaceDue.offKey)
+    XCTAssertNotNil(kept, "not heard yet: said again")
+    await mac.service.fail(nil); await mac.service.forget()
+    for _ in 0..<2 { _ = try await mac.engine.pull() }
+    let said = await mac.service.said
+    XCTAssertEqual(said.map(\.state), ["level"], "once, and it reaches no pack")
+    XCTAssertEqual(said.first?.through, .zero)
+    let forgotten: CloudSpaceDue? = try mac.store.value(CloudSpaceDue.offKey), list: CloudSpaceDue? = try mac.store.value(CloudSpaceDue.key)
+    XCTAssertNil(forgotten)
+    XCTAssertEqual(list?.nextAt, tomorrow, "the list keeps its own day")
+  }
+
   /// A Mac with a pack of project files still waiting is not level: it says nothing until that pack is taken.
   func testSpaceIsNotNamedWhileProjectFilesWait() async throws {
     let mac = try await spaceMac(owner: false), feed = mac.service.feed
@@ -511,6 +536,61 @@ extension CloudSyncTests {
     for _ in 0..<2 { await mac.engine.debugAllowProjectHeadsPublish(); _ = try await mac.engine.pull() }
     lists = await mac.service.lists.map { $0.map(\.version) }
     XCTAssertEqual(lists, [files[2...3].map(\.version), files[0...1].map(\.version)])
+  }
+
+  /// 31 Dec (row 26): a refusal that passes by itself is tried again after the back-off, not at the round of 8 hours later.
+  func testListsAPassingRefusalIsTriedAgainAndStopsNobodyForGood() async throws {
+    let (mac, files) = try await listedMac(4)
+    let ahead = CloudFailure.remote(.init(code: "baseline_changed", message: "Later.", retryable: false, requestId: "r"))
+    await mac.service.refuseLists([ahead])
+    _ = try await mac.engine.pull()
+    var tries = await mac.service.listTries
+    XCTAssertEqual(tries, 1, "nothing after it before the back-off")
+    await mac.engine.debugAllowProjectHeadsPublish()
+    _ = try await mac.engine.pull()
+    var lists = await mac.service.lists.map { $0.map(\.version) }
+    XCTAssertEqual(lists, [files[0...1].map(\.version), files[2...3].map(\.version)])
+    // One that never passes: after three tries it waits alone and the others go up.
+    let more = [try await currentFile("g1", on: mac), try await currentFile("g2", on: mac), try await currentFile("g3", on: mac)]
+    await mac.owner.holdCurrent(more)
+    await mac.service.forgetLists(); await mac.engine.projectFilesJoined()
+    await mac.service.refuseLists([ahead, ahead, ahead, ahead])
+    for _ in 0..<4 { await mac.engine.debugAllowProjectHeadsPublish(); _ = try await mac.engine.pull() }
+    lists = await mac.service.lists.map { $0.map(\.version) }; tries = await mac.service.listTries
+    XCTAssertEqual(lists, [[more[2].version]])
+    let round: CloudProjectHeadsRound? = try mac.store.value(CloudProjectHeadsRound.key)
+    XCTAssertLessThanOrEqual(try XCTUnwrap(round).nextAt, CloudSyncBytes.now() + CloudSpaceDue.soon)
+  }
+
+  /// His Cloud began anew in the middle of a round: what had gone up before goes up again, into the new list.
+  func testListsACloudThatBeganAnewDuringARoundGetsEveryFile() async throws {
+    let (mac, files) = try await listedMac(5)
+    await mac.engine.debugRequestSend()
+    _ = try await mac.engine.pull()
+    let first = await mac.service.lists.count
+    XCTAssertEqual(first, 1)
+    await mac.service.forgetLists()
+    for _ in 0..<4 { _ = try await mac.engine.pull() }
+    let all = await mac.service.lists.flatMap { $0 }.map(\.version)
+    XCTAssertEqual(all, files.map(\.version))
+  }
+
+  /// A network that fails while the names go up costs the sending, not the count.
+  func testSpaceAFailedSendingKeepsTheCount() async throws {
+    let mac = try await spaceMac(), feed = mac.service.feed
+    let old = try [spaceOp("a")], new = try [spaceOp("a")]
+    try await commit(old, as: mac.other, on: feed, then: mac.me)
+    try await commit(new, as: mac.other, on: feed, then: mac.me)
+    await mac.owner.hold([.init(versions: [new.map(\.opId), old.map(\.opId)])])
+    try mac.store.set(CloudSpaceDue.key, CloudSpaceDue(nextAt: 0, taken: true))
+    await mac.service.fail(.unavailable)
+    _ = try await mac.engine.pull()
+    let asked = await mac.owner.asked
+    await mac.service.fail(nil); await mac.service.forget()
+    try mac.store.set(CloudSpaceDue.key, CloudSpaceDue(nextAt: 0, taken: true))
+    _ = try await mac.engine.pull()
+    let said = await mac.service.said.map(\.packs), again = await mac.owner.asked
+    XCTAssertEqual(said, [["1"]]); XCTAssertEqual(again, asked)
   }
 
   /// The count of the packs that may go stops for his own work and goes on in the next turn; it never begins anew.

@@ -110,7 +110,7 @@ final class SettingsWindow2Tests: XCTestCase {
         XCTAssertEqual(NativeDevicesSettings.shown(rows, open: true), rows)
         XCTAssertEqual(NativeDevicesSettings.moreTitle(rows.count - NativeDevicesSettings.firstRows), "Show 2 more")
         XCTAssertEqual(NativeDevicesSettings.secondLine(rows[0]), "This Mac")
-        XCTAssertEqual(NativeDevicesSettings.secondLine(rows[2], now: now), "Active now", "the name says MacBook Pro already")
+        XCTAssertEqual(NativeDevicesSettings.secondLine(rows[2], now: now), "On", "the name says MacBook Pro already")
         XCTAssertEqual(NativeDevicesSettings.kindWord(rows[0]), "Mac mini")
         XCTAssertEqual(NativeDeviceModel.of(rows[0]), .macMini)
         XCTAssertEqual(NativeDevicesSettings.kindWord(rows.first { $0.name == "Pixel 8" }!), "Android phone")

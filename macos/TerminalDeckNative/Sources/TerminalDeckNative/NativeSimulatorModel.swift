@@ -290,7 +290,13 @@ final class NativeSimulatorModel {
                 bridge.on("session:created") { [weak self] _ in Task { await self?.loadSessions() } },
                 bridge.on("session:exit") { [weak self] _ in Task { await self?.loadSessions() } },
             ]
-            if !inPage { startListLoop() }
+            if !inPage {
+                subscriptions.append(bridge.on("devices:changed") { [weak self] _ in
+                    guard let self, self.device == nil || self.deviceRail, self.windowsCanBeSeen() else { return }
+                    Task { await self.refresh() }
+                })
+                startListLoop()
+            }
             Task { await loadSessions() }
         }
         if let device {
@@ -348,11 +354,15 @@ final class NativeSimulatorModel {
                     }
                 }
                 let changing = !self.busy.isEmpty || (self.list?.isChanging ?? false)
-                let wait: Double = self.list == nil ? 1 : (changing ? 2 : 10)
-                try? await Task.sleep(for: .seconds(wait))
+                try? await Task.sleep(for: .seconds(Self.listWait(read: self.list != nil, changing: changing)))
             }
         }
     }
+
+    /// Seconds to the next look. Simulators and emulators say themselves when they change (`devices:changed`); the quiet
+    /// minute is for a phone on a cable, which nothing tells about (31 Dec 2026: every 10 seconds, six commands each,
+    /// for as long as a phone panel was open).
+    nonisolated static func listWait(read: Bool, changing: Bool) -> Double { !read ? 1 : changing ? 2 : 60 }
 
     private func windowsCanBeSeen() -> Bool {
         NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }

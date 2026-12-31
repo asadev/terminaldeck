@@ -24,9 +24,13 @@ public enum BackendCloudInstructionSecrets {
     }
     /// Classification is reused while the disk identity, size and both times
     /// agree. An idle capture does not re-read and re-scan every skill asset.
+    /// SV4: also for his own file with more than one name (Claude keeps its edit history so: 522 files, 5.8 MB, read again
+    /// at every look). A write through another name and a name added or removed move the file's times, so they are seen.
     public actor Inventory {
         private var cache: [String: Cached] = [:]
         private var saidUnreadable = 0
+        /// How many files the next look answers without reading them, while they stay as they are.
+        var kept: Int { cache.count }
         public init() {}
         public func files(places: [BackendCloudBootFilesPlace], hootRoot: URL, home: URL? = nil) throws -> [String] {
             var unreadable = 0
@@ -45,6 +49,19 @@ public enum BackendCloudInstructionSecrets {
         var cache: [String: Cached] = [:], unreadable = 0
         return try scan(places: places, hootRoot: hootRoot, home: home, cache: &cache, unreadable: &unreadable)
     }
+    private static func keyNamed(_ relative: String) -> Bool {
+        let name = (relative as NSString).lastPathComponent.lowercased()
+        return CloudBootFilesRules.neverTravels(name) || name == ".env" || name.hasPrefix(".env.")
+    }
+    /// The rules that ask only the kind of place and the path.
+    private static func mayHold(kind: CloudBootFilesPlaceKind, relative: String) -> Bool {
+        guard !CloudBootFilesRules.appsOwn(kind: kind, relative: relative),
+            !CloudBootFilesRules.settingsFile(kind: kind, relative: relative) else { return false }
+        let name = (relative as NSString).lastPathComponent.lowercased()
+        if name.contains(".local.") || name.hasSuffix(".local") { return false }
+        if [".lock", ".pid", ".sock", ".socket"].contains(where: name.hasSuffix) { return false }
+        return keyNamed(relative) || CloudBootFilesRules.refusal(kind: kind, relative: relative) == nil
+    }
     private static func scan(places: [BackendCloudBootFilesPlace], hootRoot: URL, home: URL?, cache: inout [String: Cached], unreadable: inout Int) throws -> [String] {
         var result: [String] = []
         for place in places where place.kind != .project || place.chosen {
@@ -62,21 +79,17 @@ public enum BackendCloudInstructionSecrets {
                 include: CloudBootFilesRules.patterns(place.kind), exclude: excludes, projection: .archiveOnly("sealed instructions")))
             guard walk.reliable else { throw CloudFailure.unavailable }
             for relative in walk.files {
-                guard !CloudBootFilesRules.appsOwn(kind: place.kind, relative: relative),
-                    !CloudBootFilesRules.settingsFile(kind: place.kind, relative: relative) else { continue }
-                let name = (relative as NSString).lastPathComponent.lowercased()
-                if name.contains(".local.") || name.hasSuffix(".local") { continue }
-                if [".lock", ".pid", ".sock", ".socket"].contains(where: name.hasSuffix) { continue }
-                let named = CloudBootFilesRules.neverTravels(name) || name == ".env" || name.hasPrefix(".env.")
-                guard named || CloudBootFilesRules.refusal(kind: place.kind, relative: relative) == nil else { continue }
+                let local = place.root.path + "/" + relative, slot = place.kind.rawValue + "\u{0}" + local
+                let held = cache[slot]
+                // Idle load (31 Dec): a file with a kept answer passed these rules before; they speak of its kind and path only.
+                if held == nil, !mayHold(kind: place.kind, relative: relative) { continue }
                 // fix9 C38: a key file inside a project folder belongs to key-files (it walks every project folder); one
                 // file kept as two Cloud items came back after an "Everywhere" delete of either.
                 if place.kind == .project, BackendArrivalKeys.keyFilesClaim(relative: relative, root: place.root) { continue }
-                let local = place.root.appendingPathComponent(relative).path
                 var info = stat()
-                let stamped = lstat(local, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && info.st_nlink == 1
+                let stamped = lstat(local, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && BackendCloudBootFilesDisk.oneName(info)
                 let stamp = BackendCloudBootFilesLooks.Stamp(info)
-                if stamped, let known = cache[local], known.stamp == stamp {
+                if stamped, let known = held, known.stamp == stamp {
                     if known.secret { result.append(local) }
                     continue
                 }
@@ -87,10 +100,10 @@ public enum BackendCloudInstructionSecrets {
                 // deleted); before, one such file stopped every private file from travelling.
                 case .blocked: unreadable += 1; continue
                 case .file(let bytes):
-                    let secret = named || CloudBootFilesRules.privateWork(kind: place.kind, relative: relative) || BackendCloudBootFilesDisk.setupHoldsSecret(kind: place.kind, relative: relative, bytes: bytes)
+                    let secret = keyNamed(relative) || CloudBootFilesRules.privateWork(kind: place.kind, relative: relative) || BackendCloudBootFilesDisk.setupHoldsSecret(kind: place.kind, relative: relative, bytes: bytes)
                     var after = stat()
                     if stamped, lstat(local, &after) == 0, BackendCloudBootFilesLooks.Stamp(after) == stamp {
-                        cache[local] = Cached(stamp: stamp, secret: secret)
+                        cache[slot] = Cached(stamp: stamp, secret: secret)
                     }
                     if secret { result.append(local) }
                 }
@@ -107,6 +120,9 @@ public enum BackendCloudInstructionSecrets {
             for relative in [".gitconfig", ".config/gh/config.yml"] {
                 switch BackendCloudBootFilesDisk.read(root: home, relative: relative) {
                 case .file: result.append(home.appendingPathComponent(relative).path)
+                // 31 Dec: a dotfiles manager's ~/.gitconfig is a link; the file behind it travels (`linkLook`).
+                case .blocked("link") where BackendCloudLooseKeyFiles.fileBehind(link: home.appendingPathComponent(relative).path) != nil:
+                    result.append(home.appendingPathComponent(relative).path)
                 case .absent, .blocked("unreachable"), .blocked("link"): break
                 case .blocked: unreadable += 1
                 }

@@ -46,12 +46,13 @@ public struct BackendCompositionDeckToolsAppSmallDoors: BackendDeckToolsAppSmall
 ///  - `list`:    nil when no app window is open; otherwise ui-bridge.ts UiListing
 ///               `{ commands: [{ id, title, group?, enabled? }], sessions: [{ id, title }], sections: [String] }`.
 ///  - `perform`: (kind ∈ run|focus|settings, target) → nil when no window; otherwise
-///               ui-bridge.ts UiAnswer `{ ok: true, did }` or `{ ok: false, why }`.
+///               ui-bridge.ts UiAnswer `{ ok: true, did }` or `{ ok: false, why }`. 31 Dec: `seen: false` beside
+///               `did` when the window took it and nothing on screen changed.
 /// Strings are arguments, never evaluated code. The answer is copied field by
 /// field (ui-bridge.ts:92), so nothing else the window holds can leave in it.
 public struct BackendCompositionDeckToolsAppUI: BackendDeckToolsAppUIService, Sendable {
     public typealias List = @Sendable () async throws -> NativeRPCValue?
-    public typealias Perform = @Sendable (_ kind: String, _ target: String) async throws -> NativeRPCValue?
+    public typealias Perform = @Sendable (_ kind: String, _ target: String, _ thisComputerOnly: Bool) async throws -> NativeRPCValue?
     private let listing: List
     private let dispatch: Perform
 
@@ -75,11 +76,12 @@ public struct BackendCompositionDeckToolsAppUI: BackendDeckToolsAppUIService, Se
         return BackendDeckToolsSupport.object([("commands", .array(commands)), ("sessions", .array(sessions)), ("sections", .array(sections))])
     }
 
-    public func perform(kind: String, target: String) async throws -> NativeRPCValue? {
+    public func perform(kind: String, target: String, thisComputerOnly: Bool) async throws -> NativeRPCValue? {
         guard ["run", "focus", "settings"].contains(kind) else { throw BackendDeckToolsArgs.bad("action must be \"run\", \"focus\" or \"settings\"") }
-        guard let raw = try await dispatch(kind, target), raw != .null, raw != .missing else { return nil }
+        guard let raw = try await dispatch(kind, target, thisComputerOnly), raw != .null, raw != .missing else { return nil }
         guard let ok = raw["ok"].bool, let text = raw[ok ? "did" : "why"].string else { throw Self.malformed }
-        return BackendDeckToolsSupport.object([("ok", .bool(ok)), (ok ? "did" : "why", .string(text))])
+        let answer = BackendDeckToolsSupport.object([("ok", .bool(ok)), (ok ? "did" : "why", .string(text))])
+        return ok && raw["seen"].bool == false ? answer.setting("seen", .bool(false)) : answer
     }
 
     /// An answer in no shape the bridge defines is an explicit failure, never "no window".

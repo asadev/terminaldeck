@@ -8,9 +8,8 @@ import TerminalDeckNativeCore
 /// devices_set, with a helper of 21 Dec). The app adds such a tool itself, only to a grant that already holds
 /// everything the tool does (`needs`); the allowed and denied tools the session was started with are applied after it.
 /// A new name in BackendOrdinarySessionToolGrant gets a line here.
-/// Later: once the helper itself is newer, its own list holds these names. This only adds and never takes away, so an
-/// agent refused only devices_type would then get devices_steps. And a denial written with a dot (devices.set) leaves
-/// the underscore name allowed: BackendTAGToolPolicy.filter, older than this and the same for every tool.
+/// A newer helper's own list holds these names already: BackendTAGToolPolicy then refuses one of them wherever a tool in
+/// its `needs` is refused, and `adding` takes it out of a grant that was written before that rule.
 enum BackendHOSTNewerSessionTools {
     static let needs: [String: Set<String>] = [
         "devices.steps": ["devices.tap", "devices.type", "devices.swipe", "devices.button", "devices.find", "devices.tree", "devices.screenshot"],
@@ -26,7 +25,8 @@ enum BackendHOSTNewerSessionTools {
         case .unknown: return granted
         case .plain: return granted.union(added)
         case .settings(let allowed, let denied):
-            return granted.union(BackendTAGToolPolicy.filter(added, server: "deck-control", allowed: allowed, denied: denied))
+            let own = granted.filter { name in needs.keys.contains { $0 == name || $0.replacingOccurrences(of: ".", with: "_") == name } }
+            return granted.subtracting(own).union(BackendTAGToolPolicy.filter(added.union(own), server: "deck-control", allowed: allowed, denied: denied))
         }
     }
 }
@@ -104,8 +104,10 @@ public struct BackendHOSTSessionToolRelay: Sendable {
         let agentProfileID: String?
     }
     public func invoke(_ call: BackendHOSTAppRelayCall) async throws -> BackendMCPToolReply {
-        // 27 Dec: a kept session that calls while the app starts waits for the whole tool set, as at the door.
-        if let toolSet, !toolSet.isOpen { await toolSet.wait(cancellation: call.context.cancellation) }
+        // 27 Dec: a kept session that calls while the app starts waits for its tool, as at the door.
+        if let toolSet, !toolSet.isOpen {
+            await toolSet.waitForCall(to: call.toolID, arguments: call.arguments, in: core, cancellation: call.context.cancellation)
+        }
         guard !call.context.cancellation.isCancelled else { throw CancellationError() }
         let initial = try bind(call, adoption: await current(call))
         // Bind the canonical inner call. tools_run keeps its ordinary gate/alias behavior,

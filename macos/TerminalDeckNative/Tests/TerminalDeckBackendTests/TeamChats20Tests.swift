@@ -51,6 +51,8 @@ struct TeamChats20Tests {
     while read line; do
       printf '{"type":"system","subtype":"init","session_id":"fake-job"}\n'
       case "$line" in
+        *refuse-this-account*) printf '{"type":"assistant","is_api_error_message":true,"message":{"id":"refused","content":[{"type":"text","text":"%s"}]}}\n' "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due"
+          printf '{"type":"result","subtype":"success","is_error":true,"result":"%s"}\n' "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due";;
         *fail-this-job*) printf '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Fake job failed"]}\n';;
         *) case "$line" in
              *long-tool-job*) count=0
@@ -92,7 +94,7 @@ struct TeamChats20Tests {
             _ = try await memory.appendDiary(BackendTeamChatDiary.drafts(job, snapshot: snapshot, owner: .role(project: "deck", role: "sessions")))
         })
         let first = try await chats.launch(input(root, title: "First job"), spawn: spawn)
-        #expect(manager.list().contains { $0.id == first.id && $0.title == "Decker → Sessions · First job" && $0.chat == true })
+        #expect(manager.list().contains { $0.id == first.id && $0.title == "First job · Decker → Sessions" && $0.chat == true })
         #expect(await chats.conversations(project: "deck", agent: "decker", state: "open").count == 1)
         _ = try await chats.say(first.id, text: "First lantern brief")
         #expect(try await chats.waitForTurn(first.id, timeout: .seconds(8)).state == .done(answer: "Lantern job complete"))
@@ -194,6 +196,40 @@ struct TeamChats20Tests {
         while manager.list().contains(where: { $0.id == refused }), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(!manager.list().contains { ids.contains($0.id) })
         #expect(await closes.most == 1)
+        manager.killAll()
+    }
+
+    /// 31 Dec: a chat whose account was refused ended in a second and left the list with its reason. The newest one
+    /// stays listed; a chat that failed for another reason leaves as before.
+    @Test func aChatWhoseAccountWasRefusedStaysListedWithItsReason() async throws {
+        let (root, manager, spawn) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let chats = BackendSessionChats(manager: manager, directory: root.appendingPathComponent("chats"), publish: { _, _ in })
+        await chats.setFinishedJobRetirement { id in
+            guard let meta = manager.list().first(where: { $0.id == id }) else { return }
+            try? await chats.removeSession(meta); manager.kill(id)
+        }
+        func leaves(_ id: String) async throws -> Bool {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while manager.list().contains(where: { $0.id == id }), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            return !manager.list().contains { $0.id == id }
+        }
+        let first = try await chats.launch(input(root, title: "Refused"), spawn: spawn)
+        _ = try await chats.say(first.id, text: "refuse-this-account")
+        guard case .failed(let reason) = try await chats.waitForTurn(first.id, timeout: .seconds(8)).state else { Issue.record("The refused turn must fail"); return }
+        #expect(AccountRefusal.line(reason) == AccountRefusal.plan)
+        // The other failure is retired after it, so the refused one had its turn and stayed.
+        let other = try await chats.launch(input(root, title: "Failure"), spawn: spawn)
+        _ = try await chats.say(other.id, text: "fail-this-job")
+        _ = try await chats.waitForTurn(other.id, timeout: .seconds(8))
+        #expect(try await leaves(other.id))
+        #expect(manager.list().contains { $0.id == first.id })
+        // Only the newest per account: a row of refused helpers never fills the list.
+        let second = try await chats.launch(input(root, title: "Refused again"), spawn: spawn)
+        _ = try await chats.say(second.id, text: "refuse-this-account")
+        _ = try await chats.waitForTurn(second.id, timeout: .seconds(8))
+        #expect(try await leaves(first.id))
+        #expect(manager.list().contains { $0.id == second.id })
         manager.killAll()
     }
 

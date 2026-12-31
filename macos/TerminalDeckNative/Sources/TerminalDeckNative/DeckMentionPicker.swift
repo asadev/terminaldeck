@@ -153,7 +153,7 @@ enum DeckMentionRows {
         let projects = SIDEBARProjectStore.shared.projects
         // Asad's decision (via L4): a seat nobody sits in that still holds memory is offered too,
         // greyed. Mentioning it asks the project's lead (or Hoot) to fill it.
-        var mentions = mentions
+        var mentions = mentions.map(\.named)
         if mentions.contains(where: { $0.kind == .agent }) {
             mentions += AGTLeads.roster().filter(\.isVacantWithMemory).map {
                 HootMention(id: AGTDirectory.vacantSeatPrefix + $0.seat.key, kind: .agent,
@@ -164,6 +164,17 @@ enum DeckMentionRows {
                     hands: { AGTHandsStore.shared.hands(on: $0.owner).count },
                     seatTitle: { AGTSeatsStore.shared.title(for: $0) },
                     sessionStatus: { AppModel.shared.sidebar?.item(id: $0)?.status })
+    }
+}
+
+extension HootMention {
+    /// One session, one name: a session goes by the side panel's name at this moment, never "Desk App · Session 2".
+    /// Read again as the list is drawn: right after a start the names arrive after the list itself.
+    @MainActor var named: HootMention {
+        guard kind == .session else { return self }
+        var next = self
+        next.name = NativeBRBindings.sessionName(id, orLabel: name)
+        return next
     }
 }
 

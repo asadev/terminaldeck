@@ -32,6 +32,45 @@ final class SIDEBARProjectStore {
     }
     var projects: [PROJProject] = []
     var liveIDs: Set<String>?
+    private(set) var sessionIDs: Set<String> = []
+    /// The accounts lane retains one refused chat per account. It is visible, but is never a running session.
+    var listedIDs: Set<String>? {
+        liveIDs.map { $0.union(Self.retainedRefusals(AGTTeamChatHistory.shared.rows, listed: sessionIDs)) }
+    }
+    static func retainedRefusals(_ jobs: [NativeRPCValue], listed: Set<String>) -> Set<String> {
+        var newest: [String: (id: String, at: Double)] = [:]
+        for row in jobs {
+            guard let id = row["session"]["id"].string, row["failed"].bool == true,
+                  !row["finishedAt"].isNullish, AccountRefusal.line(row["result"].string ?? "") != nil else { continue }
+            let account = row["session"]["profileId"].string ?? row["session"]["provider"].string ?? ""
+            let at = row["session"]["createdAt"].number ?? 0
+            if at > (newest[account]?.at ?? -.infinity) { newest[account] = (id, at) }
+        }
+        // Closing the newest refusal must not bring an older one back while its retirement is still in flight.
+        return Set(newest.values.map(\.id)).intersection(listed)
+    }
+    /// The manager puts its local chat before a helper's stale twin. Choose that row once, before ANY projection.
+    static func uniqueSessions(_ rows: [[String: Any]]) -> [[String: Any]] {
+        var seen: Set<String> = []
+        return rows.filter { row in (row["id"] as? String).map { seen.insert($0).inserted } ?? false }
+    }
+    func hasRunningSession(in folder: String) -> Bool {
+        let root = PROJProjects.normalize(folder)
+        return sessionProjects.contains { id, place in
+            guard liveIDs?.contains(id) == true, let cwd = place.cwd else { return false }
+            let path = PROJProjects.normalize(cwd)
+            return path == root || path.hasPrefix(root + "/")
+        }
+    }
+    /// A lagging page snapshot or recent-folders read cannot remove the folder of a running session.
+    func projectRows(open: [SidebarProject], registry: [PROJProject]) -> [SidebarProject] {
+        var folders = open
+        for path in (removedFolders.union(openFolders ?? [])).sorted() {
+            guard path.hasPrefix("/"), hasRunningSession(in: path), !folders.contains(where: { $0.id == path }) else { continue }
+            folders.append(.init(id: path, title: URL(fileURLWithPath: path).lastPathComponent, expanded: false, sessions: []))
+        }
+        return SIDEBARLayout.projectRows(open: folders, registry: registry).filter { !folderIsRemoved($0.id) || hasRunningSession(in: $0.id) }
+    }
     var started: [String: Double] = [:]
     /// Each session's project, from `session:list` (its own project id, else its folder): the side panel draws
     /// the project's logo before every session that belongs to one (Asad, 11 Oct).
@@ -67,9 +106,13 @@ final class SIDEBARProjectStore {
                 try keep(\.projects, PROJProjects.registeredProjects(NativeRPCValue.fromFoundation(raw)))
                 keep(\.error, nil)
             } catch { if mine == generation { self.error = "Couldn’t read project colours." } }
-            if let raw = try? await EngineBridge.shared.invoke("session:list", []), let rows = raw as? [[String: Any]] {
+            do {
+                let raw = try await EngineBridge.shared.invoke("session:list", [])
+                guard let values = raw as? [[String: Any]] else { throw NativeRPCError.invalidArguments("The session list did not contain rows.") }
+                let rows = Self.uniqueSessions(values)
                 guard mine == generation else { return }
                 for row in rows { SIDEBARPins.shared.observe(row) }
+                keep(\.sessionIDs, Set(rows.compactMap { $0["id"] as? String }))
                 keep(\.liveIDs, Set(rows.filter { $0["exitCode"] is NSNull || $0["exitCode"] == nil }.compactMap { $0["id"] as? String }))
                 keep(\.started, Dictionary(rows.compactMap { row -> (String, Double)? in
                     guard let id = row["id"] as? String else { return nil }
@@ -89,6 +132,8 @@ final class SIDEBARProjectStore {
                 keep(\.sessionChats, Set(rows.filter { $0["chat"] as? Bool == true }.compactMap { $0["id"] as? String }))
                 keep(\.sessionProviders, Dictionary(rows.compactMap { row in (row["id"] as? String).flatMap { id in (row["provider"] as? String).map { (id, $0) } } },
                                               uniquingKeysWith: { _, latest in latest }))
+            } catch {
+                if mine == generation { self.error = "Couldn’t read sessions. Keeping the last list." }
             }
             if let rows = try? await EngineBridge.shared.invoke("projects:list", []) as? [[String: Any]], mine == generation {
                 updateOpenFolders(Set(rows.compactMap { $0["path"] as? String }))

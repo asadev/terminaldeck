@@ -13,6 +13,60 @@ struct CloudContentsQuietTimerTests {
     typealias F = BackendCloudContentsFixture
     let now = Int64(Date().timeIntervalSince1970 * 1000)
 
+    @Test func leavingReleasesListsAndALateOwnerCannotRefillThem() async throws {
+        let account = NativeCloudAccount()
+        account.fixtureSnapshot(F.snapshot(now: now))
+        let entered = AsyncStream<Void>.makeStream(), release = AsyncStream<Void>.makeStream()
+        let at = now
+        let model = NativeCloudContentsModel(account: account, read: { F.contents(now: at) },
+            deletions: NativeCloudDeleteOps(read: { _ in
+                entered.continuation.yield()
+                for await _ in release.stream { break }
+                return .init()
+            }))
+        let read = Task { await model.refresh() }
+        for await _ in entered.stream { break }
+        #expect(model.model != nil)
+        model.opened = .init(itemId: "fixture", versionId: nil, text: "fixture text")
+        model.revealed = .init(itemId: "fixture", value: "fixture value")
+        model.stop()
+        #expect(model.model == nil && model.handles.isEmpty)
+        #expect(model.opened == nil && model.revealed == nil)
+        #expect(model.fileVersions.isEmpty && model.binGroups.isEmpty)
+        release.continuation.yield(); release.continuation.finish()
+        await read.value
+        #expect(model.model == nil && model.handles.isEmpty)
+        entered.continuation.finish()
+    }
+
+    @Test func aSlowOwnerDoesNotHoldTheNextListing() async throws {
+        let account = NativeCloudAccount()
+        account.fixtureSnapshot(F.snapshot(now: now))
+        let entered = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        var asked = 0
+        let at = now
+        let model = NativeCloudContentsModel(account: account, read: {
+            asked += 1
+            return F.contents(now: at + Int64(asked))
+        }, deletions: NativeCloudDeleteOps(read: { _ in
+            entered.continuation.yield()
+            for await _ in release.stream { break }
+            return .init()
+        }))
+        await model.refresh(waitForDetails: false)
+        for await _ in entered.stream { break }
+        #expect(model.model?.items.isEmpty == false)
+        #expect(model.readingDetails)
+        await model.refresh(waitForDetails: false)
+        #expect(asked == 2, "a new feed listing finishes while the first owner read is held")
+        release.continuation.yield(); release.continuation.finish()
+        await model.refresh()
+        #expect(!model.readingDetails)
+        entered.continuation.finish()
+        model.stop()
+    }
+
     @Test func theTimerRebuildsOnlyOnAChangeOrAfterTheQuietWait() async {
         let account = NativeCloudAccount()
         account.fixtureSnapshot(F.snapshot(now: now))

@@ -4,7 +4,7 @@ import TerminalDeckNativeCore
 
 /// AI configuration is another logical source of the RELEASED sealed graph. I09 still owns
 /// rules and assets. This owner uses the written field/path codec, without an Arrival engine.
-public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecretsKeyedStore {
+public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecretsKeyedStore, CloudSecretsChangeMarking {
   public nonisolated let sourceId = "ai-settings"
   public nonisolated let inventoryRow = "I09"
   public nonisolated let domain = CloudSecretsDomain.app
@@ -56,9 +56,13 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
     /// Files this Mac was still holding, level with the Cloud, an hour after it first looked: it is no newcomer for
     /// them any more, so a late first record of another Mac wins only where it is newer.
     var settled: Set<String>? = nil
+    /// When a Mac that has the account's history first sent settings under the present key. The packs of a key that was
+    /// replaced cannot be opened: what they held is here only once another Mac has sent it again.
+    var heard: Heard? = nil
     /// Complete historical documents, sealed with this state and keyed by content
     /// digest. Provider-owned cache/trash files never become destinations.
     var providerHistory: [String: Data]? = nil
+    struct Heard: Codable, Equatable { let epoch: Int, at: Int64 }
   }
   /// How long after its first look a Mac may still be a newcomer for a file.
   private static let newcomerTime: Int64 = 60 * 60 * 1000
@@ -71,11 +75,15 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
   private let serviceClock: @Sendable () async -> Int64?
   /// Has everything the Cloud holds for this Mac arrived, these settings too (`level(catchingUp:sync:)`)?
   private let level: @Sendable () async -> Bool
+  /// Were packs passed over because their key was replaced (`Held.heard`)?
+  private let passedOver: @Sendable () async -> Bool
   private let availability: @Sendable (Bool) async -> Void
   private var keys: CloudSecretsStoreKeys?
   private var token = UUID()
   private var held = Held()
   private var savedHeld: Held?
+  /// How often what is held here changed in this run (part of `changeMark`).
+  private var saves = 0
   private var failed = false
   /// Files whose repair was refused, said once in the log and tried again at every look.
   private var repairRefused = Set<String>()
@@ -85,10 +93,11 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
     requireWriter: @escaping @Sendable () throws -> Void = {},
     serviceClock: @escaping @Sendable () async -> Int64? = { nil },
     level: @escaping @Sendable () async -> Bool = { false },
+    passedOver: @escaping @Sendable () async -> Bool = { false },
     availability: @escaping @Sendable (Bool) async -> Void = { _ in },
     now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
     self.stateRoot = stateRoot; self.context = context; self.resolveHome = resolveHome
-    self.requireWriter = requireWriter; self.now = now; self.resolveProject = resolveProject; self.serviceClock = serviceClock; self.level = level; self.availability = availability
+    self.requireWriter = requireWriter; self.now = now; self.resolveProject = resolveProject; self.serviceClock = serviceClock; self.level = level; self.passedOver = passedOver; self.availability = availability
   }
   /// Level with the Cloud for these settings. They travel with the saved passwords, which have their own position in the
   /// feed, so the ordinary work being level (`catchingUp` false) says nothing about them. Not known counts as not level:
@@ -101,16 +110,49 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
     if let old = self.keys, let keys, old.epoch == keys.epoch,
       old.shared(Data("ai-settings".utf8)) == keys.shared(Data("ai-settings".utf8)),
       old.local.withUnsafeBytes({ CloudSecretsCrypto.hash(Data($0)) }) == keys.local.withUnsafeBytes({ CloudSecretsCrypto.hash(Data($0)) }) { return }
-    self.keys = keys; token = UUID(); held = Held(); savedHeld = nil; failed = false
+    self.keys = keys; token = UUID(); held = Held(); savedHeld = nil
+    // Until what this Mac knew is read, nothing is looked at or merged: it would count as knowing nothing.
+    failed = keys != nil
+    let mine = token
     await availability(false)
     guard let keys else { return }
     do {
       if let bytes = try BackendAccountFiles.boundedRead(stateFile(keys), maximum: Int.max) {
         let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: bytes), using: keys.local)
+        guard token == mine else { return }
         held = try BackendCloudAISettingsSealed.$whole.withValue(true) { try JSONDecoder().decode(Held.self, from: plain) }
         savedHeld = held
+        if held.heard == nil, !held.received.isEmpty { held.heard = .init(epoch: keys.epoch, at: 0) }
+      } else {
+        let before = try await earlier(keys)
+        guard token == mine else { return }
+        if let before { held = before }
       }
-    } catch { failed = true }
+      failed = false
+    } catch {
+      CloudSyncDiagnostics.shared.info("AI settings: what this Mac knows of them could not be read (\(type(of: error))); they wait")
+      // The next look tries again.
+      if token == mine { self.keys = nil }
+    }
+  }
+  /// The saved-passwords key was replaced: what this Mac knew under the one before goes on, so every setting keeps its real
+  /// time and "Not on this Mac" stays. Begun anew, all settings of this Mac would count as changed at this moment and as a
+  /// newcomer's: a Mac signed in meanwhile would keep its defaults over his settings.
+  private func earlier(_ keys: CloudSecretsStoreKeys) async throws -> Held? {
+    guard keys.epoch > 1, let find = keys.earlier else { return nil }
+    for epoch in (1..<keys.epoch).reversed() {
+      guard let old = try await find(epoch), let bytes = try BackendAccountFiles.boundedRead(stateFile(old), maximum: Int.max) else { continue }
+      do {
+        let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: bytes), using: old.local)
+        var held = try BackendCloudAISettingsSealed.$whole.withValue(true) { try JSONDecoder().decode(Held.self, from: plain) }
+        held.heard = nil
+        return held
+      } catch {
+        CloudSyncDiagnostics.shared.info("AI settings: what this Mac knew before the key was replaced could not be read (\(type(of: error))); it looks at its files anew")
+        return nil
+      }
+    }
+    return nil
   }
   private func stateFile(_ keys: CloudSecretsStoreKeys) -> URL {
     stateRoot.appendingPathComponent(keys.shared(Data("ai-settings-state".utf8)) + ".bin")
@@ -128,20 +170,60 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
       try requireWriter()
       try BackendAccountFiles.writeAtomic(sealed, to: stateFile(keys))
     }
-    savedHeld = held
+    savedHeld = held; saves += 1
   }
-  private func record(_ document: Codec.Document) throws -> CloudSecretRecord {
-    try BackendCloudSecretsRecords.record(sourceId, document.id, domain, document)
+  private func record(_ document: Codec.Document, device: String) throws -> CloudSecretRecord {
+    var document = document
+    if let looked = held.firstLook?[document.id], !held.received.contains(document.id), held.settled?.contains(document.id) != true {
+      document = try Codec.saying(newcomer: looked, device: device, in: document)
+    }
+    return try BackendCloudSecretsRecords.record(sourceId, document.id, domain, document)
   }
-  private func document(_ record: CloudSecretRecord) throws -> Codec.Document {
+  private func document(_ record: CloudSecretRecord) throws -> Codec.Document { try opened(record).document }
+  /// The document of a record, and since when each sender in it is new to this file (`Codec.saying`).
+  private func opened(_ record: CloudSecretRecord) throws -> (document: Codec.Document, newcomers: [String: Int64]) {
     try BackendCloudAISettingsSealed.$whole.withValue(true) {
       let document = try BackendCloudSecretsRecords.decode(Codec.Document.self, record, source: sourceId, domain: domain)
       guard record.recordId == document.id else { throw CloudFailure.invalidRequest }
       try Codec.validate(document)
-      return document
+      return try Codec.withoutNewcomers(document)
     }
   }
   public func validate(_ record: CloudSecretRecord) async throws { _ = try document(record) }
+  /// 31 Dec (I1): every settings file was read, parsed and checked every 10 minutes although nothing had changed. The mark is
+  /// what a whole look rests on: the places and commands, how each settings file is on disk (any write, replacement or
+  /// change of rights moves it), the key, and what is held here. nil, so everything is read: a repair that was refused is
+  /// tried at every look, and a file whose hour as a newcomer is over is counted as settled by the next look.
+  public func changeMark() async throws -> String? {
+    guard (try? ready()) != nil, repairRefused.isEmpty else { return nil }
+    let mine = token, context = try await context()
+    var waits = false
+    if await level() { waits = await passedOver() ? held.heard.map { now() - $0.at <= Self.newcomerTime } ?? true : false } else { waits = true }
+    _ = try ready(mine)
+    var hash = SHA256()
+    func add(_ parts: [String]) { hash.update(data: Data((parts.joined(separator: "\u{0}") + "\n").utf8)) }
+    add([mine.uuidString, String(saves), context.home.path, context.dataRoot.path, context.appID, context.device])
+    for command in context.commands.sorted(by: { $0.key < $1.key }) { add([command.key, command.value]) }
+    for place in context.places where place.kind != .project || place.chosen {
+      add([place.sourceId, place.root.path, place.projectID ?? "", place.rootID ?? ""])
+      guard CloudProjectFoldersRules.realFolder(place.root) else {
+        if held.documents.values.contains(where: { $0.kind == place.kind && $0.identity == place.identity }) { return nil }
+        continue
+      }
+      for relative in try Codec.files(place).keys.sorted() {
+        let id = Codec.id(place, relative: relative)
+        var info = stat()
+        guard lstat(place.root.appendingPathComponent(relative).path, &info) == 0 else {
+          guard errno == ENOENT || errno == ENOTDIR else { return nil }
+          continue
+        }
+        if !waits, held.settled?.contains(id) != true, now() - (held.firstLook?[id] ?? 0) > Self.newcomerTime { return nil }
+        add([relative, "\(info.st_dev) \(info.st_ino) \(info.st_size) \(info.st_mode) \(info.st_nlink)",
+          "\(info.st_mtimespec.tv_sec) \(info.st_mtimespec.tv_nsec) \(info.st_ctimespec.tv_sec) \(info.st_ctimespec.tv_nsec)"])
+      }
+    }
+    return hash.finalize().map { String(format: "%02x", $0) }.joined()
+  }
   public func capture() async throws -> [CloudSecretRecord] { try await capture(only: nil) }
   public func capture(recordIds: Set<String>) async throws -> [CloudSecretRecord] { try await capture(only: recordIds) }
   private func capture(only recordIds: Set<String>?) async throws -> [CloudSecretRecord] {
@@ -155,6 +237,8 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
         _ = try BackendCloudVersionKeeper(root: stateRoot.appendingPathComponent("versions")).sweepVersions(kind: "aiSettings", keptUntilBefore: stamp)
       }
       let level = await level()
+      var unread = false
+      if level { unread = await passedOver() }
       _ = try ready(mine)
       var captured: [CloudSecretRecord] = []
       for place in context.places where place.kind != .project || place.chosen {
@@ -194,19 +278,21 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
               } catch {
                 // The file changed in this moment or cannot be written: what is held stays, the next look repairs it.
                 if repairRefused.insert(id).inserted { CloudSyncDiagnostics.shared.info("AI settings: \(place.kind.rawValue)/\(relative) names another computer's home folder and could not be repaired now (\(type(of: error)))") }
-                if let previous { captured.append(try record(previous)); continue }
+                if let previous { captured.append(try record(previous, device: context.device)); continue }
               }
             }
             var document = try Codec.capture(place: place, relative: relative, bytes: bytes, context: context,
               previous: previous?.record, device: context.device, at: at, remade: held.suppressed.contains(id))
             if let previous, previous.record.normalizedSha256 == document.record.normalizedSha256 { document = previous }
             if previous == nil { held.firstLook = (held.firstLook ?? [:]).merging([id: at]) { old, _ in old } }
-            if level, held.settled?.contains(id) != true, at - (held.firstLook?[id] ?? 0) > Self.newcomerTime {
+            // After a key change it is also an hour since another Mac sent the account's settings again.
+            let heard = !unread || held.heard.map { at - $0.at > Self.newcomerTime } == true
+            if level, heard, held.settled?.contains(id) != true, at - (held.firstLook?[id] ?? 0) > Self.newcomerTime {
               held.settled = (held.settled ?? []).union([id])
             }
             held.documents[id] = document
             held.suppressed.remove(id)
-            captured.append(try record(document))
+            captured.append(try record(document, device: context.device))
           }
         }
       }
@@ -242,7 +328,7 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
     try await merge(record, restoring: true)
   }
   private func merge(_ record: CloudSecretRecord, restoring: Bool) async throws -> CloudApplyStatus {
-    let incoming = try document(record)
+    let (incoming, newcomers) = try opened(record)
     _ = try ready()
     let mine = token
     if Codec.providerOwned(incoming.kind, relative: incoming.relative) {
@@ -288,7 +374,21 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
     // settings keep their real stamps; only a newcomer's untouched defaults lose. A Mac that was level with the Cloud
     // and had this file for a while is no newcomer: a record that comes late (a Mac that was off, a kind just switched
     // on) replaces a setting here only when it is newer, also one this Mac never changed itself.
-    if !held.received.contains(incoming.id), let local = localRecord {
+    // A Mac that is itself new says so (`Codec.saying`): what it found at its first look is no change of his, however late
+    // that look was. It gives way to every Mac that has the account's settings or looked before it, and is no history.
+    let news = newcomers.filter { $0.key != context.device }
+    func untouchedThere(_ field: Fields.Field) -> Bool {
+      !field.isRemoved && field.changedAt > 0 && news[field.by].map { field.changedAt <= $0 } == true
+    }
+    let knows = held.received.contains(incoming.id) || held.settled?.contains(incoming.id) == true
+    if !news.isEmpty {
+      let foreign = incomingRecord.fields.values.filter { $0.changedAt > 0 && $0.by != context.device }
+      if !knows, let local = localRecord,
+        foreign.contains(where: { (untouchedThere($0) ? news[$0.by] ?? 0 : $0.changedAt) <= lookedAt }) {
+        localRecord = try Self.yielding(local) { !$0.isRemoved && $0.changedAt <= lookedAt }
+      }
+      incomingRecord = try Self.yielding(incomingRecord) { untouchedThere($0) && (knows || lookedAt < news[$0.by] ?? 0) }
+    } else if !held.received.contains(incoming.id), let local = localRecord {
       let foreign = incomingRecord.fields.values.filter { $0.changedAt > 0 && $0.by != context.device }
       if let oldest = foreign.map(\.changedAt).min() {
         if oldest <= lookedAt, held.settled?.contains(incoming.id) != true {
@@ -313,7 +413,9 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
       instanceHook: { id in guard let command = commands[id] else { throw CloudFailure.unavailable }; return command })
     _ = try ready(mine)
     let bytes = try context.homes.placed(made, over: current.clean, format: merged.format, removed: Fields.removed(merged.fields))
-    let projected = try Self.retainLocalAuthentication(current.bytes, in: bytes, format: merged.format)
+    let whole = try Self.retainLocalAuthentication(current.bytes, in: bytes, format: merged.format)
+    // A settings file he can open keeps its form: only what arrived changes in it.
+    let projected = merged.format == .json ? current.bytes.map { BackendCloudJSONText.keeping($0, now: whole) } ?? whole : whole
     let unchanged = projected == current.bytes
     await availability(true)
     _ = try ready(mine)
@@ -330,7 +432,11 @@ public actor BackendCloudAISettingsStore: CloudSecretsLogicalStore, CloudSecrets
     }
     if firstHere { held.firstLook = (held.firstLook ?? [:]).merging([incoming.id: lookedAt]) { old, _ in old } }
     held.documents[incoming.id] = .init(kind: incoming.kind, identity: incoming.identity, relative: incoming.relative, record: merged)
-    held.received.insert(incoming.id)
+    // History: something in it comes from a Mac that is not new to this file.
+    if newcomers.isEmpty || incomingRecord.fields.values.contains(where: { $0.changedAt > 0 && $0.by != context.device && newcomers[$0.by] == nil }) {
+      held.received.insert(incoming.id)
+      if let keys, held.heard?.epoch != keys.epoch { held.heard = .init(epoch: keys.epoch, at: now()) }
+    }
     // The file is here again and the held record now matches it, as after a look.
     held.suppressed.remove(incoming.id)
     try save()

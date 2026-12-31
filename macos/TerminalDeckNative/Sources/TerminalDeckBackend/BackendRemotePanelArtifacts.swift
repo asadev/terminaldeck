@@ -101,8 +101,11 @@ public enum BackendRemotePanelArtifacts {
         struct Looked { let payload: NativeRPCValue; let artifacts: [NativeRPCValue]; let root: String }
         @Sendable func look(_ request: BackendRemotePanelRequest, _ context: NativeRPCContext) async -> Looked {
             let scope = Scope(parseScope(request.scope)), now = seams.now()
-            var names: [String: String] = [:]
-            if let supplier = seams.sessionNames { names = (try? await supplier()) ?? [:] }
+            var names = BackendSessionShownNames.shared.names()
+            if let supplier = seams.sessionNames {
+                do { names.merge(try await supplier(), uniquingKeysWith: { current, _ in current }) }
+                catch { seams.log("Artifact session names could not be read: " + error.localizedDescription) }
+            }
             var options = seams.scan ?? { var o = BackendArtifactScanOptions(); o.maxArtifacts = scanArtifacts; return o }()
             if seams.scan != nil, options.maxArtifacts == BackendArtifactScanOptions().maxArtifacts { options.maxArtifacts = scanArtifacts }
             options.scope = scope.all ? .all : .project

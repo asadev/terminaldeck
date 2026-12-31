@@ -97,15 +97,21 @@ final class LeadMemoryOpeningTests: XCTestCase {
                                                   title: "Job \(index)", doing: String(repeating: "working ", count: 12)))
         }
         let day: TimeInterval = 86_400, base = Date(timeIntervalSince1970: 1_796_000_000)   // late Nov 2026
-        let said: [(String, DeckMemoryNoteType, String)] = [
-            ("Never archive drafts", .correction, "The person: “never move drafts into the archive”. Keep them visible."),
-            ("Plain English", .preference, "The person: “plain words, two short lists”."),
-            ("Proof first", .correction, "The person: “send the proof first”."),
-            ("Show recent items", .preference, "The person: “open the library and show recent items”."),
-            ("Confirm before archiving", .correction, "The person: “only archive when I confirm”."),
+        // The helper's own title and retelling are never shown as the person's words (16 Dec): each line is headed by what the
+        // person said. "Plain English" is stored the old way (quote and retelling in one text); the newest replaces a note.
+        let said: [(helper: String, type: DeckMemoryNoteType, words: String, body: String?)] = [
+            ("Never archive drafts", .correction, "never move drafts into the archive, keep them visible", nil),
+            ("Plain English", .preference, "plain words, two short lists",
+             "The person, 30 Nov 2026: “plain words, two short lists”\n\nThe helper's retelling."),
+            ("Proof first", .correction, "send the proof first, then the summary", nil),
+            ("Show recent items", .preference, "open the library and show recent items", nil),
+            ("Confirm before archiving", .correction, "only archive when I confirm it myself", nil),
         ]
+        let replaced = try await store.addNote(.init(title: "Archive on Fridays", body: "archive the drafts every Friday", type: .correction,
+                                                     stamp: .init(owner: owner), source: "helper", validFrom: base.addingTimeInterval(-day), author: .person))
         for (index, note) in said.enumerated() {
-            _ = try await store.addNote(.init(title: note.0, body: note.2, type: note.1, stamp: .init(owner: owner), source: "helper",
+            _ = try await store.addNote(.init(title: note.helper, body: note.body ?? note.words, type: note.type, stamp: .init(owner: owner),
+                                              supersedes: index == said.count - 1 ? replaced.id : nil, source: "helper",
                                               validFrom: base.addingTimeInterval(Double(index) * day), author: .person))
         }
         _ = try await store.addNote(.init(title: "Agent decision", body: "The helper decided to batch builds.", type: .decision,
@@ -115,10 +121,15 @@ final class LeadMemoryOpeningTests: XCTestCase {
 
         let whole = try await DeckMemoryBrief.opening(store, owner: owner, job: "Current job")
         XCTAssertTrue(whole.text.contains("## The person's corrections and rules, in their own words (newest first)"))
-        for note in said { XCTAssertTrue(whole.text.contains("- " + note.0 + " ("), note.0) }
+        for note in said {
+            XCTAssertTrue(whole.text.contains("- " + note.words + " ("), note.words)
+            XCTAssertFalse(whole.text.contains(note.helper), "the helper's title is not the person's words: " + note.helper)
+        }
+        XCTAssertFalse(whole.text.contains("The helper's retelling.")); XCTAssertFalse(whole.text.contains("Replaces [["))
+        XCTAssertFalse(whole.text.contains("every Friday"), "a replaced correction is not handed over")
         XCTAssertFalse(whole.text.contains("Agent decision")); XCTAssertFalse(whole.text.contains("Agent correction"), "only the person's own")
         XCTAssertTrue(whole.text.contains("memory_search first"), "an old decision is searched, not recalled")
-        let newest = ["Confirm before archiving", "Show recent items", "Proof first", "Plain English", "Never archive drafts"]
+        let newest = Array(said.map(\.words).reversed())
         let order = newest.compactMap { whole.text.range(of: "- " + $0 + " (")?.lowerBound }
         XCTAssertEqual(order.count, 5); XCTAssertEqual(order, order.sorted(), "newest first")
 
@@ -231,8 +242,9 @@ final class LeadMemoryHootCopyTests: XCTestCase, @unchecked Sendable {
 
         let notes = await store.notes
         let lead = notes.filter { $0.labels.owner == .lead("tilebox") }, hoot = notes.filter { $0.labels.owner == .hoot }
-        XCTAssertEqual(lead.map(\.title), ["Never archive drafts", "Proof first"])
-        XCTAssertEqual(hoot.map(\.title), ["Never archive drafts"], "only the person's own correction or rule is copied; a decision stays with the lead")
+        // 16 Dec: a correction is titled with the person's own words, never with the helper's title.
+        XCTAssertEqual(lead.map(\.title), ["You must NEVER move drafts into the archive", "Proof first"])
+        XCTAssertEqual(hoot.map(\.title), ["You must NEVER move drafts into the archive"], "only the person's own correction or rule is copied; a decision stays with the lead")
         XCTAssertEqual(hoot.first?.author, .person); XCTAssertEqual(hoot.first?.type, .correction)
         XCTAssertNil(hoot.first?.supersedes, "a copy never replaces anything of Hoot's")
         XCTAssertEqual(hoot.first?.labels.project, "tilebox"); XCTAssertEqual(hoot.first?.diaryRange, lead.first?.diaryRange)
@@ -331,7 +343,7 @@ final class LeadMemoryHootCopyTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(part.contains("No, answer me in short plain English."))
         XCTAssertFalse(part.contains("Old chat question."), "the older chat is not read for notes")
         let notes = await store.notes
-        XCTAssertEqual(notes.map(\.title), ["Hoot answers in plain English"])
+        XCTAssertEqual(notes.map(\.title), ["answer me in short plain English"])
         XCTAssertEqual(notes.first?.labels.owner, .hoot); XCTAssertEqual(notes.first?.author, .person)
         await engine.stop()
     }

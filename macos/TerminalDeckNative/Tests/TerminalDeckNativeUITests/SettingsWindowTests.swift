@@ -295,8 +295,8 @@ final class SettingsWindowTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_794_000_000)
         let ms = Int64(now.timeIntervalSince1970 * 1000)
         XCTAssertEqual(NativeDevicesSettings.state(.init(name: "Mac", kind: .mac, isThisMac: true, addedAtMs: nil, lastSeenAtMs: ms), now: now), "This Mac")
-        XCTAssertEqual(NativeDevicesSettings.state(.init(name: "iPhone", kind: .phone, isThisMac: false, addedAtMs: nil, lastSeenAtMs: ms - 60_000), now: now), "Active now")
-        XCTAssertTrue(NativeDevicesSettings.state(.init(name: "Pixel", kind: .phone, isThisMac: false, addedAtMs: nil, lastSeenAtMs: ms - 3_600_000), now: now).hasPrefix("Last seen "))
+        XCTAssertEqual(NativeDevicesSettings.state(.init(name: "iPhone", kind: .phone, isThisMac: false, addedAtMs: nil, lastSeenAtMs: ms - 60_000), now: now), "On")
+        XCTAssertEqual(NativeDevicesSettings.state(.init(name: "Pixel", kind: .phone, isThisMac: false, addedAtMs: nil, lastSeenAtMs: ms - 3_600_000), now: now), "Off · last seen 1 hour ago")
         XCTAssertEqual(NativeDevicesSettings.doorWord(.init(available: true, on: true, entitled: true, door: .ready)), "Ready")
         XCTAssertEqual(NativeDevicesSettings.doorWord(.init(available: true, on: true, entitled: true, door: .connecting)), "Connecting…")
         XCTAssertEqual(NativeDevicesSettings.doorWord(.init(available: true, on: true, entitled: true, door: .notReachable)), "Not reachable right now")
@@ -313,8 +313,8 @@ final class SettingsWindowTests: XCTestCase {
                    DevicesPage.OldDevice(ref: "machine:m1", source: .machine, name: "Studio", lastSeenAtMs: nil, connected: true)]
         let rows = NativeDevicesSettings.rows(account: account, old: old, now: now)
         XCTAssertEqual(rows.map(\.name), ["MacBook Pro", "Studio", "Old iPhone", "Pixel"])
-        XCTAssertEqual(NativeDevicesSettings.state(rows[1], now: now), "Active now")
-        XCTAssertTrue(NativeDevicesSettings.state(rows[2], now: now).hasPrefix("Last seen "))
+        XCTAssertEqual(NativeDevicesSettings.state(rows[1], now: now), "On")
+        XCTAssertEqual(NativeDevicesSettings.state(rows[2], now: now), "Off · last seen 1 hour ago")
         XCTAssertTrue(rows[1].canDisconnect && rows[2].canDisconnect && !rows[0].canDisconnect)
     }
 

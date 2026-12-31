@@ -219,9 +219,9 @@ public enum BackendCloudManagerTools {
 
     /// The copy of a file in the Cloud is as closed to an access key as the file itself.
     static func closedToKey(_ item: BackendCloudContents.Item) -> Bool {
-        guard [.instructionFiles, .cloudFolder, .artifacts].contains(item.kind) else { return false }
-        return BackendKeyClosedFiles().closes((item.place.map { $0 + "/" } ?? "") + item.name)
+        isFile(item) && BackendKeyClosedFiles().closes((item.place.map { $0 + "/" } ?? "") + item.name)
     }
+    private static func isFile(_ item: BackendCloudContents.Item) -> Bool { [.instructionFiles, .cloudFolder, .artifacts].contains(item.kind) }
     static func run(_ id: String, _ args: NativeRPCValue, caller: BackendDeckToolsAppCaller, access: BackendDeckToolsAppAccess,
                     context: BackendMCPCallContext, actions: Actions, door: BackendCloudDeleteDoor) async throws -> NativeRPCValue {
         func done(_ value: NativeRPCValue) async throws -> NativeRPCValue {
@@ -288,6 +288,12 @@ public enum BackendCloudManagerTools {
             if opened.item.kind == .instructionFiles, opened.text != nil,
                !(await reaches(opened.item, handles: snapshot.handles, access: access, context: context, actions: actions)) {
                 return BackendDeckToolsSupport.object([("item", itemWire(opened.item)), ("text", .null)])
+            }
+            // A copy of a secret under a plain name ("cp .env notes.txt"), as at files_read. Not for a key with Full control
+            // (the person's own assistant has one): the levels of a call are the key's own, and `.alter` is Full control.
+            if caller.kind == .key, !context.allowedTiers.contains(.alter), isFile(opened.item),
+               let text = opened.text, BackendKeyClosedFiles.isOnlyASecret(text, named: opened.item.name) {
+                return BackendDeckToolsSupport.object([("item", itemWire(opened.item)), ("text", .null), ("note", .string(BackendKeyClosedFiles.sentence(opened.item.name)))])
             }
             return BackendDeckToolsSupport.object([("item", itemWire(opened.item)), ("text", opened.text.map(NativeRPCValue.string) ?? .null)])
         case useVersionID:

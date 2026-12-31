@@ -3,22 +3,37 @@ import TerminalDeckNativeCore
 
 public enum BackendAPIAccountEnvironment {
     public static let apiKeyVariables: Set<String> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
-        "GEMINI_API_KEY", "GOOGLE_API_KEY", BackendAPIAccountRecord.customKeyVariable]
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", BackendAPIAccountRecord.customKeyVariable, claudeHelperVariable]
     public static let stripped: Set<String> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_ACCESS_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", BackendAPIAccountRecord.customKeyVariable]
+        "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", BackendAPIAccountRecord.customKeyVariable, subprocessScrub,
+        claudeHelperVariable]
     private static let routing: Set<String> = ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
         "GOOGLE_GENAI_API_VERSION", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]
     public static let subprocessScrub = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"
+    /// A non-secret request from the terminal argument composer, consumed at exec, never a credential reference.
+    static let claudeTerminalHelper = "TERMINALDECK_CLAUDE_TERMINAL_HELPER"
+    /// Claude's credential-only scrub removes both credential names and their INPUT_ counterparts from
+    /// tools/hooks/MCP children. The API helper itself reads the private launch environment, before that scrub.
+    static let claudeHelperVariable = "INPUT_ANTHROPIC_API_KEY"
+    /// Claude's local-agent entrypoint scrubs credentials from Bash, hooks, LSP and MCP children without
+    /// enabling the untrusted-input sandbox flag that also forces `default` permissions. Keep the ordinary
+    /// MCP environment policy: local-agent otherwise opts into a separate MCP environment allowlist.
+    /// See fin31c-claude-result.md for the package/source evidence and the required next-build observation.
+    static let claudeCredentialScrub = ["CLAUDE_CODE_ENTRYPOINT": "local-agent", "CLAUDE_CODE_MCP_ALLOWLIST_ENV": "0"]
     /// 17 Oct: an app session ran Claude Code's own updater, which left the shared global install with no `claude`
     /// and stopped every launch on this Mac. Every process the app starts is told not to update itself.
     public static let pinnedCLI: [String: String] = ["DISABLE_AUTOUPDATER": "1"]
     public static func clean(_ environment: [String: String]) -> [String: String] {
-        environment.filter { !stripped.contains($0.key) }
+        // `stripped` is also the manager's final removeEnv set. The non-secret helper request must
+        // survive that pass when the launcher explicitly sets it, but never survive ambient cleaning.
+        environment.filter { !stripped.contains($0.key) && $0.key != claudeTerminalHelper }
     }
     public static func reference(_ record: BackendAPIAccountRecord) -> [String: String] {
         var values = BackendAccountStrategies.accountEnv(provider: record.provider, account: (record.provider, record.configDirectory))
         values[BackendAPIAccountRecord.referenceVariable] = record.reference
+        // The terminal composer alone opts in. Direct/chat starts overwrite any ambient request.
+        if record.kind == .anthropic { values[claudeTerminalHelper] = "0" }
         return values
     }
     public static func expand(_ environment: [String: String], command: String,
@@ -31,7 +46,7 @@ public enum BackendAPIAccountEnvironment {
                                       readKey: (BackendAPIAccountRecord) throws -> String) throws -> (values: [String: String], secret: String?) {
         guard let reference = environment[BackendAPIAccountRecord.referenceVariable] else {
             // Existing account-vault/OAuth redirects remain untouched; ambient API keys do not.
-            return (environment.filter { !apiKeyVariables.contains($0.key) }, nil)
+            return (environment.filter { !apiKeyVariables.contains($0.key) && $0.key != subprocessScrub && $0.key != claudeTerminalHelper }, nil)
         }
         var values = clean(environment).filter { !routing.contains($0.key) }
         values[BackendAPIAccountRecord.referenceVariable] = nil
@@ -47,10 +62,10 @@ public enum BackendAPIAccountEnvironment {
         if !record.requiresKey { return (values, nil) }
         let key = try readKey(record)
         switch record.kind {
-        // Claude Code's own scrub keeps its Anthropic credentials out of the Bash tool, hooks and MCP children
-        // (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, read by the installed CLI 2.1.299), so `env` cannot put the key in a transcript.
-        case .anthropic: values["ANTHROPIC_API_KEY"] = key; values["ANTHROPIC_BASE_URL"] = record.baseURL; values[subprocessScrub] = "1"
-        case .anthropicToken: values["ANTHROPIC_AUTH_TOKEN"] = key; values["ANTHROPIC_BASE_URL"] = record.baseURL; values[subprocessScrub] = "1"
+        case .anthropic:
+            values[environment[claudeTerminalHelper] == "1" ? claudeHelperVariable : "ANTHROPIC_API_KEY"] = key
+            values["ANTHROPIC_BASE_URL"] = record.baseURL
+        case .anthropicToken: values["ANTHROPIC_AUTH_TOKEN"] = key; values["ANTHROPIC_BASE_URL"] = record.baseURL
         case .openai: values["OPENAI_API_KEY"] = key; values["CODEX_API_KEY"] = key
         case .compatible: values[BackendAPIAccountRecord.customKeyVariable] = key
         case .compatibleLocal: break
@@ -58,6 +73,9 @@ public enum BackendAPIAccountEnvironment {
             values["GEMINI_API_KEY"] = key
             values["GOOGLE_GEMINI_BASE_URL"] = try record.endpoint().deletingLastPathComponent().absoluteString
             values["GOOGLE_GENAI_API_VERSION"] = "v1beta"
+        }
+        if [.anthropic, .anthropicToken].contains(record.kind) {
+            values.merge(claudeCredentialScrub) { _, selected in selected }
         }
         // Ambient ANTHROPIC_CUSTOM_HEADERS was dropped with the other routing variables above, so this is the only value.
         if [.anthropic, .anthropicToken].contains(record.kind), let workspace = record.workspaceID { values["ANTHROPIC_CUSTOM_HEADERS"] = "anthropic-workspace-id: " + workspace }

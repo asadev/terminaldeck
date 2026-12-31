@@ -320,7 +320,7 @@ public actor BackendNativeMCPServer: BackendMCPToolEndpoint {
             let requested = envelope["params"]["protocolVersion"].string ?? "2025-06-18"
             let version = ["2024-11-05", "2025-03-26", "2025-06-18"].contains(requested) ? requested : "2025-06-18"
             return result(.object([.init("protocolVersion", .string(version)), .init("capabilities", .object([.init("tools", .object([]))])),
-                .init("serverInfo", .object([.init("name", .string("deck-control")), .init("version", .string("1.0.0"))]))]))
+                .init("serverInfo", .object([.init("name", .string("deck-control")), .init("version", .string(BackendAppVersion.current))]))]))
         case "ping": return result(.object([]))
         case "tools/list":
             guard await entry.grant.permitted(), callers[callerID] != nil else { return .empty(401) }

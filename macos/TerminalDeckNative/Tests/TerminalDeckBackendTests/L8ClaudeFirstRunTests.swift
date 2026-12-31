@@ -3,8 +3,17 @@ import XCTest
 @testable import TerminalDeckBackend
 
 /// L8 (11 Oct): an app-started Claude session never opens on Claude Code's first-run screen, and the person's
-/// config file loses nothing: only `hasCompletedOnboarding` changes, by a minimal text edit.
+/// config file loses nothing: named setup fields change by minimal structural text edits.
 final class L8ClaudeFirstRunTests: XCTestCase {
+    func testTheRunnerRefusesTheRealHomeBeforeAnyPreparation() {
+        let real = NSHomeDirectory()
+        XCTAssertFalse(BackendClaudeFirstRun.permitsTestPreparation(configDirectory: nil, home: real, testProcess: true, realHome: real))
+        XCTAssertFalse(BackendClaudeFirstRun.permitsTestPreparation(configDirectory: real + "/.claude", home: "/pretend", testProcess: true, realHome: real))
+        XCTAssertTrue(BackendClaudeFirstRun.permitsTestPreparation(configDirectory: "/pretend/.claude", home: real, testProcess: true, realHome: real))
+        XCTAssertTrue(BackendClaudeFirstRun.permitsTestPreparation(configDirectory: nil, home: real, testProcess: false, realHome: real), "the real app is unchanged")
+        XCTAssertEqual(BackendClaudeFirstRun.ensureOnboarded(configDirectory: nil, home: real),
+            "Claude Code setup was left alone: a test must use its own pretend home.")
+    }
     private func folder() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("L8FirstRun-" + UUID().uuidString).resolvingSymlinksInPath()
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -24,11 +33,20 @@ final class L8ClaudeFirstRunTests: XCTestCase {
 
     """
 
+    func testSystemTemporaryAliasesWorkButAUserFolderLinkIsStillRefused() throws {
+        let home = try folder(), config = home.appendingPathComponent("plain")
+        let prepared = BackendClaudeFirstRun.ensureOnboarded(configDirectory: config.path, home: home.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: config.appendingPathComponent("settings.json").path), prepared ?? "")
+        let linked = home.appendingPathComponent("linked")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: config)
+        XCTAssertTrue(BackendClaudeFirstRun.ensureOnboarded(configDirectory: linked.path, home: home.path)?.contains("not a regular file in a plain folder") == true)
+    }
+
     func testOnlyTheOneFlagChangesByteForByteInThePersonsOwnFile() throws {
         let home = try folder(), file = home.appendingPathComponent(".claude.json")
         try Data(his.utf8).write(to: file); try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         let line = BackendClaudeFirstRun.ensureOnboarded(configDirectory: nil, home: home.path)
-        XCTAssertTrue(line?.contains("set only hasCompletedOnboarding=true") == true, line ?? "")
+        XCTAssertTrue(line?.contains("setup prepared") == true, line ?? "")
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), his.replacingOccurrences(of: "\"hasCompletedOnboarding\": false", with: "\"hasCompletedOnboarding\": true"))
         XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
         XCTAssertNil(BackendClaudeFirstRun.ensureOnboarded(configDirectory: nil, home: home.path), "nothing to do the second time")
@@ -60,11 +78,11 @@ final class L8ClaudeFirstRunTests: XCTestCase {
         XCTAssertTrue(BackendClaudeFirstRun.ensureOnboarded(configDirectory: nil, home: home.path)?.contains("left alone") == true)
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), his)
         try FileManager.default.removeItem(atPath: file.path + ".lock")
-        // The key exists only inside a nested object: the edit would change that object, so nothing is written.
+        // A same-named nested field is unrelated; add the root field without changing that nested byte.
         let nested = "{\"a\":{\"hasCompletedOnboarding\":false}}"
         try Data(nested.utf8).write(to: file)
-        XCTAssertTrue(BackendClaudeFirstRun.ensureOnboarded(configDirectory: nil, home: home.path)?.contains("left alone") == true)
-        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), nested)
+        XCTAssertTrue(BackendClaudeFirstRun.ensureOnboarded(configDirectory: nil, home: home.path)?.contains("setup prepared") == true)
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("\"a\":{\"hasCompletedOnboarding\":false}"))
         try Data("not json".utf8).write(to: file)
         XCTAssertTrue(BackendClaudeFirstRun.ensureOnboarded(configDirectory: nil, home: home.path)?.contains("left alone") == true)
     }

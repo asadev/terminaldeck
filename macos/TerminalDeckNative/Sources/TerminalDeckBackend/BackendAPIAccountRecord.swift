@@ -132,8 +132,8 @@ public struct BackendAPIAccountRecord: Codable, Sendable, Equatable {
             + (shellNote.map { [.init("note", .string($0))] } ?? []))
     }
     public var shellNote: String? { kind == .gemini ? Self.geminiShellNote : nil }
-    /// Review sessions-security #2: Claude gets CLAUDE_CODE_SUBPROCESS_ENV_SCRUB (checked in the installed CLI 2.1.299);
-    /// no Gemini CLI equivalent is proven, so the limit is stated instead of guessed.
+    /// Claude uses the credential-only child environment scrub in BackendAPIAccountEnvironment, without
+    /// forcing its permission mode. No Gemini CLI equivalent is proven, so its limit is stated here.
     public static let geminiShellNote = "Gemini may pass this API key to commands it runs, so a command it runs could show the key."
     public static func decorate(_ snapshot: NativeRPCValue) -> NativeRPCValue {
         guard let profiles = snapshot["profiles"].elements else { return snapshot }

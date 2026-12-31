@@ -11,6 +11,39 @@ import TerminalDeckNativeCore
 /// project's badge on its corner), the session's own name (what the phones are sent, never "Session 2"), and
 /// "Agent · AI" under it; a session with no agent shows only its AI. Fixture data only; nothing starts.
 final class SIDEBARSessionRowsTests: XCTestCase {
+    @MainActor
+    func testSidebarAndSenderShareGeneratedNamesAndTheNativeRenameOverlay() {
+        let id = UUID().uuidString
+        let legacy = "Harbor Lead → Claude Code · Repair counts"
+        var meta = BackendSessionMeta(id: id, input: .init(cwd: "/work/harbor"),
+            spawn: .init(provider: "claude", command: "/fixture-never-executed", args: [], path: "/usr/bin:/bin"))
+        let names = NativeSessionNames(invoke: { _, _ in true }, changed: {}, pause: { _ in })
+        defer { names.heard(id, title: nil) }
+        for title in [legacy, "Repair counts · Harbor Lead → Claude Code"] {
+            meta.title = title
+            XCTAssertEqual(SIDEBARSessionLine.title(given: nil, own: title, rail: "", folder: meta.cwd),
+                           BackendRemoteHost.shownSessionTitle(meta, given: nil))
+        }
+        meta.title = legacy
+        names.heard(id, title: legacy)
+        XCTAssertEqual(SessionNames.given(id), legacy)
+        XCTAssertEqual(SIDEBARSessionLine.title(given: names.names[id], own: meta.title, rail: "", folder: meta.cwd), legacy)
+        XCTAssertEqual(BackendRemoteHost.shownSessionTitle(meta, given: nil), legacy, "even an unremembered AI chat keeps its typed name")
+    }
+
+    func testTeamJobNamesLeadWithTheDistinguishingTitleAndKeepTheRealStarter() {
+        for name in ["Repair counts", "Repair selection"] {
+            let job = BackendTeamChatJob(fromID: "harbor", fromName: "Harbor Lead", agentID: "claude", agentName: "Claude Code", title: name)
+            XCTAssertEqual(job.sessionTitle, name + " · Harbor Lead → Claude Code", "the source name is also sent to the other devices")
+            let raw = "Harbor Lead → Claude Code · " + name
+            XCTAssertEqual(SIDEBARSessionLine.title(given: nil, own: raw, rail: "", folder: nil), name + " · Harbor Lead → Claude Code")
+            XCTAssertEqual(SIDEBARSessionLine.originSubtitle(group: "hoot-started", title: "Started by Hoot", sessionTitle: raw, starter: nil), "Started by Harbor Lead")
+        }
+        XCTAssertEqual(SIDEBARSessionLine.title(given: "My → title · unchanged", own: nil, rail: "", folder: nil), "My → title · unchanged")
+        XCTAssertEqual(SIDEBARSessionLine.originSubtitle(group: "hoot-started", title: "Started by Hoot", sessionTitle: nil, starter: "Hoot"), "Started by Hoot")
+        XCTAssertEqual(SIDEBARSessionLine.originSubtitle(group: "hoot-started", title: "Started by Hoot", sessionTitle: nil, starter: nil), "")
+        XCTAssertEqual(SIDEBARSessionLine.originSubtitle(group: "/work/harbor", title: "Harbor", sessionTitle: nil, starter: "Seat"), "Harbor")
+    }
     func testTheTitleIsTheSessionsOwnNameAsThePhonesGetIt() {
         // The page writes "Session 2" for a session still named after its folder; the phones get its own name.
         XCTAssertEqual(SIDEBARSessionLine.title(given: nil, own: "ClaudeCRM", rail: "Session 2", folder: "/work/ClaudeCRM"), "ClaudeCRM")

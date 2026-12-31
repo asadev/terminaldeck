@@ -298,6 +298,10 @@ extension BackendCloudBootFiles: CloudDomainAdapter {
             catch let stop as BackendCloudBootFilesDisk.Stop {
                 throw CloudRecordRefusal(operationIds: incoming.filter { $0.sourceId == sourceId }.map(\.operation.opId),
                                          reason: Self.diskStopRefusal + " (" + stop.reason + ")")
+            } catch let failure as CloudFailure where Self.refusal(failure) != nil {
+                // 31 Dec (row 29): this Mac's own copy of the file could not be recorded first. Named, not "invalidRequest".
+                throw CloudRecordRefusal(operationIds: incoming.filter { $0.sourceId == sourceId }.map(\.operation.opId),
+                                         reason: Self.diskStopRefusal + " (own-copy, " + CloudSyncDiagnostics.kind(failure) + ")")
             }
         }
         let receipt: CloudImportReceipt

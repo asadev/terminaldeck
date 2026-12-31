@@ -65,7 +65,7 @@ extension NativeCompositionProduction {
                         _ = try await gate.authority.knownFolder(cwd, native: caller)
                         try BackendDeckCoreCatalogueBuiltins.requireExistingFolder(cwd)
                         try BackendAgentStartSelection.requireSafeFolder(cwd, storageRoot: storageRoot, workspaceFolders: await workspaces?.liveFolders() ?? [])
-                        try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: cwd, sessions: await runtime.sessions(caller), startedByCaller: resolved.startedByCopilot)
+                        let beside = try BackendDeckCoreCatalogueBuiltins.requireStartRoom(cwd: cwd, sessions: await runtime.sessions(caller), startedByCaller: resolved.startedByCopilot)
                         try await gate.authorize(caller, .act, "Start a session as the saved agent", true)
                         // The saved record is read by the same app-only channel used by New session; caller identity
                         // and the folder were checked above before entering that local channel.
@@ -91,7 +91,7 @@ extension NativeCompositionProduction {
                         if let id = value["id"].string { resolved.noteStarted(id) }
                         await NativeButtonActions.openQuietly(value)
                         await gate.noteResult(caller, .object([.init("sessionId", value["id"])]))
-                        return .value(value.setting("account", account?.wire ?? .null)
+                        return .value(value.setting("account", account?.wire ?? .null).setting("note", beside.map(NativeRPCValue.string) ?? .missing)
                             .setting("events", .object([.init("tool", .string("sessions_conversations")), .init("do", .string("events"))])))
                     }
                     let operation = try SessionChatToolPolicy.operation(verb)
@@ -342,9 +342,14 @@ extension NativeCompositionProduction {
     func installSessionChats() async throws {
         guard let sessions, let authority else { throw NativeRPCError(code: "composition-incomplete", message: "Chat sessions need the sessions first.") }
         let registry = root.registry
+        await NativeAccountRefusals.shared.use(root.state)
         let chats = BackendSessionChats(manager: sessions.manager,
             directory: root.dataRoot.appendingPathComponent("session-chats", isDirectory: true),
-            publish: { [weak self] id, snapshot in
+            publish: { [weak self, manager = sessions.manager] id, snapshot in
+                // What this answer says about the account itself, for Settings › Coding AIs.
+                if let verdict = AccountRefusal.verdict(snapshot), let account = manager.list().first(where: { $0.id == id })?.profileId {
+                    await NativeAccountRefusals.shared.note(chat: id, account: account, verdict)
+                }
                 authority.note(.status(sessionID: id, status: BackendSessionDirectory.status(snapshot), source: "chat"))
                 // What is said in a session belongs to the person's own window, like its terminal output.
                 try? await registry.publish(BackendSessionChats.event, arguments: [.string(id), snapshot], ownerID: BackendCompositionRoot.appOwnerID)
@@ -533,9 +538,7 @@ extension NativeCompositionProduction {
         try await registry.register("session:team:open", ownerID: owner, policy: local) { _, args in
             let meta = try await chats.openJobHistory(try SessionChatArguments.id(args))
             let value = try NativeRPCValue.parseJSON(JSONEncoder().encode(meta))
-            await MainActor.run {
-                if let row = value.foundation as? [String: Any] { AppModel.shared.buttonActions.openedHistory(row) }
-            }
+            try await NativeTeamHistoryOpening.present(value)
             try await registry.publish("session:created", arguments: [value], ownerID: BackendCompositionRoot.appOwnerID)
             return value
         }

@@ -166,7 +166,13 @@ public actor CloudSecretsContent: CloudContentPort {
         defer { root.resetBytes(in: 0..<root.count) }
         let shared = SymmetricKey(data: CloudSecretsCrypto.derive(root, salt: Data(), info: "TD-CLOUD-SHARED-ID-1\n\(label)\n\(epoch)"))
         let local = SymmetricKey(data: CloudSecretsCrypto.derive(root, salt: Data(), info: "TD-CLOUD-DEVICE-HOLD-1\n\(deviceId)\n\(label)\n\(epoch)"))
-        return .init(epoch: epoch, shared: .init(key: shared), local: local)
+        var keys = CloudSecretsStoreKeys(epoch: epoch, shared: .init(key: shared), local: local)
+        keys.earlier = { [weak self] old in
+            guard old < epoch, let self else { return nil }
+            // "Locked" is also the answer for a generation this Mac never held. Anything else is a failure and is told.
+            do { return try await self.storeKeys(label: label, epoch: old) } catch CloudFailure.secretsLocked { return nil }
+        }
+        return keys
     }
 }
 
@@ -176,6 +182,8 @@ public struct CloudSecretsStoreKeys: Sendable {
     public let epoch: Int
     public let shared: CloudSecretsFingerprinter
     public let local: SymmetricKey
+    /// The same for a key generation this one replaced (nil: this Mac never held it): a store takes over what it knew then.
+    public var earlier: (@Sendable (_ epoch: Int) async throws -> CloudSecretsStoreKeys?)?
     init(epoch: Int, shared: CloudSecretsFingerprinter, local: SymmetricKey) { self.epoch = epoch; self.shared = shared; self.local = local }
     /// Fixtures: two "Macs" of one account pass the same `sharedKey` and their own `local`.
     public init(epoch: Int, sharedKey: SymmetricKey, local: SymmetricKey) { self.init(epoch: epoch, shared: .init(key: sharedKey), local: local) }

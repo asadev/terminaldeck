@@ -28,6 +28,58 @@ final class BackendDeckCoreTestPortToolsUIActionsTests: XCTestCase {
     func testUIL86CompatibilityGlobalMatchesSourceWindowBridge() throws { let source = try Source.text("src/renderer/driving/ui-bridge.ts"),actual = try XCTUnwrap(Source.capture(source,pattern:#"UI_GLOBAL\s*=\s*'([^']+)'"#).first); XCTAssertEqual(BackendDeckToolsAppUI.global,actual) }
     // TSCASE ui-tools.test.ts:90
     func testUIL90PaletteRoutesExactCommandAndReply() async throws { let fake = BackendDeckCoreTestPortToolsApplicationFake(); await fake.set("uiPerform",try F.json(#"{"ok":true,"did":"ran view.files"}"#)); let value = try F.value(await F.call(ui(fake),"ui.do",#"{"action":"run","target":"view.files"}"#)),calls = await fake.calls(); XCTAssertEqual(value,try F.json(#"{"done":true,"did":"ran view.files"}"#)); XCTAssertEqual(calls[0]["args"],try F.json(#"["run","view.files"]"#)) }
+    /// 31 Dec: a command the window took without anything changing is never answered as done.
+    func testACommandThatChangedNothingIsNotSaidToBeDone() async throws {
+        let fake = BackendDeckCoreTestPortToolsApplicationFake()
+        await fake.set("uiPerform", try F.json(#"{"ok":true,"did":"nothing on screen changed","seen":false}"#))
+        let value = try F.value(await F.call(ui(fake), "ui.do", #"{"action":"run","target":"app.help"}"#))
+        XCTAssertEqual(value, try F.json(#"{"done":false,"sent":true,"note":"nothing on screen changed"}"#))
+        let door = BackendCompositionDeckToolsAppUI(list: { nil }, perform: { _, target, _ in
+            try NativeRPCValue.parseJSON(Data((target == "seen" ? #"{"ok":true,"did":"x"}"# : #"{"ok":true,"did":"x","seen":false,"other":1}"#).utf8)) })
+        let unseen = try await door.perform(kind: "run", target: "app.help", thisComputerOnly: false), seen = try await door.perform(kind: "run", target: "seen", thisComputerOnly: false)
+        XCTAssertEqual(unseen, try F.json(#"{"ok":true,"did":"x","seen":false}"#))
+        XCTAssertEqual(seen, try F.json(#"{"ok":true,"did":"x"}"#))
+    }
+    /// 31 Dec, review: the side panel's rows hold sessions of his other computers; a key limited to folders gets none of them.
+    func testAKeyLimitedToFoldersIsNotShownTheOtherComputersSessions() async throws {
+        let mine = "11111111-1111-4111-8111-111111111111", far = "machine studio far"
+        let fake = BackendDeckCoreTestPortToolsApplicationFake()
+        await fake.set("uiList", try F.json(#"{"commands":[],"sessions":[{"id":"\#(mine)","title":"Here"},{"id":"\#(far)","title":"Far work"},{"id":"server box s1","title":"Box"}],"sections":[]}"#))
+        func ids(folders: [String]?) async throws -> [String] {
+            let key = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "lark", folders: folders)
+            let caller = BackendCompositionDeckToolsScope.appCaller(AgentDoorTestSupport.context(key))
+            let defs = try BackendDeckToolsAppUI.definitions(service: fake, access: F.access(.init(), identity: caller))
+            let value = try F.value(await F.call(defs, "ui.list"))
+            return (value["sessions"].elements ?? []).compactMap { $0["id"].string }
+        }
+        let limited = try await ids(folders: ["/work/api"]), whole = try await ids(folders: nil)
+        XCTAssertEqual(limited, [mine, "server box s1"])
+        XCTAssertEqual(whole, [mine, far, "server box s1"], "a key without a folder limit keeps everything")
+    }
+    /// The same key may not go to such a session either, and the window is told to pass them over for "next session".
+    func testAKeyLimitedToFoldersCannotGoToTheOtherComputersSessions() async throws {
+        let far = #"{"action":"focus","target":"machine studio far"}"#, here = #"{"action":"focus","target":"11111111-1111-4111-8111-111111111111"}"#
+        let next = #"{"action":"run","target":"session.next"}"#
+        func door(folders: [String]?) async throws -> (BackendDeckCoreTestPortToolsApplicationFake, [BackendDeckToolsDefinition]) {
+            let fake = BackendDeckCoreTestPortToolsApplicationFake()
+            await fake.set("uiPerform", try F.json(#"{"ok":true,"did":"shown"}"#))
+            let key = BackendDeckCoreSecurityCaller(kind: .key, tiers: [.read, .act, .alter], keyID: "lark", folders: folders)
+            let caller = BackendCompositionDeckToolsScope.appCaller(AgentDoorTestSupport.context(key))
+            return (fake, try BackendDeckToolsAppUI.definitions(service: fake, access: F.access(.init(), identity: caller)))
+        }
+        let (window, limited) = try await door(folders: ["/work/api"]), (other, whole) = try await door(folders: nil)
+        F.error(try await F.call(limited, "ui.do", far), contains: "This key may not use sessions of another computer")
+        let untouched = await window.calls()
+        XCTAssertTrue(untouched.isEmpty, "the window is not asked at all")
+        _ = try F.value(await F.call(limited, "ui.do", here))
+        _ = try F.value(await F.call(limited, "ui.do", next))
+        let told = await window.calls().filter { $0["operation"].string == "uiThisComputerOnly" }.count
+        XCTAssertEqual(told, 2)
+        _ = try F.value(await F.call(whole, "ui.do", far))
+        _ = try F.value(await F.call(whole, "ui.do", next))
+        let names = await other.calls().map { $0["operation"].string }
+        XCTAssertEqual(names, ["uiPerform", "uiPerform"], "a key without a folder limit keeps everything")
+    }
     // TSCASE ui-tools.test.ts:101
     func testUIL101FocusAndSettingsExactDispatch() async throws { let fake = BackendDeckCoreTestPortToolsApplicationFake(); await fake.set("uiPerform",try F.json(#"{"ok":true,"did":"shown"}"#)); let defs = try ui(fake); _ = try await F.call(defs,"ui.do",#"{"action":"focus","target":"s1"}"#); _ = try await F.call(defs,"ui.do",#"{"action":"settings","target":"copilot"}"#); let calls = await fake.calls(); XCTAssertEqual(calls.map { $0["args"] },try F.json(#"[["focus","s1"],["settings","copilot"]]"#).elements) }
     // TSCASE ui-tools.test.ts:110

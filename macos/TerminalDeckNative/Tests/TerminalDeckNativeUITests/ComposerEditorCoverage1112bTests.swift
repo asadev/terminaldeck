@@ -31,7 +31,7 @@ final class ComposerLeak1112bEditorCoverageTests: XCTestCase {
             "NativeChatDetailView", "NativeChatDiagnosticsPanel", "NativeChatLibraryView",
             "NativeChatPastSearchView", "NativeChatPromptSearchView", "NativeChatReviewPanel",
             "NativeChatSkillsView", "NativeChatOwnedTerminalsView", "NativeChatProviderFeaturesView",
-            "NativeChatProviderConnectionsView", "NativeChatSessionExtrasView", "NativeRemoteCopilot",
+            "NativeChatProviderConnectionsView", "NativeChatSessionExtrasView",
             "HootComposerEditor", "HootComposerTextView", "NativeMemoryArea",
             "NativeMemoryCardPart", "NativeMemoryNoteSheet", "NativeMemoryTopicSheet",
             "NativeMemoryDiaryPart", "NativeMemoryPlaybookPart", "NativeMemoryTemplatesView",
@@ -138,6 +138,18 @@ final class ComposerLeak1112bEditorCoverageTests: XCTestCase {
         XCTAssertTrue(violations.contains { $0.contains("RawDate must use NativeSessionInputProtected") })
     }
 
+    func testANameTheFileItselfDeclaresIsNotAnotherFilesWebPage() {
+        let files = [
+            "Menu.swift": "struct Menu: View { enum Page { case main, size }; @State private var page = Page.main; var body: some View { Text(\"read only\") } }",
+            "Export.swift": "enum Export { final class Page { let view = WKWebView() } }"
+        ]
+        let quiet = SessionEditorSourceGraph(files: files)
+        XCTAssertTrue(quiet.unprotectedEntries(in: quiet.walk(roots: ["Menu"], boundaries: [:])).isEmpty)
+        // A file that has no `Page` of its own and uses that one is still found.
+        let used = SessionEditorSourceGraph(files: files.merging(["Other.swift": "struct Other: View { var body: some View { Page() } }"]) { first, _ in first })
+        XCTAssertEqual(used.unprotectedEntries(in: used.walk(roots: ["Other"], boundaries: [:])).count, 1)
+    }
+
     func testWalkFindsAnUnguardedWebInputHostAndItsModel() {
         let graph = SessionEditorSourceGraph(files: [
             "Root.swift": "struct Root: View { var body: some View { VStack { RawWebHost(); ModelWebHost(); SubclassHost() } } }",
@@ -218,6 +230,9 @@ private struct SessionEditorSourceGraph {
     private static let sharedInputImplementations: Set<String> = ["NativeSessionEditor.swift", "NativeSessionDatePicker.swift"]
     private let nodes: [Node]
     private let byName: [String: [Int]]
+    /// The other types of each file (`enum Page` of a menu): inside their file the name means them, never a page of the same
+    /// name somewhere else.
+    private let otherNames: [String: Set<String>]
 
     init(files: [String: String]) {
         var types: [Node] = []
@@ -343,6 +358,7 @@ private struct SessionEditorSourceGraph {
             }
         }
         nodes = types
+        otherNames = Dictionary(grouping: otherTypes, by: \.file).mapValues { Set($0.map(\.name)) }
         byName = Dictionary(grouping: types.indices, by: { types[$0].name })
     }
 
@@ -365,6 +381,7 @@ private struct SessionEditorSourceGraph {
                     let name = (referenceSource as NSString).substring(with: token.range).filter { !$0.isWhitespace }
                     let candidates = byName[name] ?? []
                     let local = candidates.filter { nodes[$0].file == node.file }
+                    if local.isEmpty, otherNames[node.file]?.contains(name) == true { continue }
                     let destinations = local.isEmpty ? candidates.filter { !nodes[$0].isPrivate } : local
                     for next in destinations where !seen.contains(next) {
                         if routes[next] == nil { routes[next] = (routes[index] ?? node.name) + " → " + nodes[next].name }

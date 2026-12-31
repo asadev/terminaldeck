@@ -61,6 +61,8 @@ public actor BackendCloudBrowserData: CloudSecretsPagedStore, CloudSecretsKeyedS
     public let previous: @Sendable () async throws -> Data?
     public let prepare: @Sendable (Data) async throws -> Void
     public let commit: @Sendable () async throws -> Void
+    /// Whether another item of this kind and profile is on this Mac through the Cloud (a cookie asks for its `besideIdentity`).
+    public var landed: @Sendable (String) async throws -> Bool = { _ in false }
   }
   public struct Ports: Sendable {
     public let capture: @Sendable () async throws -> Capture
@@ -351,7 +353,8 @@ public actor BackendCloudBrowserData: CloudSecretsPagedStore, CloudSecretsKeyedS
     let transaction = NativeTransaction(expectedHash: head?.value.hash,
       previous: { try await self.previous(value, binding: localBinding) },
       prepare: { try await self.prepareNative(value, previous: $0, binding: localBinding) },
-      commit: { try await self.commitNative(value, binding: localBinding) })
+      commit: { try await self.commitNative(value, binding: localBinding) },
+      landed: { try await self.landed($0, like: value, binding: localBinding) })
     let outcome = try await CloudArrivalWriteLifetime.$current.withValue(localBinding) {
       try await ports.apply(value, temporary, head?.applied == true, transaction)
     }
@@ -384,6 +387,12 @@ public actor BackendCloudBrowserData: CloudSecretsPagedStore, CloudSecretsKeyedS
     guard let previous = try read(Preimage.self, name: value.key + "-previous", maximum: Int.max) else { return nil }
     if let head = try read(Head.self, name: value.key + "-head"), head.applied, head.value == previous.value { return nil }
     return previous.bytes
+  }
+  private func landed(_ id: String, like value: Value, binding: CloudArrivalWriteLifetime) throws -> Bool {
+    try binding.check()
+    guard self.binding === binding else { throw CancellationError() }
+    let other = Value(kind: value.kind, profile: value.profile, id: id, hash: "", bytes: 0, at: 0, metadata: value.metadata)
+    return try read(Head.self, name: other.key + "-head")?.applied == true
   }
   private func prepareNative(_ value: Value, previous: Data, binding: CloudArrivalWriteLifetime) throws {
     try binding.check()
