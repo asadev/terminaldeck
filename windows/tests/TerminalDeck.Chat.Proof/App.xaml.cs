@@ -25,7 +25,7 @@ public partial class App : Application
     var ipcImageOnly = Environment.GetEnvironmentVariable("TD_CHAT_IPC_IMAGE_CHECK") == "1";
     try
     {
-      var history = new ChatHistory(root); var chat = history.List().Single(c => c.Problem == "Not signed in to Claude. Sign in to continue.");
+      var history = new ChatHistory(root); var chat = history.List().Single(c => c.Problem == TerminalDeck.Core.Accounts.AccountRefusals.SignIn);
       var account = new AccountProfile(chat.Definition.AccountId, "claude", "Scratch account", null, AccountAuthentication.Subscription, false, chat.Definition.AccountHome);
       var accounts = new AccountService(new State<AccountState>(new(1, [account], [], [])), [new SignedOutProvider()]);
       await using var chats = new ChatSessions(history, new NoProcesses(), accounts);

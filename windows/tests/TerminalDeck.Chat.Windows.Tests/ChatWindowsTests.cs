@@ -75,7 +75,7 @@ public sealed class ChatWindowsTests
     var message = new ChatMessage(Guid.NewGuid().ToString(), "Reply with the word hello.", [], ChatMessageState.Failed);
     await cli.SendAsync(message, timeout.Token);
     while (!signals.Any(s => s.Kind == "error")) await Task.Delay(25, timeout.Token);
-    var problem = signals.First(s => s.Kind == "error").Text; Assert.Equal("Not signed in to Claude. Sign in to continue.", problem);
+    var problem = signals.First(s => s.Kind == "error").Text; Assert.Equal(TerminalDeck.Core.Accounts.AccountRefusals.SignIn, problem);
     history.Save(chat with { Messages = [message], Problem = problem, Events = signals.Select((s, i) => new ChatEvent(i + 1, s.Kind, s.Id, s.Text, s.ClientId, s.Data, DateTimeOffset.UtcNow)).ToArray() });
     File.WriteAllText(Path.Combine(root.DirectoryPath, "signed-out-proof.json"), JsonSerializer.Serialize(new { chatId = chat.Definition.Id, problem, cliLaunched = true, signedIn = false }));
   }

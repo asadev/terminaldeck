@@ -11,7 +11,7 @@ public sealed class W12InstallationTests
   [InlineData("gemini")]
   public async Task ReadsInstalledVersionWithoutStartingSignInOrCreatingAConversation(string name)
   {
-    var root = AppDataRoot.Explicit(Path.Combine(@"C:\TD-SettingsProof", "installation-" + Guid.NewGuid().ToString("N")));
+    var root = AppDataRoot.Explicit(Path.Combine(Path.GetTempPath(), "installation-" + Guid.NewGuid().ToString("N")));
     Directory.CreateDirectory(root.DirectoryPath);
     var signIns = 0;
     using var provider = new WindowsAccountProvider(name, root, @"C:\TD\tools\ai", (_, _) => { signIns++; return Task.CompletedTask; });
