@@ -114,7 +114,7 @@ public sealed partial class AppRuntime
         if (pair.Value.Event is not ("Notification" or "PermissionRequest")) continue;
         try
         {
-          var notices = TerminalDeck.Core.Sessions.RecoveredProviderActivity.WaitingNotices(Sessions, [pair], HookSessionEvents);
+          var notices = TerminalDeck.Core.Sessions.RecoveredProviderActivity.WaitingNotices(Sessions, new[] { pair }, HookSessionEvents);
           foreach (var notice in notices)
           {
             if (!ReferenceEquals(HookSessionEvents.GetValueOrDefault(pair.Key), pair.Value)) continue;

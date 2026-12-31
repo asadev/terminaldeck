@@ -199,7 +199,7 @@ internal sealed partial class AndroidScreensProofWindow
 
   private sealed class ProofSessionFacts(string root) : ISessionCallerFacts
   {
-    public IReadOnlyList<string> ProjectFolders(string projectId) => projectId == "w31-proof" ? [root] : [];
+    public IReadOnlyList<string> ProjectFolders(string projectId) => projectId == "w31-proof" ? new[] { root } : [];
     public string? SessionFolder(string sessionId) => sessionId == "w31-screens-proof" ? root : null;
     public string? SessionProject(string sessionId) => sessionId == "w31-screens-proof" ? "w31-proof" : null;
     public string? TaskProject(string taskId) => null;
