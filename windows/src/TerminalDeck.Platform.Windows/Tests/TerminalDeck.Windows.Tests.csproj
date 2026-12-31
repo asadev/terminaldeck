@@ -6,6 +6,7 @@
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5"><PrivateAssets>all</PrivateAssets></PackageReference>
     <ProjectReference Include="../TerminalDeck.Platform.Windows.csproj" />
+    <ProjectReference Include="../../TerminalDeck.ToolBridge/TerminalDeck.ToolBridge.csproj" ReferenceOutputAssembly="false" />
     <Using Include="Xunit" />
     <Compile Include="../../TerminalDeck.Keeper/WindowsKeeperRuntime.cs" Link="WindowsKeeperRuntime.cs" />
     <Compile Include="../../TerminalDeck.Keeper/KeeperIdleClose.cs" Link="KeeperIdleClose.cs" />
@@ -20,4 +21,8 @@
   <ItemGroup Condition="'$(TdLinkNative)' != ''">
     <None Include="$(TdLinkNative)/tdlink.dll;$(TdLinkNative)/libwebrtc.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
+  <Target Name="CopyToolBridgeForLaunchTests" AfterTargets="Build">
+    <ItemGroup><LaunchBridgeFiles Include="../../TerminalDeck.ToolBridge/bin/$(Platform)/$(Configuration)/net10.0-windows10.0.19041.0/*" /></ItemGroup>
+    <Copy SourceFiles="@(LaunchBridgeFiles)" DestinationFolder="$(OutDir)tools-bridge" SkipUnchangedFiles="true" />
+  </Target>
 </Project>
