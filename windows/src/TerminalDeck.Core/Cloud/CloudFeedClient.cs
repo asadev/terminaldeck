@@ -670,13 +670,18 @@ public sealed class HttpClientCloudSyncHttp : ICloudSyncHttp, IDisposable
     client = new(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, MaxConnectionsPerServer = 4 })
       { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
   }
+  /// Any control call: 60 s. The sealed list of saved passwords is one call of about 2 MB; on a full line it was cut and
+  /// sent again whole, over and over. It gets the time its size needs at the upload floor of 8 KiB/s, and ends before its
+  /// round is taken for stuck (10 minutes): the Mac's rule. The service takes a time signed that long ago for this call only.
+  internal static TimeSpan ControlDeadline(string absolutePath, long bytes) =>
+    TimeSpan.FromSeconds(absolutePath == "/v1" + CloudShelfClient.SealedList ? Math.Clamp(Math.Ceiling(bytes / 8_192.0), 60, 540) : 60);
   public async Task<CloudSyncHttpResponse> SendAsync(CloudSyncHttpRequest request, CancellationToken ct)
   {
     if (request.Url.Scheme != "https") throw new CloudFailure("unsafe_configuration");
     var transfer = request.Url.AbsolutePath.StartsWith("/v1/transfers/", StringComparison.Ordinal);
     var size = request.Method == "PUT" ? request.Body.LongLength : request.MaximumAnswerBytes;
     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    deadline.CancelAfter(transfer ? Transfers.Deadline(size, request.MaximumDuration) : TimeSpan.FromSeconds(60));
+    deadline.CancelAfter(transfer ? Transfers.Deadline(size, request.MaximumDuration) : ControlDeadline(request.Url.AbsolutePath, request.Body.LongLength));
     var token = deadline.Token;
     var slot = transfer ? await Transfers.EnterAsync(token) : (Width: 0, Started: 0L);
     var success = false; var timedOut = false; long travelled = 0;

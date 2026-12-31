@@ -490,6 +490,12 @@ public sealed class CloudShelfSealedPutter
   private async Task<CloudShelfPutter.Answer> CallAsync(string path, byte[] body)
   {
     if (Missing) return new(CloudShelfPutter.Kind.Refused, [], 404, "not_found");
+    if (body.Length > CloudShelfClient.BodyLimit(path))
+    {
+      // Never a silent skip: the round's log line says that and why nothing went, with sizes only.
+      LastRefusal = "too large to send: " + (body.Length / 1024).ToString(CultureInfo.InvariantCulture) + " KB, at most " + (CloudShelfClient.BodyLimit(path) / 1024).ToString(CultureInfo.InvariantCulture) + " KB";
+      return new(CloudShelfPutter.Kind.Refused, [], 413, "too_large");
+    }
     var answer = await door.CallAsync("POST", path, body, quiet404: true);
     if (answer.Kind == CloudShelfPutter.Kind.Lost) LastRefusal = "no answer";
     else if (answer.Kind == CloudShelfPutter.Kind.Ok) LastRefusal = null;

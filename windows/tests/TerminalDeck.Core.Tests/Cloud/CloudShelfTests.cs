@@ -415,6 +415,30 @@ public sealed class CloudShelfTests
     Assert.Equal(2, fake.Calls.Count(c => c.Path == "/shelf/sealed/clear"));
   }
 
+  /// 31 Dec: the list of saved passwords is one call of about 2.2 MB. It may be that big, gets the time that size needs, and
+  /// one that is too big says so (sizes only); every other call keeps its limits.
+  [Fact]
+  public async Task SealedList_GetsTheRoomAndTheTimeItsSizeNeeds_AndNeverStaysBackInSilence()
+  {
+    const string list = "/v1/shelf/sealed/index";
+    Assert.Equal(TimeSpan.FromSeconds(271), HttpClientCloudSyncHttp.ControlDeadline(list, 2_219_112));
+    Assert.Equal(TimeSpan.FromSeconds(540), HttpClientCloudSyncHttp.ControlDeadline(list, 6 * 1024 * 1024));
+    Assert.Equal(TimeSpan.FromSeconds(60), HttpClientCloudSyncHttp.ControlDeadline(list, 400_000));
+    Assert.Equal(TimeSpan.FromSeconds(60), HttpClientCloudSyncHttp.ControlDeadline("/v1/shelf/sealed/pieces", 2_219_112));
+    Assert.Equal(6 * 1024 * 1024, CloudShelfClient.BodyLimit("/shelf/sealed/index")); Assert.Equal(1_500_000, CloudShelfClient.BodyLimit("/shelf/files"));
+    Assert.Equal(1024 * 1024, CloudShelfClient.BodyLimit("/shelf/sealed/pieces")); Assert.Equal(1024 * 1024, CloudShelfClient.BodyLimit("/shelf?kind=memory"));
+    foreach (var (letters, goes) in new[] { (2_000_000, true), (7_000_000, false) })
+    {
+      var fake = new FakeShelf(); var notes = new List<string>();
+      var putter = new CloudShelfSealedPutter(new CloudShelfPutter(fake.Send, null), null);
+      var made = CloudShelfSealed.Seal(CloudShelfSeal.Kind.SavedPasswords, [], Sealer(), Guid.NewGuid().ToString("D"), 5, "PC");
+      made.CarriedIds = [new string('a', letters)];
+      var (outcome, _, _) = await putter.PutAsync(made, 1, "1", true, 5);
+      Assert.Equal(goes, fake.Calls.Any(c => c.Path == "/shelf/sealed/index")); Assert.Equal(goes, outcome == CloudShelfSealedPutter.Outcome.Put);
+      if (!goes) Assert.StartsWith("too large to send: 68", putter.LastRefusal);
+    }
+  }
+
   [Fact]
   public void Client_OnlyShelfRoutes()
   {
