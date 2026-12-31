@@ -53,7 +53,7 @@ public sealed class WindowsChatLaunchPlanner(AppDataRoot root, string toolsDirec
         var config = Path.Combine(root.DirectoryPath, "mcp", "chat-tools", chat.Definition.Id + ".json");
         WindowsPrivateDirectory.Ensure(Path.GetDirectoryName(config)!);
         File.WriteAllText(config, System.Text.Json.JsonSerializer.Serialize(new { mcpServers = new Dictionary<string, object> { ["deck-tools"] = new { command = executable, args = toolArgs } } }));
-        arguments.AddRange(["--mcp-config", config]);
+        arguments.Add("--mcp-config=" + config);
       }
       else if (provider == "codex")
       {

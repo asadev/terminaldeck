@@ -101,7 +101,8 @@ public sealed class W31LjClaudeFirstRunTests : IDisposable
     var projects = document.RootElement.GetProperty("projects");
     Assert.Equal(2, projects.EnumerateObject().Count()); Assert.True(projects.GetProperty(ClaudeFirstRun.ProjectKey(chosen)).GetProperty("hasTrustDialogAccepted").GetBoolean());
     Assert.False(projects.TryGetProperty(ClaudeFirstRun.ProjectKey(Path.Combine(root, "work")), out _));
-    Assert.False(File.Exists(Path.Combine(Home, "settings.json"))); // Ask/Plan make no auto opt-in.
+    using var settings = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Home, "settings.json"))); // Ask/Plan make no auto opt-in.
+    Assert.Equal("default", Assert.Single(settings.RootElement.EnumerateObject()).Value.GetString());
   }
 
   [Theory]
@@ -119,7 +120,38 @@ public sealed class W31LjClaudeFirstRunTests : IDisposable
     using var document = JsonDocument.Parse(after);
     Assert.Equal("plan", document.RootElement.GetProperty("permissions").GetProperty("defaultMode").GetString());
     if (mode == "auto") Assert.True(document.RootElement.GetProperty("skipAutoPermissionPrompt").GetBoolean());
-    else { Assert.Equal(before, after); Assert.False(document.RootElement.TryGetProperty("skipAutoPermissionPrompt", out _)); }
+    else { Assert.Equal(before.Replace("}}", "},\n  \"tui\": \"default\"\n}", StringComparison.Ordinal), after); Assert.False(document.RootElement.TryGetProperty("skipAutoPermissionPrompt", out _)); }
+  }
+
+  [Theory]
+  [InlineData("{\"tui\":\"fullscreen\"}")]
+  [InlineData("{\"tui\": null, \"hooks\":{}}")]
+  [InlineData("{broken")]
+  public void The_renderer_offer_is_answered_only_when_nothing_is_saved_and_never_stops_a_start(string saved)
+  {
+    Directory.CreateDirectory(Home); var settings = Path.Combine(Home, "settings.json"); File.WriteAllText(settings, saved);
+    Assert.Equal("created", ClaudeFirstRun.Prepare(Home)); Assert.Equal(saved, File.ReadAllText(settings)); Assert.Null(ClaudeFirstRun.Prepare(Home));
+    if (saved == "{broken") Assert.Equal("unreadable", ClaudeFirstRun.Prepare(Home, automatic: true));
+  }
+
+  [Fact]
+  public void The_persons_own_login_gets_no_folder_name_so_claude_finds_who_is_signed_in()
+  {
+    var profile = Path.Combine(root, "person"); var own = Path.Combine(profile, ".claude"); Directory.CreateDirectory(own);
+    var inherited = new Dictionary<string, string> { ["USERPROFILE"] = profile, ["CLAUDE_CONFIG_DIR"] = "another", ["CLAUDE_CODE_GIT_BASH_PATH"] = "D:/Git/bin/bash.exe", ["ANTHROPIC_API_KEY"] = "synthetic" };
+    const string login = "{\"oauthAccount\":{\"emailAddress\":\"made.up@example.test\"}}";
+    void Check(bool named)
+    {
+      var environment = AccountEnvironment.Apply("claude", own, inherited);
+      Assert.Equal(named ? own : null, environment.GetValueOrDefault("CLAUDE_CONFIG_DIR"));
+      Assert.Equal("D:/Git/bin/bash.exe", environment["CLAUDE_CODE_GIT_BASH_PATH"]); Assert.False(environment.ContainsKey("ANTHROPIC_API_KEY"));
+    }
+    Check(false); // Nobody signed in yet.
+    File.WriteAllText(Path.Combine(own, ".claude.json"), "{\"oauthAccount\":null}"); Check(false);
+    File.WriteAllText(Path.Combine(own, ".claude.json"), login); Check(true); // Signed in by an earlier version of the app.
+    File.WriteAllText(Path.Combine(profile, ".claude.json"), login); Check(false);
+    Assert.False(File.Exists(Path.Combine(own, "settings.json"))); // Personal files are read, never written.
+    Assert.Equal(Home, AccountEnvironment.Apply("claude", Home, inherited)["CLAUDE_CONFIG_DIR"]);
   }
 
   [Fact]

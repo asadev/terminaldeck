@@ -38,9 +38,8 @@ namespace TerminalDeck.Core.Tests.Remote
       string path;
       if (provider == "claude")
       {
-        var index = launch.Arguments.ToList().IndexOf("--mcp-config");
-        Assert.True(index >= 0, "The signed-in AI must receive its app tools.");
-        Assert.Single(launch.Arguments, a => a == "--mcp-config"); path = launch.Arguments[index + 1];
+        Assert.DoesNotContain("--mcp-config", launch.Arguments); // Written apart it would swallow the first message.
+        path = Assert.Single(launch.Arguments, a => a.StartsWith("--mcp-config=", StringComparison.Ordinal))["--mcp-config=".Length..];
       }
       else path = launch.Environment["GEMINI_CLI_SYSTEM_SETTINGS_PATH"];
       using var config = JsonDocument.Parse(File.ReadAllBytes(path));
@@ -49,6 +48,21 @@ namespace TerminalDeck.Core.Tests.Remote
       var own = servers.GetProperty("deck-tools");
       Assert.Equal(bridge, own.GetProperty("command").GetString());
       Assert.Contains(own.GetProperty("args").EnumerateArray(), arg => arg.GetString() == id);
+    }
+
+    // Claude's options that take every following word (claude --help, 2.1.358: "<...>"). None may stand open before a first message.
+    private static readonly string[] Greedy = ["--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools", "--file", "--mcp-config", "--plugin-dir", "--tools"];
+    [Theory]
+    [InlineData("claude", "Read the plan.", false)] [InlineData("claude", "Read the plan.", true)] [InlineData("claude", "- first point", false)]
+    [InlineData("codex", "Read the plan.", false)] [InlineData("codex", "- first point", false)]
+    public void The_first_message_of_a_terminal_reaches_the_AI_as_a_message(string provider, string message, bool addonsOff)
+    {
+      var account = Guid.NewGuid().ToString("N");
+      var definition = new SessionDefinition(Guid.NewGuid().ToString(), provider, folder, "First message", account, account, InitialPrompt: message, Permission: "auto") { AddonsOff = addonsOff && provider == "claude" };
+      var arguments = new WindowsProviderLaunchPlanner(AppDataRoot.Explicit(folder), folder).Plan(new(definition, Guid.NewGuid().ToString("N"), SessionState.Starting), false).Arguments;
+      Assert.Equal(message, arguments[^1]);
+      if (message.StartsWith('-')) Assert.Equal("--", arguments[^2]);
+      Assert.DoesNotContain(arguments, a => Greedy.Contains(a));
     }
 
     [Theory]
