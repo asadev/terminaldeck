@@ -21,6 +21,11 @@ public sealed record CloudSecretsApprovalDisplay(string DeviceName, string Platf
   public static string FinishText(string name, string code) =>
     "Second code: " + code + "\n\nOn " + name + ", check that this second code matches, then choose Codes match. Keep this code visible until you finish there.";
 }
+/// The person's Allow went out and no answer to it arrived: the device can have been allowed or not.
+public sealed class CloudAllowUnknown() : Exception("The answer to an Allow did not arrive.")
+{
+  public const string Words = "Cloud’s answer did not arrive. That device may have been allowed. Look at it in your list of devices.";
+}
 /// Closing the question refuses this request, but is not the person's lasting "Don't allow".
 public enum CloudSecretsDecision { Allow, Refuse, Dismissed }
 
@@ -100,8 +105,16 @@ public sealed partial class CloudSecretsHandover
       // read or written also stops every automatic answer, so nothing slips through.
       if (!KeepClick(false, target, key.Epoch)) log("saved passwords: your “Don’t allow” could not be kept on this PC");
     }
-    var answer = await control.AnswerAsync(id, allow, state.Version, envelope, canaryHash, Device.DeviceId, Sign(CloudSecretsProof.Approval(approval, allow, state.Version, envelope, canaryHash)));
-    if (answer != (allow ? "approved" : "denied")) throw new CloudFailure("checksum_mismatch");
+    var signature = Sign(CloudSecretsProof.Approval(approval, allow, state.Version, envelope, canaryHash));
+    try
+    {
+      if (await control.AnswerAsync(id, allow, state.Version, envelope, canaryHash, Device.DeviceId, signature) != (allow ? "approved" : "denied")) throw new CloudFailure("checksum_mismatch");
+    }
+    // Only the service's own refusal says that nothing was handed over.
+    catch (Exception error) when (allow && error is not (CloudFailure { Status: >= 400 and < 500 } or OutOfMemoryException))
+    {
+      log("saved passwords: no answer to your Allow for " + name + "; it may have been allowed"); throw new CloudAllowUnknown();
+    }
     log("saved passwords: " + (allow ? "answered a request from " + name + " after your click"
       : "refused a request from " + name + (decision == CloudSecretsDecision.Refuse ? " by your click" : ": the question was closed")));
     // His Allow, with the device's own signature checked here or the code compared by him: this wrapping key is the

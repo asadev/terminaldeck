@@ -272,7 +272,9 @@ public sealed class CloudSecretsControl(Func<string, string, CloudJson?, string?
   /// "Yes, it's mine": a device another of his devices signed out, said by the person on this PC.
   public async Task ConfirmMineAsync(string deviceId)
   {
-    if ((await Post("/devices/confirm-mine", ("deviceId", CloudJson.From(deviceId))))["ok"] is not CloudJson.Bool { Value: true }) throw new CloudFailure("checksum_mismatch");
+    // The service takes this one with the device id alone: any other field, a request id too, is refused.
+    var o = await call("POST", "/devices/confirm-mine", CloudJson.Obj(("deviceId", CloudJson.From(deviceId))), NewId(), CancellationToken.None) as CloudJson.Object;
+    if (o?["ok"] is not CloudJson.Bool { Value: true }) throw new CloudFailure("checksum_mismatch");
   }
   public async Task<(bool Approved, int Epoch, string Version)> PossessionAsync(string expectedVersion, string canary, string signature)
   {

@@ -64,12 +64,15 @@ public sealed partial class CloudPage
     finally { questionOpen = false; waitingApprovals = []; Render(); LookForWaitingDevices(); }
   }
 
-  /// "Don't allow" is what Return presses; Esc only closes the question.
+  /// "Don't allow" is what Return presses; Esc only closes the question. Allow takes a click only, as on the Mac: it is no tab
+  /// stop, so Space and Return never reach it.
   private async Task<CloudSecretsDecision> AskAsync(CloudSecretsApprovalDisplay display)
   {
     var dialog = new ContentDialog { XamlRoot = XamlRoot, RequestedTheme = ActualTheme, Title = display.Title, Content = new TextBlock { Text = display.Text, TextWrapping = TextWrapping.Wrap, MaxWidth = 420 },
       PrimaryButtonText = display.AllowButton, SecondaryButtonText = CloudSecretsApprovalDisplay.RefuseButton, DefaultButton = ContentDialogButton.Secondary };
     AutomationProperties.SetAutomationId(dialog, "settings.cloud.allowDevice");
+    var clickOnly = new Style(typeof(Button)) { BasedOn = (Style)Application.Current.Resources["DefaultButtonStyle"] };
+    clickOnly.Setters.Add(new Setter(IsTabStopProperty, false)); dialog.PrimaryButtonStyle = clickOnly;
     var remote = false;
     dialog.PrimaryButtonClick += (_, _) => remote |= WindowsRemoteInputGuard.JustNow;
     dialog.SecondaryButtonClick += (_, _) => remote |= WindowsRemoteInputGuard.JustNow;

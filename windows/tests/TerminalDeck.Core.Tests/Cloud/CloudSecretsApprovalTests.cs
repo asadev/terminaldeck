@@ -75,4 +75,20 @@ public sealed class CloudSecretsApprovalTests
     Assert.Equal("Is this your New Mac?", Assert.Single(seen).Title); Assert.Equal("Yes, it’s mine", seen[0].AllowButton);
     Assert.Equal(taken, service.Devices[other.Id].Envelope is not null);
   }
+
+  // The key can already be handed over when the answer to Allow gets lost: that is said, never "Nothing was changed".
+  [Fact]
+  public async Task A_lost_answer_to_Allow_says_that_the_device_may_have_been_allowed()
+  {
+    var (service, pc, other, id) = await Waiting(); service.LoseAnswers = true;
+    await Assert.ThrowsAsync<CloudAllowUnknown>(() => pc.Handover.ApproveAsync(id, Say(CloudSecretsDecision.Allow)));
+    Assert.NotNull(service.Devices[other.Id].Envelope); Assert.Contains("may have been allowed", CloudAllowUnknown.Words);
+    // A refusal by the service itself did change nothing, and a lost "Don't allow" hands nothing over either.
+    (service, pc, other, id) = await Waiting(); service.RefuseAnswers = true;
+    await Assert.ThrowsAsync<CloudFailure>(() => pc.Handover.ApproveAsync(id, Say(CloudSecretsDecision.Allow)));
+    Assert.Null(service.Devices[other.Id].Envelope);
+    (service, pc, other, id) = await Waiting(); service.LoseAnswers = true;
+    await Assert.ThrowsAsync<CloudFailure>(() => pc.Handover.ApproveAsync(id, Say(CloudSecretsDecision.Refuse)));
+    Assert.Null(service.Devices[other.Id].Envelope);
+  }
 }

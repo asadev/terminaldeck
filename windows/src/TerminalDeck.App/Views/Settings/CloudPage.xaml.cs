@@ -213,6 +213,7 @@ public sealed partial class CloudPage : UserControl
     working = true; pressProblem = null; Render();
     try { await press(); }
     catch (CloudTrustRefusal refusal) { pressProblem = refusal.Words; }
+    catch (CloudAllowUnknown) { pressProblem = CloudAllowUnknown.Words; }
     catch (Exception ex) when (ex is not OutOfMemoryException) { pressProblem = "Could not finish that change. Nothing was changed."; }
     finally { working = false; Render(); }
   }
