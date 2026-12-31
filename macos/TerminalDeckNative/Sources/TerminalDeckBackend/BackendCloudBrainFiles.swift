@@ -29,6 +29,8 @@ public struct BackendCloudBrainFilesReconcile: Sendable, Equatable {
     /// Local files that changed during capture; retry next round, not as another bounded batch.
     public let deferred: Int
     public let blocked: [String]
+    /// The files' own pace holds a change back (`BackendCloudBrainFilesPace`): look again after this many milliseconds.
+    public var lookInMilliseconds: Int64?
 }
 
 public struct BackendCloudBrainFilesLocalChange: Sendable {
@@ -68,6 +70,10 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     /// is assembled and placed, and `sweepRetained` may drop copies no current file or unsent change needs. Every other
     /// row keeps today's behaviour (false).
     let lean: Bool
+    /// The owner's rules for files that are saved whole again and again; nil = every version is recorded and sent.
+    let pace: BackendCloudBrainFilesPace?
+    /// Changed files the last look left for later, and versions put aside since the owner asked (memory only).
+    var held: [(source: String, path: String)] = [], putAside = 0
     /// s31: fingerprints this pass of `shareRetained` has looked at (memory only).
     var sharedThisPass: Set<String> = []
     nonisolated let hub = BackendCloudBrainFilesHub()
@@ -90,7 +96,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
 
     public init(inventoryRow: String, deviceId: String, stateRoot: URL, sources: [BackendCloudBrainFilesSource], pendingCategories: [String] = [],
                 dynamicSource: (@Sendable (String) -> BackendCloudBrainFilesSource?)? = nil, lean: Bool = false,
-                captureAdmission: (@Sendable (String, String) -> Bool)? = nil,
+                pace: BackendCloudBrainFilesPace? = nil, captureAdmission: (@Sendable (String, String) -> Bool)? = nil,
                 now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) throws {
         guard CloudBrainFilesFormat.engineRows.contains(inventoryRow), UUID(uuidString: deviceId) != nil, stateRoot.isFileURL, !sources.isEmpty,
               Set(sources.map(\.sourceId)).count == sources.count,
@@ -99,7 +105,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         let state = stateRoot.standardizedFileURL.path
         guard !sources.contains(where: { state == $0.root.standardizedFileURL.path || state.hasPrefix($0.root.standardizedFileURL.path + "/") }) else { throw CloudFailure.unsafeConfiguration }
         inventoryRows = [inventoryRow]; row = inventoryRow; self.deviceId = deviceId.lowercased(); self.stateRoot = stateRoot
-        self.sources = sources; self.pendingCategories = pendingCategories; self.dynamicSource = dynamicSource; self.now = now; self.lean = lean; self.captureAdmission = captureAdmission ?? { _, _ in true }
+        self.sources = sources; self.pendingCategories = pendingCategories; self.dynamicSource = dynamicSource; self.now = now; self.lean = lean; self.pace = pace; self.captureAdmission = captureAdmission ?? { _, _ in true }
     }
 
     func database() throws -> BackendCloudBrainFilesDatabase {
@@ -112,6 +118,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         if try db.first("SELECT value FROM control WHERE key='storeId'") == nil {
             try db.run("INSERT INTO control(key,value) VALUES ('storeId',?)", [.text(UUID().uuidString.lowercased())])
         }
+        if pace != nil { try Self.createNewestTables(db) }
         opened = db
         return db
     }
@@ -153,6 +160,8 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         let db = try database(), named = paths.map(Set.init)
         var journaled = 0, archived = 0, deferred = 0, remaining = false, blocked: [String] = []
         sameBytes = []
+        if sourceId == nil, paths == nil { held = [] }
+        var lookIn: Int64?
         // A look that one file stops notes what it found the same until then; not noted, they are only read once more.
         defer { try? noteSameBytes(db); sameBytes = nil }
         for source in sources where sourceId == nil || source.sourceId == sourceId {
@@ -166,7 +175,13 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
             for relative in walk.files where named?.contains(relative) != false {
                 if journaled >= limit { remaining = true; break }
                 guard captureAdmission(source.sourceId, relative) else { continue }
-                if let known = recorded[relative], known.stands(at: folder + relative) { continue }
+                if let known = recorded[relative] {
+                    if known.stands(at: folder + relative) { continue }
+                    if let wait = heldBack(known, source: source.sourceId, relative: relative, at: folder + relative) {
+                        held.append((source.sourceId, relative)); lookIn = min(lookIn ?? wait, wait)
+                        continue
+                    }
+                }
                 do {
                     if try capture(source, relative: relative, db: db) { journaled += 1 }
                 } catch CloudFailure.versionChanged where deferChangingFiles {
@@ -200,12 +215,19 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         }
         try noteSameBytes(db)
         if journaled + archived > 0 { hub.post() }
-        return .init(journaled: journaled, archived: archived, remaining: remaining, deferred: deferred, blocked: blocked)
+        return .init(journaled: journaled, archived: archived, remaining: remaining, deferred: deferred, blocked: blocked, lookInMilliseconds: lookIn)
+    }
+    private func heldBack(_ known: Recorded, source: String, relative: String, at path: String) -> Int64? {
+        guard let pace, pace.applies(source, relative) else { return nil }
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        let written = Int64(info.st_mtimespec.tv_sec) * 1000 + Int64(info.st_mtimespec.tv_nsec) / 1_000_000
+        return pace.wait(bytes: Int64(info.st_size), writtenAt: written, recordedAt: known.recordedAt, now: now())
     }
 
     /// Size and time a file was last recorded with, as `capture` compares them.
     struct Recorded {
-        let bytes: Int64, mtime: Double?
+        let bytes: Int64, mtime: Double?, recordedAt: Int64
         /// The file still is a plain file with exactly this size and time. Anything else is `capture`'s to judge.
         func stands(at path: String) -> Bool {
             var info = stat()
@@ -225,8 +247,8 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     }
     private static func recorded(_ sourceId: String, db: BackendCloudBrainFilesDatabase) throws -> [String: Recorded] {
         var known: [String: Recorded] = [:]
-        for row in try db.rows("SELECT path,bytes,mtime FROM files WHERE source_id=? AND archived=0 AND pending=0", [.text(sourceId)]) {
-            known[row.text(0)] = Recorded(bytes: row.int(1), mtime: row.double(2))
+        for row in try db.rows("SELECT path,bytes,mtime,created_at FROM files WHERE source_id=? AND archived=0 AND pending=0", [.text(sourceId)]) {
+            known[row.text(0)] = Recorded(bytes: row.int(1), mtime: row.double(2), recordedAt: row.int(3))
         }
         return known
     }
@@ -401,7 +423,8 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     // MARK: Export
 
     func journalResource(after sequence: Int64) throws -> BackendCloudBrainFilesResource? {
-        guard let r = try database().first("SELECT seq,kind,source_id,path,store_id,key,version,parents,created_at,raw_hash,raw_bytes,project_id,root_id FROM journal WHERE seq>? ORDER BY seq LIMIT 1", [.int(sequence)]) else { return nil }
+        guard let r = try database().first("SELECT seq,kind,source_id,path,store_id,key,version,parents,created_at,raw_hash,raw_bytes,project_id,root_id FROM journal WHERE seq>?"
+            + (pace == nil ? "" : " AND seq NOT IN (SELECT seq FROM replaced)") + " ORDER BY seq LIMIT 1", [.int(sequence)]) else { return nil }
         return .init(sequence: r.int(0), kind: r.text(1) == "archive" ? .archive : .put, sourceId: r.text(2), relative: r.text(3), storeId: r.text(4), key: r.text(5),
                      version: r.text(6), parents: Self.strings(r.text(7)), createdAt: r.int(8), rawHash: r.text(9), rawBytes: r.int(10), originDevice: deviceId,
                      projectId: r.string(11), rootId: r.string(12), originalOperations: nil)
@@ -507,6 +530,8 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
             let count = try pieceCount(current)
             guard index <= count else { throw CloudFailure.invalidRequest }
             if index == count { resource = try journalResource(after: current.sequence); index = 0; continue }
+            // Nothing of it is handed over yet: a newer version of the file that waits too goes instead.
+            if index == 0, try keepNewestWaiting(current) { resource = try journalResource(after: current.sequence); continue }
             let (op, _) = try operation(current, index: index)
             return .init(operation: op, cursor: String(current.sequence) + ":" + String(index + 1))
         }
@@ -736,16 +761,31 @@ public actor BackendCloudBrainFilesPump {
         guard (1...128).contains(limit) else { throw CloudFailure.invalidRequest }
         guard await mayHandOver() else { holding = true; room = nil; diskAskedAt = nil; return 0 }
         holding = false
-        var cursor = try await engine.savedLocalCursor(scope: scope), operations: [CloudOperation] = []
-        while operations.count < limit, let change = try await engine.localChange(after: cursor) {
-            operations.append(change.operation); cursor = change.cursor
+        var (operations, cursor) = try await waiting(limit)
+        guard !operations.isEmpty else { diskAskedAt = nil; return 0 }
+        let receipt: CloudLocalReceipt
+        do { receipt = try await outbox.enqueue(operations, files: []) }
+        catch CloudFailure.idReused {
+            guard try await engine.giveBackParents(operations) else { throw CloudFailure.idReused }
+            (operations, cursor) = try await waiting(limit)
+            receipt = try await outbox.enqueue(operations, files: [])
         }
-        guard !operations.isEmpty, let cursor else { diskAskedAt = nil; return 0 }
-        let receipt = try await outbox.enqueue(operations, files: [])
+        guard let cursor else { return 0 }
         guard Set(receipt.operationIds) == Set(operations.map(\.opId)) else { throw CloudFailure.checksumMismatch }
         try await engine.saveLocalCursor(cursor, scope: scope)
         if let left = room { room = left - Int64(operations.count) * BackendCloudBrainFilesPumpBound.pieceBytes }
         return operations.count
+    }
+    private func waiting(_ limit: Int) async throws -> ([CloudOperation], String?) {
+        var cursor = try await engine.savedLocalCursor(scope: scope), operations: [CloudOperation] = []
+        do {
+            while operations.count < limit, let change = try await engine.localChange(after: cursor) {
+                operations.append(change.operation); cursor = change.cursor
+            }
+        } catch where !operations.isEmpty && !(error is CancellationError) {
+            // The version after these cannot be read: what stands before it goes up all the same; the next handover says the fault.
+        }
+        return (operations, cursor)
     }
     /// The account owner can await this journal's durable handover without polling it.
     /// A full queue/closed gate still returns: the existing holding mechanism resumes it later.

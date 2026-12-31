@@ -265,10 +265,16 @@ struct ReleasedChatRoundTests {
     #expect(await mac.owner.fullPasses == 0)
     #expect(await mac.outbox.sent.isEmpty)
     mac.mayUpload.value = true
-    let opening = try await mac.passes()
-    #expect(opening == 1)
-    #expect(await mac.outbox.paths().contains("file/session-chats/tab-0/chat.json"))
-    #expect(try await mac.passes() == 0)
+    // 1 Jan 2027: one pass, and now and then a second one in the same round. The pass keeps a copy of the chat for itself, and macOS
+    // reports that copy as a change of the chat's own file; when the word comes while the pass runs, the owner looks once more.
+    // It finds nothing new, so it copies nothing and is over: the chat went up once, and the rounds after it are quiet.
+    await mac.round()
+    #expect(await mac.owner.fullPasses >= 1)
+    try await mac.settle()
+    for _ in 0..<3 { #expect(try await mac.passes() == 0) }
+    let sent = await mac.outbox.sent
+    #expect(sent.filter { $0.source.recordId == "file/session-chats/tab-0/chat.json" }.count == 1)
+    #expect(Set(sent.map(\.opId)).count == sent.count)
     await mac.close()
   }
 

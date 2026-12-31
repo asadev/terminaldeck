@@ -74,6 +74,20 @@ public actor BackendCloudReleasedChats {
   private var unwatchedSaid = false
   private var fullPassAt: ContinuousClock.Instant?
   private(set) var fullPasses = 0
+  /// 1 Jan 2027: a chat of a working session is saved whole every few seconds. Its file is recorded now and then, and once
+  /// when it is quiet; until `lookAt` a save of only such files is no reason for a pass. `later` wakes the owner then, once.
+  private var heldFiles = Set<String>()
+  private var lookAt: ContinuousClock.Instant?
+  private var later: Task<Void, Never>?
+  private var pace = BackendCloudReleasedChats.chatPace
+  func setPace(_ value: BackendCloudBrainFilesPace) { pace = value }
+  /// Whole saved conversations and nothing else: each save is the conversation again, a little longer. Drafts, unsent messages, jobs,
+  /// settings, pictures, links and the notes of `I08` keep every version.
+  static let chatPace = BackendCloudBrainFilesPace(applies: { source, relative in
+    guard ["session-chats", "hoot-chat", "hoot-tasks", "hoot-lasting"].contains(source) else { return false }
+    let name = (relative as NSString).lastPathComponent
+    return name == "chat.json" || (name.hasPrefix("chat-") && name.hasSuffix(".json"))
+  })
   var clock: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
   func setClock(_ value: @escaping @Sendable () -> ContinuousClock.Instant) { clock = value }
 
@@ -267,7 +281,7 @@ public actor BackendCloudReleasedChats {
       }
       let file = try BackendCloudBrainFiles(inventoryRow: row, deviceId: device,
         stateRoot: directory.appendingPathComponent(row), sources: sources,
-        dynamicSource: dynamicSource, captureAdmission: captureAdmission)
+        dynamicSource: dynamicSource, pace: row == "I20" ? pace : nil, captureAdmission: captureAdmission)
       made.append(file)
       handers.append(try .init(engine: file, outbox: BackendReleasedChatOutbox(base: outbox, gate: gate, lifetime: nil, mayUpload: ports.mayUpload), subjectHash: subjectHash,
         bound: .init(domain: CloudBrainFilesFormat.domain(row), freeDisk: { CloudSyncStaging.volumeFreeBytes(self.directory) },
@@ -311,7 +325,7 @@ public actor BackendCloudReleasedChats {
           guard !path.hasPrefix(data + "/cloud/") else { return false }
           return path == profilesFile || relevant.contains { path == $0 || path.hasPrefix($0 + "/") }
         }
-        if changed { Task { await self?.nudge() } }
+        if changed { Task { await self?.changed(overflow ? [] : paths.filter { !$0.hasPrefix(data + "/cloud/") }) } }
       }) { watchers.append(watcher) } else { all = false }
     }
     watching = all
@@ -415,6 +429,27 @@ public actor BackendCloudReleasedChats {
     } while receiveAgain && !stopped
   }
 
+  /// `paths`: what the watcher named; empty = anything. Saves of chats that wait for their time change nothing before it.
+  private func changed(_ paths: [String]) {
+    if let lookAt, !paths.isEmpty, ContinuousClock.now < lookAt, paths.allSatisfy(isHeld) { return }
+    nudge()
+  }
+  /// A waiting chat, or the name its bytes have for the moment before they take its place
+  /// (`BackendHootChatStore` calls it ".hoot-save-…", macOS adds ".sb-…").
+  private func isHeld(_ path: String) -> Bool {
+    if heldFiles.contains(path) || (path as NSString).lastPathComponent.hasPrefix(".hoot-save-") { return true }
+    return path.range(of: ".sb-", options: .backwards).map { heldFiles.contains(String(path[..<$0.lowerBound])) } ?? false
+  }
+  private func lookLater(_ wait: Int64?, held: [String]) {
+    later?.cancel(); later = nil
+    heldFiles = Set(held)
+    guard let wait else { lookAt = nil; return }
+    lookAt = ContinuousClock.now + .milliseconds(wait)
+    later = Task(priority: .utility) { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(wait + 50)) } catch { return }
+      await self?.nudge()
+    }
+  }
   private func nudge() {
     guard !stopped else { return }
     again = true
@@ -444,6 +479,7 @@ public actor BackendCloudReleasedChats {
         }
         if let links { try await links.update(cut: ports.chatCut(), roots: raw ? selectedRoots : [], sources: appSources) }
         try await reproject()
+        var wait: Int64?, held: [String] = []
         for file in files {
           var more = true
           while more {
@@ -452,11 +488,15 @@ public actor BackendCloudReleasedChats {
             more = result.remaining
             deferred += result.deferred
             if result.deferred > 0 { owed = true }
+            if let next = result.lookInMilliseconds { wait = min(wait ?? next, next) }
             await Task.yield()
           }
+          held += await file.heldPaths()
         }
+        lookLater(wait, held: held)
         // The existing FIFO outbox gets owner relationships before the files they qualify.
         for pump in pumps { try await pump.handOverAvailable() }
+        await sayPutAside()
         for adapter in raw ? Array(providers.values) : [] {
           try lifetime.check(); try Task.checkCancellation()
           do { _ = try await adapter.reconcile(cut: .init(snapshotId: UUID().uuidString.lowercased(),
@@ -470,8 +510,16 @@ public actor BackendCloudReleasedChats {
     }
   }
 
+  private func sayPutAside() async {
+    var count = 0
+    for file in files { count += await file.takePutAside() }
+    if count > 0 { CloudSyncDiagnostics.shared.info("chats: \(count) earlier saves of chats that still waited here were left out; the newest of each goes up") }
+  }
   public func stop() async {
     starts?.cancel(); starts = nil
+    later?.cancel(); later = nil
+    // The app quits in the middle of a turn: the chat as it is now is recorded, and goes up at the next start.
+    if !stopped, (try? gate.current()) != nil, await ports.mayUpload() { for file in files { try? await file.recordHeld() } }
     stopped = true; gate.close()
     let pending = work; work = nil; pending?.cancel()
     for watcher in watchers { watcher.stop() }; watchers = []
