@@ -4,7 +4,8 @@ using System.Text.Json.Nodes;
 namespace TerminalDeck.Core.Hooks;
 
 public sealed record ProviderHookStatus(string Id, string File, bool FileExists, string State, string[] InstalledEvents, string[] MissingEvents, int ForeignHooks, string? BackupPath, string Message);
-public sealed record ProviderHookEvent(string Provider, string Event, string? SessionId, string? ConversationId, string? Folder, DateTimeOffset At);
+// Answered: a turn that finished with a real answer (AccountRefusals.Answered); the words themselves are not kept.
+public sealed record ProviderHookEvent(string Provider, string Event, string? SessionId, string? ConversationId, string? Folder, DateTimeOffset At, bool Answered = false);
 
 // Paths come from the resolved account homes, never request arguments. This
 // owner merges only its marked commands and preserves every other JSON value.

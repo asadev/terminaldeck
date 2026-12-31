@@ -84,7 +84,8 @@ public sealed class ProviderHooksHost : IDisposable
         string? Text(string key) => root.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: <= 4096 } s && !s.Any(char.IsControl) ? s : null;
         var provider = Text("provider"); var eventName = Text("event");
         if (provider is null || eventName is null || !ProviderHooks.Events.TryGetValue(provider, out var events) || !events.Contains(eventName)) return;
-        var observation = new ProviderHookEvent(provider, eventName, Text("deckSession"), Text("conversation"), Text("folder"), DateTimeOffset.UtcNow);
+        var observation = new ProviderHookEvent(provider, eventName, Text("deckSession"), Text("conversation"), Text("folder"), DateTimeOffset.UtcNow,
+          root.TryGetProperty("answer", out var said) && said.ValueKind == JsonValueKind.String && TerminalDeck.Core.Accounts.AccountRefusals.Answered(eventName, said.GetString()));
         foreach (var callback in Received?.GetInvocationList() ?? []) try { ((Action<ProviderHookEvent>)callback)(observation); } catch (Exception) { }
         await stream.WriteAsync("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), ct);
       }
@@ -128,6 +129,14 @@ try {
       }
     }
   }catch{}finally{try{if($temporary -and [IO.File]::Exists($temporary)){[IO.File]::Delete($temporary)}}catch{}}
+  # The app itself also gets the start of a finished turn's answer, to see that there was one. It is never saved.
+  $answer=$source.last_assistant_message
+  if($null -eq $answer){$answer=$source.prompt_response}
+  if($EventName -in @('Stop','AfterAgent') -and $answer -is [string] -and $answer.Trim().Length -gt 0){
+    $live=$envelope|ConvertFrom-Json
+    $live|Add-Member -NotePropertyName answer -NotePropertyValue $answer.Substring(0,[Math]::Min(2000,$answer.Length))
+    $envelope=$live|ConvertTo-Json -Compress
+  }
   $destination=Get-Content -Raw -LiteralPath $Endpoint|ConvertFrom-Json
   Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:'+$destination.port+'/hook') -Headers @{'X-Deck-Hook-Secret'=$destination.secret} -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($envelope)) -TimeoutSec 3|Out-Null
 }catch{}
