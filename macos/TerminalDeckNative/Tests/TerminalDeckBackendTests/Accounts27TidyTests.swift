@@ -3,7 +3,7 @@ import XCTest
 import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
 
-/// 4 Nov (Asad's recording of install #26): "imzapremium@gmail.com" was signed in as app.imatch.ae@gmail.com, so
+/// 4 Nov (Asad's recording of install #26): "other.one@example.com" was signed in as first.login@example.com, so
 /// Settings folded it into that row as a second copy, while Add account still refused the name as taken.
 final class Accounts27TidyTests: XCTestCase {
     private func profile(_ id: String, _ name: String, provider: String = "claude", system: Bool = false, dir: String? = nil) -> BackendAccountProfile {
@@ -17,14 +17,14 @@ final class Accounts27TidyTests: XCTestCase {
 
     func testAMisnamedCopyIsRenamedToItsOwnLoginAndNothingElseMoves() {
         let profiles = [profile("system", "Default", system: true),
-                        profile("app-imatch", "app.imatch.ae@gmail.com"), profile("imza", "imzapremium@gmail.com"),
+                        profile("app-imaple", "first.login@example.com"), profile("shop", "other.one@example.com"),
                         profile("work", "Work"), profile("same", "same@x.com"), profile("api-key-0123456789abcdef01234567", "a@b.com"),
                         profile("free", "old@x.com")]
         let plan = BackendAccountTidy.plan(profiles, remembered: [
-            "system": "else@x.com", "app-imatch": "app.imatch.ae@gmail.com", "imza": "App.Imatch.ae@gmail.com", "work": "w@x.com",
+            "system": "else@x.com", "app-imaple": "first.login@example.com", "shop": "First.Login@example.com", "work": "w@x.com",
             "same": "SAME@x.com", "api-key-0123456789abcdef01234567": "z@x.com", "free": "new@x.com"])
         XCTAssertEqual(plan, [
-            .init(id: "imza", from: "imzapremium@gmail.com", to: "app.imatch.ae@gmail.com (second copy)", login: "app.imatch.ae@gmail.com"),
+            .init(id: "shop", from: "other.one@example.com", to: "first.login@example.com (second copy)", login: "first.login@example.com"),
             .init(id: "free", from: "old@x.com", to: "new@x.com", login: "new@x.com")])
         XCTAssertEqual(BackendAccountTidy.plan(profiles, remembered: [:]), [])
     }
@@ -33,9 +33,9 @@ final class Accounts27TidyTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("td-accounts27-" + UUID().uuidString)
         let original = root.appendingPathComponent("logins/one").path, copy = root.appendingPathComponent("logins/two").path
         let raw = BackendFoundationTestsAccountsObject([("version", .number(1)), ("profiles", .array([
-            BackendFoundationTestsAccountsRawProfile("app-imatch", name: "app.imatch.ae@gmail.com", directory: original),
-            BackendFoundationTestsAccountsRawProfile("imza", name: "imzapremium@gmail.com", directory: copy)]))])
-        try login(original, "app.imatch.ae@gmail.com"); try login(copy, "app.imatch.ae@gmail.com")
+            BackendFoundationTestsAccountsRawProfile("app-imaple", name: "first.login@example.com", directory: original),
+            BackendFoundationTestsAccountsRawProfile("shop", name: "other.one@example.com", directory: copy)]))])
+        try login(original, "first.login@example.com"); try login(copy, "first.login@example.com")
         defer { try? FileManager.default.removeItem(at: root) }
         try await BackendFoundationTestsAccountsWithFixture(raw: raw) { f in
             let before = try Data(contentsOf: f.configuration.dataDirectory.appendingPathComponent("profiles.json"))
@@ -43,16 +43,16 @@ final class Accounts27TidyTests: XCTestCase {
             let notes = Accounts27Notes()
             let done = await BackendAccountTidy.run(configuration: configuration, list: { try await store.list() },
                 rename: { _ = try await store.rename(id: $0, name: $1) }, note: { notes.add($0) })
-            XCTAssertEqual(done.map(\.to), ["app.imatch.ae@gmail.com (second copy)"])
+            XCTAssertEqual(done.map(\.to), ["first.login@example.com (second copy)"])
             let names = try await store.list().filter { !$0.system }.map(\.name)
-            XCTAssertEqual(names, ["app.imatch.ae@gmail.com", "app.imatch.ae@gmail.com (second copy)"])
+            XCTAssertEqual(names, ["first.login@example.com", "first.login@example.com (second copy)"])
             let backups = try FileManager.default.contentsOfDirectory(atPath: configuration.dataDirectory.path).filter { $0.hasPrefix("profiles.json.bak-tidy-") }
             XCTAssertEqual(backups.count, 1)
             XCTAssertEqual(try Data(contentsOf: configuration.dataDirectory.appendingPathComponent(backups[0])), before)
-            XCTAssertTrue(notes.lines.contains { $0.contains("renamed “imzapremium@gmail.com” to “app.imatch.ae@gmail.com (second copy)”") })
+            XCTAssertTrue(notes.lines.contains { $0.contains("renamed “other.one@example.com” to “first.login@example.com (second copy)”") })
             // The name is free again, and a second run has nothing to do (no second backup).
-            let added = try await f.create("imzapremium@gmail.com")
-            XCTAssertEqual(added.name, "imzapremium@gmail.com")
+            let added = try await f.create("other.one@example.com")
+            XCTAssertEqual(added.name, "other.one@example.com")
             let again = await BackendAccountTidy.run(configuration: configuration, list: { try await store.list() }, rename: { _ = try await store.rename(id: $0, name: $1) })
             XCTAssertEqual(again, [])
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: configuration.dataDirectory.path).filter { $0.hasPrefix("profiles.json.bak-tidy-") }.count, 1)

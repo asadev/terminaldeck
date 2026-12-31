@@ -13,17 +13,19 @@ final class RECEIVERViewTests: XCTestCase {
     private static var receipt: [String] = []
     @MainActor
     private static var runStarted = Date.distantPast
+    /// The checkout this file stands in: five levels up.
+    private static let workspace = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
     @MainActor
     private static var fullFrames = 0
     @MainActor
-    private static var output = URL(fileURLWithPath: "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10/built.noindex", isDirectory: true)
+    private static var output = workspace.appendingPathComponent("macos/design-2026-10-10/built.noindex", isDirectory: true)
 
     @MainActor
     func testAllReceiverScreensRenderInLightAndDark() async throws {
         guard ProcessInfo.processInfo.environment["RECEIVER_RENDER_TESTS"] == "1" else {
             throw XCTSkip("WIP RECEIVER: explicit RECEIVER_RENDER_TESTS=1 enables offscreen proof")
         }
-        let route = try String(contentsOfFile: "/Users/imatch/Projects/Personal/td-native-shell/macos/docker/ROUTE.md", encoding: .utf8)
+        let route = try String(contentsOf: Self.workspace.appendingPathComponent("macos/docker/ROUTE.md"), encoding: .utf8)
         guard route.split(separator: "\n").contains(where: { $0.hasPrefix("READY GLITCH") || $0.hasPrefix("READY L1-CORE") }) else {
             throw Self.failure("READY GLITCH is required before final Receiver renders")
         }
@@ -42,8 +44,8 @@ final class RECEIVERViewTests: XCTestCase {
                 model.stop()
             }
             let model = try Self.fixture()
-            model.projectFilter = "imatch"
-            try await Self.render(NativeRCVAddSourceSheet(model: model, preset: RCVPresets.whapi, initialName: "iMatch WhatsApp"), dark: dark,
+            model.projectFilter = "imaple"
+            try await Self.render(NativeRCVAddSourceSheet(model: model, preset: RCVPresets.whapi, initialName: "iMaple WhatsApp"), dark: dark,
                 size: CGSize(width: 640, height: 560), name: "RECEIVER-add-source-\(theme)")
             let external = model.sources.first(where: { $0.id == "wa" })!
             let created = try RCVPresentation.decode(RCVPresentation.Created.self, from: [
@@ -74,7 +76,7 @@ final class RECEIVERViewTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["RECEIVER_RENDER_TESTS"] == "1" else {
             throw XCTSkip("WIP RECEIVER: explicit RECEIVER_RENDER_TESTS=1 enables offscreen navigation proof")
         }
-        let route = try String(contentsOfFile: "/Users/imatch/Projects/Personal/td-native-shell/macos/docker/ROUTE.md", encoding: .utf8)
+        let route = try String(contentsOf: Self.workspace.appendingPathComponent("macos/docker/ROUTE.md"), encoding: .utf8)
         guard route.split(separator: "\n").contains(where: { $0.hasPrefix("READY GLITCH") || $0.hasPrefix("READY L1-CORE") }) else {
             throw Self.failure("READY GLITCH is required before final Receiver renders")
         }
@@ -116,11 +118,11 @@ final class RECEIVERViewTests: XCTestCase {
     static func fixture() throws -> NativeRCVModel {
         let now = Date().timeIntervalSince1970 * 1000
         let records: [(String, String, String, String?, Int, Bool, RCVOrigin)] = [
-            ("wa", "iMatch WhatsApp", "whapi", "imatch", 23, true, .relay),
-            ("errors", "iMatch errors", "sentry", "imatch", 12, true, .relay),
+            ("wa", "iMaple WhatsApp", "whapi", "imaple", 23, true, .relay),
+            ("errors", "iMaple errors", "sentry", "imaple", 12, true, .relay),
             ("repo", "CRM repository", "github", "crm", 4, true, .relay),
             ("crm", "CRM tasks", "crm", "crm", 0, false, .relay),
-            ("uptime", "Site uptime", "uptime", "imatch", 2, true, .relay),
+            ("uptime", "Site uptime", "uptime", "imaple", 2, true, .relay),
             ("webhook", "Any webhook", "generic", "independent", 0, true, .relay),
             ("terminaldeck.tasks", "Tasks", "terminaldeck", nil, 9, true, .terminalDeck),
             ("terminaldeck.sessions", "Sessions", "terminaldeck", nil, 31, true, .terminalDeck),
@@ -139,10 +141,10 @@ final class RECEIVERViewTests: XCTestCase {
                 eventCount: record.4, rejectedCount: 0)
         }
         let rules = [
-            RCVRule(id: "rule-errors", name: "When iMatch errors sends an error → Release reviewer",
+            RCVRule(id: "rule-errors", name: "When iMaple errors sends an error → Release reviewer",
                 sourceIds: ["errors"], conditions: [.init("kind", .equals, "error")],
                 target: .init(kind: .agent, id: "reviewer")),
-            RCVRule(id: "rule-wa", name: "When iMatch WhatsApp sends a message → Commander",
+            RCVRule(id: "rule-wa", name: "When iMaple WhatsApp sends a message → Commander",
                 sourceIds: ["wa"], conditions: [.init("kind", .equals, "message")],
                 target: .init(kind: .session, id: "commander"))
         ]
@@ -217,7 +219,7 @@ final class RECEIVERViewTests: XCTestCase {
 
     @MainActor
     private static func prepareOutput() throws {
-        let root = URL(fileURLWithPath: "/Users/imatch/Projects/Personal/td-native-shell", isDirectory: true).resolvingSymlinksInPath()
+        let root = workspace.resolvingSymlinksInPath()
         func verify(_ url: URL) throws {
             guard url.path.hasPrefix(root.path + "/"), url.lastPathComponent == "built.noindex",
                   url.pathComponents.contains(where: { $0.hasSuffix(".noindex") }) else {
@@ -279,7 +281,7 @@ final class RECEIVERViewTests: XCTestCase {
     }
     @MainActor
     private static func referenceSnapshot() throws -> [String] {
-        let design = URL(fileURLWithPath: "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10", isDirectory: true)
+        let design = workspace.appendingPathComponent("macos/design-2026-10-10", isDirectory: true)
         return try ["DESIGN-SYSTEM.md", "mockups.noindex/07-receiver-light.png", "mockups.noindex/07-receiver-dark.png", "mockups.noindex/07b-receiver-add-source-light.png"].map { relative in
             let url = design.appendingPathComponent(relative).resolvingSymlinksInPath()
             guard url.path.hasPrefix(design.resolvingSymlinksInPath().path + "/") else { throw failure("Reference symlink escapes design folder") }

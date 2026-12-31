@@ -229,7 +229,8 @@ final class NativeCloudContentsModel {
     func refresh(includeBin: Bool = true, waitForDetails: Bool = true) async {
         guard !offscreen else { return }
         if model == nil { await showLast() }
-        lastLook = (signal: lookSignal, at: Date())
+        let started = Date()
+        lastLook = (signal: lookSignal, at: started)
         arrivalAllowsBinRead = includeBin
         guard signedIn else {
             model = nil; handles = [:]; binGroups = []; deleteGateOpen = false; showingLast = false
@@ -252,6 +253,7 @@ final class NativeCloudContentsModel {
         contentsRead = true
         latestContents = contents
         await rebuildListing()
+        lastBuildTook = max(0, Date().timeIntervalSince(started))
         guard turn == identityTurn, signedIn, !Task.isCancelled else { return }
         if detailsTask == nil {
             readingDetails = true
@@ -401,12 +403,19 @@ final class NativeCloudContentsModel {
     /// a signal; the 30-second device ask in `refresh`).
     static let quietRebuildSeconds: TimeInterval = 30
     @ObservationIgnored private(set) var lastLook: (signal: LookSignal, at: Date)?
+    /// Seconds the last read and build of the page took; its own timer waits this many times as long for the next one.
+    @ObservationIgnored var lastBuildTook: TimeInterval = 0
+    static let buildShare: Double = 8
     /// 15 Dec (idle CPU): the open page re-read up to 20,000 records and rebuilt its whole model every 3 s even when
     /// nothing had changed. A look every 3 s now rebuilds only when what it watches moved, or the last build is
     /// `quietRebuildSeconds` old. The page's own presses refresh at once, as before.
     func refreshDue(at now: Date = Date()) -> Bool {
         guard let lastLook else { return true }
-        return lastLook.signal != lookSignal || now.timeIntervalSince(lastLook.at) >= Self.quietRebuildSeconds
+        // 31 Dec: while records go up something moves at every look. A build that took long waits longer for the next one.
+        // Without a sign: a clock that was set back must not hold the page still.
+        let gone = abs(now.timeIntervalSince(lastLook.at))
+        guard gone >= min(Self.quietRebuildSeconds, lastBuildTook * Self.buildShare) else { return false }
+        return lastLook.signal != lookSignal || gone >= Self.quietRebuildSeconds
     }
     /// Updates by itself while the window is open.
     func start() {

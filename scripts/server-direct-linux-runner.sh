@@ -7,7 +7,7 @@ socket=${SERVER_DIRECT_28_DOCKER_SOCKET:?Set the scratch Docker socket}
 case "$1" in "$root"/*) relative=${1#"$root"/} ;; *) exit 2 ;; esac
 
 # Inherit the native test's held CPU slot; keep fixture output away from the JSON pipe.
-"${SERVER_DIRECT_28_BUILD_SLOT:-$HOME/Deck Dev/tools/build-slot.sh}" npm --prefix "$root" run build:server-direct-probe >&2
+"${SERVER_DIRECT_28_BUILD_SLOT:-$root/../../tools/build-slot.sh}" npm --prefix "$root" run build:server-direct-probe >&2
 
 exec docker --host "$socket" run --rm -i --cpus=1 --memory=256m \
   --read-only --tmpfs /tmp:size=32m --cap-drop ALL --security-opt no-new-privileges \

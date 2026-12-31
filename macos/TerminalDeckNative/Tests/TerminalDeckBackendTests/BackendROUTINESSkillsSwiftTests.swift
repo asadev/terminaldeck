@@ -135,16 +135,16 @@ struct BackendROUTINESSkillsSwiftTests {
         let exact = try await service.preview(rows[0].id)
         #expect(exact["name"] == .string("same"))
     }
-    /// AGENTS-GAP (11 Oct): skills_assign "resume" with a resume skill in iMatch AND in Terminal Deck said "That skill is
+    /// AGENTS-GAP (11 Oct): skills_assign "resume" with a resume skill in another project AND in Terminal Deck said "That skill is
     /// no longer installed". By name, the copy in the agents' own project is the one.
     @Test func testNameShowingInTwoProjectsPicksTheAgentsOwnProjectCopy() async throws {
         let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
-        try write(root.appendingPathComponent("imatch/.claude/skills/recover"), name: "recover")
+        try write(root.appendingPathComponent("imaple/.claude/skills/recover"), name: "recover")
         try write(root.appendingPathComponent("deck/.claude/skills/recover"), name: "recover")
         let stub = ROUTINESSkillsStub()
         await stub.save(.object([.init("id", .string("a")), .init("name", .string("A")), .init("projectId", .string("terminal-deck")),
                                  .init("defaultProject", .string(root.appendingPathComponent("deck").path)), .init("skills", .array([]))]))
-        let projects = [PROJProject(id: "imatch", name: "iMatch", folders: [root.appendingPathComponent("imatch").path]),
+        let projects = [PROJProject(id: "imaple", name: "iMaple", folders: [root.appendingPathComponent("imaple").path]),
                         PROJProject(id: "terminal-deck", name: "Terminal Deck", folders: [root.appendingPathComponent("deck").path])]
         let service = BackendROUTINESSkills(dependencies: .init(projects: { projects }, profiles: { await stub.read() }, catalogue: { .object([]) },
             install: { await stub.install($0, $1) }, remove: { await stub.remove($0) },

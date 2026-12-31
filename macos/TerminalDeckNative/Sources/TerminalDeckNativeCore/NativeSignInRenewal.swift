@@ -4,7 +4,7 @@ import Foundation
 /// (the server retires it at once), then saves the new pair (on a Mac through `security`, a child in
 /// Claude Code's own process group). Ending Claude Code, or that `security` child, in between loses the
 /// only valid token, or makes Claude Code move the login to a plain file and delete its Keychain item;
-/// the next start is refused and the person must sign in again (saba-pc, 1 Nov; this Mac, 28 Oct: the
+/// the next start is refused and the person must sign in again (test-pc, 1 Nov; this Mac, 28 Oct: the
 /// Keychain item was deleted while two new Claude Code processes ran). So a process that may be Claude
 /// Code is never stopped while a renewal is under way in its folder.
 public enum NativeSignInRenewal {

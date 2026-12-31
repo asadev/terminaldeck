@@ -221,7 +221,7 @@ describe('folderName', () => {
      * This app runs on Windows, and splitting on `/` alone answers with the
      * *whole* path there — so every surface that asks this for a name printed
      * `C:\Users\Kiwi\Projects\app` where a word belongs. Seen on
-     * `DESKTOP-DDGMNCV` on 2026-08-17, on a held session's row in a 264px rail.
+     * `DESKTOP-EXAMPLE` on 2026-08-17, on a held session's row in a 264px rail.
      */
     expect(folderName('C:\\Users\\Kiwi\\Projects\\app')).toBe('app')
     expect(folderName('C:\\Users\\Kiwi\\Projects\\app\\')).toBe('app')
@@ -656,8 +656,8 @@ describe('a shell titling itself with the machine and the folder', () => {
     for (const title of [
       'apple@Mac-mini: ~/Projects/terminaldeck',
       'apple@Mac-mini',
-      'root@178.105.239.176:/var/log',
-      'DESKTOP-DDGMNCV: C:\\Users\\asad\\site',
+      'root@198.51.100.175:/var/log',
+      'DESKTOP-EXAMPLE: C:\\Users\\asad\\site',
       'Mac-mini: ~/Projects',
       '/Users/apple/Projects/terminaldeck',
       '~/Projects/terminaldeck',

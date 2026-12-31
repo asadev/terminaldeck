@@ -19,7 +19,7 @@ struct CRMDoorEndToEndTests {
         defer { try? FileManager.default.removeItem(at: root) }
         // The key, exactly as "Connect a CRM" makes it.
         let keys = BackendDeckCoreSecurityAccessKeys(directory: root.appendingPathComponent("keys"))
-        let made = try await keys.create(.object([.init("name", .string("iLoop CRM (staging)")), .init("level", .string("look")), .init("crmOnly", .bool(true))]))
+        let made = try await keys.create(.object([.init("name", .string("iLeaf CRM (staging)")), .init("level", .string("look")), .init("crmOnly", .bool(true))]))
         let secret = try #require(made["key"].string), keyID = try #require(made["view"]["id"].string)
         _ = try await keys.setInternet(.bool(true))
         let door = BackendDeckCoreSecurityAccessKeyDoor(keys: keys); await door.activate()
@@ -28,10 +28,10 @@ struct CRMDoorEndToEndTests {
         try FileManager.default.createDirectory(at: taskRoot, withIntermediateDirectories: true)
         let persistence = try BackendTaskPersistence(directory: taskRoot, ownership: .exclusive)
         try persistence.write("task-config.json", value: routinesTaskObject([("v", .number(1)), ("connections", .array([routinesTaskObject([
-            ("keyId", .string(keyID)), ("name", .string("iLoop CRM")), ("enabled", .bool(true)), ("eventsUrl", .null), ("eventsSecret", .string(BackendRoutinesTaskStoreParityRig.secret)),
+            ("keyId", .string(keyID)), ("name", .string("iLeaf CRM")), ("enabled", .bool(true)), ("eventsUrl", .null), ("eventsSecret", .string(BackendRoutinesTaskStoreParityRig.secret)),
             ("statuses", BackendTaskConfiguration.defaultStatuses), ("hootIdentity", .string("agent:hoot")), ("identities", .object([])),
             ("allowedSenders", routinesTaskText([Self.owner])), ("folders", routinesTaskText(["/work/crm"])), ("maxHops", .number(3)),
-            ("ownerProfile", .string(Self.owner)), ("projects", routinesTaskText(["imatch", "crm"]))])])),
+            ("ownerProfile", .string(Self.owner)), ("projects", routinesTaskText(["imaple", "crm"]))])])),
             ("agents", .array([routinesTaskObject([("id", .string("builder")), ("name", .string("Builder")), ("projectId", .string("crm")), ("defaultProject", .string("/work/crm"))])]))]))
         let rig = try await BackendRoutinesTaskStoreParityRig.make(root: taskRoot)
         let api = BackendTaskAPI(store: rig.store, configuration: rig.config, engine: rig.recorder)
@@ -59,7 +59,7 @@ struct CRMDoorEndToEndTests {
         func rpc(_ method: String, _ params: NativeRPCValue) async throws -> NativeRPCValue {
             nextID += 1
             let body = try NativeRPCValue.object([.init("jsonrpc", .string("2.0")), .init("id", .number(nextID)), .init("method", .string(method)), .init("params", params)]).encodedJSON()
-            let response = await server.answerRelay(authorization: "Bearer " + secret, pathKey: nil, userAgent: "iloop", protocolVersion: "2025-06-18", body: body, cancellation: .init())
+            let response = await server.answerRelay(authorization: "Bearer " + secret, pathKey: nil, userAgent: "ileaf", protocolVersion: "2025-06-18", body: body, cancellation: .init())
             #expect(response.status == 200, "\(method): HTTP \(response.status)")
             return try NativeRPCValue.parseJSON(response.body)["result"]
         }

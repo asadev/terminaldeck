@@ -253,7 +253,7 @@ public struct TaskRow: Equatable, Sendable, Identifiable {
     /// Tasks everywhere: the name of the OTHER Mac whose session works this task ("Working on Mac mini"); nil when
     /// nobody works it elsewhere.
     public var workingElsewhere: String?
-    /// A read-only copy of a task a connected CRM sent to another of his Macs: "From iLoop, on Mac mini"; nil otherwise.
+    /// A read-only copy of a task a connected CRM sent to another of his Macs: "From iLeaf, on Mac mini"; nil otherwise.
     public var copyFrom: String?
 
     public init(id: String, keyId: String = "", externalTaskId: String = "", title: String = "Untitled task",

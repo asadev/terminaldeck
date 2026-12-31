@@ -1769,7 +1769,7 @@
 
    Measured on screen at 1440×900 with five accounts listed: the row is
    `space-between` and the state column is `flex-shrink: 0`, so a name longer
-   than the space left overran it — `asadiqbalonline@gmail.com` sat four pixels
+   than the space left overran it — `owner.account@example.com` sat four pixels
    *inside* `Signed in · ChatGPT`, and `Your own Codex CLI install` wrapped to
    two lines while every other row was one. Both are the same missing rule.
 

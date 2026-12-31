@@ -16,7 +16,7 @@ import { limitsOf, type SavedSession } from './session-restore'
  * "still remembered, and not running". It was gone, permanently, at the moment
  * the next tab opened.
  *
- * That is what happened on `DESKTOP-DDGMNCV`. Four Claude sessions in two WSL
+ * That is what happened on `DESKTOP-EXAMPLE`. Four Claude sessions in two WSL
  * folders failed to restart on 2026-08-16 at 22:17 (`wsl.ts`'s `wslExePath` has
  * the cause). The app log recorded it honestly — *"did not come back: it could
  * not be started again"* — and then the list was overwritten, so by the next

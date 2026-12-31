@@ -33,7 +33,7 @@ set -euo pipefail
 CER="${1:-}"
 KEY="$HOME/private_keys/DeveloperID_TerminalDeck.key"
 KEYCHAIN="$HOME/Library/Keychains/terminaldeck-signing.keychain-db"
-PW_FILE="$HOME/ClaudeAsad/credentials/.terminaldeck-signing-pw"
+PW_FILE="$HOME/Terminal Deck/credentials/.terminaldeck-signing-pw"
 
 die() { printf '\nerror: %s\n' "$1" >&2; shift; for l in "$@"; do printf '  %s\n' "$l" >&2; done; exit 1; }
 
@@ -43,7 +43,7 @@ die() { printf '\nerror: %s\n' "$1" >&2; shift; for l in "$@"; do printf '  %s\n
     "Without it the certificate cannot be used. Generate a new CSR and reissue:" \
     "  openssl genrsa -out $KEY 2048" \
     "  openssl req -new -key $KEY -out ~/private_keys/DeveloperID_TerminalDeck.csr \\" \
-    "    -subj '/emailAddress=asadiqbalonline@gmail.com/CN=Asad Iqbal/C=US'"
+    "    -subj '/emailAddress=<your e-mail>/CN=<your name>/C=US'"
 [[ -f "$PW_FILE" ]] || die "keychain password file missing: $PW_FILE"
 
 PW="$(cat "$PW_FILE")"

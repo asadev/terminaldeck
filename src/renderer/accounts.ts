@@ -761,7 +761,7 @@ export function signInSummary(signIn: SignInView | undefined): AccountIdentity {
  * on the left and its state on the right. Both halves used to come off
  * `signInSummary`, and the moment the left half stopped printing the internal
  * profile slug the two collapsed into the same string: a row reading
- * `app.imatch.ae@gmail.com … app.imatch.ae@gmail.com`, which is one fact printed
+ * `first.login@example.com … first.login@example.com`, which is one fact printed
  * twice and the state — the thing that says whether this account can start a
  * session at all — printed not at all.
  *
@@ -865,7 +865,7 @@ function isGeneratedAccount(account: NamedAccount): boolean {
  * word the chip exists to suppress printed one line below the answer:
  *
  *     Login
- *     app.imatch.ae@gmail.com · max          [ Default  ⌄ ]
+ *     first.login@example.com · max          [ Default  ⌄ ]
  *
  * `Default` is not a name anybody gave that login. It is the key
  * `systemProfileId` in `main/profiles.ts` generates for the machine's own

@@ -151,10 +151,10 @@ final class AIAppsPictures: XCTestCase {
             ["id": id, "name": name, "level": level, "createdAt": at, "askFirst": false, "tasks": true, "notify": ["mode": "wait"]]
         }
         let raw: [String: Any] = [
-            "keys": [key("k7", "Claude", "work", 1_794_640_000_000), key("k6", "iLoop CRM", "full", 1_794_636_000_000),
-                     key("k5", "iLoop CRM", "full", 1_794_553_220_000), key("k4", "iLoop CRM", "full", 1_794_553_200_000),
-                     key("k3", "iLoop CRM", "full", 1_794_475_800_000), key("k2", "iLoop CRM", "full", 1_794_470_700_000),
-                     key("k1", "iLoop CRM", "full", 1_794_470_400_000)],
+            "keys": [key("k7", "Claude", "work", 1_794_640_000_000), key("k6", "iLeaf CRM", "full", 1_794_636_000_000),
+                     key("k5", "iLeaf CRM", "full", 1_794_553_220_000), key("k4", "iLeaf CRM", "full", 1_794_553_200_000),
+                     key("k3", "iLeaf CRM", "full", 1_794_475_800_000), key("k2", "iLeaf CRM", "full", 1_794_470_700_000),
+                     key("k1", "iLeaf CRM", "full", 1_794_470_400_000)],
             "internet": ["on": internetOn, "base": "https://relay.terminaldeck.dev/mcp/" + hostId, "relayHost": "relay.terminaldeck.dev", "connected": connected],
             "local": ["url": "http://127.0.0.1:47011/mcp"],
             "folders": [String](), "delivery": [String: Any](), "subscriptions": [String: Any](),

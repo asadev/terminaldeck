@@ -39,7 +39,7 @@ function clock(start = 1_760_000_000_000): { now: () => number; advance: (ms: nu
 }
 
 const KEY = () => randomBytes(32)
-const ADDRESS = '100.86.107.119'
+const ADDRESS = '100.100.100.11'
 const SSH_SECRET = 'correct horse battery staple'
 
 /** A verifier that records its calls and answers with what the test programmed. */
@@ -108,7 +108,7 @@ describe('a good sign-in', () => {
     // the port sshd answered on, and no variable has to be set for it to be
     // found. This is the case the module header's whole apology was written for.
     const detected = fakeVerifier([{ ok: true }])
-    await signIn(build(detected.verify, { SSH_CONNECTION: '100.64.0.9 51875 100.86.107.119 2222' }).access)
+    await signIn(build(detected.verify, { SSH_CONNECTION: '100.64.0.9 51875 100.100.100.11 2222' }).access)
     expect(detected.calls[0]?.port).toBe(2222)
 
     // Both present: the explicit override still wins, so a box that needs a value
@@ -117,7 +117,7 @@ describe('a good sign-in', () => {
     await signIn(
       build(both.verify, {
         TERMINALDECK_SSHD_PORT: '2200',
-        SSH_CONNECTION: '100.64.0.9 51875 100.86.107.119 2222',
+        SSH_CONNECTION: '100.64.0.9 51875 100.100.100.11 2222',
       }).access,
     )
     expect(both.calls[0]?.port).toBe(2200)

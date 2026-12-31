@@ -1346,8 +1346,8 @@ final class AppModel {
         }
         let configuration = NativeCompositionRoot.pinned(engine.configuration)
         if configuration != engine.configuration { engine.reconfigure(configuration) }
-        let primary = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("terminaldeck", isDirectory: true)
+        let primary = ArrivalNativeSystemPath.dataFolder(FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("terminaldeck", isDirectory: true))
         if configuration.engineDataDirectory.standardizedFileURL == primary.standardizedFileURL,
            NSWorkspace.shared.runningApplications.contains(where: {
                $0.bundleIdentifier == EngineConfiguration.appBundleID && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier

@@ -426,6 +426,10 @@ public actor BackendCloudReleasedChats {
     while again, !stopped {
       again = false; owed = false
       let began = clock()
+      var deferred = 0
+      defer {
+        if deferred > 0 { CloudSyncDiagnostics.shared.info("chats: \(deferred) busy file captures deferred until the next round") }
+      }
       do {
         let lifetime = try gate.current()
         guard await ports.mayUpload() else { owed = true; return }
@@ -444,7 +448,10 @@ public actor BackendCloudReleasedChats {
           var more = true
           while more {
             try lifetime.check(); try Task.checkCancellation()
-            more = try await file.reconcile(limit: 128).remaining
+            let result = try await file.reconcile(limit: 128, deferChangingFiles: true)
+            more = result.remaining
+            deferred += result.deferred
+            if result.deferred > 0 { owed = true }
             await Task.yield()
           }
         }

@@ -13,10 +13,10 @@ func L5ProfileAndSettingsFrames() throws {
     defer { store.fixture = before; store.fixtureAgentSettings = previousSettings }
     let profile = AgentProfile(id: "accounts-keeper", name: "accounts-keeper", role: "Sign-in and accounts", provider: "claude",
         model: "sonnet", effort: "high", instructions: "Check sign-in and report the result.",
-        keepAliveMinutes: 0, keepAliveUntilClose: false, defaultProject: "/fixtures/imatch")
+        keepAliveMinutes: 0, keepAliveUntilClose: false, defaultProject: "/fixtures/imaple")
     store.fixture = TasksState(agents: [profile])
     let settings = AGSAgentSettings(provider: "claude", model: "sonnet", effort: "high", permissionMode: "default",
-        mcpServers: ["project-tools": true, "optional-tools": false], workingFolder: "/fixtures/imatch",
+        mcpServers: ["project-tools": true, "optional-tools": false], workingFolder: "/fixtures/imaple",
         efficiency: .init(reuseContext: true, completion: "park", agentTokenBudget: 5_000_000,
             taskTokenBudget: 200_000, warningPercent: 80, serializeHeavyJobs: true, monthlyBudgetUSD: 150, onExhaustion: "warn"))
     store.fixtureAgentSettings[profile.id] = settings
@@ -94,7 +94,7 @@ private func L5FixtureSnapshot(profile: AgentProfile) throws -> NativeRPCValue {
     var budget: [String: Any] = [:]
     budget["unit"] = "usd"; budget["limit"] = 150.0; budget["used"] = 61.0; budget["warningPercent"] = 80.0
     budget["onExhaustion"] = "warn"; budget["daily"] = daily
-    let skill: [String: Any] = ["id": "sign-in-flows", "name": "sign-in-flows", "source": "iMatch", "enabled": true]
+    let skill: [String: Any] = ["id": "sign-in-flows", "name": "sign-in-flows", "source": "iMaple", "enabled": true]
     let account: [String: Any] = ["id": "fixture-account", "name": "Fixture API account", "provider": "claude"]
     let mcp: [Any] = [["name": "project-tools", "enabled": true] as [String: Any], ["name": "optional-tools", "enabled": false] as [String: Any]]
     var choices: [String: Any] = [:]
@@ -102,7 +102,7 @@ private func L5FixtureSnapshot(profile: AgentProfile) throws -> NativeRPCValue {
     choices["accounts"] = [account]; choices["models"] = ["claude": ["sonnet", "opus"]] as [String: Any]; choices["mcp"] = mcp
     var root: [String: Any] = [:]
     root["profile"] = profile.wire; root["ags"] = ["revision": 0.0] as [String: Any]; root["source"] = source
-    root["project"] = ["name": "iMatch", "colour": "blue"] as [String: Any]; root["runtime"] = runtime; root["stats"] = stats
+    root["project"] = ["name": "iMaple", "colour": "blue"] as [String: Any]; root["runtime"] = runtime; root["stats"] = stats
     root["tasks"] = tasks; root["taskCount"] = 26.0; root["runs"] = runs; root["skills"] = [skill]; root["budget"] = budget
     root["choices"] = choices
     return try NativeRPCValue.fromFoundation(root)

@@ -4,14 +4,14 @@ import XCTest
 /// Deck Memory, Agents side (MEMORY-SPEC §3a): three categories, memory belongs to the seat.
 final class AGTSeatsTests: XCTestCase {
     private let projects = [
-        PROJProject(id: "imatch", name: "iMatch", folders: ["/p/imatch"], lead: "session:abc", leadName: "Commander"),
+        PROJProject(id: "imaple", name: "iMaple", folders: ["/p/imaple"], lead: "session:abc", leadName: "Commander"),
         PROJProject(id: "crm", name: "CRM", folders: ["/p/crm"], lead: "agent:alex", leadName: "Alex"),
         PROJProject(id: "daftar", name: "Daftar", folders: ["/p/daftar"]),
         PROJProject(id: PROJProjects.independentID, name: "Independent", lead: "agent:nobody"),
     ]
 
     func testALeadIsNamedOnItsProjectAndIndependentNeverHasOne() {
-        XCTAssertEqual(AGTSeats.lead(of: projects[0]), .init(kind: .session, id: "abc", name: "Commander", projectID: "imatch"))
+        XCTAssertEqual(AGTSeats.lead(of: projects[0]), .init(kind: .session, id: "abc", name: "Commander", projectID: "imaple"))
         XCTAssertEqual(AGTSeats.lead(of: projects[1])?.raw, "agent:alex")
         XCTAssertNil(AGTSeats.lead(of: projects[2]))
         XCTAssertNil(AGTSeats.lead(of: projects[3]))
@@ -20,20 +20,20 @@ final class AGTSeatsTests: XCTestCase {
     }
 
     func testARestartedLeadSessionIsFoundAgainByNameInsideItsProject() {
-        XCTAssertEqual(AGTSeats.ledProject(sessionID: "abc", sessionName: nil, sessionProjectID: nil, projects: projects)?.id, "imatch")
-        XCTAssertNil(AGTSeats.ledProject(sessionID: "new-id", sessionName: "commander", sessionProjectID: "imatch", projects: projects))
+        XCTAssertEqual(AGTSeats.ledProject(sessionID: "abc", sessionName: nil, sessionProjectID: nil, projects: projects)?.id, "imaple")
+        XCTAssertNil(AGTSeats.ledProject(sessionID: "new-id", sessionName: "commander", sessionProjectID: "imaple", projects: projects))
         XCTAssertNil(AGTSeats.ledProject(sessionID: "new-id", sessionName: "Commander", sessionProjectID: "crm", projects: projects))
-        XCTAssertNil(AGTSeats.ledProject(sessionID: "", sessionName: "", sessionProjectID: "imatch", projects: projects))
+        XCTAssertNil(AGTSeats.ledProject(sessionID: "", sessionName: "", sessionProjectID: "imaple", projects: projects))
     }
 
     func testMemoryBelongsToTheSeatNotTheHire() {
         // Unset seat: the role named after the agent, inside its project.
-        let first = AGTSeats.seat(agentID: "ios-engineer", seat: nil, projectID: "imatch", projects: projects)
-        XCTAssertEqual(first, .role(projectID: "imatch", role: "ios-engineer"))
-        XCTAssertEqual(first.folder, "projects/imatch/roles/ios-engineer")
-        XCTAssertEqual(first.owner, .role(project: "imatch", role: "ios-engineer"))
+        let first = AGTSeats.seat(agentID: "ios-engineer", seat: nil, projectID: "imaple", projects: projects)
+        XCTAssertEqual(first, .role(projectID: "imaple", role: "ios-engineer"))
+        XCTAssertEqual(first.folder, "projects/imaple/roles/ios-engineer")
+        XCTAssertEqual(first.owner, .role(project: "imaple", role: "ios-engineer"))
         // A NEW hire with another id (and name) in the same role gets the very same seat: nothing is lost.
-        let rehire = AGTSeats.seat(agentID: "sam-2", seat: "ios-engineer", projectID: "imatch", projects: projects)
+        let rehire = AGTSeats.seat(agentID: "sam-2", seat: "ios-engineer", projectID: "imaple", projects: projects)
         XCTAssertEqual(rehire, first)
         XCTAssertEqual(rehire.owner.key, first.owner.key)
         // Outside any project.
@@ -54,12 +54,12 @@ final class AGTSeatsTests: XCTestCase {
     }
 
     func testSeatKeysRoundTripAndRolesAreSlugs() {
-        for seat in [AGTSeat.orchestrator, .lead(projectID: "crm"), .role(projectID: "imatch", role: "ios"), .role(projectID: nil, role: "writer")] {
+        for seat in [AGTSeat.orchestrator, .lead(projectID: "crm"), .role(projectID: "imaple", role: "ios"), .role(projectID: nil, role: "writer")] {
             XCTAssertEqual(AGTSeat(key: seat.key), seat, seat.key)
             XCTAssertEqual(AGTSeat(owner: seat.owner), seat, seat.key)
         }
         XCTAssertNil(AGTSeat(owner: .project("crm")))
-        XCTAssertEqual(AGTSeats.slug("iOS Engineer (iMatch)"), "ios-engineer-imatch")
+        XCTAssertEqual(AGTSeats.slug("iOS Engineer (iMaple)"), "ios-engineer-imaple")
         XCTAssertEqual(AGTSeats.slug("  --  "), "")
         XCTAssertNil(AGTSeats.roleProblem(nil)); XCTAssertNil(AGTSeats.roleProblem("ios-engineer"))
         XCTAssertNotNil(AGTSeats.roleProblem("iOS Engineer")); XCTAssertNotNil(AGTSeats.roleProblem("../x"))
@@ -77,12 +77,12 @@ final class AGTSeatsTests: XCTestCase {
     func testRoutingLinesTellHootWhoGetsAGoal() {
         let lines = AGTSeats.routingLines(projects)
         XCTAssertEqual(lines.count, 3)
-        XCTAssertTrue(lines[0].hasPrefix("iMatch: lead Commander"))
+        XCTAssertTrue(lines[0].hasPrefix("iMaple: lead Commander"))
         XCTAssertEqual(lines[2], "Daftar: no lead. Assign its agents directly.")
     }
 
     func testAnAgentProfileCarriesItsSeatAndTheDirectoryShowsTheRole() {
-        let profile = AgentProfile(id: "sam-2", name: "Sam", projectID: "imatch", seat: "ios-engineer")
+        let profile = AgentProfile(id: "sam-2", name: "Sam", projectID: "imaple", seat: "ios-engineer")
         XCTAssertEqual(profile.wire["seat"] as? String, "ios-engineer")
         let agents = AGTDirectory.build(profiles: [AGTProfileInput(profile)], live: [], tasks: [])
         let sam = agents.first { $0.id == "sam-2" }

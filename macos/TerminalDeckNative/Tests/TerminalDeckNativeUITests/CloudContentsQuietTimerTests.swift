@@ -88,6 +88,14 @@ struct CloudContentsQuietTimerTests {
         await model.refresh()
         #expect(asked == 2)
         #expect(!model.refreshDue(at: Date().addingTimeInterval(3)))
+        // 31 Dec: a build that took 2 s is not followed by the next one after 3 s, although something moved; a clock that was set
+        // back an hour does not hold the page still.
+        account.fixtureSnapshot(F.snapshot(now: now, behind: 5))
+        model.lastBuildTook = 2
+        #expect(!model.refreshDue(at: Date().addingTimeInterval(3)))
+        #expect(model.refreshDue(at: Date().addingTimeInterval(2 * NativeCloudContentsModel.buildShare + 1)))
+        #expect(model.refreshDue(at: Date().addingTimeInterval(-3_600)))
+        model.lastBuildTook = 0
         // Signing out is a change too: the page clears at once, as before.
         account.fixtureSnapshot(CloudAccountSnapshot(phase: .signedOut, gate: .closed))
         #expect(model.refreshDue(at: Date().addingTimeInterval(3)))

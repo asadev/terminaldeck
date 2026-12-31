@@ -13,7 +13,7 @@
  * the same time, which is the arrangement this app now has to be correct for.
  * The phone already prints the machine's own label beside anything that machine
  * says (`StoredCredential.label` on iOS), so "This Mac could not write that
- * file" next to a row reading `desktop-ddgmncv` is either redundant or a lie,
+ * file" next to a row reading `desktop-example` is either redundant or a lie,
  * and on a Windows host it is always the second one. Copy the *host* user reads
  * names the platform — that is what `machineNoun()` in `platform/host.ts` is
  * for. Copy that crosses the wire names nothing.

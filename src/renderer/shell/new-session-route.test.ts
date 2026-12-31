@@ -284,7 +284,7 @@ describe('the Machines page has no route of its own to a new session', () => {
      * dropped: something still has to be able to do it.
      *
      * `shell/machine-group.test.tsx` renders the rail and finds the accessible
-     * name *"New session on DESKTOP-DDGMNCV"* on a machine heading, which is
+     * name *"New session on DESKTOP-EXAMPLE"* on a machine heading, which is
      * proof the control is drawn and no proof at all of where it goes — markup
      * cannot say what a button does, which is this whole file's premise. This is
      * where it goes: one call, in one place, carrying the machine id and nothing

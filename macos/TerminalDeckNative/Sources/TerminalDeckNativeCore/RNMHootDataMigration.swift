@@ -38,7 +38,9 @@ public struct RNMHootDataMigration {
 
     public let paths: RNMHootPaths
     public init(paths: RNMHootPaths) { self.paths = paths }
-    public init(dataRoot: URL) { self.init(paths: RNMHootPaths(dataRoot: dataRoot)) }
+    /// macOS's own /tmp, /var and /etc aliases are written out; any other link in the path is refused by `validateRoot`
+    /// (the app resolves a link to its data folder before this, `EngineConfiguration.resolve`).
+    public init(dataRoot: URL) { self.init(paths: RNMHootPaths(dataRoot: ArrivalNativeSystemPath.url(dataRoot))) }
 
     /// The injected checkpoint is for temporary-folder interruption tests.
     /// Lock contention fails promptly; a second app must never race this launch.
@@ -249,8 +251,7 @@ public struct RNMHootDataMigration {
             throw failure("Hoot migration needs an absolute data folder without traversal components.")
         }
         // Check each existing ancestor without resolving through a symlink.
-        // Callers using macOS /tmp or /var aliases should pass the explicit
-        // kernel path (/private/tmp or /private/var), as the tests do.
+        // `init(dataRoot:)` has already written out macOS's own aliases.
         var current = URL(fileURLWithPath: "/", isDirectory: true)
         for component in paths.dataRoot.pathComponents.dropFirst() {
             current.appendPathComponent(component, isDirectory: true)

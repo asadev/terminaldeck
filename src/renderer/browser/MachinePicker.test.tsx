@@ -144,7 +144,7 @@ describe('the machine picker', () => {
   /**
    * The paragraph that was in `f_125.jpg`, and the ceiling that keeps it out.
    *
-   * The menu printed three lines under a greyed row — *"DESKTOP-DDGMNCV is not
+   * The menu printed three lines under a greyed row — *"DESKTOP-EXAMPLE is not
    * sharing what it is serving with this desktop. Either it is running an older
    * version, or this desktop is a guest there…"* — which is the habit he has
    * struck out more times than any other, and it was defending a refusal that

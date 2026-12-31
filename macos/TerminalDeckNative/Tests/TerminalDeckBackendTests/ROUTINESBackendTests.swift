@@ -5,15 +5,15 @@ import TerminalDeckNativeCore
 
 struct ROUTINESBackendTests {
     @Test func ownershipAndTaskTriggersRoundTripWithoutLosingLimits() throws {
-        let text = "# Audit\nwhen: task-created\nwhen: task-finished\nin: /tmp/routines-test\nagent-id: critic\nproject-id: imatch\nquiet-for: 2m\ncustom: keep\n---\nRead the task.\n"
+        let text = "# Audit\nwhen: task-created\nwhen: task-finished\nin: /tmp/routines-test\nagent-id: critic\nproject-id: imaple\nquiet-for: 2m\ncustom: keep\n---\nRead the task.\n"
         let parsed = try #require(BackendRoutinesFormat.parseRoutine("audit", text: text).routine)
         #expect(parsed.routinesAgentID == "critic")
-        #expect(parsed.projectID == "imatch")
+        #expect(parsed.projectID == "imaple")
         #expect(parsed.triggers.map(\.kind) == ["task-created", "task-finished"])
         #expect(parsed.quietForMs == 120_000)
         let reread = try #require(BackendRoutinesFormat.parseRoutine("audit", text: BackendRoutinesFormat.serializeRoutine(parsed)).routine)
         #expect(reread.routinesAgentID == "critic")
-        #expect(reread.projectID == "imatch")
+        #expect(reread.projectID == "imaple")
         #expect(reread.unknown["custom"] == ["keep"])
     }
     @Test func saveTextCreatesOnlyThroughNativePersonChannel() async throws {
@@ -31,14 +31,14 @@ struct ROUTINESBackendTests {
     }
     @Test func durableRunReductionKeepsOwnershipAndDoesNotInventTokens() throws {
         let rows = try [
-            "{\"action\":\"routine.run\",\"runId\":\"one\",\"routine\":\"audit\",\"at\":\"2026-10-10T00:00:00Z\",\"outcome\":\"started\",\"data\":{\"agentId\":\"critic\",\"projectId\":\"imatch\",\"name\":\"Audit\"}}",
+            "{\"action\":\"routine.run\",\"runId\":\"one\",\"routine\":\"audit\",\"at\":\"2026-10-10T00:00:00Z\",\"outcome\":\"started\",\"data\":{\"agentId\":\"critic\",\"projectId\":\"imaple\",\"name\":\"Audit\"}}",
             "{\"action\":\"routine.run\",\"runId\":\"one\",\"routine\":\"audit\",\"at\":\"2026-10-10T00:00:05Z\",\"outcome\":\"failed\",\"detail\":\"Failure\",\"data\":{\"ms\":5000,\"sessions\":[]}}"
         ].map { try NativeRPCValue.parseJSON(Data($0.utf8)) }
         let result = BackendROUTINESHistory.reduce(rows)
         #expect(result.elements?.count == 1)
         let run = try #require(result.elements?.first)
         #expect(run["agentId"].string == "critic")
-        #expect(run["projectId"].string == "imatch")
+        #expect(run["projectId"].string == "imaple")
         #expect(run["outcome"].string == "failed")
         #expect(run["data"]["ms"].number == 5000)
         #expect(run["data"]["tokens"].isNullish)
@@ -96,14 +96,14 @@ struct ROUTINESBackendTests {
         let runner = BackendROUTINESRunner(hoot: hoot, profile: { _ in agent }, profileRun: { request, saved in
             #expect(saved == agent)
             #expect(request.routine.routinesAgentID == "critic")
-            #expect(request.routine.projectID == "imatch")
+            #expect(request.routine.projectID == "imaple")
             #expect(request.runId == "owned-run")
             #expect(request.chain == ["parent", "audit"])
             #expect(request.cancellation === cancellation)
             #expect(!request.attended)
             return .init(ok: true, output: "Scoped result", tokens: 20)
         })
-        let routine = BackendRoutinesRoutine(id: "audit", name: "Audit", triggers: [.manual], folder: "/tmp/routines-test", prompt: "Read logs", unknown: ["agent-id": ["critic"]], projectID: "imatch")
+        let routine = BackendRoutinesRoutine(id: "audit", name: "Audit", triggers: [.manual], folder: "/tmp/routines-test", prompt: "Read logs", unknown: ["agent-id": ["critic"]], projectID: "imaple")
         let result = await runner.run(.init(routine: routine, runId: "owned-run", cause: .manual(by: "user"), chain: ["parent", "audit"], cancellation: cancellation))
         #expect(result.ok)
         #expect(result.output == "Scoped result")

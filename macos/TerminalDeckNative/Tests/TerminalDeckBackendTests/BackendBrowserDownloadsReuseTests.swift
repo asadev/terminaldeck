@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import TerminalDeckBackend
@@ -27,6 +28,29 @@ struct BackendBrowserDownloadsReuseTests {
 
     private func begin(_ downloads: BackendBrowserDownloads, _ name: String = "report.pdf") async throws -> BackendBrowserDownloads.TransportTicket {
         try await downloads.begin(context: context, binding: binding, suggested: name, source: nil, expected: 10, cancel: {})
+    }
+
+    /// 31 Dec: a chosen folder in a home that lies behind a folder link works; a link below the home and ".." do not.
+    @Test func aFolderInAHomeBehindALinkIsOpenedAndLinksBelowItAreRefused() throws {
+        let files = FileManager.default, root = "/private/tmp/downloads-home-" + UUID().uuidString
+        defer { try? files.removeItem(atPath: root) }
+        for one in ["/disk/home/Downloads", "/outside"] { try files.createDirectory(atPath: root + one, withIntermediateDirectories: true) }
+        let home = root + "/home"
+        try files.createSymbolicLink(atPath: home, withDestinationPath: root + "/disk/home")
+        try files.createSymbolicLink(atPath: root + "/disk/home/out", withDestinationPath: root + "/outside")
+        for (path, create) in [(home, false), (home + "/Downloads", false), (home + "/Downloads/new", true)] {
+            Darwin.close(try BackendBrowserDownloadsStorage.directory(URL(fileURLWithPath: path), create: create, home: home))
+        }
+        #expect(files.fileExists(atPath: root + "/disk/home/Downloads/new"))
+        for path in [home + "/out", home + "/out/new", home + "/Downloads/../out"] {
+            #expect(throws: (any Error).self) {
+                Darwin.close(try BackendBrowserDownloadsStorage.directory(URL(fileURLWithPath: path), create: true, home: home))
+            }
+        }
+        #expect(throws: (any Error).self, "only the home itself may be reached through a link") {
+            Darwin.close(try BackendBrowserDownloadsStorage.directory(URL(fileURLWithPath: home + "/Downloads"), create: false, home: root + "/other"))
+        }
+        #expect(try files.contentsOfDirectory(atPath: root + "/outside").isEmpty)
     }
 
     @Test func aStoppedOrFailedDownloadFreesItsName() async throws {

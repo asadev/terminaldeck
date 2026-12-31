@@ -342,6 +342,7 @@ public actor BackendSessionChats {
     private let diary: @Sendable (BackendTeamChatRecord, NativeRPCValue) async throws -> Void
     private let usageReport: @Sendable (String) async throws -> NativeRPCValue
     private let processStarted: @Sendable (String, Int32) async throws -> Void
+    private let providerReady: @Sendable (BackendSessionMeta) -> Void
     /// The helper watches each chat's processes (its descendant watch) and calls `processesChanged`.
     private let hostProcessEvents: Bool
     private let modelCatalogue: @Sendable () async -> NativeRPCValue
@@ -353,10 +354,12 @@ public actor BackendSessionChats {
                 diary: @escaping @Sendable (BackendTeamChatRecord, NativeRPCValue) async throws -> Void = { _, _ in },
                 usageReport: @escaping @Sendable (String) async throws -> NativeRPCValue = { _ in .null },
                 processStarted: @escaping @Sendable (String, Int32) async throws -> Void = { _, _ in },
+                providerReady: @escaping @Sendable (BackendSessionMeta) -> Void = { _ in },
                 hostProcessEvents: Bool = false,
                 modelCatalogue: @escaping @Sendable () async -> NativeRPCValue = { await BackendHootModelSource.liveCatalogue() }) {
         self.manager = manager; self.directory = directory; self.publishOut = publish; self.noteConversation = noteConversation; self.diary = diary
         self.usageReport = usageReport; self.modelCatalogue = modelCatalogue; self.processStarted = processStarted
+        self.providerReady = providerReady
         self.hostProcessEvents = hostProcessEvents
     }
 
@@ -597,6 +600,15 @@ public actor BackendSessionChats {
             do { try await processStarted(item.id, pid) } catch { await item.store.stop(); item.mirror.set(pid: nil); throw error }
         }
         do { try await item.store.initialize() } catch { await item.store.stop(); throw error }
+        // Publish the SAME chat's rebound lease identity only after its own launch/binding and
+        // handshake succeeded. Status events carry neither PID nor conversation; without this
+        // receipt the app's strict relay check keeps comparing against the first provider.
+        if let conversation = await item.store.cliSessionID {
+            manager.setAgentSessionId(item.id, conversationId: conversation)
+        }
+        item.mirror.set(pid: await item.store.processPID)
+        // A chat moved off an older session host starts before it is listed: there is no row to announce yet.
+        if let current = manager.list().first(where: { $0.id == item.id }), current.exitCode == nil { providerReady(current) }
     }
 
     /// 9 Nov: something started or ended under this chat's AI process (the helper's descendant watch).

@@ -142,7 +142,7 @@ public enum BackendDeckToolsMachinesDeviceRules {
         return DeviceTreeQuery.flatten(search).filter { node in
             if !identifier.isEmpty && fold(node.identifier) != identifier && fold(node.testID) != identifier { return false }
             if !role.isEmpty && fold(node.role) != role && DeviceTreeQuery.plainRole(node.role) != role { return false }
-            // iOS joins a row's texts into one label with ", " ("iMatch, 1 running"): a whole part of it is a whole name too.
+            // iOS joins a row's texts into one label with ", " ("iMaple, 1 running"): a whole part of it is a whole name too.
             if !name.isEmpty { let words = [node.label, node.title, node.text, node.valueRedacted ? nil : node.value, node.placeholder].map(fold); if !words.contains(where: { query.partial ? $0.contains(name) : $0 == name || $0.components(separatedBy: ", ").contains(name) }) { return false } }
             return !name.isEmpty || !identifier.isEmpty || !role.isEmpty
         }

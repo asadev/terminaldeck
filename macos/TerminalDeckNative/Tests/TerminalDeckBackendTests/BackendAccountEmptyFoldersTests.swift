@@ -14,16 +14,16 @@ final class BackendAccountEmptyFoldersTests: XCTestCase, @unchecked Sendable {
 
     func testEmptyAndOnlyOwnProjectsLinkAreRemovedHistoryIsKept() async throws {
         try await BackendFoundationTestsAccountsWithFixture { f in
-            let empty = try folder("app-imatch-ae-gmail-com", fixture: f)
-            let linked = try folder("sherzod-davlatov-gmail-com", fixture: f)
+            let empty = try folder("first-login-example-com", fixture: f)
+            let linked = try folder("robin-sampler-example-com", fixture: f)
             let projects = URL(fileURLWithPath: f.configuration.systemDirectory("claude")).appendingPathComponent("projects")
             try FileManager.default.createSymbolicLink(at: linked.appendingPathComponent("projects"), withDestinationURL: projects)
             try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: linked.path)
-            let history = try folder("imzapremium-gmail-com", fixture: f)
+            let history = try folder("other-one-example-com", fixture: f)
             let bytes = Data("real history stays here".utf8)
             try bytes.write(to: history.appendingPathComponent("history.jsonl"))
             let removed = try BackendAccountProfileStore.cleanEmptyAccountFolders(configuration: f.configuration)
-            XCTAssertEqual(removed, ["app-imatch-ae-gmail-com", "sherzod-davlatov-gmail-com"])
+            XCTAssertEqual(removed, ["first-login-example-com", "robin-sampler-example-com"])
             XCTAssertFalse(FileManager.default.fileExists(atPath: empty.path))
             XCTAssertFalse(FileManager.default.fileExists(atPath: linked.path))
             XCTAssertEqual(try Data(contentsOf: history.appendingPathComponent("history.jsonl")), bytes)
@@ -172,8 +172,8 @@ final class BackendAccountEmptyFoldersTests: XCTestCase, @unchecked Sendable {
         // Read-only inspection also found an older app-made projects-only
         // orphan (11 Oct). The audited copy manifest records every such folder.
         let expected = try XCTUnwrap(manifest["expectedOrphans"].elements?.compactMap(\.string)).sorted()
-        XCTAssertTrue(expected.contains("app-imatch-ae-gmail-com"))
-        XCTAssertTrue(expected.contains("sherzod-davlatov-gmail-com"))
+        XCTAssertTrue(expected.contains("first-login-example-com"))
+        XCTAssertTrue(expected.contains("robin-sampler-example-com"))
         let configuration = try BackendAccountConfiguration(dataDirectory: data,
             homeDirectory: URL(fileURLWithPath: try XCTUnwrap(manifest["sourceHome"].string), isDirectory: true),
             appName: "Accounts18 Cleaner Copy", appID: "accounts18cleanercopy", helperExecutable: root.appendingPathComponent("unused-helper"), inheritedEnvironment: [:])

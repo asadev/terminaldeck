@@ -17,17 +17,17 @@ struct TASKPopupCreateTests {
     @Test func eachPlaceStartsTheCardWithWhatItsOldFormHad() throws {
         // The Tasks page's New task: nobody has it yet, the page's project, the first status.
         let page = TaskCreateEntry.newTaskButton.preset
-        let pageDraft = page.draft(statuses: Self.statuses, scopeProject: "/scratch/iMatch")
+        let pageDraft = page.draft(statuses: Self.statuses, scopeProject: "/scratch/iMaple")
         #expect(pageDraft.assignee == "none")
         #expect(pageDraft.status == "To-Do")
-        #expect(pageDraft.project == "/scratch/iMatch")
+        #expect(pageDraft.project == "/scratch/iMaple")
         #expect(page.carriedChips(today: "2026-10-12").isEmpty)
 
         // "Add task" under a group: yours, with every value of the group, the form's own fields winning.
         let defaults = GroupDefaults(status: "Stuck", priority: .some("High"), dueDate: .some("2026-10-13"),
                                      board: .some("Ops"), project: "/scratch/CRM", projectID: "crm")
         let group = TaskCreateEntry.addTaskRow(defaults).preset
-        var groupDraft = group.draft(statuses: Self.statuses, scopeProject: "/scratch/iMatch")
+        var groupDraft = group.draft(statuses: Self.statuses, scopeProject: "/scratch/iMaple")
         #expect(groupDraft.assignee == "me")
         #expect(groupDraft.status == "Stuck")
         #expect(groupDraft.project == "/scratch/CRM")
@@ -66,10 +66,10 @@ struct TASKPopupCreateTests {
         #expect(day.carriedChips(today: "2026-10-13").map(\.text) == ["Tomorrow"])
 
         // An agent's "Assign task": that agent, by name even before the task list has loaded, in its folder.
-        let agent = TaskCreateEntry.agent(id: "builder", name: "Builder", project: "/scratch/iMatch").preset
+        let agent = TaskCreateEntry.agent(id: "builder", name: "Builder", project: "/scratch/iMaple").preset
         #expect(agent.assignee == "builder")
         #expect(agent.assigneeName == "Builder")
-        #expect(agent.draft(statuses: Self.statuses, scopeProject: "/elsewhere").project == "/scratch/iMatch")
+        #expect(agent.draft(statuses: Self.statuses, scopeProject: "/elsewhere").project == "/scratch/iMaple")
         // An agent with no folder: said in the card, never sent.
         var lost = TaskCreateEntry.agent(id: "builder", name: "Builder", project: "").preset.draft(statuses: Self.statuses, scopeProject: "")
         lost.title = "Fix it"
@@ -91,7 +91,7 @@ struct TASKPopupCreateTests {
         let opener = try #require(probe.opener, "the screen gives its places an opener")
         #expect(Self.nameFields(in: host).isEmpty, "no card before anything asks")
         let entries: [TaskCreateEntry] = [.newTaskButton, .addTaskRow(GroupDefaults(status: "Stuck")), .addTaskRow(GroupDefaults(status: "Done")),
-                                          .calendarDay("2026-10-14"), .agent(id: "builder", name: "Builder", project: "/scratch/iMatch")]
+                                          .calendarDay("2026-10-14"), .agent(id: "builder", name: "Builder", project: "/scratch/iMaple")]
         for entry in entries {
             opener.open(entry)
             host.layoutSubtreeIfNeeded(); Self.spin(0.3)
@@ -166,11 +166,11 @@ struct TASKPopupCreateTests {
         func system(_ id: String) throws -> ConnectedTaskSystem {
             try #require(ConnectedTaskSystem(.object([.init("id", .string(id)), .init("name", .string(id.uppercased()))])))
         }
-        let systems = [try system("iloop"), try system("clickup")]
+        let systems = [try system("ileaf"), try system("clickup")]
         #expect(ConnectedTasksSource.pick(chosen: nil, projectSource: "clickup", systems: systems)?.id == "clickup")
-        #expect(ConnectedTasksSource.pick(chosen: "iloop", projectSource: "clickup", systems: systems)?.id == "iloop")
-        #expect(ConnectedTasksSource.pick(chosen: nil, projectSource: nil, systems: systems)?.id == "iloop")
-        #expect(ConnectedTasksSource.pick(chosen: nil, projectSource: "gone", systems: systems)?.id == "iloop")
+        #expect(ConnectedTasksSource.pick(chosen: "ileaf", projectSource: "clickup", systems: systems)?.id == "ileaf")
+        #expect(ConnectedTasksSource.pick(chosen: nil, projectSource: nil, systems: systems)?.id == "ileaf")
+        #expect(ConnectedTasksSource.pick(chosen: nil, projectSource: "gone", systems: systems)?.id == "ileaf")
         #expect(ConnectedTasksSource.pick(chosen: nil, projectSource: "clickup", systems: []) == nil)
     }
 
@@ -214,7 +214,7 @@ struct TASKPopupCreateTests {
 
     /// The card without the app's model: one project, no lead seats, no engine.
     static var fixtureContext: TaskCreateContext {
-        TaskCreateContext(scopeProject: { "/scratch/iMatch" }, projects: { [TaskProject(path: "/scratch/iMatch", title: "iMatch")] },
+        TaskCreateContext(scopeProject: { "/scratch/iMaple" }, projects: { [TaskProject(path: "/scratch/iMaple", title: "iMaple")] },
                           withLeadSeats: { $0 }, startStore: {})
     }
 

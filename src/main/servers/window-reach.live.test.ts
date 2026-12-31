@@ -19,7 +19,7 @@ import { openWindowReach, type ReverseConnection } from './window-reach'
  * business failing a build on a train — the same gate `reach.live.test.ts`
  * uses, and the same three variables:
  *
- *     TERMINALDECK_LIVE_SSH=178.105.239.176 \
+ *     TERMINALDECK_LIVE_SSH=198.51.100.175 \
  *     TERMINALDECK_LIVE_SSH_USER=root \
  *     TERMINALDECK_LIVE_SSH_KEY=~/.ssh/hetzner_personal \
  *       npx vitest run src/main/servers/window-reach.live.test.ts

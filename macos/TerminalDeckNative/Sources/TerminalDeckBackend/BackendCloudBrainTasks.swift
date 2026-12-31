@@ -28,7 +28,7 @@ public enum BackendCloudBrainTasks {
 /// comments both keep theirs; a joining Mac's first copy loses and the value replaced is kept.
 /// What never travels: who a task is assigned to, its running session, its folder path and everything else the signed
 /// task table marks "this Mac" (a task arrives on another device stopped and unassigned: nothing starts from the Cloud).
-/// Tasks from a CONNECTED task system (iLoop and the like, every task whose `local` is not true) are that system's data:
+/// Tasks from a CONNECTED task system (an outside tracker and the like, every task whose `local` is not true) are that system's data:
 /// each Mac gets them from the system itself, so they are never sent and never applied from the Cloud.
 ///
 /// Tasks everywhere (15 Nov 2026, owner: "every small thing to be synced"), while the delete rule's gate is open:
@@ -64,7 +64,7 @@ public actor BackendCloudKindsTasks: CloudBrainRecordOwner, CloudDeleteOwning {
     /// (they fire on the Mac they were set on). Uploaded files travel: their row here, their bytes as task files (row I27).
     public static let detailLocalKeys = ["commentMeta", "reminders", "routine", "recurrenceRule", "routineError", "routineVersion", "occurrences", "nextId"]
     public static let exclusions = [
-        "Tasks a connected task system (for example iLoop) sends to one Mac's own address stay on that Mac; your other devices show which Mac has them. Connected systems your Macs read themselves are connected on every Mac.",
+        "Tasks a connected task system (for example your task app) sends to one Mac's own address stay on that Mac; your other devices show which Mac has them. Connected systems your Macs read themselves are connected on every Mac.",
         "Who a task is assigned to travels, but a task is worked on one Mac only: on your other devices it never starts by itself, and its card says which Mac is working on it.",
         "A task's reminders and its repeat schedule stay on the Mac that has them. Files you uploaded into a task travel with it.",
         "A task that needs your approval needs it on every Mac; a copy saying it does not never turns approval off here.",

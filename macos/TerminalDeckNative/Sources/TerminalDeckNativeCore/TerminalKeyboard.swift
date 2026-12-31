@@ -1,10 +1,10 @@
 import Foundation
 
-/// 28 Oct (bug B, Asad: "ok do 1", typed for Decker in Deck Dev, reached Commander in ClaudeiMatch first, and
+/// 28 Oct (bug B, Asad: "ok do 1", typed for Decker in our work folder, reached Commander in another project first, and
 /// Commander acted on it). On the Mac one key press goes to exactly one place: the view holding the keyboard. That
-/// place was the phone screen open beside the Deck Dev session (Deck Dev's device panel, D13DBB65): a phone screen
+/// place was the phone screen open beside our work folder's session (its device panel, D13DBB65): a phone screen
 /// keeps the keyboard until he clicks somewhere else (finding 3), and the phone app types what it gets into the session
-/// IT has open, which was ClaudeiMatch. Nothing on the Deck Dev terminal said its keys were going elsewhere.
+/// IT has open, which was the other project. Nothing on the first terminal said its keys were going elsewhere.
 ///
 /// Two rules close it:
 /// - `TerminalKeyboardNotice`: while a phone screen in the same window holds the keyboard, the terminal on screen

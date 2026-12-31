@@ -8,12 +8,12 @@ import TerminalDeckNativeCore
 /// projects exist. The folders are made up; no folder of a real Mac is used.
 enum PROJMadeUp {
     static let projects: [PROJProject] = [
-        .init(id: "imatch", name: "iMatch", folders: ["/work/imatch"], colour: "blue"),
+        .init(id: "imaple", name: "iMaple", folders: ["/work/imaple"], colour: "blue"),
         .init(id: "crm", name: "CRM", folders: ["/work/crm"], colour: "purple"),
         PROJProjects.independent,
     ]
     /// The saved registry file of an existing install, the same shape as one written by the app.
-    static let registryJSON = #"{"projects":[{"id":"imatch","name":"iMatch","folders":["/work/imatch"],"icon":"folder","colour":"blue"},{"id":"crm","name":"CRM","folders":["/work/crm"],"icon":"folder","colour":"purple"},{"id":"independent","name":"Independent","folders":[],"icon":"square.grid.2x2","colour":"graphite"}]}"#
+    static let registryJSON = #"{"projects":[{"id":"imaple","name":"iMaple","folders":["/work/imaple"],"icon":"folder","colour":"blue"},{"id":"crm","name":"CRM","folders":["/work/crm"],"icon":"folder","colour":"purple"},{"id":"independent","name":"Independent","folders":[],"icon":"square.grid.2x2","colour":"graphite"}]}"#
     /// Writes an existing install's registry at `file` (made-up folders) and returns `file`.
     @discardableResult static func seed(_ file: URL) -> URL {
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

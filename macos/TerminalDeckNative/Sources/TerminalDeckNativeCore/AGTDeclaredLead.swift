@@ -1,7 +1,7 @@
 import Foundation
 
-/// Who a project's own instructions say its AI is: "You are **Commander** 🎯 — …" in ClaudeiMatch/CLAUDE.md,
-/// "**You are Decker, the lead …**" in ~/Deck Dev/CLAUDE.md. A session opened in that folder already behaves as
+/// Who a project's own instructions say its AI is: "You are **Commander** 🎯 — …" in another project's CLAUDE.md,
+/// "**You are Decker, the lead …**" in our work folder's CLAUDE.md. A session opened in that folder already behaves as
 /// that person, so a project with no lead is offered that name as its lead (13 Oct). Pure: the caller reads files.
 public enum AGTDeclaredLead {
     public struct Found: Equatable, Sendable {

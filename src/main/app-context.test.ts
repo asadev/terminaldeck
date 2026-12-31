@@ -208,13 +208,13 @@ describe('the documents behind it', () => {
   })
 
   it('names the machine it was written on, not the one being looked at', () => {
-    const dir = write({ machineName: 'DESKTOP-DDGMNCV' })
+    const dir = write({ machineName: 'DESKTOP-EXAMPLE' })
     const sessions = readFileSync(join(contextDir(dir), 'sessions-and-machines.md'), 'utf8')
 
     // The whole reason this page exists. A session on his PC reads its own
     // machine's name here, because the person reading its output is on a Mac
     // and their `localhost` is not this one.
-    expect(sessions).toContain('This session is running on DESKTOP-DDGMNCV.')
+    expect(sessions).toContain('This session is running on DESKTOP-EXAMPLE.')
   })
 })
 

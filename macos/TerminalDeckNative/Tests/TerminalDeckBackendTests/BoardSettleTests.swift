@@ -34,7 +34,7 @@ final class BoardSettleTests: XCTestCase {
             stateFile: .init(url: base.appendingPathComponent("flow-\(UUID().uuidString).json")), runner: DeckMemoryFlowTests.Runner([]),
             installedAIs: { ["claude"] })
         dependencies.stamp = { id in
-            lead ? DeckMemoryStamp(owner: .lead("imatch"), project: "imatch", session: id, agent: "claude") : DeckMemoryStamp(owner: .project("imatch"), project: "imatch", session: id)
+            lead ? DeckMemoryStamp(owner: .lead("imaple"), project: "imaple", session: id, agent: "claude") : DeckMemoryStamp(owner: .project("imaple"), project: "imaple", session: id)
         }
         return DeckMemoryFlowEngine(dependencies)
     }
@@ -52,12 +52,12 @@ final class BoardSettleTests: XCTestCase {
     func testWorkingIdleFlipsInsideThreeSecondsWriteNothingAndAHeldStateIsWrittenOnceInOneTransaction() async throws {
         let clock = Clock(), store = try await open(clock), engine = engine(store, clock)
         await engine.start()
-        engine.post(.sessionSeen(.init(id: "s1", title: "Website", provider: "terminal", project: "imatch")))
+        engine.post(.sessionSeen(.init(id: "s1", title: "Website", provider: "terminal", project: "imaple")))
         engine.post(.sessionStatus(id: "s1", status: "working"))      // from Started: written at once
         await engine.settle()
         var rows = try await store.board(.init(limit: 50))
         XCTAssertEqual(rows.first { $0.id == "session:s1" }?.doing, "Working")
-        XCTAssertEqual(rows.first { $0.id == "project:imatch" }?.doing, "1 session working")
+        XCTAssertEqual(rows.first { $0.id == "project:imaple" }?.doing, "1 session working")
         XCTAssertEqual(rows.first { $0.id.hasPrefix("agent:") }?.doing, "Working in “Website”")
         let entries = try await history(store).count, commitsBefore = try commits()
 
@@ -92,7 +92,7 @@ final class BoardSettleTests: XCTestCase {
     func testAskingThePersonIsWrittenAtOnceAndReplacesWhatWaitedToSettle() async throws {
         let clock = Clock(), store = try await open(clock), engine = engine(store, clock)
         await engine.start()
-        engine.post(.sessionSeen(.init(id: "s1", title: "Website", provider: "terminal", project: "imatch")))
+        engine.post(.sessionSeen(.init(id: "s1", title: "Website", provider: "terminal", project: "imaple")))
         engine.post(.sessionStatus(id: "s1", status: "working"))
         engine.post(.sessionStatus(id: "s1", status: "idle"))          // waits to settle
         engine.post(.sessionStatus(id: "s1", status: "input"))         // asks the person: at once
@@ -115,7 +115,7 @@ final class BoardSettleTests: XCTestCase {
     func testARowThatNeverHoldsIsStillWrittenEveryThirtySecondsAndStopWritesWhatWaited() async throws {
         let clock = Clock(), store = try await open(clock), engine = engine(store, clock, lead: false)
         await engine.start()
-        engine.post(.sessionSeen(.init(id: "s1", title: "Website", provider: "terminal", project: "imatch")))
+        engine.post(.sessionSeen(.init(id: "s1", title: "Website", provider: "terminal", project: "imaple")))
         engine.post(.sessionStatus(id: "s1", status: "idle"))          // from Started: at once
         await engine.settle()
         let start = try commits()
@@ -201,7 +201,7 @@ final class BoardSettleTests: XCTestCase {
         // An old store: the mark is gone and the history is full of flips, as in Asad's memory.
         let t = Date().timeIntervalSince1970 - 3_600     // inside the week the history keeps
         var sql = "BEGIN; DELETE FROM settings WHERE key = 'board.history.settled'; DELETE FROM board_history;"
-        sql += "INSERT INTO board (id, kind, title, owner, updated) VALUES ('session:s1', 'session', 'Website', 'hoot', \(t)), ('project:imatch', 'project', 'imatch', 'project:imatch', \(t));"
+        sql += "INSERT INTO board (id, kind, title, owner, updated) VALUES ('session:s1', 'session', 'Website', 'hoot', \(t)), ('project:imaple', 'project', 'imaple', 'project:imaple', \(t));"
         sql += entry("session:s1", t, "created,title,doing", "Started")
         sql += entry("session:s1", t + 1, "doing", "Working")                       // 0.07 s, then Idle: goes
         sql += entry("session:s1", t + 1.07, "doing", "Idle")                       // 2 s: goes
@@ -213,9 +213,9 @@ final class BoardSettleTests: XCTestCase {
         sql += entry("session:s1", t + 20.5, "doing", "Working")                    // 0.5 s but next is not doing-only: stays
         sql += entry("session:s1", t + 21, "lastResult", "Working")                 // stays
         sql += entry("session:s1", t + 21.05, "doing", "Idle")                      // the row's newest: stays
-        sql += entry("project:imatch", t, "created,title,doing", "Quiet")
-        sql += entry("project:imatch", t + 1, "doing", "1 session working")         // goes
-        sql += entry("project:imatch", t + 1.07, "doing", "Quiet")                  // newest: stays
+        sql += entry("project:imaple", t, "created,title,doing", "Quiet")
+        sql += entry("project:imaple", t + 1, "doing", "1 session working")         // goes
+        sql += entry("project:imaple", t + 1.07, "doing", "Quiet")                  // newest: stays
         sql += "COMMIT;"
         try raw(sql)
         let diary = try scalar("SELECT COUNT(*) FROM diary"), notes = try scalar("SELECT COUNT(*) FROM notes"), topics = try scalar("SELECT COUNT(*) FROM topics")
@@ -226,7 +226,7 @@ final class BoardSettleTests: XCTestCase {
             try text("SELECT group_concat(json_extract(snapshot, '$.doing') || ' [' || fields || ']', ' | ') FROM (SELECT * FROM board_history WHERE row_id = '\(row)' ORDER BY id)")
         }
         XCTAssertEqual(try kept("session:s1"), "Started [created,title,doing] | Idle [doing] | Waiting for you [doing,waitingForUser] | Working [doing] | Working [lastResult] | Idle [doing]")
-        XCTAssertEqual(try kept("project:imatch"), "Quiet [created,title,doing] | Quiet [doing]", "every row keeps its newest entry")
+        XCTAssertEqual(try kept("project:imaple"), "Quiet [created,title,doing] | Quiet [doing]", "every row keeps its newest entry")
         let lines = await store.openingReport()
         XCTAssertEqual(lines.count, 1); XCTAssertTrue(lines.first?.contains("14 entries -> 8") == true, lines.joined())
         XCTAssertEqual(backups().count, 1, "a copy of memory.db first")
@@ -294,7 +294,7 @@ final class BoardSettleTests: XCTestCase {
         }
         var seed: UInt64 = 20261102
         func nextGap() -> Double { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return 1.0 + Double(seed >> 11) / Double(1 << 53) * 3.0 }
-        @Sendable func stamp(_ id: String) -> DeckMemoryStamp { DeckMemoryStamp(owner: .lead("deck-dev"), project: "deck-dev", session: id, agent: "claude") }
+        @Sendable func stamp(_ id: String) -> DeckMemoryStamp { DeckMemoryStamp(owner: .lead("deck-lab"), project: "deck-lab", session: id, agent: "claude") }
         var report: [String] = []
         func line(_ name: String, bytes: UInt64, elapsed: Double, growth: Int64, entries: Int64) {
             let text = "\(name): \(bytes / 1024) KB in \(String(format: "%.0f", elapsed)) s = \(String(format: "%.1f", Double(bytes) / 1024 / elapsed)) KB/s; memory.db \(growth >= 0 ? "+" : "")\(growth / 1024) KB; history entries \(entries >= 0 ? "+" : "")\(entries)"
@@ -335,11 +335,11 @@ final class BoardSettleTests: XCTestCase {
         let clock = BackendDeckCoreEventsRealClock()
         var dependencies = DeckMemoryFlowEngine.Dependencies(store: { DeckMemoryFlowStoreAdapter(store) }, clock: clock,
             stateFile: .init(url: base.appendingPathComponent("measure-flow.json")), runner: DeckMemoryFlowTests.Runner([]), installedAIs: { ["claude"] })
-        dependencies.stamp = { id in DeckMemoryStamp(owner: .lead("deck-dev"), project: "deck-dev", session: id, agent: "claude") }
+        dependencies.stamp = { id in DeckMemoryStamp(owner: .lead("deck-lab"), project: "deck-lab", session: id, agent: "claude") }
         let engine = DeckMemoryFlowEngine(dependencies)
         try await store.setValue("0", key: DeckMemoryFlowKeys.tidyOn, owner: nil)   // the nightly tidy-up stays out of the numbers
         await engine.start()
-        engine.post(.sessionSeen(.init(id: "measure-2", title: "Decker", provider: "terminal", project: "deck-dev")))
+        engine.post(.sessionSeen(.init(id: "measure-2", title: "Decker", provider: "terminal", project: "deck-lab")))
         await engine.settle()
         let afterEntries = count("SELECT COUNT(*) FROM board_history"), afterSize = fileSize(file), afterWritten = bytesWritten(), afterStarted = Date()
         while Date().timeIntervalSince(afterStarted) < seconds {

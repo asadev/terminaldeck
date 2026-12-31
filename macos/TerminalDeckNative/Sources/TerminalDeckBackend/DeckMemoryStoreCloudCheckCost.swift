@@ -38,4 +38,29 @@ extension DeckMemoryStore {
                          folders: ["projects", "archive/projects"].map { DeckMemoryLeanProjectsCache.directoryStamp(root.appendingPathComponent($0)) },
                          targets: targets, files: files, captureLost: cloudCaptureLost || db.captureLost != nil)
     }
+
+    /// Idle load (31 Dec): what the progress line needs of memory. It asks every few seconds for as long as anything waits to
+    /// go up; every note and every place in the Bin was read again each time. The answer stands while neither database, nor
+    /// the Bin's, nor a file the check rests on changed; ten minutes at most, for a file he moved by hand.
+    func cloudPlacementNumbers() throws -> (here: Int, coming: Int, missing: Int, verified: Bool) {
+        let time = now()
+        let binFile = cloudStateRoot.map { BackendCloudVersionKeeper.root(besideStateRoot: $0).appendingPathComponent("versions.sqlite") }
+        func bin() -> DeckMemoryFileStamp? {
+            guard let binFile else { return nil }
+            return DeckMemoryFiles.fingerprint(binFile)
+        }
+        let before = try cloudCheckStamp(), binBefore = bin()
+        if let kept = cloudPlacementKept, kept.stamp == before, kept.bin == binBefore, abs(time.timeIntervalSince(kept.at)) < 600 { return kept.numbers }
+        cloudPlacementReads += 1
+        let page = try cloudPageRead(withTitles: false, includeBin: false)
+        // Readiness only decides whether this subset is still being checked. An unreadable answer is "checking",
+        // never done, and never hides the notes that are on this Mac's disk.
+        let verified = (try? cloudMemoryReadiness())?.verified == true
+        let here: Int = page.here.values.reduce(0, +), coming: Int = page.arriving.values.reduce(0, +), missing: Int = page.missing.values.reduce(0, +)
+        let numbers = (here: here, coming: coming, missing: missing, verified: verified)
+        let after = try cloudCheckStamp(), binAfter = bin()
+        cloudPlacementKept = nil
+        if before == after, binBefore == binAfter { cloudPlacementKept = (stamp: after, bin: binAfter, at: time, numbers: numbers) }
+        return numbers
+    }
 }

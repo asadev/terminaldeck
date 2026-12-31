@@ -4,7 +4,7 @@ import TerminalDeckNativeCore
 
 /// A project with no lead whose folder already says who its AI is (its CLAUDE.md: "You are **Commander**"):
 /// the Agents page offers that name as the project's lead, once, until the person makes it or says Not now
-/// (13 Oct: iMatch showed only "ClaudeiMatch" session cards and no Commander). Read from the person's own
+/// (13 Oct: another project showed only its own sessions' cards and no Commander). Read from the person's own
 /// registered folders (CLAUDE.md, then AGENTS.md, then GEMINI.md); nothing is written to them.
 @MainActor @Observable final class AGTDeclaredLeads {
     static let shared = AGTDeclaredLeads()

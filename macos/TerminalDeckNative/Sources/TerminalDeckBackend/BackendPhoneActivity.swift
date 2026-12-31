@@ -96,7 +96,7 @@ private extension NativeRPCValue {
 /// `system.activity` (deck-tools): an agent checks the Mac's load before starting heavy work.
 public enum BackendSystemActivityMCP {
     public static func definitions(reader: BackendSystemActivity, access: BackendDeckToolsAppAccess) throws -> [BackendDeckToolsDefinition] {
-        let title = "Read this Mac's load right now: CPU % (total and per core), memory used and pressure, swap, load average, disk free, network in/out, and what is using it most — grouped by Terminal Deck session (\"Deck Dev · build\"), app or process. busy is true when CPU is at or above 80 % or memory pressure is not normal: wait, or use fewer build jobs, before starting heavy work."
+        let title = "Read this Mac's load right now: CPU % (total and per core), memory used and pressure, swap, load average, disk free, network in/out, and what is using it most — grouped by Terminal Deck session (\"My project · build\"), app or process. busy is true when CPU is at or above 80 % or memory pressure is not normal: wait, or use fewer build jobs, before starting heavy work."
         let spec = try BackendMCPTool(id: "system.activity", wireName: "system_activity", description: title,
             inputSchema: NativeRPCValue.parseJSON(Data(#"{"type":"object","properties":{},"additionalProperties":false}"#.utf8)), tier: .read)
         return [.init(spec: spec, title: "Read this Mac's load", index: "This Mac's CPU, memory, disk, network and top users right now.", audience: "hoot") { context, args in

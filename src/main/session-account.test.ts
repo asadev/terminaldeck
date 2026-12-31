@@ -633,7 +633,7 @@ describe('a session switched in place', () => {
       exitCode: null,
       createdAt: 1,
       profileId: systemProfileId('claude'),
-      profileName: 'app.imatch.ae',
+      profileName: 'first.login',
     }
     configureSessionAccounts({ pidOf: () => 4242, describeSession: () => session, platform: 'darwin' })
 

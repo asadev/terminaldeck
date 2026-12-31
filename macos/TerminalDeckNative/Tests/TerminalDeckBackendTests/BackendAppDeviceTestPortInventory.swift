@@ -28,7 +28,7 @@ private actor BackendAppDeviceTestPortInventorySource {
 final class BackendAppDeviceTestPortInventory: XCTestCase, @unchecked Sendable {
     typealias P = BackendAppDeviceInventoryParsing
     private func plist(_ udid: String, _ name: String, _ state: Int, deleted: Bool = false) -> String { "<?xml version=\"1.0\"?><plist><dict><key>UDID</key><string>\(udid)</string><key>isDeleted</key><\(deleted ? "true" : "false")/><key>name</key><string>\(name)</string><key>runtime</key><string>com.apple.CoreSimulator.SimRuntime.iOS-27-0</string><key>state</key><integer>\(state)</integer></dict></plist>" }
-    private func sources(_ source: BackendAppDeviceTestPortInventorySource, avds: [String] = []) -> BackendAppDeviceInventorySources { .init(engineDevices: { await source.engine() }, diskSimulators: { BackendAppDeviceTestPortDisk }, avds: { avds }, avdName: { _ in "IMATCH_Pixel8" }) }
+    private func sources(_ source: BackendAppDeviceTestPortInventorySource, avds: [String] = []) -> BackendAppDeviceInventorySources { .init(engineDevices: { await source.engine() }, diskSimulators: { BackendAppDeviceTestPortDisk }, avds: { avds }, avdName: { _ in "IMAPLE_Pixel8" }) }
     private var iosA: NativeRPCValue { BackendAppDeviceTestPortIOS.setting("id", .string("ios:" + BackendAppDeviceTestPortA)).setting("name", .string("iPhone 18 Pro")) }
     func testRunningSimulatorFieldsAndHomeButton() throws {
         let row = try XCTUnwrap(P.engineDevice(BackendAppDeviceTestPortIOS))
@@ -59,10 +59,10 @@ final class BackendAppDeviceTestPortInventory: XCTestCase, @unchecked Sendable {
         let a = list.first { $0["id"].string == "ios:" + BackendAppDeviceTestPortA }, b = list.first { $0["id"].string == "ios:" + BackendAppDeviceTestPortB }
         XCTAssertEqual(a?["name"].string, "iPhone 18 Pro"); XCTAssertEqual(a?["state"].string, "ready"); XCTAssertEqual(a?["available"].bool, true); XCTAssertEqual(a?["checking"].bool, true); XCTAssertEqual(a?["runtime"].string, "iOS 27.0"); XCTAssertEqual(a?["buttons"].elements, BackendAppDeviceTestPortButtons.map(NativeRPCValue.string))
         XCTAssertEqual(b?["state"].string, "shutdown"); XCTAssertEqual(b?["canBoot"].bool, true); XCTAssertEqual(b?["available"].bool, false); XCTAssertEqual(b?["checking"].bool, true)
-        XCTAssertEqual(list.first { $0["id"].string == "android:emulator-5554" }?["name"].string, "IMATCH Pixel8")
+        XCTAssertEqual(list.first { $0["id"].string == "android:emulator-5554" }?["name"].string, "IMAPLE Pixel8")
     }
     func testLateEngineAnswersFromDiskAndReusesLateResult() async {
-        let clock = BackendAppSessionTestPortClock(), source = BackendAppDeviceTestPortInventorySource([iosA, BackendAppDeviceTestPortEmulator]), inventory = BackendAppDeviceInventory(sources: sources(source, avds: ["IMATCH_Pixel8", "ASAD_Pixel8"]), waitMilliseconds: 30, clock: clock)
+        let clock = BackendAppSessionTestPortClock(), source = BackendAppDeviceTestPortInventorySource([iosA, BackendAppDeviceTestPortEmulator]), inventory = BackendAppDeviceInventory(sources: sources(source, avds: ["IMAPLE_Pixel8", "ASAD_Pixel8"]), waitMilliseconds: 30, clock: clock)
         _ = await inventory.list(); await source.makeSlow(); let registrations = clock.registeredCount(); let started = clock.now()
         let pending = Task { await inventory.list() }; await source.whenAsked(2); await clock.whenRegistered(registrations + 1); clock.advance(30)
         let list = await pending.value; XCTAssertLessThan(clock.now().timeIntervalSince(started) * 1000, 1000)

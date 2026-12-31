@@ -291,26 +291,26 @@ struct CloudKindsTests {
         #expect(onBAfter["sessionId"] == .null && onBAfter["assignee"]["kind"].string == "none")
     }
 
-    /// Tasks of a connected task system (iLoop) are that system's: never sent, and one arriving is not applied.
+    /// Tasks of a connected task system (an outside tracker) are that system's: never sent, and one arriving is not applied.
     @Test func aConnectedSystemsTaskIsNeverCopied() async throws {
         let clock = CloudLeanFixture.Clock()
         let a = try await Self.side(CloudLeanFixture.deviceA, clock: clock), b = try await Self.side(CloudLeanFixture.deviceB, clock: clock)
         defer { Self.cleanup(a, b) }
-        _ = try await a.tasks.put(Self.task("crm-7", title: "From iLoop", local: false, key: "iloop-key"), now: true)
+        _ = try await a.tasks.put(Self.task("crm-7", title: "From iLeaf", local: false, key: "ileaf-key"), now: true)
         _ = try await a.tasks.put(Self.task("mine", title: "Mine"), now: true)
         let startedA = try await CloudLeanFixture.start(a.adapters, on: a.mac)
         let text = CloudLeanFixture.text(startedA.sent)
-        #expect(text.contains("local:mine") && !text.contains("crm-7") && !text.contains("From iLoop"))
+        #expect(text.contains("local:mine") && !text.contains("crm-7") && !text.contains("From iLeaf"))
 
         // A record shaped like a connected system's task (another key, or the right id with another key) that reaches
         // B is not applied there: it waits with the plain reason, and nothing is written.
-        let shared = BackendCloudKindsTasks.shared(Self.task("crm-7", title: "From iLoop", local: false, key: "iloop-key"), place: "tasks", projects: [])
-        let foreign = try await b.taskOwner.cloudPlan(entity: "task:iloop-key:crm-7", cloud: shared)
+        let shared = BackendCloudKindsTasks.shared(Self.task("crm-7", title: "From iLeaf", local: false, key: "ileaf-key"), place: "tasks", projects: [])
+        let foreign = try await b.taskOwner.cloudPlan(entity: "task:ileaf-key:crm-7", cloud: shared)
         #expect(foreign.waiting == BackendCloudKindsTasks.connectedSystem && foreign.store == nil)
         let mine = BackendCloudKindsTasks.shared(Self.task("mine", title: "Mine"), place: "tasks", projects: [])
-        let disguised = try await b.taskOwner.cloudPlan(entity: "task:local:mine", cloud: mine.setting("keyId", .string("iloop-key")))
+        let disguised = try await b.taskOwner.cloudPlan(entity: "task:local:mine", cloud: mine.setting("keyId", .string("ileaf-key")))
         #expect(disguised.waiting == BackendCloudKindsTasks.connectedSystem)
-        #expect(try await b.tasks.byID("iloop-key:crm-7") == nil)
+        #expect(try await b.tasks.byID("ileaf-key:crm-7") == nil)
     }
 
     /// A task whose project is not on the other Mac yet waits quietly, and is placed once the project is there.

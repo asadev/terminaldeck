@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import CryptoKit
+import TerminalDeckNativeCore
 
 /// Prepare Claude's setup gates by editing only the named JSON values. Preserve every unrelated byte,
 /// number spelling, file permission and saved permission mode. Never write credential approvals or suffixes.
@@ -92,8 +93,7 @@ public enum BackendClaudeFirstRun {
             guard bytes.count <= 2 * 1024 * 1024 else { throw EditFailure.invalid }
             if usedFile {
                 let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-                let file = record.home.appendingPathComponent("terminal-launch-settings").appendingPathComponent(hash + ".json")
-                try plainPath(file)
+                let file = try plainPath(record.home.appendingPathComponent("terminal-launch-settings").appendingPathComponent(hash + ".json"), home: NSHomeDirectory())
                 if try BackendAccountFiles.boundedRead(file, maximum: 2 * 1024 * 1024) != bytes { try BackendAccountFiles.writeAtomic(bytes, to: file) }
                 return (rest + ["--settings", file.path], true)
             }
@@ -118,7 +118,7 @@ public enum BackendClaudeFirstRun {
         do {
             guard themes.contains(theme) || theme.hasPrefix("custom:") && theme.count > "custom:".count else { throw EditFailure.invalid }
             let folder = try selectedFolder.map(projectKey)
-            let config = try update(file, create: ownFolder) { bytes in
+            let config = try update(file, home: home, create: ownFolder) { bytes in
                 var edited = try JSONEdit.set(bytes, path: [key], value: Array("true".utf8))
                 let saved = try JSONEdit.value(edited, name: "theme")
                 let savedTheme = try saved.map(JSONEdit.string) ?? ""
@@ -137,7 +137,7 @@ public enum BackendClaudeFirstRun {
             // onboarding/trust. Use its documented classic renderer only when no choice is saved;
             // explicit settings/launch environment still take precedence. Never create personal settings.
             if ownFolder {
-                settings = try update(file.deletingLastPathComponent().appendingPathComponent("settings.json"), create: true) {
+                settings = try update(file.deletingLastPathComponent().appendingPathComponent("settings.json"), home: home, create: true) {
                     var edited = $0
                     if try JSONEdit.value(edited, name: "tui") == nil {
                         edited = try JSONEdit.set(edited, path: ["tui"], value: try JSONEdit.quoted("default"))
@@ -166,28 +166,31 @@ public enum BackendClaudeFirstRun {
         }
     }
 
-    private static func plainPath(_ file: URL) throws {
-        var target = file.standardizedFileURL.path
-        // Foundation shortens even resolved /private paths back to these two macOS system aliases.
-        // Inspect their physical spelling; every user-controlled component still has to be plain.
-        for alias in ["/tmp", "/var"] where target == alias || target.hasPrefix(alias + "/") {
-            target = "/private" + target
-            break
-        }
-        var path = target
-        while path != "/" {
+    @discardableResult
+    private static func plainPath(_ requested: URL, home: String) throws -> URL {
+        // Fail closed on parent traversal before Foundation can hide a folder link. The app's own
+        // account-folder construction never needs it. Walk the supplied components in order.
+        guard requested.path.hasPrefix("/"), !requested.path.contains("\0"),
+              !requested.path.split(separator: "/").contains("..") else { throw EditFailure.unsafePath }
+        let target = ArrivalNativeSystemPath.behindOwnFolder(requested.path, home: home)
+        let components = target.split(separator: "/")
+        var path = ""
+        for (index, component) in components.enumerated() {
+            path += "/" + String(component)
             var status = stat()
             if lstat(path, &status) == 0 {
                 let kind = status.st_mode & mode_t(S_IFMT)
-                guard kind == mode_t(path == target ? S_IFREG : S_IFDIR) else { throw EditFailure.unsafePath }
+                // Only these exact root aliases are allowed; a link below either is still refused.
+                let systemAlias = index == 0 && (path == "/tmp" || path == "/var") && kind == mode_t(S_IFLNK)
+                guard systemAlias || kind == mode_t(index == components.count - 1 ? S_IFREG : S_IFDIR) else { throw EditFailure.unsafePath }
             } else if errno != ENOENT { throw EditFailure.unsafePath }
-            path = URL(fileURLWithPath: path).deletingLastPathComponent().path
         }
+        return target == requested.path ? requested : URL(fileURLWithPath: target)
     }
 
-    private static func update(_ file: URL, create: Bool, change: ([UInt8]) throws -> [UInt8]) throws -> Bool {
+    private static func update(_ requestedFile: URL, home: String, create: Bool, change: ([UInt8]) throws -> [UInt8]) throws -> Bool {
         let manager = FileManager.default
-        try plainPath(file)
+        let file = try plainPath(requestedFile, home: home)
         guard !manager.fileExists(atPath: file.path + ".lock") else { throw EditFailure.locked }
         let exists = manager.fileExists(atPath: file.path)
         guard exists || create else { return false }
@@ -207,7 +210,7 @@ public enum BackendClaudeFirstRun {
         guard edited != data else { return false }
         guard (try JSONSerialization.jsonObject(with: edited)) is [String: Any] else { throw EditFailure.invalid }
         if !exists { try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
-        try plainPath(file)
+        try plainPath(file, home: home)
         let temporary = file.deletingLastPathComponent().appendingPathComponent(".\(file.lastPathComponent).td-\(UUID().uuidString)")
         let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
@@ -229,7 +232,7 @@ public enum BackendClaudeFirstRun {
         guard fchmod(descriptor, mode_t(mode)) == 0 else { throw CocoaError(.fileWriteNoPermission) }
         try output.synchronize()
         try output.close()
-        try plainPath(file)
+        try plainPath(file, home: home)
         guard !manager.fileExists(atPath: file.path + ".lock") else { throw EditFailure.locked }
         if let before {
             let now = try manager.attributesOfItem(atPath: file.path)

@@ -36,7 +36,7 @@ public struct BackendSessionSwitchPlan: Sendable {
             .init("already", .bool(already)), .init("chat", .bool(chat))])
     }
     /// The plan for picking the account a session is already on, or was just switched to (13 Oct, Asad's
-    /// recording: the second pick of sherzod gave the red refusal). Never the offer, never red.
+    /// recording: the second pick of robin gave the red refusal). Never the offer, never red.
     public static func alreadyOn(sessionID: String, account: BackendAccountIdentity, provider: String) -> BackendSessionSwitchPlan {
         let profile = BackendAccountProfile(id: account.id, name: account.name, provider: provider, configDir: "", system: false, color: "", createdAt: 0, lastUsedAt: nil)
         var plan = BackendSessionSwitchPlan(sessionID: sessionID, refusal: "Already on \(account.name).", from: profile, to: profile, conversation: "same",

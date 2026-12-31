@@ -3777,7 +3777,7 @@ export interface AccountWire {
    * but {@link name} — and for the machine's own install that name is a key
    * `systemProfileId` generates, not an identity. Asad, 2026-08-21, pointing at
    * a session on his PC whose terminal three lines below read *"Welcome back
-   * Sherzod Davlatov"*:
+   * Robin Sampler"*:
    *
    *   > *"It is saying default, so never default. Whatever is actual account
    *   > should be visible here, never default."*

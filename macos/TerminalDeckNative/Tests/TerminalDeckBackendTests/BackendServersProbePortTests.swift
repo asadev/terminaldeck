@@ -19,7 +19,7 @@ struct BackendServersProbePortTests {
         let added = (read(BackendServersProbeFixtures.administrator).services.value ?? []).filter(\.addedHere).map(\.name)
         #expect(added.contains("terminaldeck-demo-broker.service")); #expect(!added.contains("caddy.service"))
     }
-    @Test func administratorSiteNamesComeFromWebSettings() { #expect(read(BackendServersProbeFixtures.administrator).siteNames.value == ["178-105-239-176.sslip.io"]) }
+    @Test func administratorSiteNamesComeFromWebSettings() { #expect(read(BackendServersProbeFixtures.administrator).siteNames.value == ["198-51-100-175.sslip.io"]) }
     @Test func failedServiceIsNotMerelyStopped() {
         let rows = read(BackendServersProbeFixtures.administrator).services.value ?? []
         #expect(rows.first { $0.name == "cloud-init-hotplugd.service" }?.state == .failed); #expect(rows.first { $0.name == "caddy.service" }?.state == .running)
@@ -30,7 +30,7 @@ struct BackendServersProbePortTests {
         let f = read(BackendServersProbeFixtures.ordinary), rows = f.listeners.value ?? []
         #expect(!rows.isEmpty && rows.map(\.port).contains(443)); #expect(rows.allSatisfy { $0.unit == "" }); #expect(f.listeners.known == "yes")
     }
-    @Test func ordinaryUserSeesSameMachineAndSites() { let f = read(BackendServersProbeFixtures.ordinary); #expect(f.os.value == "Ubuntu 24.04.4 LTS" && f.os.known == "yes"); #expect(f.siteNames.value == ["178-105-239-176.sslip.io"]) }
+    @Test func ordinaryUserSeesSameMachineAndSites() { let f = read(BackendServersProbeFixtures.ordinary); #expect(f.os.value == "Ubuntu 24.04.4 LTS" && f.os.known == "yes"); #expect(f.siteNames.value == ["198-51-100-175.sslip.io"]) }
     @Test func containerHasNoKeeper() { let f = read(BackendServersProbeFixtures.container); #expect(f.`init`.value == .containerNone && f.`init`.known == "yes"); #expect(f.services.known == "cannot"); #expect(f.numbersBelongToTheHost) }
     @Test func containerMissingListenerToolIsNotZero() { let f = read(BackendServersProbeFixtures.container); #expect(f.listeners.known == "cannot"); #expect(f.listeners.why == "This server has no tool installed for listing what is listening.") }
     @Test func containerMeasuredAbsentTools() { let f = read(BackendServersProbeFixtures.container); #expect(f.containerRuntime.known == "no" && f.webServer.known == "no") }

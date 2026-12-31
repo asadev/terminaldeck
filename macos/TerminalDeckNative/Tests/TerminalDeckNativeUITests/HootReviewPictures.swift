@@ -39,7 +39,7 @@ import TerminalDeckBackend
     }
 
     static var chat: NativeRPCValue {
-        let browserSource = NativeRPCValue.object([.init("kind", .string("browser")), .init("title", .string("iMatch home (local preview)")),
+        let browserSource = NativeRPCValue.object([.init("kind", .string("browser")), .init("title", .string("iMaple home (local preview)")),
                                                     .init("url", .string("http://localhost:3010/preview/home"))])
         let deviceSource = NativeRPCValue.object([.init("kind", .string("device")), .init("title", .string("TD iPhone")),
                                                    .init("deviceId", .string("ios:6CFFF3FD-E66E-49B0-AA11-42A134B993FF"))])
@@ -74,7 +74,7 @@ import TerminalDeckBackend
                 .object([.init("id", .string("shell")), .init("name", .string("Shell"))])])),
             .init("accounts", .array([
                 .object([.init("id", .string("p-own")), .init("name", .string("Your own Claude Code install")), .init("provider", .string("claude"))]),
-                .object([.init("id", .string("p-imza")), .init("name", .string("Imza Premium API")), .init("provider", .string("claude"))]),
+                .object([.init("id", .string("p-shop")), .init("name", .string("Shop Premium API")), .init("provider", .string("claude"))]),
                 .object([.init("id", .string("p-main")), .init("name", .string("Main account")), .init("provider", .string("claude"))]),
                 .object([.init("id", .string("p-codex")), .init("name", .string("ChatGPT")), .init("provider", .string("codex")),
                          .init("state", .string("signIn"))])]))])
@@ -161,7 +161,7 @@ import TerminalDeckBackend
     func testHootUsesTheNewSessionPagesLists() {
         let lists = HootSharedLists(fixture: Self.lists)
         XCTAssertEqual(lists.ais.map(\.id), ["claude", "codex"])
-        XCTAssertEqual(lists.accounts("claude").map(\.id), ["p-own", "p-imza", "p-main"])
+        XCTAssertEqual(lists.accounts("claude").map(\.id), ["p-own", "p-shop", "p-main"])
         let catalogue = lists.catalogue(base: HootComposerCatalogue(), modelID: "claude:claude-fable-5-2")
         XCTAssertEqual(catalogue.featured.map(\.name), ["Fable 5.2", "Opus 5.5", "Sonnet 5"])
         XCTAssertEqual(catalogue.featured.first?.id, "claude:claude-fable-5-2")
@@ -186,7 +186,7 @@ import TerminalDeckBackend
         let groups = HootSharedLists(fixture: Self.lists).menuGroups
         XCTAssertEqual(groups.map(\.provider), ["claude", "codex"])
         let names = groups.flatMap(\.accounts).map(\.name)
-        XCTAssertEqual(names, ["Your own Claude Code install", "Imza Premium API", "Main account", "ChatGPT"])
+        XCTAssertEqual(names, ["Your own Claude Code install", "Shop Premium API", "Main account", "ChatGPT"])
         XCTAssertFalse(names.contains { $0.contains(" · ") || $0.contains("signed in with") }, "names only")
         XCTAssertEqual(groups.flatMap(\.accounts).filter(\.needsHim).map(\.id), ["p-codex"], "a dot only where it needs him")
     }

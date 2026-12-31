@@ -462,11 +462,11 @@ describe('this machine, or a server', () => {
    */
   it('draws both buttons, with this machine on and named', () => {
     const html = renderToStaticMarkup(
-      <ScopeSwitch scope="this-machine" here="DESKTOP-DDGMNCV" onScope={() => {}} />,
+      <ScopeSwitch scope="this-machine" here="DESKTOP-EXAMPLE" onScope={() => {}} />,
     )
-    expect(html).toContain('>DESKTOP-DDGMNCV</button>')
+    expect(html).toContain('>DESKTOP-EXAMPLE</button>')
     expect(html).toContain('>Servers</button>')
-    expect(html).toMatch(/aria-pressed="true"[^>]*>DESKTOP-DDGMNCV/)
+    expect(html).toMatch(/aria-pressed="true"[^>]*>DESKTOP-EXAMPLE/)
     expect(html).toMatch(/aria-pressed="false"[^>]*>Servers/)
     // Never the deictic, whatever the window knows.
     expect(html).not.toContain('This machine')
@@ -500,27 +500,27 @@ describe('this machine, or a server', () => {
     const html = renderToStaticMarkup(
       <ScopeSwitch
         scope="this-machine"
-        devices={[{ id: 'm1', name: 'DESKTOP-DDGMNCV' }, { id: 'm2', name: 'Studio' }]}
+        devices={[{ id: 'm1', name: 'DESKTOP-EXAMPLE' }, { id: 'm2', name: 'Studio' }]}
         onScope={() => {}}
       />,
     )
-    expect(html).toContain('>DESKTOP-DDGMNCV</button>')
+    expect(html).toContain('>DESKTOP-EXAMPLE</button>')
     expect(html).toContain('>Studio</button>')
     // This computer is still the one that is on, and the devices come after the
     // two that are always there.
-    expect(html.indexOf(HERE)).toBeLessThan(html.indexOf('DESKTOP-DDGMNCV'))
-    expect(html.indexOf('Servers')).toBeLessThan(html.indexOf('DESKTOP-DDGMNCV'))
+    expect(html.indexOf(HERE)).toBeLessThan(html.indexOf('DESKTOP-EXAMPLE'))
+    expect(html.indexOf('Servers')).toBeLessThan(html.indexOf('DESKTOP-EXAMPLE'))
   })
 
   it('puts the on state on the device that is selected', () => {
     const html = renderToStaticMarkup(
       <ScopeSwitch
         scope={deviceScope('m1')}
-        devices={[{ id: 'm1', name: 'DESKTOP-DDGMNCV' }]}
+        devices={[{ id: 'm1', name: 'DESKTOP-EXAMPLE' }]}
         onScope={() => {}}
       />,
     )
-    expect(html).toMatch(/aria-pressed="true"[^>]*>DESKTOP-DDGMNCV/)
+    expect(html).toMatch(/aria-pressed="true"[^>]*>DESKTOP-EXAMPLE/)
     expect(html).toMatch(new RegExp(`aria-pressed="false"[^>]*>${HERE}`))
   })
 

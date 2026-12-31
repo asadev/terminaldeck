@@ -58,13 +58,20 @@ public struct BackendAppDeviceChannels: Sendable {
             let mode: BackendAppDeviceWatchMode = value(1).bool == true ? .on : value(1).string == "paused" ? .paused : .off
             // Each screen of the window (its token) is a watcher of its own: closing one never ends another's picture.
             try await manager.watch(viewer.screen(value(2).string), id: Self.deviceID(value(0)), mode: mode)
-        case "devices:tap": try await manager.tap(Self.deviceID(value(0)), x: Self.unit(value(1)), y: Self.unit(value(2)), holdMilliseconds: value(3).number.map { min($0, 5_000) })
+        case "devices:tap":
+            try await BackendAppDeviceHand.$onLivePicture.withValue(true) {
+                try await manager.tap(Self.deviceID(value(0)), x: Self.unit(value(1)), y: Self.unit(value(2)), holdMilliseconds: value(3).number.map { min($0, 5_000) })
+            }
         case "devices:touch":
             guard let phase = value(1).string, ["down", "move", "up"].contains(phase) else { throw BackendAppSessionError("A touch is down, move or up.") }
-            try await manager.touch(Self.deviceID(value(0)), phase: phase, x: Self.unit(value(2)), y: Self.unit(value(3)))
+            try await BackendAppDeviceHand.$onLivePicture.withValue(true) {
+                try await manager.touch(Self.deviceID(value(0)), phase: phase, x: Self.unit(value(2)), y: Self.unit(value(3)))
+            }
         case "devices:swipe":
             let duration = value(3).number.map { min(max($0, 50), 5_000) } ?? 300
-            try await manager.swipe(Self.deviceID(value(0)), from: Self.point(value(1)), to: Self.point(value(2)), durationMilliseconds: duration)
+            try await BackendAppDeviceHand.$onLivePicture.withValue(true) {
+                try await manager.swipe(Self.deviceID(value(0)), from: Self.point(value(1)), to: Self.point(value(2)), durationMilliseconds: duration)
+            }
         case "devices:type":
             guard let text = value(1).string, text.utf16.count <= 2_000 else { throw BackendAppSessionError("Text to type must be a short string.") }
             let id = try Self.deviceID(value(0))

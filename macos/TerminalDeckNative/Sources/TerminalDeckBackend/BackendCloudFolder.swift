@@ -215,6 +215,8 @@ public actor BackendCloudFolder {
     private var roomLeft: @Sendable () async -> Int64? = { nil }
     /// Review 14 Nov (cost): free space on this Mac's disk; nil = not known.
     let freeDisk: @Sendable () -> Int64?
+    /// Only maintenance rewrites use this second reading; ordinary staging keeps its existing capacity rule.
+    let reallyFreeDisk: @Sendable (URL) -> Int64?
     /// Review 14 Nov (point 9): a Mac's name by device id (for "plan (from MacBook Pro).md"); nil = not known.
     private var macName: @Sendable (String) async -> String? = { _ in nil }
     /// The account's room left was below the floor at the last look: this kind sends nothing.
@@ -494,7 +496,8 @@ public actor BackendCloudFolder {
                 everyMacUnderstands: @escaping @Sendable () async -> Bool,
                 freeDisk: (@Sendable () -> Int64?)? = nil,
                 now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
-                arrivalLocks: BackendArrivalB1FileAuthority.Locks = .init()) throws {
+                arrivalLocks: BackendArrivalB1FileAuthority.Locks = .init(),
+                reallyFreeDisk: @escaping @Sendable (URL) -> Int64? = CloudSyncStaging.volumeReallyFreeBytes) throws {
         guard UUID(uuidString: deviceId) != nil, folder.isFileURL, stateRoot.isFileURL else { throw CloudFailure.invalidRequest }
         let state = stateRoot.standardizedFileURL.path, mine = folder.standardizedFileURL.path
         guard state != mine, !state.hasPrefix(mine + "/"), !mine.hasPrefix(state + "/") else { throw CloudFailure.unsafeConfiguration }
@@ -506,14 +509,33 @@ public actor BackendCloudFolder {
         self.profile = kind; self.inventoryRows = [kind.inventoryRow]
         let near = stateRoot
         self.freeDisk = freeDisk ?? { Self.freeBytes(near: near) }
+        self.reallyFreeDisk = reallyFreeDisk
     }
     public func setEveryMacUnderstands(_ check: @escaping @Sendable () async -> Bool) { everyMacUnderstands = check }
     public func setWhoWaits(_ names: @escaping @Sendable () async -> [String]) { whoWaits = names }
     public func setRoomLeft(_ read: @escaping @Sendable () async -> Int64?) { roomLeft = read }
     public func setMacName(_ read: @escaping @Sendable (String) async -> String?) { macName = read }
     public func setDayBudget(_ budget: CloudDayBudget?) { dayBudget = budget }
-    /// Free bytes on the disk that holds `near` (or its nearest existing folder above it).
+    /// Idle load (31 Dec): every owner of files asks this at every look (10 s), and macOS works out each answer anew (what
+    /// it could clear counts too). With plenty of room an answer counts for half a minute; near the floor it is asked anew.
+    private static let freeAnswers = FreeAnswers()
+    private final class FreeAnswers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: [String: (bytes: Int64, at: TimeInterval)] = [:]
+        func answer(_ path: String, at: TimeInterval) -> Int64? {
+            lock.withLock { held[path].flatMap { at >= $0.at && at - $0.at < 30 && $0.bytes > 10_000_000_000 ? $0.bytes : nil } }
+        }
+        func keep(_ path: String, _ bytes: Int64, at: TimeInterval) { lock.withLock { held[path] = (bytes, at) } }
+    }
     static func freeBytes(near: URL) -> Int64? {
+        let at = ProcessInfo.processInfo.systemUptime
+        if let known = freeAnswers.answer(near.path, at: at) { return known }
+        let bytes = askFreeBytes(near: near)
+        if let bytes { freeAnswers.keep(near.path, bytes, at: at) }
+        return bytes
+    }
+    /// Free bytes on the disk that holds `near` (or its nearest existing folder above it).
+    private static func askFreeBytes(near: URL) -> Int64? {
         var at = near.standardizedFileURL
         while !FileManager.default.fileExists(atPath: at.path), at.path != "/" { at = at.deletingLastPathComponent() }
         return (try? at.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
@@ -899,16 +921,20 @@ public actor BackendCloudFolder {
     private var unwatchedRoots = 0
     /// Project folders: one watcher per project folder on this Mac (file events only nudge the next look).
     private var rootWatchers: [DeckMemoryWatcher] = []
+    /// Builds and checkouts (`code/`, `node_modules`, ...) IN the project change all the time and never travel: they never nudge
+    /// a look. 31 Dec: only the part of a path below the project's folder is judged; a project kept in `~/code` had no file events.
+    static func rootWatcher(_ root: URL, nudge: @escaping @Sendable () -> Void) -> DeckMemoryWatcher? {
+        // The folder as the disk names it: events carry real paths.
+        let real = realpath(root.path, nil), base = real.map { String(cString: $0) } ?? root.resolvingSymlinksInPath().path
+        free(real)
+        return DeckMemoryWatcher(root: base, leaving: CloudProjectFoldersRules.busyFolders) { paths, _ in
+            if CloudProjectFoldersRules.travels(anyOf: paths, below: base) { nudge() }
+        }
+    }
     private func watchRoots() {
         for one in rootWatchers { one.stop() }
         rootWatchers = roots.all.values.sorted { $0.path < $1.path }.compactMap { root in
-            // Builds and checkouts (`code/`, `node_modules`, ...) change all the time and never travel: they never nudge a look.
-            DeckMemoryWatcher(root: root.resolvingSymlinksInPath().path) { [weak self] paths, _ in
-                let relevant = paths.isEmpty || paths.contains { path in
-                    !path.split(separator: "/").contains { CloudProjectFoldersRules.neverFolders.contains($0.lowercased()) }
-                }
-                if relevant { Task { await self?.nudge() } }
-            }
+            Self.rootWatcher(root) { [weak self] in Task { await self?.nudge() } }
         }
         // 31 Dec (row 23): its changes are then seen by the regular whole look only.
         let without = roots.all.count - rootWatchers.count

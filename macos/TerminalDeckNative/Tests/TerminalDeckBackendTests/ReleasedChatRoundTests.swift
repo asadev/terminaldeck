@@ -265,7 +265,8 @@ struct ReleasedChatRoundTests {
     #expect(await mac.owner.fullPasses == 0)
     #expect(await mac.outbox.sent.isEmpty)
     mac.mayUpload.value = true
-    #expect(try await mac.passes() == 1)
+    let opening = try await mac.passes()
+    #expect(opening == 1)
     #expect(await mac.outbox.paths().contains("file/session-chats/tab-0/chat.json"))
     #expect(try await mac.passes() == 0)
     await mac.close()

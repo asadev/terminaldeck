@@ -24,7 +24,7 @@ final class PHONEActivityTests: XCTestCase {
     }
 
     func testAReadingHasEveryFigureAndASecondHasCPU() async throws {
-        let reader = BackendSystemActivity(home: NSHomeDirectory(), sessions: { [.init(pid: getpid(), label: "Deck Dev · tests")] })
+        let reader = BackendSystemActivity(home: NSHomeDirectory(), sessions: { [.init(pid: getpid(), label: "Deck Lab · tests")] })
         let first = await reader.sample()
         XCTAssertTrue(first["cpu"]["total"] == .null, "no CPU before a second reading")
         XCTAssertGreaterThan(first["memory"]["total"].number ?? 0, 0)
@@ -41,7 +41,7 @@ final class PHONEActivityTests: XCTestCase {
         XCTAssertTrue((0...100).contains(cpu))
         XCTAssertEqual(second["cpu"]["cores"].elements?.count, ProcessInfo.processInfo.activeProcessorCount)
         let names = (second["topCPU"].elements ?? []).compactMap { $0["name"].string } + (second["topMemory"].elements ?? []).compactMap { $0["name"].string }
-        XCTAssertTrue(names.contains("Deck Dev · tests"), "this test's own process is grouped under its session: \(names)")
+        XCTAssertTrue(names.contains("Deck Lab · tests"), "this test's own process is grouped under its session: \(names)")
         XCTAssertLessThanOrEqual(second["topCPU"].elements?.count ?? 0, BackendSystemActivity.topCount)
         let lean = await reader.sample(top: false)
         XCTAssertTrue(lean["topCPU"] == .missing, "the Overview's glance skips the process table")
@@ -54,7 +54,7 @@ final class PHONEActivityTests: XCTestCase {
         let table: [BackendSystemActivity.Entry] = [.init(pid: 10, ppid: 1, uid: 0, birth: 0, name: "zsh"),
             .init(pid: 11, ppid: 10, uid: 0, birth: 0, name: "swift-build"), .init(pid: 12, ppid: 11, uid: 0, birth: 0, name: "swift-frontend")]
         let parent = Dictionary(uniqueKeysWithValues: table.map { ($0.pid, $0.ppid) })
-        XCTAssertEqual(BackendSystemActivity.groupName(12, table: table, parent: parent, roots: [10: "Deck Dev · build"]).0, "Deck Dev · build")
+        XCTAssertEqual(BackendSystemActivity.groupName(12, table: table, parent: parent, roots: [10: "Deck Lab · build"]).0, "Deck Lab · build")
         XCTAssertEqual(BackendSystemActivity.groupName(12, table: table, parent: parent, roots: [:]).1, "process")
     }
 

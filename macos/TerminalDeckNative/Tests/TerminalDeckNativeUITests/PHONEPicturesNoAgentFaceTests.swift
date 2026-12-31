@@ -17,17 +17,17 @@ final class PHONEPicturesNoAgentFaceTests: XCTestCase {
             hands.fixture = nil
         }
         NativePROJLabels.shared.projects = [
-            PROJProject(id: "deckdev", name: "Deck Dev", folders: ["/work/DeckDev"], lead: "agent:decker", leadName: "Decker"),
+            PROJProject(id: "decklab", name: "Deck Lab", folders: ["/work/DeckLab"], lead: "agent:decker", leadName: "Decker"),
             PROJProject(id: PROJProjects.independentID, name: "Independent"),
         ]
-        store.fixture = TasksState(agents: [AgentProfile(id: "decker", name: "Decker", provider: "claude", status: .active, projectID: "deckdev")])
-        // plain: started with "No agent" in Deck Dev's folder (the app seated it in the lead seat);
+        store.fixture = TasksState(agents: [AgentProfile(id: "decker", name: "Decker", provider: "claude", status: .active, projectID: "decklab")])
+        // plain: started with "No agent" in Deck Lab's folder (the app seated it in the lead seat);
         // asAgent: started as Decker (its ledger names Decker as its agent). Both hold a hand on the lead seat.
-        store.live = [AGTWorksAsLeadUITests.session("p", title: "Deck Dev", folder: "/work/DeckDev", session: "plain"),
-                      AGTWorksAsLeadUITests.session("d", title: "Deck Dev", folder: "/work/DeckDev", session: "asAgent")]
+        store.live = [AGTWorksAsLeadUITests.session("p", title: "Deck Lab", folder: "/work/DeckLab", session: "plain"),
+                      AGTWorksAsLeadUITests.session("d", title: "Deck Lab", folder: "/work/DeckLab", session: "asAgent")]
         store.liveLoaded = true
-        hands.fixture = [.init(seat: .lead("deckdev"), number: 1, sessionID: "plain", job: "", taskID: nil, startedAt: Date()),
-                         .init(seat: .lead("deckdev"), number: 2, sessionID: "asAgent", job: "", taskID: nil, startedAt: Date())]
+        hands.fixture = [.init(seat: .lead("decklab"), number: 1, sessionID: "plain", job: "", taskID: nil, startedAt: Date()),
+                         .init(seat: .lead("decklab"), number: 2, sessionID: "asAgent", job: "", taskID: nil, startedAt: Date())]
         chats.explicitOwners = ["asAgent": "decker"]
         chats.ownersLoaded = true
         try body()

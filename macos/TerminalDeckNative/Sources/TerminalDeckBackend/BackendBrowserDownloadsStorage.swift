@@ -16,13 +16,14 @@ enum BackendBrowserDownloadsStorage {
     }
 
     /// Each component is opened relative to the previous descriptor. A symlink
-    /// anywhere in a selected path is refused instead of silently leaving it.
-    static func directory(_ url: URL, create: Bool) throws -> Int32 {
+    /// anywhere in a selected path is refused instead of silently leaving it. Only the home folder (and the app's data
+    /// folder) may itself lie behind a link: its real place is written in first, nothing below it may be one.
+    static func directory(_ url: URL, create: Bool, home: String = NSHomeDirectory()) throws -> Int32 {
         _ = try validPath(url.path)
         var held = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard held >= 0 else { throw failure("The download root could not be opened") }
         do {
-            for part in ArrivalNativeSystemPath.path(url.path).split(separator: "/").map(String.init) {
+            for part in ArrivalNativeSystemPath.path(ArrivalNativeSystemPath.behindOwnFolder(url.path, home: home)).split(separator: "/").map(String.init) {
                 var next = openat(held, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
                 if next < 0, errno == ENOENT, create {
                     guard mkdirat(held, part, 0o700) == 0 || errno == EEXIST else { throw failure("The download folder could not be made") }

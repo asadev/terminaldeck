@@ -38,7 +38,7 @@ final class SRVFILESRenderTests: XCTestCase {
          row("launch-teaser.mp4", home + "/media", "file", 48_234_496, ago: 6), row("server.log", home, "file", 12_582_912, ago: 0.05)]
     }
     static let readme = """
-    # iMatch production
+    # iMaple production
 
     Apps on this server run from ~/apps with Docker Compose.
 
@@ -121,23 +121,23 @@ final class SRVFILESRenderTests: XCTestCase {
     func testRealWindowRenders() throws {
         guard ProcessInfo.processInfo.environment["SRVFILES_REAL_WINDOW"] == "1" else { throw XCTSkip("real-window renders run on request") }
         NSApplication.shared.setActivationPolicy(.accessory)
-        let output = URL(fileURLWithPath: "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10/built.noindex")
+        let output = URL(fileURLWithPath: NSTemporaryDirectory() + "built.noindex")
         let model = MACHINESRenderEvidence.fixtureModel()
         let server = try XCTUnwrap(model.servers.first)
         let state = model.states[server.id]
-        let access = NativeServerAccessModel(fixture: server.id, lookOnly: true, sshAlias: "imza-server", keys: [], allowed: [])
+        let access = NativeServerAccessModel(fixture: server.id, lookOnly: true, sshAlias: "shop-server", keys: [], allowed: [])
         for dark in [false, true] {
             let theme = dark ? "dark" : "light"
             for view in ["Folders", "Photos", "Videos", "Audio", "Documents"] {
                 let page = NativeServerPage(model: model, server: server, route: .constant(.list), accessFixture: access, live: false,
-                    fixtureState: state, projectId: "imatch", initialView: "Files", filesFixture: filesView(view, server: server, lookOnly: view != "Folders" || !dark))
+                    fixtureState: state, projectId: "imaple", initialView: "Files", filesFixture: filesView(view, server: server, lookOnly: view != "Folders" || !dark))
                 try capture(page, size: CGSize(width: 1180, height: 900), dark: dark, to: output.appendingPathComponent("SRVFILES-\(view.lowercased())-\(theme).png"))
             }
             let empty = NativeServerGalleryModel(fixture: server.id, type: "video", rows: [], counts: [:], scannedAt: nil)
             let emptyView = NativeServerFilesView(serverID: server.id, serverName: server.name, live: false, initialView: "Videos",
                 filesFixture: NativeServerFilesModel(serverID: server.id, serverName: server.name, live: false, fixture: (Self.home, [], true)), galleryFixture: empty)
             try capture(NativeServerPage(model: model, server: server, route: .constant(.list), accessFixture: access, live: false, fixtureState: state,
-                projectId: "imatch", initialView: "Files", filesFixture: emptyView), size: CGSize(width: 1180, height: 900), dark: dark,
+                projectId: "imaple", initialView: "Files", filesFixture: emptyView), size: CGSize(width: 1180, height: 900), dark: dark,
                 to: output.appendingPathComponent("SRVFILES-not-searched-\(theme).png"))
             let limits = NativeServerFolderLimitsModel(serverID: server.id, live: false, fixtureSaved: ["~", "/srv/media"], fixtureRoots: ["/home/deploy", "/srv/media"])
             try capture(MACHINESServerSettingsContent(model: model, server: server, accessFixture: access, live: false, folderLimitsFixture: limits),

@@ -43,10 +43,10 @@ struct PROJAgentProjectsTests {
 
     @Test func missingProjectsInferFromSourceBeforeLaunchFolderAndRespectBoundaries() throws {
         let cases: [(NativeRPCValue, String)] = [
-            (row("a", folder: "/work/imatch"), "imatch"),
-            (row("b", folder: "/work/imatch").setting("sourceDirectory", .string("/work/crm/.claude/agents")), "crm"),
-            (row("c", folder: "/work/imatch-extra"), "independent"),
-            (row("d", folder: "/work/imatch").setting("projectId", .string("independent")), "independent"),
+            (row("a", folder: "/work/imaple"), "imaple"),
+            (row("b", folder: "/work/imaple").setting("sourceDirectory", .string("/work/crm/.claude/agents")), "crm"),
+            (row("c", folder: "/work/imaple-extra"), "independent"),
+            (row("d", folder: "/work/imaple").setting("projectId", .string("independent")), "independent"),
             (row("e"), "independent")]
         for (input, expected) in cases {
             #expect(try BackendTaskConfiguration.cleanAgent(input, others: [])["projectId"].string == expected)
@@ -103,12 +103,12 @@ struct PROJAgentProjectsTests {
 
     @Test func folderInferenceAndExplicitChoiceReachNativeModelsAndSavedDrafts() throws {
         let state = try #require(TasksDecode.state(["agents": [
-            ["id": "legacy", "name": "Legacy", "defaultProject": "/work/imatch"],
+            ["id": "legacy", "name": "Legacy", "defaultProject": "/work/imaple"],
             ["id": "separate", "name": "Separate", "defaultProject": "/work/crm", "projectId": "independent"]],
-            "connections": [["keyId": "iloop", "folders": ["/work/crm"]]],
+            "connections": [["keyId": "ileaf", "folders": ["/work/crm"]]],
             "tasks": [["id": "task", "project": "/work/crm"]],
-            "goals": [["id": "goal", "project": "/work/imatch"]]]))
-        #expect(state.agents[0].projectID == "imatch" && state.agents[1].projectID == "independent")
+            "goals": [["id": "goal", "project": "/work/imaple"]]]))
+        #expect(state.agents[0].projectID == "imaple" && state.agents[1].projectID == "independent")
         let saved = try AgentForm.payload(AgentDraft(state.agents[1]), agents: state.agents).get()
         #expect(saved.wire["projectId"] as? String == "independent")
         #expect(state.connections[0].projectID == "crm")
@@ -117,8 +117,8 @@ struct PROJAgentProjectsTests {
         #expect(!state.tasks[0].hasExplicitProjectID)
         #expect(!TaskRow(id: "blank", project: "/work/portal", projectID: " ").hasExplicitProjectID)
         #expect(!GoalRow(id: "blank", title: "Blank", project: "/work/portal", projectID: "").hasExplicitProjectID)
-        #expect(TaskRow(id: "independent", project: "/work/imatch", projectID: "independent").hasExplicitProjectID)
-        #expect(state.goals[0].projectID == "imatch")
+        #expect(TaskRow(id: "independent", project: "/work/imaple", projectID: "independent").hasExplicitProjectID)
+        #expect(state.goals[0].projectID == "imaple")
         #expect(!state.goals[0].hasExplicitProjectID)
     }
 
@@ -132,9 +132,9 @@ struct PROJAgentProjectsTests {
         #expect(groups.first { $0.id == "project:crm" }?.title == "CRM")
         #expect(groups.first { $0.id == "project:independent" }?.title == "Independent")
         #expect(agents.first { $0.id == "one" }?.wireValue["projectId"].string == "crm")
-        let oldAndNew = AGTDirectory.build(profiles: [AGTProfileInput(id: "old", name: "Old", project: "/work/imatch"),
-            AGTProfileInput(AgentProfile(id: "new", name: "New", defaultProject: "/work/imatch", projectID: "imatch"))], live: [], tasks: [])
-        #expect(AGTDirectory.groups(oldAndNew, by: .project).first { $0.id == "project:imatch" }?.agents.count == 2)
+        let oldAndNew = AGTDirectory.build(profiles: [AGTProfileInput(id: "old", name: "Old", project: "/work/imaple"),
+            AGTProfileInput(AgentProfile(id: "new", name: "New", defaultProject: "/work/imaple", projectID: "imaple"))], live: [], tasks: [])
+        #expect(AGTDirectory.groups(oldAndNew, by: .project).first { $0.id == "project:imaple" }?.agents.count == 2)
     }
 
     @Test func legacyCustomFolderRemainsInferableWhileExplicitIndependentStaysSeparate() async throws {

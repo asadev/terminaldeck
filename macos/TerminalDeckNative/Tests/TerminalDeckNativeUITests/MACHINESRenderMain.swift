@@ -23,8 +23,8 @@ enum MACHINESRenderEvidence {
         guard let server = model.servers.first, let state = model.states[server.id] else {
             throw MACHINESFocusedChecks.failure("Missing render fixture.")
         }
-        let access = NativeServerAccessModel(fixture: server.id, lookOnly: true, sshAlias: "imza-server",
-            keys: MACHINESFixtures.aiKeys, allowed: ["fixture-imatch"])
+        let access = NativeServerAccessModel(fixture: server.id, lookOnly: true, sshAlias: "shop-server",
+            keys: MACHINESFixtures.aiKeys, allowed: ["fixture-imaple"])
         let remote = MACHINESFixtures.remoteModel()
         let duties = try MACHINESFixtures.serverDuties(server.id)
         for dark in [false, true] {
@@ -36,10 +36,10 @@ enum MACHINESRenderEvidence {
             try save(NativeMACHINESServersDashboard(model: model, route: .constant(.list), live: false,
                 fixtureProjects: MACHINESFixtures.projects), "servers", 1120, 840)
             try save(NativeServerPage(model: model, server: server, route: .constant(.list),
-                accessFixture: access, live: false, fixtureState: state, projectId: "imatch"), "server-detail", 1120, 840)
+                accessFixture: access, live: false, fixtureState: state, projectId: "imaple"), "server-detail", 1120, 840)
             for tab in ["Coding AIs", "Websites", "Health"] {
                 try save(NativeServerPage(model: model, server: server, route: .constant(.list),
-                    accessFixture: access, live: false, fixtureState: state, projectId: "imatch", initialView: tab),
+                    accessFixture: access, live: false, fixtureState: state, projectId: "imaple", initialView: tab),
                     "server-" + tab.lowercased().replacingOccurrences(of: " ", with: "-"), 1120, 840)
             }
             try save(MACHINESServerSettingsContent(model: model, server: server,
@@ -60,30 +60,30 @@ enum MACHINESRenderEvidence {
 
 @MainActor
 enum MACHINESFixtures {
-    static let projects = ["fixture-imatch": "imatch", "fixture-crm": "crm"]
+    static let projects = ["fixture-imaple": "imaple", "fixture-crm": "crm"]
     static var servers: CodingAIJSON {
         CodingAIJSON([
-            ["id": "fixture-imatch", "name": "iMatch production", "address": "imza-server", "username": "admin", "lookOnly": true],
-            ["id": "fixture-crm", "name": "CRM server", "address": "46.28.44.154", "username": "root", "lookOnly": true],
+            ["id": "fixture-imaple", "name": "iMaple production", "address": "shop-server", "username": "admin", "lookOnly": true],
+            ["id": "fixture-crm", "name": "CRM server", "address": "192.0.2.54", "username": "root", "lookOnly": true],
             ["id": "fixture-independent", "name": "Example server", "address": "example.invalid", "username": "deploy", "lookOnly": true],
         ])
     }
     static var aiKeys: [AiAccessKey] {
         AiAppsState.from(CodingAIJSON(["keys": [
-            ["id": "fixture-imatch", "name": "ClaudeiMatch", "level": "look"],
+            ["id": "fixture-imaple", "name": "ClaudeiMaple", "level": "look"],
             ["id": "fixture-dot", "name": "Dot", "level": "look"],
         ]]))?.keys ?? []
     }
     static var aliases: [ServerSSHAlias] {
         ServerSSHAlias.parse(CodingAIJSON(["ok": true, "aliases": [
-            ["alias": "imza-server", "hostname": "imza-server", "user": "admin", "port": 22, "ready": true, "keyNames": ["id_ed25519"], "serverId": "fixture-imatch"],
-            ["alias": "imza-vps", "hostname": "46.28.44.154", "user": "root", "port": 22, "ready": true, "keyNames": ["id_ed25519"], "serverId": "fixture-crm"],
+            ["alias": "shop-server", "hostname": "shop-server", "user": "admin", "port": 22, "ready": true, "keyNames": ["id_ed25519"], "serverId": "fixture-imaple"],
+            ["alias": "shop-vps", "hostname": "192.0.2.54", "user": "root", "port": 22, "ready": true, "keyNames": ["id_ed25519"], "serverId": "fixture-crm"],
         ]])) ?? []
     }
     static func serverDuties(_ id: String) throws -> NativeAppsSRV2ServerModel {
         let status = try JSONDecoder().decode(NativeAppsSRV2ServerModel.Status.self, from: Data(#"{"hostname":"fixture-server","administrator":true,"supported":true,"docker":"28.0","installedVersion":"1","helperVersion":"1","router":"caddy","routerSummary":"Web addresses use HTTPS.","diskPercent":70,"memoryMB":16384}"#.utf8))
         let plan = try JSONDecoder().decode(NativeAppsSRV2ServerModel.Plan.self, from: Data(#"{"steps":[{"title":"Apps","detail":"Keep apps running on this server."},{"title":"Web addresses","detail":"Set up HTTPS through the existing server connection."}],"version":"1","upgrade":false}"#.utf8))
-        return NativeAppsSRV2ServerModel(fixtureServerID: id, serverName: "iMatch production", status: status, plan: plan)
+        return NativeAppsSRV2ServerModel(fixtureServerID: id, serverName: "iMaple production", status: status, plan: plan)
     }
     static func serverState(_ id: String, index: Int) -> ServerRoomState {
         let names = ["supabase-auth", "supabase-kong", "realtime-dev", "soketi", "supabase-minio", "supabase-analytics"]
@@ -138,13 +138,13 @@ enum MACHINESFocusedChecks {
             print("PASS MACHINES: \(message)")
         }
         let rows = model.servers
-        try expect(rows.count == 3 && rows[1].address == "46.28.44.154", "Fixtures preserve the CRM address")
+        try expect(rows.count == 3 && rows[1].address == "192.0.2.54", "Fixtures preserve the CRM address")
         try expect(NativeMACHINESServersDashboard.filtered(rows, project: "all", links: MACHINESFixtures.projects).count == 3, "All projects includes independent servers")
-        try expect(NativeMACHINESServersDashboard.filtered(rows, project: "imatch", links: MACHINESFixtures.projects).map(\.id) == ["fixture-imatch"], "iMatch filter excludes CRM")
-        try expect(NativeMACHINESServersDashboard.filtered(rows, project: "crm", links: MACHINESFixtures.projects).map(\.id) == ["fixture-crm"], "CRM filter excludes iMatch")
+        try expect(NativeMACHINESServersDashboard.filtered(rows, project: "imaple", links: MACHINESFixtures.projects).map(\.id) == ["fixture-imaple"], "iMaple filter excludes CRM")
+        try expect(NativeMACHINESServersDashboard.filtered(rows, project: "crm", links: MACHINESFixtures.projects).map(\.id) == ["fixture-crm"], "CRM filter excludes iMaple")
         try expect(NativeMACHINESServersDashboard.filtered(rows, project: "independent", links: MACHINESFixtures.projects).map(\.id) == ["fixture-independent"], "Unlinked server stays independent")
         try expect(NativeMACHINESServersDashboard.filtered(rows, project: "missing", links: MACHINESFixtures.projects).isEmpty, "Unknown project has no unrelated servers")
-        try expect(NativeMACHINESServersDashboard.stopped(model.states["fixture-imatch"]) == 2 && NativeMACHINESServersDashboard.stopped(nil) == 0, "Attention count uses measured stopped apps")
+        try expect(NativeMACHINESServersDashboard.stopped(model.states["fixture-imaple"]) == 2 && NativeMACHINESServersDashboard.stopped(nil) == 0, "Attention count uses measured stopped apps")
 
         let accepted = MACHINESFixtures.remoteModel()
         let request = accepted.state!.devices.first { $0.state == .pending }!

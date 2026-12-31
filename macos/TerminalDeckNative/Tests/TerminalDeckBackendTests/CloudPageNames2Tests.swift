@@ -39,14 +39,14 @@ struct CloudPageNames2Tests {
                  thisRowId: String? = nil, trustRows: Bool = true) -> CloudAccountSnapshot {
         let mine = CloudDeviceTrustRow(deviceId: thisRowId ?? Self.book, name: "asads-macbook-pro-21.local", standing: .thisMac, code: "AAAA BBBB CCCC DDDD",
                                        keyId: "k1", signKey: Self.key)
-        let other = CloudDeviceTrustRow(deviceId: Self.mini, name: "imatch-mac-mini.local", standing: .trusted, code: "EEEE FFFF GGGG HHHH", keyId: "k2", signKey: Self.key)
+        let other = CloudDeviceTrustRow(deviceId: Self.mini, name: "imaple-mac-mini.local", standing: .trusted, code: "EEEE FFFF GGGG HHHH", keyId: "k2", signKey: Self.key)
         return CloudAccountSnapshot(phase: .signedIn, gate: Self.gate, displayName: "Fixture",
-                                    devices: [device(Self.mini, "imatch-mac-mini.local", seen: now - 60_000, pulled: miniPulled),
+                                    devices: [device(Self.mini, "imaple-mac-mini.local", seen: now - 60_000, pulled: miniPulled),
                                               device(Self.book, "asads-macbook-pro-21.local", seen: now, pulled: fetched)],
                                     coverage: coverage, trust: trustRows ? [mine, other] : [],
                                     cloudHead: CloudSequence(head), fetched: CloudSequence(fetched))
     }
-    let fourProjects: [BackendCloudOverview.Waiting] = [("crm", "CRM"), ("imatch", "iMatch"), ("ipresent", "iPresent"), ("terminal-deck", "Deck Dev")].map {
+    let fourProjects: [BackendCloudOverview.Waiting] = [("crm", "CRM"), ("imaple", "iMaple"), ("iprairie", "iPrairie"), ("terminal-deck", "Deck Lab")].map {
         .init(id: "project:" + $0.0, text: $0.1, action: .chooseFolder(projectId: $0.0))
     }
     /// What the MacBook's memory and lists really held, with what still arrives from the Cloud.
@@ -139,7 +139,7 @@ struct CloudPageNames2Tests {
                                                                         counts: macBookCounts, positionMovedAt: [:], now: now)).model
             #expect(window.devices.count == 2)
             #expect(window.devices.filter(\.isThisMac).map(\.name) == ["asads-macbook-pro-21.local"])
-            #expect(window.devices.filter { !$0.isThisMac }.map(\.name) == ["imatch-mac-mini.local"])
+            #expect(window.devices.filter { !$0.isThisMac }.map(\.name) == ["imaple-mac-mini.local"])
             // Level with the Cloud while memory is still being added here: not "catching up".
             let this = try #require(window.devices.first { $0.isThisMac })
             #expect(this.state == BackendCloudPageWords.addingHere)
@@ -151,7 +151,7 @@ struct CloudPageNames2Tests {
         let fresh = try #require(BackendCloudContentsBuilder.build(contents: contents(thisDevice: Self.book), snapshot: macBook(coverage: macBookCoverage),
                                                                    counts: macBookCounts, positionMovedAt: [Self.mini: now - 30_000], now: now)).model
         #expect(fresh.devices.first { !$0.isThisMac }?.state == "Catching up: 3 changes still to fetch")
-        #expect(fresh.catchingUp == "imatch-mac-mini.local (3 changes still to fetch) is still catching up. Everything listed below reaches it by itself.")
+        #expect(fresh.catchingUp == "imaple-mac-mini.local (3 changes still to fetch) is still catching up. Everything listed below reaches it by itself.")
         // The window places every card: no lazy grid that can leave one out.
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let view = try String(contentsOf: root.appendingPathComponent("Sources/TerminalDeckNative/NativeCloudContents.swift"), encoding: .utf8)

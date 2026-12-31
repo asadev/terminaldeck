@@ -49,7 +49,7 @@
  * checked in the same session and has no such dialog: it applies immediately
  * and prints its confirmation, exactly as the table says.
  *
- * A fourth pass ran the whole of it on **Windows**, on `DESKTOP-DDGMNCV`, with
+ * A fourth pass ran the whole of it on **Windows**, on `DESKTOP-EXAMPLE`, with
  * `claude 2.1.233` spawned the way `providers.ts` spawns it there —
  * `%COMSPEC% /c <cli>` — through `node-pty`'s ConPTY backend and into the same
  * headless emulator. Three things came out of it, and only the first was a bug
@@ -644,7 +644,7 @@ const WORKING_ON_SCREEN: readonly RegExp[] = [
  * ## Measured, on his Windows machine, through the app's own spawn line
  *
  * Every reading in this file was written against `❯`. On Windows the same CLI
- * can draw `>` instead. Captured on `DESKTOP-DDGMNCV` with `claude 2.1.233`
+ * can draw `>` instead. Captured on `DESKTOP-EXAMPLE` with `claude 2.1.233`
  * spawned exactly the way `providers.ts` spawns it there — `%COMSPEC% /c <cli>`
  * — through `node-pty`'s ConPTY backend, into the same `@xterm/headless`
  * terminal `session-activity.ts` keeps per session, read with the same

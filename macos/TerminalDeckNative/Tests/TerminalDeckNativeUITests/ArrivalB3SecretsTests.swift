@@ -7,6 +7,15 @@ import XCTest
 @testable import TerminalDeckNativeCore
 
 // Every credential/root in this file is synthetic. No Keychain, provider home or process adapter is used.
+/// The scratch folder the test run names (TMPDIR). macOS 27 answers `temporaryDirectory` with /var/folders whatever TMPDIR says,
+/// and /var is a link, which the placement checks under test refuse on purpose.
+enum ArrivalScratch {
+  static func folder() -> URL {
+    let named = ProcessInfo.processInfo.environment["TMPDIR"] ?? ""
+    return named.hasPrefix("/") ? URL(fileURLWithPath: named, isDirectory: true) : FileManager.default.temporaryDirectory
+  }
+}
+
 struct B3Fixture: Sendable {
   static let subject = CloudSubject(issuer: "https://arrival.invalid", sub: "10101010-1010-4010-8010-101010101010")
   static let device = "20202020-2020-4020-8020-202020202020"
@@ -25,7 +34,7 @@ struct B3Fixture: Sendable {
   let root: Data
 
   static func make(rootURL: URL? = nil, seed: [CloudSecretRecord] = []) async throws -> Self {
-    let directory = rootURL ?? FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+    let directory = rootURL ?? ArrivalScratch.folder()
       .appendingPathComponent("ArrivalB3-" + UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let root = Data(repeating: 51, count: 32)

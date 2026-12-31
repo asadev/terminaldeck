@@ -41,12 +41,12 @@ struct L1ShellTests {
     /// Real-app test 11 Oct, item 13: the page-level project filter showed plain text. macOS 27
     /// hides a menu's pictures unless each row asks to keep its own, so every pictured row must ask.
     @Test func theProjectFilterMenuKeepsItsPictures() {
-        let projects = [PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"], colour: "blue"),
+        let projects = [PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"], colour: "blue"),
                         PROJProject(id: "crm", name: "CRM", folders: ["/scratch/CRM"], colour: "purple")]
         var chosen: [String?] = []
         let menu = ProjectPicker.menu(projects: projects, selection: "crm", choose: { chosen.append($0) }, openProject: {})
         let rows = menu.items.filter { !$0.isSeparatorItem }
-        #expect(rows.map(\.title) == ["All projects", "iMatch", "CRM", "Independent", "New project…"])
+        #expect(rows.map(\.title) == ["All projects", "iMaple", "CRM", "Independent", "New project…"])
         #expect(rows.dropLast().allSatisfy { $0.image != nil && $0.deckPictureKept })
         #expect(rows.last?.image == nil)
         #expect(rows.filter { $0.state == .on }.map(\.title) == ["CRM"])
@@ -54,7 +54,7 @@ struct L1ShellTests {
         for row in rows.dropLast() {
             if let target = row.target as? NSObject, let action = row.action { _ = target.perform(action, with: row) }
         }
-        #expect(chosen == [nil, "imatch", "crm", PROJProjects.independentID])
+        #expect(chosen == [nil, "imaple", "crm", PROJProjects.independentID])
     }
 
     /// Asad, 11 Oct (his real app): "@" in a task's comment box, click an agent, and nothing is
@@ -117,15 +117,15 @@ struct L1ShellTests {
         var mac = CodingAIAccount(id: "system", name: "you@example.com"); mac.provider = "claude"; mac.system = true
         var work = CodingAIAccount(id: "work", name: "Work"); work.provider = "claude"
         var side = CodingAIAccount(id: "side", name: "Side"); side.provider = "claude"
-        let imatch = PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"], colour: "blue")
+        let imaple = PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"], colour: "blue")
         let rows = [
             NativeAccountLevelRow(id: "app", kind: .app, title: "Whole Terminal Deck", levels: [["kind": "app"]]),
             NativeAccountLevelRow(id: "seat:orchestrator", kind: .hoot, title: "Hoot", detail: "Every project", levels: [["kind": "seat", "key": "orchestrator"]]),
-            NativeAccountLevelRow(id: "project:imatch", kind: .project, title: "iMatch", project: imatch, levels: [["kind": "project", "path": "/scratch/iMatch"]]),
-            NativeAccountLevelRow(id: "seat:role:imatch/builder", kind: .role, title: "Builder", detail: "×2", project: imatch, levels: [["kind": "seat", "key": "role:imatch/builder"]]),
+            NativeAccountLevelRow(id: "project:imaple", kind: .project, title: "iMaple", project: imaple, levels: [["kind": "project", "path": "/scratch/iMaple"]]),
+            NativeAccountLevelRow(id: "seat:role:imaple/builder", kind: .role, title: "Builder", detail: "×2", project: imaple, levels: [["kind": "seat", "key": "role:imaple/builder"]]),
         ]
         for older in [false, true] {
-            NativeAccountLevelsModel.shared.setFixture(app: ["claude": "work"], projects: ["/scratch/iMatch": ["claude": "side"]], seats: [:],
+            NativeAccountLevelsModel.shared.setFixture(app: ["claude": "work"], projects: ["/scratch/iMaple": ["claude": "side"]], seats: [:],
                                                        sessions: [], usage: [:], olderHelper: older)
             #expect(NativeAccountLevelsModel.shared.olderHelper == older)
             let view = Form { NativeAccountLevelsSection(accounts: [mac, work, side], fixtureRows: rows) }.formStyle(.grouped)
@@ -147,7 +147,7 @@ struct L1ShellTests {
                     agent("mt-helper", "MT Helper", "Memory Test · Helper"),
                     agent("helper-bot", "Helper Bot", "Independent · Agent"),
                     DeckMentionRow(mention: HootMention(id: "s1", kind: .session, name: "helper notes"), section: .sessions,
-                                   picture: .symbol("terminal"), title: "helper notes", detail: "iMatch · Session")]
+                                   picture: .symbol("terminal"), title: "helper notes", detail: "iMaple · Session")]
         func names(_ query: String) -> [String] { DeckMentionRows.ranked(rows, query: query).map(\.title) }
         // Name starts with it, then a word of the name starts with it, then the name contains it, and only
         // then a description; inside a group the list's own order.
@@ -184,8 +184,8 @@ struct L1ShellTests {
     @Test func nativeOnlyPlaces() {
         #expect(SHELLRoutes.owns("servers"))
         #expect(!SHELLRoutes.owns("devices")) // Devices opens its own window (lane/devices-window), never a side-panel place
-        #expect(SHELLRoutes.owns("project:/scratch/iMatch"))
-        #expect(!SHELLRoutes.owns("project:/scratch/iMatch:settings"))
+        #expect(SHELLRoutes.owns("project:/scratch/iMaple"))
+        #expect(!SHELLRoutes.owns("project:/scratch/iMaple:settings"))
         #expect(!SHELLRoutes.owns("project:"))
         #expect(!SHELLRoutes.owns("tasks"))
         #expect(SHELLRoutes.resolve("servers:add") == "servers")
@@ -205,7 +205,7 @@ struct L1ShellTests {
         if !SIDEBARPins.shared.isPinned("l1-crm") { SIDEBARPins.shared.toggle("l1-crm") } // show the Pinned section
         let out = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["L1_RENDER_OUT"]))
         #expect(out.path.contains(".noindex"))
-        let projects = [PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"], colour: "blue"),
+        let projects = [PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"], colour: "blue"),
                         PROJProject(id: "crm", name: "CRM", folders: ["/scratch/CRM"], colour: "purple"),
                         PROJProject(id: PROJProjects.independentID, name: "Independent", colour: "graphite")]
         let views: [(String, CGSize, AnyView)] = [
@@ -222,7 +222,7 @@ struct L1ShellTests {
             ("row-icons", CGSize(width: 260, height: 300), AnyView(L1RowIcons().frame(width: 260, height: 300).background(DeckTokens.card))),
             ("mention-picker", CGSize(width: 360, height: 380), AnyView(L1MentionPicker().background(DeckTokens.card))),
             ("project-settings", CGSize(width: 560, height: 360), AnyView(PROJPAGEProjectSettings(
-                project: PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"]),
+                project: PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"]),
                 model: PROJPAGESettingsModel(values: [:])).frame(width: 560, height: 360).background(DeckTokens.page))),
         ]
         for (scheme, label) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
@@ -445,7 +445,7 @@ private struct L1DummyPage: View {
     @State private var project: String? = nil
 
     var body: some View {
-        DeckPage(title: "iMatch", subtitle: "~/ClaudeiMatch · main · 19 changed",
+        DeckPage(title: "iMaple", subtitle: "~/ClaudeiMaple · main · 19 changed",
                  project: $project, projects: projects, openProject: {},
                  switcher: {
                      GlassSwitch(selection: $view, items: ["Overview", "Files", "Code", "Readiness", "Stays Fixed"]
@@ -491,12 +491,12 @@ private struct L1DummySettings: View {
     @State private var tab = "General"
     @State private var on = true
     var body: some View {
-        DeckSettingsFrame(title: "iMatch", subtitle: "Project settings", switcher: {
+        DeckSettingsFrame(title: "iMaple", subtitle: "Project settings", switcher: {
             GlassSwitch(selection: $tab, items: ["General", "Server", "Tasks"].map { DeckSwitchItem(id: $0, title: $0) })
         }) {
             Form {
                 Section("General") {
-                    TextField("Name", text: .constant("iMatch"))
+                    TextField("Name", text: .constant("iMaple"))
                     Toggle("Show in side panel", isOn: $on)
                 }
             }.formStyle(.grouped)
@@ -510,10 +510,10 @@ private struct L1DummySidePanel: View {
         let commander = SidebarItem(id: "l1-command", title: "Commander", kind: .session, status: "working")
         let crm = SidebarItem(id: "l1-crm", title: "CRM session", kind: .session, status: "input")
         let state = SidebarState(groups: [], projects: [
-            .init(id: "/scratch/iMatch", title: "iMatch", expanded: false, sessions: [commander]),
+            .init(id: "/scratch/iMaple", title: "iMaple", expanded: false, sessions: [commander]),
             .init(id: "/scratch/CRM", title: "CRM", expanded: false, sessions: [crm]),
             .init(id: "/scratch/Daftar", title: "Daftar", expanded: false, sessions: []),
-        ], selectedId: "project:/scratch/iMatch")
+        ], selectedId: "project:/scratch/iMaple")
         let store = SIDEBARProjectStore()
         store.projects = projects
         store.liveIDs = [commander.id, crm.id]
@@ -576,7 +576,7 @@ private struct L1GlassAudit: View {
                 }.menuStyle(.borderlessButton).fixedSize().glassEffect(.regular, in: .capsule)
             }
             row("ProjectPicker") {
-                ProjectPicker(projects: [PROJProject(id: "imatch", name: "iMatch", colour: "blue")], selection: $project, openProject: {})
+                ProjectPicker(projects: [PROJProject(id: "imaple", name: "iMaple", colour: "blue")], selection: $project, openProject: {})
             }
             row("NativeMACHINESKit fallback") {
                 GlassEffectContainer(spacing: 2) {
@@ -692,7 +692,7 @@ private struct L1ShellReplica: View {
     }
 
     var body: some View {
-        let projects = [PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"], colour: "blue"),
+        let projects = [PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"], colour: "blue"),
                         PROJProject(id: "crm", name: "CRM", folders: ["/scratch/CRM"], colour: "purple")]
         let tabs = TabsState(tabs: [TabItem(id: "hoot", title: "Hoot", kind: "hoot", active: true),
                                     TabItem(id: "l1-browser", title: "Instagram", symbol: "globe", kind: "browser", closable: true)],
@@ -768,7 +768,7 @@ private struct L1FooterReplica: View {
 /// The shared menu/picker row pictures, one of each kind.
 private struct L1RowIcons: View {
     var body: some View {
-        let project = PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"])
+        let project = PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"])
         VStack(alignment: .leading, spacing: 8) {
             DeckRowLabel.allProjects
             DeckRowLabel.independent
@@ -789,7 +789,7 @@ private struct L1RowIcons: View {
 /// The @ list with one of every kind of row (fixed rows; no live stores).
 private struct L1MentionPicker: View {
     var body: some View {
-        let imatch = PROJProject(id: "imatch", name: "iMatch", folders: ["/scratch/iMatch"])
+        let imaple = PROJProject(id: "imaple", name: "iMaple", folders: ["/scratch/iMaple"])
         func agent(_ id: String, _ name: String, _ icon: String, _ detail: String, lead: Bool = false, hands: Int = 1,
                    _ state: DeckMentionRow.State) -> DeckMentionRow {
             DeckMentionRow(mention: HootMention(id: id, kind: .agent, name: name), section: .agents,
@@ -799,13 +799,13 @@ private struct L1MentionPicker: View {
         let rows: [DeckMentionRow] = [
             DeckMentionRow(mention: HootMention(id: "hoot", kind: .agent, name: "Hoot"), section: .agents, picture: .hoot,
                            title: "Hoot", detail: "Every project · Orchestrator", state: .awake),
-            agent("commander", "Commander", "sf:star@orange", "iMatch · Lead", lead: true, .working),
-            agent("db-surgeon", "db-surgeon", "sf:cylinder.split.1x2@blue", "iMatch · Database fixer", hands: 3, .working),
-            agent("design-keeper", "design-keeper", "sf:paintpalette@pink", "iMatch · Design keeper", .asleep),
-            DeckMentionRow(mention: HootMention(id: "seat:role:imatch/ios", kind: .agent, name: "iOS"), section: .agents, picture: .vacantSeat,
-                           title: "iMatch · iOS engineer", detail: "Vacant, has memory", hands: 0, state: .vacant),
+            agent("commander", "Commander", "sf:star@orange", "iMaple · Lead", lead: true, .working),
+            agent("db-surgeon", "db-surgeon", "sf:cylinder.split.1x2@blue", "iMaple · Database fixer", hands: 3, .working),
+            agent("design-keeper", "design-keeper", "sf:paintpalette@pink", "iMaple · Design keeper", .asleep),
+            DeckMentionRow(mention: HootMention(id: "seat:role:imaple/ios", kind: .agent, name: "iOS"), section: .agents, picture: .vacantSeat,
+                           title: "iMaple · iOS engineer", detail: "Vacant, has memory", hands: 0, state: .vacant),
             DeckMentionRow(mention: HootMention(id: "s1", kind: .session, name: "Session 1"), section: .sessions,
-                           picture: .project(imatch, name: "iMatch"), title: "Session 1", detail: "iMatch · Session", state: .waiting),
+                           picture: .project(imaple, name: "iMaple"), title: "Session 1", detail: "iMaple · Session", state: .waiting),
             DeckMentionRow(mention: HootMention(id: "tasks", kind: .page, name: "Tasks"), section: .pages, picture: .symbol("list.bullet"),
                            title: "Tasks", detail: "Page"),
         ]

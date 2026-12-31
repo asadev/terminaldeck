@@ -40,7 +40,7 @@ import {
  * two halves, and each needs its own test.
  */
 
-const MACHINE = { id: 'm-1', name: 'DESKTOP-DDGMNCV' }
+const MACHINE = { id: 'm-1', name: 'DESKTOP-EXAMPLE' }
 const REMOTE_ID = machineTabId(MACHINE.id, 'r1')
 
 const LOCAL: WorkspaceTab = {
@@ -182,7 +182,7 @@ describe('a remote session is drawn as a tab', () => {
     // where the difference is stated, which is the same trade the rail makes
     // with the account caption.
     expect(tabTooltip(REMOTE, 'Fix the parser')).toBe(
-      'Fix the parser\nC:\\Users\\asad\\site on DESKTOP-DDGMNCV',
+      'Fix the parser\nC:\\Users\\asad\\site on DESKTOP-EXAMPLE',
     )
     expect(tabTooltip(LOCAL, 'Session 1')).toBe('Session 1\n/p')
   })

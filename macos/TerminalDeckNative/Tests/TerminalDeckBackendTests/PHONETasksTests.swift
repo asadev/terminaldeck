@@ -3,7 +3,7 @@ import XCTest
 @testable import TerminalDeckBackend
 import TerminalDeckNativeCore
 
-/// iOS batch 1, Tasks seat: what the `tasks` panel sends the phone's iLoop-style task screens — each row's `meta`,
+/// iOS batch 1, Tasks seat: what the `tasks` panel sends the phone's tracker-style task screens — each row's `meta`,
 /// the list's quick actions, a task's page (its row, actions by access level, and its parts as grouped rows), and
 /// the act entry's line-break and field rules. Pure builders; the tool calls are the panel's existing ones.
 final class PHONETasksTests: XCTestCase {
@@ -59,7 +59,7 @@ final class PHONETasksTests: XCTestCase {
         XCTAssertEqual(statusField?["choices"].elements?.compactMap(\.string), TaskStatuses.all)
     }
 
-    func testTheNewTaskFormHasILoopsFields() {
+    func testTheNewTaskFormHasILeafsFields() {
         let ids = BackendINT2PhoneTasks.createFields(statuses: TaskStatuses.all, agents: agents).compactMap { $0["id"].string }
         XCTAssertEqual(ids, ["status", "priority", "due_date", "start_date", "assignee"])
     }
@@ -93,7 +93,7 @@ final class PHONETasksTests: XCTestCase {
                                               now: Date(timeIntervalSince1970: 1_800_000_000))
     }
 
-    func testATasksPageIsItsRowThenItsPartsInILoopsOrder() {
+    func testATasksPageIsItsRowThenItsPartsInILeafsOrder() {
         let answer = page(level: .full)
         let rows = answer["rows"].elements ?? []
         XCTAssertEqual(answer["view"].string, "task:local:1")

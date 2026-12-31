@@ -13,10 +13,10 @@ struct CRMTaskLinkTests {
     func rig(extraAgents: [NativeRPCValue] = []) async throws -> (BackendRoutinesTaskStoreParityRig, BackendTaskAPI) {
         let root = try routinesTaskScratch()
         let persistence = try BackendTaskPersistence(directory: root, ownership: .exclusive)
-        let connection = routinesTaskObject([("keyId", .string("k1")), ("name", .string("iLoop CRM")), ("enabled", .bool(true)), ("eventsUrl", .null),
+        let connection = routinesTaskObject([("keyId", .string("k1")), ("name", .string("iLeaf CRM")), ("enabled", .bool(true)), ("eventsUrl", .null),
             ("eventsSecret", .string(BackendRoutinesTaskStoreParityRig.secret)), ("statuses", BackendTaskConfiguration.defaultStatuses), ("hootIdentity", .string("agent:hoot")),
             ("identities", .object([])), ("allowedSenders", routinesTaskText([Self.owner])), ("folders", routinesTaskText(["/work/crm"])), ("maxHops", .number(3)),
-            ("ownerProfile", .string(Self.owner)), ("projects", routinesTaskText(["imatch", "crm"]))])
+            ("ownerProfile", .string(Self.owner)), ("projects", routinesTaskText(["imaple", "crm"]))])
         try persistence.write("task-config.json", value: routinesTaskObject([("v", .number(1)), ("connections", .array([connection])), ("agents", .array([
             routinesTaskObject([("id", .string("builder")), ("name", .string("Builder")), ("projectId", .string("crm")), ("defaultProject", .string("/work/crm"))]),
             routinesTaskObject([("id", .string("tester")), ("name", .string("Tester")), ("projectId", .string("terminal-deck")), ("defaultProject", .string("/work/td"))])] + extraAgents))]))
@@ -126,7 +126,7 @@ struct CRMTaskLinkTests {
         #expect(try await api.call("create", keyID: "k1", input: create([("externalTaskId", .string("h-1")), ("assignee", .string("agent:hoot"))])).ok)
         let hoot = try #require(try await rig.store.byID("k1:h-1"))
         #expect(hoot.assigneeKind == "hoot" && hoot.value["instructions"].string?.contains("No project came with this task") == true)
-        #expect(hoot.value["instructions"].string?.contains("(linked: imatch, crm)") == true, "Hoot is told the connection's own projects (U33)")
+        #expect(hoot.value["instructions"].string?.contains("(linked: imaple, crm)") == true, "Hoot is told the connection's own projects (U33)")
         let mention = routinesTaskObject([("eventId", .string("m1")), ("externalTaskId", .string("new-1")), ("author", .string(Self.owner)),
                                           ("body", .string("@builder please price this")), ("mentions", routinesTaskText(["agent:builder"]))])
         #expect(try await api.call("comment", keyID: "k1", input: mention).value["outcome"].string == "accepted")

@@ -156,6 +156,33 @@ final class CodeBackupHistoryLayersTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(try git(restored, home, ["status", "--porcelain"]), "")
   }
 
+  /// 31 Dec: a clone made with `--filter` holds neither a "shallow" nor an "alternates" file, but old file contents are
+  /// missing in it. Packing its history failed every time and stopped the copy of the whole project.
+  func testAPartialCloneDoesNotStopTheFolder() async throws {
+    let f = try CloudBackupFixture(); defer { f.clean() }
+    let home = f.base.appendingPathComponent("home"), scratch = f.base.appendingPathComponent("scratch"), packages = f.base.appendingPathComponent("packages")
+    let app = f.source.appendingPathComponent("code/app"), part = f.source.appendingPathComponent("code/part"), lane = f.source.appendingPathComponent("code/lane")
+    for folder in [home, scratch, packages, app] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    try git(app, home, ["init", "-q"])
+    try commit(app, home, "a.txt", "one\n"); try commit(app, home, "a.txt", "two\n")
+    try git(app, home, ["config", "uploadpack.allowFilter", "true"])
+    try git(app, home, ["clone", "-q", "--filter=blob:none", "file://" + app.path, part.path])
+    try git(part, home, ["worktree", "add", "-q", "-b", "lane", lane.path])
+    XCTAssertTrue(try git(part, home, ["rev-list", "--objects", "--all", "--missing=print"]).contains("\n?"), "The clone lacks the old content.")
+
+    let leaving = try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: { _ in false })
+    XCTAssertEqual(leaving.plain, ["code/part", "code/lane"])
+    let package = packages.appendingPathComponent("one")
+    let made = try await CloudCodeBackupPackage.capture(source: f.source, package: package, scratch: scratch, leaving: leaving)
+    XCTAssertEqual(made.repositories, ["code/app"])
+    XCTAssertEqual(made.withoutHistory, 2)
+    XCTAssertEqual(CloudCodeBackupPackage.historyLine(2), "2 folders saved without their history")
+    XCTAssertNil(CloudCodeBackupPackage.historyLine(0))
+    for file in ["code/app/a.txt", "code/part/a.txt", "code/lane/a.txt"] {
+      XCTAssertEqual(try String(contentsOf: package.appendingPathComponent("work/" + file), encoding: .utf8), "two\n", file)
+    }
+  }
+
   /// 31 Dec, the review of row 31: git names no change of a file it was told not to look at (often his own settings), so
   /// such a worktree is copied whole.
   func testAWorktreeWithAFileGitMustNotLookAtIsCopiedWhole() async throws {

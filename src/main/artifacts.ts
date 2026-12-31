@@ -256,7 +256,7 @@ export function parseToolTouches(line: string): ToolTouch[] {
  * this module look broken: measured here, `/Users/apple/Projects/terminaldeck`
  * has 16 transcripts of its own containing **zero** file writes, while 193 real
  * Write/Edit calls into that same folder are recorded under
- * `-Users-apple-ClaudeAsad`, because the agent that made them was launched from
+ * `-Users-apple-ClaudeHome`, because the agent that made them was launched from
  * a parent workspace and reached in. An orchestrator working across repositories
  * is the normal shape of a multi-agent run, and a page that could not see it
  * would report "nothing" about a folder somebody had just spent a night in.

@@ -102,7 +102,7 @@ struct CloudBootFilesRunsTests {
         #expect(reasons("CLAUDE.md", "@https://example.com/rules.md\n") == ["import:https://example.com/rules.md"])
         #expect(reasons("CLAUDE.md", "(@$HOME/x)\n") == ["import:$HOME/x)"])
         #expect(reasons("CLAUDE.md", "@C:\\Users\\x\n") == ["import:C:\\Users\\x"])
-        #expect(reasons(".claude/commands/leak.md", "Read @~/ClaudeAsad/credentials/INDEX.md\n") == ["import:~/ClaudeAsad/credentials/INDEX.md"])
+        #expect(reasons(".claude/commands/leak.md", "Read @~/ClaudeHome/credentials/INDEX.md\n") == ["import:~/ClaudeHome/credentials/INDEX.md"])
         #expect(reasons(".claude/agents/a.md", "---\nname: a\n---\n@/Users/x/.aws/config\n") == ["import:/Users/x/.aws/config"])
         #expect(reasons(".claude/skills/s/SKILL.md", "@~/a and @~/a again\n") == ["import:~/a"])
     }

@@ -1250,7 +1250,7 @@ const VALID_SERVER: ServerMessage[] = [
     parent: '/Users',
     entries: [
       { name: 'Projects', path: '/Users/apple/Projects', readable: true, granted: false },
-      { name: 'ClaudeAsad', path: '/Users/apple/ClaudeAsad', readable: true, granted: true },
+      { name: 'ClaudeHome', path: '/Users/apple/ClaudeHome', readable: true, granted: true },
     ],
   },
   {
@@ -1624,7 +1624,7 @@ describe('the account capability', () => {
    * Without it the chip over a remote session had only the account's *name* to
    * print, and for the machine's own install that name is the key
    * `systemProfileId` generates — so it printed `Default` over a session whose
-   * own terminal three lines below read `sherzod.davlatov@gmail.com`. Asad:
+   * own terminal three lines below read `robin.sampler@example.com`. Asad:
    * *"It is saying default, so never default."*
    */
   it('carries what the far machine’s CLI said about a login, and only the four fields', () => {
@@ -1638,9 +1638,9 @@ describe('the account capability', () => {
           name: 'Default',
           signIn: {
             state: 'signed-in',
-            account: 'sherzod.davlatov@gmail.com',
+            account: 'robin.sampler@example.com',
             plan: 'max',
-            detail: 'Signed in as sherzod.davlatov@gmail.com on the max plan.',
+            detail: 'Signed in as robin.sampler@example.com on the max plan.',
             // Sent by nobody, and dropped here even so: a command line for a
             // shell on the far machine has no reader on this one.
             command: 'claude auth status --json',
@@ -1653,9 +1653,9 @@ describe('the account capability', () => {
     if (!frame.ok || frame.message.t !== 'account.state') throw new Error('unreachable')
     expect(frame.message.current?.signIn).toEqual({
       state: 'signed-in',
-      account: 'sherzod.davlatov@gmail.com',
+      account: 'robin.sampler@example.com',
       plan: 'max',
-      detail: 'Signed in as sherzod.davlatov@gmail.com on the max plan.',
+      detail: 'Signed in as robin.sampler@example.com on the max plan.',
     })
   })
 

@@ -9,7 +9,7 @@ struct TeamChatListCPUTests {
     /// The side panel's list re-reads itself for its own team chats' status, not for every session's.
     @Test func onlyItsOwnChatsStatusRefreshesTheList() {
         let jobs: Set<String> = ["job-1", "job-2"]
-        #expect(!TeamChatListRefresh.wanted(event: "session:status", sessionID: "deck-dev-terminal", knownJobs: jobs),
+        #expect(!TeamChatListRefresh.wanted(event: "session:status", sessionID: "deck-lab-terminal", knownJobs: jobs),
                 "a terminal working (Decker, his phone typing) changes nothing in the team list")
         #expect(TeamChatListRefresh.wanted(event: "session:status", sessionID: "job-2", knownJobs: jobs))
         #expect(!TeamChatListRefresh.wanted(event: "session:status", sessionID: nil, knownJobs: jobs))

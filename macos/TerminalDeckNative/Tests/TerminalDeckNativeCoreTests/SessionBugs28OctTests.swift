@@ -3,7 +3,7 @@ import Testing
 @testable import TerminalDeckNativeCore
 
 /// 28 Oct, Asad's three session bugs (Sessions seat). The core rules behind bug A (the app gave up reconnecting to
-/// the session helper after one cancelled try) and bug B (typing meant for Deck Dev went into the phone beside it).
+/// the session helper after one cancelled try) and bug B (typing meant for our work folder's session went into the phone beside it).
 @Suite("Session bugs 28 Oct: reconnect retries and where typing goes")
 struct SessionBugs28OctTests {
     // MARK: Bug A — a lost session helper is reconnected until one answers

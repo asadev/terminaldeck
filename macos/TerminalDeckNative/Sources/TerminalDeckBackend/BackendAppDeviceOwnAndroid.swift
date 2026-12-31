@@ -1,6 +1,12 @@
 import Foundation
 import TerminalDeckNativeCore
 
+/// A gesture the person makes on the live picture (the phone panel's own channels set it): its points are measured across
+/// that picture. A tool's points are measured across the screen itself, and so are a paired phone's (it gets screenshots).
+enum BackendAppDeviceHand {
+    @TaskLocal static var onLivePicture = false
+}
+
 /// An Android emulator or phone, through Google's own `adb` and the tools already on the device (nothing is pushed to
 /// it): `screenrecord` for the live picture (the device's own hardware encoder, H.264), `input` for taps, swipes, keys,
 /// buttons and text, `screencap` for screenshots, `uiautomator dump` for the element tree, `dumpsys` for the app in front
@@ -14,10 +20,11 @@ public struct BackendAppDeviceOwnAndroid: BackendAppDeviceDriving {
 
     final class State: @unchecked Sendable {
         let lock = NSLock()
-        /// The size apps draw at with the screen upright, in pixels.
-        var size: (width: Double, height: Double)?
-        /// Quarter turns now (0 upright).
-        var rotation = 0
+        /// Where the finger that is down went down: its moves and its lift use the same.
+        var finger: Place?
+        /// The live picture's own size, from its video's header, and the run it belongs to.
+        var picture: CGSize?
+        var run: ObjectIdentifier?
     }
 
     /// `screenrecord` stops itself after this long (Android's own limit); the next one starts at once, and the panel
@@ -51,44 +58,65 @@ public struct BackendAppDeviceOwnAndroid: BackendAppDeviceDriving {
             if stateOut.stderr.contains("unauthorized") { throw BackendAppSessionError("Unlock the phone and allow this computer when it asks.") }
             throw BackendAppSessionError(stateOut.stderr.contains("not found") ? "That device is not connected." : "The device is not answering. Reconnect it, or restart the emulator.")
         }
-        try await measure()
+        let size = BackendAppDeviceAndroidParsing.size(try await shell(["wm", "size"], timeout: 5_000).stdout) ?? (0, 0)
         let model = (try? await shell(["getprop", "ro.product.model"], timeout: 5_000))?.stdout.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let density = BackendAppDeviceAndroidParsing.density((try? await shell(["wm", "density"], timeout: 5_000))?.stdout ?? "") ?? 160
-        let size = state.lock.withLock { state.size } ?? (0, 0)
         let emulator = serial.hasPrefix("emulator-")
         return BackendAppDeviceParsing.object([("id", .string(id)), ("name", .string(model.isEmpty ? serial : model)), ("platform", .string("android")),
             ("kind", .string(emulator ? "emulator" : "physical")),
-            ("pointWidth", .number(size.0 * 160 / Double(density))), ("pointHeight", .number(size.1 * 160 / Double(density))),
+            ("pointWidth", .number(Double(size.width) * 160 / Double(density))), ("pointHeight", .number(Double(size.height) * 160 / Double(density))),
             ("buttons", .array(BackendAppDeviceAndroidParsing.buttons.map(NativeRPCValue.string))),
             ("keys", .array(BackendAppDeviceAndroidParsing.keyNames.map(NativeRPCValue.string))),
             ("text", .string("ascii")), ("canRotate", .bool(true)), ("rawTouch", .bool(false))])
     }
 
-    /// Reads the screen's size and turn now.
-    private func measure() async throws {
-        let sizeOut = try await shell(["wm", "size"], timeout: 5_000)
-        let rotationOut = try await shell(["dumpsys", "input"], timeout: 8_000)
-        state.lock.withLock {
-            if let size = BackendAppDeviceAndroidParsing.size(sizeOut.stdout) { state.size = (Double(size.width), Double(size.height)) }
-            state.rotation = BackendAppDeviceAndroidParsing.rotation(rotationOut.stdout) ?? state.rotation
+    /// The screen's size as it is turned now, in pixels. Read for every gesture and never kept for the next one: another
+    /// emulator can start under the same number, and an app turns the screen by itself; neither tells this Mac.
+    private func screen() async throws -> (width: Double, height: Double) {
+        let now = try await shell([BackendAppDeviceAndroidParsing.screenQuestion], timeout: 8_000)
+        if let size = BackendAppDeviceAndroidParsing.screen(now.stdout) { return (Double(size.width), Double(size.height)) }
+        guard let size = BackendAppDeviceAndroidParsing.size(try await shell(["wm", "size"], timeout: 5_000).stdout) else {
+            throw BackendAppSessionError("The device's screen could not be measured, so nothing was sent. Try again in a moment.")
+        }
+        let turned = (BackendAppDeviceAndroidParsing.rotation(try await shell(["dumpsys", "input"], timeout: 8_000).stdout) ?? 0) % 2 == 1
+        return turned ? (Double(size.height), Double(size.width)) : (Double(size.width), Double(size.height))
+    }
+
+    /// The screen a gesture goes to, and where that screen is in the picture its points were measured across.
+    struct Place: Sendable {
+        let screen: CGSize
+        let picture: CGSize, shown: CGRect
+
+        /// `screenrecord` keeps the size its video began with: when the phone turns, it draws the turned screen smaller, in
+        /// the middle of the same picture, until its next run (its source: setDisplayProjection). No picture: the whole screen.
+        init(screen: CGSize, picture: CGSize?) {
+            self.screen = screen
+            self.picture = picture ?? screen
+            shown = DeviceGeometry.fitted(content: screen, in: self.picture)
+        }
+
+        /// A point (0...1 across the picture) in the pixels `input` takes; beside the screen, its nearest edge.
+        func pixels(_ x: Double, _ y: Double) -> (Int, Int) {
+            let point = CGPoint(x: (x.isFinite ? x : 0) * picture.width, y: (y.isFinite ? y : 0) * picture.height)
+            let at = DeviceGeometry.normalized(point, in: shown) ?? (0, 0)
+            return (Int((at.x * (screen.width - 1)).rounded()), Int((at.y * (screen.height - 1)).rounded()))
         }
     }
 
-    /// A point (0...1 of the picture as it is shown, turned with the screen) in the pixels `input` takes.
-    private func pixels(_ x: Double, _ y: Double) async throws -> (Int, Int) {
-        if state.lock.withLock({ state.size }) == nil { try await measure() }
-        let (size, turn) = state.lock.withLock { (state.size ?? (1080, 2400), state.rotation) }
-        let wide = turn % 2 == 1
-        let width = wide ? size.height : size.width, height = wide ? size.width : size.height
-        func clamp(_ v: Double) -> Double { min(max(v.isFinite ? v : 0, 0), 1) }
-        return (Int((clamp(x) * (width - 1)).rounded()), Int((clamp(y) * (height - 1)).rounded()))
+    private func place() async throws -> Place {
+        let now = try await screen()
+        return Place(screen: CGSize(width: now.width, height: now.height),
+                     picture: BackendAppDeviceHand.onLivePicture ? state.lock.withLock { state.picture } : nil)
     }
 
     // MARK: Picture
 
     public func pictures(_ send: @escaping @Sendable (Data) -> Void) async throws {
         let adb = try adbOrFail()
-        let packets = PacketState()
+        let packets = PacketState(), run = ObjectIdentifier(packets)
+        state.lock.withLock { state.run = run } // the panel shows the last picture until this run's first
+        // A newer run may have begun already: its picture stays.
+        defer { state.lock.withLock { if state.run == run { state.run = nil; state.picture = nil } } }
         while !Task.isCancelled {
             let started = Date()
             packets.restart()
@@ -118,9 +146,17 @@ public struct BackendAppDeviceOwnAndroid: BackendAppDeviceDriving {
         let environment = platform.deviceEnvironment
         let errors = ErrorTail()
         let queue = DispatchQueue(label: "terminaldeck.devices.screenrecord", qos: .userInteractive)
+        let state = self.state
         let deliver: @Sendable ([Data]) -> Void = { units in
             let now = packets.micros
-            for unit in units { for packet in packets.lock.withLock({ packets.packets.push(unit, microseconds: now) }) { send(packet) } }
+            for unit in units {
+                for packet in packets.lock.withLock({ packets.packets.push(unit, microseconds: now) }) {
+                    if packet.first == 0x10, let size = BackendAppDeviceH264.size(avcC: packet.dropFirst()) {
+                        state.lock.withLock { if state.run == ObjectIdentifier(packets) { state.picture = size } }
+                    }
+                    send(packet)
+                }
+            }
         }
         let child: NativeChild
         do {
@@ -155,7 +191,7 @@ public struct BackendAppDeviceOwnAndroid: BackendAppDeviceDriving {
     // MARK: Input
 
     public func tap(x: Double, y: Double, holdMilliseconds: Double?) async throws {
-        let (px, py) = try await pixels(x, y)
+        let (px, py) = try await place().pixels(x, y)
         if let hold = holdMilliseconds, hold >= 400 {
             try await input(["swipe", String(px), String(py), String(px), String(py), String(Int(hold))], timeout: 15_000 + Int(hold))
         } else {
@@ -166,12 +202,17 @@ public struct BackendAppDeviceOwnAndroid: BackendAppDeviceDriving {
     public func touch(phase: String, x: Double, y: Double) async throws {
         let action: String
         switch phase { case "down": action = "DOWN"; case "move": action = "MOVE"; case "up": action = "UP"; case "cancel": action = "CANCEL"; default: return }
-        let (px, py) = try await pixels(x, y)
+        let held = phase == "down" ? nil : state.lock.withLock { state.finger }
+        let on: Place
+        if let held { on = held } else { on = try await place() }
+        state.lock.withLock { state.finger = phase == "up" || phase == "cancel" ? nil : on }
+        let (px, py) = on.pixels(x, y)
         try await input(["motionevent", action, String(px), String(py)])
     }
 
     public func swipe(fromX: Double, fromY: Double, toX: Double, toY: Double, durationMilliseconds: Double) async throws {
-        let (ax, ay) = try await pixels(fromX, fromY), (bx, by) = try await pixels(toX, toY)
+        let on = try await place()
+        let (ax, ay) = on.pixels(fromX, fromY), (bx, by) = on.pixels(toX, toY)
         let ms = Int(min(max(durationMilliseconds, 50), 5_000))
         try await input(["swipe", String(ax), String(ay), String(bx), String(by), String(ms)], timeout: 15_000 + ms)
     }
@@ -201,7 +242,6 @@ public struct BackendAppDeviceOwnAndroid: BackendAppDeviceDriving {
         let lock = try await shell(["settings", "put", "system", "accelerometer_rotation", "0"])
         let turned = try await shell(["settings", "put", "system", "user_rotation", String(turn)])
         guard lock.ok, turned.ok else { throw BackendAppSessionError("The device would not turn: " + Self.firstLine(turned.stderr + lock.stderr)) }
-        state.lock.withLock { state.rotation = turn }
     }
 
     // MARK: Reading

@@ -111,7 +111,7 @@ struct SIDEBARPanel<Footer: View, HostFailure: View>: View {
     /// the guide); every other open folder is a plain session folder, listed under Independent.
     /// Open folders inside a registered project, then every registered project the page's folder list does not
     /// have (yet): Hoot's projects_add or the team import open a folder without the page hearing of it until it next
-    /// reloads, which is why "Terminal Deck" (~/Deck Dev) was missing from his Projects (Asad, 11 Oct).
+    /// reloads, which is why "Terminal Deck" (our work folder) was missing from his Projects (Asad, 11 Oct).
     private var projectFolders: [SidebarProject] {
         store.projectRows(open: folderProjects, registry: registry)
     }

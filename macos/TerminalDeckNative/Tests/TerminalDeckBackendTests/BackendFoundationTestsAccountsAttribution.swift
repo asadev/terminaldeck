@@ -17,7 +17,7 @@ final class BackendFoundationTestsAccountsAttribution: XCTestCase, @unchecked Se
     // spawn metadata; no /bin/ps invocation is reached by either read.
     func testInPlaceAccountRecordChangesNameWithSameSessionAndPID() async throws { try await BackendFoundationTestsAccountsWithFixture { f in
         let work = try await f.create("work@example.com"), attribution = BackendAccountAttribution(configuration: f.configuration, profiles: f.profiles)
-        var meta = BackendSessionMeta(id: "switched-in-place", input: .init(cwd: f.root.path, provider: "claude"), spawn: .init(provider: "claude", command: "never-run", args: [], path: "/fixture", profile: .init(id: "system", name: "app.imatch.ae")), now: Date(timeIntervalSince1970: 0.001))
+        var meta = BackendSessionMeta(id: "switched-in-place", input: .init(cwd: f.root.path, provider: "claude"), spawn: .init(provider: "claude", command: "never-run", args: [], path: "/fixture", profile: .init(id: "system", name: "first.login")), now: Date(timeIntervalSince1970: 0.001))
         let before = await attribution.read(meta, pid: 4242); XCTAssertEqual(before.wireValue["kind"], .string("known")); XCTAssertEqual(before.profileId, "system"); XCTAssertEqual(before.source, "spawn")
         meta.profileId = work.id; meta.profileName = work.name
         let after = await attribution.read(meta, pid: 4242); XCTAssertEqual(after.profileId, work.id); XCTAssertEqual(after.profileName, "work@example.com"); XCTAssertEqual(after.configDir, work.configDir)

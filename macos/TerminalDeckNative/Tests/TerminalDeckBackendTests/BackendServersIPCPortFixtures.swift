@@ -21,7 +21,7 @@ struct BackendServersIPCPortFixture: Sendable {
         let store = BackendServersStore(dataRoot: root, policy: .init(mayRead: true, mayWrite: true), makeID: { "new-1" })
         if legacy {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            try Data(#"{"version":1,"servers":[{"id":"s1","name":"Office PC","address":"100.69.56.25","port":2222,"username":"asad","credential":"password","hostKey":null,"addedAt":1,"lastConnectedAt":null}]}"#.utf8).write(to: root.appendingPathComponent("servers.json"))
+            try Data(#"{"version":1,"servers":[{"id":"s1","name":"Office PC","address":"100.100.100.10","port":2222,"username":"asad","credential":"password","hostKey":null,"addedAt":1,"lastConnectedAt":null}]}"#.utf8).write(to: root.appendingPathComponent("servers.json"))
         } else {
             // Write via real source store so every list field is actually persisted.
             let original = BackendServersStore(dataRoot: root, policy: .init(mayRead: true, mayWrite: true), makeID: { "s1" })

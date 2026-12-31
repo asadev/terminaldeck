@@ -11,7 +11,7 @@ struct BackendDKA2ServerAccessTests {
     private static func evaluator(_ hosts: [String: String] = [:]) -> BackendDockerMCPServerSSHConfig {
         .init(evaluate: { request in
             let alias = request.arguments.last ?? ""
-            let host = hosts[alias] ?? "100.86.183.128"
+            let host = hosts[alias] ?? "100.100.100.15"
             return .init(code: 0, stdout: "hostname \(host)\nuser admin\nport 22\nidentityfile ~/.ssh/id_ed25519\nproxycommand none\n")
         })
     }
@@ -24,13 +24,13 @@ struct BackendDKA2ServerAccessTests {
     @Test func storeKeepsTheAliasAndLookOnlyButThePublicRowShapeIsUnchanged() throws {
         let root = try Self.temporary("store"); defer { try? FileManager.default.removeItem(at: root) }
         let store = BackendServersStore(dataRoot: root, policy: .init(mayRead: true, mayWrite: true))
-        let row = try store.add(.init(name: "iMatch", address: "100.86.183.128", username: "admin"), sshAlias: "imza-server", lookOnly: true)
+        let row = try store.add(.init(name: "iMaple", address: "100.100.100.15", username: "admin"), sshAlias: "shop-server", lookOnly: true)
         let reloaded = try #require(try BackendServersStore(dataRoot: root, policy: .init(mayRead: true, mayWrite: true)).get(row.id))
-        #expect(reloaded.sshAlias == "imza-server" && reloaded.isLookOnly)
+        #expect(reloaded.sshAlias == "shop-server" && reloaded.isLookOnly)
         #expect(reloaded.wireValue.fields?.map(\.key).sorted() == ["addedAt", "address", "credential", "drivesWindows", "hostKey", "id", "lastConnectedAt", "name", "port", "projectId", "startIn", "username"])
         let summary = BackendServersSummary(reloaded).wireValue
-        #expect(summary["sshAlias"].string == "imza-server" && summary["lookOnly"].bool == true)
-        #expect(throws: NativeRPCError.self) { _ = try store.add(.init(name: "again", address: "x.example", username: "a"), sshAlias: "imza-server") }
+        #expect(summary["sshAlias"].string == "shop-server" && summary["lookOnly"].bool == true)
+        #expect(throws: NativeRPCError.self) { _ = try store.add(.init(name: "again", address: "x.example", username: "a"), sshAlias: "shop-server") }
         #expect(throws: NativeRPCError.self) { _ = try store.add(.init(name: "bad", address: "x.example", username: "a"), sshAlias: "-oProxyCommand=x") }
         #expect(try store.setLookOnly(row.id, false))
         #expect(BackendServersSummary(try #require(try store.get(row.id))).wireValue["lookOnly"] == .missing)
@@ -45,7 +45,7 @@ struct BackendDKA2ServerAccessTests {
         let app = try BackendServersIPCPortFixture(); defer { app.cleanup() }
         #expect(try app.store.setLookOnly("s1", true))
         let window = app.caller
-        let key = BackendServersCaller(kind: .key, attended: true, context: .init(caller: .internalEngine, ownerID: "key-one"), keyID: "ClaudeiMatch")
+        let key = BackendServersCaller(kind: .key, attended: true, context: .init(caller: .internalEngine, ownerID: "key-one"), keyID: "ClaudeiMaple")
         let local = BackendServersCaller(kind: .local, attended: true, context: .init(caller: .internalEngine, ownerID: "local-one"))
         for caller in [window, key, local] {
             for operation in ["servers.control", "servers:upload", "servers:setup:install", "servers:host:install"] {
@@ -67,17 +67,17 @@ struct BackendDKA2ServerAccessTests {
 
     @Test func addingFromSSHSettingsStoresOnlyTheNameAndDefaultsToLookOnly() async throws {
         let app = try BackendServersIPCPortFixture(sshConfig: Self.evaluator()); defer { app.cleanup() }
-        let draft = NativeRPCValue.object([.init("method", .string("ssh-config")), .init("sshAlias", .string("imza-server")), .init("name", .string("iMatch"))])
+        let draft = NativeRPCValue.object([.init("method", .string("ssh-config")), .init("sshAlias", .string("shop-server")), .init("name", .string("iMaple"))])
         let answer = try await app.call("servers:add", draft)
         #expect(answer["ok"].bool == true, "\(answer.compact)")
         let id = try #require(answer["id"].string)
         let row = try #require(try app.store.get(id))
-        #expect(row.sshAlias == "imza-server" && row.isLookOnly && row.credential == .sshConfig)
-        #expect(row.address == "100.86.183.128" && row.username == "admin" && row.port == 22 && row.name == "iMatch")
+        #expect(row.sshAlias == "shop-server" && row.isLookOnly && row.credential == .sshConfig)
+        #expect(row.address == "100.100.100.15" && row.username == "admin" && row.port == 22 && row.name == "iMaple")
         #expect(app.dialer.count == 1, "the add checks the sign-in once")
         #expect(!FileManager.default.fileExists(atPath: app.credentials.file.path), "no sign-in is saved for an SSH settings server")
         let read = try await app.call("servers:access:read", .string(id))
-        #expect(read["lookOnly"].bool == true && read["sshAlias"].string == "imza-server" && read["keyIDs"].elements != nil)
+        #expect(read["lookOnly"].bool == true && read["sshAlias"].string == "shop-server" && read["keyIDs"].elements != nil)
         let changed = try await app.call("servers:access:set", .string(id), .object([.init("lookOnly", .bool(false))]))
         #expect(changed["lookOnly"].bool == false)
         let again = try await app.call("servers:add", draft)
@@ -91,8 +91,8 @@ struct BackendDKA2ServerAccessTests {
         try FileManager.default.createDirectory(at: extra, withIntermediateDirectories: true)
         try Data("""
         Include config.d/*
-        Host imza-server prod
-            HostName 100.86.183.128
+        Host shop-server prod
+            HostName 100.100.100.15
         Host *.internal !nope
             User x
         Host "github-asad"
@@ -101,20 +101,20 @@ struct BackendDKA2ServerAccessTests {
             User y
 
         """.utf8).write(to: ssh.appendingPathComponent("config"))
-        try Data("Host terminaldeck-server\n  HostName 178.105.239.176\n".utf8).write(to: extra.appendingPathComponent("demo"))
+        try Data("Host terminaldeck-server\n  HostName 198.51.100.175\n".utf8).write(to: extra.appendingPathComponent("demo"))
         try Data("PRETEND KEY".utf8).write(to: ssh.appendingPathComponent("id_ed25519"))
         let reads = BackendDeckCoreSecurityTestBox<[String]>([])
         let reader = BackendServersKeyFolderReader(entries: { try FileManager.default.contentsOfDirectory(atPath: $0) },
             read: { path in reads.edit { $0.append(URL(fileURLWithPath: path).lastPathComponent) }; return try String(contentsOfFile: path, encoding: .utf8) },
             size: { (try FileManager.default.attributesOfItem(atPath: $0)[.size] as? NSNumber)?.intValue ?? Int.max })
         let aliases = BackendServersSSHAliases(home: home, reader: reader, resolver: Self.evaluator(["github-asad": "github.com"]))
-        #expect(aliases.hostNames() == ["terminaldeck-server", "imza-server", "prod", "github-asad"])
+        #expect(aliases.hostNames() == ["terminaldeck-server", "shop-server", "prod", "github-asad"])
         let rows = await aliases.list()
-        #expect(rows.map(\.alias) == ["terminaldeck-server", "imza-server", "prod"], "code hosting is not a server")
+        #expect(rows.map(\.alias) == ["terminaldeck-server", "shop-server", "prod"], "code hosting is not a server")
         #expect(rows.allSatisfy { $0.ready && $0.keyNames == ["id_ed25519"] })
         #expect(!reads.get().contains("id_ed25519"), "key files are checked for existence only")
-        let wire = BackendServersSSHAliases.wire(rows, added: ["imza-server": "s9"])
-        #expect(wire["aliases"].elements?.first { $0["alias"].string == "imza-server" }?["serverId"].string == "s9")
+        let wire = BackendServersSSHAliases.wire(rows, added: ["shop-server": "s9"])
+        #expect(wire["aliases"].elements?.first { $0["alias"].string == "shop-server" }?["serverId"].string == "s9")
     }
 
     /// U68 (#496): no IdentityFile line and only ~/.ssh/id_rsa on the Mac, which plain ssh accepts.

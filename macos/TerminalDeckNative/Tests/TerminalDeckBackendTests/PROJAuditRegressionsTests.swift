@@ -140,12 +140,12 @@ final class PROJAuditRegressionsTests: PROJMadeUpTestCase, @unchecked Sendable {
 
     func testLegacyRoutineUnderKnownFolderIsReinferredForDeeperRegisteredProject() async throws {
         let root = try scratch(); defer { try? FileManager.default.removeItem(at: root) }
-        let source = "# Check\nwhen: manual\nin: /work/imatch/nested/src\n---\nLook at the fixture.\n"
+        let source = "# Check\nwhen: manual\nin: /work/imaple/nested/src\n---\nLook at the fixture.\n"
         let old = try XCTUnwrap(BackendRoutinesFormat.parseRoutine("check", text: source).routine)
-        XCTAssertEqual(old.projectID, "imatch"); XCTAssertTrue(old.projectIdInferred)
+        XCTAssertEqual(old.projectID, "imaple"); XCTAssertTrue(old.projectIdInferred)
         XCTAssertFalse(BackendRoutinesFormat.serializeRoutine(old).contains("project-id:"))
         let projects = BackendPROJRegistry(fileURL: PROJMadeUp.seed(root.appendingPathComponent("projects.json")))
-        _ = try await projects.save(.init(id: "nested", name: "Nested", folders: ["/work/imatch/nested"]))
+        _ = try await projects.save(.init(id: "nested", name: "Nested", folders: ["/work/imaple/nested"]))
         let rows = try await projects.filter([old.wire], projectID: "nested")
         XCTAssertEqual(rows.count, 1); XCTAssertEqual(rows.first?["projectId"].string, "nested")
         let explicit = try XCTUnwrap(BackendRoutinesFormat.parseRoutine("check", text: source.replacingOccurrences(of: "when: manual", with: "when: manual\nproject-id: independent")).routine)

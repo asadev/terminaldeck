@@ -94,6 +94,13 @@ struct BackendCloudGiveBackStep: Sendable, Equatable {
 }
 /// When a pass runs, and when new copies wait for it (times in milliseconds).
 enum BackendCloudGiveBackRule {
+    /// Rollback-journal rewrites keep today's temporary allowance, without its separate reserve.
+    static func rewriteFits(file: Int64, free: Int64, reallyFreeDisk: Int64?) -> Bool {
+        let live = file - free
+        let needed = max(file + 2 * live, file + live)
+        guard let reallyFreeDisk else { return false } // Unknown capacity refuses maintenance.
+        return reallyFreeDisk >= needed
+    }
     /// Below this the Mac cleans first and copies later.
     static let lowDisk: Int64 = 20_000_000_000
     /// How long a look at his folders may wait for the cleaning, at most (sending what is already copied never waits).
@@ -127,10 +134,11 @@ extension BackendCloudBrainFilesDatabase {
     /// Rewrites the file without its empty pages when they are worth it (64 MB and a quarter of the file) and the disk
     /// has room for the rewrite above the 5 GB floor. SQLite keeps the old file whole until the new one is complete: a
     /// stop in the middle is undone at the next opening, by this build or an older one. Returns the bytes given back.
-    func giveBackEmptyPages(freeDisk: Int64?, smallest: Int64 = 64 << 20) throws -> Int64 {
+    func giveBackEmptyPages(freeDisk: Int64?, reallyFreeDisk: Int64?, smallest: Int64 = 64 << 20) throws -> Int64 {
         let before = try space()
         guard before.free >= smallest, before.free * 4 >= before.file,
-              let freeDisk, freeDisk >= before.file + 2 * (before.file - before.free) + CloudSyncStaging().minimumFreeBytes else { return 0 }
+              let freeDisk, freeDisk >= before.file + 2 * (before.file - before.free) + CloudSyncStaging().minimumFreeBytes,
+              BackendCloudGiveBackRule.rewriteFits(file: before.file, free: before.free, reallyFreeDisk: reallyFreeDisk) else { return 0 }
         try exec("VACUUM")
         return max(0, before.file - (try space()).file)
     }
@@ -237,7 +245,8 @@ extension BackendCloudBrainFiles {
     /// `state.db` without its empty pages (see `giveBackEmptyPages`). The daily sweep remembers a row number of
     /// `resources`; a rewrite may number rows anew, so it is put aside first (0 = the next sweep keeps every arrival)
     /// and set to the same row afterwards.
-    func compactState(freeDisk: Int64?, smallest: Int64 = 64 << 20) throws -> Int64 {
+    func compactState(freeDisk: Int64?, smallest: Int64 = 64 << 20,
+                      reallyFreeDisk: @Sendable (URL) -> Int64? = CloudSyncStaging.volumeReallyFreeBytes) throws -> Int64 {
         let db = try database(), swept = try note("leanSweptRowid")
         let before = try db.space()
         guard before.free >= smallest, before.free * 4 >= before.file else { return 0 }
@@ -249,7 +258,8 @@ extension BackendCloudBrainFiles {
             try setNote("leanSweptRowid", try db.first("SELECT rowid FROM resources ORDER BY rowid LIMIT 1 OFFSET ?", [.int(upTo - 1)])?.int(0) ?? 0)
         }
         do {
-            let back = try db.giveBackEmptyPages(freeDisk: freeDisk, smallest: smallest)
+            let back = try db.giveBackEmptyPages(freeDisk: freeDisk,
+                reallyFreeDisk: reallyFreeDisk(stateRoot.appendingPathComponent("state.db")), smallest: smallest)
             try restore()
             return back
         } catch { try? restore(); throw error }
@@ -329,8 +339,9 @@ extension BackendCloudFolder {
             try setControl("diskBackAfter", step.done ? nil : after)
             if step.done { try setControl("diskBackPart", "databases") }
         default:
-            back = try await engine.compactState(freeDisk: freeDisk())
-            back += try state().giveBackEmptyPages(freeDisk: freeDisk())
+            back = try await engine.compactState(freeDisk: freeDisk(), reallyFreeDisk: reallyFreeDisk)
+            back += try state().giveBackEmptyPages(freeDisk: freeDisk(),
+                reallyFreeDisk: reallyFreeDisk(stateRoot.appendingPathComponent("folder.db")))
             finished = true
         }
         if back > 0 { try setControl("diskBackBytes", String(back + (try control("diskBackBytes").flatMap { Int64($0) } ?? 0))) }
@@ -360,7 +371,7 @@ extension BackendCloudBootFiles {
         if back > 0 { CloudSyncDiagnostics.shared.info("space: AI instruction files: " + String(format: "%.2f GB", Double(back) / 1e9) + " given back to the disk") }
     }
     /// One step; nil when it failed (said once, tried again tomorrow). The last one rewrites the database.
-    func diskBackStep() async -> BackendCloudGiveBackStep? {
+    func diskBackStep(reallyFreeDisk: @Sendable (URL) -> Int64? = CloudSyncStaging.volumeReallyFreeBytes) async -> BackendCloudGiveBackStep? {
         await enter()
         defer { leave() }
         do {
@@ -369,7 +380,7 @@ extension BackendCloudBootFiles {
             // What leaves the database is empty space first; it counts when the file is rewritten.
             step.bytes = 0
             guard step.done else { return step }
-            step.bytes = try await engine.compactState(freeDisk: CloudSyncStaging.volumeFreeBytes(stateRoot))
+            step.bytes = try await engine.compactState(freeDisk: CloudSyncStaging.volumeFreeBytes(stateRoot), reallyFreeDisk: reallyFreeDisk)
             try state().run("INSERT OR REPLACE INTO boot_meta(key,value) VALUES ('disk-back',?)", [.int(now())])
             return step
         } catch is CancellationError { return nil } catch {

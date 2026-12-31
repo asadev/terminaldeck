@@ -32,38 +32,38 @@ final class BackendFoundationTestsAccountsParsing: XCTestCase, @unchecked Sendab
     }
     // keychain-requests.test.ts:46
     func testLookupArguments() throws {
-        guard case let .find(found, suffix, password) = try request(["find-generic-password", "-a", "imatch", "-w", "-s", "Claude Code-credentials-70e2e799"]) else { return XCTFail("Expected a find request") }
+        guard case let .find(found, suffix, password) = try request(["find-generic-password", "-a", "imaple", "-w", "-s", "Claude Code-credentials-70e2e799"]) else { return XCTFail("Expected a find request") }
         XCTAssertEqual(found, slot); XCTAssertEqual(suffix, "70e2e799"); XCTAssertTrue(password)
     }
     // keychain-requests.test.ts:55
     func testInteractiveHexWrite() throws {
         let login = #"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-X"}}"#
-        guard case let .add(found, suffix, value) = try request(["-i"], stdin: "add-generic-password -U -a \"imatch\" -s \"Claude Code-credentials-70e2e799\" -X \"\(hex(login))\"\n") else { return XCTFail("Expected an add request") }
+        guard case let .add(found, suffix, value) = try request(["-i"], stdin: "add-generic-password -U -a \"imaple\" -s \"Claude Code-credentials-70e2e799\" -X \"\(hex(login))\"\n") else { return XCTFail("Expected an add request") }
         XCTAssertEqual(found, slot); XCTAssertEqual(suffix, "70e2e799"); XCTAssertEqual(value, login)
     }
     // keychain-requests.test.ts:64
     func testLongArgumentHexWrite() throws {
         let login = String(repeating: "x", count: 5_000)
-        guard case let .add(found, suffix, value) = try request(["add-generic-password", "-U", "-a", "imatch", "-s", "Claude Code-credentials-70e2e799", "-X", hex(login)]) else { return XCTFail("Expected an add request") }
+        guard case let .add(found, suffix, value) = try request(["add-generic-password", "-U", "-a", "imaple", "-s", "Claude Code-credentials-70e2e799", "-X", hex(login)]) else { return XCTFail("Expected an add request") }
         XCTAssertEqual(found, slot); XCTAssertEqual(suffix, "70e2e799"); XCTAssertEqual(value, login)
     }
     // keychain-requests.test.ts:77
     func testDeleteAndLockCheck() throws {
-        guard case let .delete(found, suffix) = try request(["delete-generic-password", "-a", "imatch", "-s", "Claude Code-credentials-1a2b3c4d"]) else { return XCTFail("Expected a delete request") }
+        guard case let .delete(found, suffix) = try request(["delete-generic-password", "-a", "imaple", "-s", "Claude Code-credentials-1a2b3c4d"]) else { return XCTFail("Expected a delete request") }
         XCTAssertEqual(found, slot); XCTAssertEqual(suffix, "1a2b3c4d")
         guard case .locked = try request(["show-keychain-info"]) else { return XCTFail("Expected a lock check") }
     }
     // keychain-requests.test.ts:85
     func testNonLoginAndMixedBatchPassThroughWhole() {
         XCTAssertNil(P.call(["find-identity", "-v", "-p", "codesigning"], stdin: ""))
-        XCTAssertNil(P.call(["find-generic-password", "-a", "imatch", "-w", "-s", "Claude Code-device-keys"], stdin: ""))
-        let mixed = "add-generic-password -U -a \"imatch\" -s \"Claude Code-credentials\" -X \"61\"\nadd-generic-password -U -a \"imatch\" -s \"Claude Code-device-keys\" -X \"62\"\n"
+        XCTAssertNil(P.call(["find-generic-password", "-a", "imaple", "-w", "-s", "Claude Code-device-keys"], stdin: ""))
+        let mixed = "add-generic-password -U -a \"imaple\" -s \"Claude Code-credentials\" -X \"61\"\nadd-generic-password -U -a \"imaple\" -s \"Claude Code-device-keys\" -X \"62\"\n"
         XCTAssertNil(P.call(["-i"], stdin: mixed)); XCTAssertNil(P.call(["show-keychain-info", "login.keychain-db"], stdin: ""))
     }
     // keychain-requests.test.ts:98
     func testUndecodableWriteAndPromptPassThrough() {
-        XCTAssertNil(P.call(["add-generic-password", "-U", "-a", "imatch", "-s", "Claude Code-credentials", "-X", "zz"], stdin: ""))
-        XCTAssertNil(P.call(["add-generic-password", "-a", "imatch", "-s", "Claude Code-credentials", "-w"], stdin: ""))
+        XCTAssertNil(P.call(["add-generic-password", "-U", "-a", "imaple", "-s", "Claude Code-credentials", "-X", "zz"], stdin: ""))
+        XCTAssertNil(P.call(["add-generic-password", "-a", "imaple", "-s", "Claude Code-credentials", "-w"], stdin: ""))
     }
     // keychain-requests.test.ts:110
     func testQuotedInteractiveWords() {

@@ -566,7 +566,7 @@ describe('tabIdentities', () => {
    * A remote tab's id is `machine <ULID> <n>` and `shortSessionId` cuts at the
    * first hyphen — a ULID has none — so every row under one machine heading got
    * the same twenty-six-character machine id as its qualifier. It is in his
-   * recording: three rows under DESKTOP-DDGMNCV reading `machine XPUSZ55CRJPKSVQ`,
+   * recording: three rows under DESKTOP-EXAMPLE reading `machine XPUSZ55CRJPKSVQ`,
    * naming the computer whose heading is three pixels above them. What separates
    * them is the far machine's own session id.
    */
@@ -1012,7 +1012,7 @@ describe('Sidebar', () => {
    *
    * Every screenshot of the sidebar showed rows reading `Default` — the key
    * `profiles.ts` mints for the machine's own install — while the chip forty
-   * pixels above the same session read `app.imatch.ae@gmail.com`. One account,
+   * pixels above the same session read `first.login@example.com`. One account,
    * two names, one frame.
    *
    * A static render resolves no promises and this window has no bridge, so

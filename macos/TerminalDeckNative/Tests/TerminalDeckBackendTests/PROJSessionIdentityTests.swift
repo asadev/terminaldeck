@@ -7,8 +7,8 @@ final class PROJSessionIdentityTests: PROJMadeUpTestCase, @unchecked Sendable {
     func testLegacySessionInputAndMetadataDecodeWithoutProjectField() throws {
         let input = try JSONDecoder().decode(BackendCreateSessionInput.self, from: Data(#"{"cwd":"/work/crm","cols":100,"rows":30,"provider":"shell"}"#.utf8))
         XCTAssertNil(input.projectId); XCTAssertEqual(input.resolvedProjectID, "crm")
-        let meta = try JSONDecoder().decode(BackendSessionMeta.self, from: Data(#"{"id":"fixture","cwd":"/work/imatch","title":"Old","provider":"shell","exitCode":null,"createdAt":0,"resumed":false}"#.utf8))
-        XCTAssertNil(meta.projectId); XCTAssertEqual(meta.resolvedProjectID, "imatch")
+        let meta = try JSONDecoder().decode(BackendSessionMeta.self, from: Data(#"{"id":"fixture","cwd":"/work/imaple","title":"Old","provider":"shell","exitCode":null,"createdAt":0,"resumed":false}"#.utf8))
+        XCTAssertNil(meta.projectId); XCTAssertEqual(meta.resolvedProjectID, "imaple")
         let encoded = try NativeRPCValue.parseJSON(JSONEncoder().encode(meta))
         XCTAssertFalse(encoded.has("projectId"))
     }

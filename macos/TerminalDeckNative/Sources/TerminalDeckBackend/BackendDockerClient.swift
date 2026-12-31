@@ -431,7 +431,7 @@ public actor BackendDockerClient {
     }
     /// Live logs and terminals mask only values that are secrets. Masking every
     /// environment value (like "1" or "production") cut dates, times and
-    /// numbers apart in ordinary log lines (DKA2, iMatch 9 Oct).
+    /// numbers apart in ordinary log lines (DKA2, another project, 9 Oct).
     static func streamSecrets(_ value: NativeRPCValue) throws -> [String] {
         Array(Set(try optionalArray(value).map(string).compactMap { text -> String? in
             guard let equals = text.firstIndex(of: "=") else { return nil }

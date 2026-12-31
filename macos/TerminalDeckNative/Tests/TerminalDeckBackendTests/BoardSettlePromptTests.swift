@@ -39,7 +39,7 @@ struct BoardSettlePromptTests {
         let prompt = DeckMemorySessionHook.session(center.root, session.id).appendingPathComponent("prompt.md")
 
         try await Task.sleep(for: .milliseconds(50))
-        board.add("iLoop finished its task")
+        board.add("iLeaf finished its task")
         await center.memoryChanged(DeckMemoryChange(area: .board))       // its write waits for the 2 s settle
         try await Task.sleep(for: .milliseconds(500))
         // The message, half a second later: the hook printed the prompt.md made BEFORE the change.
@@ -51,10 +51,10 @@ struct BoardSettlePromptTests {
         var shown = ""
         for _ in 0..<80 {   // up to 4 s: past the settle write too
             shown = (try? String(contentsOf: prompt, encoding: .utf8)) ?? ""
-            if shown.contains("iLoop finished its task") { break }
+            if shown.contains("iLeaf finished its task") { break }
             try await Task.sleep(for: .milliseconds(50))
         }
-        #expect(shown.contains("iLoop finished its task"), "the change the message was not shown is in the next prompt lines")
+        #expect(shown.contains("iLeaf finished its task"), "the change the message was not shown is in the next prompt lines")
     }
 
     @Test func sinceCountsFromWhatTheMessageWasShown() {

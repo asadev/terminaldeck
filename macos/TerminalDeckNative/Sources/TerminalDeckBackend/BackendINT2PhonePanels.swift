@@ -323,7 +323,7 @@ public enum BackendINT2PhonePanels {
                     actions.append(action("comment", "Comment", fields: [field("comment", "Comment", required: true)]))
                 }
                 var row = object([("id", .string(id)), ("title", .string(title)), ("detail", task["assigneeName"]), ("value", task["status"]), ("actions", .array(actions))])
-                // iOS (Tasks seat): the task's own words as data, for the phone's iLoop-style list.
+                // iOS (Tasks seat): the task's own words as data, for the phone's tracker-style list.
                 row = row.setting("meta", BackendINT2PhoneTasks.meta(task))
                 if let session = links[id] { row = row.setting("sessionId", .string(session)) }; return row
             }
@@ -339,7 +339,7 @@ public enum BackendINT2PhonePanels {
             return payload(request, rows: rows, actions: canWork ? [action("add", "Add task", fields: fields)] + BackendINT2PhoneTasks.quickActions(statuses: statuses, level: level) : [])
         }
         return .init(read: read, act: { request, rpc in
-            // iOS (Tasks seat): the task page's and the list's own actions, and Add with iLoop's fields.
+            // iOS (Tasks seat): the task page's and the list's own actions, and Add with the tracker's fields.
             if let answer = try await BackendINT2PhoneTasks.act(request, rpc: rpc, scope: scope, read: read) { return answer }
             let projects = try await scope.projects(rpc, domain: "tasks")
             let target = try selectedProject(request, projects: projects)

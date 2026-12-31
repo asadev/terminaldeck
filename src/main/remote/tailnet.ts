@@ -21,7 +21,7 @@
  *
  * ## Why the DNS name matters more than the IP
  *
- * A phone can reach `http://100.86.107.119:port` the moment both devices are on
+ * A phone can reach `http://100.100.100.11:port` the moment both devices are on
  * the tailnet, and that address is useless for anything past a plain page: a
  * bare IP over http is never a *secure context*, so no service worker, no
  * clipboard, no camera, no notifications, no install-to-home-screen. The
@@ -34,9 +34,9 @@
  * transcribed from real output rather than from the docs:
  *
  *   BackendState    "Running"
- *   TailscaleIPs    ["100.86.107.119", "fd7a:115c:a1e0::fd39:6b77"]
- *   Self.DNSName    "asads-macbook-pro-1.taild11505.ts.net."   ← trailing dot
- *   MagicDNSSuffix  "taild11505.ts.net"
+ *   TailscaleIPs    ["100.100.100.11", "fd7a:115c:a1e0::6464:640b"]
+ *   Self.DNSName    "asads-macbook-pro-1.tailsample1.ts.net."   ← trailing dot
+ *   MagicDNSSuffix  "tailsample1.ts.net"
  *   CertDomains     null                                       ← HTTPS is off
  *
  * Five of those details are load-bearing:
@@ -50,8 +50,8 @@
  *    valid URL host and not what a certificate is issued for, so it is stripped
  *    once here rather than at every call site.
  *  - The suffix in a peer row is **not** this tailnet's suffix. One peer here is
- *    shared in from another tailnet and reports `…taile59277.ts.net.` while this
- *    node is on `taild11505.ts.net`. The name therefore comes from `Self.DNSName`
+ *    shared in from another tailnet and reports `…tailsample2.ts.net.` while this
+ *    node is on `tailsample1.ts.net`. The name therefore comes from `Self.DNSName`
  *    only, never assembled from `HostName` plus a suffix seen elsewhere.
  *  - With the daemon unreachable (`--socket` pointed at nothing): exit 1, empty
  *    stdout, stderr `failed to connect to local Tailscale service; is Tailscale
@@ -97,7 +97,7 @@ export interface TailnetReady {
   hostName: string
   /** The tailnet's own name — an email for a personal tailnet, a domain for an org. */
   tailnetName: string
-  /** e.g. `taild11505.ts.net`. */
+  /** e.g. `tailsample1.ts.net`. */
   magicDnsSuffix: string
   /**
    * False when the MagicDNS name will not resolve. Serving still works on `ip`,

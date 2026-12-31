@@ -239,9 +239,9 @@ final class BackendAppsSRV2RouterTests: BackendAppsSRV2TestCase, @unchecked Send
     }
 
     func testConflictsIgnoreOwnRoutes() throws {
-        let servers = try NativeRPCValue.parseJSON(Data(#"{"srv0":{"routes":[{"match":[{"host":["178-105-239-176.sslip.io"]}]},{"@id":"td-test-web","match":[{"host":["web.example.com"]}]},{"@id":"td-test-web-redirect","match":[{"host":["www.web.example.com"]}]},{"match":[{"host":["*.taken.com"]}]}]}}"#.utf8))
+        let servers = try NativeRPCValue.parseJSON(Data(#"{"srv0":{"routes":[{"match":[{"host":["198-51-100-175.sslip.io"]}]},{"@id":"td-test-web","match":[{"host":["web.example.com"]}]},{"@id":"td-test-web-redirect","match":[{"host":["www.web.example.com"]}]},{"match":[{"host":["*.taken.com"]}]}]}}"#.utf8))
         XCTAssertEqual(BackendAppsSRV2Router.caddyConflicts(servers: servers, routeID: "td-test-web", hosts: ["web.example.com", "www.web.example.com"]), [])
-        XCTAssertEqual(BackendAppsSRV2Router.caddyConflicts(servers: servers, routeID: "td-test-web", hosts: ["178-105-239-176.sslip.io", "a.taken.com", "b.c.taken.com"]), ["178-105-239-176.sslip.io", "a.taken.com"])
+        XCTAssertEqual(BackendAppsSRV2Router.caddyConflicts(servers: servers, routeID: "td-test-web", hosts: ["198-51-100-175.sslip.io", "a.taken.com", "b.c.taken.com"]), ["198-51-100-175.sslip.io", "a.taken.com"])
     }
 
     func testTraefikLabels() throws {
@@ -385,7 +385,7 @@ final class BackendAppsSRV2RecipeTests: BackendAppsSRV2TestCase, @unchecked Send
 }
 
 final class BackendAppsSRV2DeployerTests: BackendAppsSRV2TestCase, @unchecked Sendable {
-    func runtime(_ fake: SRV2FakeServer) -> BackendAppsRuntime { fake.runtime(addresses: ["178.105.239.176"]) }
+    func runtime(_ fake: SRV2FakeServer) -> BackendAppsRuntime { fake.runtime(addresses: ["198.51.100.175"]) }
 
     func testSuccessfulDeployRecordsActiveVersionAndAddress() async throws {
         let fake = SRV2FakeServer()
@@ -399,7 +399,7 @@ final class BackendAppsSRV2DeployerTests: BackendAppsSRV2TestCase, @unchecked Se
         let record = try await BackendAppsStore(runtime: runtime(fake)).read("srv", "td-test-web")
         XCTAssertEqual(record["activeDeploymentId"], row["id"])
         XCTAssertEqual(record["containerId"].string, String(repeating: "b", count: 64))
-        XCTAssertEqual(record["address"].string, "https://td-test-web.178-105-239-176.sslip.io")
+        XCTAssertEqual(record["address"].string, "https://td-test-web.198-51-100-175.sslip.io")
         XCTAssertTrue(record["pendingDeploymentId"].isNullish)
         let recipe = await fake.text("/var/lib/td-test-apps/td-test-web/recipe.sh") ?? ""
         XCTAssertTrue(recipe.contains("TD_CADDY_SERVER='srv0'"))
@@ -412,7 +412,7 @@ final class BackendAppsSRV2DeployerTests: BackendAppsSRV2TestCase, @unchecked Se
         let fake = SRV2FakeServer()
         let previous = BackendAppsValidation.object([("id", .string("td-test-deploy-old")), ("status", .string("running")), ("containerId", .string(String(repeating: "c", count: 64))),
                                                      ("upstream", .string("10.0.9.1")), ("port", .number(8080)), ("imageTag", .string("td-test-td-test-web:old")),
-                                                     ("domains", .array([.string("td-test-web.178-105-239-176.sslip.io")]))])
+                                                     ("domains", .array([.string("td-test-web.198-51-100-175.sslip.io")]))])
         await fake.seedApp("td-test-web", port: 8080, extra: [("activeDeploymentId", .string("td-test-deploy-old")), ("containerId", .string(String(repeating: "c", count: 64))),
                                                              ("status", .string("running")), ("deployments", .array([previous]))])
         await fake.setRecipeResult("recipe=1\nimage=sha256:\(String(repeating: "a", count: 64))\nport=8080\ncontainer=\(String(repeating: "d", count: 64))\nerror=health-failed\nexit=12\n", exit: 12)
@@ -596,7 +596,7 @@ final class BackendAppsSRV2ChannelsTests: BackendAppsSRV2TestCase, @unchecked Se
     func testOptionsRoundTripThroughChannels() async throws {
         let fake = SRV2FakeServer()
         await fake.seedApp("td-test-web", port: 8080)
-        let channels = BackendAppsSRV2Channels(runtime: fake.runtime(addresses: ["178.105.239.176"]), authorize: { _, _ in })
+        let channels = BackendAppsSRV2Channels(runtime: fake.runtime(addresses: ["198.51.100.175"]), authorize: { _, _ in })
         let context = NativeRPCContext(caller: .nativeApp, ownerID: "t")
         var options = NativeAppsOptions(); options.health.path = "/up"; options.steps.beforeDeploy = "true"
         let saved = try await channels.invoke("apps:options:apply", request: BackendAppsValidation.object([("serverId", .string("srv")), ("appId", .string("td-test-web")), ("options", try options.value())]), context: context)
@@ -651,7 +651,7 @@ final class BackendAppsSRV2RouterRecordTests: BackendAppsSRV2TestCase, @unchecke
         await fake.seedApp("td-test-web", port: 8080)
         let saved = BackendAppsSRV2Router.Facts(mode: .traefik, owner: "Coolify", traefikHTTP: "http", traefikHTTPS: "https", traefikResolver: "letsencrypt", traefikNetwork: "coolify")
         await fake.put("/var/lib/td-test-apps/router.json", String(decoding: try JSONEncoder().encode(saved), as: UTF8.self))
-        let runtime = fake.runtime(addresses: ["178.105.239.176"])
+        let runtime = fake.runtime(addresses: ["198.51.100.175"])
         let deployer = BackendAppsSRV2Deployer(runtime: runtime, store: BackendAppsStore(runtime: runtime))
         let facts = try await deployer.resolvedFacts("srv", nil)
         XCTAssertEqual(facts.mode, .traefik)

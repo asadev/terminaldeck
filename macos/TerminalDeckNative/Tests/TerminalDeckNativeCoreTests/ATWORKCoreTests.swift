@@ -47,11 +47,11 @@ final class ATWORKCoreTests: XCTestCase {
 
 extension ATWORKCoreTests {
     func testStableProjectScopeUsesProjectIdRatherThanFolderBasename() throws {
-        let first = try XCTUnwrap(AWWatchAgent.decode(wire(#"{"id":"one","sourceID":"one","state":"working","project":"/fixture/a/shared","projectId":"imatch"}"#)))
+        let first = try XCTUnwrap(AWWatchAgent.decode(wire(#"{"id":"one","sourceID":"one","state":"working","project":"/fixture/a/shared","projectId":"imaple"}"#)))
         let second = try XCTUnwrap(AWWatchAgent.decode(wire(#"{"id":"two","sourceID":"two","state":"working","project":"/fixture/b/shared","projectId":"crm"}"#)))
-        XCTAssertEqual(AWWatchProjection.filtered([first, second], project: "imatch").map(\.id), ["one"])
+        XCTAssertEqual(AWWatchProjection.filtered([first, second], project: "imaple").map(\.id), ["one"])
         XCTAssertEqual(AWWatchProjection.filtered([first, second], project: "crm").map(\.id), ["two"])
-        XCTAssertEqual(first.wireValue["projectId"].string, "imatch")
+        XCTAssertEqual(first.wireValue["projectId"].string, "imaple")
     }
 
     func testRemotePidCannotBeReadAsLocalProcess() throws {

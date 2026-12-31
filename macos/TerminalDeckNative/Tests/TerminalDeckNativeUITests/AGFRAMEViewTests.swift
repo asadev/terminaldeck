@@ -57,7 +57,7 @@ final class AGFRAMEViewTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("design-2026-10-10/built.noindex")
         let root = NSHomeDirectory() // Fake fixture strings only; no source files are read.
-        let projects = [PROJProject(id: "fixture-imatch", name: "iMatch", folders: [root + "/ClaudeiMatch"], colour: "blue"),
+        let projects = [PROJProject(id: "fixture-imaple", name: "iMaple", folders: [root + "/ClaudeiMaple"], colour: "blue"),
                         PROJProject(id: "fixture-crm", name: "CRM", folders: [root + "/ClaudeCRM"], colour: "purple"),
                         PROJProject(id: "independent", name: "Independent", colour: "graphite")]
         let store = AGTAgentsStore.shared
@@ -74,11 +74,11 @@ final class AGFRAMEViewTests: XCTestCase {
             NativePROJLabels.shared.projects = savedProjects; AGTTime.fixedNow = savedClock
         }
         NativePROJLabels.shared.projects = [projects[1], projects[0], projects[2]]
-        let imatch = ["panel-engineer", "ios-engineer", "accounts-keeper", "matchmaker", "db-surgeon", "locations-keeper", "critic", "whatsapp-officer", "analyst", "android-engineer", "brain-keeper", "design-keeper", "api-engineer", "ops-watcher", "photo-keeper", "listing-keeper", "data-engineer", "ios-reviewer", "web-reviewer", "test-engineer", "search-keeper", "billing-keeper", "scribe", "docs-keeper"]
-        let roles: [String: String] = ["panel-engineer": "Builds the iMatch admin panel", "ios-engineer": "Builds and ships the iPhone app", "accounts-keeper": "Sign-up, sign-in, accounts, plans", "matchmaker": "Keeps match quality high", "db-surgeon": "Owns the live database structure", "locations-keeper": "The place tree and its parents", "critic": "Attacks a finished change", "whatsapp-officer": "Runs the WhatsApp channel", "portal-mechanic": "Keeps the CRM portal working", "crm-db": "Owns the CRM database and its tables", "diff-verifier": "Checks every change before it ships"]
+        let imaple = ["panel-engineer", "ios-engineer", "accounts-keeper", "matchmaker", "db-surgeon", "locations-keeper", "critic", "whatsapp-officer", "analyst", "android-engineer", "brain-keeper", "design-keeper", "api-engineer", "ops-watcher", "photo-keeper", "listing-keeper", "data-engineer", "ios-reviewer", "web-reviewer", "test-engineer", "search-keeper", "billing-keeper", "scribe", "docs-keeper"]
+        let roles: [String: String] = ["panel-engineer": "Builds the iMaple admin panel", "ios-engineer": "Builds and ships the iPhone app", "accounts-keeper": "Sign-up, sign-in, accounts, plans", "matchmaker": "Keeps match quality high", "db-surgeon": "Owns the live database structure", "locations-keeper": "The place tree and its parents", "critic": "Attacks a finished change", "whatsapp-officer": "Runs the WhatsApp channel", "portal-mechanic": "Keeps the CRM portal working", "crm-db": "Owns the CRM database and its tables", "diff-verifier": "Checks every change before it ships"]
         let symbols: [String: String] = ["panel-engineer": "square.grid.2x2", "ios-engineer": "iphone", "accounts-keeper": "key", "matchmaker": "star", "db-surgeon": "externaldrive", "locations-keeper": "mappin.circle", "critic": "ladybug", "whatsapp-officer": "message", "portal-mechanic": "wrench", "crm-db": "externaldrive", "diff-verifier": "checkmark.shield"]
-        let names = [imatch, ["portal-mechanic", "crm-db", "diff-verifier"], ["release-captain", "researcher"]]
-        let folders = [root + "/ClaudeiMatch/.claude/agents", root + "/ClaudeCRM/.claude/agents", root + "/agents/shared"]
+        let names = [imaple, ["portal-mechanic", "crm-db", "diff-verifier"], ["release-captain", "researcher"]]
+        let folders = [root + "/ClaudeiMaple/.claude/agents", root + "/ClaudeCRM/.claude/agents", root + "/agents/shared"]
         store.fixture = TasksState(agents: names.enumerated().flatMap { index, group in group.map { name in
             AgentProfile(id: name, name: name, role: roles[name] ?? "Keeps the project working", provider: "claude", model: name == "diff-verifier" ? "Sonnet 5.5" : "Opus 5.5",
                          status: name == "critic" ? .paused : .active,
@@ -172,7 +172,7 @@ struct AGFRAMERenderFrame<Content: View>: View {
                     row("Tasks", "checklist")
                     row("Artifacts", "doc")
                     Text("Projects").font(.caption).foregroundStyle(.secondary).padding(.top, 16)
-                    row("iMatch", "circle.fill")
+                    row("iMaple", "circle.fill")
                     row("CRM", "circle.fill")
                     Text("Machines").font(.caption).foregroundStyle(.secondary).padding(.top, 16)
                     row("Servers", "server.rack")

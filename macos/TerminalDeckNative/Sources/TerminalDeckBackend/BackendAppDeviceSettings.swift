@@ -141,7 +141,7 @@ public struct BackendAppDeviceSettings: Sendable {
             for write in [["AppleLanguages", "-array", code], ["AppleLocale", "-string", code.replacingOccurrences(of: "-", with: "_")]] {
                 try await apps.simctl(["spawn", udid, "defaults", "write", "Apple Global Domain"] + write, "The language could not be changed.", timeout: 20_000)
             }
-            return "language \(code): an app takes it when it starts again (devices_open_app with restart), the phone's own screens after devices_shutdown and devices_open"
+            return "language \(code): an app takes it when it starts again (devices_open_app with restart), the phone's own screens after a restart (the command xcrun simctl shutdown \(udid), then devices_open)"
         }
         guard let app else { throw S.refused("On Android the language is set for one app: say which (app).") }
         try await apps.adb(["shell", "cmd", "locale", "set-app-locales", try BackendAppDeviceApps.identifier(app), "--locales", code],

@@ -9,6 +9,14 @@ public enum CloudCodeBackupPackage {
     public let repositories: [String]
     public let sourceDigest: String
     public let excluded: [String]
+    /// Checkouts of which only the files are in this copy, not the commits, branches and stashes.
+    public var withoutHistory: Int { excluded.filter { $0.hasSuffix(historyMark) }.count }
+  }
+  private static let historyMark = ":partial-history"
+  /// The one line about them, for the page and the tools: "1 folder saved without its history"; nil when there is none.
+  public static func historyLine(_ folders: Int) -> String? {
+    guard folders > 0 else { return nil }
+    return folders == 1 ? "1 folder saved without its history" : "\(folders) folders saved without their history"
   }
   /// In `Description.excluded`: "<worktree>:unchanged-worktree-files:<commit>:<branch, empty without one>:<its repository>".
   private static let worktreeMark = ":unchanged-worktree-files:"
@@ -27,7 +35,7 @@ public enum CloudCodeBackupPackage {
     let tracked: Set<String>
     /// By their path in the folder; `main` is the path of the repository they belong to.
     let linked: [String: Linked]
-    /// Checkouts without a whole history on this Mac (a shallow clone, a worktree whose repository is gone): their files
+    /// Checkouts without a whole history on this Mac (a shallow or partial clone, a worktree whose repository is gone): their files
     /// are copied, their history is not. One such folder must not stop the whole project.
     let plain: Set<String>
     struct Linked: Equatable, Sendable {
@@ -43,10 +51,14 @@ public enum CloudCodeBackupPackage {
     let root = try CloudBackupDirectory(path: source.path)
     var own = Set<String>(), pointers: [String] = [], plain = Set<String>(), rootIsCheckout = false
     func partial(_ common: CloudBackupDirectory) -> Bool {
-      ["shallow", "objects/info/alternates"].contains { path in
+      let marked = ["shallow", "objects/info/alternates"].contains { path in
         guard let (folder, name) = try? common.parent(of: path) else { return false }
         return (try? folder.infoIfPresent(name)) != nil
       }
+      if marked { return true }
+      // A clone made with `--filter` fetches old file contents only when asked for; git marks its packs.
+      guard let packs = try? common.parent(of: "objects/pack/pack").0, let names = try? packs.names() else { return false }
+      return names.contains { $0.hasSuffix(".promisor") }
     }
     func visit(_ folder: CloudBackupDirectory, prefix: String, depth: Int) throws {
       guard depth < 128 else { throw CloudBackupError.limitExceeded }
@@ -365,7 +377,7 @@ public enum CloudCodeBackupPackage {
         let info = try folder.info(name), kind = info.st_mode & S_IFMT
         if name == ".git" {
           guard kind == S_IFDIR || kind == S_IFREG else { throw CloudBackupError.unsafePath }
-          if leaving?.plain.contains(prefix) == true { excluded.append(path + ":partial-history"); continue }
+          if leaving?.plain.contains(prefix) == true { excluded.append(path + historyMark); continue }
           repositories.append(prefix)
           // Git metadata participates in change detection, but never in the work copy.
           add(path + ":" + CloudBackupDirectory.fingerprint(info))

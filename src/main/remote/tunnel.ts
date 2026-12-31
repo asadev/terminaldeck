@@ -77,7 +77,7 @@ import {
  * page with nothing anywhere saying why. A port that is listed and unreachable
  * is worse than one that is not listed.
  *
- * Measured on `desktop-ddgmncv`, not reasoned about:
+ * Measured on `desktop-example`, not reasoned about:
  *
  *     listening {"address":"::1","family":"IPv6","port":5199}
  *     TCP    [::1]:5199    [::]:0    LISTENING    22200

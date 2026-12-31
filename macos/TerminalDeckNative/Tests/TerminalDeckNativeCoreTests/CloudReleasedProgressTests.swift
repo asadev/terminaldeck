@@ -39,6 +39,13 @@ struct CloudReleasedProgressTests {
     let partial = try CloudReleasedProgress.Measurement(kind: .seats, here: 0)
     #expect(CloudReleasedProgress.rows([partial], caughtUp: true)[1].state == .coming)
   }
+  @Test func aNoteIsSaidBesideTheNumberAndHoldsNothing() throws {
+    let m = try CloudReleasedProgress.Measurement(kind: .code, here: 4, complete: true, note: "1 folder saved without its history")
+    let row = try #require(CloudReleasedProgress.rows([m], caughtUp: true).first { $0.kind == .code })
+    #expect(row.state == .here)
+    #expect(row.text == "4 here · 1 folder saved without its history")
+    #expect(row.wireValue["line"] == .string(row.text))
+  }
   @Test func switchOffIsNotArrivalAndDoesNotExposeStaleCounts() throws {
     let m = try CloudReleasedProgress.Measurement(kind: .seats, here: 4, complete: true)
     let row = CloudReleasedProgress.rows([m], caughtUp: true, disabled: [.seats])[1]

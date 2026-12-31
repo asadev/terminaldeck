@@ -29,7 +29,7 @@ final class MacRemoteUITests: XCTestCase {
         .object([.init("machines", .array([.object([.init("id", .string("reach-fixture")), .init("name", .string("Fixture MacBook"))])])),
             .init("links", .array([.object([.init("id", .string("reach-fixture")), .init("machine", .string(CloudLiveUseUITests.ref)), .init("state", .string("online")),
                 .init("sessions", .array([
-                    .object([.init("id", .string("p1")), .init("tab", .string("tab-1")), .init("title", .string("Deck Dev")), .init("cwd", .string("/fixture/work")), .init("provider", .string("claude")), .init("status", .string("idle"))]),
+                    .object([.init("id", .string("p1")), .init("tab", .string("tab-1")), .init("title", .string("Deck Lab")), .init("cwd", .string("/fixture/work")), .init("provider", .string("claude")), .init("status", .string("idle"))]),
                     .object([.init("id", .string("c9")), .init("tab", .string("tab-9")), .init("title", .string("Chat on MacBook")), .init("cwd", .string("/fixture/work")), .init("provider", .string("codex")), .init("status", .string("idle")), .init("chat", .bool(true))])]))])]))])
     }
     private func connect(_ calls: Calls) async throws {
@@ -102,7 +102,7 @@ final class MacRemoteUITests: XCTestCase {
         let calls = Calls(); try await connect(calls)
         let terminal = NativeTerminalSession(target: .machine(machineId: "reach-fixture", sessionId: "p1"))
         defer { terminal.shutDown() }
-        await wait { terminal.info?.title == "Deck Dev" && !terminal.ended }
+        await wait { terminal.info?.title == "Deck Lab" && !terminal.ended }
         func output(_ text: String, reset: Bool = false, replay: Bool = false) async throws {
             try await graph.registry.publish("machines:output", arguments: [.object([.init("machineId", .string("reach-fixture")), .init("sessionId", .string("p1")),
                 .init("data", .string(text)), .init("reset", .bool(reset)), .init("replay", .bool(replay))])])

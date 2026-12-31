@@ -192,11 +192,18 @@ public struct BackendAppDeviceApps: Sendable {
     /// Android's own input command: a double tap and hold-then-drag. It has no second finger.
     func gesture(_ gesture: BackendAppDeviceGesture) async throws {
         guard serial != nil else { throw S.refused("The simulator's input helper is not ready, so nothing was sent. Open the device (devices_open) and try again.") }
-        let measured = try await adb(["shell", "wm", "size"], "The phone's screen could not be measured.", timeout: 8_000, reads: true)
-        let turned = try await adb(["shell", "dumpsys", "input"], "The phone's screen could not be measured.", timeout: 8_000, reads: true)
-        guard let size = BackendAppDeviceAndroidParsing.size(measured) else { throw S.refused("The phone's screen could not be measured. Nothing was sent.") }
-        let wide = (BackendAppDeviceAndroidParsing.rotation(turned) ?? 0) % 2 == 1
-        let width = Double(wide ? size.height : size.width), height = Double(wide ? size.width : size.height)
+        let failed = "The phone's screen could not be measured."
+        let width: Double, height: Double
+        if let now = try? await adb(["shell", BackendAppDeviceAndroidParsing.screenQuestion], failed, timeout: 8_000, reads: true),
+           let shown = BackendAppDeviceAndroidParsing.screen(now) {
+            (width, height) = (Double(shown.width), Double(shown.height))
+        } else {
+            let measured = try await adb(["shell", "wm", "size"], failed, timeout: 8_000, reads: true)
+            let turned = try await adb(["shell", "dumpsys", "input"], failed, timeout: 8_000, reads: true)
+            guard let size = BackendAppDeviceAndroidParsing.size(measured) else { throw S.refused(failed + " Nothing was sent.") }
+            let wide = (BackendAppDeviceAndroidParsing.rotation(turned) ?? 0) % 2 == 1
+            (width, height) = (Double(wide ? size.height : size.width), Double(wide ? size.width : size.height))
+        }
         func place(_ x: Double, _ y: Double) -> [String] { [String(Int(x * (width - 1))), String(Int(y * (height - 1)))] }
         switch gesture {
         case let .doubleTap(x, y):

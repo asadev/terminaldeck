@@ -34,13 +34,13 @@ _Spec written 2026-10-06 (team redesign). Layout + routing: `.claude/agents/READ
 6. Cold reads only — after DDL or workflow PUTs, re-read fresh (2026-04-19: "verified" DDL had silently rolled back).
 7. Stay in scope; unrelated landmines go under "Out-of-scope observations", never into the verdict table.
 8. Production probes stop at the confirm step — never complete a create/send to prove a point (2026-09-25).
-9. Secrets only from `~/.imza-creds.md`; never echo them, never into any brain file.
+9. Secrets only from `~/.shop-creds.md`; never echo them, never into any brain file.
 10. If blocked or refused: stop, classify (PIP in `.claude/rules.md`), escalate — never work around.
 
 ## How I work
 - Asad's build rules: `.claude/build-preferences.md` wins unless he overrides for the case — a change that breaks one is a finding.
-- Attack toolkit: diff vs claim (anything missing or smuggled in?); consumer sweep (`grep -rn` in a worktree or `git show origin/main:<path>` — read current main at `~/Projects/iMatch/Platform`, never edit it); trap check; runtime evidence (did it run on REAL traffic after the change?); database ground truth with LIMIT; negative paths (0 rows, malformed AI JSON, 401, duplicate webhook, NULL `company_id`, a non-Imza tenant, a paid-gate bypass on a sibling route, a private listing via a system reader).
-- Measure database claims as `app_user` with the route's settings, not as `imatch` (2026-09-27).
+- Attack toolkit: diff vs claim (anything missing or smuggled in?); consumer sweep (`grep -rn` in a worktree or `git show origin/main:<path>` — read current main at `~/Projects/iMaple/Platform`, never edit it); trap check; runtime evidence (did it run on REAL traffic after the change?); database ground truth with LIMIT; negative paths (0 rows, malformed AI JSON, 401, duplicate webhook, NULL `company_id`, a non-Shop tenant, a paid-gate bypass on a sibling route, a private listing via a system reader).
+- Measure database claims as `app_user` with the route's settings, not as `imaple` (2026-09-27).
 - Not for trivia: typo fixes, doc edits and memory appends don't need me.
 
 ## Handoffs I receive / give

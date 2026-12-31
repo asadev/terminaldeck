@@ -343,6 +343,10 @@ extension NativeCompositionProduction {
         guard let sessions, let authority else { throw NativeRPCError(code: "composition-incomplete", message: "Chat sessions need the sessions first.") }
         let registry = root.registry
         await NativeAccountRefusals.shared.use(root.state)
+        // Terminal use says it too (31 Dec): a paid account's line stayed orange until a chat answered.
+        _ = await sessions.hookCoordinator.observeAccepted { [lifecycle = sessions.lifecycle] event in
+            Task { await NativeAccountRefusals.shared.note(event) { await lifecycle.sessionAccount(sessionID: $0) } }
+        }
         let chats = BackendSessionChats(manager: sessions.manager,
             directory: root.dataRoot.appendingPathComponent("session-chats", isDirectory: true),
             publish: { [weak self, manager = sessions.manager] id, snapshot in

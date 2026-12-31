@@ -375,10 +375,10 @@ describe('accountRail', () => {
      * `accountsWorthShowing` suppresses the whole column when every row would
      * say the same thing. The mechanism was still live underneath it.
      */
-    const rail = accountRail(own, parseSignIn({ state: 'signed-in', account: 'app.imatch.ae@gmail.com' }))
+    const rail = accountRail(own, parseSignIn({ state: 'signed-in', account: 'first.login@example.com' }))
     expect(rail.short).toBeNull()
     // Said in full where there is room to say it, and only there.
-    expect(rail.note).toBe('signed in as app.imatch.ae@gmail.com')
+    expect(rail.note).toBe('signed in as first.login@example.com')
   })
 
   it('keeps a name a person chose, which is what a second account has', () => {
@@ -448,7 +448,7 @@ describe('accountRail', () => {
       parseSignIn({ state: 'unknown' }),
       parseSignIn({ state: 'signed-out' }),
       parseSignIn({ state: 'signed-in' }),
-      parseSignIn({ state: 'signed-in', account: 'app.imatch.ae@gmail.com' }),
+      parseSignIn({ state: 'signed-in', account: 'first.login@example.com' }),
       parseSignIn({ state: 'signed-in', account: '@example.com' }),
       parseSignIn({ state: 'signed-out', account: 'a@b.com' }),
     ]

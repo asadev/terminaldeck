@@ -2,7 +2,7 @@ import XCTest
 import Darwin
 @testable import TerminalDeckNativeCore
 
-/// Claude Code's sign-in renewal must never be cut by a stop (saba-pc 1 Nov; this Mac 28 Oct).
+/// Claude Code's sign-in renewal must never be cut by a stop (test-pc 1 Nov; this Mac 28 Oct).
 final class NativeSignInRenewalTests: XCTestCase {
     private var root: URL!
     private var folder: String { root.appendingPathComponent(".claude").path }

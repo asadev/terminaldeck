@@ -184,7 +184,7 @@ export interface UsageReport {
    * only near one or when `/usage` is run — and a surface that can only name an
    * account by reading one off a reading is a surface that says "not reported"
    * without ever saying by whom. "Nothing has been reported for
-   * app.imatch.ae@gmail.com" and "nothing has been reported" are different
+   * first.login@example.com" and "nothing has been reported" are different
    * sentences, and only the first can be checked against the account chip
    * sitting next to it.
    *

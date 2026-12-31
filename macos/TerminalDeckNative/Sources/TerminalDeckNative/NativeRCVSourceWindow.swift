@@ -278,7 +278,7 @@ struct NativeRCVSourceSettingsView: View {
             }
             if view.id == "terminaldeck.tasks" {
                 Section {
-                    Text("Tasks from your CRM (iMatch and iLoop CRM projects) arrive here through the CRM’s task link: what each one carried and the task it became. Another task system can send to a source of its own (Add source → CRM).")
+                    Text("Tasks from your CRM arrive here through the CRM’s task link: what each one carried and the task it became. Another task system can send to a source of its own (Add source → CRM).")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }

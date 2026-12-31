@@ -223,13 +223,13 @@ final class WorkingTurnTests: XCTestCase, @unchecked Sendable {
         try await store.setValue("0", key: DeckMemoryFlowKeys.tidyOn, owner: nil)
         var dependencies = DeckMemoryFlowEngine.Dependencies(store: { DeckMemoryFlowStoreAdapter(store) }, clock: BackendTaskTimers.realClock,
             stateFile: .init(url: base.appendingPathComponent("flow.json")), runner: DeckMemoryFlowTests.Runner([]), installedAIs: { ["claude"] })
-        dependencies.stamp = { id in DeckMemoryStamp(owner: .lead("imatch"), project: "imatch", session: id, agent: "claude") }
+        dependencies.stamp = { id in DeckMemoryStamp(owner: .lead("imaple"), project: "imaple", session: id, agent: "claude") }
         let engine = DeckMemoryFlowEngine(dependencies)
         await engine.start()
         defer { Task { await engine.stop(); await store.close() } }
 
         try await withLifecycle(provider: "claude", script: Self.claudeScreen, engine: engine) { lifecycle, id, recorder in
-            engine.post(.sessionSeen(.init(id: id, title: "Deck Dev", provider: "claude", project: "imatch")))
+            engine.post(.sessionSeen(.init(id: id, title: "Deck Lab", provider: "claude", project: "imaple")))
             // Behind the session host the hooks arrive this way (BackendSessionTurnFeed), in order.
             let feed = BackendSessionTurnFeed(lifecycle)
             feed.post(Self.hook("SessionStart", id))
@@ -420,7 +420,7 @@ final class WorkingTurnTests: XCTestCase, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: base) }
         let store = try await DeckMemoryStore.open(root: base.appendingPathComponent("memory"), dataRoot: base.appendingPathComponent("data"),
                                                    embedder: nil, watch: false, now: { Date() })
-        let stamp = DeckMemoryStamp(owner: .lead("imatch"), project: "imatch", session: "s1")
+        let stamp = DeckMemoryStamp(owner: .lead("imaple"), project: "imaple", session: "s1")
         for step in 0..<8 { _ = try await store.updateBoard(.init(id: "session:s1", kind: .session, stamp: stamp, doing: "step \(step)")) }
         let newest = try await store.boardChanges(since: .distantPast, owner: nil, limit: 3)
         XCTAssertEqual(newest.map(\.row.doing), ["step 5", "step 6", "step 7"], "the newest three, oldest first")
@@ -436,7 +436,7 @@ final class WorkingTurnTests: XCTestCase, @unchecked Sendable {
     /// none of the signs the screen reader knows, the prompt above a footer; nothing at all once the turn ends.
     static let claudeScreen = #"""
     stty -echo
-    draw() { printf '\033[H\033[2J%s\r\n\r\n  ❯ \r\n  ────\r\n  ⏵⏵ auto mode on (shift+tab to cycle)\r\n  Opus 5 · ctx 12 percent\r\n  ~/Deck Dev main\r\n  2 background tasks\r\n  Tip: /tui fullscreen\r\n' "$1"; }
+    draw() { printf '\033[H\033[2J%s\r\n\r\n  ❯ \r\n  ────\r\n  ⏵⏵ auto mode on (shift+tab to cycle)\r\n  Opus 5 · ctx 12 percent\r\n  ~/Deck Lab main\r\n  2 background tasks\r\n  Tip: /tui fullscreen\r\n' "$1"; }
     draw "Ready."
     while IFS= read -r line; do
       case "$line" in
@@ -457,7 +457,7 @@ final class WorkingTurnTests: XCTestCase, @unchecked Sendable {
     /// Codex's screen, enough of it: a working line every 0.1 s, then its approval question, which waits for a key.
     static let codexScreen = #"""
     stty -echo
-    draw() { printf '\033[H\033[2J%b\r\n\r\n› \r\n  gpt-6.1-sol · ~/Deck Dev\r\n' "$1"; }
+    draw() { printf '\033[H\033[2J%b\r\n\r\n› \r\n  gpt-6.1-sol · ~/Deck Lab\r\n' "$1"; }
     draw "Ready."
     while IFS= read -r line; do
       case "$line" in

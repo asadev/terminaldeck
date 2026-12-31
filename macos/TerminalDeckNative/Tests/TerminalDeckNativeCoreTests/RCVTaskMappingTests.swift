@@ -17,7 +17,7 @@ struct RCVTaskMappingTests {
         }
         #expect(fields.custom.first { $0.label == "URL" }?.kind == "website")
         #expect(fields.custom.first { $0.label == "Budget" }?.value == "AED 2,500,000", "a CRM custom field keeps its own label and shown value")
-        #expect(fields.custom.first { $0.label == "Attachments" }?.value.contains("valuation.pdf (https://app.iloop.ae/f/a1)") == true, "attachments arrive as links")
+        #expect(fields.custom.first { $0.label == "Attachments" }?.value.contains("valuation.pdf (https://app.example.com/f/a1)") == true, "attachments arrive as links")
         // The preset reads everything the sample carries: nothing is left unread.
         let preview = RCVFieldPreview.build(mapping: RCVPresets.crmTasksMapping, body: Data(RCVPresets.crmTasksSample.utf8), basis: "sample")
         #expect(preview.unmapped.isEmpty, "unread: \(preview.unmapped.map(\.path))")

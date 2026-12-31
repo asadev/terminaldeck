@@ -70,6 +70,9 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     var cloudReadinessFiles: Set<String> = []
     var cloudResolverGeneration = 0
     var cloudReadinessKept: (stamp: DeckMemoryCloudCheckStamp, value: CloudVerification)?
+    /// The progress line's four numbers and what they rest on (`cloudPlacementNumbers`).
+    var cloudPlacementKept: (stamp: DeckMemoryCloudCheckStamp, bin: DeckMemoryFileStamp?, at: Date, numbers: (here: Int, coming: Int, missing: Int, verified: Bool))?
+    var cloudPlacementReads = 0
     var cloudReleaseKept: (stamp: DeckMemoryCloudCheckStamp, value: DeckMemoryCloudRelease)?
     var cloudReadinessPasses = 0, cloudPlacementPasses = 0, cloudHeadWalks = 0
     /// Y1 (13 Nov): one release of waiting project memory at a time; a call that lands while one runs makes it go
@@ -236,12 +239,13 @@ public actor DeckMemoryStore: DeckMemoryStoring {
     // MARK: Small helpers
 
     func url(_ relative: String) -> URL { root.appendingPathComponent(relative) }
-    func post(_ area: DeckMemoryChange.Area, _ owner: DeckMemoryOwner? = nil, _ ref: String? = nil) {
+    /// `file`: the one file this save wrote, when it wrote no other. Without it the owner's folder is looked at.
+    func post(_ area: DeckMemoryChange.Area, _ owner: DeckMemoryOwner? = nil, _ ref: String? = nil, file: String? = nil) {
         // M1: a write that the capture guard had to retry without Cloud is noticed here; memory itself already succeeded.
         if cloudMemoryEnabled, db.captureLost != nil { cloudNoticeCaptureLoss() }
         if cloudMemoryEnabled, ![DeckMemoryChange.Area.diary, .board, .questions, .settings].contains(area) {
             // Only the changed seat's folder (or template) is looked at; anything else is left to the bounded reconcile (finding 12).
-            cloudCaptureAfterSave(area, owner, ref)
+            cloudCaptureAfterSave(area, owner, ref, file: file)
         }
         hub.post(.init(area: area, owner: owner, ref: ref, at: now()))
     }

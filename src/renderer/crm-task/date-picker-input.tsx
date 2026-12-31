@@ -126,7 +126,7 @@ export function DatePickerInput({
   // flip + shift so the popover never escapes the viewport — and
   // critically, doesn't bleed BACKWARDS over preceding form fields.
   //
-  // 2026-05-23 fix — Haji reported the calendar "opens wherever I
+  // 2026-05-23 fix — A colleague reported the calendar "opens wherever I
   // click" with a screenshot showing the popover covering the
   // adjacent UNIT NO column. Root cause: the previous algorithm
   // right-aligned to the trigger (`left = rect.right - POPOVER_W`),

@@ -15,6 +15,30 @@ struct RNMHootSettingsMigrationTests {
         #expect(plan.values["appearance.theme"] == old["appearance.theme"])
     }
 
+    /// 31 Dec: the data folder moved to another disk and left a link; the saved folder still names it through the link.
+    @Test func ownFolderSavedThroughTheDataFoldersLinkFollowsAndOthersStay() throws {
+        let files = FileManager.default
+        let root = URL(fileURLWithPath: "/private/tmp/HootHomeLink-" + UUID().uuidString), data = root.appendingPathComponent("disk/data").path
+        defer { try? files.removeItem(at: root) }
+        for one in ["/hoot/work", "/routines"] { try files.createDirectory(atPath: data + one, withIntermediateDirectories: true) }
+        try files.createDirectory(atPath: root.path + "/project", withIntermediateDirectories: true)
+        let link = root.path + "/link"
+        try files.createSymbolicLink(atPath: link, withDestinationPath: data)
+        try files.createSymbolicLink(atPath: data + "/hoot/out", withDestinationPath: root.path + "/project")
+        try files.createSymbolicLink(atPath: root.path + "/mine", withDestinationPath: data + "/hoot/work")
+        func home(_ key: String, _ saved: String) -> String? {
+            RNMHootSettingsMigration.plan(values: .object([.init(key, .string(saved))]),
+                legacyDefaultHome: data + "/copilot", hootDefaultHome: data + "/hoot").values["hoot.home"].string
+        }
+        #expect(home("copilot.home", link + "/copilot") == data + "/hoot")
+        #expect(home("copilot.home", link + "/copilot/work") == data + "/hoot/work")
+        #expect(home("hoot.home", link + "/hoot") == data + "/hoot")
+        for kept in [root.path + "/project", root.path + "/mine", link + "/routines", link + "/hoot/out",
+                     link + "/routines/../copilot", data + "/hoot/work"] {
+            #expect(home("hoot.home", kept) == kept)
+        }
+    }
+
     @Test func explicitNewFalseAndEmptyHomeWinOverLegacyValues() {
         let old: NativeRPCValue = .object([.init("copilot.home", .string("/legacy")),
             .init("hoot.home", .string("")), .init("copilot.interactive", .bool(true)),

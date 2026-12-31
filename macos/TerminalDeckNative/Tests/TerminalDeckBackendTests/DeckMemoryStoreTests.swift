@@ -28,7 +28,7 @@ private struct DeckMemoryTestEmbedder: DeckMemoryEmbedding {
 
 final class DeckMemoryStoreTests: XCTestCase {
     private var folders: [URL] = []
-    private let iosSeat = DeckMemoryOwner.role(project: "imatch", role: "ios")
+    private let iosSeat = DeckMemoryOwner.role(project: "imaple", role: "ios")
 
     override func tearDown() async throws {
         for folder in folders { try? FileManager.default.removeItem(at: folder) }
@@ -130,10 +130,10 @@ final class DeckMemoryStoreTests: XCTestCase {
     }
 
     func testOwnerSpellings() {
-        XCTAssertEqual(iosSeat.key, "role:imatch/ios")
-        XCTAssertEqual(iosSeat.folder, "projects/imatch/roles/ios")
-        XCTAssertEqual(DeckMemoryOwner(key: "role:imatch/ios"), iosSeat)
-        XCTAssertEqual(DeckMemoryOwner(folder: "projects/imatch/roles/ios"), iosSeat)
+        XCTAssertEqual(iosSeat.key, "role:imaple/ios")
+        XCTAssertEqual(iosSeat.folder, "projects/imaple/roles/ios")
+        XCTAssertEqual(DeckMemoryOwner(key: "role:imaple/ios"), iosSeat)
+        XCTAssertEqual(DeckMemoryOwner(folder: "projects/imaple/roles/ios"), iosSeat)
         XCTAssertEqual(DeckMemoryOwner("roles/writer"), .role(project: nil, role: "writer"))
         XCTAssertEqual(DeckMemoryOwner("projects/crm/lead"), .lead("crm"))
         XCTAssertEqual(DeckMemoryOwner(key: "agent:old-one"), .role(project: nil, role: "old-one"))
@@ -194,15 +194,15 @@ final class DeckMemoryStoreTests: XCTestCase {
     func testEveryNoteAndDiaryRowCarriesTheAppsLabels() async throws {
         let (store, root, _) = try await open()
         let stamp = DeckMemoryStamp(owner: iosSeat, session: "sess-1", agent: "hire-1", hand: 2, job: "fix-login-crash")
-        XCTAssertEqual(stamp.project, "imatch")
+        XCTAssertEqual(stamp.project, "imaple")
         let note = try await store.addNote(.init(title: "Login crash cause", body: "A nil token after resume.", type: .result, stamp: stamp, source: "helper"))
-        XCTAssertEqual(note.labels.owner, iosSeat); XCTAssertEqual(note.labels.category, .agent); XCTAssertEqual(note.labels.seat, "role:imatch/ios")
-        XCTAssertEqual(note.labels.project, "imatch"); XCTAssertEqual(note.labels.session, "sess-1"); XCTAssertEqual(note.labels.hire, "hire-1")
+        XCTAssertEqual(note.labels.owner, iosSeat); XCTAssertEqual(note.labels.category, .agent); XCTAssertEqual(note.labels.seat, "role:imaple/ios")
+        XCTAssertEqual(note.labels.project, "imaple"); XCTAssertEqual(note.labels.session, "sess-1"); XCTAssertEqual(note.labels.hire, "hire-1")
         XCTAssertEqual(note.labels.hand, 2); XCTAssertEqual(note.labels.job, "fix-login-crash"); XCTAssertEqual(note.labels.type, "result")
         XCTAssertEqual(note.type, .result); XCTAssertEqual(note.source, "helper")
-        XCTAssertTrue(note.path.hasPrefix("projects/imatch/roles/ios/notes/"))
+        XCTAssertTrue(note.path.hasPrefix("projects/imaple/roles/ios/notes/"))
         let text = read(root, note.path)
-        for line in ["id: " + note.id, "type: result", "seat: role:imatch/ios", "category: agent", "project: imatch", "session: sess-1", "hand: 2", "job: fix-login-crash", "hire: hire-1", "source: helper"] {
+        for line in ["id: " + note.id, "type: result", "seat: role:imaple/ios", "category: agent", "project: imaple", "session: sess-1", "hand: 2", "job: fix-login-crash", "hire: hire-1", "source: helper"] {
             XCTAssertTrue(text.contains(line + "\n"), line)
         }
         XCTAssertTrue(text.contains("date: " + DeckMemoryFiles.stamp(note.labels.date)))
@@ -230,7 +230,7 @@ final class DeckMemoryStoreTests: XCTestCase {
         let seats = try await store.owners()
         let seat = try XCTUnwrap(seats.first { $0.owner == iosSeat })
         XCTAssertEqual(seat.name, "iOS developer"); XCTAssertTrue(seat.hasMemory); XCTAssertEqual(seat.notes, 1); XCTAssertEqual(seat.category, .agent)
-        XCTAssertTrue(seats.contains { $0.owner == .project("imatch") })
+        XCTAssertTrue(seats.contains { $0.owner == .project("imaple") })
         await store.close()
     }
 
@@ -314,7 +314,7 @@ final class DeckMemoryStoreTests: XCTestCase {
         let other = try await store.updateBoard(.init(id: "session:s2", kind: .session, stamp: .init(owner: .lead("crm"), session: "s2"), doing: "planning"))
         XCTAssertEqual(other.labels.project, "crm")
         let all = try await store.board(.init(owner: .hoot)), mine = try await store.board(.init(owner: iosSeat))
-        let project = try await store.board(.init(owner: .lead("imatch"))), waiting = try await store.board(.init(waitingOnly: true))
+        let project = try await store.board(.init(owner: .lead("imaple"))), waiting = try await store.board(.init(waitingOnly: true))
         XCTAssertEqual(all.count, 2); XCTAssertEqual(mine.map(\.id), [id]); XCTAssertEqual(project.map(\.id), [id]); XCTAssertEqual(waiting.map(\.id), [id])
         _ = try await store.archiveBoardRow(id: id)
         let left = try await store.board(.init()), kept = try await store.board(.init(includeArchived: true))
@@ -397,7 +397,7 @@ final class DeckMemoryStoreTests: XCTestCase {
         XCTAssertEqual(diary.hits.map(\.ref), [String(said.id)]); XCTAssertEqual(diary.hits.first?.labels.session, "hoot")
         let scoped = try await store.search(.init("login", owner: .hoot, mode: .words)), seat = try await store.search(.init("login", owner: iosSeat, mode: .words))
         XCTAssertTrue(scoped.hits.isEmpty); XCTAssertEqual(seat.hits.count, 1)
-        let whole = try await store.search(.init("login", project: "imatch", mode: .words))
+        let whole = try await store.search(.init("login", project: "imaple", mode: .words))
         XCTAssertEqual(whole.hits.count, 1)
 
         // "released" is in neither text; the meaning is.
@@ -493,7 +493,7 @@ final class DeckMemoryStoreTests: XCTestCase {
         let shared = try await store.updateTopic(iosSeat, title: "Release train", body: "Next build Friday.", stamp: nil)
         XCTAssertEqual(first.id, "fix-login-crash"); XCTAssertEqual(second.id, "dark-mode"); XCTAssertEqual(shared.id, "release-train")
         XCTAssertEqual(first.job, "fix-login-crash"); XCTAssertNil(shared.job)
-        XCTAssertTrue(exists(root, "projects/imatch/roles/ios/topics/fix-login-crash.md")); XCTAssertTrue(exists(root, "projects/imatch/roles/ios/topics/dark-mode.md"))
+        XCTAssertTrue(exists(root, "projects/imaple/roles/ios/topics/fix-login-crash.md")); XCTAssertTrue(exists(root, "projects/imaple/roles/ios/topics/dark-mode.md"))
         let again = try await store.updateTopic(iosSeat, title: "Where we are", body: "Fix written, testing.", stamp: one)
         XCTAssertEqual(again.id, first.id); XCTAssertEqual(again.body, "Fix written, testing.")
         let other = try await store.topic(iosSeat, id: "dark-mode")
@@ -512,7 +512,7 @@ final class DeckMemoryStoreTests: XCTestCase {
 
     func testAHelperSeatFoldsBackIntoItsParent() async throws {
         let (store, root, _) = try await open()
-        let helper = DeckMemoryOwner.role(project: "imatch", role: "ios--helper-1")
+        let helper = DeckMemoryOwner.role(project: "imaple", role: "ios--helper-1")
         _ = try await store.ensureOwner(iosSeat, name: "iOS developer")
         let made = try await store.ensureOwner(helper, name: "Helper 1", parent: iosSeat)
         XCTAssertEqual(made.parent, iosSeat); XCTAssertTrue(made.isHelper)
@@ -525,8 +525,8 @@ final class DeckMemoryStoreTests: XCTestCase {
         XCTAssertEqual(report.into, iosSeat); XCTAssertEqual(report.notes, 2); XCTAssertEqual(report.topics, 1)
         let afterFold = try await store.note(id: note.id)
         let moved = try XCTUnwrap(afterFold)
-        XCTAssertEqual(moved.labels.owner, iosSeat); XCTAssertTrue(moved.path.hasPrefix("projects/imatch/roles/ios/notes/")); XCTAssertEqual(moved.labels.job, "icons")
-        XCTAssertTrue(read(root, moved.path).contains("folded_from: role:imatch/ios--helper-1"))
+        XCTAssertEqual(moved.labels.owner, iosSeat); XCTAssertTrue(moved.path.hasPrefix("projects/imaple/roles/ios/notes/")); XCTAssertEqual(moved.labels.job, "icons")
+        XCTAssertTrue(read(root, moved.path).contains("folded_from: role:imaple/ios--helper-1"))
         let stillArchived = try await store.note(id: old.id)
         XCTAssertEqual(stillArchived?.isArchived, true); XCTAssertEqual(stillArchived?.labels.owner, iosSeat)
         let topics = try await store.topics(iosSeat, job: "icons", includeClosed: false)
@@ -816,7 +816,7 @@ final class DeckMemoryStoreTests: XCTestCase {
         let (store, _, _) = try await open()
         _ = try await store.ensureOwner(iosSeat, name: "iOS developer")
         _ = try await store.saveCard(iosSeat, text: "# iOS developer\n\n## Top rules\n- Never touch a simulator you did not boot.\n\n## Notes\n" + String(repeating: "Own detail line.\n", count: 40))
-        _ = try await store.saveCard(.project("imatch"), text: "# iMatch\n\n" + String(repeating: "Project detail line.\n", count: 60))
+        _ = try await store.saveCard(.project("imaple"), text: "# iMaple\n\n" + String(repeating: "Project detail line.\n", count: 60))
         for index in 1...6 { _ = try await store.updateTopic(iosSeat, title: "Topic \(index)", body: String(repeating: "Where topic \(index) stands. ", count: 30), stamp: nil) }
         for index in 1...20 {
             _ = try await store.updateBoard(.init(id: "session:b\(index)", kind: .session, stamp: .init(owner: iosSeat, session: "b\(index)"),
@@ -1228,7 +1228,7 @@ final class DeckMemoryStoreTests: XCTestCase {
 
     func testADiarySearchHitNamesWhoReallyWroteIt() async throws {
         let (store, _, _) = try await open()
-        let seat = DeckMemoryOwner.role(project: "imatch", role: "ios")
+        let seat = DeckMemoryOwner.role(project: "imaple", role: "ios")
         _ = try await store.appendDiary(.init(stamp: .hoot, role: .user, text: "lantern check one: typed by the person", author: .person))
         _ = try await store.appendDiary(.init(stamp: .hoot, role: .user, text: "lantern check two: sent by a builder's test from code", meta: ["source": "dev-test"], author: .tool))
         _ = try await store.appendDiary(.init(stamp: .hoot, role: .user, text: "lantern check three: Hoot asking a session", author: .orchestrator))
@@ -1262,7 +1262,7 @@ final class DeckMemoryStoreTests: XCTestCase {
     func testACompoundQuestionGetsTheBestAnswerToEachPart() async throws {
         XCTAssertEqual(DeckMemoryStore.questionParts("what is waiting on Asad for Vishal and when were the CRM questions answered"),
                        ["what is waiting on Asad for Vishal", "when were the CRM questions answered"])
-        XCTAssertEqual(DeckMemoryStore.questionParts("who leads CRM, and who leads iMatch?"), ["who leads CRM", "who leads iMatch"])
+        XCTAssertEqual(DeckMemoryStore.questionParts("who leads CRM, and who leads iMaple?"), ["who leads CRM", "who leads iMaple"])
         XCTAssertEqual(DeckMemoryStore.questionParts("can we sign and upload iOS builds without him"), [], "a part with one real word is not a part")
         XCTAssertEqual(DeckMemoryStore.questionParts("which colour for the primary action"), [])
         let (store, _, _) = try await open()

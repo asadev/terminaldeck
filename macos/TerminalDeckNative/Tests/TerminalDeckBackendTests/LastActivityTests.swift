@@ -95,7 +95,7 @@ final class LastActivityTests: XCTestCase {
         XCTAssertEqual(next.get("s1")?[NativeOpenSessionLedger.activityKey].number, 50, "kept across a restart")
     }
 
-    /// 2 Nov (item 65): his iPresent and iMatch Backend sessions had their last turns on 1 Nov before the install
+    /// 2 Nov (item 65): two other projects' sessions had their last turns on 1 Nov before the install
     /// that started keeping the time, so the phone showed their start ("2d ago"). Such a session reads its last
     /// real turn from its own transcript; a resume that only touches the file or adds other entries does not count.
     func testASessionWithNoKeptTimeReadsItsLastTurnFromItsOwnTranscript() throws {

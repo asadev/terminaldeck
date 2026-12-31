@@ -6,7 +6,7 @@ import TerminalDeckNativeCore
 public struct BackendRCVTaskArrival: Sendable {
     /// task.created, task.assigned, task.comment, task.changed, task.cancelled …
     public var kind: String
-    /// Who sent it, in words ("iLoop CRM").
+    /// Who sent it, in words ("iLeaf CRM").
     public var from: String
     public var title: String?
     /// The link's own input, as it arrived (the mapping reads it). Never a secret.
@@ -15,7 +15,7 @@ public struct BackendRCVTaskArrival: Sendable {
     public var upstreamId: String?
     /// The Terminal Deck task it became or changed; nil when it changed nothing.
     public var taskId: String?
-    /// One plain line: "Made the task for Builder in iMatch." / "Refused: …".
+    /// One plain line: "Made the task for Builder in iMaple." / "Refused: …".
     public var outcome: String
     public var projectId: String?
     public init(kind: String, from: String, title: String? = nil, payload: NativeRPCValue, upstreamId: String? = nil, taskId: String? = nil, outcome: String, projectId: String? = nil) {

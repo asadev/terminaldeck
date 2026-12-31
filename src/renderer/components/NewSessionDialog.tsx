@@ -764,7 +764,7 @@ interface Props {
    * What this computer is called, for the first row of the **Where** list.
    *
    * It read "this Mac" while the rows under it read "Office PC" and
-   * "DESKTOP-DDGMNCV" — one phrase among names, in a list whose whole job is
+   * "DESKTOP-EXAMPLE" — one phrase among names, in a list whose whole job is
    * telling three computers apart. Asad, 2026-08-21, on the same shape one
    * control over: *"I don't know what to trust."*
    *

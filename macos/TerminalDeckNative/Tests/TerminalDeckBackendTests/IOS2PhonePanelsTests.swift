@@ -29,9 +29,9 @@ private func actionIDs(_ row: V) -> [String] { (row["actions"].elements ?? []).c
 private let directory = json(#"""
 {"agents":[
  {"id":"@hoot","kind":"hoot","name":"Hoot","role":"","icon":"sf:bird","project":"","projectName":"","provider":"claude","status":"live","statusLabel":"Ready","live":null,"activity":"Ready","reportsTo":null,"machine":"This Mac"},
- {"id":"critic","kind":"profile","profileId":"critic","name":"Critic","role":"Reviews changes","icon":"emoji:🦉","project":"/p/web","projectName":"imatch-web","provider":"codex","model":"gpt-5","status":"active","statusLabel":"Working","live":"working","activity":"Reading","taskTitle":"Check login","reportsTo":"inspector","machine":"This Mac"},
- {"id":"inspector","kind":"profile","profileId":"inspector","name":"Inspector","role":"Lead","icon":"sf:checkmark.seal","project":"/p/web","projectName":"imatch-web","provider":"claude","status":"active","statusLabel":"Ready","live":null,"activity":"Ready for work","reportsTo":"@hoot","machine":"This Mac"}],
- "groups":[{"title":"Every project","agents":["@hoot"]},{"title":"imatch-web","folder":"/p/web","agents":["inspector","critic"]}],
+ {"id":"critic","kind":"profile","profileId":"critic","name":"Critic","role":"Reviews changes","icon":"emoji:🦉","project":"/p/web","projectName":"imaple-web","provider":"codex","model":"gpt-5","status":"active","statusLabel":"Working","live":"working","activity":"Reading","taskTitle":"Check login","reportsTo":"inspector","machine":"This Mac"},
+ {"id":"inspector","kind":"profile","profileId":"inspector","name":"Inspector","role":"Lead","icon":"sf:checkmark.seal","project":"/p/web","projectName":"imaple-web","provider":"claude","status":"active","statusLabel":"Ready","live":null,"activity":"Ready for work","reportsTo":"@hoot","machine":"This Mac"}],
+ "groups":[{"title":"Every project","agents":["@hoot"]},{"title":"imaple-web","folder":"/p/web","agents":["inspector","critic"]}],
  "total":3,"notices":[]}
 """#)
 
@@ -63,7 +63,7 @@ struct IOS2PhonePanelsTests {
         let value = try await provider.read(request(), rpc)
         #expect(titles(value) == ["Hoot", "Inspector", "Critic"])
         let critic = try #require(value["rows"].elements?.last)
-        #expect(critic["group"].string == "imatch-web" && critic["icon"].string == "emoji:🦉" && critic["badge"].string == "Task agent")
+        #expect(critic["group"].string == "imaple-web" && critic["icon"].string == "emoji:🦉" && critic["badge"].string == "Task agent")
         #expect(critic["status"].string == "ok" && critic["open"].string == "agent:critic" && critic["value"].string == "Working")
         let facts = (critic["facts"].elements ?? []).map { ($0["label"].string ?? "") + "=" + ($0["value"].string ?? "") }
         #expect(facts.contains("Reports to=Inspector") && facts.contains("Coding AI=Codex · gpt-5") && facts.contains("Doing now=Reading · Check login"))
@@ -122,7 +122,7 @@ struct IOS2PhonePanelsTests {
     }
 
     @Test func connectedTasksListOpenAndChangeThroughTheSameTools() async throws {
-        let systems = json(#"{"systems":[{"id":"sys-1","name":"iLoop","changes":"ask","enabled":true,"statuses":["todo","doing","done"],"doneStatus":"done"}]}"#)
+        let systems = json(#"{"systems":[{"id":"sys-1","name":"iLeaf","changes":"ask","enabled":true,"statuses":["todo","doing","done"],"doneStatus":"done"}]}"#)
         let list = json(#"{"readAt":"2026-10-09T10:00:00Z","tasks":[{"id":"42","title":"Call the landlord","status":"todo","dueDate":"2020-01-01","board":"Leads","assignee":{"id":"u1","name":"Asad"},"assignedToMe":true},{"id":"43","title":"Send listing","status":"done","raisedByMe":true}]}"#)
         let detail = json(#"{"id":"42","title":"Call the landlord","status":"todo","dueDate":"2020-01-01","assignee":{"id":"u1","name":"Asad"},"description":"Line one\nLine two","people":[{"id":"u1","name":"Asad"},{"id":"u2","name":"Sara"}],"subtasks":[{"title":"Find number","done":true}],"checklists":[{"title":"Before","items":[{"title":"Read notes","done":false}]}],"comments":[{"by":"Sara","at":"2026-10-08","body":"Done?"}],"activity":[{"text":"status: open → todo","by":"Asad","at":"2026-10-07"}],"handoff":null}"#)
         let calls = IOS2Calls()
@@ -132,7 +132,7 @@ struct IOS2PhonePanelsTests {
         }
         let provider = BackendIOS2PhonePanels.connectedTasks(port: port(calls: calls, answer: answer))
         let page = try await provider.read(request("pile:assigned_to_me"), rpc)
-        #expect(page["title"].string == "iLoop" && titles(page) == ["Call the landlord", "Send listing"])
+        #expect(page["title"].string == "iLeaf" && titles(page) == ["Call the landlord", "Send listing"])
         let first = try #require(page["rows"].elements?.first)
         #expect(first["status"].string == "warn" && first["badge"].string == "Assigned to you" && first["open"].string == "task:sys-1|42")
         #expect(page["scopes"].elements?.first { $0["on"].bool == true }?["id"].string == "pile:assigned_to_me")
@@ -153,7 +153,7 @@ struct IOS2PhonePanelsTests {
             _ = try await act(.init(panel: request("task:sys-1|42"), action: "due", id: "42", fields: ["due_date": "next week"]), rpc)
         }
         // Read only on the Mac: the page shows, no buttons, and says why.
-        let offSystems = json(#"{"systems":[{"id":"sys-1","name":"iLoop","changes":"off","enabled":true,"statuses":[]}]}"#)
+        let offSystems = json(#"{"systems":[{"id":"sys-1","name":"iLeaf","changes":"off","enabled":true,"statuses":[]}]}"#)
         let off = BackendIOS2PhonePanels.connectedTasks(port: port(calls: IOS2Calls()) { tool, args in
             tool == "connected_tasks.systems" ? offSystems : try answer(tool, args)
         })
@@ -190,7 +190,7 @@ struct IOS2PhonePanelsTests {
     }
 
     @Test func dockerIsReadOnlyEverywhereAndOpensServersAndContainers() async throws {
-        let servers = json(#"{"servers":[{"id":"s1","name":"iMatch production","address":"178.104.99.108","username":"admin","sshAlias":"imza-server","lookOnly":true}]}"#)
+        let servers = json(#"{"servers":[{"id":"s1","name":"iMaple production","address":"198.51.100.176","username":"admin","sshAlias":"shop-server","lookOnly":true}]}"#)
         let containers = json(#"{"containers":[{"id":"abc123","name":"coolify-sentinel","image":"sentinel:1","state":"running","status":"Up 2 days","labels":{"com.docker.compose.project":"coolify"},"ports":[{"privatePort":80,"publicPort":8080,"type":"tcp"}]}]}"#)
         let inspect = json(#"{"id":"abc123","name":"coolify-sentinel","image":"sentinel:1","state":"running","status":"Up 2 days","created":1760000000,"ports":[],"mounts":[{"destination":"/data"}],"environment":[{"name":"TOKEN","value":"••••"}]}"#)
         let calls = IOS2Calls()
@@ -204,11 +204,11 @@ struct IOS2PhonePanelsTests {
         })
         #expect(provider.act == nil)
         let list = try await provider.read(request(), rpc)
-        #expect(titles(list) == ["This Mac", "iMatch production"])
+        #expect(titles(list) == ["This Mac", "iMaple production"])
         let server = try #require(list["rows"].elements?.last)
-        #expect(server["badge"].string == "Look only" && server["open"].string == "server:s1" && server["detail"].string == "imza-server")
+        #expect(server["badge"].string == "Look only" && server["open"].string == "server:s1" && server["detail"].string == "shop-server")
         let tab = try await provider.read(request("server:s1"), rpc)
-        #expect(tab["title"].string == "iMatch production · Docker 29.3.1" && tab["note"].string?.contains("Read only on the phone") == true)
+        #expect(tab["title"].string == "iMaple production · Docker 29.3.1" && tab["note"].string?.contains("Read only on the phone") == true)
         let row = try #require(tab["rows"].elements?.first)
         #expect(row["group"].string == "coolify" && row["status"].string == "ok" && row["open"].string == "container:s1|abc123" && actionIDs(row).isEmpty)
         #expect((tab["scopes"].elements ?? []).count == 5)
@@ -493,19 +493,19 @@ struct PhonePanelFaultsTests {
         // project, the Agents page shows them all. The same answer, so the same state; a fresh push keeps the card
         // from holding an old one (BackendRemoteHost.agentsChanged; PhoneStartAsksTests.agentsChangedResendsReadLists).
         let working = json(#"""
-        {"agents":[{"id":"session:s1","kind":"session","name":"Deck Dev session","project":"/Projects/Deck","projectName":"Deck Dev","statusLabel":"Working","live":"working"},
-                   {"id":"builder","kind":"profile","name":"Builder","project":"/Projects/Deck","projectName":"Deck Dev","statusLabel":"Working","live":"working"}],
-         "groups":[{"title":"Deck Dev","folder":"/Projects/Deck","agents":["session:s1","builder"]}],"notices":[]}
+        {"agents":[{"id":"session:s1","kind":"session","name":"Deck Lab session","project":"/Projects/Deck","projectName":"Deck Lab","statusLabel":"Working","live":"working"},
+                   {"id":"builder","kind":"profile","name":"Builder","project":"/Projects/Deck","projectName":"Deck Lab","statusLabel":"Working","live":"working"}],
+         "groups":[{"title":"Deck Lab","folder":"/Projects/Deck","agents":["session:s1","builder"]}],"notices":[]}
         """#)
         let port = BackendIOS2PanelPort(call: { _, _, _, _, _ in working }, level: { _, _ in .full }, device: { _, _, _ in "phone-1" })
         let registry = BackendRemotePanelRegistry()
         try await registry.register(.agents, provider: BackendIOS2PhonePanels.agents(port: port))
         let own = Self.context(.mine, ["/Projects/Deck"])
         let agentsPage = try await registry.handle(try Self.read("agents"), context: own).value
-        let projectCard = (agentsPage["rows"].elements ?? []).filter { $0["group"].string == "Deck Dev" }
+        let projectCard = (agentsPage["rows"].elements ?? []).filter { $0["group"].string == "Deck Lab" }
         let states = { (rows: [V]) in rows.map { [$0["id"].string ?? "", $0["value"].string ?? "", $0["status"].string ?? ""] } }
         #expect(states(projectCard) == [["session:s1", "Working", "ok"], ["builder", "Working", "ok"]])
-        #expect(states(projectCard) == states((agentsPage["rows"].elements ?? []).filter { $0["group"].string == "Deck Dev" }))
+        #expect(states(projectCard) == states((agentsPage["rows"].elements ?? []).filter { $0["group"].string == "Deck Lab" }))
         // A guest: no Agents panel either way (a machine page), so no second state; nothing said.
         let guest = try await registry.handle(try Self.read("agents"), context: Self.context(.guest, ["/Projects/Deck"])).value
         #expect(guest["rows"].elements?.isEmpty == true && Self.carriesNoRefusal(guest))

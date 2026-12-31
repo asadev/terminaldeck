@@ -179,8 +179,8 @@ public enum BackendCloudContentsFixture {
         /// The memory's own index of another AI's memory (imported), and the copy kept beside it.
         public static let memoryIndex = "hoot/notes/imported/hoot-memory/MEMORY.md"
         public static let memoryIndexCopy = "hoot/notes/imported/hoot-memory/MEMORY-cloud-c1af907e25dc44a2.md"
-        /// A job's desk (a topic titled "Desk snapshot: Deck Dev (hand 1)") and two seats' "Open items" topics.
-        public static let desk = "projects/" + BackendCloudContentsFixture.project + "/lead/topics/deck-dev.md"
+        /// A job's desk (a topic titled "Desk snapshot: Deck Lab (hand 1)") and two seats' "Open items" topics.
+        public static let desk = "projects/" + BackendCloudContentsFixture.project + "/lead/topics/deck-lab.md"
         public static let releaseOpenItems = "projects/" + BackendCloudContentsFixture.project + "/roles/release/topics/open-items.md"
         public static let reviewerOpenItems = "projects/" + BackendCloudContentsFixture.project + "/roles/reviewer/topics/open-items.md"
         /// Instruction files inside the project, as their real records name them (`file/project/<token>/<path>`).
@@ -233,7 +233,7 @@ public enum BackendCloudContentsFixture {
         names.notes[Real.shelved] = "A shelved thought"
         names.notes[Real.memoryIndex] = "Memory index"
         names.notes[Real.memoryIndexCopy] = "Memory index"
-        names.notes[Real.desk] = "Desk snapshot: Deck Dev (hand 1)"
+        names.notes[Real.desk] = "Desk snapshot: Deck Lab (hand 1)"
         names.notes[Real.releaseOpenItems] = "Open items"
         names.notes[Real.crmDesk] = "Desk snapshot: ClaudeCRM"
         names.projectFolders["ClaudeCRM"] = "CRM"

@@ -26,7 +26,7 @@ struct NativeSessionHeader: View {
             NativeSessionTitle(title: sharedTitle(fallback: header.title), rename: renamer)
         } place: {
             // 18 Nov (item 23): WHERE it runs, never the folder's bare name again: the project's picture and name, or a
-            // folder glyph and the path from the home folder ("~/Deck Dev").
+            // folder glyph and the path from the home folder ("~/Deck Lab").
             if !header.folderPath.isEmpty {
                 NativeSessionWhere(path: header.folderPath, project: project)
             }
@@ -331,14 +331,14 @@ struct NativeFolderChip: View {
 }
 
 /// Line two's first part: WHERE the session runs (Asad, 18 Nov: "it is not showing as folder location. It is just
-/// showing same as name ... it should show slash deck dev. So we know that this is running in this folder ... Or if it
+/// showing same as name ... it should show slash [the folder]. So we know that this is running in this folder ... Or if it
 /// is a project name, then it is fine"). A project: its picture and its name. No project: a folder glyph and the path
 /// with the home folder as "~". The full path is the tooltip either way.
 struct NativeSessionWhere: View {
     let path: String
     var project: PROJProject? = nil
 
-    /// "/Users/asad/Deck Dev" as "~/Deck Dev"; a path outside the home folder as it is.
+    /// "/Users/asad/Deck Lab" as "~/Deck Lab"; a path outside the home folder as it is.
     static func shownPath(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
 
     var body: some View {

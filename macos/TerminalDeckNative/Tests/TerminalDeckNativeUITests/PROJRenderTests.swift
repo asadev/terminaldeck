@@ -17,7 +17,7 @@ struct PROJRenderTests {
         let labels = NativePROJLabels.shared
         labels.projects = PROJProjects.defaults + [.init(id: "research", name: "Research", folders: ["/projects/research"], colour: "pink")]
         let profiles = [
-            AgentProfile(id: "proj-imatch", name: "iMatch reviewer", role: "Checks iMatch changes", defaultProject: "/work/imatch", projectID: "imatch"),
+            AgentProfile(id: "proj-imaple", name: "iMaple reviewer", role: "Checks iMaple changes", defaultProject: "/work/imaple", projectID: "imaple"),
             AgentProfile(id: "proj-crm", name: "CRM database", role: "Checks CRM data", defaultProject: "/work/crm", projectID: "crm"),
             AgentProfile(id: "proj-independent", name: "Independent reviewer", role: "Checks any assigned work", defaultProject: "/work/crm", projectID: "independent"),
             AgentProfile(id: "proj-research", name: "Research reviewer", role: "Checks research notes", defaultProject: "/projects/research", projectID: "research")
@@ -29,8 +29,8 @@ struct PROJRenderTests {
         #expect(labels.name(for: nil, folder: "/projects/research/notes") == "Research")
         #expect(labels.name(for: "independent", folder: "/work/crm") == "Independent")
         let servers = CodingAIServer.parseList(CodingAIJSON([
-            ["id": "proj-crm-server", "name": "CRM server", "address": "46.28.44.154", "username": "root", "port": 22, "projectId": "crm"],
-            ["id": "proj-imatch-server", "name": "iMatch server", "address": "imza-server", "username": "root", "port": 22, "projectId": "imatch"]
+            ["id": "proj-crm-server", "name": "CRM server", "address": "192.0.2.54", "username": "root", "port": 22, "projectId": "crm"],
+            ["id": "proj-imaple-server", "name": "iMaple server", "address": "shop-server", "username": "root", "port": 22, "projectId": "imaple"]
         ]))
         #expect(servers.count == 2)
         var route = NativeServersRoute.list

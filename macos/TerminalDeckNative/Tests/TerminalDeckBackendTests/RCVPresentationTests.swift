@@ -23,7 +23,7 @@ final class RCVPresentationTests: XCTestCase {
     }
 
     private func github() -> RCVSourceView {
-        let source = RCVSource(id: "src-gh", name: "Spacefield repo", preset: "github", auth: RCVPresets.github.auth,
+        let source = RCVSource(id: "src-gh", name: "Sampleshop repo", preset: "github", auth: RCVPresets.github.auth,
                                mapping: RCVPresets.github.mapping, reply: RCVPresets.github.reply)
         return RCVSourceView(source: source, address: "https://relay.terminaldeck.dev/in/GHGHGH", active: false,
                              hasReplyCredential: true, lastEventAt: nil, eventCount: 0, rejectedCount: 0)
@@ -152,15 +152,15 @@ final class RCVPresentationTests: XCTestCase {
 
     func testSearchAndFiltersNarrowTheFlowNewestFirst() {
         let a = event("a", status: .delivered, secondsAgo: 300, text: "Order 1182 shipped")
-        let b = event("b", status: .unrouted, secondsAgo: 100, source: "src-gh", title: "Crash on login", text: "", fields: ["repo": "asadev/spacefield"])
+        let b = event("b", status: .unrouted, secondsAgo: 100, source: "src-gh", title: "Crash on login", text: "", fields: ["repo": "asadev/sampleshop"])
         let c = event("c", status: .failed, secondsAgo: 200, text: "Where is my ORDER?")
         let events = [a, b, c]
         let sources = overview().sources
 
         XCTAssertEqual(P.filter(events, query: "", sourceID: nil, status: nil, sources: sources).map(\.id), ["b", "c", "a"])
         XCTAssertEqual(P.filter(events, query: "order", sourceID: nil, status: nil, sources: sources).map(\.id), ["c", "a"])
-        XCTAssertEqual(P.filter(events, query: "spacefield", sourceID: nil, status: nil, sources: sources).map(\.id), ["b"], "field values and source names are searched")
-        XCTAssertEqual(P.filter(events, query: "repo spacefield", sourceID: nil, status: nil, sources: sources).map(\.id), ["b"])
+        XCTAssertEqual(P.filter(events, query: "sampleshop", sourceID: nil, status: nil, sources: sources).map(\.id), ["b"], "field values and source names are searched")
+        XCTAssertEqual(P.filter(events, query: "repo sampleshop", sourceID: nil, status: nil, sources: sources).map(\.id), ["b"])
         XCTAssertEqual(P.filter(events, query: "", sourceID: "src-wa", status: nil, sources: sources).map(\.id), ["c", "a"])
         XCTAssertEqual(P.filter(events, query: "", sourceID: nil, status: .failed, sources: sources).map(\.id), ["c"])
         XCTAssertEqual(P.filter(events, query: "nothing like it", sourceID: nil, status: nil, sources: sources), [])
@@ -246,7 +246,7 @@ final class RCVPresentationTests: XCTestCase {
         XCTAssertEqual(P.summary(whatsapp(), now: now, timeZone: zone, locale: locale), "3 events · last 4 min ago · 1 rejected")
         XCTAssertEqual(P.summary(whatsapp(events: 1), now: now, timeZone: zone, locale: locale), "1 event · last 4 min ago · 1 rejected")
         XCTAssertEqual(P.summary(github(), now: now, timeZone: zone, locale: locale), "No events yet")
-        XCTAssertEqual(P.sorted([servers(), whatsapp(), github()]).map(\.id), ["src-wa", "src-gh", "terminaldeck.servers"])
+        XCTAssertEqual(P.sorted([servers(), whatsapp(), github()]).map(\.id), ["src-gh", "src-wa", "terminaldeck.servers"])
         XCTAssertTrue(P.hasOwnSources([servers(), github()]))
         XCTAssertFalse(P.hasOwnSources([servers()]))
         XCTAssertEqual(P.addressLine(servers()), "Built in. Terminal Deck sends its own events here, so there is no address.")

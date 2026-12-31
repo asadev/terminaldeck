@@ -25,6 +25,8 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     var sizes: [String: Int64]? = nil
     /// When a folder's last whole copy was handed over (24 Dec; absent in older files).
     var wholeAt: [String: Int64]? = nil
+    /// Checkouts whose history is not in a folder's last copy (31 Dec; absent in older files and when there is none).
+    var withoutHistory: [String: Int]? = nil
   }
   /// fix11 D15 (his D08, 19 Nov: "do not leave files out to fit our caps"): no limit unless one is set in this Mac's
   /// defaults, as a stricter choice. A set limit applies to growth since the last copy, or to the full size for a first
@@ -79,6 +81,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     /// The last part handed over, and when. The next ones wait until the Cloud has it.
     var last: String? = nil
     var lastAt: Int64? = nil
+    var withoutHistory: Int? = nil
   }
   /// The bytes free on the disk that holds `url` (nil: unknown, then nothing waits for room).
   public static func freeBytes(_ url: URL) -> Int64? {
@@ -103,6 +106,8 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
   private let limit: @Sendable () -> Int64?
   private let freeRoom: @Sendable (URL) -> Int64?
   private var saidTooLarge: Set<String> = []
+  /// Why a slot's last copy ended, as the log was told (this launch only).
+  private var saidWaiting: [String: String] = [:]
   private let partBytes: Int64
   private let mostItems: Int
   private let now: @Sendable () -> Int64
@@ -296,7 +301,14 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
         catch is AfterOtherCopies { problems.append("Code copies go up one at a time, after your project files. They go on by themselves.") }
         catch is AfterProjectFiles { problems.append("Code for " + Self.name(project) + " waits until your project files are up. It goes on by itself.") }
         catch is StillGoingUp { problems.append("Code for " + Self.name(project) + " is still going up. It goes on by itself.") }
-        catch { problems.append("Code for " + Self.name(project) + " is waiting: " + Self.reason(error)) }
+        catch {
+          problems.append("Code for " + Self.name(project) + " is waiting: " + Self.reason(error))
+          let kind = (error as? CloudBackupError).map { "\($0)" } ?? CloudSyncDiagnostics.kind(error)
+          if saidWaiting[slot] != kind {
+            saidWaiting[slot] = kind
+            CloudSyncDiagnostics.shared.info("code backup: " + project.id + " is waiting, the last copy ended with " + kind + " (said when the reason changes)")
+          }
+        }
       }
     } catch is CancellationError { }
     catch { problems = ["Code backup is waiting: " + Self.reason(error)] }
@@ -437,7 +449,8 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     do {
       let databases = try Self.exportDatabases(package: stablePackage, source: root)
       let going = Going(fingerprint: fingerprint, repositories: description.repositories,
-        size: try CloudCodeBackupPackage.measure(source: root, stopAfter: .max, leaving: leaving).total, databases: databases.mapValues(\.proof))
+        size: try CloudCodeBackupPackage.measure(source: root, stopAfter: .max, leaving: leaving).total, databases: databases.mapValues(\.proof),
+        withoutHistory: description.withoutHistory)
       try keepGoing(slot, going)
       return going
     } catch { forgetGoing(slot); throw error }
@@ -481,6 +494,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
       wholeAt[slot] = now()
       saved.wholeAt = wholeAt
       saved.repositories[slot] = going.repositories
+      rememberHistory(slot, going.withoutHistory ?? 0)
       // This is our existing local tree, not an arrival to reapply to ourselves.
       saved.placed[slot] = op.opId
       waitingSince[slot] = nil
@@ -503,6 +517,11 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     try keepGoing(slot, next)
   }
 
+  private func rememberHistory(_ slot: String, _ folders: Int) {
+    var all = saved.withoutHistory ?? [:]
+    all[slot] = folders > 0 ? folders : nil
+    saved.withoutHistory = all.isEmpty ? nil : all
+  }
   private func rememberSize(_ slot: String, _ root: URL) throws {
     var sizes = saved.sizes ?? [:]
     sizes[slot] = try CloudCodeBackupPackage.size(source: root, stopAfter: .max)
@@ -819,6 +838,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
       let description = try JSONDecoder().decode(CloudCodeBackupPackage.Description.self,
         from: Data(contentsOf: staging.appendingPathComponent("code.json")))
       saved.repositories[slot] = description.repositories
+      rememberHistory(slot, description.withoutHistory)
       saved.placed[slot] = op.opId
       try persist()
   }
@@ -833,6 +853,12 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
       let pending = saved.placed[slot] == nil
       sources.append(.init(sourceId: slot, inventoryRow: "I23", domain: "backup", items: versions.count, bytes: 0,
         complete: !pending && problems.isEmpty, blockedReasons: pending ? ["Code is waiting for recovery on this Mac."] : problems))
+    }
+    // Said on the page's Code row and in the tools, and never a reason to wait: the copies are up.
+    if let line = CloudCodeBackupPackage.historyLine((saved.withoutHistory ?? [:]).values.reduce(0, +)) {
+      let whole = sources[0]
+      sources[0] = .init(sourceId: whole.sourceId, inventoryRow: whole.inventoryRow, domain: whole.domain, items: whole.items, bytes: whole.bytes,
+        complete: whole.complete, blockedReasons: whole.blockedReasons, exclusions: [line])
     }
     return sources
   }

@@ -562,14 +562,16 @@ final class NativeCloudAccount {
         // only: no request to the service.
         guard progressWatch == nil, service != nil else { return }
         progressWatch = Task { [weak self] in
-            var last: UInt64 = 0
+            var last: UInt64 = 0, same = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled, let self else { return }
                 let now = monotonic()
-                guard Self.progressCheckDue(snapshot: snapshot, pageOpen: pageOpen, lineShown: lineOpen, lineLevel: lineLevel, sinceLast: now &- last), let service else { continue }
+                guard Self.progressCheckDue(snapshot: snapshot, pageOpen: pageOpen, lineShown: lineOpen, lineLevel: lineLevel, still: same >= Self.stillReads, sinceLast: now &- last), let service else { continue }
                 last = now
+                let before = snapshot
                 await service.refreshLocalProgress()
+                same = snapshot == before ? same + 1 : 0
             }
         }
     }
@@ -579,13 +581,18 @@ final class NativeCloudAccount {
     /// otherwise (10 with the page open). Local reads of this Mac's own queue only: no request, no Cloud row.
     /// Review fix 2: the sync core has no notice when something is queued, so while the line says "Everything is…" it
     /// is re-read every 10 seconds (a saved note shows as "Sending…" within 10 seconds, never 30).
+    /// `still`: only the line shows, and the last reads all found the same numbers (records wait, none goes up): every 10 seconds.
     nonisolated static func progressCheckDue(snapshot: CloudAccountSnapshot, pageOpen: Bool, lineShown: Bool = false, lineLevel: Bool = false,
-                                             sinceLast: UInt64) -> Bool {
+                                             still: Bool = false, sinceLast: UInt64) -> Bool {
         guard pageOpen || lineShown, snapshot.phase == .signedIn || snapshot.phase == .paused else { return false }
-        let moving = snapshot.baseline != nil || snapshot.waitingRecords > 0 || snapshot.catchingUp == true || snapshot.blockedRecords > 0
+        // Idle load (31 Dec): a record this Mac cannot place yet may wait for days (his browser data did): nothing moves then, so
+        // it no longer asks every two seconds. It is read at the calm pace; whatever changes it is seen at the next one.
+        let moving = snapshot.baseline != nil || snapshot.waitingRecords > 0 || snapshot.catchingUp == true
         let quiet: UInt64 = pageOpen || (lineShown && lineLevel) ? 10 : 30
+        if moving, still, !pageOpen { return sinceLast >= 10 * 1_000_000_000 - 100_000_000 }
         return sinceLast >= (moving ? 2 : quiet) * 1_000_000_000 - 100_000_000
     }
+    nonisolated static let stillReads = 5
     @ObservationIgnored private var lastSidebarProgressRead: UInt64?
     /// The sidebar's attention mark and the paired phones' shelf use this same snapshot.
     /// Give them a coarse update while no view is showing live progress.

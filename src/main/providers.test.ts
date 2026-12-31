@@ -27,7 +27,7 @@ const calls = vi.hoisted(() => ({
   /**
    * Make the in-distro probe fail the way a real one does.
    *
-   * Measured on `DESKTOP-DDGMNCV`: the probe printed `agent-found:claude` and
+   * Measured on `DESKTOP-EXAMPLE`: the probe printed `agent-found:claude` and
    * `execFile` still rejected, because a login shell exits with the status of
    * its last command and the last command is `command -v` for the last name in
    * the list. On a machine with Claude Code and no Gemini that is every probe.
@@ -457,7 +457,7 @@ describe('the provider table inside a distribution', () => {
      * the empty string as "File not found: " with nothing after the colon.
      * `C:\Windows\System32` holds `wsl.exe` and is the working directory of any
      * launch that did not choose one. `wsl.ts`'s `wslExePath` carries the
-     * measurement taken on `DESKTOP-DDGMNCV`.
+     * measurement taken on `DESKTOP-EXAMPLE`.
      */
     expect(wsl.shell.bin).toBe('wsl.exe')
     expect(wsl.shell.spawn.command).toBe(wslExePath(env))
@@ -493,7 +493,7 @@ describe('detecting agents inside a distribution', () => {
 
   it('believes what the probe printed even when the probe exited non-zero', async () => {
     /*
-     * The defect this pins was measured on `DESKTOP-DDGMNCV` on 2026-08-17, by
+     * The defect this pins was measured on `DESKTOP-EXAMPLE` on 2026-08-17, by
      * running this module's own command line by hand against the machine's own
      * Ubuntu-24.04:
      *

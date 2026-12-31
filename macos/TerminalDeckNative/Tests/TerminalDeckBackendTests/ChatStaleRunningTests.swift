@@ -3,7 +3,7 @@ import XCTest
 import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
 
-/// 9 Nov (Asad, iMatch chat: "Working · running a background task · 1 running" for two days, its AI process with no
+/// 9 Nov (Asad, another project's chat: "Working · running a background task · 1 running" for two days, its AI process with no
 /// child at all). Claude Code writes a background task's finish only at the chat's next turn, so an idle chat never
 /// records it. A scratch Claude Code that never sends a finish notice: the record follows the real processes.
 final class ChatStaleRunningTests: XCTestCase, @unchecked Sendable {

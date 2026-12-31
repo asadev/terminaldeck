@@ -91,34 +91,34 @@ const RUNNING = `{
   "HaveNodeKey": true,
   "AuthURL": "",
   "TailscaleIPs": [
-    "100.86.107.119",
-    "fd7a:115c:a1e0::fd39:6b77"
+    "100.100.100.11",
+    "fd7a:115c:a1e0::6464:640b"
   ],
   "Self": {
     "ID": "nSr1hSiyP811CNTRL",
     "HostName": "deck-mac",
-    "DNSName": "deck-mac.taild0abcd.ts.net.",
+    "DNSName": "deck-mac.tailexample.ts.net.",
     "OS": "macOS",
     "TailscaleIPs": [
-      "100.86.107.119",
-      "fd7a:115c:a1e0::fd39:6b77"
+      "100.100.100.11",
+      "fd7a:115c:a1e0::6464:640b"
     ],
     "Online": true,
     "InNetworkMap": true
   },
   "Health": [],
-  "MagicDNSSuffix": "taild0abcd.ts.net",
+  "MagicDNSSuffix": "tailexample.ts.net",
   "CurrentTailnet": {
     "Name": "owner@example.com",
-    "MagicDNSSuffix": "taild0abcd.ts.net",
+    "MagicDNSSuffix": "tailexample.ts.net",
     "MagicDNSEnabled": true
   },
   "CertDomains": null,
   "Peer": {
     "nodekey:3748e97a0046c25ed481dc7930e44abd9a450ada4e78fb859bfbb641ada56d11": {
       "ID": "nL3GN8Ypuc11CNTRL",
-      "HostName": "DESKTOP-DDGMNCV",
-      "DNSName": "desktop-ddgmncv.taile59277.ts.net.",
+      "HostName": "DESKTOP-EXAMPLE",
+      "DNSName": "desktop-example.tailsample2.ts.net.",
       "OS": "windows",
       "TailscaleIPs": [
         "100.101.109.17",
@@ -159,12 +159,12 @@ describe('reading tailscale status', () => {
   it('reports the address to point a phone at', () => {
     expect(toTailnetStatus(ran(RUNNING), BIN)).toEqual({
       ready: true,
-      address: '100.86.107.119',
-      address6: 'fd7a:115c:a1e0::fd39:6b77',
-      dnsName: 'deck-mac.taild0abcd.ts.net',
+      address: '100.100.100.11',
+      address6: 'fd7a:115c:a1e0::6464:640b',
+      dnsName: 'deck-mac.tailexample.ts.net',
       hostName: 'deck-mac',
       tailnetName: 'owner@example.com',
-      magicDnsSuffix: 'taild0abcd.ts.net',
+      magicDnsSuffix: 'tailexample.ts.net',
       magicDns: true,
       certsAvailable: false,
       binary: BIN,
@@ -179,26 +179,26 @@ describe('reading tailscale status', () => {
   })
 
   it('takes the name from this node, not from a peer on another tailnet', () => {
-    // The one peer in this fixture is shared in and carries taile59277.ts.net.
+    // The one peer in this fixture is shared in and carries tailsample2.ts.net.
     // Assembling HostName + "a suffix seen in the output" gets this wrong.
     const status = toTailnetStatus(ran(RUNNING), BIN)
-    expect(status.ready && status.dnsName).toBe('deck-mac.taild0abcd.ts.net')
-    expect(JSON.stringify(status)).not.toContain('taile59277')
+    expect(status.ready && status.dnsName).toBe('deck-mac.tailexample.ts.net')
+    expect(JSON.stringify(status)).not.toContain('tailsample2')
   })
 
   it('picks the tailnet IPv4 out of a list that also holds IPv6', () => {
     const v6First = RUNNING.replace(
-      '"100.86.107.119",\n      "fd7a:115c:a1e0::fd39:6b77"',
-      '"fd7a:115c:a1e0::fd39:6b77",\n      "100.86.107.119"',
+      '"100.100.100.11",\n      "fd7a:115c:a1e0::6464:640b"',
+      '"fd7a:115c:a1e0::6464:640b",\n      "100.100.100.11"',
     )
     const status = toTailnetStatus(ran(v6First), BIN)
-    expect(status.ready && status.address).toBe('100.86.107.119')
+    expect(status.ready && status.address).toBe('100.100.100.11')
   })
 
   it('will not bind to an address outside the tailnet range', () => {
     // The security claim in one assertion: a LAN or public address in that list
     // is not a tailnet address, whatever position it is in.
-    expect(isTailnetAddress('100.86.107.119')).toBe(true)
+    expect(isTailnetAddress('100.100.100.11')).toBe(true)
     expect(isTailnetAddress('100.64.0.1')).toBe(true)
     expect(isTailnetAddress('100.127.255.254')).toBe(true)
     expect(isTailnetAddress('192.168.1.5')).toBe(false)
@@ -206,9 +206,9 @@ describe('reading tailscale status', () => {
     expect(isTailnetAddress('100.63.255.255')).toBe(false)
     expect(isTailnetAddress('10.0.0.1')).toBe(false)
 
-    const lanFirst = RUNNING.replace('"100.86.107.119",', '"192.168.1.5",\n    "100.86.107.119",')
+    const lanFirst = RUNNING.replace('"100.100.100.11",', '"192.168.1.5",\n    "100.100.100.11",')
     const status = toTailnetStatus(ran(lanFirst), BIN)
-    expect(status.ready && status.address).toBe('100.86.107.119')
+    expect(status.ready && status.address).toBe('100.100.100.11')
   })
 
   it('rejects addresses that only look numeric to Number()', () => {
@@ -232,7 +232,7 @@ describe('reading tailscale status', () => {
     // fd7a:115c:a1e0::/48 is what Tailscale hands out. Anything else in that
     // list is not a tailnet address, and `server.ts` opens a second listener on
     // whatever this field says.
-    expect(isTailnetAddress6('fd7a:115c:a1e0::fd39:6b77')).toBe(true)
+    expect(isTailnetAddress6('fd7a:115c:a1e0::6464:640b')).toBe(true)
     expect(isTailnetAddress6('FD7A:115C:A1E0:0:0:0:FD39:6B77')).toBe(true)
     expect(isTailnetAddress6('2a01:4f8:c17:beef::1')).toBe(false)
     expect(isTailnetAddress6('fd7a:115c:a1e1::1')).toBe(false)
@@ -246,9 +246,9 @@ describe('reading tailscale status', () => {
     // terminal on a public address — the one thing this module exists to stop.
     // Both copies: the address appears at the top level and again under Self,
     // and the parser reads Self.
-    const routable = RUNNING.replaceAll('"fd7a:115c:a1e0::fd39:6b77"', '"2a01:4f8:c17:beef::1"')
+    const routable = RUNNING.replaceAll('"fd7a:115c:a1e0::6464:640b"', '"2a01:4f8:c17:beef::1"')
     const status = toTailnetStatus(ran(routable), BIN)
-    expect(status.ready && status.address).toBe('100.86.107.119')
+    expect(status.ready && status.address).toBe('100.100.100.11')
     expect(status.ready && status.address6).toBeNull()
     expect(JSON.stringify(status)).not.toContain('2a01')
   })
@@ -257,7 +257,7 @@ describe('reading tailscale status', () => {
     // CertDomains: null is this tailnet's real answer with HTTPS off.
     const off = toTailnetStatus(ran(RUNNING), BIN)
     const on = toTailnetStatus(
-      ran(RUNNING.replace('"CertDomains": null', '"CertDomains": ["deck-mac.taild0abcd.ts.net"]')),
+      ran(RUNNING.replace('"CertDomains": null', '"CertDomains": ["deck-mac.tailexample.ts.net"]')),
       BIN,
     )
     expect(off.ready && off.certsAvailable).toBe(false)
@@ -268,7 +268,7 @@ describe('reading tailscale status', () => {
     const noMagic = RUNNING.replace('"MagicDNSEnabled": true', '"MagicDNSEnabled": false')
     const status = toTailnetStatus(ran(noMagic), BIN)
     // Still serveable on the IP — just never as a secure context.
-    expect(status).toMatchObject({ ready: true, address: '100.86.107.119', dnsName: '', magicDns: false })
+    expect(status).toMatchObject({ ready: true, address: '100.100.100.11', dnsName: '', magicDns: false })
   })
 
   it('parses a decoded payload directly, for callers that already have one', () => {
@@ -283,7 +283,7 @@ describe('the states where serving will not work', () => {
     const status = toTailnetStatus(ran(STOPPED), BIN)
     expect(status.ready).toBe(false)
     expect(status).toMatchObject({ state: 'stopped' })
-    expect(JSON.stringify(status)).not.toContain('100.86.107.119')
+    expect(JSON.stringify(status)).not.toContain('100.100.100.11')
   })
 
   it('reports being signed out', () => {
@@ -395,7 +395,7 @@ describe('asking the daemon no more often than necessary', () => {
     const [a, b] = await Promise.all([tailnetStatus(), tailnetStatus()])
     expect(spawns.status - before, 'two concurrent callers share one spawn').toBe(1)
     expect(a).toEqual(b)
-    expect(a.ready && a.address).toBe('100.86.107.119')
+    expect(a.ready && a.address).toBe('100.100.100.11')
 
     await tailnetStatus()
     expect(spawns.status - before, 'a third call inside the window is cached').toBe(1)
@@ -408,9 +408,9 @@ describe('asking the daemon no more often than necessary', () => {
 })
 
 describe('getting a certificate for the MagicDNS name', () => {
-  const NAME = 'deck-mac.taild0abcd.ts.net'
-  const CERT = '/tmp/certs/deck-mac.taild0abcd.ts.net.crt'
-  const KEY = '/tmp/certs/deck-mac.taild0abcd.ts.net.key'
+  const NAME = 'deck-mac.tailexample.ts.net'
+  const CERT = '/tmp/certs/deck-mac.tailexample.ts.net.crt'
+  const KEY = '/tmp/certs/deck-mac.tailexample.ts.net.key'
 
   it('hands back the paths it was told to write', () => {
     expect(toCertResult(NAME, CERT, KEY, ran('', VERSION_WARNING, 0))).toEqual({
@@ -462,14 +462,14 @@ describe('getting a certificate for the MagicDNS name', () => {
   it('keeps an unfamiliar failure readable instead of swallowing it', () => {
     const result = toCertResult(NAME, CERT, KEY, {
       stdout: '',
-      stderr: 'acme: rate limit exceeded for deck-mac.taild0abcd.ts.net\n',
+      stderr: 'acme: rate limit exceeded for deck-mac.tailexample.ts.net\n',
       code: 1,
     })
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.reason).toBe('failed')
     expect(result.detail).toContain('rate limit exceeded')
-    expect(result.message).toContain('tailscale cert deck-mac.taild0abcd.ts.net')
+    expect(result.message).toContain('tailscale cert deck-mac.tailexample.ts.net')
   })
 
   it('reports a missing binary as a missing binary', () => {

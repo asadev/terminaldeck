@@ -242,13 +242,13 @@ else
     [[ -n "${TD_SIGNING_KEYCHAIN:-}" && -n "${TD_SIGNING_SHA1:-}" ]] ||
         die "Local Mac release requires explicit TD_SIGNING_KEYCHAIN and TD_SIGNING_SHA1"
     KEYCHAIN="$TD_SIGNING_KEYCHAIN"
-    PW_FILE="$HOME/ClaudeAsad/credentials/.terminaldeck-signing-pw"
+    PW_FILE="$HOME/Terminal Deck/credentials/.terminaldeck-signing-pw"
 
     # Read from the environment or from disk, never hardcoded. This repository
     # is public, and while an API key id is useless without the .p8 beside it,
     # the id, the issuer and the team id together fingerprint a specific Apple
     # account for no benefit. Both live in
-    # `~/ClaudeAsad/credentials/apple-appstore.md`.
+    # `apple-appstore.md` in the private credentials folder.
     ASC_KEY_ID="${ASC_KEY_ID:-$(cat "$HOME/private_keys/key_id.txt" 2>/dev/null || true)}"
     ASC_KEY_PATH="${ASC_KEY_PATH:-$HOME/private_keys/AuthKey_$ASC_KEY_ID.p8}"
     ASC_ISSUER="${ASC_ISSUER_ID:-$(cat "$HOME/private_keys/issuer_id.txt" 2>/dev/null || true)}"

@@ -172,9 +172,9 @@ public struct AGTAgent: Identifiable, Equatable, Sendable {
     /// Deck Memory: the role (seat) slug on its profile; nil = the seat named after its id.
     /// Its seat and category come from `AGTSeats.seat(agentID:seat:projectID:projects:)`.
     public var seat: String? = nil
-    /// A session's own title ("ClaudeiMatch"), kept when the row shows the lead's name instead.
+    /// A session's own title ("ClaudeiMaple"), kept when the row shows the lead's name instead.
     public var sessionTitle: String? = nil
-    /// The seat key the app put this session in (its hand on the seat: "lead:imatch", "role:imatch/matchmaker"); nil
+    /// The seat key the app put this session in (its hand on the seat: "lead:imaple", "role:imaple/matchmaker"); nil
     /// for a session that sits in no seat. Filled from the app's hands registry, never guessed.
     public var sitsIn: String? = nil
     /// The live sessions working AS this agent (its task runs, a session started as it, one that works as the lead it
@@ -240,7 +240,7 @@ public enum AGTDirectory {
     /// run for, Hoot always present, and sessions without a profile as their own.
     /// `sessionSeats`: session id → the seat key the app put that session in (its hands registry). A session in a
     /// project's lead seat that still has its default title (its folder's name) shows under the lead's name, from
-    /// `projects`: "Commander", not "ClaudeiMatch".
+    /// `projects`: "Commander", not "ClaudeiMaple".
     public static func build(profiles: [AGTProfileInput], live: [AWWatchAgent], tasks: [AGTTaskInput],
                              hootIcon: AGTIcon = .symbol("bird"), now: Double? = nil,
                              sessionSeats: [String: String] = [:], projects: [PROJProject] = []) -> [AGTAgent] {

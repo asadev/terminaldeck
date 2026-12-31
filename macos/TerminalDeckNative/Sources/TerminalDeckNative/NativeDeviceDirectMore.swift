@@ -27,7 +27,7 @@ extension DeviceDirectInputs {
         guard let last = steps.last else { return .sent }
         let lasts = Duration.milliseconds(Int(last.atMs) + 50)
         if id.hasPrefix("ios:"), UUID(uuidString: String(id.dropFirst(4))) != nil {
-            let busy = "The simulator’s input helper could not take this now, so nothing was sent. Try again in a moment, or restart the simulator (devices_shutdown, then devices_open)."
+            let busy = "The simulator’s input helper could not take this now, so nothing was sent. Try again in a moment, or restart the simulator (the command xcrun simctl shutdown \(id.dropFirst(4)), then devices_open)."
             return await through(String(id.dropFirst(4)), miss: { .refused(busy) }) { source, _ in
                 guard source.playFromTool(steps) else { return .refused(busy) }
                 try? await Task.sleep(for: lasts)

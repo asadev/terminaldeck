@@ -4,9 +4,9 @@ import TerminalDeckNativeCore
 
 enum BackendRemoteServeHostPortTailnetFixture {
     static let binary = "/opt/homebrew/bin/tailscale"
-    static let dns = "deck-mac.taild0abcd.ts.net"
+    static let dns = "deck-mac.tailexample.ts.net"
     static let warning = "Warning: client version \"1.94.2-t2de4d317a\" != tailscaled server version \"1.98.9-t4fb758c39-g200941d74\"\n"
-    static let running = #"{"Version":"1.98.9-t4fb758c39-g200941d74","TUN":true,"BackendState":"Running","HaveNodeKey":true,"AuthURL":"","TailscaleIPs":["100.86.107.119","fd7a:115c:a1e0::fd39:6b77"],"Self":{"ID":"nSr1hSiyP811CNTRL","HostName":"deck-mac","DNSName":"deck-mac.taild0abcd.ts.net.","OS":"macOS","TailscaleIPs":["100.86.107.119","fd7a:115c:a1e0::fd39:6b77"],"Online":true,"InNetworkMap":true},"Health":[],"MagicDNSSuffix":"taild0abcd.ts.net","CurrentTailnet":{"Name":"owner@example.com","MagicDNSSuffix":"taild0abcd.ts.net","MagicDNSEnabled":true},"CertDomains":null,"Peer":{"nodekey:example":{"DNSName":"desktop-ddgmncv.taile59277.ts.net."}}}"#
+    static let running = #"{"Version":"1.98.9-t4fb758c39-g200941d74","TUN":true,"BackendState":"Running","HaveNodeKey":true,"AuthURL":"","TailscaleIPs":["100.100.100.11","fd7a:115c:a1e0::6464:640b"],"Self":{"ID":"nSr1hSiyP811CNTRL","HostName":"deck-mac","DNSName":"deck-mac.tailexample.ts.net.","OS":"macOS","TailscaleIPs":["100.100.100.11","fd7a:115c:a1e0::6464:640b"],"Online":true,"InNetworkMap":true},"Health":[],"MagicDNSSuffix":"tailexample.ts.net","CurrentTailnet":{"Name":"owner@example.com","MagicDNSSuffix":"tailexample.ts.net","MagicDNSEnabled":true},"CertDomains":null,"Peer":{"nodekey:example":{"DNSName":"desktop-example.tailsample2.ts.net."}}}"#
     static func raw() throws -> NativeRPCValue { try NativeRPCValue.parseJSON(Data(running.utf8)) }
     static func ran(_ raw: NativeRPCValue, warning: String = BackendRemoteServeHostPortTailnetFixture.warning, code: Int = 0) throws -> BackendRemoteServeCommandResult {
         .init(stdout: String(decoding: try raw.encodedJSON(), as: UTF8.self), stderr: warning, code: code)

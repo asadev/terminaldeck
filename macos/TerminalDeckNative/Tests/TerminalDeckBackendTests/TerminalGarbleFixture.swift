@@ -3,7 +3,7 @@ import Foundation
 
 /// Claude Code 2.1.310 in its full-screen view (`"tui": "fullscreen"`, as on Asad's Mac), recorded in a private
 /// pty in a scratch folder: asked to edit a file (a red and green diff), then resized the way the Mac and the
-/// phone resized his iLoop session: 120x40 (the Mac) -> 45x60 (the phone attached; last one won) -> 45x40 (the
+/// phone resized another project's session: 120x40 (the Mac) -> 45x60 (the phone attached; last one won) -> 45x40 (the
 /// smallest of both) -> 120x40 (the phone left). Each segment is what the program wrote at that size. The
 /// scratch path and the time zone are replaced with stand-ins of the same length, so no column moves.
 enum TerminalGarbleFixture {

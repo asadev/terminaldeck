@@ -27,7 +27,7 @@ final class DKTLiveSafetyHarnessTests: XCTestCase {
     }
 
     func testUnknownHostsAndRelayAreRefused() throws {
-        for host in ["terminaldeck-relay", "relay", "178.105.239.176", "example.com", "terminaldeck-store; restart", "-oProxyCommand=anything"] {
+        for host in ["terminaldeck-relay", "relay", "198.51.100.175", "example.com", "terminaldeck-store; restart", "-oProxyCommand=anything"] {
             XCTAssertThrowsError(try DKTLiveTarget.resolve(host))
         }
         XCTAssertEqual(try DKTLiveTarget.resolve("terminaldeck-server"), .demo)
@@ -47,18 +47,18 @@ final class DKTLiveSafetyHarnessTests: XCTestCase {
     }
 
     func testCaddyOnlyAddsAndRemovesOwnedRoutesByID() throws {
-        let route = Data(#"{"@id":"td-test-route","match":[{"host":["td-test-web.178-105-239-176.sslip.io"]}],"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"172.18.0.2:8080"}]}]}"#.utf8)
+        let route = Data(#"{"@id":"td-test-route","match":[{"host":["td-test-web.198-51-100-175.sslip.io"]}],"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"172.18.0.2:8080"}]}]}"#.utf8)
         XCTAssertNoThrow(try DKTLiveSafetyHarness.authorize(target: .demo, operation: .caddyRouteMutation(method: "POST", path: "/config/apps/http/servers/srv0/routes", routeID: "td-test-route", body: route)))
         XCTAssertNoThrow(try DKTLiveSafetyHarness.authorize(target: .demo, operation: .caddyRouteMutation(method: "PUT", path: "/config/apps/http/servers/srv0/routes/0", routeID: "td-test-route", body: route)))
         XCTAssertNoThrow(try DKTLiveSafetyHarness.authorize(target: .demo, operation: .caddyRouteMutation(method: "DELETE", path: "/id/td-test-route", routeID: "td-test-route", body: nil)))
         for path in ["/load", "/config/", "/config/apps/http/servers/srv0/routes/0", "/id/protected", "/id/td-test-route/../protected"] {
             XCTAssertThrowsError(try DKTLiveSafetyHarness.authorize(target: .demo, operation: .caddyRouteMutation(method: "DELETE", path: path, routeID: "td-test-route", body: nil)))
         }
-        let protected = Data(#"{"@id":"td-test-route","match":[{"host":["178-105-239-176.sslip.io"]}]}"#.utf8)
+        let protected = Data(#"{"@id":"td-test-route","match":[{"host":["198-51-100-175.sslip.io"]}]}"#.utf8)
         XCTAssertThrowsError(try DKTLiveSafetyHarness.authorize(target: .demo, operation: .caddyRouteMutation(method: "POST", path: "/config/apps/http/servers/srv0/routes", routeID: "td-test-route", body: protected)))
         XCTAssertNoThrow(try DKTLiveSafetyHarness.authorize(target: .demo, operation: .caddyRouteMutation(method: "PATCH", path: "/id/td-test-route", routeID: "td-test-route", body: route)))
         XCTAssertThrowsError(try DKTLiveSafetyHarness.authorize(target: .demo, operation: .caddyRouteMutation(method: "PATCH", path: "/config/", routeID: "td-test-route", body: route)))
-        let nested = Data(#"{"@id":"td-test-route","match":[{"host":["td-test-web.178-105-239-176.sslip.io"]}],"handle":[{"@id":"protected","handler":"reverse_proxy","upstreams":[{"dial":"172.18.0.2:8080"}]}]}"#.utf8)
+        let nested = Data(#"{"@id":"td-test-route","match":[{"host":["td-test-web.198-51-100-175.sslip.io"]}],"handle":[{"@id":"protected","handler":"reverse_proxy","upstreams":[{"dial":"172.18.0.2:8080"}]}]}"#.utf8)
         XCTAssertThrowsError(try DKTLiveSafetyHarness.authorize(target: .demo, operation: .caddyRouteMutation(method: "POST", path: "/config/apps/http/servers/srv0/routes", routeID: "td-test-route", body: nested)))
     }
 

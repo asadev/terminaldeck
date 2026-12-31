@@ -103,7 +103,7 @@ describe('an administrator on a full server', () => {
   })
 
   it('reads the addresses out of the web server, rather than guessing one', () => {
-    expect(valueOf(facts.siteNames)).toEqual(['178-105-239-176.sslip.io'])
+    expect(valueOf(facts.siteNames)).toEqual(['198-51-100-175.sslip.io'])
   })
 
   it('reports a failed service as failed rather than as merely stopped', () => {
@@ -145,7 +145,7 @@ describe('the same machine, an ordinary account', () => {
 
   it('still finds the same machine underneath', () => {
     expect(facts.os).toMatchObject({ known: 'yes', value: 'Ubuntu 24.04.4 LTS' })
-    expect(valueOf(facts.siteNames)).toEqual(['178-105-239-176.sslip.io'])
+    expect(valueOf(facts.siteNames)).toEqual(['198-51-100-175.sslip.io'])
   })
 })
 

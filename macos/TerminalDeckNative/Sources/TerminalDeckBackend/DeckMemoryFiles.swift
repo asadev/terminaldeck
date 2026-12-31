@@ -269,7 +269,7 @@ enum DeckMemoryFiles {
 
         There are exactly three kinds of worker: the **orchestrator** (Hoot, who talks with the person), a **lead** (one per big project), and an **agent** (everyone else). Each kind has one template that applies to every member, now and in future.
 
-        Memory belongs to the **seat** (the role), never to whoever is sitting in it. "The iOS job on iMatch" is a seat. If the agent in it is deleted and a new one is hired, the new one finds all of the seat's memory here. Several sessions can fill one seat at the same time ("hands"); they all read and write the same seat.
+        Memory belongs to the **seat** (the role), never to whoever is sitting in it. "The iOS job on one project" is a seat. If the agent in it is deleted and a new one is hired, the new one finds all of the seat's memory here. Several sessions can fill one seat at the same time ("hands"); they all read and write the same seat.
 
         ## What is where
 

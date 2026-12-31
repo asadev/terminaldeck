@@ -45,7 +45,7 @@ struct DeckMentionRow: Identifiable, Equatable {
     var section: Section
     var picture: Picture
     var title: String
-    /// "iMatch · Database fixer"
+    /// "iMaple · Database fixer"
     var detail: String
     var isLead = false
     /// Sessions filling this seat right now (shown as ×3 from two up).
@@ -99,7 +99,7 @@ enum DeckMentionRows {
 
     private static func agentRow(_ mention: HootMention, agents: [AGTAgent], projects: [PROJProject],
                                  hands: (AGTSeat) -> Int, seatTitle: (AGTSeat) -> String?) -> DeckMentionRow {
-        // A seat nobody sits in: "iMatch · Database fixer", vacant, has memory.
+        // A seat nobody sits in: "iMaple · Database fixer", vacant, has memory.
         if mention.id.hasPrefix(AGTDirectory.vacantSeatPrefix), let seat = AGTSeat(key: String(mention.id.dropFirst(AGTDirectory.vacantSeatPrefix.count))) {
             let project = seat.projectID.map { projectName($0, id: $0, projects: projects) }
             let role = seatTitle(seat) ?? seat.role.map(AGTSeats.title(forRole:)) ?? (seat.category == .lead ? "Lead" : mention.name)

@@ -82,7 +82,7 @@ struct NativeMemoryArea: View {
             return template.parts.contains(needs)
         }
     }
-    /// "Agent seat · iMatch · iOS · filled by Sam" / "… · vacant, memory kept".
+    /// "Agent seat · iMaple · iOS · filled by Sam" / "… · vacant, memory kept".
     private var seatLine: String {
         var words: [String] = [owner.category.map { $0.title + " seat" } ?? "Project memory"]
         // M4b: the seat says its project once and its role by the role's own name ("CRM · Database engineer"),

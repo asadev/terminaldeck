@@ -319,12 +319,14 @@ public actor CloudSyncEngine: CloudOutboxPort {
     var here: [CloudReleasedProgress.Kind: Int64] = [:], coming: [CloudReleasedProgress.Kind: Int64] = [:]
     var waiting: [CloudReleasedProgress.Kind: Int64] = [:], local: Set<CloudReleasedProgress.Kind> = []
     let parked = try parkedBySource(), missing = try missingSetupFiles()
-    var listed = Set<String>()
+    var listed = Set<String>(), codeNote: String?
     for (key, value) in try store.prefixed("coverage-local:") {
       guard let source = try? JSONDecoder().decode(CloudSourceInventory.self, from: value) else { continue }
       listed.insert(String(key.dropFirst("coverage-local:".count)))
       // The code owner's whole-kind source: it is registered here (nothing waiting means "Nothing to bring").
-      if source.sourceId == "code-backup" && source.domain == "backup" { local.insert(.code); here[.code, default: 0] += 0 }
+      if source.sourceId == "code-backup" && source.domain == "backup" {
+        local.insert(.code); here[.code, default: 0] += 0; codeNote = source.exclusions.first
+      }
       guard let kind = CloudReleasedProgress.kind(sourceId: source.sourceId, domain: source.domain) else { continue }
       local.insert(kind)
       var pending = Int64(parked[source.sourceId]?.count ?? 0)
@@ -352,7 +354,7 @@ public actor CloudSyncEngine: CloudOutboxPort {
     return try Set(here.keys).sorted { $0.rawValue < $1.rawValue }.map { kind in
       let arriving = coming[kind] ?? 0, left = waiting[kind] ?? 0
       return try .init(kind: kind, here: here[kind] ?? 0, coming: arriving, waiting: left,
-        complete: local.contains(kind) && arriving == 0 && left == 0)
+        complete: local.contains(kind) && arriving == 0 && left == 0, note: kind == .code ? codeNote : nil)
     }
   }
 
@@ -683,7 +685,8 @@ public actor CloudSyncEngine: CloudOutboxPort {
     }
     // The rewrite needs about twice the live data (a temporary copy and the log) on top of the 5 GB floor (Decker, 21 Nov).
     let needed = 2 * (space.file - space.free) + staging.minimumFreeBytes
-    guard let disk = staging.freeBytes(store.root), disk >= needed else {
+    guard let disk = staging.freeBytes(store.root), disk >= needed,
+          staging.rewriteFits(database: store.root.appendingPathComponent("sync.sqlite"), pageBytes: space.file) else {
       stateLine("compact:disk", "space: \(Self.gigabytes(space.free)) of sync.sqlite is empty; it is given back when the disk has \(Self.gigabytes(needed)) free")
       return false
     }

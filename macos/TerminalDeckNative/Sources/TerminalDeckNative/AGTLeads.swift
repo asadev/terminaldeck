@@ -92,7 +92,7 @@ import TerminalDeckNativeCore
     /// Where this agent's memory lives: its seat, in M1's spelling.
     static func owner(_ agent: AGTAgent) -> DeckMemoryOwner? { seat(agent)?.owner }
 
-    /// "iOS engineer on iMatch", "Lead of CRM", "Orchestrator".
+    /// "iOS engineer on iMaple", "Lead of CRM", "Orchestrator".
     static func seatTitle(_ seat: AGTSeat) -> String {
         switch seat {
         case .orchestrator: return "Orchestrator"

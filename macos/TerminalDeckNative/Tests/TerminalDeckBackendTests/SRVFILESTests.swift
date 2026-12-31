@@ -121,8 +121,8 @@ private struct SRVFILESRig {
         fake.add("/home/deploy/media/clip.mp4", String(repeating: "v", count: 5000))
         fake.add("/home/deploy/media/song.mp3", String(repeating: "a", count: 40))
         fake.add("/home/deploy/docs/report.pdf", String(repeating: "p", count: 70))
-        fake.add("/home/deploy/haji-crm/uploads/secret.jpg", "crm")
-        fake.add("/home/deploy/iloop/logo.png", "iloop")
+        fake.add("/home/deploy/hall-crm/uploads/secret.jpg", "crm")
+        fake.add("/home/deploy/ileaf/logo.png", "ileaf")
         fake.add("/etc/passwd", "root:x")
         fake.add("/srv/media/film.mov", "film")
         fake.links["/home/deploy/escape"] = "/etc"
@@ -183,7 +183,7 @@ private struct SRVFILESRig {
         let page = try await rig.files.list(rig.server, path: "", caller: rig.ui)
         #expect(page["path"].string == "/home/deploy")
         #expect(page["parent"] == .null)
-        #expect(Array(rig.entries(page).prefix(4)) == ["docs", "haji-crm", "iloop", "media"])
+        #expect(Array(rig.entries(page).prefix(4)) == ["docs", "hall-crm", "ileaf", "media"])
         let media = try await rig.files.list(rig.server, path: "media", sort: "size", descending: true, offset: 0, limit: 2, caller: rig.ui)
         #expect(rig.entries(media) == ["clip.mp4", "beach.jpg"])
         #expect(media["more"].bool == true && media["total"].number == 3 && media["parent"].string == "/home/deploy")
@@ -211,16 +211,16 @@ private struct SRVFILESRig {
 
     @Test func hidesFoldersOfHiddenApps() async throws {
         let rig = try SRVFILESRig()
-        rig.shown.noteSeen(rig.server, names: ["haji-crm-app-1", "iloop-api", "iloop-worker"])
-        rig.shown.set(rig.server, ["iloop-api"])
+        rig.shown.noteSeen(rig.server, names: ["hall-crm-app-1", "ileaf-api", "ileaf-worker"])
+        rig.shown.set(rig.server, ["ileaf-api"])
         let hidden = BackendServersFiles.hiddenFolders(rig.server, shown: rig.shown)
-        #expect(hidden.contains("haji-crm") && !hidden.contains("iloop"))
+        #expect(hidden.contains("hall-crm") && !hidden.contains("ileaf"))
         let page = try await rig.files.list(rig.server, path: "", caller: rig.ui)
-        #expect(!rig.entries(page).contains("haji-crm") && rig.entries(page).contains("iloop"))
-        await #expect(throws: BackendServersFilesRefusal.self) { _ = try await rig.files.list(rig.server, path: "haji-crm/uploads", caller: rig.ui) }
+        #expect(!rig.entries(page).contains("hall-crm") && rig.entries(page).contains("ileaf"))
+        await #expect(throws: BackendServersFilesRefusal.self) { _ = try await rig.files.list(rig.server, path: "hall-crm/uploads", caller: rig.ui) }
         let index = try await rig.files.scan(rig.server, caller: rig.ui)
-        #expect(!index.entries.contains { $0.path.contains("haji-crm") })
-        #expect(rig.fake.scanSkips.last?.contains("haji-crm") == true && rig.fake.scanSkips.last?.contains("node_modules") == true)
+        #expect(!index.entries.contains { $0.path.contains("hall-crm") })
+        #expect(rig.fake.scanSkips.last?.contains("hall-crm") == true && rig.fake.scanSkips.last?.contains("node_modules") == true)
     }
 
     @Test func lookOnlyRefusesChangesBeforeAskingAndChangeServersAsk() async throws {
@@ -302,8 +302,8 @@ private struct SRVFILESRig {
         #expect((videos["items"].elements ?? []).compactMap { $0["name"].string } == ["clip.mp4"])
         #expect(videos["counts"]["photo"]["count"].number == 3 && videos["counts"]["audio"]["count"].number == 1 && videos["counts"]["document"]["count"].number == 1)
         let grouped = try await rig.files.gallery(rig.server, type: "photo", sort: "name", descending: false, group: "folder", caller: rig.ui)
-        #expect((grouped["items"].elements ?? []).compactMap { $0["group"].string } == ["~/haji-crm/uploads", "~/iloop", "~/media"])
-        let searched = try await rig.files.gallery(rig.server, type: "photo", query: "iloop", caller: rig.ui)
+        #expect((grouped["items"].elements ?? []).compactMap { $0["group"].string } == ["~/hall-crm/uploads", "~/ileaf", "~/media"])
+        let searched = try await rig.files.gallery(rig.server, type: "photo", query: "ileaf", caller: rig.ui)
         #expect(searched["total"].number == 1)
         #expect(try await rig.files.measure(rig.server, path: "media/song.mp3", caller: rig.ui) == 187)
         let audio = try await rig.files.gallery(rig.server, type: "audio", caller: rig.ui)
@@ -400,7 +400,7 @@ private struct SRVFILESRig {
     @Test func readOnlyHomeListingPreviewAndGallery() async throws {
         let environment = ProcessInfo.processInfo.environment
         let alias = try #require(environment["TD_SRVFILES_LIVE"])
-        try #require(alias != "imza-vps", "never browse imza-vps")
+        try #require(alias == "terminaldeck-server", "only the demo box is browsed")
         let helper = URL(fileURLWithPath: try #require(environment["TD_SRVFILES_HELPER"]))
         let home = FileManager.default.homeDirectoryForCurrentUser
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("srvfiles-live-\(UUID().uuidString.prefix(8))")
@@ -450,7 +450,7 @@ private struct SRVFILESRig {
         }
         await files.closeServer(row.id)
         await connections.closeAll()
-        let out = URL(fileURLWithPath: "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10/built.noindex/SRVFILES-live-proof.log")
+        let out = URL(fileURLWithPath: NSTemporaryDirectory() + "SRVFILES-live-proof.log")
         try log.joined(separator: "\n").appending("\n").write(to: out, atomically: true, encoding: .utf8)
         print(log.joined(separator: "\n"))
     }

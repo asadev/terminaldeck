@@ -9,7 +9,7 @@ final class L8BriefPromptHintTests: XCTestCase {
     let fresh = """
      ▐▛███▜▌   Claude Code v2.1.293
     ▝▜█████▛▘  Fable 5.1 with xhigh effort · Claude Max
-      ▘▘ ▝▝    ~/ClaudeiMatch
+      ▘▘ ▝▝    ~/ClaudeiMaple
 
     ────────────────────────────────────────────────────────────
     ❯ Try "create a util logging.py that..."

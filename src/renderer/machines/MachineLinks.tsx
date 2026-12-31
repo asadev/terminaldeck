@@ -59,7 +59,7 @@ import './machines.css'
  * Two suites hold that half up, and they hold different halves of it, which is
  * why both are named rather than one: `shell/machine-group.test.tsx` renders the
  * rail and finds the control (by that accessible name, against its
- * `DESKTOP-DDGMNCV` fixture), and `shell/new-session-route.test.ts` reads the one
+ * `DESKTOP-EXAMPLE` fixture), and `shell/new-session-route.test.ts` reads the one
  * line in `Sidebar.tsx` and the one in `App.tsx` that decide where the press
  * lands — because markup cannot say what a button does. Both were checked before
  * this row's button was taken out, not after.

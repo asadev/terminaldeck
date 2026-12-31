@@ -32,7 +32,8 @@ public actor BackendHOSTResources {
                  verifyClaims: @escaping @Sendable ([BackendSessionMeta]) async throws -> Bool,
                  confirmDescendants: @escaping @Sendable (String) async throws -> Bool,
                  metadataChanged: @escaping @Sendable (BackendSessionMeta) -> Void) {
-        chats = BackendHOSTChats(manager: manager, directory: accounts.configuration.dataDirectory.appendingPathComponent("session-chats"))
+        chats = BackendHOSTChats(manager: manager, directory: accounts.configuration.dataDirectory.appendingPathComponent("session-chats"),
+            metadataChanged: metadataChanged)
         self.accounts = accounts; self.hooks = hooks; self.mcp = mcp; self.manager = manager
         self.verifyClaims = verifyClaims
         self.confirmDescendants = confirmDescendants

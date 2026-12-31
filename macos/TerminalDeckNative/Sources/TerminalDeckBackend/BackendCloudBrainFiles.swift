@@ -26,6 +26,8 @@ public struct BackendCloudBrainFilesReconcile: Sendable, Equatable {
     public let journaled: Int
     public let archived: Int
     public let remaining: Bool
+    /// Local files that changed during capture; retry next round, not as another bounded batch.
+    public let deferred: Int
     public let blocked: [String]
 }
 
@@ -145,10 +147,11 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
     /// Bounded reconciliation against stored hashes. Called by existing file watchers, wake and overflow handling
     /// (with `paths` when the watcher knows them). Hashes at most `limit` changed files per call.
     @discardableResult
-    public func reconcile(sourceId: String? = nil, paths: [String]? = nil, limit: Int = 512) async throws -> BackendCloudBrainFilesReconcile {
+    public func reconcile(sourceId: String? = nil, paths: [String]? = nil, limit: Int = 512,
+                          deferChangingFiles: Bool = false) async throws -> BackendCloudBrainFilesReconcile {
         guard limit > 0 else { throw CloudFailure.invalidRequest }
         let db = try database(), named = paths.map(Set.init)
-        var journaled = 0, archived = 0, remaining = false, blocked: [String] = []
+        var journaled = 0, archived = 0, deferred = 0, remaining = false, blocked: [String] = []
         sameBytes = []
         // A look that one file stops notes what it found the same until then; not noted, they are only read once more.
         defer { try? noteSameBytes(db); sameBytes = nil }
@@ -164,7 +167,12 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
                 if journaled >= limit { remaining = true; break }
                 guard captureAdmission(source.sourceId, relative) else { continue }
                 if let known = recorded[relative], known.stands(at: folder + relative) { continue }
-                if try capture(source, relative: relative, db: db) { journaled += 1 }
+                do {
+                    if try capture(source, relative: relative, db: db) { journaled += 1 }
+                } catch CloudFailure.versionChanged where deferChangingFiles {
+                    // Still present, with its old recorded version: never infer a removal or spin this batch for it.
+                    deferred += 1
+                }
                 if (sameBytes?.count ?? 0) >= 200 { try noteSameBytes(db) }
             }
             // Removal is inferred only from a complete, reliable walk; an unreadable or missing folder never archives anything.
@@ -192,7 +200,7 @@ public actor BackendCloudBrainFiles: CloudDomainAdapter {
         }
         try noteSameBytes(db)
         if journaled + archived > 0 { hub.post() }
-        return .init(journaled: journaled, archived: archived, remaining: remaining, blocked: blocked)
+        return .init(journaled: journaled, archived: archived, remaining: remaining, deferred: deferred, blocked: blocked)
     }
 
     /// Size and time a file was last recorded with, as `capture` compares them.

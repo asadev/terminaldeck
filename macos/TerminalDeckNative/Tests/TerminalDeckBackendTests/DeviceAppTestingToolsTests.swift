@@ -235,6 +235,16 @@ final class DeviceAppTestingToolsTests: XCTestCase {
         XCTAssertEqual(payload["aps"]["alert"]["title"].string, "Hi"); XCTAssertEqual(payload["aps"]["badge"].number, 3)
         XCTAssertThrowsError(try BackendAppDeviceSettings.payload(object([:])))
     }
+    /// 31 Dec: a session is never offered devices_shutdown, so no answer sends it there.
+    func testTheWordsNameOnlyWhatASessionHas() async throws {
+        let bench = try CommandBench(); defer { bench.finish() }
+        var change = BackendAppDeviceSettings.Change(); change.language = "ar"
+        let done = try await bench.settings(phone).apply(change)["done"].compact
+        XCTAssertTrue(done.contains("xcrun simctl shutdown \(phone.dropFirst(4))"), done)
+        XCTAssertFalse(done.contains("devices_shutdown"), done)
+        let open = try BackendDeckToolsMachinesPortSpec("devices.open").description
+        XCTAssertTrue(open.contains("xcrun simctl shutdown"), open); XCTAssertFalse(open.contains("devices.shutdown"), open)
+    }
     func testAPhotoOutsideAKeysFoldersIsNotRead() {
         XCTAssertTrue(BackendDeckToolsMachinesDevices.mayRead("/Users/someone/Pictures/a.png", agent), "a key without a folder limit")
         XCTAssertFalse(BackendDeckToolsMachinesDevices.mayRead("/Users/someone/Pictures/a.png", BackendDeckToolsMachinesPortContext(.remote)))

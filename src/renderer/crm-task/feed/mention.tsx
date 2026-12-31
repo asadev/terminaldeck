@@ -26,7 +26,7 @@ export function findMentionTrigger(text: string, caret: number): Trigger | null 
   if (at === -1) return null;
   // An "@" glued to the end of a word ("ss@Ab…", an email address) is not a
   // mention: it must start the text or follow whitespace. Asad's textarea
-  // read "@Abdurashid Mutalibov ss@Abdurashid Mutalibov" on 2026-09-15
+  // read "@Some Person ss@Some Person" on 2026-09-15
   // because the second "@" fired mid-word.
   if (at > 0 && !/\s/.test(head[at - 1])) return null;
   const sliceAfterAt = head.slice(at + 1);

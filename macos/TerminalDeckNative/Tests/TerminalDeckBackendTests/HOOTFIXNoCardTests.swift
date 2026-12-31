@@ -58,7 +58,7 @@ final class HOOTFIXNoCardTests: XCTestCase {
         for present in [true, false, nil] as [Bool?] {
             let r = try await rig(present: present)
             let key = await r.control.call(name: "servers.manage", arguments: Self.args, options: .init(caller: .init(kind: .key, tiers: [.read, .act, .alter],
-                keyID: "k-commander", keyName: "Commander", askFirst: true), reason: "The iMatch deploy is stuck and needs a restart."))
+                keyID: "k-commander", keyName: "Commander", askFirst: true), reason: "The iMaple deploy is stuck and needs a restart."))
             XCTAssertTrue(key.ok, key.error ?? ""); XCTAssertEqual(key.value["restarted"].bool, true)
             XCTAssertEqual(key.row["confirmed"]["by"], .string("standing:key:k-commander"))
             let session = await r.control.call(name: "servers.manage", arguments: Self.args, options: .init(caller: .init(kind: .session, tiers: [.read, .act, .alter], sessionID: "s1")))

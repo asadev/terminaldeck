@@ -618,7 +618,7 @@ export function AccountChip({
    * own — every plain shell with an agent typed into it, which is most of them.
    * Asad, twice, the second time pointing at a local session:
    *
-   *   > "here it is showing actually the wrong account — app.imatch.ae is not
+   *   > "here it is showing actually the wrong account — first.login is not
    *   > the correct account which is connected to this session … this is your
    *   > terminal account which is becoming visible here"
    *
@@ -1219,7 +1219,7 @@ export function AccountChip({
                *
                * The rename affordances used to name `account.name`, which is
                * the stored name and — for the machine's own install — the
-               * generated key: a row reading `app.imatch.ae@gmail.com` with a
+               * generated key: a row reading `first.login@example.com` with a
                * button announced as "Rename Default". The field itself still
                * holds the stored name, because that is the string being
                * edited; what is *announced* is the row you are on.
@@ -1333,7 +1333,7 @@ export function AccountChip({
                     <ProviderBadge provider={account.provider} label={agentLabel(account.provider)} />
                     {/* The login, not the key it is filed under. These rows
                         printed `account.name`, so a menu opened from a chip
-                        reading `app.imatch.ae@gmail.com` offered a row reading
+                        reading `first.login@example.com` offered a row reading
                         `Default` — the same account, two names, one frame.
                         `profileLoginLabel` is the ladder the pickers use, and
                         the probe it reads has already run: this menu asks about

@@ -154,8 +154,8 @@ const RELAY: RemoteRelay = {
 /** Both ways in, which is the state a Mac that also runs a mesh VPN is in. */
 const RUNNING: RemoteState = {
   running: true,
-  url: 'https://asads-macbook-pro-1.taile59277.ts.net:8443',
-  address: '100.86.107.119',
+  url: 'https://asads-macbook-pro-1.tailsample2.ts.net:8443',
+  address: '100.100.100.11',
   reason: null,
   relay: RELAY,
   devices: [],
@@ -186,7 +186,7 @@ const ATTACHED: RemoteConnection = {
   deviceId: 'dev-1',
   deviceName: 'Asad’s iPhone',
   platform: 'iOS 26',
-  address: '100.86.107.42',
+  address: '100.100.100.13',
   connectedAt: NOW - 12 * 60_000,
   sessionIds: ['s1', 's2'],
   tunnels: [],
@@ -337,8 +337,8 @@ describe('serving, with nothing paired', () => {
   it('draws no tailnet card, even on a machine that has a tailnet', () => {
     expect(html).not.toContain('Direct on your tailnet')
     expect(html).not.toContain('>Ready<')
-    expect(html).not.toContain('https://asads-macbook-pro-1.taile59277.ts.net:8443')
-    expect(html).not.toContain('100.86.107.119')
+    expect(html).not.toContain('https://asads-macbook-pro-1.tailsample2.ts.net:8443')
+    expect(html).not.toContain('100.100.100.11')
     expect(html).not.toContain('same tailnet')
   })
 
@@ -539,7 +539,7 @@ describe('something attached right now', () => {
 
   it('says how long, from where, and how much of the machine it has', () => {
     expect(html).toContain('attached for 12 minutes')
-    expect(html).toContain('100.86.107.42')
+    expect(html).toContain('100.100.100.13')
     expect(html).toContain('2 sessions open')
   })
 
@@ -700,7 +700,7 @@ describe('a live pairing code', () => {
     // state where the tailnet is the only way in and therefore the only thing
     // the reader can act on, which is why it survived the card's removal.
     expect(tailnet).toContain('only a device already on your tailnet can use it')
-    expect(tailnet).toContain('https://asads-macbook-pro-1.taile59277.ts.net:8443')
+    expect(tailnet).toContain('https://asads-macbook-pro-1.tailsample2.ts.net:8443')
     expect(tailnet).toContain('>482913<')
   })
 
@@ -1703,7 +1703,7 @@ describe('attachedFor', () => {
 describe('connectionNote', () => {
   it('always ends with how many sessions it is inside', () => {
     expect(connectionNote(ATTACHED, NOW)).toBe(
-      'attached for 12 minutes · iOS 26 · 100.86.107.42 · 2 sessions open',
+      'attached for 12 minutes · iOS 26 · 100.100.100.13 · 2 sessions open',
     )
   })
 
@@ -2029,7 +2029,7 @@ describe('stopping one page a phone has open', () => {
       deviceId: 'dev-1',
       deviceName: 'Asad’s iPhone',
       platform: 'iOS 26',
-      address: '100.86.107.42',
+      address: '100.100.100.13',
       connectedAt: NOW - 12 * 60_000,
       sessionIds: ['s1', 's2'],
       tunnels: [{ id: 'tun-2', port: 8080, streams: 0, openedAt: NOW - 40_000 }],

@@ -6,13 +6,13 @@ import TerminalDeckNativeCore
 import TerminalDeckBackend
 
 /// Review of 18 Nov 2026, area "shell" (DESIGN-shell.md): the changed looks drawn offscreen, light and dark, into
-/// ~/Deck Dev/notes/review-20261118/after-shell/<scene>-<light|dark>.png, to be LOOKED at beside the recordings'
+/// <our work folder>/notes/review-20261118/after-shell/<scene>-<light|dark>.png, to be LOOKED at beside the recordings'
 /// frames. Plain values only: no AppModel.shared, no engine, no session, no account.
 /// Run: tools/lane-build.sh <worktree> plain test --filter UIShellPictures
 @MainActor
 final class UIShellPictures: XCTestCase {
     private var out: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Dev/notes/review-20261118/after-shell")
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Deck Lab/notes/review-20261118/after-shell")
     }
 
     /// The landing pictures' own capture: a hidden passive panel, the solid fallback for glass.
@@ -43,9 +43,9 @@ final class UIShellPictures: XCTestCase {
     private var accountGroups: [NewSessionAccountGroup] {
         [NewSessionAccountGroup(provider: "claude", name: "Claude", accounts: [
             NativeLandingModel.Account(id: "a1", name: "Asad Iqbal", provider: "claude", state: .signIn),
-            NativeLandingModel.Account(id: "a2", name: "Imza Premium API", provider: "claude", state: .ready),
-            NativeLandingModel.Account(id: "a3", name: "asadiqbalonline@gmail.com", provider: "claude", state: .ready),
-            NativeLandingModel.Account(id: "a4", name: "Imza", provider: "claude", state: .ready),
+            NativeLandingModel.Account(id: "a2", name: "Shop Premium API", provider: "claude", state: .ready),
+            NativeLandingModel.Account(id: "a3", name: "owner.account@example.com", provider: "claude", state: .ready),
+            NativeLandingModel.Account(id: "a4", name: "Shop", provider: "claude", state: .ready),
         ]),
          NewSessionAccountGroup(provider: "codex", name: "Codex", accounts: [
             NativeLandingModel.Account(id: "c1", name: "ChatGPT", provider: "codex", state: .ready),
@@ -105,7 +105,7 @@ final class UIShellPictures: XCTestCase {
                 }
             }
             DeckMenuSurface(width: 280) {
-                NativeUsagePlanPanel(provider: "claude", agent: "Claude Code", account: DeckAccountWords.shown("asadiqbalonline@gmail.com"),
+                NativeUsagePlanPanel(provider: "claude", agent: "Claude Code", account: DeckAccountWords.shown("owner.account@example.com"),
                                      readouts: readouts, now: now)
             }
             // Nothing read yet.
@@ -132,14 +132,14 @@ final class UIShellPictures: XCTestCase {
         }
         let rows = VStack(alignment: .leading, spacing: 0) {
             Text("Running").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.horizontal, 8).frame(height: 28)
-            row("iPresent", chat: false)
-            row("iMatch", chat: false, working: true)
-            row("Deck Dev", chat: false, selected: true)
-            row("Deck Dev", chat: true)
+            row("iPrairie", chat: false)
+            row("iMaple", chat: false, working: true)
+            row("Deck Lab", chat: false, selected: true)
+            row("Deck Lab", chat: true)
             row("CRM", chat: true, working: true)
             Text("Not reopened").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).padding(.horizontal, 8).frame(height: 28)
                 .padding(.top, 12)
-            row("Deck Dev · Claude Code", chat: false, quiet: true)
+            row("Deck Lab · Claude Code", chat: false, quiet: true)
             Spacer(minLength: 12)
             // The bottom bar with nobody signed in: only the gear with its word (the bar's own layout, drawn by hand:
             // `SidebarSettingsLine` needs the app's model).
@@ -192,17 +192,17 @@ final class UIShellPictures: XCTestCase {
         let home = NSHomeDirectory()
         let bars = VStack(spacing: 18) {
             // On this Mac: where it runs, the account's name, WhatsApp on.
-            bar(title: "Deck Dev", path: home + "/Deck Dev", account: DeckAccountWords.shown("asadiqbalonline@gmail.com"), whatsApp: true) { EmptyView() }
+            bar(title: "Deck Lab", path: home + "/Deck Lab", account: DeckAccountWords.shown("owner.account@example.com"), whatsApp: true) { EmptyView() }
             // WhatsApp attached but not sending.
             bar(title: "CRM build", path: home + "/Projects/crm", account: "Asad Iqbal", whatsApp: false) { EmptyView() }
             // On another device: the same bar, plus its glyph and name.
-            bar(title: "Deck Dev", path: home + "/Deck Dev", account: "Asad Iqbal", whatsApp: nil) {
+            bar(title: "Deck Lab", path: home + "/Deck Lab", account: "Asad Iqbal", whatsApp: nil) {
                 ChipSeparator()
                 NativeDeviceMark(name: "Asad’s MacBook Pro", kind: DeckDeviceKind.resolve(reported: nil, name: "Asad’s MacBook Pro"))
                 NativeCloudMoveLine(state: .plain("", canSwitch: true), inBar: true)
             }
             // Moving here.
-            bar(title: "Deck Dev", path: home + "/Deck Dev", account: "Asad Iqbal", whatsApp: nil) {
+            bar(title: "Deck Lab", path: home + "/Deck Lab", account: "Asad Iqbal", whatsApp: nil) {
                 ChipSeparator()
                 NativeDeviceMark(name: "Asad’s MacBook Pro", kind: .laptop)
                 NativeCloudMoveLine(state: .moving("Moving from Asad’s MacBook Pro…"), inBar: true)
@@ -236,9 +236,9 @@ final class UIShellPictures: XCTestCase {
     // MARK: Words (the parts a picture cannot prove)
 
     func testWordsOfTheNewLooks() {
-        XCTAssertEqual(DeckAccountWords.shown("asadiqbalonline@gmail.com"), "asadiqbalonline")
+        XCTAssertEqual(DeckAccountWords.shown("owner.account@example.com"), "owner.account")
         XCTAssertEqual(DeckAccountWords.shown("Asad Iqbal"), "Asad Iqbal")
-        XCTAssertEqual(DeckAccountWords.shown("Sherzod’s API"), "Sherzod’s API")
+        XCTAssertEqual(DeckAccountWords.shown("Robin’s API"), "Robin’s API")
         let now = 1_000_000_000.0
         func resets(_ ms: Double) -> String? {
             DeckUsageWords.resets(UsageReadout.of(UsageWindowReading(id: "w", window: .weekly, used: 0.5, resets: .at(now + ms), reportedAt: now), now: now), now: now)
@@ -251,6 +251,6 @@ final class UIShellPictures: XCTestCase {
         XCTAssertEqual(DeckDeviceKind.resolve(reported: nil, name: "Asad’s MacBook Pro"), .laptop)
         XCTAssertEqual(DeckDeviceKind.resolve(reported: "mac-mini", name: "Asad’s MacBook Pro"), .macMini, "the reported type wins")
         XCTAssertEqual(DeckDeviceKind.resolve(reported: nil, name: "Office"), .computer)
-        XCTAssertEqual(NativeSessionWhere.shownPath(NSHomeDirectory() + "/Deck Dev"), "~/Deck Dev")
+        XCTAssertEqual(NativeSessionWhere.shownPath(NSHomeDirectory() + "/Deck Lab"), "~/Deck Lab")
     }
 }

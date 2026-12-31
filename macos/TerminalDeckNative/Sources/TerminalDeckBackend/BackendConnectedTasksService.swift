@@ -112,7 +112,7 @@ public actor BackendConnectedTasksService {
     }
 
     /// One-time migration (11 Oct). Before projects had ids, a connection's project came from its NAME
-    /// ("iLoop" or "CRM" → the project "crm", "iMatch" → "imatch"): a rule built for one person's setup.
+    /// ("CRM" → the project "crm").
     /// Now a connection with no project saved whose name that rule matched gets that project written into
     /// its own settings, but only when the person has a registered project with that id. A project already
     /// saved is never changed, and after this nothing is decided by a name any more.
@@ -121,7 +121,7 @@ public actor BackendConnectedTasksService {
         let migrated = rows.map { row -> NativeRPCValue in
             guard explicitProjectId(row) == nil else { return row }
             let name = row["name"].string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let id = name == "iloop" || name == "crm" ? "crm" : name == "imatch" ? "imatch" : nil
+            let id = name == "crm" ? "crm" : nil
             guard let id, registered.contains(where: { $0.id == id }) else { return row }
             changed = true
             return row.setting("projectId", .string(id)).removing("projectIdInferred")

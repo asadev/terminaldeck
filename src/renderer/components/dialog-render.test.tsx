@@ -153,7 +153,7 @@ describe('NewSessionDialog', () => {
    * The **Where** list names every computer on it, this one included.
    *
    * The first row read "this Mac" while the rows under it read "Office PC" and
-   * "DESKTOP-DDGMNCV" — one phrase among names, in the one list whose whole job
+   * "DESKTOP-EXAMPLE" — one phrase among names, in the one list whose whole job
    * is telling three computers apart. It is the same defect the browser bar had
    * on 2026-08-21, where the phrase was on screen three times meaning three
    * different machines: *"I don't know what to trust."*

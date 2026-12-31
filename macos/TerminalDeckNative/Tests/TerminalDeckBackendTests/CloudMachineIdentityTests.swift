@@ -86,7 +86,7 @@ struct CloudMachineIdentityTests {
         #expect(BackendCloudMachineFacts.displayName("  Studio Mac mini \n") == "Studio Mac mini")
         #expect(BackendCloudMachineFacts.displayName(String(repeating: "é", count: 90)).utf16.count == 64)
         #expect(BackendCloudMachineFacts.displayName("   ") == "Mac")
-        #expect(BackendCloudMachineFacts.hostWithoutLocal("imatch-mac-mini.local") == "imatch-mac-mini")
+        #expect(BackendCloudMachineFacts.hostWithoutLocal("imaple-mac-mini.local") == "imaple-mac-mini")
     }
 
     @Test func registrationCarriesBothFieldsAndIdSurvivesSignOutAndIn() async throws {

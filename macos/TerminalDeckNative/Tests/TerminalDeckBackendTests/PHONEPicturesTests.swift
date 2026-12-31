@@ -57,7 +57,7 @@ final class PHONEPicturesTests: XCTestCase {
 
     private func adapter(logos: URL, visible: Set<String> = ["s-crm", "s-shell"]) -> BackendPhonePictures {
         let projects = [PROJProject(id: "crm", name: "Claude CRM", folders: ["/Users/me/ClaudeCRM"], logo: "crm-1234abcd.png"),
-                        PROJProject(id: "deck", name: "Deck Dev", folders: ["/Users/me/Deck Dev"]),
+                        PROJProject(id: "deck", name: "Deck Lab", folders: ["/Users/me/Deck Lab"]),
                         PROJProject(id: "secret", name: "Secret", folders: ["/Users/me/Secret"], logo: "crm-1234abcd.png")]
         let commander = BackendPhonePictures.Face(id: "commander", name: "Commander", icon: "sf:star@pink")
         return BackendPhonePictures(source: .init(
@@ -80,13 +80,13 @@ final class PHONEPicturesTests: XCTestCase {
     func testTheListHoldsOnlyWhatTheDeviceReachesAndSees() async throws {
         let folder = try logos()
         let pictures = adapter(logos: folder)
-        let context = Self.context(folders: ["/Users/me/ClaudeCRM", "/Users/me/Deck Dev", "/Users/me/Elsewhere"])
+        let context = Self.context(folders: ["/Users/me/ClaudeCRM", "/Users/me/Deck Lab", "/Users/me/Elsewhere"])
         let frames = try await pictures.handle(try XCTUnwrap(parse(#"{"t":"pictures","rid":"p-1"}"#)), context: context)
         let answer = try XCTUnwrap(frames.first)
         XCTAssertEqual(answer.kind, .pictures)
         XCTAssertEqual(answer.value["rid"].string, "p-1")
         let projects = answer.value["projects"].elements ?? []
-        XCTAssertEqual(projects.compactMap { $0["folder"].string }, ["/Users/me/ClaudeCRM", "/Users/me/Deck Dev"],
+        XCTAssertEqual(projects.compactMap { $0["folder"].string }, ["/Users/me/ClaudeCRM", "/Users/me/Deck Lab"],
                        "a folder no project holds is left out; a project outside the reach is never named")
         XCTAssertEqual(projects.first?["name"].string, "Claude CRM")
         let hash = try XCTUnwrap(projects.first?["picture"].string)
@@ -125,7 +125,7 @@ final class PHONEPicturesTests: XCTestCase {
         XCTAssertLessThan(size, 65_536, "within the host's message limit")
 
         // The same logo file under a project the device does not reach is not offered by this reach.
-        let outside = Self.context(kind: .guest, folders: ["/Users/me/Deck Dev"])
+        let outside = Self.context(kind: .guest, folders: ["/Users/me/Deck Lab"])
         do {
             _ = try await pictures.handle(try XCTUnwrap(parse(#"{"t":"picture","rid":"p-4","picture":"\#(hash)"}"#)), context: outside)
             XCTFail("a picture outside the device's reach was sent")

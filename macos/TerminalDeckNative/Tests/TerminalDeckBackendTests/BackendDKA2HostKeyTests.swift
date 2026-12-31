@@ -3,7 +3,7 @@ import Testing
 import TerminalDeckNativeCore
 @testable import TerminalDeckBackend
 
-/// DKA2 regression for Asad's 9 Oct false "different identity" on imza-server.
+/// DKA2 regression for Asad's 9 Oct false "different identity" on shop-server.
 /// Root cause: ssh splits an unquoted -o value at spaces, so a scratch folder
 /// under "Application Support" made UserKnownHostsFile two missing files and
 /// every host check failed. Plus: type-aware host key checks, like OpenSSH.
@@ -22,7 +22,7 @@ struct BackendDKA2HostKeyTests {
             alias: "native-server-x", keyAlgorithm: "ssh-ed25519", knownHosts: file, identityAgent: URL(fileURLWithPath: "/private/tmp/agent dir/sock"))
         #expect(options.contains("UserKnownHostsFile=\"\(file.path)\""))
         #expect(options.contains("IdentityAgent=\"/private/tmp/agent dir/sock\""))
-        // Live proof with a scratch folder containing a space: BackendDKA2IMatchAddPathTests.
+        // Live proof with a scratch folder containing a space: BackendDKA2ServerAddPathTests.
     }
 
     @Test func ed25519OnlyKnownHostsAgainstAServerOfferingAllThreeUsesEd25519() {

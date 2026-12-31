@@ -206,12 +206,12 @@ describe('<McpInspector>', () => {
    */
   it('offers this machine and every one it can report on', () => {
     const targets = [
-      { machineId: 'm1', name: 'DESKTOP-DDGMNCV', sessionId: 's1', sessionTitle: 'AAAA', cwd: '/home/kiwi/AAAA' },
+      { machineId: 'm1', name: 'DESKTOP-EXAMPLE', sessionId: 's1', sessionTitle: 'AAAA', cwd: '/home/kiwi/AAAA' },
     ]
     const html = renderToStaticMarkup(
       <MachinePills targets={targets} here="Studio" pick={null} onPick={() => {}} />,
     )
-    expect(html).toContain('>DESKTOP-DDGMNCV</button>')
+    expect(html).toContain('>DESKTOP-EXAMPLE</button>')
     // This computer by its name, not by a deictic. See `hereName`.
     expect(html).toContain('>Studio</button>')
     // This machine is the one in force until somebody presses another.
@@ -232,7 +232,7 @@ describe('<McpInspector>', () => {
    */
   it('draws the machine switch as the settings scope switch, not as page pills', () => {
     const targets = [
-      { machineId: 'm1', name: 'DESKTOP-DDGMNCV', sessionId: 's1', sessionTitle: 'AAAA', cwd: '/x' },
+      { machineId: 'm1', name: 'DESKTOP-EXAMPLE', sessionId: 's1', sessionTitle: 'AAAA', cwd: '/x' },
     ]
     const html = renderToStaticMarkup(
       <MachinePills targets={targets} here="Studio" pick="m1" onPick={() => {}} />,
@@ -243,12 +243,12 @@ describe('<McpInspector>', () => {
 
   it('marks the machine being reported on, so the page cannot lie about whose list it is', () => {
     const targets = [
-      { machineId: 'm1', name: 'DESKTOP-DDGMNCV', sessionId: 's1', sessionTitle: 'AAAA', cwd: '/x' },
+      { machineId: 'm1', name: 'DESKTOP-EXAMPLE', sessionId: 's1', sessionTitle: 'AAAA', cwd: '/x' },
     ]
     const html = renderToStaticMarkup(
       <MachinePills targets={targets} here="Studio" pick="m1" onPick={() => {}} />,
     )
-    expect(html).toMatch(/aria-pressed="true"[^>]*>DESKTOP-DDGMNCV/)
+    expect(html).toMatch(/aria-pressed="true"[^>]*>DESKTOP-EXAMPLE/)
     expect(html).toMatch(/aria-pressed="false"[^>]*>Studio/)
     expect(html.match(/aria-pressed="true"/g)).toHaveLength(1)
   })

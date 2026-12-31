@@ -17,7 +17,7 @@ final class LandingNewSessionTests: XCTestCase {
         var typed: [(String, String, String)] = []
         var made: [String] { calls.map(\.0).filter { ["session:create", "session:start-agent", "session:chat:say", "session:chat:options", "projects:add", "prefs:set"].contains($0) } }
     }
-    static let work = PROJProject(id: "imatch", name: "iMatch", folders: ["/work/imatch"])
+    static let work = PROJProject(id: "imaple", name: "iMaple", folders: ["/work/imaple"])
     static let site = PROJProject(id: "site", name: "Website", folders: ["/work/site"])
     static let ownFolder = "/scratch/Terminal Deck/Independent"
 
@@ -151,8 +151,8 @@ final class LandingNewSessionTests: XCTestCase {
         let creates = engine.calls.filter { $0.0 == "session:create" }
         XCTAssertEqual(creates.count, 1)
         let input = try XCTUnwrap(creates.first?.1.first)
-        XCTAssertEqual(input["cwd"].string, "/work/imatch")
-        XCTAssertEqual(input["projectId"].string, "imatch")
+        XCTAssertEqual(input["cwd"].string, "/work/imaple")
+        XCTAssertEqual(input["projectId"].string, "imaple")
         XCTAssertEqual(input["provider"].string, "claude")
         XCTAssertEqual(input["profileId"].string, "c-home")
         XCTAssertEqual(input["model"].string, "opus")
@@ -168,10 +168,10 @@ final class LandingNewSessionTests: XCTestCase {
         XCTAssertEqual(NativeLandingMemory.draft(defaults), "")
         // Next launch opens on exactly these choices.
         let next = try XCTUnwrap(NativeLandingMemory.lastStart(defaults))
-        XCTAssertEqual(next.folder, "/work/imatch"); XCTAssertEqual(next.projectName, "iMatch"); XCTAssertEqual(next.provider, "claude")
+        XCTAssertEqual(next.folder, "/work/imaple"); XCTAssertEqual(next.projectName, "iMaple"); XCTAssertEqual(next.provider, "claude")
         XCTAssertEqual(next.account, "c-home"); XCTAssertEqual(next.model, "opus"); XCTAssertEqual(next.effort, "xhigh"); XCTAssertTrue(next.chat)
         let relaunched = model(Engine(), defaults: defaults)
-        XCTAssertEqual(relaunched.projectName, "iMatch"); XCTAssertEqual(relaunched.aiName, "Claude")
+        XCTAssertEqual(relaunched.projectName, "iMaple"); XCTAssertEqual(relaunched.aiName, "Claude")
         XCTAssertEqual(relaunched.modelName, "Opus"); XCTAssertEqual(relaunched.effortName, "Extra"); XCTAssertEqual(relaunched.accountName, "Home")
     }
 
@@ -308,10 +308,10 @@ final class LandingNewSessionTests: XCTestCase {
         page.apply(Self.lists(), detected: Self.detected, added: .null, pickLead: false)
         page.chooseProject(Self.work)
         page.prepareForTool(folder: "/work/site", onScreen: true)
-        XCTAssertEqual(page.folder, "/work/imatch", "he is on the page: a tool changes nothing")
+        XCTAssertEqual(page.folder, "/work/imaple", "he is on the page: a tool changes nothing")
         page.text = "my words"
         page.prepareForTool(folder: "/work/site", onScreen: false)
-        XCTAssertEqual(page.folder, "/work/imatch", "words in the box: a tool changes nothing")
+        XCTAssertEqual(page.folder, "/work/imaple", "words in the box: a tool changes nothing")
         page.text = ""
         page.prepareForTool(folder: "/work/site", onScreen: false)
         XCTAssertEqual(page.folder, "/work/site")

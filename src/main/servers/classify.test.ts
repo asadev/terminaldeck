@@ -62,7 +62,7 @@ describe('the three nouns', () => {
   it('names a site from the web settings and gives it a scheme it measured', () => {
     const cards = classify(
       facts({
-        siteNames: factYes(['178-105-239-176.sslip.io'], AT, 'read the web settings'),
+        siteNames: factYes(['198-51-100-175.sslip.io'], AT, 'read the web settings'),
         listeners: factYes(
           [{ address: '*', port: 443, program: 'caddy', pid: 761, unit: 'caddy.service' }],
           AT,
@@ -72,7 +72,7 @@ describe('the three nouns', () => {
     )
     expect(cards).toHaveLength(1)
     expect(cards[0].kind).toBe('site')
-    expect(cards[0].url).toBe('https://178-105-239-176.sslip.io')
+    expect(cards[0].url).toBe('https://198-51-100-175.sslip.io')
     expect(cards[0].detail).toBe('Served by caddy')
     // A site is not a process: we did not ask whether it answers, so we say so
     // rather than drawing a green dot we did not earn.

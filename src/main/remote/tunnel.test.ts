@@ -241,7 +241,7 @@ describe('which loopback a tunnel dials', () => {
    * The Windows bug, reproduced on whatever machine is running these.
    *
    * On Windows `localhost` resolves to `::1` first, so `node --host localhost`
-   * binds `::1` and nothing else — measured on desktop-ddgmncv, where
+   * binds `::1` and nothing else — measured on desktop-example, where
    * `netstat` listed `[::1]:5199` and dialling `127.0.0.1:5199` from the same
    * machine answered `ECONNREFUSED` while `::1` connected. The port was
    * offered to the phone and then could not be reached, which is worse than

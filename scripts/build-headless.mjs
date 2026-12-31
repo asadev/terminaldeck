@@ -186,7 +186,7 @@ rmSync(SHIP, { recursive: true, force: true })
 mkdirSync(SHIP, { recursive: true })
 
 // A shell only on Windows (npm.cmd), and the destination quoted there: with `shell: true` everywhere, a checkout
-// under a folder with a space ("~/Deck Dev") split the path, npm pack failed (254) and the Mac release kept
+// under a folder with a space ("~/Deck Lab") split the path, npm pack failed (254) and the Mac release kept
 // shipping a stale host package (0.18.8 from 7 Oct inside 0.20.3). Release 27, 4 Nov.
 const windows = process.platform === 'win32'
 execFileSync('npm', ['pack', '--silent', '--pack-destination', windows ? `"${SHIP}"` : SHIP], { cwd: OUT, stdio: 'inherit', shell: windows })

@@ -9,7 +9,7 @@ struct ProjectFoldersTravelTests {
     struct Two {
         let f: CloudFolderFixture
         let key = CloudProjectFoldersRules.key(projectId: "project-deck")
-        func project(_ mac: String) -> URL { f.base.appendingPathComponent(mac + "/home/" + (mac == "a" ? "Deck Dev" : "Work/Deck"), isDirectory: true) }
+        func project(_ mac: String) -> URL { f.base.appendingPathComponent(mac + "/home/" + (mac == "a" ? "Deck Lab" : "Work/Deck"), isDirectory: true) }
         func owner(_ mac: String, device: String, roots: [String: URL]? = nil) async throws -> BackendCloudFolder {
             try FileManager.default.createDirectory(at: project(mac), withIntermediateDirectories: true)
             let clock = f.clock
@@ -67,7 +67,7 @@ struct ProjectFoldersTravelTests {
             #expect(t.data("b", path) == nil, "\(path)")
         }
         // No path of either Mac travels: only the project key and the path inside the project.
-        for op in sent { #expect(!op.source.recordId.contains("Deck Dev") && !op.source.recordId.contains("/Work/")) }
+        for op in sent { #expect(!op.source.recordId.contains("Deck Lab") && !op.source.recordId.contains("/Work/")) }
     }
 
     @Test func anEditComesBackAndAFileOfAProjectNotOnThisMacWaits() async throws {

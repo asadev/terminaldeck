@@ -106,8 +106,8 @@ struct CloudFilesRealDataTests {
         for hidden in ["Notes", "Topics", "Memory file list", "Handoffs", "Memory index", "Rewinds"] {
             #expect(!memory.contains { $0.name == hidden }, "\(hidden)")
         }
-        #expect(!memory.contains { $0.name.lowercased() == "deck dev" || $0.name == "Imatch" })
-        #expect(memory.contains { $0.name == "Desk · Deck Dev" })
+        #expect(!memory.contains { $0.name.lowercased() == "deck lab" || $0.name == "Imaple" })
+        #expect(memory.contains { $0.name == "Desk · Deck Lab" })
         // CLOUD-FILES-6: a desk named after its project's folder reads as the registered project.
         #expect(memory.contains { $0.name == "Desk · CRM" } && !memory.contains { $0.name.contains("ClaudeCRM") })
         // The diary is ONE row that says what it is; the memory's questions are said plainly.
@@ -115,7 +115,7 @@ struct CloudFilesRealDataTests {
         #expect(diary.entries == 3 && diary.about?.isEmpty == false && !diary.canOpen)
         #expect(memory.filter { $0.name == "Diary" }.count == 1)
         #expect(memory.contains { $0.name == "Questions for you" && $0.about != nil })
-        #expect(BackendCloudContentsWords.topicTitle("Desk snapshot: iMatch Backend (hand 1)") == "Desk · iMatch Backend")
+        #expect(BackendCloudContentsWords.topicTitle("Desk snapshot: iMaple Backend (hand 1)") == "Desk · iMaple Backend")
         #expect(BackendCloudContentsWords.topicTitle("New chat-first iOS app (hand 1)") == "New chat-first iOS app")
         let openItems = memory.filter { $0.name == "Open items" }
         #expect(openItems.count == 2)
@@ -163,8 +163,8 @@ enum NativeRowState {
     }
 }
 
-/// CLOUD-FILES-7: the desk title rule in the memory store's own read, on a scratch store (job "Deck Dev" with the title
-/// "Deck dev" read as "Deck dev" on his Macs: the match was letter-case exact).
+/// CLOUD-FILES-7: the desk title rule in the memory store's own read, on a scratch store (job "Deck Lab" with the title
+/// "Deck lab" read as "Deck lab" on his Macs: the match was letter-case exact).
 @Suite("Cloud files — desk titles from the store")
 struct CloudFilesDeskTitleStoreTests {
     @Test func everyDeskReadsAsItsJobWhateverTheLetterCase() async throws {
@@ -173,22 +173,22 @@ struct CloudFilesDeskTitleStoreTests {
         func topic(_ id: String, title: String, job: String?) -> String {
             "---\nid: \(id)\ndate: 1970-01-01T00:16:40Z\nseat: hoot\ntitle: \(title)\n" + (job.map { "job: \($0)\nhand: 1\n" } ?? "") + "---\n# \(title)\nWork.\n"
         }
-        try f.write("hoot/topics/deck-dev.md", topic("deck-dev", title: "Deck dev", job: "Deck Dev"))
-        try f.write("hoot/topics/imatch.md", topic("imatch", title: "iMatch", job: "iMatch"))
+        try f.write("hoot/topics/deck-lab.md", topic("deck-lab", title: "Deck lab", job: "Deck Lab"))
+        try f.write("hoot/topics/imaple.md", topic("imaple", title: "iMaple", job: "iMaple"))
         try f.write("hoot/topics/claudecrm.md", topic("claudecrm", title: "Desk snapshot: ClaudeCRM (hand 1)", job: "ClaudeCRM"))
         try f.write("hoot/topics/meta-campaign.md", topic("meta-campaign", title: "Palm Springs Meta campaign", job: "Meta Campaign"))
         try f.write("hoot/topics/open-items.md", topic("open-items", title: "Open items", job: nil))
         _ = try await f.store.reindex()
         let titles = try await f.store.cloudPageRead().titles
-        #expect(titles["hoot/topics/deck-dev.md"] == "Desk snapshot: Deck Dev", "the job's own spelling")
-        #expect(titles["hoot/topics/imatch.md"] == "Desk snapshot: iMatch")
+        #expect(titles["hoot/topics/deck-lab.md"] == "Desk snapshot: Deck Lab", "the job's own spelling")
+        #expect(titles["hoot/topics/imaple.md"] == "Desk snapshot: iMaple")
         #expect(titles["hoot/topics/claudecrm.md"] == "Desk snapshot: ClaudeCRM")
         #expect(titles["hoot/topics/meta-campaign.md"] == "Palm Springs Meta campaign", "a desk with its own title keeps it")
         #expect(titles["hoot/topics/open-items.md"] == "Open items")
         // And on the page: every desk row reads "Desk · <job>".
-        for path in ["hoot/topics/deck-dev.md", "hoot/topics/imatch.md", "hoot/topics/claudecrm.md"] {
+        for path in ["hoot/topics/deck-lab.md", "hoot/topics/imaple.md", "hoot/topics/claudecrm.md"] {
             #expect(BackendCloudContentsWords.noteName(path, titles: titles)?.hasPrefix("Desk · ") == true, "\(path)")
         }
-        #expect(BackendCloudContentsWords.noteName("hoot/topics/deck-dev.md", titles: titles) == "Desk · Deck Dev")
+        #expect(BackendCloudContentsWords.noteName("hoot/topics/deck-lab.md", titles: titles) == "Desk · Deck Lab")
     }
 }

@@ -20,8 +20,8 @@ final class L8RealClaudeProbeTests: XCTestCase {
         var inherited = ProcessInfo.processInfo.environment
         for key in inherited.keys where key.hasPrefix("CLAUDE") || key.hasPrefix("ANTHROPIC") || key.hasPrefix("MCP_") { inherited[key] = nil }
         let manager = BackendPTYManager(inheritedEnvironment: inherited) { _ in }
-        let claude = env("L8_CLAUDE") ?? "/Users/imatch/.nvm/versions/node/v24.20.0/bin/claude"
-        let cwd = env("L8_CWD") ?? "/Users/imatch/ClaudeAsad"
+        let claude = env("L8_CLAUDE") ?? NSHomeDirectory() + "/.local/bin/claude"
+        let cwd = env("L8_CWD") ?? NSHomeDirectory()
         let path = URL(fileURLWithPath: claude).deletingLastPathComponent().path + ":/usr/bin:/bin:/usr/sbin:/sbin"
         let meta = try manager.create(BackendCreateSessionInput(cwd: cwd, cols: 120, rows: 30, provider: "claude"),
                                       spawn: .init(provider: "claude", command: claude, args: [], path: path))
@@ -37,7 +37,7 @@ final class L8RealClaudeProbeTests: XCTestCase {
         }
         note("READY=\(ready) composer=\(BackendTaskBriefDelivery.composer(screen())) classify=\(BackendSessionClassifier.classify(viewport: screen()))\n--- empty prompt screen\n" + shown(screen()))
         // 2. type a brief-shaped line WITHOUT submitting, watch the screen, then clear it again
-        let line = BackendDeckCoreBrief.deliveryLine("/Users/imatch/Library/Application Support/terminaldeck/remote/task-briefs/1791646382023-a04b435e-fbd8-45e8-96b0-daccbda6f7d2.md")
+        let line = BackendDeckCoreBrief.deliveryLine("/Users/imaple/Library/Application Support/terminaldeck/remote/task-briefs/1791646382023-a04b435e-fbd8-45e8-96b0-daccbda6f7d2.md")
         try manager.write(id, data: line)
         for step in 1...6 {
             try await Task.sleep(for: .milliseconds(500))

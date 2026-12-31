@@ -292,9 +292,9 @@ public enum DeckMemoryPaths {
     public static func appDataRoot(environment: [String: String] = ProcessInfo.processInfo.environment,
                                    home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         if let custom = environment[EngineConfiguration.dataEnvironmentKey]?.trimmingCharacters(in: .whitespaces), custom.hasPrefix("/") {
-            return URL(fileURLWithPath: custom, isDirectory: true).standardizedFileURL
+            return ArrivalNativeSystemPath.dataFolder(URL(fileURLWithPath: custom, isDirectory: true).standardizedFileURL).standardizedFileURL
         }
-        return home.appendingPathComponent("Library/Application Support/" + realDataFolderName, isDirectory: true).standardizedFileURL
+        return BackendCompositionSuppliers.primaryDataDirectory(home: home)
     }
 
     /// Every copy of the app keeps its memory INSIDE its own data folder (Asad, 11 Oct 2026: "everything related to app
@@ -316,7 +316,7 @@ public enum DeckMemoryPaths {
     public static func relocateLegacyHomeFolder(dataRoot: URL?, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
         let files = FileManager.default
         let data = (dataRoot ?? appDataRoot(home: home)).standardizedFileURL
-        let installed = home.appendingPathComponent("Library/Application Support/" + realDataFolderName, isDirectory: true).standardizedFileURL
+        let installed = BackendCompositionSuppliers.primaryDataDirectory(home: home)
         guard data.path == installed.path, readPointer(dataRoot: data) == nil else { return nil }
         let old = legacyHomeRoot(home: home)
         guard files.fileExists(atPath: old.appendingPathComponent("memory.db").path) else { return nil }

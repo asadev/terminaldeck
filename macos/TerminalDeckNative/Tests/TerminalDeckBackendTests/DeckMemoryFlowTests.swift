@@ -364,14 +364,14 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         return DeckMemoryFlowEngine(dependencies)
     }
     private func turn(_ session: String, prompt: String, answer: String, at clock: Clock) -> DeckMemoryFlowTurn {
-        .init(sessionID: session, provider: "claude", owner: .init(kind: "agent", id: "ios", name: "Sam", project: "imatch"), projectID: "imatch",
+        .init(sessionID: session, provider: "claude", owner: .init(kind: "agent", id: "ios", name: "Sam", project: "imaple"), projectID: "imaple",
               conversationID: "conv-" + session, prompt: prompt, lastAnswer: answer, title: "iOS login", at: clock.now(), source: "hook")
     }
     private func newPart(_ prompt: String) -> String {
         guard let start = prompt.range(of: "PART 1."), let end = prompt.range(of: "PART 2.") else { return "" }
         return String(prompt[start.upperBound..<end.lowerBound])
     }
-    private let seat = DeckMemoryOwner.role(project: "imatch", role: "ios")
+    private let seat = DeckMemoryOwner.role(project: "imaple", role: "ios")
 
     func testTheAppStampsDiaryNotesAndBoardAndTheHelperCannotChooseWhereANoteGoes() async throws {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) })
@@ -384,7 +384,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
          "notes": [{"type": "decision", "title": "Ship Mac first", "text": "The Mac app ships before the phone app.", "owner": "role:other", "project": "crm"}]}
         ```
         """)])
-        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "iOS login", provider: "claude", project: "imatch"))
+        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "iOS login", provider: "claude", project: "imaple"))
         await engine.start()
         engine.post(.signal(.sessionTurnEnded(turn("s1", prompt: "Ship the Mac app first.", answer: "Done, login is fixed.", at: clock))))
         await engine.settle()
@@ -394,7 +394,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(rows.map(\.role), [.user, .assistant])
         XCTAssertEqual(rows.map(\.author), [.person, .agent], "Who really wrote each row.")
         for row in rows {
-            XCTAssertEqual(row.labels.owner, seat, "The seat, never the hire."); XCTAssertEqual(row.labels.project, "imatch")
+            XCTAssertEqual(row.labels.owner, seat, "The seat, never the hire."); XCTAssertEqual(row.labels.project, "imaple")
             XCTAssertEqual(row.labels.session, "s1"); XCTAssertEqual(row.labels.agent, "Sam", "The hire's name is only a detail.")
             XCTAssertEqual(row.conversation, "conv-s1"); XCTAssertEqual(row.meta["ai"], "claude")
         }
@@ -404,7 +404,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         let notes = await store.notes
         XCTAssertEqual(notes.count, 1)
         XCTAssertEqual(notes[0].labels.owner, seat, "The app's label, not the AI's.")
-        XCTAssertEqual(notes[0].labels.project, "imatch"); XCTAssertEqual(notes[0].labels.session, "s1")
+        XCTAssertEqual(notes[0].labels.project, "imaple"); XCTAssertEqual(notes[0].labels.session, "s1")
         XCTAssertEqual(notes[0].source, "helper"); XCTAssertEqual(notes[0].type, .decision)
         XCTAssertEqual(notes[0].diaryRange, 1...2, "A note points back at the diary rows it came from.")
         XCTAssertEqual(notes[0].validFrom, rows[1].at, "True from when it was said, not from when the helper ran.")
@@ -425,7 +425,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) })
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
         let runner = Runner([])
-        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imatch"))
+        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imaple"))
         await engine.start()
         engine.post(.signal(.sessionTurnEnded(turn("s1", prompt: "FIRST-QUESTION", answer: "FIRST-ANSWER", at: clock))))
         engine.post(.signal(.sessionTurnEnded(turn("s2", prompt: "OTHER-SESSION", answer: "OTHER-ANSWER", at: clock))))
@@ -459,7 +459,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
         let runner = Runner([.failure(NativeRPCError(code: "failed", message: "Claude Code is not signed in, so the note helper could not run.")),
                              .success("{\"notes\": [{\"type\": \"result\", \"title\": \"Kept\", \"text\": \"It was kept.\"}]}")])
-        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imatch"))
+        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imaple"))
         await engine.start()
         engine.post(.signal(.sessionTurnEnded(turn("s1", prompt: "KEEP-ME", answer: "KEPT", at: clock))))
         await engine.settle()
@@ -484,7 +484,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
     func testMemoryOffKeepsTheDiaryAndAsksNoAI() async {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) }), runner = Runner([])
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
-        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imatch"))
+        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imaple"))
         await engine.start()
         var off = turn("s1", prompt: "Hello", answer: "Hi", at: clock); off.owner.memoryOn = false
         engine.post(.signal(.sessionTurnEnded(off)))
@@ -497,7 +497,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
     func testTheHelpersOwnRunIsNeverCapturedSoItCannotTriggerItself() async {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) }), runner = Runner([])
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
-        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imatch"))
+        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imaple"))
         await engine.start()
         var own = turn("helper-run", prompt: "You keep the long-term notes…", answer: "{\"notes\": []}", at: clock)
         own.cwd = "/data/deck-memory/helper"
@@ -519,7 +519,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         let answer = "{\"notes\": [{\"type\": \"preference\", \"title\": \"Short answers\", \"text\": \"Answers must be short.\", \"said\": \"Always answer in short sentences\"}, {\"type\": \"result\", \"title\": \"Login\", \"text\": \"The login screen was rebuilt.\"}]}"
         let runner = Runner([.success(answer), .success(answer)])
         // A session Hoot started: the "user" side is Hoot, not the person.
-        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imatch"), userSide: .orchestrator)
+        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imaple"), userSide: .orchestrator)
         await engine.start()
         engine.post(.signal(.sessionTurnEnded(turn("s1", prompt: "Always answer in short sentences.", answer: "Done, login rebuilt.", at: clock))))
         await engine.settle(); clock.advance(20_001); await engine.settle()
@@ -535,7 +535,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         DeckMemoryFlowInbox.typedByOrchestrator(sessionID: "s2", text: "Rebuild the  login screen", at: clock.now())
         XCTAssertEqual(DeckMemoryFlowInbox.typedAuthor(sessionID: "s2", text: "Rebuild the login screen\n"), .orchestrator)
         XCTAssertNil(DeckMemoryFlowInbox.typedAuthor(sessionID: "s2", text: "Rebuild the login screen"), "One typed text answers for one message.")
-        let person = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imatch"), userSide: .person)
+        let person = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imaple"), userSide: .person)
         await engine.stop(); await person.start()
         person.post(.signal(.sessionTurnEnded(turn("s3", prompt: "Always answer in short sentences, please.", answer: "Understood.", at: clock))))
         await person.settle(); clock.advance(20_001); await person.settle()
@@ -592,7 +592,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
             if let setting { await store.set(setting, DeckMemoryFlowKeys.helperParallel) }
             var dependencies = DeckMemoryFlowEngine.Dependencies(store: { store }, clock: clock,
                 stateFile: .init(url: folder.appendingPathComponent("cap-\(cap)-\(setting ?? "default").json")), runner: runner, installedAIs: { ["claude"] },
-                session: { id in .init(id: id, title: "t", provider: "claude", project: "imatch") }, calendar: utc)
+                session: { id in .init(id: id, title: "t", provider: "claude", project: "imaple") }, calendar: utc)
             dependencies.helperFolder = "/data/deck-memory/helper"
             let engine = DeckMemoryFlowEngine(dependencies)
             await engine.start()
@@ -610,7 +610,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
     func testWithTheHelperSwitchedOffNoAIIsAskedAtAllAndTheDiaryStillFills() async {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) }), runner = Runner([])
         await store.set("0", DeckMemoryFlowKeys.helperOn)                 // tidy-up left ON: it needs the helper, so it must stay quiet too
-        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imatch"))
+        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "t", provider: "claude", project: "imaple"))
         await engine.start()
         for number in 1...3 { engine.post(.signal(.sessionTurnEnded(turn("s\(number)", prompt: "No, I said blue \(number).", answer: "Done \(number).", at: clock)))) }
         engine.post(.sessionStatus(id: "s1", status: "idle")); engine.post(.tidySlot); engine.post(.idle)
@@ -640,7 +640,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
         let engine = makeEngine(store, clock, runner)
         await engine.start()
-        engine.post(.sessionSeen(.init(id: "codex-job", title: "Scratch chat", provider: "codex", project: "imatch", chat: true)))
+        engine.post(.sessionSeen(.init(id: "codex-job", title: "Scratch chat", provider: "codex", project: "imaple", chat: true)))
         engine.post(.sessionStatus(id: "codex-job", status: "input"))
         engine.post(.sessionExit(id: "codex-job", code: 0))
         engine.post(.sessionStatus(id: "codex-job", status: "completed"))
@@ -656,7 +656,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
         let engine = makeEngine(store, clock, runner)
         await engine.start()
-        engine.post(.sessionSeen(.init(id: "s1", title: "Website", provider: "claude", project: "imatch")))
+        engine.post(.sessionSeen(.init(id: "s1", title: "Website", provider: "claude", project: "imaple")))
         engine.post(.sessionStatus(id: "s1", status: "working"))
         engine.post(.sessionStatus(id: "s1", status: "input"))
         engine.post(.sessionExit(id: "s1", code: 2))
@@ -666,8 +666,8 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(mine.map(\.doing), ["Started", "Working", "Waiting for you", "Stopped with an error (code 2)"])
         XCTAssertNil(mine[1].waitingForUser, "Working again does not wipe a waiting line the helper wrote.")
         XCTAssertNotEqual(mine[2].waitingForUser ?? "", ""); XCTAssertEqual(mine[3].waitingForUser, "", "The app takes away only its own line.")
-        XCTAssertEqual(mine[0].stamp.owner, .project("imatch"))
-        let project = await store.board.filter { $0.id == "project:imatch" }.compactMap(\.doing)
+        XCTAssertEqual(mine[0].stamp.owner, .project("imaple"))
+        let project = await store.board.filter { $0.id == "project:imaple" }.compactMap(\.doing)
         XCTAssertEqual(project.first, "Quiet"); XCTAssertTrue(project.contains("1 session working")); XCTAssertTrue(project.contains("1 waiting for you"))
         let gone = await store.boardArchived
         XCTAssertEqual(gone, ["session:s1"], "A closed session leaves the board, never the database.")
@@ -678,18 +678,18 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
     func testSeveralHandsOnOneSeatShareItsRowAndAClosedHelperSeatFoldsBack() async {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) }), runner = Runner([])
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
-        let helperSeat = DeckMemoryOwner.role(project: "imatch", role: "db-fixer--helper-1")
-        await store.helper(helperSeat, under: .role(project: "imatch", role: "db-fixer"))
+        let helperSeat = DeckMemoryOwner.role(project: "imaple", role: "db-fixer--helper-1")
+        await store.helper(helperSeat, under: .role(project: "imaple", role: "db-fixer"))
         var dependencies = DeckMemoryFlowEngine.Dependencies(store: { store }, clock: clock,
             stateFile: .init(url: folder.appendingPathComponent("flow-state.json")), runner: runner, installedAIs: { ["claude"] }, calendar: utc)
         let seat = self.seat
         dependencies.stamp = { id in
-            id == "h1" ? DeckMemoryStamp(owner: helperSeat, project: "imatch", session: id, agent: "Tmp", hand: 1, job: "Fix index")
-                : DeckMemoryStamp(owner: seat, project: "imatch", session: id, agent: "Sam", hand: id == "a" ? 1 : 2, job: id == "a" ? "Login" : "Signup")
+            id == "h1" ? DeckMemoryStamp(owner: helperSeat, project: "imaple", session: id, agent: "Tmp", hand: 1, job: "Fix index")
+                : DeckMemoryStamp(owner: seat, project: "imaple", session: id, agent: "Sam", hand: id == "a" ? 1 : 2, job: id == "a" ? "Login" : "Signup")
         }
         let engine = DeckMemoryFlowEngine(dependencies)
         await engine.start()
-        for id in ["a", "b", "h1"] { engine.post(.sessionSeen(.init(id: id, title: "Hand " + id, provider: "claude", project: "imatch"))) }
+        for id in ["a", "b", "h1"] { engine.post(.sessionSeen(.init(id: id, title: "Hand " + id, provider: "claude", project: "imaple"))) }
         engine.post(.sessionStatus(id: "a", status: "working"))
         engine.post(.sessionRemoved(id: "h1"))
         await engine.settle()
@@ -707,21 +707,21 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
     func testAClosedHelperSeatFoldsBackWhenTheHelperGivesUpEvenAcrossARestart() async {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) })
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
-        let helperSeat = DeckMemoryOwner.role(project: "imatch", role: "db-fixer--helper-1")
-        await store.helper(helperSeat, under: .role(project: "imatch", role: "db-fixer"))
+        let helperSeat = DeckMemoryOwner.role(project: "imaple", role: "db-fixer--helper-1")
+        await store.helper(helperSeat, under: .role(project: "imaple", role: "db-fixer"))
         let signedOut = NativeRPCError(code: "failed", message: "Claude Code is not signed in, so the note helper could not run.")
         let runner = Runner(Array(repeating: .failure(signedOut), count: 20))
         let stateFile = folder.appendingPathComponent("fold-state.json")
         func engine() -> DeckMemoryFlowEngine {
             var dependencies = DeckMemoryFlowEngine.Dependencies(store: { store }, clock: clock, stateFile: .init(url: stateFile), runner: runner,
-                installedAIs: { ["claude"] }, session: { id in .init(id: id, title: "t", provider: "claude", project: "imatch") }, calendar: utc)
+                installedAIs: { ["claude"] }, session: { id in .init(id: id, title: "t", provider: "claude", project: "imaple") }, calendar: utc)
             dependencies.helperFolder = "/data/deck-memory/helper"
-            dependencies.stamp = { id in DeckMemoryStamp(owner: helperSeat, project: "imatch", session: id, agent: "Tmp", hand: 1, job: "Fix index") }
+            dependencies.stamp = { id in DeckMemoryStamp(owner: helperSeat, project: "imaple", session: id, agent: "Tmp", hand: 1, job: "Fix index") }
             return DeckMemoryFlowEngine(dependencies)
         }
         let first = engine()
         await first.start()
-        first.post(.sessionSeen(.init(id: "h1", title: "Hand", provider: "claude", project: "imatch")))
+        first.post(.sessionSeen(.init(id: "h1", title: "Hand", provider: "claude", project: "imaple")))
         first.post(.signal(.sessionTurnEnded(turn("h1", prompt: "Fix the index.", answer: "Fixed it.", at: clock))))
         first.post(.sessionRemoved(id: "h1"))
         await first.settle()
@@ -749,11 +749,11 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
             await store.set("0", DeckMemoryFlowKeys.tidyOn)
             var dependencies = DeckMemoryFlowEngine.Dependencies(store: { store }, clock: clock,
                 stateFile: .init(url: folder.appendingPathComponent("strand-\(quietAgain).json")), runner: runner, installedAIs: { ["claude"] },
-                session: { id in .init(id: id, title: "t", provider: "claude", project: "imatch") }, calendar: utc)
+                session: { id in .init(id: id, title: "t", provider: "claude", project: "imaple") }, calendar: utc)
             dependencies.helperFolder = "/data/deck-memory/helper"
             let engine = DeckMemoryFlowEngine(dependencies)
             await engine.start()
-            engine.post(.sessionSeen(.init(id: "s1", title: "t", provider: "claude", project: "imatch")))
+            engine.post(.sessionSeen(.init(id: "s1", title: "t", provider: "claude", project: "imaple")))
             engine.post(.signal(.sessionTurnEnded(turn("s1", prompt: "Name the release.", answer: "It is named Harbour Lantern.", at: clock))))
             engine.post(.sessionStatus(id: "s1", status: "working"))          // the screen reader is a moment behind the hook
             await engine.settle()
@@ -779,11 +779,11 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         let clock = Clock(), store = Store(now: { Date(timeIntervalSince1970: clock.now() / 1000) }), runner = Runner([])
         await store.set("0", DeckMemoryFlowKeys.tidyOn)
         // Every session the task engine starts is marked as started for Hoot, whoever gave the task.
-        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "crm-0000", provider: "claude", project: "imatch"), userSide: .orchestrator)
+        let engine = makeEngine(store, clock, runner, session: .init(id: "", title: "crm-0000", provider: "claude", project: "imaple"), userSide: .orchestrator)
         await engine.start()
         func task(_ id: String, _ session: String, _ title: String, by: String) -> NativeRPCValue {
             .object([.init("id", .string(id)), .init("title", .string(title)), .init("sessionId", .string(session)), .init("requestedBy", .string(by)),
-                     .init("project", .string("/work/imatch")), .init("status", .string("Working on it"))])
+                     .init("project", .string("/work/imaple")), .init("status", .string("Working on it"))])
         }
         engine.post(.tasks([task("local:1", "s1", "Name the release", by: "me"), task("local:2", "s2", "Roll call", by: "hoot")]))
         engine.post(.signal(.sessionTurnEnded(turn("s1", prompt: "Read /data/remote/task-briefs/1.md and do exactly what it says.", answer: "Harbour Lantern.", at: clock))))
@@ -820,18 +820,18 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
             return .object(fields)
         }
         let changes = board.tasksChanged([
-            task("old", folder: "/work/imatch"),                     // made before tasks carried a project id
-            task("sub", folder: "/work/imatch/ios"),
-            task("own", folder: "/work/imatch", project: "crm"),     // its own id wins over the folder
+            task("old", folder: "/work/imaple"),                     // made before tasks carried a project id
+            task("sub", folder: "/work/imaple/ios"),
+            task("own", folder: "/work/imaple", project: "crm"),     // its own id wins over the folder
             task("else", folder: "/Users/someone/elsewhere"),
             .object([.init("id", .string("none")), .init("title", .string("No folder"))]),
         ])
         func owner(_ id: String) -> DeckMemoryOwner? { changes.updates.first { $0.id == "task:" + id }?.stamp.owner }
-        XCTAssertEqual(owner("old"), .project("imatch"), "The same project its sessions are under.")
-        XCTAssertEqual(owner("sub"), .project("imatch")); XCTAssertEqual(owner("own"), .project("crm"))
+        XCTAssertEqual(owner("old"), .project("imaple"), "The same project its sessions are under.")
+        XCTAssertEqual(owner("sub"), .project("imaple")); XCTAssertEqual(owner("own"), .project("crm"))
         XCTAssertEqual(owner("else"), .project(PROJProjects.independentID)); XCTAssertEqual(owner("none"), .hoot)
-        XCTAssertEqual(changes.updates.first { $0.id == "task:old" }?.stamp.project, "imatch")
-        XCTAssertFalse(changes.updates.contains { $0.stamp.owner.key.contains("users-imatch") }, "No row is filed under a folder path.")
+        XCTAssertEqual(changes.updates.first { $0.id == "task:old" }?.stamp.project, "imaple")
+        XCTAssertFalse(changes.updates.contains { $0.stamp.owner.key.contains("users-imaple") }, "No row is filed under a folder path.")
         // The live list of projects decides when the app has one.
         var live = DeckMemoryFlowBoard(projectOf: { id, folder in id ?? (folder.hasPrefix("/work/shop") ? "shop" : PROJProjects.independentID) })
         let placed = live.tasksChanged([task("a", folder: "/work/shop/site")])
@@ -863,7 +863,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         engine.post(.hires([:])); await engine.settle()                           // the agent was archived
         seat = await store.board.last { $0.id == "agent:" + role.key }
         XCTAssertEqual(seat?.doing, "Vacant (its memory is kept)", "Only a seat nobody holds is vacant.")
-        XCTAssertEqual(DeckMemoryFlowBoard.seatTitle(.role(project: "imatch", role: "ios-engineer")), "Ios engineer", "A seat nobody named yet: plain words, never the key.")
+        XCTAssertEqual(DeckMemoryFlowBoard.seatTitle(.role(project: "imaple", role: "ios-engineer")), "Ios engineer", "A seat nobody named yet: plain words, never the key.")
         await engine.stop()
     }
 
@@ -917,7 +917,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(DeckMemoryFlowEngine.withoutTests(test), [], "So the helper never reads them.")
         let moment = try await store.diary(around: 59, before: 2, after: 2)
         XCTAssertTrue(moment.contains { $0.id == 59 }, "And a moment in it can still be opened.")
-        let his = try await store.diary(.init(owner: .project("imatch"), limit: 500))
+        let his = try await store.diary(.init(owner: .project("imaple"), limit: 500))
         XCTAssertEqual(his.count, 57); XCTAssertEqual(his.filter { $0.author == .person }.count, 7)
         XCTAssertFalse(his.contains { $0.meta["source"] != nil }, "His own rows are as they were.")
         await store.close()
@@ -964,7 +964,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
             XCTAssertTrue(rows.allSatisfy { $0.writerName() == "Builder test" }, "The diary list calls every one of them a builder's test.")
             XCTAssertEqual(DeckMemoryFlowEngine.withoutTests(rows), [], "So the helper never reads them.")
         }
-        let his = try await store.diary(.init(owner: .project("imatch"), limit: 500))
+        let his = try await store.diary(.init(owner: .project("imaple"), limit: 500))
         XCTAssertEqual(his.count, 57); XCTAssertEqual(his.filter { $0.author == .person }.count, 7)
         XCTAssertFalse(his.contains { $0.meta["source"] != nil }, "His own rows are as they were.")
         let hoot = try await store.diary(.init(owner: .hoot, limit: 500))
@@ -1153,7 +1153,7 @@ final class DeckMemoryFlowTests: XCTestCase, @unchecked Sendable {
         await store.put(DeckMemoryTemplate(category: .lead, card: "", checklist: "# The lead's own list\n", parts: Set(DeckMemoryPart.allCases)))
         let engine = makeEngine(store, clock, runner)
         await engine.start()
-        let added = await engine.addCorrection("Note every build number.", ownerKey: "lead:imatch")
+        let added = await engine.addCorrection("Note every build number.", ownerKey: "lead:imaple")
         XCTAssertTrue(added)
         let lead = try await store.template(.lead), agent = try await store.template(.agent)
         XCTAssertTrue(lead.checklist.hasPrefix("# The lead's own list\n"), "A checklist that is there is never overwritten.")

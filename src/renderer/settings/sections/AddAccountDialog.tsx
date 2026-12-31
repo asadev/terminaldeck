@@ -76,7 +76,7 @@ import './AddAccountDialog.css'
  *
  * He is right, and the evidence was already on his disk: every account in
  * `profiles.json` is called `examplemail@gmail.com` or
- * `asadiqbalonline@gmail.com`, because the address is the only thing that tells
+ * `owner.account@example.com`, because the address is the only thing that tells
  * two logins of one agent apart. So there is no separate name any more. The
  * field asks for the address, and the address *is* the profile name — one field,
  * one meaning, and the row that appears afterwards reads the way the rows above

@@ -13,7 +13,7 @@ final class SettingsResetTests: XCTestCase {
         let store = BackendAppSettingsStore(userData: root, writable: true)
         _ = try await store.patch(.object([.init("remote.enabled", .bool(false)), .init("hoot.provider", .string("codex")),
                                            .init("appearance.density", .string("compact")), .init("general.copyOnSelect", .bool(true))]))
-        _ = try await store.patchProject("imatch", values: .object([.init("about", .string("Dating app"))]))
+        _ = try await store.patchProject("imaple", values: .object([.init("about", .string("Dating app"))]))
 
         let reset = try await store.reset()
         XCTAssertEqual(reset["values"], .object([.init("remote.enabled", .bool(false)), .init("hoot.provider", .string("codex"))]))
@@ -22,7 +22,7 @@ final class SettingsResetTests: XCTestCase {
         XCTAssertEqual(read["values"]["remote.enabled"], .bool(false), "remote access stays off")
         XCTAssertTrue(read["values"]["appearance.density"].isNullish)
         XCTAssertTrue(read["values"]["general.copyOnSelect"].isNullish)
-        let project = await store.projectSettings("imatch")
+        let project = await store.projectSettings("imaple")
         XCTAssertEqual(project["values"]["about"], .string("Dating app"), "project settings are kept")
     }
 }

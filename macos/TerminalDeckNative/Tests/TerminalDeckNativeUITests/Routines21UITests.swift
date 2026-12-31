@@ -133,7 +133,7 @@ struct Routines21UITests {
         let previousAgents = AGTAgentsStore.shared.fixture
         AGTAgentsStore.shared.fixture = TasksState(agents: [])
         defer { AGTAgentsStore.shared.fixture = previousAgents }
-        let output = URL(fileURLWithPath: "/Users/imatch/Deck Dev/notes/routines21-20261013.noindex")
+        let output = URL(fileURLWithPath: NSTemporaryDirectory() + "routines21.noindex")
         let page = ROUTINESPageModel(); page.fixture = true; page.loading = false
         page.routines = ROUTINESRoutine.list(CodingAIJSON([["id": "nightly", "name": "What happened overnight", "prompt": "Read last night’s runs and tell me what needs me.", "file": "/fixture/nightly.md", "folder": "/fixture", "agentId": "@hoot", "projectId": "every-project", "enabled": true, "state": "armed", "triggers": ["schedule 08:30"], "lastOutcome": "ok", "lastFinishedAt": 1_791_870_000_000.0]]))
         let reportChat = page.reportChat("nightly")
@@ -185,7 +185,7 @@ struct Routines21UITests {
 @MainActor private enum Routines21HiddenRender {
     static func render<V: View>(_ view: V, dark: Bool, size: CGSize, to output: URL) throws {
         let app = NSApplication.shared
-        guard !app.isActive, app.windows.allSatisfy({ !$0.isVisible }), output.deletingLastPathComponent().lastPathComponent == "routines21-20261013.noindex" else {
+        guard !app.isActive, app.windows.allSatisfy({ !$0.isVisible }), output.deletingLastPathComponent().lastPathComponent == "routines21.noindex" else {
             throw NSError(domain: "Routines21Render", code: 1, userInfo: [NSLocalizedDescriptionKey: "Offscreen render guard failed."])
         }
         let host = NSHostingView(rootView: view.environment(\.colorScheme, dark ? .dark : .light).frame(width: size.width, height: size.height))

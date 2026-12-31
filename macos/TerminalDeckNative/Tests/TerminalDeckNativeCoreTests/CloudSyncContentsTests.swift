@@ -150,6 +150,7 @@ final class CloudSyncContentsTests: XCTestCase, @unchecked Sendable {
         // The damaged one. A new record is added too, so the answer is read again and not the kept one.
         try s.execute("UPDATE records SET bytes=? WHERE opId=?", [Data("{not json".utf8), Data(bad.opId.utf8)])
         try s.finishApply(id: "segment-9", seq: CloudSequence(9), digest: "d9", operations: [try op("file/e.md", domain: "brain/memory/i01", time: 1_004)], committedAt: nil)
+        s.contentsMemo.forgetSettled()
         let after = try s.contents(thisDevice: mac, held: [])
         XCTAssertEqual(after.items.map(\.key.recordId), ["file/e.md", "file/d.md", "file/b \"quoted\" ü.md", "file/a.md"])
         XCTAssertEqual(after.items.last?.bytes, 77)
@@ -173,6 +174,41 @@ final class CloudSyncContentsTests: XCTestCase, @unchecked Sendable {
         // Waiting devices are never taken from the kept answer.
         let held = CloudHeldDevice(deviceId: stranger, firstHeldSeq: CloudSequence(7), firstHeldSecretsSeq: nil, packs: 1, operations: 2, byDomain: [], firstSeenAt: 4_200, counting: false)
         XCTAssertEqual(try s.contents(thisDevice: mac, held: [held]).held, [held])
+    }
+
+    /// 31 Dec (the open page's load): a change opens the records it added, never all of them again, and the answer is the one a
+    /// fresh read gives. A kind's newest records come without looking at its older ones.
+    func testAChangeOpensOnlyItsOwnRecords() throws {
+        let s = try store()
+        var position: UInt64 = 0
+        func sent(_ operation: CloudOperation) throws {
+            position += 1
+            try s.finishApply(id: "segment-\(position)", seq: CloudSequence(position), digest: "d\(position)", operations: [operation], committedAt: operation.createdAt)
+        }
+        for n in 0..<40 { try sent(try op("file/f\(n).md", domain: "brain/files/i09", time: Int64(1_000 + n))) }
+        for n in 0..<10 { try sent(try op("agent:\(n)", domain: "agents", time: Int64(2_000 + n))) }
+        let going = try op("file/going.md", domain: "brain/files/i09", time: 3_000)
+        _ = try s.enqueue([going])
+        _ = try s.contents(thisDevice: mac, held: [])
+        let first = s.contentsMemo.opened
+        XCTAssertEqual(first, 51)
+        // One more arrives, one goes up, one waits behind: only these are opened.
+        try sent(try op("file/f3.md", domain: "brain/files/i09", time: 4_000))
+        try s.finishApply(id: "segment-60", seq: CloudSequence(60), digest: "d60", operations: [going], committedAt: 3_100)
+        _ = try s.enqueue([try op("file/f7.md", domain: "brain/files/i09", time: 5_000)])
+        let kept = try s.contents(thisDevice: mac, held: [])
+        XCTAssertEqual(s.contentsMemo.opened, first + 3)
+        XCTAssertEqual(kept.items.first { $0.key.recordId == "file/going.md" }?.standing, .inCloud)
+        XCTAssertEqual(kept.items.first { $0.key.recordId == "file/f7.md" }?.standing, .sending)
+        // After a pause everything is read anew: the same answer.
+        s.contentsMemo.forgetSettled()
+        try sent(try op("agent:11", domain: "agents", time: 6_000))
+        let fresh = try s.contents(thisDevice: mac, held: [])
+        XCTAssertEqual(fresh.items.filter { $0.key.recordId != "agent:11" }, kept.items)
+        XCTAssertTrue(String(decoding: try s.rows("EXPLAIN QUERY PLAN SELECT e.opId FROM record_entities e INDEXED BY record_entities_newest WHERE e.domain=? ORDER BY e.rowid DESC LIMIT 5",
+            [Data("agents".utf8)]).flatMap { $0 }.reduce(Data(), +), as: UTF8.self).contains("record_entities_newest"))
+        XCTAssertFalse(String(decoding: try s.rows("EXPLAIN QUERY PLAN SELECT e.opId FROM record_entities e INDEXED BY record_entities_newest WHERE e.domain=? ORDER BY e.rowid DESC LIMIT 5",
+            [Data("agents".utf8)]).flatMap { $0 }.reduce(Data(), +), as: UTF8.self).contains("TEMP B-TREE"))
     }
 
     func testAnEmptyStoreKnowsNothingAndTheArrivalIsRecordedOnce() throws {

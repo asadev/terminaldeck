@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest'
  * once — a Mac and a Windows PC, which is the arrangement this app has to be
  * correct for since tonight — and the phone already prints that machine's own
  * label beside anything it says. So "This Mac could not write that file" next to
- * a row reading `desktop-ddgmncv` is redundant at best and, on a Windows host,
+ * a row reading `desktop-example` is redundant at best and, on a Windows host,
  * simply false. Copy the *host* user reads may name the platform, and
  * `machineNoun()` in `platform/host.ts` is how; copy that crosses the wire names
  * nothing.

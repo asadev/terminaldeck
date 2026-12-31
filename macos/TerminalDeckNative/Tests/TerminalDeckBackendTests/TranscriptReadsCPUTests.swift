@@ -100,11 +100,11 @@ struct TranscriptReadsCPUTests {
     /// Fifty board changes across three desks book one write of their prompt lines, not fifty.
     @Test func boardChangesSettleIntoOneWrite() {
         var settle = DeckMemoryBoardSettle(), booked = 0
-        for index in 0..<50 { if settle.note(["deck-dev", "commander", "iloop"][index % 3]) { booked += 1 } }
+        for index in 0..<50 { if settle.note(["deck-lab", "commander", "ileaf"][index % 3]) { booked += 1 } }
         #expect(booked == 1)
         let taken = settle.take()
-        #expect(taken == ["deck-dev", "commander", "iloop"])
-        let next = settle.note("deck-dev")
+        #expect(taken == ["deck-lab", "commander", "ileaf"])
+        let next = settle.note("deck-lab")
         #expect(next, "after the write, the next change books the next one")
         #expect(DeckMemorySessionCenter.boardSettle > 0)
     }

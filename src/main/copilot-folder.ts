@@ -9,7 +9,7 @@
  * where we left off here."*
  *
  * The folder he had in mind is real and is worth naming, because it is what the
- * design has to survive: `~/ClaudeAsad` is an assistant workspace somebody
+ * design has to survive: `~/ClaudeHome` is an assistant workspace somebody
  * already built — a persona in `CLAUDE.md`, a startup ritual naming six files,
  * `memory/` with daily logs, session handoffs, business and personal context,
  * and a `credentials/` directory holding real secrets. Point a session's working
@@ -51,7 +51,7 @@
  *
  * ## What is deliberately not here: a secrets scanner
  *
- * A chosen folder may hold credentials — `~/ClaudeAsad/credentials/` does, and
+ * A chosen folder may hold credentials — `~/ClaudeHome/credentials/` does, and
  * that folder's own `CLAUDE.md` says so. That is **not a new exposure**: any
  * session started in that directory reads the same files, and the copilot is an
  * ordinary session. But it is a thing to be chosen rather than discovered, so

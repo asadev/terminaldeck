@@ -3,7 +3,7 @@ import TerminalDeckBackend
 import TerminalDeckNativeCore
 @testable import TerminalDeckNative
 
-/// 13 Oct (Asad: iMatch showed "ClaudeiMatch — Claude Code session, nobody's hire" and no Commander): on the
+/// 13 Oct (Asad: another project showed "Claude… — Claude Code session, nobody's hire" and no Commander): on the
 /// Agents page a session the app seated in a project's lead seat shows as that lead, hangs under the lead, and
 /// is never offered "Stop leading" (that would remove the real lead). A project with no lead is offered the
 /// name its own CLAUDE.md gives its AI. Fixture data only.
@@ -16,18 +16,18 @@ final class AGTWorksAsLeadUITests: XCTestCase {
             NativePROJLabels.shared.projects = saved.4; hands.fixture = nil; declared.fixture = nil
         }
         NativePROJLabels.shared.projects = [
-            PROJProject(id: "imatch", name: "iMatch", folders: ["/work/ClaudeiMatch"], lead: "agent:commander", leadName: "Commander"),
+            PROJProject(id: "imaple", name: "iMaple", folders: ["/work/ClaudeiMaple"], lead: "agent:commander", leadName: "Commander"),
             PROJProject(id: "daftar", name: "Daftar", folders: ["/work/daftar"]),
             PROJProject(id: PROJProjects.independentID, name: "Independent"),
         ]
         store.fixture = TasksState(agents: [
-            AgentProfile(id: "commander", name: "Commander", provider: "claude", status: .active, projectID: "imatch"),
-            AgentProfile(id: "matchmaker", name: "matchmaker", provider: "claude", status: .active, projectID: "imatch"),
+            AgentProfile(id: "commander", name: "Commander", provider: "claude", status: .active, projectID: "imaple"),
+            AgentProfile(id: "matchmaker", name: "matchmaker", provider: "claude", status: .active, projectID: "imaple"),
         ])
-        store.live = [Self.session("a", title: "ClaudeiMatch", folder: "/work/ClaudeiMatch", session: "s1"),
+        store.live = [Self.session("a", title: "ClaudeiMaple", folder: "/work/ClaudeiMaple", session: "s1"),
                       Self.session("b", title: "daftar", folder: "/work/daftar", session: "s2")]
         store.liveLoaded = true; store.openProfile = nil; store.search = ""; store.message = nil
-        hands.fixture = [.init(seat: .lead("imatch"), number: 1, sessionID: "s1", job: "", taskID: nil, startedAt: Date())]
+        hands.fixture = [.init(seat: .lead("imaple"), number: 1, sessionID: "s1", job: "", taskID: nil, startedAt: Date())]
         declared.fixture = ["daftar": .init(name: "Munshi", file: "CLAUDE.md", path: "/work/daftar/CLAUDE.md", provider: "claude")]
         try body()
     }
@@ -51,7 +51,7 @@ final class AGTWorksAsLeadUITests: XCTestCase {
             let commander = try XCTUnwrap(agents.first { $0.profileID == "commander" })
             XCTAssertEqual(commander.sessionIDs, ["s1"]); XCTAssertEqual(commander.live, .waiting, "its status comes from the session")
             XCTAssertEqual(store.liveSessions(of: commander).map(\.sessionID), ["s1"])
-            XCTAssertEqual(AGTLeads.madeLead(commander)?.id, "imatch")
+            XCTAssertEqual(AGTLeads.madeLead(commander)?.id, "imaple")
             // The org chart has the same single node: no extra row for the session, nothing hangs under Commander but its agents.
             let org = AGTLeads.orgAgents(agents)
             XCTAssertEqual(org.filter { $0.name == "Commander" }.count, 1)
@@ -67,8 +67,8 @@ final class AGTWorksAsLeadUITests: XCTestCase {
     @MainActor func testSeveralLeadSessionsStillMakeOnlyOneOrgNodeAndSidebarAgent() throws {
         try withFixture {
             let store = AGTAgentsStore.shared
-            store.live.append(Self.session("c", title: "Build", folder: "/work/ClaudeiMatch", session: "s3"))
-            AGTHandsStore.shared.fixture?.append(.init(seat: .lead("imatch"), number: 2, sessionID: "s3", job: "Build", taskID: nil, startedAt: Date()))
+            store.live.append(Self.session("c", title: "Build", folder: "/work/ClaudeiMaple", session: "s3"))
+            AGTHandsStore.shared.fixture?.append(.init(seat: .lead("imaple"), number: 2, sessionID: "s3", job: "Build", taskID: nil, startedAt: Date()))
             let commander = try XCTUnwrap(store.agents.first { $0.profileID == "commander" })
             XCTAssertEqual(Set(commander.sessionIDs), ["s1", "s3"])
             XCTAssertEqual(store.liveSessions(of: commander).count, 2)
@@ -83,7 +83,7 @@ final class AGTWorksAsLeadUITests: XCTestCase {
     @MainActor func testASessionSeatedAsTheLeadWithNoSavedAgentWaitsForItsProfile() throws {
         withFixture {
             let store = AGTAgentsStore.shared
-            store.fixture = TasksState(agents: [AgentProfile(id: "matchmaker", name: "matchmaker", provider: "claude", status: .active, projectID: "imatch")])
+            store.fixture = TasksState(agents: [AgentProfile(id: "matchmaker", name: "matchmaker", provider: "claude", status: .active, projectID: "imaple")])
             XCTAssertNil(store.agents.first { $0.sessionID == "s1" })
             XCTAssertEqual(store.agents.filter { $0.kind == .profile }.map(\.name), ["matchmaker"])
         }
@@ -96,7 +96,7 @@ final class AGTWorksAsLeadUITests: XCTestCase {
             XCTAssertEqual(offers.map(\.project.id), ["daftar"])
             XCTAssertEqual(offers.first?.declared.name, "Munshi")
             // A project that has a lead is never offered one; nor is another project's view.
-            XCTAssertTrue(AGTDeclaredLeads.shared.offers(in: projects, projectID: "imatch").isEmpty)
+            XCTAssertTrue(AGTDeclaredLeads.shared.offers(in: projects, projectID: "imaple").isEmpty)
             XCTAssertTrue(AGTDeclaredLeads.confirmDetail(offers[0].declared, project: offers[0].project).contains("saves an agent called Munshi"))
         }
     }

@@ -621,7 +621,7 @@ struct ArrivalW2CodeTests {
     let events: EventHub
 
     static func make(repository: Bool = true) throws -> Self {
-      let directory = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("arrival-w2-" + UUID().uuidString)
+      let directory = ArrivalScratch.folder().appendingPathComponent("arrival-w2-" + UUID().uuidString)
       try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
         attributes: [.posixPermissions: 0o700])
       let arrival = directory.appendingPathComponent("arrival")

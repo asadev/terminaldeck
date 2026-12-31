@@ -91,7 +91,7 @@ public enum ChatChildTasks {
     public static func running(_ task: NativeRPCValue) -> Bool { ["running", "pending", "initializing", "inProgress"].contains(task["status"].string ?? "") }
 
     // MARK: A task whose process is gone (9 Nov)
-    // Asad (9 Nov, iMatch chat): "Working · running a background task · 1 running" for two days while its AI process had
+    // Asad (9 Nov, another project's chat): "Working · running a background task · 1 running" for two days while its AI process had
     // no child at all. Claude Code writes a background task's finish into the conversation only at the chat's next turn,
     // so an idle chat never records it. So a task counts as running only while a process that can be its own is alive
     // under the chat's AI process: a shell needs a live descendant born after its command began, and no task outlives

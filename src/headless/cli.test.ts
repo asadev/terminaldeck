@@ -522,15 +522,15 @@ describe('renderStatus', () => {
       status({
         remote: {
           ...base.remote,
-          url: 'https://asads-macbook-pro.taild11505.ts.net:8443/',
-          address: '100.86.107.119',
+          url: 'https://asads-macbook-pro.tailsample1.ts.net:8443/',
+          address: '100.100.100.11',
           directReason: null,
         },
       }),
       0,
     )
     expect(text).toContain('Direct')
-    expect(text).toContain('https://asads-macbook-pro.taild11505.ts.net:8443/')
+    expect(text).toContain('https://asads-macbook-pro.tailsample1.ts.net:8443/')
   })
 
   it('still says nothing about it when the relay is down as well', () => {

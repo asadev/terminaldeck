@@ -31,7 +31,7 @@ vi.mock('electron', () => ({
 /**
  * What this computer's own heading says.
  *
- * Its hostname, exactly as the heading beside it says `DESKTOP-DDGMNCV` — the
+ * Its hostname, exactly as the heading beside it says `DESKTOP-EXAMPLE` — the
  * headings on one menu are all names or the list stops telling machines apart.
  * Computed here the way `thisMachineName` computes it rather than hard-coded,
  * because a literal would only pin the machine the suite last ran on; the phrase
@@ -209,13 +209,13 @@ describe('a window is grouped under the machine it is really running on', () => 
     openWindow('browser:1:2', {
       title: 'PC page',
       machineId: 'm-desktop',
-      machineName: 'DESKTOP-DDGMNCV',
+      machineName: 'DESKTOP-EXAMPLE',
     })
 
     expect(labels(bindMenuItems(deps, { sessionId: 's1' }))).toEqual([
       HERE,
       'W1   Local page',
-      'DESKTOP-DDGMNCV',
+      'DESKTOP-EXAMPLE',
       'W2   PC page',
       '—',
       'New window, attached',
@@ -227,14 +227,14 @@ describe('a window is grouped under the machine it is really running on', () => 
     openWindow('browser:1:2', {
       title: 'PC page',
       machineId: 'm-desktop',
-      machineName: 'DESKTOP-DDGMNCV',
+      machineName: 'DESKTOP-EXAMPLE',
     })
 
     // Asked from a session running on the PC. *"All the desktop browser,
     // including session, should be at one place"* — so the desktop's windows
     // lead, rather than this Mac's being the first thing on the menu.
     expect(labels(bindMenuItems(deps, { sessionId: 's9', machineId: 'm-desktop' }))).toEqual([
-      'DESKTOP-DDGMNCV',
+      'DESKTOP-EXAMPLE',
       'W2   PC page',
       HERE,
       'W1   Local page',
@@ -256,7 +256,7 @@ describe('a window is grouped under the machine it is really running on', () => 
      * different computers: *"I don't know what to trust."*
      */
     openWindow('browser:1:1', { title: 'Local page' })
-    openWindow('browser:1:2', { title: 'PC page', machineId: 'm-desktop', machineName: 'DESKTOP-DDGMNCV' })
+    openWindow('browser:1:2', { title: 'PC page', machineId: 'm-desktop', machineName: 'DESKTOP-EXAMPLE' })
     const shown = labels(bindMenuItems(deps, { sessionId: 's1' }))
     expect(shown).toContain(HERE)
     expect(shown).not.toContain('This machine')
@@ -268,7 +268,7 @@ describe('a window is grouped under the machine it is really running on', () => 
     openWindow('browser:1:2', {
       title: 'PC page',
       machineId: 'm-desktop',
-      machineName: 'DESKTOP-DDGMNCV',
+      machineName: 'DESKTOP-EXAMPLE',
     })
     const items = bindMenuItems(deps, { sessionId: 's1' })
     items.find((item) => String(item.label).endsWith('PC page'))?.click?.(
@@ -279,7 +279,7 @@ describe('a window is grouped under the machine it is really running on', () => 
 
     expect(bindingFor('s1')?.windows[0]).toMatchObject({
       hostMachineId: 'm-desktop',
-      hostMachineName: 'DESKTOP-DDGMNCV',
+      hostMachineName: 'DESKTOP-EXAMPLE',
     })
   })
 })

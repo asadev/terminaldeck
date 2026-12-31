@@ -36,7 +36,7 @@ enum DKTLiveOperation: Sendable {
 
 enum DKTLiveSafetyHarness {
     static let prefix = "td-test-"
-    static let protectedHostname = "178-105-239-176.sslip.io"
+    static let protectedHostname = "198-51-100-175.sslip.io"
     static let readChannels: Set<String> = [
         "docker:targets", "docker:status", "docker:containers:list", "docker:containers:inspect", "docker:images:list",
         "docker:volumes:list", "docker:networks:list", "docker:compose:list", "docker:compose:inspect",
@@ -101,7 +101,7 @@ enum DKTLiveSafetyHarness {
                 let hosts = matches.flatMap { $0["host"] as? [String] ?? [] }
                 guard !matches.isEmpty, matches.allSatisfy({ !($0["host"] as? [String] ?? []).isEmpty }),
                       !hosts.isEmpty, hosts.allSatisfy({ host in
-                          let suffix = ".178-105-239-176.sslip.io"
+                          let suffix = ".198-51-100-175.sslip.io"
                           return host.hasSuffix(suffix) && validTestName(String(host.dropLast(suffix.count)))
                       }),
                       !hosts.contains(protectedHostname) else {

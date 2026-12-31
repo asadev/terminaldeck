@@ -34,10 +34,10 @@ final class PROJRegistryTests: XCTestCase, @unchecked Sendable {
     }
 
     func testFolderBoundaryLongestMatchAndExplicitIdentity() { PROJMadeUp.with {
-        XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/imatch/.claude/agents"), "imatch")
+        XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/imaple/.claude/agents"), "imaple")
         XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/crm/.claude/agents"), "crm")
         XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/crm-backup"), "independent")
-        XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/crm/../imatch"), "imatch")
+        XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/crm/../imaple"), "imaple")
         XCTAssertEqual(PROJProjects.resolve(projectID: "independent", folder: "/work/crm"), "independent")
         XCTAssertEqual(PROJProjects.resolve(projectID: "future-project", folder: "/work/crm"), "future-project")
         let projects = PROJProjects.defaults + [.init(id: "portal", name: "Portal", folders: ["/work/crm/portal"])]
@@ -91,7 +91,7 @@ final class PROJRegistryTests: XCTestCase, @unchecked Sendable {
         let projects = try await registry.projects()
         XCTAssertEqual(projects, [PROJProjects.independent])
         XCTAssertEqual(PROJProjects.defaults, [PROJProjects.independent], "the live list is the registry's")
-        for folder in ["/work/imatch", "/Users/imatch/ClaudeiMatch", "/Users/imatch/ClaudeCRM", "/anything"] {
+        for folder in ["/work/imaple", "/Users/imaple/ClaudeiMaple", "/Users/imaple/ClaudeCRM", "/anything"] {
             XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: folder), "independent", folder)
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path), "reading a new install writes nothing")
@@ -102,17 +102,17 @@ final class PROJRegistryTests: XCTestCase, @unchecked Sendable {
         let file = try seeded(root), before = try Data(contentsOf: file)
         let registry = BackendPROJRegistry(fileURL: file)
         let projects = try await registry.projects()
-        XCTAssertEqual(projects.map(\.id), ["imatch", "crm", "independent"])
-        XCTAssertEqual(projects.map(\.name), ["iMatch", "CRM", "Independent"])
-        XCTAssertEqual(projects.map(\.folders), [["/work/imatch"], ["/work/crm"], []])
+        XCTAssertEqual(projects.map(\.id), ["imaple", "crm", "independent"])
+        XCTAssertEqual(projects.map(\.name), ["iMaple", "CRM", "Independent"])
+        XCTAssertEqual(projects.map(\.folders), [["/work/imaple"], ["/work/crm"], []])
         XCTAssertEqual(projects.map(\.colour), ["blue", "purple", "graphite"])
         XCTAssertEqual(try Data(contentsOf: file), before, "loading never rewrites the file")
         // Everything sorted by folder follows the saved projects through the live list (no list passed).
-        XCTAssertEqual(PROJProjects.defaults.map(\.id), ["imatch", "crm", "independent"])
-        XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/imatch/app/src"), "imatch")
+        XCTAssertEqual(PROJProjects.defaults.map(\.id), ["imaple", "crm", "independent"])
+        XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/imaple/app/src"), "imaple")
         XCTAssertEqual(PROJProjects.resolve(projectID: nil, folder: "/work/crm"), "crm")
-        XCTAssertEqual(PROJProjects.resolve(projectID: "crm", folder: "/work/imatch"), "crm", "a saved project id always wins")
-        XCTAssertEqual(PROJProjects.name(for: "imatch"), "iMatch")
+        XCTAssertEqual(PROJProjects.resolve(projectID: "crm", folder: "/work/imaple"), "crm", "a saved project id always wins")
+        XCTAssertEqual(PROJProjects.name(for: "imaple"), "iMaple")
         // An older saved row with no colour gets the same colour the built-in list used to give it.
         let old = root.appendingPathComponent("old.json")
         try Data(PROJMadeUp.registryJSON.replacingOccurrences(of: #","colour":"blue""#, with: "").replacingOccurrences(of: #","colour":"purple""#, with: "").utf8).write(to: old)
@@ -126,7 +126,7 @@ final class PROJRegistryTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(PROJProjects.defaults, [PROJProjects.independent], "no file: Independent only")
         let file = try seeded(root), before = try Data(contentsOf: file)
         BackendPROJRegistry.publishSaved(fileURL: file)
-        XCTAssertEqual(PROJProjects.defaults.map(\.id), ["imatch", "crm", "independent"])
+        XCTAssertEqual(PROJProjects.defaults.map(\.id), ["imaple", "crm", "independent"])
         XCTAssertEqual(try Data(contentsOf: file), before, "the early read writes nothing")
         let registry = BackendPROJRegistry(fileURL: file)
         _ = try await registry.save(.init(id: "portal", name: "Portal", folders: ["/work/portal"]))
@@ -176,7 +176,7 @@ final class PROJRegistryTests: XCTestCase, @unchecked Sendable {
         let root = scratch(); defer { try? FileManager.default.removeItem(at: root) }
         let registry = BackendPROJRegistry(fileURL: try seeded(root))
         let rows: [NativeRPCValue] = [
-            .object([.init("id", .string("imatch")), .init("folder", .string("/work/imatch/src"))]),
+            .object([.init("id", .string("imaple")), .init("folder", .string("/work/imaple/src"))]),
             .object([.init("id", .string("crm-old")), .init("folder", .string("/work/crm/.claude/agents"))]),
             .object([.init("id", .string("solo")), .init("folder", .string("/work/crm")), .init("projectId", .string("independent"))]),
             .object([.init("id", .string("alias")), .init("projectID", .string("crm"))]),
@@ -209,9 +209,9 @@ final class PROJRegistryTests: XCTestCase, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: root) }
         _ = try seeded(root)
         let writer = BackendPROJRegistry(fileURL: file)
-        _ = try await writer.select("imatch")
+        _ = try await writer.select("imaple")
         let bytes = try Data(contentsOf: file), reader = BackendPROJRegistry(fileURL: file, writable: false)
-        let before = try await reader.snapshot(); XCTAssertEqual(before["activeProjectId"].string, "imatch")
+        let before = try await reader.snapshot(); XCTAssertEqual(before["activeProjectId"].string, "imaple")
         do { _ = try await reader.select("crm"); XCTFail("read-only switch changed data") } catch { XCTAssertEqual((error as? NativeRPCError)?.code, "read-only") }
         do { _ = try await reader.save(.init(id: "x", name: "X")); XCTFail("read-only save changed data") } catch { XCTAssertEqual((error as? NativeRPCError)?.code, "read-only") }
         XCTAssertEqual(try Data(contentsOf: file), bytes)
@@ -283,7 +283,7 @@ final class PROJRegistryTests: XCTestCase, @unchecked Sendable {
         _ = try await registry.select("crm")
         let filter = try handler("project_registry.filter", registry: registry, resources: { kind, project, caller in
             guard kind == "servers", project == "crm", caller.projectRoot == "/scope", caller.sessionID == "proj-fixture" else { throw NativeRPCError.invalidArguments("The source received the wrong scope.") }
-            return [.object([.init("id", .string("crm-server")), .init("projectId", .string("crm"))]), .object([.init("id", .string("imatch-server")), .init("projectId", .string("imatch"))])]
+            return [.object([.init("id", .string("crm-server")), .init("projectId", .string("crm"))]), .object([.init("id", .string("imaple-server")), .init("projectId", .string("imaple"))])]
         })
         let result = try await filter(caller(root: "/scope"), .object([.init("kind", .string("servers"))]))
         XCTAssertEqual(result.structuredContent?["rows"].elements?.map { $0["id"].string }, ["crm-server"])

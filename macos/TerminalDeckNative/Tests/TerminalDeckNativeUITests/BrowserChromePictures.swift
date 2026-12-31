@@ -48,10 +48,10 @@ final class BrowserChromePictures: XCTestCase {
     }
 
     static let profiles = [BrowserProfile(id: "default", name: "Default", isDefault: true), BrowserProfile(id: "work", name: "Work"),
-                           BrowserProfile(id: "imza", name: "Imza")]
+                           BrowserProfile(id: "shop", name: "Shop")]
 
-    static let sessions = [BrowserSessionChoice(id: "s-crm", label: "CRM · Session 1"), BrowserSessionChoice(id: "s-deck", label: "Deck Dev · Session 1"),
-                           BrowserSessionChoice(id: "s-imatch", label: "iMatch"), BrowserSessionChoice(id: "s-ipresent", label: "iPresent · Session 1")]
+    static let sessions = [BrowserSessionChoice(id: "s-crm", label: "CRM · Session 1"), BrowserSessionChoice(id: "s-deck", label: "Deck Lab · Session 1"),
+                           BrowserSessionChoice(id: "s-imaple", label: "iMaple"), BrowserSessionChoice(id: "s-iprairie", label: "iPrairie · Session 1")]
 
     static func binding(connected: Bool) -> BRBindingView {
         connected ? BRBindingView(sessions: [BRBoundSession(sessionId: "s-deck", colour: 1, windows: [BRBoundWindow(n: 1, tabId: "tab")])]) : BRBindingView()
@@ -98,7 +98,7 @@ final class BrowserChromePictures: XCTestCase {
                     if recording {
                         BrowserModePill(text: "Recording · 3", symbol: "record.circle.fill", tint: .red, help: "Stop recording") {}
                     }
-                    BrowserConnectPill(state: BrowserConnectState(slot: connected ? "B1" : nil, sessionName: connected ? "Deck Dev" : "", colour: 1),
+                    BrowserConnectPill(state: BrowserConnectState(slot: connected ? "B1" : nil, sessionName: connected ? "Deck Lab" : "", colour: 1),
                                        compact: compact, open: menu == .connect, showMenu: {}, disconnect: {})
                     BrowserToolbarButton(label: "Downloads", help: "Downloads", active: false, action: {}) {
                         BrowserDownloadsGlyph(badge: website ? (label: "5", tone: "") : nil)
@@ -227,7 +227,7 @@ final class BrowserChromePictures: XCTestCase {
     /// The header: as many tabs as his recording had (17) and a few, at his window's width and a small one.
     func testHeaderTabsBothThemes() throws {
         func tabs(_ count: Int, active: Int) -> (TabsState, [String: NSImage]) {
-            let names = ["1 new message", "Deck Dev", "iMatch", "iPresent", "Deck Dev", "iLoop · Dubai", "New Tab", "New Tab", "New Tab",
+            let names = ["1 new message", "Deck Lab", "iMaple", "iPrairie", "Deck Lab", "iLeaf · Dubai", "New Tab", "New Tab", "New Tab",
                          "New Tab", "New Tab", "New Tab", "New Tab", "New Tab", "New Tab", "New Tab", "Sign In - Apple"]
             let colours: [UInt32] = [0x1A66C4, 0x222222, 0x7D2AE8, 0xD9654F, 0x222222, 0x3F9D78, 0x888888]
             var icons: [String: NSImage] = [:]

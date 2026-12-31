@@ -323,7 +323,7 @@ export const PORTABLE_REASON =
  * and **returns null — skipping the check — when there is none**
  * (`NsisUpdater.js:84`), and an unsigned build writes no `publisherName`. So an
  * unsigned Windows build really can install its own updates, which was
- * confirmed end to end on `desktop-ddgmncv`: 0.1.5 found 0.1.6, downloaded
+ * confirmed end to end on `desktop-example`: 0.1.5 found 0.1.6, downloaded
  * 106,816,797 bytes through electron-updater's own differential downloader, and
  * the staged setup installed and relaunched at 0.1.6. Claiming an unsigned
  * Windows build could not update would be inventing a limit that does not
@@ -468,7 +468,7 @@ export const MIN_AUTOMATIC_INTERVAL_MS = 60 * 60 * 1000
  * `templates/nsis/assistedInstaller.nsh`) but not the rest, and the install
  * stops on a page waiting for a click.
  *
- * That was watched happening on `desktop-ddgmncv` rather than reasoned about.
+ * That was watched happening on `desktop-example` rather than reasoned about.
  * Driving the real `update:install` channel on a real 0.1.5 install:
  *
  *   - `--updated --force-run` (the old defaults): the app quit, the setup

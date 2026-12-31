@@ -102,8 +102,8 @@ export function createAccountServe(options: AccountServeOptions): RemoteAccountA
        * The list used to be names alone, which meant the chip over a remote
        * session had nothing to print for the machine's own install but the key
        * `systemProfileId` generates for it. Asad, 2026-08-21, on a session whose
-       * terminal three lines below the chip read *"Welcome back Sherzod
-       * Davlatov"*:
+       * terminal three lines below the chip read *"Welcome back Robin
+       * Sampler"*:
        *
        *   > *"It is saying default, so never default. Whatever is actual account
        *   > should be visible here, never default."*

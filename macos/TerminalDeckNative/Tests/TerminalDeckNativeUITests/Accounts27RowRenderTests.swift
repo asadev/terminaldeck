@@ -10,32 +10,32 @@ import TerminalDeckNativeCore
 @MainActor @Test
 func Accounts27RenderTheClaudeCodeAccountsOffscreen() throws {
     let accounts = [
-        CodingAIAccount(id: "system", name: "Default", provider: "claude", configDir: "/Users/imatch/.claude", system: true),
-        CodingAIAccount(id: "sherzod", name: "sherzod.davlatov@gmail.com", provider: "claude", configDir: "/x/1", lastUsedAt: 3, keptBy: .app, keptSignedIn: true),
-        CodingAIAccount(id: "api-key-0123456789abcdef01234567", name: "Imza Premium API", provider: "claude", configDir: "/x/2", color: "--status-waiting",
+        CodingAIAccount(id: "system", name: "Default", provider: "claude", configDir: "/Users/imaple/.claude", system: true),
+        CodingAIAccount(id: "robin", name: "robin.sampler@example.com", provider: "claude", configDir: "/x/1", lastUsedAt: 3, keptBy: .app, keptSignedIn: true),
+        CodingAIAccount(id: "api-key-0123456789abcdef01234567", name: "Shop Premium API", provider: "claude", configDir: "/x/2", color: "--status-waiting",
                         authentication: "api-key", apiConfigured: true, apiCheckState: "valid"),
-        CodingAIAccount(id: "app-imatch", name: "app.imatch.ae@gmail.com", provider: "claude", configDir: "/x/3", lastUsedAt: 2, keptBy: .app, keptSignedIn: true),
-        CodingAIAccount(id: "imza", name: "app.imatch.ae@gmail.com (second copy)", provider: "claude", configDir: "/x/4", lastUsedAt: 1, keptBy: .app, keptSignedIn: true),
-        CodingAIAccount(id: "asad", name: "asadiqbalonline@gmail.com", provider: "claude", configDir: "/x/5", lastUsedAt: 2, keptBy: .app, keptSignedIn: true),
+        CodingAIAccount(id: "app-imaple", name: "first.login@example.com", provider: "claude", configDir: "/x/3", lastUsedAt: 2, keptBy: .app, keptSignedIn: true),
+        CodingAIAccount(id: "shop", name: "first.login@example.com (second copy)", provider: "claude", configDir: "/x/4", lastUsedAt: 1, keptBy: .app, keptSignedIn: true),
+        CodingAIAccount(id: "asad", name: "owner.account@example.com", provider: "claude", configDir: "/x/5", lastUsedAt: 2, keptBy: .app, keptSignedIn: true),
     ]
     let signIn: [String: CodingAISignIn] = [
-        "system": CodingAISignIn(state: .signedOut, detail: "Not logged in", remembered: "asadiqbalonline@gmail.com"),
-        "sherzod": CodingAISignIn(state: .signedIn, account: "sherzod.davlatov@gmail.com"),
+        "system": CodingAISignIn(state: .signedOut, detail: "Not logged in", remembered: "owner.account@example.com"),
+        "robin": CodingAISignIn(state: .signedIn, account: "robin.sampler@example.com"),
         "api-key-0123456789abcdef01234567": CodingAISignIn(state: .signedIn, plan: "API key"),
-        "app-imatch": CodingAISignIn(state: .signedIn, account: "app.imatch.ae@gmail.com"),
-        "imza": CodingAISignIn(state: .signedIn, account: "app.imatch.ae@gmail.com"),
-        "asad": CodingAISignIn(state: .signedIn, account: "asadiqbalonline@gmail.com"),
+        "app-imaple": CodingAISignIn(state: .signedIn, account: "first.login@example.com"),
+        "shop": CodingAISignIn(state: .signedIn, account: "first.login@example.com"),
+        "asad": CodingAISignIn(state: .signedIn, account: "owner.account@example.com"),
     ]
     let snapshot = CodingAIAccountsSnapshot(accounts: accounts, defaultId: nil)
     let rows = CodingAIProviders.rows(detected: CodingAIJSON.parse(#"{"claude": true, "codex": true, "gemini": false}"#), fromMain: [])
     let shown = CodingAILogins.oneRowPerEmail(accounts, signIn: signIn)
-    #expect(shown.map(\.id) == ["system", "sherzod", "api-key-0123456789abcdef01234567", "app-imatch", "asad"])
+    #expect(shown.map(\.id) == ["system", "robin", "api-key-0123456789abcdef01234567", "app-imaple", "asad"])
     let models = shown.map { account in
         (account, CodingAIAccountRowModel.make(account: account, snapshot: snapshot, signIn: signIn, history: [:], providerRows: rows,
-                                               sessionTitles: account.id == "system" ? ["Deck Dev", "Deck Dev"] : nil, canStartSessions: true, canSignOut: true))
+                                               sessionTitles: account.id == "system" ? ["Deck Lab", "Deck Lab"] : nil, canStartSessions: true, canSignOut: true))
     }
     #expect(models[0].1.label == "This Mac’s own Claude Code login")
-    #expect(models[0].1.offersSignIn && models[0].1.lastLogin == "Last signed in here as asadiqbalonline@gmail.com" && !models[0].1.showsUsage)
+    #expect(models[0].1.offersSignIn && models[0].1.lastLogin == "Last signed in here as owner.account@example.com" && !models[0].1.showsUsage)
     for dark in [false, true] {
         try Accounts27Frame(Accounts27Rows(models: models), dark: dark, name: "claude-accounts")
     }

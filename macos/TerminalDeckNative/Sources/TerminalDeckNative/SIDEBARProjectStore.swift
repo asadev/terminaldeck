@@ -76,7 +76,7 @@ final class SIDEBARProjectStore {
     /// the project's logo before every session that belongs to one (Asad, 11 Oct).
     var sessionProjects: [String: (projectID: String?, cwd: String?)] = [:]
     /// Each session's own name and AI, from the same `session:list` rows the paired phones are sent: the side panel's
-    /// rows show them as the phones do ("Deck Dev", "Decker · Claude"; Asad, 29 Oct), never the page's "Session 2".
+    /// rows show them as the phones do ("Deck Lab", "Decker · Claude"; Asad, 29 Oct), never the page's "Session 2".
     var sessionTitles: [String: String] = [:]
     var sessionProviders: [String: String] = [:]
     var sessionChats: Set<String> = []

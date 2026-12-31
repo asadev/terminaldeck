@@ -304,7 +304,7 @@ function mayShareClaude(session: SessionMeta | null): boolean {
  * shell that somebody has since started Claude in that word is `shell` — so the
  * read short-circuited on *"This tab is a plain shell, so there is no model and
  * no context window to measure"* and the bar drew nothing at all. Simulated
- * against his own disk with a real `~/ClaudeAsad` session: as `claude` it reads
+ * against his own disk with a real `~/ClaudeHome` session: as `claude` it reads
  * 361,058 of 1,000,000; as `shell`, byte-identical folder, it reads
  * `not-reported` and `contextFigure` returns null.
  *

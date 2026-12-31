@@ -8,14 +8,14 @@ import TerminalDeckNativeCore
     func testPlainRefusalAndSwitchChoicesInBothThemes() throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         for dark in [false, true] {
-            try render(NativeClaudeSignedOutRow(target: "asadiqbalonline@gmail.com", canChoose: true, problem: nil, switchLogin: {}),
+            try render(NativeClaudeSignedOutRow(target: "owner.account@example.com", canChoose: true, problem: nil, switchLogin: {}),
                 size: CGSize(width: 780, height: 90), dark: dark, name: "refusal")
-            try render(NativeClaudeSignedOutRow(target: "asadiqbalonline@gmail.com", canChoose: true, problem: nil, switchLogin: {}),
+            try render(NativeClaudeSignedOutRow(target: "owner.account@example.com", canChoose: true, problem: nil, switchLogin: {}),
                 size: CGSize(width: 340, height: 120), dark: dark, name: "refusal-small")
             try render(NativeClaudeSignedOutRow(target: nil, canChoose: false, problem: nil, switchLogin: {}),
                 size: CGSize(width: 780, height: 90), dark: dark, name: "sign-in")
-            try render(NativeClaudeLoginChoice(accounts: [CodingAIAccount(id: "work", name: "Work — asadiqbalonline@gmail.com"),
-                                                          CodingAIAccount(id: "personal", name: "Personal — asadiqbalonline@gmail.com")], choose: { _ in }),
+            try render(NativeClaudeLoginChoice(accounts: [CodingAIAccount(id: "work", name: "Work — owner.account@example.com"),
+                                                          CodingAIAccount(id: "personal", name: "Personal — owner.account@example.com")], choose: { _ in }),
                 size: CGSize(width: 480, height: 240), dark: dark, name: "switch")
         }
     }

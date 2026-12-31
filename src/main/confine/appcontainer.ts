@@ -16,7 +16,7 @@
  *
  * ## What was measured, on a real Windows 11 machine, before any of this was written
  *
- * All of it on `DESKTOP-DDGMNCV`, Windows 11 Pro 10.0.26200 build 26200, against
+ * All of it on `DESKTOP-EXAMPLE`, Windows 11 Pro 10.0.26200 build 26200, against
  * a real `cmd.exe` driven through the same `node-pty` 1.1.0 the app ships.
  * `CONFINEMENT.md` carries the full account; the parts that shaped this file:
  *
@@ -466,7 +466,7 @@ export function releaseArgs(launch: AppContainerLaunch): string[] {
  * `path.win32.join('/tmp', 'claude-0')` is `\tmp\claude-0` — a drive-relative
  * path that resolves against whatever drive the session's working directory is
  * on, i.e. `C:\tmp\claude-0` for an ordinary session. Confirmed on
- * `DESKTOP-DDGMNCV`: `C:\tmp` exists on that machine and nothing else put it
+ * `DESKTOP-EXAMPLE`: `C:\tmp` exists on that machine and nothing else put it
  * there.
  *
  * So the same fault is present on Windows and is worse in two ways. It is

@@ -145,11 +145,11 @@ struct BackendAppDeviceOwnEngineTests {
     /// iOS's accessibility joins a row's texts into one label; finding one of them by its whole name still finds the row
     /// (the XCTest tree listed the texts as children, which a find matched).
     @Test func aWholePartOfAJoinedLabelIsAWholeName() throws {
-        let raw = BackendAppDeviceIOSParsing.tree(#"{"source":"ios-accessibility","capturedAt":"t","app":{},"root":{"ref":"e1","role":"AXApplication","frame":{"normalized":{"x":0,"y":0,"width":1,"height":1}},"children":[{"ref":"e2","role":"AXButton","label":"iMatch, 1 running","identifier":"projects.row.iMatch","frame":{"normalized":{"x":0.04,"y":0.14,"width":0.92,"height":0.066}}},{"ref":"e3","role":"AXButton","label":"Deck Dev, 1 running","frame":{"normalized":{"x":0.04,"y":0.21,"width":0.92,"height":0.066}}}]},"stats":{"nodeCount":3,"truncated":false,"quality":"full"}}"#)
+        let raw = BackendAppDeviceIOSParsing.tree(#"{"source":"ios-accessibility","capturedAt":"t","app":{},"root":{"ref":"e1","role":"AXApplication","frame":{"normalized":{"x":0,"y":0,"width":1,"height":1}},"children":[{"ref":"e2","role":"AXButton","label":"iMaple, 1 running","identifier":"projects.row.iMaple","frame":{"normalized":{"x":0.04,"y":0.14,"width":0.92,"height":0.066}}},{"ref":"e3","role":"AXButton","label":"Deck Lab, 1 running","frame":{"normalized":{"x":0.04,"y":0.21,"width":0.92,"height":0.066}}}]},"stats":{"nodeCount":3,"truncated":false,"quality":"full"}}"#)
         let snapshot = try #require(raw.snapshot)
         let tree = try #require(DeviceTree(json: snapshot.foundation))
-        let found = BackendDeckToolsMachinesDeviceRules.find(tree.root, .init(name: "imatch", identifier: nil, role: nil, partial: false))
-        #expect(found.map(\.identifier) == ["projects.row.iMatch"])
+        let found = BackendDeckToolsMachinesDeviceRules.find(tree.root, .init(name: "imaple", identifier: nil, role: nil, partial: false))
+        #expect(found.map(\.identifier) == ["projects.row.iMaple"])
         #expect(BackendDeckToolsMachinesDeviceRules.find(tree.root, .init(name: "1 running", identifier: nil, role: nil, partial: false)).count == 2)
         #expect(BackendDeckToolsMachinesDeviceRules.find(tree.root, .init(name: "1 run", identifier: nil, role: nil, partial: false)).isEmpty)
     }

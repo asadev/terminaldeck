@@ -44,7 +44,7 @@ struct CloudUpgradeFromShip0220Tests {
         let mine = P256.Signing.PrivateKey()
         let slot = CloudTrustFixtureSlot()
         let olderList = BackendCloudTrustedList(subject: Self.subject, revision: 1, devices: [
-            .init(deviceId: f.deviceId, signKey: Self.jwk(mine), keyId: BackendCloudDeviceCode.keyId(Self.jwk(mine))!, name: "imatch-mac-mini.local",
+            .init(deviceId: f.deviceId, signKey: Self.jwk(mine), keyId: BackendCloudDeviceCode.keyId(Self.jwk(mine))!, name: "imaple-mac-mini.local",
                   trust: "trusted", how: "self", trustedAt: 1_000)])
         slot.put(try CloudWire.canonical(olderList))
         let cutId = UUID().uuidString.lowercased()
@@ -143,15 +143,15 @@ struct CloudUpgradeFromShip0220Tests {
         }
         // Tonight's sign-in attempts, one after the other; each earlier entry was last seen before the next was added.
         let devices = [device(staleBook[0], "asads-macbook-pro-21.local", added: 100, seen: 150),
-                       device(staleMini[0], "imatch-mac-mini.local", added: 200, seen: 250),
+                       device(staleMini[0], "imaple-mac-mini.local", added: 200, seen: 250),
                        device(staleBook[1], "asads-macbook-pro-21.local", added: 300, seen: 350),
-                       device(staleMini[1], "imatch-mac-mini.local", added: 400, seen: 450),
+                       device(staleMini[1], "imaple-mac-mini.local", added: 400, seen: 450),
                        device(staleBook[2], "asads-macbook-pro-21.local", added: 500, seen: 550),
-                       device(mini, "imatch-mac-mini.local", added: 600, seen: 9_000),
+                       device(mini, "imaple-mac-mini.local", added: 600, seen: 9_000),
                        device(book, "asads-macbook-pro-21.local", added: 700, seen: 9_000)]
         // The older build's list on the mini: its own identities by itself, every other entry by a press.
         let entries: [BackendCloudTrustedList.Entry] = ([mini] + staleMini).map {
-            .init(deviceId: $0, signKey: keys[$0]!, keyId: BackendCloudDeviceCode.keyId(keys[$0]!)!, name: "imatch-mac-mini.local", trust: "trusted", how: "self", trustedAt: 1)
+            .init(deviceId: $0, signKey: keys[$0]!, keyId: BackendCloudDeviceCode.keyId(keys[$0]!)!, name: "imaple-mac-mini.local", trust: "trusted", how: "self", trustedAt: 1)
         } + ([book] + staleBook).map {
             .init(deviceId: $0, signKey: keys[$0]!, keyId: BackendCloudDeviceCode.keyId(keys[$0]!)!, name: "asads-macbook-pro-21.local", trust: "trusted", how: "click", trustedAt: 2)
         }

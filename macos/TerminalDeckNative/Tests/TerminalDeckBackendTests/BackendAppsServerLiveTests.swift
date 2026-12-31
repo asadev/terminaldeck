@@ -12,8 +12,8 @@ import TerminalDeckNativeCore
        .enabled(if: ProcessInfo.processInfo.environment["TD_WIP"]?.contains("SRV1") == true
                 && ProcessInfo.processInfo.environment["TD_SRV1_LIVE"] == "terminaldeck-server"))
 struct BackendAppsServerLiveTests {
-    static let host = "terminaldeck-server", ip = "178.105.239.176", app = "td-test-srv1"
-    static let hooks = "td-test-hooks.178-105-239-176.sslip.io", appHost = "td-test-srv1.178-105-239-176.sslip.io"
+    static let host = "terminaldeck-server", ip = "198.51.100.175", app = "td-test-srv1"
+    static let hooks = "td-test-hooks.198-51-100-175.sslip.io", appHost = "td-test-srv1.198-51-100-175.sslip.io"
 
     final class Log: @unchecked Sendable {
         private let lock = NSLock(); private var lines: [String] = []

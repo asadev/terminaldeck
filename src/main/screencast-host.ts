@@ -406,7 +406,7 @@ export interface FrontTab {
  * ## Why this row has no menu on the phone, and where the fix actually lives
  *
  * Asad, filming the Browser tab of a **server** with two rows on it —
- * `google.com`, which is this row, and `iMatch`, which is an ordinary window:
+ * `google.com`, which is this row, and `iMaple`, which is an ordinary window:
  *
  * > *"this one is attached to this session. Maybe this is the difference, and
  * > this one is not attached to anyone. But there is no way to attach this one

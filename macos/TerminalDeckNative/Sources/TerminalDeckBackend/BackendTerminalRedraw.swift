@@ -249,13 +249,17 @@ public enum BackendTerminalRedraw {
             let wanted = total - before
             // A little new text can have come in between; a stretch that is on the old screen twice is longer.
             let latest = old.letters.count - min(wanted - wanted / 10, old.letters.count)
-            var best: Int?
+            // Commands that only differ at their end begin with the same words: the place where all of the paragraph is the same is
+            // meant, and of places alike the one that the drawing's length says.
+            var best: Int?, alike = 0
+            let end = ((row + 1)..<fresh.count).first { fresh.blank[$0] || fresh.isMessage($0) }.map { fresh.starts[$0] } ?? total
             let farthest = max(0, old.letters.count - wanted * 3 - 20_000)
             for start in stride(from: min(latest, old.letters.count - key.count), through: farthest, by: -1)
             where old.letters[start] == key[0] && old.letters[start..<(start + key.count)].elementsEqual(key) {
-                let off = abs(old.letters.count - start - wanted)
-                if let known = best, abs(old.letters.count - known - wanted) <= off { break }
-                best = start
+                var same = key.count
+                while start + same < old.letters.count, before + same < end, old.letters[start + same] == fresh.letters[before + same] { same += 1 }
+                if let known = best, same < alike || same == alike && abs(old.letters.count - known - wanted) <= abs(old.letters.count - start - wanted) { continue }
+                best = start; alike = same
             }
             guard let best else { continue }
             cut = max(0, best - before); found = true; exact = before == 0
@@ -264,7 +268,7 @@ public enum BackendTerminalRedraw {
             if row > 0, let top = (0..<row).first(where: { !fresh.isEmpty($0) }) {
                 let first = fresh.letters[fresh.starts[top]..<fresh.end(top)]
                 if first.count >= 12, let same = (0..<old.count).last(where: {
-                    old.starts[$0] < best && old.starts[$0] + before + 400 >= best && old.letters[old.starts[$0]..<old.end($0)].elementsEqual(first)
+                    old.starts[$0] < best && old.starts[$0] + before + 400 >= best && Rows.isCut(old.text($0), first)
                 }) { cut = old.starts[same] }
             }
             break search
@@ -272,6 +276,8 @@ public enum BackendTerminalRedraw {
         guard cut > 0 else { return (0, found, nil) }
         // A row the cut goes through stays: a few words twice rather than any lost.
         var keep = (0..<old.count).first { old.starts[$0] >= cut && !old.isEmpty($0) } ?? old.count
+        // Only near it: then the cut goes through no paragraph, whose rows are compared together.
+        if !exact { while keep > 0, keep < old.count, !old.blank[keep - 1], !old.isMessage(keep) { keep -= 1 } }
         // Rows without letters just above it (a table's edge, a blank row) stay too, but for those the drawing begins with.
         var edges = (0..<fresh.count).first { !fresh.isEmpty($0) } ?? 0
         while edges > 0, keep > 0, old.isEmpty(keep - 1) { keep -= 1; edges -= 1 }
@@ -394,7 +400,7 @@ public enum BackendTerminalRedraw {
         }
 
         /// The program made its conversation shorter between its two drawings. Its own first rows tell: they stand at the top of
-        /// the second one, so that is all of its conversation, and the first one had more than the real screen has rows. In a
+        /// the second one, so that is all of its conversation, and the first one had more than that. In a
         /// pane too low for them the second drawing looks like the end of any text: then nothing can tell.
         var isShortened: Bool {
             let first = Sheet(cols: cols, rows: tall), second = Sheet(cols: cols, rows: rows), frame = realFrame
@@ -403,14 +409,18 @@ public enum BackendTerminalRedraw {
             guard below.count <= rows, let name = below.head.first(where: { !below.isEmpty($0) }), below.frame != nil || below.text(name).starts(with: "ClaudeCodev".unicodeScalars.map(\.value)) else { return false }
             first.terminal.feed(text: onTall + onReal[..<frame])
             let above = BackendTerminalRedraw.rows(of: first.terminal), end = (above.blank.lastIndex(of: false) ?? -1) + 1
-            let begin = (0..<end).last { above.text($0).elementsEqual(below.text(name)) }
-            return begin.map { end - $0 > rows } ?? above.isFull
+            let begin = (0..<min(end, above.box)).last { above.text($0).elementsEqual(below.text(name)) }
+            return begin.map { end - $0 > rows || BackendTerminalRedraw.hasOwn(above, $0..<above.box, than: below) } ?? above.isFull
         }
 
         /// The row of the tall screen that is the last one of the real screen: where the program's second drawing is
         /// the same text as its first. (Its own count of its rows includes an empty one at the end, and rows it
         /// printed in between.) Read once, before `write`.
         public private(set) var bottom = 0
+        /// The second drawing does not go on from the first one: its first row, or one with rows of the first one below it, is not where
+        /// that one has it, or a new row stands elsewhere there. The program can have made its conversation shorter in between, or printed
+        /// more than the pane shows, a command it had run before among it. The two drawings cannot tell which.
+        private(set) var isDoubtful = false
         /// Everything below the matched real page is empty or a transient status on the helper's layout.
         private(set) var removesHelperTail = false
         public mutating func findBottom() {
@@ -421,16 +431,18 @@ public enum BackendTerminalRedraw {
             let top = max(0, above.count - tall)
             let used = (top..<above.count).last { !above.isEmpty($0) }.map { $0 - top } ?? 0
             let lastText = (top..<above.count).last { !above.isEmpty($0) && !above.isStatus($0) }
-            var best = (matches: 0, bottom: used)
+            var best = (matches: 0, told: 0, bottom: used)
             func look(_ candidate: Int) {
-                var matches = 0
+                // Its text tells before the text box, which ends every screen: new rows above that moved it down.
+                var matches = 0, told = 0
                 // Its first row lands on the screen's top row, also when it draws a row more than fits.
                 for here in 0..<below.count where !below.isEmpty(here) {
                     let there = top + candidate - rows + 1 + here
                     guard there >= top, there < above.count else { continue }
-                    if above.letters[above.starts[there]..<above.end(there)].elementsEqual(below.letters[below.starts[here]..<below.end(here)]) { matches += 1 }
+                    if above.letters[above.starts[there]..<above.end(there)].elementsEqual(below.letters[below.starts[here]..<below.end(here)]) { matches += 1; if here < below.box { told += 1 } }
                 }
-                if matches > best.matches { best = (matches, candidate) }
+                // Of places alike the lower one: it covers no text of the first drawing.
+                if (told, matches) > (best.told, best.matches) || told > 0 && told == best.told && candidate > best.bottom { best = (matches, told, candidate) }
             }
             let near = max(0, used - 4)
             for candidate in near...(used + rows) { look(candidate) }
@@ -443,6 +455,8 @@ public enum BackendTerminalRedraw {
             }
             // A drawing shorter than the screen starts at its top: nothing goes up into the history.
             bottom = best.bottom
+            // One that has more rows than fit has its own beginning: `write` puts it in the place of the first one.
+            isDoubtful = below.isFull && below.count <= rows && !goesOn(below, from: above, at: top + bottom - rows + 1)
             let belowPage = min(above.count, top + bottom + 1)
             removesHelperTail = best.matches > 0 && (belowPage..<above.count).allSatisfy { above.blank[$0] || above.isStatus($0) }
             if below.letters.isEmpty,
@@ -454,6 +468,27 @@ public enum BackendTerminalRedraw {
                 bottom = lastText - top + 1; removesHelperTail = true
             }
         }
+    }
+
+    /// The second drawing (its first row stands at `start` of the first one) goes on from the first: what it covers there stands in it
+    /// too, and new rows only follow.
+    private static func goesOn(_ below: Rows, from above: Rows, at start: Int) -> Bool {
+        if below.head.contains(where: { below.text($0).starts(with: "ClaudeCodev".unicodeScalars.map(\.value)) }) { return true } // all of its conversation
+        let told = (0..<below.box).filter { !below.isEmpty($0) && !below.isStatus($0) }, box = above.box
+        func isThere(_ row: Int) -> Bool { start + row >= 0 && start + row < above.count && above.text(start + row).elementsEqual(below.text(row)) }
+        guard let first = told.first else { return true }
+        guard isThere(first) else { return false }
+        // The end of one paragraph can read like that of another: a row or two in common above new ones say little.
+        let same = told.count(where: isThere)
+        if same < 3, same < told.count { return false }
+        // A short row in place of another one is a counter.
+        for row in told where !isThere(row) && below.text(row).count >= 12 {
+            // The row he sees being written has become longer.
+            if (0..<box).contains(start + row), !above.isEmpty(start + row), !above.isStatus(start + row), !below.text(row).starts(with: above.text(start + row)) { return false }
+            // The same words again, elsewhere.
+            if !below.isMore(row), (0..<box).contains(where: { above.text($0).elementsEqual(below.text(row)) }) { return false }
+        }
+        return true
     }
 
     /// Wipes a terminal's history.
@@ -573,6 +608,8 @@ public enum BackendTerminalRedraw {
         private(set) var answers: [UInt8] = []
         /// `BackendTerminalKeptScreen.cut` of what it holds, and `BackendTerminalKeptScreen.bare`.
         var cut: [[UInt32]] = [], bare: String?
+        /// `Drawing.isDoubtful` of what it is made of.
+        var isDoubtful = false
         init(cols: Int, rows: Int, scrollback: Int = 4_000) {
             terminal = Terminal(delegate: self, options: TerminalOptions(cols: cols, rows: rows, termName: "xterm-256color", scrollback: scrollback))
         }
@@ -631,7 +668,7 @@ public enum BackendTerminalRedraw {
     public static func older(in terminal: Terminal, than screen: String, cols: Int, rows: Int) -> String {
         let sheet = Sheet(cols: cols, rows: rows)
         sheet.terminal.feed(text: screen)
-        return text(of: terminal, rows: staying(Self.rows(of: terminal), above: Self.rows(of: sheet.terminal)).rows, width: cols)
+        return text(of: terminal, rows: older(Self.rows(of: terminal), than: Self.rows(of: sheet.terminal)), width: cols)
     }
     /// `screen` (what follows a mark) with those older rows above it. They are written after the screen's own clearing,
     /// which wipes the history too, and pushed up out of sight, so the screen still begins at the top row.
@@ -731,6 +768,15 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
         phase = .tall; step += 1; nudged = times.nudge >= times.tall
         return .give(cols: drawing.cols, rows: drawing.tall, wait: min(times.nudge, times.tall))
     }
+    /// Before `begin`, when the program is asked once more: what came after the drawings of the try before was written for those and is in
+    /// the next ones. Only its end can be the beginning of something. What it asked of its terminal is answered.
+    func skip(_ text: String) -> [UInt8] {
+        modes.scan(Array(text.utf8))
+        for part in splitter.feed(text) { switch part { case .text(let text), .drawing(let text, _): asked.terminal.feed(text: text); case .nothing: break } }
+        return asked.takeAnswers()
+    }
+    /// All it printed, when it drew nothing.
+    var undrawn: String { printed + late }
     /// The tall size was given a second time, one row lower (`Times.nudge`).
     private var nudged = false
 
@@ -901,7 +947,7 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
                 }
                 sheet = sheet.readable()
                 sheet.bare = current?.bareScreen(adding: printed)
-                return (sheet, modes, nil)
+                return (sheet, modes, nil, nil)
             }
             var drawing = drawing, cleared = false
             if wiped {
@@ -911,7 +957,12 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
                      drewTall: Bool, drewReal: Bool) -> Made {
                 Self.put(drawing, on: base, current: current, printed: printed, modes: modes, cleared: cleared, drewTall: drewTall, drewReal: drewReal)
             }
-            guard drewTall, drewReal, !cleared, drawing.isShortened else { return put(drawing, on: base, current, printed, drewTall: drewTall, drewReal: drewReal) }
+            var made: Made?
+            if !drewTall || !drewReal || cleared || !drawing.isShortened {
+                let one = put(drawing, on: base, current, printed, drewTall: drewTall, drewReal: drewReal)
+                guard drewTall, drewReal, !cleared, one.sheet.isDoubtful else { return one }
+                made = one
+            }
             // The second drawing is of another, shorter conversation: the first one is text from before it like any other, and
             // what the second has of that (a tool with its title) goes, the rest stays. Put on top of each other it stood twice.
             var first = drawing, second = BackendTerminalRedraw.Drawing(cols: drawing.cols, rows: drawing.rows, tall: drawing.rows)
@@ -920,10 +971,14 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
             let tall = put(first, on: base, current, printed, drewTall: true, drewReal: false).sheet
             let shown = BackendTerminalKeptScreen(cols: drawing.cols, rows: drawing.rows,
                                                   screen: BackendTerminalRemount.render(tall.terminal, modes: modes, links: true), cut: tall.cut)
+            // For another pair of drawings: what the second one had is in the first of those.
+            if let made { return (made.sheet, made.modes, made.measure, shown) }
             return put(second, on: shown, nil, "", drewTall: false, drewReal: true)
         }
     }
-    typealias Made = (sheet: BackendTerminalRedraw.Sheet, modes: BackendTerminalModes, measure: BackendTerminalRedraw.Measure?)
+    /// `again`: the two drawings do not tell how they belong together (`Drawing.isDoubtful`); the screen to start from when the program
+    /// is asked for both once more. All of the conversation it has by then is in the first of them.
+    typealias Made = (sheet: BackendTerminalRedraw.Sheet, modes: BackendTerminalModes, measure: BackendTerminalRedraw.Measure?, again: BackendTerminalKeptScreen?)
     /// A drawing on the text from before it. `cleared`: he cleared the conversation in it.
     private static func put(_ drawing: BackendTerminalRedraw.Drawing, on base: BackendTerminalKeptScreen, current: BackendTerminalKeptScreen?, printed: String,
                             modes: BackendTerminalModes, cleared: Bool, drewTall: Bool, drewReal: Bool) -> Made {
@@ -971,8 +1026,8 @@ final class BackendTerminalRedrawFlow: @unchecked Sendable {
         terminal.feed(text: BackendTerminalRedraw.clear)
         terminal.resize(cols: drawing.cols, rows: drawing.rows)
         BackendTerminalRedraw.write(drawing, under: older, on: terminal) { terminal.feed(text: $0) }
-        sheet.cut = cut
-        return (drewReal || cleared ? sheet : sheet.readable(), modes, measure)
+        sheet.cut = cut; sheet.isDoubtful = drawing.isDoubtful
+        return (drewReal || cleared ? sheet : sheet.readable(), modes, measure, nil)
     }
 }
 

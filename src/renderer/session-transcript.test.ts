@@ -12,7 +12,7 @@ import {
 /**
  * The run that produced these numbers is worth keeping literal.
  *
- * A tab opened at 16:52 in `~/ClaudeAsad` reported 143 requests, $18.49, an
+ * A tab opened at 16:52 in `~/ClaudeHome` reported 143 requests, $18.49, an
  * elapsed time of 1h 53m and a first request at 15:31:26 — an hour and a half
  * before the tab existed — along with tools it had never called. Every one of
  * those belonged to `8ae018a8-….jsonl`, a `claude` running in the same folder

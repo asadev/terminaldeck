@@ -35,7 +35,7 @@ describe('reading the bridge', () => {
 
   it('takes the two fields a browser needs and leaves the rest where they are', () => {
     const rows = readServers([
-      { id: 's1', name: 'the box', address: '178.105.248.86', username: 'root', fingerprint: 'SHA256:…' },
+      { id: 's1', name: 'the box', address: '198.51.100.174', username: 'root', fingerprint: 'SHA256:…' },
       { id: 's2', name: '' },
       { name: 'no id at all' },
       'nonsense',

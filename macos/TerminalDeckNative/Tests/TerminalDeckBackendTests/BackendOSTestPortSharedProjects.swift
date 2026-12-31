@@ -108,7 +108,7 @@ final class BackendOSTestPortSharedProjects: BackendOSTestPortFixture {
     private let accountFolders = ["-private-tmp-deck-switch-demo", "-private-tmp-td-acct-model-work", "-private-tmp-td-switch-evidence", "-private-var-folders-7j-copilot-probe-copilot", "-Users-apple--claude-jobs-5ccc1804-tmp-deck-demo", "-Users-apple--claude-jobs-5ccc1804-tmp-deck-solo", "-Users-apple-bin"]
     private let ownFolders = ["-private-tmp-deck-switch-demo", "-private-tmp-td-acct-model-work", "-private-tmp-td-switch-evidence", "-Users-apple--claude-jobs-5ccc1804-tmp-deck-demo", "-Users-apple--claude-jobs-5ccc1804-tmp-deck-solo", "-Users-apple-Projects-terminaldeck"]
     func testSharedProjects430MeasuredThreeAccountMigration() async throws {
-        let r = try rig(), kiwi = account("examplemail-gmail-com", r), codex = account("asadiqbalonline-gmail-com-2", r, provider: "codex"), own = account("system-claude", r, directory: r.own, system: true)
+        let r = try rig(), kiwi = account("examplemail-gmail-com", r), codex = account("owner-account-example-com-2", r, provider: "codex"), own = account("system-claude", r, directory: r.own, system: true)
         for folder in ownFolders { try put(r.shared.appendingPathComponent(folder + "/own.jsonl"), #"{"type":"user"}"# + "\n") }
         for folder in accountFolders { try put(config(kiwi, "projects/" + folder + "/theirs.jsonl"), #"{"type":"user"}"# + "\n") }; try createConfig(codex)
         let result = await r.service.adopt([kiwi, codex, own]); XCTAssertEqual(result["joined"], .array([.string(kiwi.id)])); XCTAssertEqual(result["left"], .array([.string(codex.id)])); XCTAssertEqual(result["already"], .array([.string(own.id)])); XCTAssertEqual(result["failed"], .array([]))

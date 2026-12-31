@@ -53,7 +53,7 @@ import XCTest
         sessions.crm.terminal.eventDelegate = crmInput
         sessions.deck.terminal.eventDelegate = deckInput
         sessions.crm.terminal.feed(text: "ClaudeCRM — scratch session\r\n❯ ")
-        sessions.deck.terminal.feed(text: "Deck Dev — scratch session\r\n❯ ")
+        sessions.deck.terminal.feed(text: "Deck Lab — scratch session\r\n❯ ")
         let host = NSHostingView(rootView: CachedSessions(sessions: sessions))
         let window = ScratchWindow(contentRect: .init(x: -30000, y: -30000, width: 680, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false; window.contentView = host
@@ -81,7 +81,7 @@ import XCTest
         try capture(host, ProcessInfo.processInfo.environment["COMPOSER_LEAK_PHASE"] ?? "after")
         print("COMPOSER-LEAK: hiddenKeptFocus=\(keptFocus) hiddenDeckReceivedBytes=\(deckInput.bytes.count) crmSubmitted=\(crmInput.text.hasSuffix("\r"))")
         XCTAssertFalse(keptFocus, "A cached terminal must drop the keyboard when hidden")
-        XCTAssertEqual(deckInput.text, "", "Wispr-style delayed insertion cannot leave the CRM message in Deck Dev")
+        XCTAssertEqual(deckInput.text, "", "Wispr-style delayed insertion cannot leave the CRM message in Deck Lab")
         XCTAssertTrue(window.makeFirstResponder(deck))
         deck.insertText("Deck only", replacementRange: .init(location: NSNotFound, length: 0))
         XCTAssertEqual(deckInput.text, "Deck only")

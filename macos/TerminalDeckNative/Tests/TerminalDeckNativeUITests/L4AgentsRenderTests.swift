@@ -17,7 +17,7 @@ final class L4AgentsRenderTests: XCTestCase {
         try requireGate()
         NSApplication.shared.setActivationPolicy(.prohibited)
         let output = URL(fileURLWithPath: ProcessInfo.processInfo.environment["L4_RENDER_OUTPUT"] ??
-            "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10/built.noindex")
+            NSTemporaryDirectory() + "built.noindex")
         XCTAssertTrue(output.lastPathComponent.hasSuffix(".noindex"))
         let store = AGTAgentsStore.shared
         let saved = (store.fixture, store.live, store.liveLoaded, store.openProfile, store.layout, NativePROJLabels.shared.projects, AGTTime.fixedNow)
@@ -27,7 +27,7 @@ final class L4AgentsRenderTests: XCTestCase {
         }
         NativePROJLabels.shared.projects = PROJProjects.defaults
         let home = NSHomeDirectory()
-        let folders = ["imatch": home + "/ClaudeiMatch/.claude/agents", "crm": home + "/ClaudeCRM/.claude/agents"]
+        let folders = ["imaple": home + "/ClaudeiMaple/.claude/agents", "crm": home + "/ClaudeCRM/.claude/agents"]
         store.fixture = TasksState(agents: ORGRenderTests.fixture.map { profile in
             var row = profile
             if let folder = folders[profile.projectID] { row.sourceDirectory = folder; row.sourceFile = folder + "/" + profile.id + ".md" }
@@ -48,10 +48,10 @@ final class L4AgentsRenderTests: XCTestCase {
                 let batches = [
                     AGFRAMEImportFolder(folder: folders["crm"]!, candidates: ["crm-db", "diff-verifier", "portal-mechanic"].map {
                         AGFRAMEImportCandidate(id: folders["crm"]! + "/\($0).md", name: $0) }, projectID: "crm", projects: PROJProjects.defaults),
-                    AGFRAMEImportFolder(folder: folders["imatch"]!, candidates: (["accounts-keeper", "analyst", "android-engineer", "db-surgeon",
+                    AGFRAMEImportFolder(folder: folders["imaple"]!, candidates: (["accounts-keeper", "analyst", "android-engineer", "db-surgeon",
                         "ios-engineer", "matchmaker", "whatsapp-officer"] + (1...17).map { "helper-\($0)" }).map {
-                        AGFRAMEImportCandidate(id: folders["imatch"]! + "/\($0).md", name: $0, alreadyImported: $0 == "analyst") },
-                        projectID: "imatch", projects: PROJProjects.defaults),
+                        AGFRAMEImportCandidate(id: folders["imaple"]! + "/\($0).md", name: $0, alreadyImported: $0 == "analyst") },
+                        projectID: "imaple", projects: PROJProjects.defaults),
                 ]
                 let model = AGFRAMEImportModel(folders: batches, live: false, invoke: { _, _ in
                     XCTFail("Render must never call the engine"); throw NSError(domain: "L4", code: 1)
@@ -79,7 +79,7 @@ final class L4AgentsRenderTests: XCTestCase {
             NativePROJLabels.shared.projects = saved.4; seats.fixture = nil; hands.fixture = nil; hands.fixtureResults = [:]; AGTLeads.pendingHire = nil
         }
         NativePROJLabels.shared.projects = [
-            PROJProject(id: "imatch", name: "iMatch", folders: ["/work/imatch"], colour: "blue", lead: "session:gone", leadName: "Commander"),
+            PROJProject(id: "imaple", name: "iMaple", folders: ["/work/imaple"], colour: "blue", lead: "session:gone", leadName: "Commander"),
             PROJProject(id: "crm", name: "CRM", folders: ["/work/crm"], colour: "purple", lead: "agent:portal-mechanic", leadName: "portal-mechanic"),
             PROJProject(id: PROJProjects.independentID, name: "Independent", icon: "square.grid.2x2", colour: "graphite"),
         ]
@@ -88,11 +88,11 @@ final class L4AgentsRenderTests: XCTestCase {
         })
         store.live = ORGRenderTests.liveFixture
         store.liveLoaded = true; store.openProfile = nil; store.search = ""; store.message = nil; store.layout = .cards
-        let fixer = DeckMemoryOwner.role(project: "imatch", role: "db-surgeon")
+        let fixer = DeckMemoryOwner.role(project: "imaple", role: "db-surgeon")
         seats.fixture = [
-            .init(owner: .role(project: "imatch", role: "release-captain"), name: "Release captain", folder: "projects/imatch/roles/release-captain", hasCard: true, notes: 12, topics: 2),
-            .init(owner: fixer, name: "Database fixer", folder: "projects/imatch/roles/db-surgeon", hasCard: true, notes: 31, topics: 3),
-            .init(owner: .lead("imatch"), name: "Lead of iMatch", folder: "projects/imatch/lead", hasCard: true, notes: 40, topics: 4),
+            .init(owner: .role(project: "imaple", role: "release-captain"), name: "Release captain", folder: "projects/imaple/roles/release-captain", hasCard: true, notes: 12, topics: 2),
+            .init(owner: fixer, name: "Database fixer", folder: "projects/imaple/roles/db-surgeon", hasCard: true, notes: 31, topics: 3),
+            .init(owner: .lead("imaple"), name: "Lead of iMaple", folder: "projects/imaple/lead", hasCard: true, notes: 40, topics: 4),
         ]
         hands.fixture = [
             .init(seat: fixer, number: 1, sessionID: "h1", job: "Fix the March import", taskID: "t1", startedAt: Date()),
@@ -105,7 +105,7 @@ final class L4AgentsRenderTests: XCTestCase {
             try render(AGFRAMEAgentsPage(mode: .org, live: false), dark: dark, size: size, name: "L4-seats-org-\(dark ? "dark" : "light")")
         }
         try render(AGFRAMEAgentsPage(mode: .all, live: false), dark: false, size: size, name: "L4-seats-all-light")
-        AGTLeads.pendingHire = .role(projectID: "imatch", role: "release-captain")
+        AGTLeads.pendingHire = .role(projectID: "imaple", role: "release-captain")
         store.openProfile = "new"
         try render(AGFRAMEAgentsPage(mode: .all, live: false), dark: false, size: size, name: "L4-seats-hire-light")
         store.openProfile = nil
@@ -128,19 +128,19 @@ final class L4AgentsRenderTests: XCTestCase {
             NativePROJLabels.shared.projects = saved.4; store.layout = saved.5; hands.fixture = nil; declared.fixture = nil
         }
         NativePROJLabels.shared.projects = [
-            PROJProject(id: "imatch", name: "iMatch", folders: ["/work/ClaudeiMatch"], colour: "blue", lead: "agent:commander", leadName: "Commander"),
+            PROJProject(id: "imaple", name: "iMaple", folders: ["/work/ClaudeiMaple"], colour: "blue", lead: "agent:commander", leadName: "Commander"),
             PROJProject(id: "daftar", name: "Daftar", folders: ["/work/daftar"], colour: "green"),
             PROJProject(id: PROJProjects.independentID, name: "Independent", icon: "square.grid.2x2", colour: "graphite"),
         ]
         store.fixture = TasksState(agents: [
-            AgentProfile(id: "commander", name: "Commander", role: "Lead of iMatch", provider: "claude", model: "Opus 5.5", status: .active, icon: "sf:scope", projectID: "imatch"),
-            AgentProfile(id: "matchmaker", name: "matchmaker", provider: "claude", model: "Opus 5.5", status: .active, icon: "sf:star", projectID: "imatch"),
-            AgentProfile(id: "db-surgeon", name: "db-surgeon", provider: "claude", model: "Opus 5.5", status: .active, icon: "sf:cylinder.split.1x2", projectID: "imatch"),
+            AgentProfile(id: "commander", name: "Commander", role: "Lead of iMaple", provider: "claude", model: "Opus 5.5", status: .active, icon: "sf:scope", projectID: "imaple"),
+            AgentProfile(id: "matchmaker", name: "matchmaker", provider: "claude", model: "Opus 5.5", status: .active, icon: "sf:star", projectID: "imaple"),
+            AgentProfile(id: "db-surgeon", name: "db-surgeon", provider: "claude", model: "Opus 5.5", status: .active, icon: "sf:cylinder.split.1x2", projectID: "imaple"),
         ])
-        store.live = [AGTWorksAsLeadUITests.session("a", title: "ClaudeiMatch", folder: "/work/ClaudeiMatch", session: "s1"),
+        store.live = [AGTWorksAsLeadUITests.session("a", title: "ClaudeiMaple", folder: "/work/ClaudeiMaple", session: "s1"),
                       AGTWorksAsLeadUITests.session("b", title: "daftar", folder: "/work/daftar", session: "s2")]
         store.liveLoaded = true; store.openProfile = nil; store.search = ""; store.message = nil; store.layout = .cards
-        hands.fixture = [.init(seat: .lead("imatch"), number: 1, sessionID: "s1", job: "", taskID: nil, startedAt: Date())]
+        hands.fixture = [.init(seat: .lead("imaple"), number: 1, sessionID: "s1", job: "", taskID: nil, startedAt: Date())]
         declared.fixture = ["daftar": .init(name: "Munshi", file: "CLAUDE.md", path: "/work/daftar/CLAUDE.md", provider: "claude")]
         let size = CGSize(width: 1440, height: 900)
         for dark in [false, true] {
@@ -157,7 +157,7 @@ final class L4AgentsRenderTests: XCTestCase {
     @MainActor func testRealWindowOrgAndAtWork() throws {
         guard ProcessInfo.processInfo.environment["L4_REAL_WINDOW"] == "1" else { throw XCTSkip("real-window check runs on request") }
         NSApplication.shared.setActivationPolicy(.accessory)
-        let output = URL(fileURLWithPath: "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10/built.noindex")
+        let output = URL(fileURLWithPath: NSTemporaryDirectory() + "built.noindex")
         let store = AGTAgentsStore.shared
         let saved = (store.fixture, store.live, store.liveLoaded, store.openProfile, NativePROJLabels.shared.projects)
         defer { store.fixture = saved.0; store.live = saved.1; store.liveLoaded = saved.2; store.openProfile = saved.3; NativePROJLabels.shared.projects = saved.4 }
@@ -195,7 +195,7 @@ final class L4AgentsRenderTests: XCTestCase {
 
     @MainActor private func render<V: View>(_ view: V, dark: Bool, size: CGSize, name: String, minimumTableRows: Int = 0) throws {
         let output = URL(fileURLWithPath: ProcessInfo.processInfo.environment["L4_RENDER_OUTPUT"] ??
-            "/Users/imatch/Projects/Personal/td-native-shell/macos/design-2026-10-10/built.noindex")
+            NSTemporaryDirectory() + "built.noindex")
         let appearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
         // The real window keeps a 264 pt side panel; the page gets the rest.
         let host = NSHostingView(rootView: AnyView(HStack(spacing: 0) {
@@ -243,12 +243,12 @@ final class L4AgentsRenderTests: XCTestCase {
         let now = Date().timeIntervalSince1970 * 1000
         let json = #"""
         [
-          {"id":"panel","sourceID":"panel","kind":"session","name":"panel-engineer","provider":"claude","projectId":"imatch","project":"/fixture/imatch","state":"working","action":"Running the admin panel tests","cpuPercent":38.2,"memoryBytes":1503238554,"tokensToday":612000,"runtime":2472},
-          {"id":"accounts","sourceID":"accounts","kind":"session","name":"accounts-keeper","provider":"claude","projectId":"imatch","project":"/fixture/imatch","state":"working","action":"Reading the sign-in callback","cpuPercent":12.6,"memoryBytes":509607936,"tokensToday":188000,"runtime":723},
+          {"id":"panel","sourceID":"panel","kind":"session","name":"panel-engineer","provider":"claude","projectId":"imaple","project":"/fixture/imaple","state":"working","action":"Running the admin panel tests","cpuPercent":38.2,"memoryBytes":1503238554,"tokensToday":612000,"runtime":2472},
+          {"id":"accounts","sourceID":"accounts","kind":"session","name":"accounts-keeper","provider":"claude","projectId":"imaple","project":"/fixture/imaple","state":"working","action":"Reading the sign-in callback","cpuPercent":12.6,"memoryBytes":509607936,"tokensToday":188000,"runtime":723},
           {"id":"portal","sourceID":"portal","kind":"session","name":"portal-mechanic","provider":"claude","projectId":"crm","project":"/fixture/crm","state":"working","action":"Fixing the sign-in button","cpuPercent":9.8,"memoryBytes":421527552,"tokensToday":96000,"runtime":400},
-          {"id":"db","sourceID":"db","kind":"session","name":"db-surgeon","provider":"claude","projectId":"imatch","project":"/fixture/imatch","state":"working","action":"Reviewing an index change","cpuPercent":4.1,"memoryBytes":372244480,"tokensToday":240000,"runtime":1371},
+          {"id":"db","sourceID":"db","kind":"session","name":"db-surgeon","provider":"claude","projectId":"imaple","project":"/fixture/imaple","state":"working","action":"Reviewing an index change","cpuPercent":4.1,"memoryBytes":372244480,"tokensToday":240000,"runtime":1371},
           {"id":"hoot","sourceID":"hoot","kind":"hoot","name":"Hoot","provider":"claude","projectId":"all","project":"","state":"working","action":"Reading CRM session's last turn","cpuPercent":2.3,"memoryBytes":312475648,"tokensToday":1100000,"runtime":10930},
-          {"id":"ios","sourceID":"ios","kind":"session","name":"ios-engineer","provider":"claude","projectId":"imatch","project":"/fixture/imatch","state":"waiting","action":"OK to upload build 412?","cpuPercent":0,"memoryBytes":325058560,"tokensToday":402000,"runtime":3944},
+          {"id":"ios","sourceID":"ios","kind":"session","name":"ios-engineer","provider":"claude","projectId":"imaple","project":"/fixture/imaple","state":"waiting","action":"OK to upload build 412?","cpuPercent":0,"memoryBytes":325058560,"tokensToday":402000,"runtime":3944},
           {"id":"device:terminal","sourceID":"terminal","kind":"device","name":"Claude Code","provider":"claude","projectId":"crm","project":"/fixture/crm","state":"working","action":"~/ClaudeCRM · update the lead export","cpuPercent":6.4,"memoryBytes":545259520,"sourceApp":"Terminal","runtime":1100},
           {"id":"device:codex","sourceID":"codex","kind":"device","name":"Codex","provider":"codex","projectId":"independent","project":"/fixture/td-native-shell","state":"working","action":"~/td-native-shell · building the Mac app","cpuPercent":61,"memoryBytes":2254857830,"sourceApp":"Codex app","runtime":3249},
           {"id":"device:vscode","sourceID":"vscode","kind":"device","name":"Claude Code","provider":"claude","projectId":"independent","project":"/fixture/engineerings-pk","state":"idle","action":"~/engineerings-pk · at a prompt","cpuPercent":0.1,"memoryBytes":224395264,"sourceApp":"VS Code","runtime":8040}

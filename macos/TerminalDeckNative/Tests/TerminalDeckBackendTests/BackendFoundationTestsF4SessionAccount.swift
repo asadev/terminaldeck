@@ -118,7 +118,7 @@ final class BackendFoundationTestsF4SessionAccount: XCTestCase, @unchecked Senda
         try await BackendFoundationTestsAccountsWithFixture { f in
             let work = try await f.create("work@example.com")
             let record = Record(BackendSessionMeta(id: "switched-in-place", input: .init(cwd: f.root.path, provider: "claude"),
-                spawn: .init(provider: "claude", command: "never-run", args: [], path: "/fixture", profile: .init(id: BackendAccountProfile.systemID("claude"), name: "app.imatch.ae")),
+                spawn: .init(provider: "claude", command: "never-run", args: [], path: "/fixture", profile: .init(id: BackendAccountProfile.systemID("claude"), name: "first.login")),
                 now: Date(timeIntervalSince1970: 0.001)))
             let ps = FakePS(f, env: "")
             let actor = BackendAccountAttribution(configuration: f.configuration, profiles: f.profiles,

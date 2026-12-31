@@ -1075,7 +1075,7 @@ export function Sidebar({
    * surfaces already paid for, and rows fall to the lower rungs of
    * `accountRail` — a chosen name, or nothing plus a tooltip — until one lands.
    * The payoff is the bug itself: the rail said `Default` while the chip forty
-   * pixels above it said `app.imatch.ae@gmail.com`, and both now read the same
+   * pixels above it said `first.login@example.com`, and both now read the same
    * answer out of the same store in the same frame.
    */
   const knownSignIns = useKnownSignIns()
@@ -1325,7 +1325,7 @@ export function Sidebar({
      * A row under a machine heading now names its folder on the line — there is
      * no project heading over those rows to say it — and `where` under it prints
      * the whole path, which ends in that same word. Left in, the hover read
-     * `Fix the parser — site — C:\Users\asad\site on DESKTOP-DDGMNCV`: the same
+     * `Fix the parser — site — C:\Users\asad\site on DESKTOP-EXAMPLE`: the same
      * folder twice, in one line, the second time in full. The line keeps the
      * short form and the hover keeps the long one.
      */

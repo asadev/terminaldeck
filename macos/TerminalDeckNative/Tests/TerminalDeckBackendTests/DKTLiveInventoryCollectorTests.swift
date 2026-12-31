@@ -49,7 +49,7 @@ final class DKTLiveInventoryCollectorTests: XCTestCase {
               images: Data(#"[{"Id":"image-id","RepoTags":["existing-image:1"],"RepoDigests":[]}]"#.utf8),
               volumes: Data(#"{"Volumes":[{"Name":"existing-data"}]}"#.utf8),
               networks: Data(#"[{"Id":"network-id","Name":"bridge"}]"#.utf8),
-              caddy: Data(#"{"apps":{"http":{"servers":{"srv0":{"routes":[{"@id":"protected-route","match":[{"host":["178-105-239-176.sslip.io"]}],"handle":[],"secret":"DUMMY_CADDY_SECRET"}]}}}}}"#.utf8),
+              caddy: Data(#"{"apps":{"http":{"servers":{"srv0":{"routes":[{"@id":"protected-route","match":[{"host":["198-51-100-175.sslip.io"]}],"handle":[],"secret":"DUMMY_CADDY_SECRET"}]}}}}}"#.utf8),
               serverPaths: "APP td-test-app\nFOLDER /var/lib/terminaldeck/apps/td-test-app\nBACKUP /var/lib/terminaldeck/apps/td-test-app/backups/td-test-dump.sql")
     }
 }

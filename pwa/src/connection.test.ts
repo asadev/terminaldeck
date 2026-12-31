@@ -107,7 +107,7 @@ function rig(token = 'pair-token', watchAsks = true): Rig {
   const { clock, advance, pending, now } = fakeClock()
 
   const connection = new Connection({
-    url: 'wss://mac.taile59277.ts.net/ws',
+    url: 'wss://mac.tailsample2.ts.net/ws',
     token,
     device: { name: 'iPhone', platform: 'iOS' },
     clock,

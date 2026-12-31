@@ -74,7 +74,7 @@ final class NativeCompositionINT2HOSTManaged {
             guard let snapshot = try? managedClient.snapshot(id), let input = snapshot.input, let scope = snapshot.scope,
                   !scope.isAppComposed, scope.hostedTask != true, input.taskID == nil, scope.deviceBoundary == nil else { continue }
             var launch = BackendNativeLedger.savedLaunch(snapshot.session, input: input, deviceKey: nil)
-            let title = snapshot.session.title // its tab name ("Hoot → codex · Deck Dev"), not the bare folder name
+            let title = snapshot.session.title // its tab name ("Hoot → codex · Deck Lab"), not the bare folder name
             if !title.isEmpty, title != URL(fileURLWithPath: input.cwd).lastPathComponent { launch = launch.setting("title", .string(title)) }
             recorded[id] = launch
         }

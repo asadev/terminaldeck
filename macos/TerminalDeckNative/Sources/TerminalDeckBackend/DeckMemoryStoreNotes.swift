@@ -229,7 +229,8 @@ extension DeckMemoryStore {
             if let replaced { _ = try archiveNow(id: replaced.text(0), reason: "superseded", replacedBy: id, until: validFrom) }
             if let lateFor { _ = try archiveNow(id: id, reason: "history", replacedBy: lateFor.text(0), until: lateFor.date(18) ?? lateFor.date(8)) }
         }
-        post(.notes, draft.stamp.owner, id)
+        // One that replaces another also moved that one's file: then the folder is looked at.
+        post(.notes, draft.stamp.owner, id, file: replaced == nil && lateFor == nil ? path : nil)
         kickEmbedding()
         guard let row = try noteRow(id) else { throw DeckMemoryError(.io, "The note was written but could not be read back.") }
         var saved = note(row); saved.notReplaced = notReplaced
@@ -255,7 +256,7 @@ extension DeckMemoryStore {
         try DeckMemoryFiles.write(file.text, to: url(row.text(1)))
         let owner = DeckMemoryOwner(key: row.text(4)) ?? .hoot
         try indexNote(path: row.text(1), pathOwner: owner, archivedByPath: !row.isNull(12), text: file.text)
-        post(.notes, owner, id); kickEmbedding()
+        post(.notes, owner, id, file: row.text(1)); kickEmbedding()
         return note(try noteRow(id)!)
     }
 
@@ -271,7 +272,7 @@ extension DeckMemoryStore {
         try DeckMemoryFiles.write(file.text, to: url(row.text(1)))
         let owner = DeckMemoryOwner(key: row.text(4)) ?? .hoot
         try indexNote(path: row.text(1), pathOwner: owner, archivedByPath: !row.isNull(12), text: file.text)
-        post(.notes, owner, id)
+        post(.notes, owner, id, file: row.text(1))
         return note(try noteRow(id)!)
     }
 

@@ -2566,7 +2566,7 @@ export function createHostCore(options: HostCoreOptions): HostCore {
      * `requested`, and `requested` is now the only thing it can be: the
      * substitution that used to make the two differ is gone, because writing a
      * fallback down is what made a downgrade permanent. That happened, on
-     * `DESKTOP-DDGMNCV`, and the state file still had the wreckage in it on
+     * `DESKTOP-EXAMPLE`, and the state file still had the wreckage in it on
      * 2026-08-17 — two folders that had been `"provider":"claude"` in the log
      * that morning were `"provider":"shell"` on disk that afternoon, and every
      * relaunch afterwards restored a bare terminal that then reported, quite

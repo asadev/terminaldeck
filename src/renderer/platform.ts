@@ -32,7 +32,7 @@
  * "PC". One phone can be paired to several machines at once, and the phone
  * already prints the machine's own label beside anything that machine says
  * (`StoredCredential.label` on iOS). "This Mac could not write that file" next
- * to a row that says "desktop-ddgmncv" is either wrong or redundant, and it is
+ * to a row that says "desktop-example" is either wrong or redundant, and it is
  * wrong far more often. Host-side copy is the opposite: there is exactly one
  * machine in front of the reader, so naming it correctly is the whole point.
  */

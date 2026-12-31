@@ -20,7 +20,7 @@ struct BackendDockerMCPServerKeyDiscoveryTests {
         let reader = BackendServersKeyFolderReader(entries: { _ in ["config", "id_ed25519"] }, read: { path in
             read.edit { $0.append(path) }
             guard path.hasSuffix("/config") else { throw CancellationError() }
-            return "Host imza-server\n IdentityFile ~/keys/production\n IdentityFile ~/.ssh/id_ed25519\n IdentityFile none\n"
+            return "Host shop-server\n IdentityFile ~/keys/production\n IdentityFile ~/.ssh/id_ed25519\n IdentityFile none\n"
         }, size: { _ in 100 })
         let offers = BackendServersKeyFileOffers(keyRoot: URL(fileURLWithPath: "/synthetic/home/.ssh"), reader: reader, nameOnlyDiscovery: true)
         #expect(Set(offers.list().map(\.path)) == ["/synthetic/home/.ssh/id_ed25519", "/synthetic/home/keys/production"])

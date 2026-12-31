@@ -16,7 +16,7 @@ public enum BackendAppDeviceIDs {
         if UUID(uuidString: text) != nil { return "ios:" + text.uppercased() }
         return text
     }
-    /// Names compare ignoring case, underscores and repeated spaces ("IMATCH_Pixel8" is "imatch pixel8").
+    /// Names compare ignoring case, underscores and repeated spaces ("IMAPLE_Pixel8" is "imaple pixel8").
     public static func fold(_ text: String) -> String {
         text.lowercased().replacingOccurrences(of: "_", with: " ").split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }

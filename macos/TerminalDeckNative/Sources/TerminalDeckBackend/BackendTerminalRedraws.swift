@@ -47,6 +47,9 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         var blind = false
         /// A plain terminal that Claude Code has left: its text gets the new size as it is, nobody is asked to draw it.
         var still = false
+        /// The program is asked for its drawings once more, because the first pair did not tell how it belongs together: the screen that
+        /// pair makes and what came behind it, for when it does not answer.
+        var pair: (screen: String, cut: [[UInt32]], since: String)?
         /// An unsolicited whole page is composed through the same engine; no initial resize or retry is needed.
         var unsolicited = false
         let begun = DispatchTime.now()
@@ -412,12 +415,29 @@ final class BackendTerminalRedraws: @unchecked Sendable {
             if run.shown, !run.showing, !flow.drewTall, !flow.drewReal { finish(id, run, flow, screen: nil); return }
             let compose = flow.compose(), size = "\(flow.cols)x\(flow.rows)"
             run.paint.async { [self] in
-                let (sheet, modes, measure) = compose()
+                let (sheet, modes, measure, again) = compose()
                 let screen = BackendTerminalRemount.render(sheet.terminal, modes: modes, links: true)
                 if let measure { actions.measured("terminal redraw: \(size) \(measure.line)") }
-                queue.async { [self, cut = sheet.cut, bare = sheet.bare] in finish(id, run, flow, screen: screen, cut: cut, bare: bare) }
+                queue.async { [self, cut = sheet.cut, bare = sheet.bare] in
+                    if let again, askAgain(id, run, flow, from: again, screen, cut) { return }
+                    finish(id, run, flow, screen: screen, cut: cut, bare: bare)
+                }
             }
         }
+    }
+    /// Its two drawings do not tell how they belong together: it is asked for both once more, before anything is shown (it answers in
+    /// some milliseconds; nobody waits longer than `times.hold` in all).
+    private func askAgain(_ id: String, _ run: Running, _ flow: BackendTerminalRedrawFlow, from base: BackendTerminalKeptScreen, _ screen: String, _ cut: [[UInt32]]) -> Bool {
+        guard running[id] === run, run.flow === flow, run.pair == nil, run.next == nil, run.after.isEmpty, !run.still, !run.showing, !ended.contains(id), run.failed == nil,
+              let tall = BackendTerminalRedraw.tallRows(cols: flow.cols, rows: flow.rows) else { return false }
+        run.pair = (screen, cut, flow.late)
+        actions.log("terminal redraw: \(flow.cols)x\(flow.rows) asked once more, its text changed between the two drawings")
+        let next = BackendTerminalRedrawFlow(base: base, current: nil, modes: flow.modes, cols: flow.cols, rows: flow.rows, tall: tall, times: times)
+        let answer = next.skip(flow.late)
+        if !run.shown, !answer.isEmpty { run.work.async { [actions] in actions.answer(id, answer) } }
+        run.flow = next
+        perform(next.begin(), id, run)
+        return true
     }
     /// The program ended, or took the whole screen for itself.
     private func stop(_ id: String, _ run: Running, _ flow: BackendTerminalRedrawFlow) {
@@ -448,7 +468,9 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         guard let flow = run.flow, !flow.hasEnded, !run.showing else { return }
         run.showing = true; run.since = ""
         let (cols, rows) = (run.cols, run.rows)
-        let again = run.shown ? kept[id] : nil, compose = flow.compose()
+        // Asked once more it is slow: what its first pair of drawings makes, and what it printed since. Its new tall drawing has all of that.
+        let pair = flow.drewTall ? nil : run.pair.map { BackendTerminalKeptScreen(cols: flow.base.cols, rows: flow.base.rows, screen: $0.screen, since: $0.since + flow.undrawn, cut: $0.cut) }
+        let again = run.shown ? kept[id] : pair, compose = flow.compose()
         if !run.shown { actions.log("terminal redraw: \(cols)x\(rows) not drawn after \(run.milliseconds) ms, shown as it is") }
         run.paint.async { [self] in
             let (sheet, modes) = again?.open() ?? { let made = compose(); return (made.sheet, made.modes) }()
@@ -482,7 +504,13 @@ final class BackendTerminalRedraws: @unchecked Sendable {
         guard running[id] === run else { return }
         running[id] = nil
         let before = owed[id]
-        if let screen {
+        if let pair = run.pair, !flow.drewTall, !flow.drewReal, flow.cols == flow.base.cols, flow.rows == flow.base.rows {
+            // Asked once more it did not draw: what it drew before is what there is.
+            let since = pair.since + flow.undrawn
+            kept[id] = .init(cols: flow.cols, rows: flow.rows, screen: pair.screen, since: since, cut: pair.cut)
+            counts[id, default: 0] += 1
+            give(id, flow.cols, flow.rows, pair.screen + since)
+        } else if let screen {
             kept[id] = .init(cols: flow.cols, rows: flow.rows, screen: screen, since: flow.late, cut: cut, bare: bare)
             counts[id, default: 0] += 1
             give(id, flow.cols, flow.rows, screen + flow.late)

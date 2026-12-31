@@ -29,7 +29,7 @@ struct DeckOwnerTests {
                 for (index, line) in try String(contentsOf: file, encoding: .utf8).components(separatedBy: "\n").enumerated() {
                     let code = line.trimmingCharacters(in: .whitespaces)
                     if code.hasPrefix("//") { continue }
-                    if ["Asad Iqbal", "Asad’s comment", "Asad's comment", "iMatch or iLoop", "[\"imatch\", \"crm\"]"].contains(where: code.contains) {
+                    if ["Asad Iqbal", "Asad’s comment", "Asad's comment"].contains(where: code.contains) {
                         found.append("\(file.lastPathComponent):\(index + 1)")
                     }
                 }

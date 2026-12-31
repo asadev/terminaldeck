@@ -70,10 +70,10 @@ struct ROUTINESViewRenderTests {
         #expect(skills.preview?["files"].elements == [.string("SKILL.md")])
         skills.preview = nil
 
-        routines.newRoutine(projectID: "imatch")
+        routines.newRoutine(projectID: "imaple")
         var draft = try #require(routines.draft)
-        #expect(draft.projectID == "imatch")
-        #expect(draft.folder == "/fixture/iMatch")
+        #expect(draft.projectID == "imaple")
+        #expect(draft.folder == "/fixture/iMaple")
         draft.name = "Fixture routine"; draft.prompt = "Read the fixture and report."
         let routineID = draft.id
         let receipt = ROUTINESRenderControlReceipt()
@@ -81,7 +81,7 @@ struct ROUTINESViewRenderTests {
             receipt.calls.append(channel)
             try #require(channel == "routines:save-text")
             try #require(args.first as? String == routineID)
-            try #require((args[1] as? String)?.contains("project-id: imatch") == true)
+            try #require((args[1] as? String)?.contains("project-id: imaple") == true)
             return CodingAIJSON(["ok": true, "id": routineID])
         }
         let saved = await routines.save(draft)
@@ -128,21 +128,21 @@ enum ROUTINESRenderTestFailure {
 @MainActor
 enum ROUTINESRenderFixtures {
     static let projects = [
-        PROJProject(id: "imatch", name: "iMatch", folders: ["/fixture/iMatch"], colour: "blue"),
+        PROJProject(id: "imaple", name: "iMaple", folders: ["/fixture/iMaple"], colour: "blue"),
         PROJProject(id: "crm", name: "CRM", folders: ["/fixture/CRM"], colour: "purple"),
         PROJProject(id: "daftar", name: "Daftar", folders: ["/fixture/Daftar"], colour: "green"),
         PROJProject(id: "independent", name: "Independent", colour: "graphite")
     ]
     static let people: [(id: String, project: String, icon: String, skills: [String])] = [
-        ("accounts-keeper", "imatch", "sf:key", ["stripe-billing", "sign-in-flows"]),
-        ("panel-engineer", "imatch", "sf:square.grid.2x2", ["stripe-billing"]),
-        ("matchmaker", "imatch", "sf:star", []),
-        ("analyst", "imatch", "sf:chart.bar", ["psql-readonly"]),
-        ("critic", "imatch", "sf:ladybug", ["psql-readonly"]),
-        ("db-surgeon", "imatch", "sf:cylinder.split.1x2", ["psql-readonly"]),
-        ("ios-engineer", "imatch", "sf:iphone", ["sign-in-flows", "release-to-testflight"]),
-        ("android-engineer", "imatch", "sf:iphone", ["sign-in-flows"]),
-        ("whatsapp-officer", "imatch", "sf:message", ["whatsapp-channel"]),
+        ("accounts-keeper", "imaple", "sf:key", ["stripe-billing", "sign-in-flows"]),
+        ("panel-engineer", "imaple", "sf:square.grid.2x2", ["stripe-billing"]),
+        ("matchmaker", "imaple", "sf:star", []),
+        ("analyst", "imaple", "sf:chart.bar", ["psql-readonly"]),
+        ("critic", "imaple", "sf:ladybug", ["psql-readonly"]),
+        ("db-surgeon", "imaple", "sf:cylinder.split.1x2", ["psql-readonly"]),
+        ("ios-engineer", "imaple", "sf:iphone", ["sign-in-flows", "release-to-testflight"]),
+        ("android-engineer", "imaple", "sf:iphone", ["sign-in-flows"]),
+        ("whatsapp-officer", "imaple", "sf:message", ["whatsapp-channel"]),
         ("portal-mechanic", "crm", "sf:wrench", []),
         ("crm-db", "crm", "sf:cylinder.split.1x2", []),
         ("release-captain", "independent", "sf:shippingbox", [])
@@ -152,7 +152,7 @@ enum ROUTINESRenderFixtures {
         NativePROJLabels.shared.activeProjectID = nil
         let profiles = people.map { person in
             AgentProfile(id: person.id, name: person.id, role: "Keeps the project working", provider: "claude", model: "AI default",
-                skills: person.skills, defaultProject: "/fixture/" + (person.project == "crm" ? "CRM" : "iMatch"),
+                skills: person.skills, defaultProject: "/fixture/" + (person.project == "crm" ? "CRM" : "iMaple"),
                 icon: person.icon, projectID: person.project)
         }
         AGTAgentsStore.shared.fixture = TasksState(agents: profiles)
@@ -166,13 +166,13 @@ enum ROUTINESRenderFixtures {
             ("Weekly look at what you remember", "Tidies Hoot's notes and drops stale ones", "schedule 03:00 sun", "@hoot", "every-project", true, true),
             ("A session died", "Finds out why and offers to resume it", "session-failed", "@hoot", "every-project", true, false),
             ("Check the work before it counts as done", "Runs the agent's check before a task closes", "task-finished", "@hoot", "every-project", false, false),
-            ("Fleet self-audit", "Looks for broken alerts and noisy checks", "schedule every 6h", "critic", "imatch", true, false),
-            ("Nightly database check", "Slow queries, missing indexes, disk use", "schedule 02:00", "db-surgeon", "imatch", true, false),
+            ("Fleet self-audit", "Looks for broken alerts and noisy checks", "schedule every 6h", "critic", "imaple", true, false),
+            ("Nightly database check", "Slow queries, missing indexes, disk use", "schedule 02:00", "db-surgeon", "imaple", true, false),
             ("Lead export sanity check", "Counts rows and compares with last week", "schedule 09:00 mon", "crm-db", "crm", true, false)
         ]
         model.routines = ROUTINESRoutine.list(CodingAIJSON(rows.enumerated().map { index, row -> [String: Any] in
             var value: [String: Any] = ["id": "fixture-routine-\(index)", "name": row.0, "prompt": row.1,
-                "file": "/fixture/routines/\(index).md", "folder": "/fixture/iMatch", "triggers": [row.2],
+                "file": "/fixture/routines/\(index).md", "folder": "/fixture/iMaple", "triggers": [row.2],
                 "agentId": row.3, "projectId": row.4, "enabled": row.5, "state": row.5 ? "armed" : "disabled"]
             if row.5 {
                 value["lastOutcome"] = row.6 ? "failed" : "ok"
@@ -186,23 +186,23 @@ enum ROUTINESRenderFixtures {
     static func skills() -> ROUTINESSkillsStore {
         let model = ROUTINESSkillsStore(); model.fixture = true; model.loading = false; model.catalogueLoading = false
         let rows: [(String, String, String, String?)] = [
-            ("stripe-billing", "Plans, trials, invoices and webhooks the way iMatch uses Stripe.", "Code", "imatch"),
-            ("sign-in-flows", "Google, Apple and email sign-in, sessions and resets — with the traps we hit.", "Code", "imatch"),
-            ("psql-readonly", "Read-only database questions: explain, counts, slow queries. Never writes.", "Data", "imatch"),
-            ("whatsapp-channel", "Sending and reading WhatsApp messages through the company gateway.", "Messaging", "imatch"),
+            ("stripe-billing", "Plans, trials, invoices and webhooks the way iMaple uses Stripe.", "Code", "imaple"),
+            ("sign-in-flows", "Google, Apple and email sign-in, sessions and resets — with the traps we hit.", "Code", "imaple"),
+            ("psql-readonly", "Read-only database questions: explain, counts, slow queries. Never writes.", "Data", "imaple"),
+            ("whatsapp-channel", "Sending and reading WhatsApp messages through the company gateway.", "Messaging", "imaple"),
             ("release-to-testflight", "Bumps the build, uploads to TestFlight and waits for processing.", "Release", nil),
             ("crm-portal", "How the CRM portal is built: pages, forms, sign-in and the data it reads.", "Design", "crm")
         ]
         model.installed = rows.map { name, summary, category, projectID in
             ROUTINESSkill(id: "/fixture/skills/" + name, name: name, summary: summary, category: category, projectID: projectID,
-                source: projectID == "imatch" ? "iMatch · .claude/skills" : projectID == "crm" ? "CRM · .claude/skills" : "Terminal Deck · built in",
+                source: projectID == "imaple" ? "iMaple · .claude/skills" : projectID == "crm" ? "CRM · .claude/skills" : "Terminal Deck · built in",
                 folder: "/fixture/skills/" + name, builtIn: projectID == nil)
         }
         // Counts match the mockup from real fixture rows, not fabricated labels.
         for index in 1...19 {
             model.installed.append(ROUTINESSkill(id: "/fixture/skills/example-\(index)", name: "project-helper-\(index)",
-                summary: "How the project handles its everyday work.", category: "Code", projectID: "imatch",
-                source: "iMatch · .claude/skills", folder: "/fixture/skills/example-\(index)"))
+                summary: "How the project handles its everyday work.", category: "Code", projectID: "imaple",
+                source: "iMaple · .claude/skills", folder: "/fixture/skills/example-\(index)"))
         }
         model.profiles = people.map { person in
             .object([.init("id", .string(person.id)), .init("name", .string(person.id)), .init("projectId", .string(person.project)),
@@ -227,7 +227,7 @@ enum ROUTINESRenderFixtures {
         model.actions = CopilotActionLog.from(CodingAIJSON(["dir": "/fixture/Hoot/log", "file": "/fixture/Hoot/log/actions.jsonl", "exists": true,
             "rows": (1...200).map { _ in ["at": "2026-10-10T02:00:00Z", "action": "session.read", "detail": "Read a fixture session", "tool": "sessions_read"] as [String: Any] }]))
         let fields: [String: Any] = ["permissionMode": "ask", "runSessions": true, "routingMode": "ask", "useDevices": true,
-            "folders": ["/fixture/iMatch", "/fixture/CRM", "/fixture/Daftar"],
+            "folders": ["/fixture/iMaple", "/fixture/CRM", "/fixture/Daftar"],
             "capabilities": ["permissionMode": true, "runSessions": true, "routingMode": true, "useDevices": true, "folders": true, "reset": true]]
         let preferences = ROUTINESHootSettingsModel(snapshot: CodingAIJSON(fields), live: false, invoke: never)
         let brain = ROUTINESHootBrainModel(snapshot: CodingAIJSON(["provider": "claude", "choices": ["provider": "claude", "profileId": "fixture-account", "model": "Opus 5.5", "effort": ""],
@@ -308,7 +308,7 @@ struct ROUTINESRenderShell<Content: View>: View {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
                     row("Hoot", "bird"); row("Agents", "person.2"); row("Tasks", "checklist"); row("Artifacts", "doc.richtext")
-                    section("Projects"); projectRow("iMatch", dot: .blue); projectRow("CRM", dot: .purple); projectRow("Daftar", dot: .green)
+                    section("Projects"); projectRow("iMaple", dot: .blue); projectRow("CRM", dot: .purple); projectRow("Daftar", dot: .green)
                     section("Machines"); row("Servers", "server.rack"); row("Devices", "iphone"); row("Simulators", "iphone.gen3.radiowaves.left.and.right")
                     section("Integrations"); row("Receiver", "antenna.radiowaves.left.and.right"); row("MCP servers", "puzzlepiece.extension"); row("Store", "bag")
                     Spacer(); Divider(); row("Settings", "gearshape")

@@ -229,32 +229,32 @@ final class RECEIVERNativeModelTests: XCTestCase {
             if !all { value.projectID = project }
             return Transport.view(value)
         }
-        var explicitCRM = RCVRule(id: "explicit-crm", name: "CRM-owned rule", sourceIds: ["imatch-source"])
+        var explicitCRM = RCVRule(id: "explicit-crm", name: "CRM-owned rule", sourceIds: ["imaple-source"])
         explicitCRM.projectId = "crm"
-        var explicitIMatch = RCVRule(id: "explicit-imatch", name: "iMatch-owned rule", sourceIds: ["crm-source"])
-        explicitIMatch.projectId = "imatch"
+        var explicitIMaple = RCVRule(id: "explicit-imaple", name: "iMaple-owned rule", sourceIds: ["crm-source"])
+        explicitIMaple.projectId = "imaple"
         let saved = [
             RCVRule(id: "crm-inferred", name: "CRM source rule", sourceIds: ["crm-source"]),
             RCVRule(id: "global", name: "Any source rule"),
-            RCVRule(id: "imatch-inferred", name: "iMatch source rule", sourceIds: ["imatch-source"]),
+            RCVRule(id: "imaple-inferred", name: "iMaple source rule", sourceIds: ["imaple-source"]),
             explicitCRM,
             RCVRule(id: "all-scope", name: "Built-in every-project rule", sourceIds: ["terminaldeck.tasks"]),
             RCVRule(id: "independent", name: "Independent source rule", sourceIds: ["independent-source"]),
-            explicitIMatch,
+            explicitIMaple,
             RCVRule(id: "orphan", name: "Unavailable source rule", sourceIds: ["missing-source"])
         ]
         let model = NativeRCVModel(sourceEvents: [], read: { channel, _ in
             XCTFail("Rule projection must not read the engine: " + channel)
             throw Failure(message: "Unexpected rule projection call.")
         })
-        model.overview = .init(sources: [source("imatch-source", project: "imatch"), source("crm-source", project: "crm"),
+        model.overview = .init(sources: [source("imaple-source", project: "imaple"), source("crm-source", project: "crm"),
             source("independent-source", project: "independent"), source("terminaldeck.tasks", project: "", all: true)],
             rules: saved, events: [], unrouted: 0, held: 0, relayConnected: false, relayBase: nil, presets: RCVPresets.all)
         model.loading = false
         defer { model.stop() }
         XCTAssertEqual(model.visibleRules.map(\.id), saved.map(\.id))
         for (project, expected) in [
-            ("imatch", ["global", "imatch-inferred", "all-scope", "explicit-imatch"]),
+            ("imaple", ["global", "imaple-inferred", "all-scope", "explicit-imaple"]),
             ("crm", ["crm-inferred", "global", "explicit-crm", "all-scope"]),
             ("independent", ["global", "all-scope", "independent"]),
             ("missing-project", ["global", "all-scope"])

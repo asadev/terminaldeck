@@ -257,7 +257,7 @@ extension DeckMemoryStore {
         }
         try db.run("DELETE FROM cloud_memory_control WHERE key='captureProblem' AND value='capture_failed'")
     }
-    func cloudCaptureAfterSave(_ area: DeckMemoryChange.Area, _ owner: DeckMemoryOwner?, _ ref: String?) {
+    func cloudCaptureAfterSave(_ area: DeckMemoryChange.Area, _ owner: DeckMemoryOwner?, _ ref: String?, file: String? = nil) {
         do {
             // Indexing an arrival uses the normal writer. It is still an import, not a local edit or move.
             guard try db.first("SELECT value FROM cloud_memory_control WHERE key='importing'")?.text(0) != "1" else { return }
@@ -274,10 +274,17 @@ extension DeckMemoryStore {
             else if area == .topics, let owner, let ref, let row = try topicRow(owner, ref) {
                 try cloudCaptureChangedFiles(paths: [row.text(3)])
             }
+            // Idle load (31 Dec): the same for a note that was added or edited in place: the helper saves some after every turn of an
+            // agent, and each looked at every note of the seat (3 to 5 s of a core with 3,000 of them).
+            else if area == .notes, let file { try cloudCaptureChangedFiles(paths: [file]) }
             else if let owner { try cloudCaptureChangedFiles(paths: [owner.folder]) }
             else if let ref, ref.contains("/"), (try? DeckMemoryCloudSchema.safePath(ref, root: root)) != nil { try cloudCaptureChangedFiles(paths: [ref]) }
             else { try cloudMarkFilesDirty() }
-        } catch { try? db.run("INSERT OR REPLACE INTO cloud_memory_control(key,value) VALUES ('captureProblem','capture_failed')") }
+        } catch {
+            try? db.run("INSERT OR REPLACE INTO cloud_memory_control(key,value) VALUES ('captureProblem','capture_failed')")
+            // The next save looks at its own file only, so what failed here is left to the bounded reconcile.
+            try? cloudMarkFilesDirty()
+        }
     }
     /// s67 (28 Dec): the nightly tidy-up looked at a seat's whole folder (and at every known place of it) once for each note
     /// it put away: a full core for half a minute. Between true and false a changed note only names its seat; the moves are

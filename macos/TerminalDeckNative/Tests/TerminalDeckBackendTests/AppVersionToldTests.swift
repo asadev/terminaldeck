@@ -18,4 +18,14 @@ final class AppVersionToldTests: XCTestCase {
         XCTAssertEqual(BackendAppVersion.read(bundle: "", executable: helpers.appendingPathComponent("host")), "0.42.1")
         XCTAssertEqual(BackendAppVersion.read(bundle: nil, executable: root.appendingPathComponent("host")), "unknown")
     }
+    /// The session host runs from its own copy in the data folder, with no app around it: its door said "unknown".
+    func testTheSessionHostsCopySaysTheVersionOfItsFolder() {
+        func told(_ folder: String) -> String {
+            BackendAppVersion.read(bundle: nil, executable: URL(fileURLWithPath: "/Users/x/data/host/agents/" + folder + "/Terminal Deck"))
+        }
+        XCTAssertEqual(told("0.23.9-host3-4e8308bae50e"), "0.23.9")
+        XCTAssertEqual(told("0.23.7.36-host3-0f6de15c3171"), "0.23.7.36")
+        XCTAssertEqual(told("-host3-4e8308bae50e"), "unknown")
+        XCTAssertEqual(told("other"), "unknown")
+    }
 }

@@ -130,7 +130,7 @@ public enum AGTSeats {
     }
 
     /// The project whose lead a session WORKS AS when the person opens it in that project's folder without picking
-    /// an agent: a project whose lead is a saved agent (13 Oct, Asad: every session he opens in ClaudeiMatch is
+    /// an agent: a project whose lead is a saved agent (13 Oct, Asad: every session he opens in another project's folder is
     /// Commander; the folder's own CLAUDE.md makes it so). A lead that is a session is the session the person chose,
     /// so other sessions in its folder stay plain. Independent never has a lead.
     public static func folderLead(sessionProjectID: String?, projects: [PROJProject]) -> PROJProject? {

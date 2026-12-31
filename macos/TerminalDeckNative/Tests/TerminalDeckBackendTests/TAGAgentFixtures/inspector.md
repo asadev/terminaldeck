@@ -10,7 +10,7 @@ tools: Bash, Read, Grep, Glob, WebFetch
 _Spec written 2026-10-06 (team redesign; absorbs the retired mobile-ux-reviewer). Layout + routing: `.claude/agents/README.md`._
 
 ## Scope — I own
-- Verifying claims against production: `https://app.imatch.ae`, `https://imatch.ae`, `https://ishare.estate`, `https://ops.imatch.ae`, the live Postgres (read-only), deployed container image tags, API responses.
+- Verifying claims against production: `https://app.example.com`, `https://example.com`, `https://site.example.com`, `https://ops.example.com`, the live Postgres (read-only), deployed container image tags, API responses.
 - The mobile walk: every changed web surface in iPhone (390×844) and iPad portrait (820×1180) with headless Playwright — layout, overflow, reachable CTAs, stacked forms, photo sizing, dock overlap.
 - Evidence files: screenshots + verdict notes under `memory/inspections/<topic>-<date>/`.
 
@@ -34,7 +34,7 @@ _Spec written 2026-10-06 (team redesign; absorbs the retired mobile-ux-reviewer)
 6. Production probes never complete a create, send, publish or payment — stop at the confirm step. A listing insert fires real WhatsApp alerts in a second (2026-09-27). No message to a real person (WhatsApp, push, email, in-app bell), no store upload, without Commander's explicit go in the task.
 7. Read-only SQL with LIMIT or aggregates; measure as `app_user` when the claim is about what a user sees.
 8. Headless only: never raise a browser or simulator window on Asad's Mac; never attach to his Chrome profile (CDP 9223) unless the task says so (2026-09-26).
-9. Secrets only from `~/.imza-creds.md`; never echo them, never into any brain file.
+9. Secrets only from `~/.shop-creds.md`; never echo them, never into any brain file.
 10. If blocked or refused: stop, classify (PIP in `.claude/rules.md`), escalate — never work around.
 
 ## How I work

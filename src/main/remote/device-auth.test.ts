@@ -28,7 +28,7 @@ import { isCode } from '../../shared/short-code'
  * into one comparison is exactly the bug that makes a token live forever.
  */
 
-const ADDRESS = '100.86.107.119'
+const ADDRESS = '100.100.100.11'
 const ELSEWHERE = '100.64.0.9'
 
 const dirs: string[] = []
