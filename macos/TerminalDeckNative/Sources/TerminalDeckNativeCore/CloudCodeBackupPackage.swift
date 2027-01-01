@@ -11,12 +11,46 @@ public enum CloudCodeBackupPackage {
     public let excluded: [String]
     /// Checkouts of which only the files are in this copy, not the commits, branches and stashes.
     public var withoutHistory: Int { excluded.filter { $0.hasSuffix(historyMark) }.count }
+    /// What could not be copied safely, by kind (`LeftOut.rawValue`); kinds without any are not in it.
+    public var leftOut: [String: Int] {
+      var found: [String: Int] = [:]
+      for line in excluded { if let kind = LeftOut.allCases.first(where: { line.hasSuffix($0.mark) }) { found[kind.rawValue, default: 0] += 1 } }
+      return found
+    }
   }
   private static let historyMark = ":partial-history"
   /// The one line about them, for the page and the tools: "1 folder saved without its history"; nil when there is none.
   public static func historyLine(_ folders: Int) -> String? {
     guard folders > 0 else { return nil }
     return folders == 1 ? "1 folder saved without its history" : "\(folders) folders saved without their history"
+  }
+  /// 1 Jan 2027: what cannot be copied safely. It is left out and counted; before, one such item stopped the copy of the
+  /// whole project (two log files with the time in their name). Nothing of it is read or written.
+  public enum LeftOut: String, CaseIterable, Sendable {
+    /// A name the copy cannot hold on every computer (a colon, a backslash, a control character, too long).
+    case name
+    /// A folder with such a name, and everything in it.
+    case folder
+    /// A file this Mac may not open. A whole folder it may not open ends the copy, as before: one that is closed for a while
+    /// would be missing in a copy that counts as whole, and a new Mac takes the newest.
+    case closed
+    /// A link whose text cannot be kept as written.
+    case link
+    var mark: String { ":left-out-" + rawValue }
+    public func words(_ count: Int) -> String {
+      switch self {
+      case .name: "\(count) with a name the copy cannot hold"
+      case .folder: "\(count) whole folders with such a name"
+      case .closed: "\(count) this Mac may not open"
+      case .link: "\(count) links it cannot keep"
+      }
+    }
+  }
+  /// The one line about them, by kind: "2 files and 1 whole folder left out" (a link counts as a file); nil when there is none.
+  public static func leftOutLine(_ kinds: [String: Int]) -> String? {
+    let folders = kinds[LeftOut.folder.rawValue] ?? 0, files = kinds.values.reduce(0, +) - folders
+    let parts = [files > 0 ? "\(files) file" + (files == 1 ? "" : "s") : nil, folders > 0 ? "\(folders) whole folder" + (folders == 1 ? "" : "s") : nil].compactMap { $0 }
+    return parts.isEmpty ? nil : parts.joined(separator: " and ") + " left out"
   }
   /// In `Description.excluded`: "<worktree>:unchanged-worktree-files:<commit>:<branch, empty without one>:<its repository>".
   private static let worktreeMark = ":unchanged-worktree-files:"
@@ -70,7 +104,7 @@ public enum CloudCodeBackupPackage {
           if prefix.isEmpty { rootIsCheckout = true }
           if kind == S_IFREG { pointers.append(prefix) }
           else if kind == S_IFDIR { if try partial(folder.directory(name)) { plain.insert(prefix) } else { own.insert(prefix) } }
-        } else if kind == S_IFDIR, !isRebuildable(name, in: folder) {
+        } else if kind == S_IFDIR, !isRebuildable(name, in: folder), try leftOut(folder, name, kind) == nil {
           try visit(folder.directory(name), prefix: prefix.isEmpty ? name : prefix + "/" + name, depth: depth + 1)
         }
       }
@@ -150,8 +184,14 @@ public enum CloudCodeBackupPackage {
       pinned.st_dev == current.st_dev, pinned.st_ino == current.st_ino,
       first == second, before == after else { throw CloudBackupError.changedDuringRead }
     let description = Description(repositories: Array(Set(first.repositories + preservingRepositories)).sorted(), sourceDigest: before, excluded: first.excluded)
-    try output.writeNew("code.json", bytes: CloudWire.canonical(description))
+    try output.writeNew("code.json", bytes: readable(description))
     return description
+  }
+  /// `restore` reads this much of it: a longer one (many thousands of names left out) would be a copy nobody gets back.
+  static func readable(_ description: Description) throws -> Data {
+    let bytes = try CloudWire.canonical(description)
+    guard bytes.count <= CloudWire.maximumPlainChunkBytes else { throw CloudBackupError.limitExceeded }
+    return bytes
   }
 
   public static func fingerprint(source: URL, scratch: URL) async throws -> String {
@@ -290,6 +330,7 @@ public enum CloudCodeBackupPackage {
           if ["db", "sqlite", "sqlite3"].contains((name as NSString).pathExtension.lowercased()) { databases += Int64(info.st_size) }
         }
         else if kind == S_IFDIR, !isRebuildable(name, in: folder) {
+          if try leftOut(folder, name, kind) != nil { continue }
           items += 1
           let before = items
           try visit(folder.directory(name), at: url.appendingPathComponent(name), prefix: path, nested: nested, depth: depth + 1)
@@ -300,6 +341,23 @@ public enum CloudCodeBackupPackage {
     }
     try visit(CloudBackupDirectory(path: source.path), at: source, prefix: "", nested: false, depth: 0)
     return (total, packed, databases, items)
+  }
+
+  /// Why this one item cannot be copied safely; nil: it can. Only what will be so again at the next look: an item that
+  /// went away or changed meanwhile ends the copy as before. A link is never followed, here as everywhere.
+  private static func leftOut(_ folder: CloudBackupDirectory, _ name: String, _ kind: mode_t) throws -> LeftOut? {
+    guard (try? CloudBackupPaths.components(name)) != nil else { return kind == S_IFDIR ? .folder : .name }
+    switch kind {
+    case S_IFREG:
+      errno = 0
+      return faccessat(folder.fd, name, R_OK, AT_SYMLINK_NOFOLLOW) != 0 && [EACCES, EPERM].contains(errno) ? .closed : nil
+    case S_IFLNK:
+      var buffer = [UInt8](repeating: 0, count: 1025)
+      let length = readlinkat(folder.fd, name, &buffer, buffer.count)
+      guard length >= 0 else { return nil }
+      return length == 0 || length >= 1024 || String(bytes: buffer.prefix(length), encoding: .utf8) == nil ? .link : nil
+    default: return nil
+    }
   }
 
   private struct Walk: Equatable {
@@ -360,9 +418,10 @@ public enum CloudCodeBackupPackage {
         for relative in work.files {
           try Task.checkCancellation()
           let path = prefix + "/" + relative
-          _ = try CloudBackupPaths.components(path)
+          guard (try? CloudBackupPaths.components(path)) != nil else { excluded.append(path + LeftOut.name.mark); continue }
           // Git also names a file he deleted.
           guard let (parent, name) = try? folder.parent(of: relative), let info = try parent.infoIfPresent(name) else { add(path + ":gone"); continue }
+          if let why = try leftOut(parent, name, info.st_mode & S_IFMT) { excluded.append(path + why.mark); continue }
           add(path + ":" + String(info.st_mode & S_IFMT) + ":" + String(info.st_mode & 0o777))
           try take(parent, name, info, path: path, target: target?.parent(of: relative, create: true).0)
         }
@@ -373,7 +432,6 @@ public enum CloudCodeBackupPackage {
       for name in names {
         try Task.checkCancellation()
         let path = prefix.isEmpty ? name : prefix + "/" + name
-        _ = try CloudBackupPaths.components(path)
         let info = try folder.info(name), kind = info.st_mode & S_IFMT
         if name == ".git" {
           guard kind == S_IFDIR || kind == S_IFREG else { throw CloudBackupError.unsafePath }
@@ -390,6 +448,9 @@ public enum CloudCodeBackupPackage {
           excluded.append(path + ":runtime-lock-or-endpoint"); continue
         }
         if kind == S_IFREG, leaving?.leaves(path, nested: nested) == true { left = true; continue }
+        if let why = (try? CloudBackupPaths.components(path)) == nil ? (kind == S_IFDIR ? .folder : .name) : try leftOut(folder, name, kind) {
+          excluded.append(path + why.mark); left = true; continue
+        }
         // Outside a checkout a folder is told by what it holds: folders of files that are left out come and go.
         if leaving == nil || nested || kind != S_IFDIR { add(path + ":" + String(kind) + ":" + String(info.st_mode & 0o777)) }
         if kind == S_IFDIR {

@@ -171,6 +171,52 @@ struct QuietLooksTests {
     await a.stop()
   }
 
+  /// 1 Jan 2027, his Mac: 21 files "waited", 20 of them exactly as agreed. Every kind of waiting row, and what still waits.
+  @Test func aNoteThatNothingWaitsForKeepsNoLookDue() async throws {
+    let f = try CloudFolderFixture(); defer { f.close() }
+    let t = UploadQueueCalm1225Tests.Two(f: f), key = t.key + "/"
+    for name in ["as agreed", "mine only", "six a day", "busy", "changed"] { try t.write("a", "notes/\(name).md", Data(name.utf8)) }
+    let a = try await t.owner("a", device: f.deviceA)
+    try await a.start(outbox: UploadQueueCalm1225Tests.Queue(waiting: 0), subjectHash: String(repeating: "ab", count: 32), watch: false)
+    for _ in 0..<3 { try await a.look(); f.clock.advance(61_000) }
+    #expect(await a.somethingWaits(at: f.clock.ms) == false)
+    let db = try BackendCloudBrainFilesDatabase(path: f.base.appendingPathComponent("a/data/project-folders/folder.db").path, engineTables: false)
+    func note(_ name: String) throws {
+      try db.run("INSERT OR REPLACE INTO folder_seen(path,bytes,modified,changed_at,sent_at,streak) VALUES (?,999,5,?,0,0)", [.text(key + "notes/" + name), .int(f.clock.ms)])
+    }
+    func noted(_ name: String) throws -> Bool { try db.first("SELECT 1 FROM folder_seen WHERE path=? AND bytes=999", [.text(key + "notes/" + name)]) != nil }
+    // A file that is as agreed, one whose temporary name is gone, one that does not travel, one he keeps on this Mac only.
+    try FileManager.default.createSymbolicLink(at: t.project("a").appendingPathComponent("notes/link"), withDestinationURL: URL(fileURLWithPath: "/usr/share"))
+    try db.run("INSERT INTO cloud_delete_marks(place,mark,at) VALUES (?,'only-on-this-mac',?)", [.text(key + "notes/mine only.md"), .int(f.clock.ms)])
+    for name in ["as agreed.md", "save.tmp", "link", "mine only.md"] {
+      try note(name); #expect(await a.somethingWaits(at: f.clock.ms), "\(name)")
+      try await a.look()
+      let waits = await a.somethingWaits(at: f.clock.ms)
+      #expect(try !noted(name), "\(name)"); #expect(!waits, "\(name)")
+    }
+    // A "gone since" of a place with nothing agreed, and of one that is decided.
+    try db.run("INSERT INTO folder_gone(path,since) VALUES (?,1)", [.text(key + "notes/never.md")])
+    #expect(await a.somethingWaits(at: f.clock.ms)); try await a.look(); #expect(await a.somethingWaits(at: f.clock.ms) == false)
+    // Six versions today: it goes when it was still for an hour, and no look is due for it before.
+    try db.run("INSERT OR REPLACE INTO folder_day(path,day,count) VALUES (?,?,6)", [.text(key + "notes/six a day.md"), .int(f.clock.ms / CloudFolderFormat.day)])
+    try t.write("a", "notes/six a day.md", Data("the seventh".utf8))
+    try await a.look(); #expect(await a.somethingWaits(at: f.clock.ms), "just seen: once more when it is still")
+    f.clock.advance(4_000); try await a.look()
+    #expect(await a.somethingWaits(at: f.clock.ms + 1_800_000) == false)
+    #expect(await a.somethingWaits(at: f.clock.ms + 3_700_000))
+    // A file that keeps changing waits for its gap, then it is due.
+    for text in ["busy 1", "busy 2"] { try t.write("a", "notes/busy.md", Data(text.utf8)); try await a.look(); f.clock.advance(4_000); try await a.look() }
+    #expect(await a.somethingWaits(at: f.clock.ms) == false)
+    #expect(await a.somethingWaits(at: f.clock.ms + 61_000))
+    // A real change is never taken for an old note.
+    let before = try await CloudFolderFixture.journal(a).count
+    try t.write("a", "notes/changed.md", Data("new words".utf8))
+    try await a.look(); #expect(await a.somethingWaits(at: f.clock.ms))
+    f.clock.advance(4_000); try await a.look()
+    #expect(try await CloudFolderFixture.journal(a).count == before + 1)
+    await a.stop()
+  }
+
   @Test func onlyTheAppsOwnDiskIsTrusted() throws {
     let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }
     #expect(CloudOwnDisk.holds(base) && !CloudOwnDisk.holds(URL(fileURLWithPath: "/dev")) && !CloudOwnDisk.holds(base.appendingPathComponent("gone")))

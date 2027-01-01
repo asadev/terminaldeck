@@ -987,13 +987,26 @@ public actor BackendCloudFolder {
         hurry = false
     }
 
+    /// Files noted other than they were agreed: they wait for a look.
+    private static let differing = "SELECT s.path FROM folder_seen s LEFT JOIN folder_base b ON b.path=s.path WHERE b.path IS NULL OR b.bytes<>s.bytes OR b.modified<>s.modified"
+    /// Files that wait by a rule with a known end (the gap of a busy file, its six versions a day, a full folder, a project
+    /// that is not there): until then a look can do nothing for them. What the last whole look found; memory only.
+    private var waitsUntil: [String: Int64] = [:]
+    /// A file waits to be agreed or to be found gone a second time, and its time has come. Changed meanwhile: its event says so.
+    func somethingWaits(at t: Int64) -> Bool {
+        guard let rows = try? state().rows(Self.differing + " UNION SELECT path FROM folder_gone") else { return false }
+        return rows.contains { row in
+            // A clock that was set back never holds one longer than the longest rule.
+            guard let until = waitsUntil[row.text(0)], until - t <= CloudFolderFormat.stillAfterLimit else { return true }
+            return t >= until
+        }
+    }
     func lookIfDue() async {
         await arrivalsWait()
         // 0.23.4: a pump held back (queue full, disk low, gate closed) tries again at each look.
         if let pump { await pump.resumeIfHolding() }
         let t = now()
-        let pending = ((try? state().first("SELECT 1 FROM folder_seen s LEFT JOIN folder_base b ON b.path=s.path WHERE b.path IS NULL OR b.bytes<>s.bytes OR b.modified<>s.modified LIMIT 1")) ?? nil) != nil
-            || ((try? state().first("SELECT 1 FROM folder_gone LIMIT 1")) ?? nil) != nil
+        let pending = somethingWaits(at: t)
         // Review 14 Nov (cost): the daily sweep runs once a day (it was never called).
         let swept = ((try? control("sweptAt")) ?? nil).flatMap { Int64($0) }
         if swept.map({ t - $0 < 0 || t - $0 >= CloudFolderFormat.day }) ?? true {
@@ -1038,7 +1051,7 @@ public actor BackendCloudFolder {
     /// One look inside the owner's serialized job.
     func lookBody() async throws {
         // True only at the very end, when everything was walked and judged and nothing was left for the next look.
-        lastLookWhole = false
+        lastLookWhole = false; waitsUntil = [:]
         guard try hasReadCloud(), recoveryBoundary() != .unreadable else { return }
         guard await everyMacUnderstands() else {
             let waiting = await whoWaits()
@@ -1107,9 +1120,22 @@ public actor BackendCloudFolder {
         // d24 perf: marks and agreed bytes read once for the look; two queries per file before. They only pass over a file
         // that has no mark and is as agreed; every other file is judged with fresh reads as before.
         let marked = Set(try deleteState().marks().map(\.place))
+        var later: [String: Int64] = [:]
         var agreed: [String: CloudFolderWalk.Entry] = [:]
         for row in try db.rows("SELECT path,bytes,modified,changed FROM folder_base") {
             agreed[row.text(0)] = .init(bytes: row.int(1), modified: row.int(2), changed: row.int(3))
+        }
+        // 1 Jan 2027: a file saved while a look runs is agreed as it is then, and its note here still says how the look found it.
+        // That counted as "waits to be agreed" for up to an hour, so the folders were walked again every two minutes (his
+        // Mac: 20 of the 21 waiting files). The note is put right when the file is found as agreed, and dropped when there is
+        // nothing to agree: no such file on the disk (a save's own temporary name), or one that does not travel.
+        let differing = Set(try db.rows(Self.differing).map { $0.text(0) })
+        func dropNote(_ path: String) throws { try db.run("DELETE FROM folder_seen WHERE path=?", [.text(path)]) }
+        for path in differing where walk.files[path] == nil {
+            if walk.excludedPaths.contains(path) { try dropNote(path); continue }
+            var info = stat()
+            if walk.reliable, !walk.notWalked.contains(String(path.prefix { $0 != "/" })), let url = CloudFolderDisk.url(roots, path),
+               lstat(url.path, &info) != 0, errno == ENOENT { try dropNote(path) } else { later[path] = t + 300_000 }
         }
         var rereads = Rereads()
         defer { noteRead(rereads, in: db) }
@@ -1119,20 +1145,24 @@ public actor BackendCloudFolder {
             if seenRows.count + dayRows.count + sentRows.count >= 200 { noteRows() }
             var silent = false
             if !marked.contains(path), let known = agreed[path], known == entry {
+                if differing.contains(path) { seenRows.append((path, entry.bytes, entry.modified)) }
                 guard known.changed != entry.changed, try hasSilentEdit(path, entry: entry, rereads: &rereads) else { continue }
                 silent = true
             }
             let mark = try deleteState().mark(at: path)
-            if mark?.mark == .onlyOnThisMac { continue }
+            if mark?.mark == .onlyOnThisMac { if differing.contains(path) { try dropNote(path) }; continue }
             if mark != nil {
                 // A file back at a marked place: one path's error never stops the look (the mark stays; tried again).
                 guard let permission = localPaths.permission(path, in: roots) else { left = true; continue }
-                do { _ = try await settle(path, engine: engine, permission: permission) } catch CloudFailure.versionChanged { left = true }
-                catch { left = true; _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
+                do { _ = try await settle(path, engine: engine, permission: permission) } catch CloudFailure.versionChanged { left = true; later[path] = t + 300_000 }
+                catch { left = true; later[path] = t + 300_000; _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
                 continue
             }
             let known = try base(path)
-            if !silent, let known, known.bytes == entry.bytes, known.modified == entry.modified { continue }
+            if !silent, let known, known.bytes == entry.bytes, known.modified == entry.modified {
+                if differing.contains(path) { seenRows.append((path, entry.bytes, entry.modified)) }
+                continue
+            }
             let seen = try db.first("SELECT bytes,modified,changed_at,sent_at,streak FROM folder_seen WHERE path=?", [.text(path)])
             // A silent edit has stood still already (`hasSilentEdit`), and its size and time say nothing new.
             if silent {} else if seen == nil || seen!.int(0) != entry.bytes || seen!.int(1) != entry.modified {
@@ -1143,20 +1173,22 @@ public actor BackendCloudFolder {
             // the send limits below (busy gap, daily count, full folder): putting the mark back sends nothing, so it never
             // waits for them. Unknown bytes fall through to those limits as his new file.
             do { if try await cloudChoiceStands(path, engine: engine) { continue } }
-            catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error); continue }
+            catch { later[path] = t + 300_000; _ = CloudSyncDiagnostics.shared.report(profile.label, error); continue }
             let sentAt = seen?.int(3) ?? 0, streak = Int(seen?.int(4) ?? 0)
             let gap: Int64 = streak >= CloudFolderFormat.busyStreak ? CloudFolderFormat.busyLongGap : (streak >= 1 ? CloudFolderFormat.busyGap : 0)
-            if !hurry, sentAt > 0, t - sentAt < gap { continue }
+            if !hurry, sentAt > 0, t - sentAt < gap { later[path] = sentAt + gap; continue }
             // Past 1 GB, new and changed files stay here (nothing is removed; one line says so).
-            if full { continue }
+            if full { later[path] = t + 300_000; continue }
             // Review 14 Nov (cost): at most 6 versions of one file a day; then it waits until it has been still an hour.
             let versionsToday = try db.first("SELECT count FROM folder_day WHERE path=? AND day=?", [.text(path), .int(today)])?.int(0) ?? 0
-            if versionsToday >= Int64(CloudFolderFormat.versionsPerDay), t - (seen?.int(2) ?? t) < CloudFolderFormat.stillAfterLimit { busy += 1; continue }
+            if versionsToday >= Int64(CloudFolderFormat.versionsPerDay), t - (seen?.int(2) ?? t) < CloudFolderFormat.stillAfterLimit {
+                busy += 1; later[path] = (seen?.int(2) ?? t) + CloudFolderFormat.stillAfterLimit; continue
+            }
             let recorded: Bool
             // A path that is a file on one side and a folder on the other is skipped here (named on the page), never the look.
-            guard let permission = localPaths.permission(path, in: roots) else { continue }
+            guard let permission = localPaths.permission(path, in: roots) else { later[path] = t + 300_000; continue }
             do { recorded = try await settle(path, engine: engine, permission: permission) }
-            catch CloudFailure.unsafeConfiguration { continue }
+            catch CloudFailure.unsafeConfiguration { later[path] = t + 300_000; continue }
             catch CloudFailure.versionChanged { continue }
             if recorded {
                 recordedBytes += entry.bytes
@@ -1183,6 +1215,9 @@ public actor BackendCloudFolder {
         try await removals(walk, engine: engine, at: t)
         try await compareCopy(engine)
         try await placeArrivals(engine: engine)
+        // A file that went away in a project that is not there now is judged when the project is back.
+        for row in try db.rows("SELECT path FROM folder_gone") where walk.notWalked.contains(String(row.text(0).prefix { $0 != "/" })) { later[row.text(0)] = t + 300_000 }
+        waitsUntil = later
         lastLookWhole = !left && walk.reliable && walk.notWalked.isEmpty && rereads.putOff == 0
     }
 
@@ -1481,7 +1516,11 @@ public actor BackendCloudFolder {
                 continue
             }
             if !walk.notWalked.isEmpty, walk.notWalked.contains(String(path.prefix { $0 != "/" })) { continue }
-            guard !marked.contains(path), try deleteState().mark(at: path) == nil else { continue }
+            guard !marked.contains(path), try deleteState().mark(at: path) == nil else {
+                // Decided already: its "gone since" says nothing any more.
+                if gone.contains(path) { try db.run("DELETE FROM folder_gone WHERE path=?", [.text(path)]) }
+                continue
+            }
             guard case .absent = CloudFolderDisk.read(roots, path) else {
                 // Still there, only not readable: a removal later needs its own two looks.
                 if gone.contains(path) { try db.run("DELETE FROM folder_gone WHERE path=?", [.text(path)]) }
@@ -1513,6 +1552,8 @@ public actor BackendCloudFolder {
             }
             try db.run("DELETE FROM folder_gone WHERE path=?", [.text(path)])
         }
+        // Without agreed bytes there is no removal to find: such a row would keep a look due for ever.
+        if !gone.isEmpty { try db.run("DELETE FROM folder_gone WHERE path NOT IN (SELECT path FROM folder_base)") }
     }
 
     // MARK: Copy -> folder (what arrived from his other Macs)

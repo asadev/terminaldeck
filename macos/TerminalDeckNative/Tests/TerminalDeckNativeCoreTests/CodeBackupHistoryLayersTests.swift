@@ -183,6 +183,68 @@ final class CodeBackupHistoryLayersTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  /// 1 Jan 2027: two log files with the time in their name stopped the copy of a whole project. What cannot be copied safely
+  /// is left out and counted; everything else goes, and no link is followed.
+  func testWhatCannotBeCopiedSafelyIsLeftOutAndTheRestGoes() async throws {
+    let f = try CloudBackupFixture(); defer { f.clean() }
+    let scratch = f.base.appendingPathComponent("scratch"), packages = f.base.appendingPathComponent("packages"), outside = f.base.appendingPathComponent("outside")
+    let locked = f.source.appendingPathComponent("code"), closed = f.source.appendingPathComponent("closed.txt")
+    defer { _ = chmod(locked.path, 0o700); _ = chmod(closed.path, 0o600) }
+    func put(_ path: String, _ text: String = "x\n") throws {
+      let file = f.source.appendingPathComponent(path)
+      try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: Data(text.utf8)), path)
+    }
+    for folder in [scratch, packages, outside] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    try Data("not his project\n".utf8).write(to: outside.appendingPathComponent("private.txt"))
+    for path in ["good.txt", "logs/good.log", "closed.txt"] { try put(path) }
+    for path in ["logs/RUN-2026-11-07T21:11:35Z.log", "only/back\\slash.txt", "new\nline.txt", "a:folder/one.txt", "a:folder/two.txt"] { try put(path) }
+    XCTAssertEqual(symlink("../outside/private.txt", f.source.appendingPathComponent("away").path), 0)
+    XCTAssertEqual(symlink([CChar(bitPattern: 0xff), 0], f.source.appendingPathComponent("odd").path), 0)
+    XCTAssertEqual(chmod(closed.path, 0), 0)
+
+    for (number, large) in [false, true].enumerated() {
+      let leaving = large ? try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: { _ in false }) : nil
+      let measured = try CloudCodeBackupPackage.measure(source: f.source, stopAfter: .max, leaving: leaving)
+      XCTAssertGreaterThan(measured.items, 3)
+      let look = try await CloudCodeBackupPackage.fingerprint(source: f.source, scratch: scratch, known: [:], leaving: leaving)
+      let package = packages.appendingPathComponent("\(number)"), work = package.appendingPathComponent("work")
+      let made = try await CloudCodeBackupPackage.capture(source: f.source, package: package, scratch: scratch, leaving: leaving)
+      XCTAssertEqual(made.sourceDigest, look.digest)
+      XCTAssertEqual(made.leftOut, ["name": 3, "folder": 1, "closed": 1, "link": 1])
+      XCTAssertEqual(made.withoutHistory, 0)
+      let files = try FileManager.default.subpathsOfDirectory(atPath: work.path).filter { path in
+        var info = stat(); return lstat(work.appendingPathComponent(path).path, &info) == 0 && info.st_mode & S_IFMT != S_IFDIR
+      }.sorted()
+      XCTAssertEqual(files, ["away", "good.txt", "logs/good.log"])
+      XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: work.appendingPathComponent("away").path), "../outside/private.txt", "kept as a link, never followed")
+    }
+    // What the project folders save themselves was never this copy's business: not copied, not counted (the two log files).
+    let saved = try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: { $0.hasPrefix("logs/") })
+    let without = try await CloudCodeBackupPackage.capture(source: f.source, package: packages.appendingPathComponent("saved"), scratch: scratch, leaving: saved)
+    XCTAssertEqual(without.leftOut["name"], 2)
+    XCTAssertEqual(CloudCodeBackupPackage.leftOutLine(["name": 1]), "1 file left out")
+    XCTAssertEqual(CloudCodeBackupPackage.leftOutLine(["name": 1, "closed": 1, "folder": 1]), "2 files and 1 whole folder left out")
+    XCTAssertEqual(CloudCodeBackupPackage.leftOutLine(["folder": 2]), "2 whole folders left out")
+    XCTAssertNil(CloudCodeBackupPackage.leftOutLine([:]))
+
+    // A whole folder this Mac may not open ends the copy: it would be missing in one that counts as whole.
+    try put("code/a.swift")
+    XCTAssertEqual(chmod(locked.path, 0), 0)
+    for carried in [false, true] {
+      do {
+        let leaving = carried ? try await CloudCodeBackupPackage.leaving(source: f.source, scratch: scratch, carried: { _ in false }) : nil
+        _ = try await CloudCodeBackupPackage.capture(source: f.source, package: packages.appendingPathComponent("closed\(carried)"), scratch: scratch, leaving: leaving)
+        XCTFail("copied without the closed folder")
+      } catch { XCTAssertEqual(error as? CloudBackupError, .unsafePath) }
+    }
+    // More than a new Mac reads back of the description is no copy.
+    XCTAssertNoThrow(try CloudCodeBackupPackage.readable(.init(repositories: [], sourceDigest: "", excluded: ["a:left-out-name"])))
+    XCTAssertThrowsError(try CloudCodeBackupPackage.readable(.init(repositories: [], sourceDigest: "", excluded: [String(repeating: "a", count: CloudWire.maximumPlainChunkBytes)]))) {
+      XCTAssertEqual($0 as? CloudBackupError, .limitExceeded)
+    }
+  }
+
   /// 31 Dec, the review of row 31: git names no change of a file it was told not to look at (often his own settings), so
   /// such a worktree is copied whole.
   func testAWorktreeWithAFileGitMustNotLookAtIsCopiedWhole() async throws {
