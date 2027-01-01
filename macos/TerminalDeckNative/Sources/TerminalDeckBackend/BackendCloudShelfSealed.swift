@@ -670,6 +670,9 @@ public actor BackendCloudShelfSealedRound {
     public func soon() { retryAt = clock(); retried = false; unanswered = [:] }
     /// A retry is due (the app's shelf runs a sealed round even when nothing else moved).
     public func retryDue() -> Bool { retryAt.map { clock() >= $0 } ?? false }
+    /// Its own ten minutes are over. 1 Jan 2027: it had them only from the phones' plain list, which is now left alone when
+    /// nothing moved; a source that could not be read twice, or was locked and opened again, moves nothing there.
+    public func rhythmDue() -> Bool { lastBuild > 0 && clock() - lastBuild >= Self.rebuildMs }
     /// Something waits to settle (the app's shelf keeps looking every tick).
     public var settling: Bool { let now = clock(); return seen.keys.contains { !waitsForAnswer($0, now) } }
 

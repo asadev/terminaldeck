@@ -32,6 +32,14 @@ final class NativeCloudShelf {
     /// Per kind, the view last seen and since when (the 30 s settle).
     @ObservationIgnored private var seen: [BackendCloudContents.Kind: (fingerprint: String, since: Int64)] = [:]
     @ObservationIgnored private var lastSignal: [String] = []
+    /// What only this Mac knows, as it stood when the last view was made (`BackendCloudShelf.localStamp`).
+    @ObservationIgnored private var lastLocal: String?
+    @ObservationIgnored private var stateFolder: URL?
+    private func localNow() async -> String {
+        guard let folder = stateFolder else { return UUID().uuidString }
+        let files = await Task.detached(priority: .utility) { BackendCloudShelf.localStamp(folder) }.value
+        return String(NativeCloudChats.shared.listRevision) + "\n" + files
+    }
     @ObservationIgnored private var lastBuild: Int64 = 0
     /// How long the last view took to make (`BackendCloudShelf.buildDue`).
     @ObservationIgnored private var lastBuildTook: Int64 = 0
@@ -66,6 +74,7 @@ final class NativeCloudShelf {
         detach()
         let putter = BackendCloudShelfPutter(send: send, file: file)
         self.putter = putter
+        stateFolder = file.deletingLastPathComponent()
         dayBudget = CloudDayBudget(file: file.deletingLastPathComponent().appendingPathComponent("file-day-budget.json"))
         let sealed = BackendCloudShelfSealedPutter(send: send, file: file.deletingLastPathComponent().appendingPathComponent("shelf-sealed.json"))
         sealedPutter = sealed
@@ -92,7 +101,7 @@ final class NativeCloudShelf {
         loop?.cancel(); loop = nil
         putter = nil; probe = nil; attached = false
         sealedPutter = nil; sealedRounds = nil; sealedFrom = nil
-        seen = [:]; lastSignal = []; lastBuild = 0; textSources = [:]; textItems = nil; unsettled = false; hourly = []
+        seen = [:]; lastSignal = []; lastLocal = nil; stateFolder = nil; lastBuild = 0; textSources = [:]; textItems = nil; unsettled = false; hourly = []
         fileSources = [:]; dayBudget = nil; filesLookTried = 0; filesProgress = nil
     }
 
@@ -152,20 +161,27 @@ final class NativeCloudShelf {
         // 15 Dec (SYNC-DRAIN.md, Part 3): while records go up the view moves at every look; it is built at most every ten
         // minutes then, and put as it is (`BackendCloudShelf.buildDue`, `putDue`).
         let sending = snapshot.waitingRecords > 0
-        guard BackendCloudShelf.buildDue(sending: sending, launch: launchPending, wanted: unsettled || owed || dailyDue || signal != lastSignal,
-                                         lastBuild: lastBuild, took: lastBuildTook, now: now) else {
+        let wanted = unsettled || owed || dailyDue || signal != lastSignal
+        var due = BackendCloudShelf.buildDue(sending: sending, launch: launchPending, wanted: wanted, lastBuild: lastBuild, took: lastBuildTook, now: now)
+        // Before the view is read: a mark made meanwhile is a reason for the next one.
+        let local = due ? await localNow() : nil
+        guard self.putter === putter else { return }
+        // A long list that waits for its hour goes up with the ordinary ten-minute look.
+        if let local, !launchPending, !wanted, hourly.isEmpty { due = BackendCloudShelf.quietDue(local: local, last: lastLocal, lastBuild: lastBuild, now: now) }
+        guard due else {
             // 15 Nov fix: a sealed retry (a source that could not be read, a refused put, an owner that became ready)
             // runs without rebuilding the plain view. s65: so does a sealed list that settles or is on its way: it asked for
             // the whole view (18,000 items) every 30 s, for as long as that list took.
             var sealedDue = sealedSettling
             if !sealedDue, let sealedRounds { sealedDue = await sealedRounds.retryDue() }
+            if !sealedDue, let sealedRounds { sealedDue = await sealedRounds.rhythmDue() }
             if sealedDue, let sealedRounds {
                 await sealedRounds.run(throughSeq: snapshot.fetched?.rawValue ?? "0", from: sealedFrom, atLaunch: false, signal: signal)
             }
             await sendFiles(putter)
             return
         }
-        lastSignal = signal; lastBuild = now
+        lastSignal = signal; lastLocal = local; lastBuild = now
         let probe = self.probe ?? NativeCloudContentsModel()
         self.probe = probe
         await probe.refresh(includeBin: false)

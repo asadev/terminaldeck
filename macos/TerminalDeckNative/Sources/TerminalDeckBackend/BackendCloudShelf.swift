@@ -63,6 +63,32 @@ public enum BackendCloudShelf {
         if sending, !launch, lastBuild > 0, now >= lastBuild { return now - lastBuild >= sendingPaceMs }
         return launch || wanted || now - lastBuild >= sendingPaceMs
     }
+    /// 1 Jan 2027: nothing moved in the Cloud, and still the whole view (18,000 items, 12 seconds of work on his Mac) was made
+    /// every ten minutes, for what only this Mac knows (an "Only on this Mac" mark). Those marks live in small files of this
+    /// Mac's own; `local` is how they stand on the disk. The same as at the last view: it is made once an hour.
+    public static let quietLookMs: Int64 = 3_600_000
+    public static func quietDue(local: String, last: String?, lastBuild: Int64, now: Int64) -> Bool {
+        local != last || now < lastBuild || now - lastBuild >= quietLookMs
+    }
+    /// Names, sizes and times of the kinds' own state files, one folder deep; nothing is opened. The send queue and the
+    /// shelf's own files are not part of it. A folder that cannot be listed: never the same answer twice.
+    public static func localStamp(_ folder: URL) -> String {
+        let fm = FileManager.default
+        guard let top = try? fm.contentsOfDirectory(atPath: folder.path) else { return UUID().uuidString }
+        var lines: [String] = []
+        func add(_ path: String) {
+            let name = (path as NSString).lastPathComponent
+            guard [".db", ".db-wal", ".db-journal", ".sqlite", ".sqlite-wal", ".json"].contains(where: name.hasSuffix) else { return }
+            var info = stat()
+            guard lstat(folder.path + "/" + path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return }
+            lines.append("\(path) \(info.st_ino) \(info.st_size) \(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)")
+        }
+        for name in top where !name.hasPrefix("sync.sqlite") && !name.hasPrefix("shelf") {
+            add(name)
+            for below in (try? fm.contentsOfDirectory(atPath: folder.path + "/" + name)) ?? [] { add(name + "/" + below) }
+        }
+        return lines.sorted().joined(separator: "\n")
+    }
     /// A list of more than `partMaxRows` rows goes up
     /// at most once an hour, whether anything is sending or not. Shorter lists keep their pace.
     public static let longListMs: Int64 = 3_600_000
