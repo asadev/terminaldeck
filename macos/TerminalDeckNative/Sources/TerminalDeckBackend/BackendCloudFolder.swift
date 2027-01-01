@@ -988,7 +988,7 @@ public actor BackendCloudFolder {
     }
 
     /// Files noted other than they were agreed: they wait for a look.
-    private static let differing = "SELECT s.path FROM folder_seen s LEFT JOIN folder_base b ON b.path=s.path WHERE b.path IS NULL OR b.bytes<>s.bytes OR b.modified<>s.modified"
+    private static let differing = "SELECT s.path FROM folder_seen s LEFT JOIN folder_base b ON b.path=s.path WHERE b.path IS NULL OR b.bytes<>s.bytes OR abs(b.modified-s.modified)>1"
     /// Files that wait by a rule with a known end (the gap of a busy file, its six versions a day, a full folder, a project
     /// that is not there): until then a look can do nothing for them. What the last whole look found; memory only.
     private var waitsUntil: [String: Int64] = [:]
@@ -1120,7 +1120,7 @@ public actor BackendCloudFolder {
         // d24 perf: marks and agreed bytes read once for the look; two queries per file before. They only pass over a file
         // that has no mark and is as agreed; every other file is judged with fresh reads as before.
         let marked = Set(try deleteState().marks().map(\.place))
-        var later: [String: Int64] = [:]
+        var later: [String: Int64] = [:], edited: [String] = []
         var agreed: [String: CloudFolderWalk.Entry] = [:]
         for row in try db.rows("SELECT path,bytes,modified,changed FROM folder_base") {
             agreed[row.text(0)] = .init(bytes: row.int(1), modified: row.int(2), changed: row.int(3))
@@ -1147,7 +1147,7 @@ public actor BackendCloudFolder {
             if !marked.contains(path), let known = agreed[path], known == entry {
                 if differing.contains(path) { seenRows.append((path, entry.bytes, entry.modified)) }
                 guard known.changed != entry.changed, try hasSilentEdit(path, entry: entry, rereads: &rereads) else { continue }
-                silent = true
+                silent = true; edited.append(path)
             }
             let mark = try deleteState().mark(at: path)
             if mark?.mark == .onlyOnThisMac { if differing.contains(path) { try dropNote(path) }; continue }
@@ -1159,13 +1159,13 @@ public actor BackendCloudFolder {
                 continue
             }
             let known = try base(path)
-            if !silent, let known, known.bytes == entry.bytes, known.modified == entry.modified {
+            if !silent, let known, known.bytes == entry.bytes, CloudFileTime.same(known.modified, entry.modified) {
                 if differing.contains(path) { seenRows.append((path, entry.bytes, entry.modified)) }
                 continue
             }
             let seen = try db.first("SELECT bytes,modified,changed_at,sent_at,streak FROM folder_seen WHERE path=?", [.text(path)])
             // A silent edit has stood still already (`hasSilentEdit`), and its size and time say nothing new.
-            if silent {} else if seen == nil || seen!.int(0) != entry.bytes || seen!.int(1) != entry.modified {
+            if silent {} else if seen == nil || seen!.int(0) != entry.bytes || !CloudFileTime.same(seen!.int(1), entry.modified) {
                 seenRows.append((path, entry.bytes, entry.modified))
                 if !hurry { continue }
             } else if t - seen!.int(2) < CloudFolderFormat.quiet, !hurry { continue }
@@ -1218,6 +1218,8 @@ public actor BackendCloudFolder {
         // A file that went away in a project that is not there now is judged when the project is back.
         for row in try db.rows("SELECT path FROM folder_gone") where walk.notWalked.contains(String(row.text(0).prefix { $0 != "/" })) { later[row.text(0)] = t + 300_000 }
         waitsUntil = later
+        // An edit that keeps the size and the time has no note that differs, so nothing but the next look finds it again.
+        if edited.contains(where: { later[$0] != nil }) { left = true }
         lastLookWhole = !left && walk.reliable && walk.notWalked.isEmpty && rereads.putOff == 0
     }
 
@@ -1406,7 +1408,7 @@ public actor BackendCloudFolder {
             try spent(Int64(local.count))
             // 31 Dec: an edit that kept the size and the file time. The version it follows carries the same time, and the copy
             // is judged by size and time too: this one is 2 ms later (a set time can read back 1 ms less), so it is recorded and is the newer on every Mac.
-            CloudFolderDisk.setModified(copyRoot, path, known?.bytes == mine.bytes && known?.modified == modified ? max(modified, copyModified ?? 0) + 2 : modified)
+            CloudFolderDisk.setModified(copyRoot, path, known?.bytes == mine.bytes && known.map { CloudFileTime.same($0.modified, modified) } == true ? max(modified, copyModified ?? 0) + 2 : modified)
             try setBase(path, mine)
             try state().run("DELETE FROM folder_gone WHERE path=?", [.text(path)])
             // A file back at a place that was in the Bin is in use again (on the other Macs too, when it arrives).
@@ -1694,7 +1696,7 @@ public actor BackendCloudFolder {
                 unchangedAgreement = try await engine.descends(sourceId: profile.sourceId, relative: path, from: arrived.parents, rawHash: localHash)
                 if !unchangedAgreement { unchangedAgreement = try await unchangedAcrossGap(path, arrived: arrived, localHash: localHash, engine: engine) }
                 // 26 Dec: untouched since sync itself wrote it here: never his edit, so never sent as one.
-                if !unchangedAgreement, CloudFolderDisk.modified(roots, path) == known.modified { unchangedAgreement = try placedHere(path, hash: localHash) }
+                if !unchangedAgreement, let at = CloudFolderDisk.modified(roots, path), CloudFileTime.same(at, known.modified) { unchangedAgreement = try placedHere(path, hash: localHash) }
             }
             let seenModified = CloudFolderDisk.modified(roots, path)
             let rejoiningCloud = try projectFiles && control("rejoinCloud:" + path) == "1"

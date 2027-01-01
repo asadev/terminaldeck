@@ -34,9 +34,11 @@ public actor BackendHOSTSessionAccountAccess: BackendHOSTSessionAccountLifecycle
         self.client = client; readiness = .ready
     }
     public func bindProcessIfNeeded(sessionID: String, pid: Int32, createdAt: Double) async throws {
-        let value = try await client.resource("account.pid-bound", arguments: .object([
-            .init("id", .string(sessionID)), .init("pid", .number(Double(pid))), .init("expectedCreatedAt", .number(createdAt))]))
-        guard value.bool == true else { throw BackendSessionFailure.missingCapability("the helper's actual pre-exec account/pid binding") }
+        try await BackendHOSTEndedCommand.confirmed(sessionID, createdAt: createdAt, client) { [client] in
+            let value = try await client.resource("account.pid-bound", arguments: .object([
+                .init("id", .string(sessionID)), .init("pid", .number(Double(pid))), .init("expectedCreatedAt", .number(createdAt))]))
+            guard value.bool == true else { throw BackendSessionFailure.missingCapability("the helper's actual pre-exec account/pid binding") }
+        }
     }
     public func transcriptConfiguration(sessionID: String) async -> String? {
         do {

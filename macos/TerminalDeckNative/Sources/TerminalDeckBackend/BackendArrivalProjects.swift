@@ -53,7 +53,7 @@ public enum BackendArrivalProjects {
       }
       return .init(type: type, identity: "\(attributes.st_dev):\(attributes.st_ino)",
         bytes: attributes.st_size,
-        modifiedAt: Int64(attributes.st_mtimespec.tv_sec) * 1000 + Int64(attributes.st_mtimespec.tv_nsec) / 1_000_000,
+        modifiedAt: CloudFileTime.milliseconds(attributes.st_mtimespec),
         mode: Int(attributes.st_mode & 0o7777))
     }, children: { try FileManager.default.contentsOfDirectory(atPath: $0.path) }, hash: { url in
       let descriptor = try BackendArrivalProjects.openRegular(url)

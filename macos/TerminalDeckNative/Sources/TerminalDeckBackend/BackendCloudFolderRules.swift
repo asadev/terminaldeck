@@ -142,6 +142,17 @@ public enum CloudFolderRules {
     }
 }
 
+/// The time of a file as the folder owners keep it. 1 Jan 2027 (his Mac: 21 files that were exactly as agreed "waited" for ever,
+/// so 74,000 files were walked every two minutes): the walk's time came from a `Date`, the
+/// other from the whole numbers of the disk, and a `Date` rounds when a time lies right at a millisecond's edge. Counted from
+/// the whole numbers now, in one place.
+enum CloudFileTime {
+    static func milliseconds(_ time: timespec) -> Int64 { Int64(time.tv_sec) * 1000 + Int64(time.tv_nsec) / 1_000_000 }
+    /// Entries saved before hold the other rounding, one millisecond beside. The same size and a time that near is the same
+    /// file; an edit inside that millisecond moves the disk's own change time, and such a file is read (`hasSilentEdit`).
+    static func same(_ a: Int64, _ b: Int64) -> Bool { a == b || a == b &+ 1 || b == a &+ 1 }
+}
+
 /// One look at the Cloud folder: every file that may travel with its size and time, never following a link, and what
 /// was left out by reason. `reliable` false = something could not be read: no removal is ever inferred from such a
 /// look. `present` false = the folder itself is not there (a disk not connected, a restore): nothing is inferred.
@@ -152,7 +163,7 @@ struct CloudFolderWalk: Sendable {
         /// the size and the file time. It moves for other reasons too (rights, a second name of a backup program), so it is
         /// no part of "the same file": it only says which file is worth reading once more.
         var changed: Int64 = 0
-        static func == (a: Entry, b: Entry) -> Bool { a.bytes == b.bytes && a.modified == b.modified }
+        static func == (a: Entry, b: Entry) -> Bool { a.bytes == b.bytes && CloudFileTime.same(a.modified, b.modified) }
     }
     var files: [String: Entry] = [:]
     var skipped: [CloudFolderSkip: Int] = [:]
@@ -179,7 +190,7 @@ struct CloudFolderWalk: Sendable {
         var info = stat()
         guard lstat(root.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { walk.present = false; walk.reliable = false; return walk }
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .attributeModificationDateKey]
+        let keys: [URLResourceKey] = [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey, .fileSizeKey]
         final class Problems: @unchecked Sendable { var count = 0 }
         let problems = Problems()
         guard let e = fm.enumerator(at: root, includingPropertiesForKeys: keys, options: [], errorHandler: { _, _ in problems.count += 1; return true }) else {
@@ -249,8 +260,9 @@ struct CloudFolderWalk: Sendable {
             }
             let size = Int64(values.fileSize ?? 0)
             if size > kind.maximumFileBytes { walk.skipped[.tooLarge, default: 0] += 1; walk.excludedPaths.insert(relative); continue }
-            let modified = Int64(((values.contentModificationDate ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970 * 1000).rounded(.down))
-            let changed = values.attributeModificationDate.map { Int64(($0.timeIntervalSince1970 * 1000).rounded(.down)) } ?? 0
+            var info = stat()
+            guard lstat(path, &info) == 0 else { problems.count += 1; continue }
+            let modified = CloudFileTime.milliseconds(info.st_mtimespec), changed = CloudFileTime.milliseconds(info.st_ctimespec)
             walk.files[relative] = Entry(bytes: size, modified: modified, changed: changed)
             walk.bytes += size
             if walk.files.count > kind.maximumFiles { walk.reliable = false; break }
@@ -332,7 +344,7 @@ enum CloudFolderDisk {
     static func stamp(_ root: URL, _ relative: String) -> Stamp? {
         var info = stat()
         guard lstat(root.appendingPathComponent(relative).path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
-        return Stamp(bytes: Int64(info.st_size), modified: Int64(info.st_mtimespec.tv_sec) * 1000 + Int64(info.st_mtimespec.tv_nsec) / 1_000_000)
+        return Stamp(bytes: Int64(info.st_size), modified: CloudFileTime.milliseconds(info.st_mtimespec))
     }
     static func read(_ root: URL, _ relative: String) -> Read {
         let url = root.appendingPathComponent(relative)
@@ -358,8 +370,9 @@ enum CloudFolderDisk {
         do { return .file(try handle.readToEnd() ?? Data()) } catch { return .blocked }
     }
     static func modified(_ root: URL, _ relative: String) -> Int64? {
-        guard let date = (try? FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(relative).path))?[.modificationDate] as? Date else { return nil }
-        return Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
+        var info = stat()
+        guard lstat(root.appendingPathComponent(relative).path, &info) == 0 else { return nil }
+        return CloudFileTime.milliseconds(info.st_mtimespec)
     }
     static func setModified(_ root: URL, _ relative: String, _ at: Int64) {
         try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(at) / 1000)], ofItemAtPath: root.appendingPathComponent(relative).path)

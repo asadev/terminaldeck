@@ -48,7 +48,9 @@ final class BackendCloudBrainFilesMemory: @unchecked Sendable {
     }
 
     /// The answer of `BackendCloudBrainFilesWalk.run(source)`, from what the last walk knows wherever that still holds.
-    func run(_ source: BackendCloudBrainFilesSource, now: Date = Date()) -> BackendCloudBrainFilesWalk {
+    /// `namesOnly`: for an owner that asks every file it gets by itself (53,000 on his Mac, each was asked twice): the names a
+    /// folder holds are known from the folder, so no file is asked here, and `bytes` stays 0.
+    func run(_ source: BackendCloudBrainFilesSource, now: Date = Date(), namesOnly: Bool = false) -> BackendCloudBrainFilesWalk {
         let base = ArrivalNativeSystemPath.path(source.root.path)
         var top = stat()
         guard lstat(base, &top) == 0, top.st_mode & S_IFMT == S_IFDIR, CloudOwnDisk.holds(top) else {
@@ -80,6 +82,10 @@ final class BackendCloudBrainFilesMemory: @unchecked Sendable {
             for name in folder.links {
                 let target = ArrivalNativeSystemPath.path(source.root.appendingPathComponent(below + name).resolvingSymlinksInPath().path)
                 if !target.hasPrefix(resolvedRoot + "/") { links += 1 }
+            }
+            if namesOnly, !source.excludeExecutables, source.binaryBlockedReason == nil {
+                walk.files += folder.files.map { below + $0 }
+                continue
             }
             for name in folder.files {
                 let relative = below + name, url = source.root.appendingPathComponent(relative)
