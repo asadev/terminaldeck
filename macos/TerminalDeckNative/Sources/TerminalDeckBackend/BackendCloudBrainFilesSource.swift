@@ -210,11 +210,14 @@ struct BackendCloudBrainFilesWalk: Sendable {
             walk.files.append(relative)
             walk.bytes += Int64(info.fileSize ?? 0)
         }
-        walk.files.sort()
-        if links > 0 { walk.blocked.append("\(links) linked item\(links == 1 ? " is" : "s are") not followed.") }
-        if problems.unreadable > 0 { walk.blocked.append("\(problems.unreadable) item\(problems.unreadable == 1 ? "" : "s") could not be read."); walk.reliable = false }
-        if binary > 0, let reason = source.binaryBlockedReason { walk.blocked.append("\(binary) non-text file\(binary == 1 ? "" : "s"): " + reason) }
+        walk.finish(links: links, unreadable: problems.unreadable, binary: binary, source: source)
         return walk
+    }
+    mutating func finish(links: Int, unreadable: Int, binary: Int, source: BackendCloudBrainFilesSource) {
+        files.sort()
+        if links > 0 { blocked.append("\(links) linked item\(links == 1 ? " is" : "s are") not followed.") }
+        if unreadable > 0 { blocked.append("\(unreadable) item\(unreadable == 1 ? "" : "s") could not be read."); reliable = false }
+        if binary > 0, let reason = source.binaryBlockedReason { blocked.append("\(binary) non-text file\(binary == 1 ? "" : "s"): " + reason) }
     }
     /// Which of `paths` a whole walk would find, without the walk: each folder on the way is listed once, so a name counts
     /// only as it is spelled on disk, and a link is never followed. `reliable` speaks of these paths only.

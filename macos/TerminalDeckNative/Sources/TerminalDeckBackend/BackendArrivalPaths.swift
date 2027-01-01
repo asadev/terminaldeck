@@ -168,6 +168,14 @@ public struct BackendArrivalPaths: Sendable {
   }
 
   public static func diskNode(_ path: String) throws -> Node {
+    // 1 Jan 2027: asked for every name of every project at each look at the key files. One plain question; only an answer
+    // other than "it is there" or "there is no such name" goes to Foundation, which says what is wrong as before.
+    var info = stat()
+    let spelled = ArrivalNativeSystemPath.path(path)
+    if !spelled.utf8.contains(0), !spelled.isEmpty {
+      if lstat(spelled, &info) == 0 { return info.st_mode & S_IFMT == S_IFLNK ? .symbolicLink : .ordinary }
+      if errno == ENOENT { return .missing }
+    }
     do {
       let attributes = try FileManager.default.attributesOfItem(atPath: ArrivalNativeSystemPath.path(path))
       return attributes[.type] as? FileAttributeType == .typeSymbolicLink ? .symbolicLink : .ordinary

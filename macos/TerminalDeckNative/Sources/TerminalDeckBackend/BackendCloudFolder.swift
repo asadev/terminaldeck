@@ -927,8 +927,9 @@ public actor BackendCloudFolder {
         // The folder as the disk names it: events carry real paths.
         let real = realpath(root.path, nil), base = real.map { String(cString: $0) } ?? root.resolvingSymlinksInPath().path
         free(real)
-        return DeckMemoryWatcher(root: base, leaving: CloudProjectFoldersRules.busyFolders) { paths, _ in
-            if CloudProjectFoldersRules.travels(anyOf: paths, below: base) { nudge() }
+        return DeckMemoryWatcher(root: base, leaving: CloudProjectFoldersRules.busyFolders) { paths, lost in
+            // `lost`: macOS says it left events out (or the folder itself moved): then everything may have changed.
+            if lost || CloudProjectFoldersRules.travels(anyOf: paths, below: base) { nudge() }
         }
     }
     private func watchRoots() {
@@ -938,6 +939,7 @@ public actor BackendCloudFolder {
         }
         // 31 Dec (row 23): its changes are then seen by the regular whole look only.
         let without = roots.all.count - rootWatchers.count
+        eventsTrusted = without == 0 && !rootWatchers.isEmpty && roots.all.values.allSatisfy { CloudOwnDisk.holds($0) }
         guard without != unwatchedRoots else { return }
         unwatchedRoots = without
         CloudSyncDiagnostics.shared.info(without == 0 ? profile.label + ": every project folder is watched again"
@@ -999,7 +1001,7 @@ public actor BackendCloudFolder {
         }
         // s31: second copies give their space back in small steps; with little room on the disk that comes before new copies.
         if await giveDiskBack(at: t, hurried: hurry) { return }
-        guard dirty || pending || t - lastFullLook >= 300_000 else { return }
+        guard dirty || pending || t - lastFullLook >= quietGap else { return }
         // 0.23.6 (CPU): project folders (on the Mac mini 4 trees, 71,443 files) are walked whole at most once a minute.
         // A file being written keeps a look due every 10 s, and each look reads every file's details. "Sync now" still
         // looks at once; a change noted meanwhile stays noted for the next look.
@@ -1011,6 +1013,19 @@ public actor BackendCloudFolder {
         do { try await look() } catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
         lastLookTook = Int64((ContinuousClock.now - began) / .milliseconds(1))
     }
+    /// 1 Jan 2027: with nothing changed the project folders were still walked whole every five minutes, for ever (his Mac:
+    /// 72,000 files, 6 seconds of work). Their file events say what changes; the walk without a sign is the net below
+    /// them, every half hour. Five minutes as before while one of them has no events or is not on the app's own disk, while
+    /// the last look left anything for the next one (`lookBody`), and while something waits that a look tries again.
+    static let watchedLookGap: Int64 = 1_800_000
+    var quietGap: Int64 {
+        guard roots.isMany, eventsTrusted, lastLookWhole, let waiting = try? state().first("""
+            SELECT EXISTS(SELECT 1 FROM cloud_delete_intents) + EXISTS(SELECT 1 FROM folder_arrived) + EXISTS(SELECT 1 FROM file_delete_heads)
+                + EXISTS(SELECT 1 FROM file_delete_applying) + EXISTS(SELECT 1 FROM file_delete_withdrawn WHERE done=0)
+            """), waiting.int(0) == 0 else { return 300_000 }
+        return Self.watchedLookGap
+    }
+    private var lastLookWhole = false, eventsTrusted = false
 
     // MARK: Folder -> copy (this Mac's own changes)
 
@@ -1022,6 +1037,8 @@ public actor BackendCloudFolder {
     }
     /// One look inside the owner's serialized job.
     func lookBody() async throws {
+        // True only at the very end, when everything was walked and judged and nothing was left for the next look.
+        lastLookWhole = false
         guard try hasReadCloud(), recoveryBoundary() != .unreadable else { return }
         guard await everyMacUnderstands() else {
             let waiting = await whoWaits()
@@ -1031,7 +1048,9 @@ public actor BackendCloudFolder {
         }
         try setControl("gateWaiting", nil)
         let engine = try core()
+        var left = false
         if projectFiles, await projectBacklogWaits?(nil) == false { try await finishProjectHistory(engine: engine) }
+        else if projectFiles, try state().first("SELECT 1 FROM folder_history LIMIT 1") != nil { left = true }
         // An arrived removal half applied before a crash is finished before anything reconciles (MUST 7).
         await finishArrivedRemovals(engine: engine)
         let walk = CloudFolderWalk.run(roots, kind: profile, travelling: lastSeenHere?.files ?? [:])
@@ -1107,9 +1126,9 @@ public actor BackendCloudFolder {
             if mark?.mark == .onlyOnThisMac { continue }
             if mark != nil {
                 // A file back at a marked place: one path's error never stops the look (the mark stays; tried again).
-                guard let permission = localPaths.permission(path, in: roots) else { continue }
-                do { _ = try await settle(path, engine: engine, permission: permission) } catch CloudFailure.versionChanged {}
-                catch { _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
+                guard let permission = localPaths.permission(path, in: roots) else { left = true; continue }
+                do { _ = try await settle(path, engine: engine, permission: permission) } catch CloudFailure.versionChanged { left = true }
+                catch { left = true; _ = CloudSyncDiagnostics.shared.report(profile.label, error) }
                 continue
             }
             let known = try base(path)
@@ -1164,6 +1183,7 @@ public actor BackendCloudFolder {
         try await removals(walk, engine: engine, at: t)
         try await compareCopy(engine)
         try await placeArrivals(engine: engine)
+        lastLookWhole = !left && walk.reliable && walk.notWalked.isEmpty && rereads.putOff == 0
     }
 
     // MARK: An edit that keeps the size and the file time (31 Dec)
@@ -1174,6 +1194,8 @@ public actor BackendCloudFolder {
         static let files = 300, bytes: Int64 = 64_000_000
         var files = 0, bytes: Int64 = 0
         var right: [(path: String, changed: Int64)] = []
+        /// Files this look may not judge yet (too fresh, past its pace, not readable now): the next one has to come.
+        var putOff = 0
     }
     /// Tests set 0 (the disk's change time is the real clock's, never the test's).
     private var silentEditQuiet = CloudFolderFormat.quiet
@@ -1181,11 +1203,11 @@ public actor BackendCloudFolder {
     /// A file with the agreed size and time whose change time moved: true when its bytes are not the agreed ones any more.
     /// Bytes that are still right are noted with the change time, so the file is read once for each such move.
     private func hasSilentEdit(_ path: String, entry: CloudFolderWalk.Entry, rereads: inout Rereads) throws -> Bool {
-        guard entry.changed > 0, rereads.files < Rereads.files, rereads.bytes < Rereads.bytes,
+        guard entry.changed > 0, let known = try base(path) else { return false }
+        guard rereads.files < Rereads.files, rereads.bytes < Rereads.bytes,
               // Fresh moves wait for the next look: a second edit in the same moment would look the same.
               Date().timeIntervalSince1970 * 1000 - Double(entry.changed) > Double(silentEditQuiet),
-              let known = try base(path) else { return false }
-        guard case .file(let bytes) = CloudFolderDisk.read(roots, path) else { return false }
+              case .file(let bytes) = CloudFolderDisk.read(roots, path) else { rereads.putOff += 1; return false }
         rereads.files += 1; rereads.bytes += entry.bytes
         if BackendCloudBrainMemoryHash.bytes(bytes) == known.hash { rereads.right.append((path, entry.changed)); return false }
         return true

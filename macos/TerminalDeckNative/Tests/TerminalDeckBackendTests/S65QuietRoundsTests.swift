@@ -58,6 +58,32 @@ struct S65QuietRoundsTests {
         #expect(r.feed.reads == read + 3)
     }
 
+    /// 1 Jan 2027: the plain list for the phones is left alone when nothing moved, and the sealed one had its ten minutes from
+    /// it. A changed password whose store could not be read twice must still go up with the next ten minutes.
+    @Test func aStoreThatCouldNotBeReadTwiceGoesUpWithTheSealedListsOwnTenMinutes() async throws {
+        let service = S26N4Shelf(room: 100), r = try rig({ try await service.handle($0, $1, $2) })
+        let old = [Self.key("api", 0, "old")], new = [Self.key("api", 0, "new")]
+        r.feed.set("api", old)
+        _ = await r.round.run(throughSeq: "1", from: nil, atLaunch: true, signal: ["1"])
+        let sent = await service.offered
+        // The shelf's own tick with nothing moved: only what the sealed round itself says is due.
+        func tick() async -> Bool {
+            r.clock.now += 30_000
+            var due = await r.round.settling
+            if !due { due = await r.round.retryDue() }
+            if !due { due = await r.round.rhythmDue() }
+            return due ? await r.round.run(throughSeq: "1", from: nil, atLaunch: false, signal: ["1"]) : false
+        }
+        r.feed.set("api", new); r.feed.fail("api", "locked")
+        var tries = 0
+        for _ in 0..<22 { if await tick() { tries += 1 } }
+        #expect(tries == 2, "the look after ten minutes and its one retry")
+        #expect(await service.offered == sent)
+        r.feed.set("api", new)   // readable again; that moves nothing anywhere
+        for _ in 0..<22 { _ = await tick() }
+        #expect(await service.offered == sent + 1, "with the next ten minutes, not with the hour")
+    }
+
     /// 31 Dec, SV3: the installed app put the whole list of 862 again at nearly every look, because the AIs kept writing steps
     /// into the record of releases, which no phone can read there.
     @Test func aStepWrittenIntoTheRecordOfReleasesPutsNoListAgain() async throws {
