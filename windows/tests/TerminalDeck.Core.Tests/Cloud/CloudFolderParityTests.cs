@@ -41,7 +41,7 @@ public sealed class CloudFolderParityTests
     using var process = System.Diagnostics.Process.Start(start)!;
     var output = process.StandardOutput.ReadToEndAsync();
     var error = process.StandardError.ReadToEndAsync();
-    Assert.True(process.WaitForExit(10_000));
+    Assert.True(process.WaitForExit(120_000)); // For a hang, not for a busy PC: one test adds 2,010 files.
     Assert.Equal(0, process.ExitCode);
     _ = output.GetAwaiter().GetResult(); _ = error.GetAwaiter().GetResult();
   }

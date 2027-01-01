@@ -106,7 +106,7 @@ public sealed class W31LfSaveRetryTests
     var good = new CloudSecretsLogicalAdapter(other, content, device.Id, null, store.OutboxId, _ => true, monotonicNow: () => 100);
     var client = new CloudFeedClient(new(CloudFakeService.Base, test: true), CloudFakeService.Subject, signing, service, store, () => service.Now);
     var engine = new CloudSyncEngine(CloudFakeService.Subject, device.Id, client, store, trust, signing.Sign, [],
-      secrets: new(content, [bad, good], new CloudMemorySlot()));
+      now: () => service.Now, secrets: new(content, [bad, good], new CloudMemorySlot()));
     try
     {
       await engine.CaptureAsync(default);
