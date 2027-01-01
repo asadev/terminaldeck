@@ -336,6 +336,33 @@ struct CodeBackupLimitTests {
     let again = try owner()
     #expect(try await Self.whole(again)?.exclusions == ["1 folder saved without its history"])
   }
+  /// 1 Jan 2027: an item that cannot be copied safely does not stop the project; the page counts it, the log says its kind and
+  /// never its name.
+  @Test func anItemThatCannotBeCopiedIsLeftOutCountedAndNotNamed() async throws {
+    let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }
+    let project = base.appendingPathComponent("Project"), queue = SmallQueue(), log = Box<[String]>([])
+    CloudSyncDiagnostics.shared.setSink { log.value.append($0) }
+    defer { CloudSyncDiagnostics.shared.setSink(nil) }
+    for name in ["good.txt", "RUN-21:11:35Z.log", "RUN-03:48:36Z.log"] { try Self.put(project, name, 10) }
+    let owner = try Self.owner(base, project, queue)
+    try await owner.start()
+    #expect(try await Self.lines(owner).isEmpty)
+    #expect(await queue.operations.count == 1)
+    let whole = try await Self.whole(owner)
+    #expect(whole?.complete == true && whole?.exclusions == ["2 files left out"])
+    #expect(log.value.filter { $0.contains("big goes without 2 items that cannot be copied safely: 2 with a name the copy cannot hold") }.count == 1)
+    #expect(!log.value.contains { $0.contains("RUN-") })
+    await owner.stop()
+    // A whole folder that is closed for a while: no new copy, so the last good one stays the newest.
+    try Self.put(project, "code/a.swift", 10)
+    let code = project.appendingPathComponent("code")
+    #expect(chmod(code.path, 0) == 0); defer { _ = chmod(code.path, 0o700) }
+    let again = try Self.owner(base, project, queue)
+    try await again.start()
+    #expect(await queue.operations.count == 1)
+    #expect(try await Self.lines(again) == ["Code for Big is waiting: a folder in it could not be read safely. It is tried again by itself."])
+    await again.stop()
+  }
   @Test func whatTheProjectFoldersCarryIsToldByTheirOwnRule() throws {
     let base = try Self.folder(); defer { try? FileManager.default.removeItem(at: base) }
     let all = CloudProjectFoldersRules.carried(in: base)

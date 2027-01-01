@@ -27,6 +27,8 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     var wholeAt: [String: Int64]? = nil
     /// Checkouts whose history is not in a folder's last copy (31 Dec; absent in older files and when there is none).
     var withoutHistory: [String: Int]? = nil
+    /// What could not be copied safely and is not in a folder's last copy, by kind (1 Jan 2027; absent when there is none).
+    var leftOut: [String: [String: Int]]? = nil
   }
   /// fix11 D15 (his D08, 19 Nov: "do not leave files out to fit our caps"): no limit unless one is set in this Mac's
   /// defaults, as a stricter choice. A set limit applies to growth since the last copy, or to the full size for a first
@@ -82,6 +84,8 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     var last: String? = nil
     var lastAt: Int64? = nil
     var withoutHistory: Int? = nil
+    /// By kind (`CloudCodeBackupPackage.LeftOut`).
+    var leftOut: [String: Int]? = nil
   }
   /// The bytes free on the disk that holds `url` (nil: unknown, then nothing waits for room).
   public static func freeBytes(_ url: URL) -> Int64? {
@@ -108,6 +112,8 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
   private var saidTooLarge: Set<String> = []
   /// Why a slot's last copy ended, as the log was told (this launch only).
   private var saidWaiting: [String: String] = [:]
+  /// What a slot's last copy left out, as the log was told (this launch only).
+  private var saidLeftOut: [String: [String: Int]] = [:]
   private let partBytes: Int64
   private let mostItems: Int
   private let now: @Sendable () -> Int64
@@ -400,6 +406,11 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     let going: Going
     do { going = try await makePackage(slot, root: root, package: stablePackage, captures: captures, scratch: scratch, fingerprint: fingerprint, leaving: leaving) }
     catch { remember(slot, error); throw error }
+    if let out = going.leftOut, !out.isEmpty, saidLeftOut[slot] != out {
+      saidLeftOut[slot] = out
+      CloudSyncDiagnostics.shared.info("code backup: " + projectId + " goes without \(out.values.reduce(0, +)) items that cannot be copied safely: "
+        + CloudCodeBackupPackage.LeftOut.allCases.compactMap { kind in out[kind.rawValue].map(kind.words) }.joined(separator: ", ") + " (said when it changes)")
+    }
     try await send(slot, projectId: projectId, rootId: rootId, package: stablePackage, going)
   }
   /// A cancel, a sign-out or quitting is no failure of the copy.
@@ -450,7 +461,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
       let databases = try Self.exportDatabases(package: stablePackage, source: root)
       let going = Going(fingerprint: fingerprint, repositories: description.repositories,
         size: try CloudCodeBackupPackage.measure(source: root, stopAfter: .max, leaving: leaving).total, databases: databases.mapValues(\.proof),
-        withoutHistory: description.withoutHistory)
+        withoutHistory: description.withoutHistory, leftOut: description.leftOut)
       try keepGoing(slot, going)
       return going
     } catch { forgetGoing(slot); throw error }
@@ -494,7 +505,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
       wholeAt[slot] = now()
       saved.wholeAt = wholeAt
       saved.repositories[slot] = going.repositories
-      rememberHistory(slot, going.withoutHistory ?? 0)
+      rememberHistory(slot, going.withoutHistory ?? 0, leftOut: going.leftOut ?? [:])
       // This is our existing local tree, not an arrival to reapply to ourselves.
       saved.placed[slot] = op.opId
       waitingSince[slot] = nil
@@ -517,10 +528,12 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
     try keepGoing(slot, next)
   }
 
-  private func rememberHistory(_ slot: String, _ folders: Int) {
-    var all = saved.withoutHistory ?? [:]
+  private func rememberHistory(_ slot: String, _ folders: Int, leftOut: [String: Int]) {
+    var all = saved.withoutHistory ?? [:], items = saved.leftOut ?? [:]
     all[slot] = folders > 0 ? folders : nil
+    items[slot] = leftOut.isEmpty ? nil : leftOut
     saved.withoutHistory = all.isEmpty ? nil : all
+    saved.leftOut = items.isEmpty ? nil : items
   }
   private func rememberSize(_ slot: String, _ root: URL) throws {
     var sizes = saved.sizes ?? [:]
@@ -838,7 +851,7 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
       let description = try JSONDecoder().decode(CloudCodeBackupPackage.Description.self,
         from: Data(contentsOf: staging.appendingPathComponent("code.json")))
       saved.repositories[slot] = description.repositories
-      rememberHistory(slot, description.withoutHistory)
+      rememberHistory(slot, description.withoutHistory, leftOut: description.leftOut)
       saved.placed[slot] = op.opId
       try persist()
   }
@@ -855,10 +868,12 @@ public actor BackendCloudCodeBackup: CloudDomainAdapter, CloudDomainWithoutSetup
         complete: !pending && problems.isEmpty, blockedReasons: pending ? ["Code is waiting for recovery on this Mac."] : problems))
     }
     // Said on the page's Code row and in the tools, and never a reason to wait: the copies are up.
-    if let line = CloudCodeBackupPackage.historyLine((saved.withoutHistory ?? [:]).values.reduce(0, +)) {
+    let lines = [CloudCodeBackupPackage.historyLine((saved.withoutHistory ?? [:]).values.reduce(0, +)),
+      CloudCodeBackupPackage.leftOutLine((saved.leftOut ?? [:]).values.reduce(into: [:]) { $0.merge($1, uniquingKeysWith: +) })].compactMap { $0 }
+    if !lines.isEmpty {
       let whole = sources[0]
       sources[0] = .init(sourceId: whole.sourceId, inventoryRow: whole.inventoryRow, domain: whole.domain, items: whole.items, bytes: whole.bytes,
-        complete: whole.complete, blockedReasons: whole.blockedReasons, exclusions: [line])
+        complete: whole.complete, blockedReasons: whole.blockedReasons, exclusions: [lines.joined(separator: " · ")])
     }
     return sources
   }
