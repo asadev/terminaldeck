@@ -27,6 +27,10 @@ struct QuietLooksTests {
       let plain = Walk.run(source), kept = memory.run(source)
       #expect(kept.files == plain.files && kept.bytes == plain.bytes && kept.blocked == plain.blocked && kept.reliable == plain.reliable, note)
       #expect(kept.files.map { Array($0.utf8) } == plain.files.map { Array($0.utf8) }, note)
+      if !source.excludeExecutables, source.binaryBlockedReason == nil {
+        let names = memory.run(source, namesOnly: true)
+        #expect(names.files == plain.files && names.reliable == plain.reliable && names.blocked == plain.blocked, note)
+      }
     }
   }
 
@@ -133,8 +137,9 @@ struct QuietLooksTests {
     #expect(await a.quietGap == 300_000, "nobody watches yet")
     try await a.start(outbox: UploadQueueCalm1225Tests.Queue(waiting: 0), subjectHash: String(repeating: "ab", count: 32), watch: true)
     #expect(await a.quietGap == 300_000, "no look has got to its end yet")
-    try await Task.sleep(for: .milliseconds(800))
-    for _ in 0..<3 { await a.lookIfDue(); f.clock.advance(61_000) }
+    // A file is judged whole only when its own change is three seconds old by the real clock.
+    try await Task.sleep(for: .milliseconds(3_300))
+    for _ in 0..<4 { await a.lookIfDue(); f.clock.advance(61_000) }
     #expect(await a.quietGap == 1_800_000)
     try t.write("a", "notes/second.md", Data("second".utf8))
     for _ in 0..<100 where try await a.rowsForFixture("folder_seen") < 2 { try await Task.sleep(for: .milliseconds(100)); f.clock.advance(1_000); await a.lookIfDue() }
@@ -214,6 +219,72 @@ struct QuietLooksTests {
     try await a.look(); #expect(await a.somethingWaits(at: f.clock.ms))
     f.clock.advance(4_000); try await a.look()
     #expect(try await CloudFolderFixture.journal(a).count == before + 1)
+    await a.stop()
+  }
+
+  static func setTime(_ file: URL, _ time: timespec) throws {
+    var times = [time, time]
+    #expect(utimensat(AT_FDCWD, file.path, &times, 0) == 0)
+  }
+  /// 1 Jan 2027, his Mac: 21 files exactly as agreed waited for ever, one millisecond beside: the walk rounded their time.
+  @Test func aTimeAtTheEdgeOfAMillisecondIsTheSameFileAndAnEditInsideItIsSeen() async throws {
+    let f = try CloudFolderFixture(); defer { f.close() }
+    let t = UploadQueueCalm1225Tests.Two(f: f), second = Int(f.clock.ms / 1000) - 400_000
+    var n = 0
+    for ms in [0, 1, 119, 330, 331, 557, 672, 731, 998, 999] { for beside in [-250, -82, -25, -1, 0, 1, 2, 25, 250] {
+      let at = ms * 1_000_000 + beside; guard at >= 0 else { continue }
+      try t.write("a", "notes/\(n).md", Data("text \(n)".utf8))
+      try Self.setTime(t.project("a").appendingPathComponent("notes/\(n).md"), timespec(tv_sec: second + n, tv_nsec: at)); n += 1
+    } }
+    let a = try await t.owner("a", device: f.deviceA)
+    try await a.start(outbox: UploadQueueCalm1225Tests.Queue(waiting: 0), subjectHash: String(repeating: "ab", count: 32), watch: true)
+    try await Task.sleep(for: .milliseconds(3_300))
+    for _ in 0..<4 { try await a.look(); f.clock.advance(61_000) }
+    let sent = try await CloudFolderFixture.journal(a).count
+    #expect(sent == n)
+    #expect(await a.somethingWaits(at: f.clock.ms) == false)
+    #expect(await a.quietGap == 1_800_000)
+    // Entries as the version before saved them: one millisecond beside, either way. Nothing is sent or written anew.
+    let db = try BackendCloudBrainFilesDatabase(path: f.base.appendingPathComponent("a/data/project-folders/folder.db").path, engineTables: false)
+    for shift in [1, -2] {
+      try db.run("UPDATE folder_base SET modified=modified+(?)", [.int(Int64(shift))])
+      let before = try db.first("SELECT sum(modified),sum(changed) FROM folder_base")
+      for _ in 0..<2 { try await a.look(); f.clock.advance(61_000) }
+      let after = try db.first("SELECT sum(modified),sum(changed) FROM folder_base")
+      #expect(before?.int(0) == after?.int(0) && before?.int(1) == after?.int(1))
+      #expect(try await CloudFolderFixture.journal(a).count == sent)
+      #expect(await a.somethingWaits(at: f.clock.ms) == false)
+      #expect(await a.quietGap == 1_800_000)
+    }
+    // Other words of the same length, half a millisecond later: the disk's own change time tells it.
+    let file = t.project("a").appendingPathComponent("notes/20.md"); var info = stat(); #expect(lstat(file.path, &info) == 0)
+    try Data("TEXT 20".utf8).write(to: file)
+    try Self.setTime(file, timespec(tv_sec: info.st_mtimespec.tv_sec, tv_nsec: info.st_mtimespec.tv_nsec + 400_000))
+    try await Task.sleep(for: .milliseconds(3_300))
+    for _ in 0..<2 { try await a.look(); f.clock.advance(61_000) }
+    #expect(try await CloudFolderFixture.journal(a).count == sent + 1)
+    await a.stop()
+  }
+
+  /// The Reviewer: such an edit that also meets a waiting rule has no note that differs, so the five minutes stay for it.
+  @Test func anEditOfTheSameSizeAndTimeThatWaitsByARuleKeepsTheFiveMinutes() async throws {
+    let f = try CloudFolderFixture(); defer { f.close() }
+    let t = UploadQueueCalm1225Tests.Two(f: f), key = t.key + "/notes/"
+    for name in ["one", "two"] { try t.write("a", "notes/\(name).md", Data(name.utf8)) }
+    let a = try await t.owner("a", device: f.deviceA)
+    try await a.start(outbox: UploadQueueCalm1225Tests.Queue(waiting: 0), subjectHash: String(repeating: "ab", count: 32), watch: true)
+    try await Task.sleep(for: .milliseconds(3_300))
+    for _ in 0..<4 { try await a.look(); f.clock.advance(61_000) }
+    #expect(await a.quietGap == 1_800_000)
+    let db = try BackendCloudBrainFilesDatabase(path: f.base.appendingPathComponent("a/data/project-folders/folder.db").path, engineTables: false)
+    try db.run("INSERT OR REPLACE INTO folder_day(path,day,count) VALUES (?,?,6)", [.text(key + "one.md"), .int(f.clock.ms / CloudFolderFormat.day)])
+    let file = t.project("a").appendingPathComponent("notes/one.md"); var info = stat(); #expect(lstat(file.path, &info) == 0)
+    try Data("eno".utf8).write(to: file); try Self.setTime(file, info.st_mtimespec)
+    try await Task.sleep(for: .milliseconds(3_300))
+    let before = try await CloudFolderFixture.journal(a).count
+    try await a.look()
+    #expect(try await CloudFolderFixture.journal(a).count == before, "six versions today: it waits")
+    #expect(await a.quietGap == 300_000)
     await a.stop()
   }
 

@@ -76,7 +76,7 @@ public enum BackendCloudInstructionSecrets {
             let excludes = BackendCloudBrainFilesNames.locks + caches +
                 CloudBootFilesRules.rebuildableFolderNames.map { "**/" + $0 + "/**" } + ["**/.trash/**"]
             let walk = BackendCloudBrainFilesMemory.shared.run(.init(sourceId: place.sourceId, root: place.root,
-                include: CloudBootFilesRules.patterns(place.kind), exclude: excludes, projection: .archiveOnly("sealed instructions")))
+                include: CloudBootFilesRules.patterns(place.kind), exclude: excludes, projection: .archiveOnly("sealed instructions")), namesOnly: true)
             guard walk.reliable else { throw CloudFailure.unavailable }
             for relative in walk.files {
                 let local = place.root.path + "/" + relative, slot = place.kind.rawValue + "\u{0}" + local

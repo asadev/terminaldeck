@@ -1,6 +1,18 @@
 import Foundation
 import TerminalDeckNativeCore
 
+/// A command can be over before the app confirms its start (`true`, on a busy Mac): the host bound its account before it ran and
+/// gave everything back when it ended, so it refuses the confirmation. That is no failed start. The host's own record of this very
+/// session tells; an older host has it too. A chat that ended at once did fail.
+enum BackendHOSTEndedCommand {
+    static func confirmed(_ id: String, createdAt: Double, _ client: BackendHOSTClient, _ confirm: @Sendable () async throws -> Void) async throws {
+        do { try await confirm() } catch {
+            guard !(error is CancellationError), let now = await Task.detached(operation: { (try? client.snapshot(id))?.session }).value,
+                  now.id == id, now.createdAt == createdAt, now.exitCode != nil, now.chat != true else { throw error }
+        }
+    }
+}
+
 /// Existing launch policy still runs in the app; only the account runtime
 /// allocation/binding crosses into the persistent helper.
 public struct BackendHOSTAccountResolver: BackendAccountLaunchResolver, Sendable {
@@ -55,7 +67,8 @@ public struct BackendHOSTAccountResolver: BackendAccountLaunchResolver, Sendable
             return try await bindExternal(account, session: session, pid: pid)
         }
         #endif
-        _ = try await client.resource("account.bind", arguments: .object([.init("handle", .string(handle)), .init("session", try encoded(session))]))
+        let arguments = NativeRPCValue.object([.init("handle", .string(handle)), .init("session", try encoded(session))])
+        try await BackendHOSTEndedCommand.confirmed(session.id, createdAt: session.createdAt, client) { _ = try await client.resource("account.bind", arguments: arguments) }
     }
     public func abandon(_ account: BackendAccountLaunch) async {
         guard let handle = account.reservationID else { return }

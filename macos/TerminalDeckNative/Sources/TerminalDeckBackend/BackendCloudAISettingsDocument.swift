@@ -48,7 +48,7 @@ enum BackendCloudAISettingsDocument {
     let includes = CloudBootFilesRules.patterns(place.kind)
     let excludes = BackendCloudBrainFilesNames.locks + CloudBootFilesRules.rebuildableFolderNames.map { "**/" + $0 + "/**" }
     let walk = BackendCloudBrainFilesMemory.shared.run(.init(sourceId: place.sourceId, root: place.root,
-      include: includes, exclude: excludes, projection: .archiveOnly("settings inventory")))
+      include: includes, exclude: excludes, projection: .archiveOnly("settings inventory")), namesOnly: true)
     guard walk.reliable else { throw CloudFailure.unavailable }
     for relative in walk.files {
       if let format = format(place.kind, relative: relative) { result[relative] = format }
